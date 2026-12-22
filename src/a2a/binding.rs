@@ -38,10 +38,10 @@
 //! policy when no live raw connection exists.
 
 use crate::a2a::push::{
-    current_unix_secs, deliver_push_notification, validate_push_config, verify_push_payload_fresh,
-    PushConfigError, PushNotification, PushNotificationConfig, PushPolicy, PushReplayGuard,
-    PushTarget, SignedPushPayload, ValidatedPushConfig, WebhookClient,
-    DEFAULT_PUSH_MAX_CLOCK_SKEW_SECS,
+    current_unix_millis, current_unix_secs, deliver_push_notification, validate_push_config,
+    verify_push_payload_fresh, PushConfigError, PushNotification, PushNotificationConfig,
+    PushPolicy, PushReplayGuard, PushTarget, RetainedPushes, SignedPushPayload,
+    ValidatedPushConfig, WebhookClient, DEFAULT_PUSH_MAX_CLOCK_SKEW_SECS,
 };
 use crate::dm::{DmError, DmSendConfig};
 use crate::identity::AgentId;
@@ -572,7 +572,9 @@ pub enum A2aLocalEvent {
         peer: AgentId,
         /// Task identifier.
         task_id: String,
-        /// Monotonic per-task sequence number.
+        /// Incarnation of the task stream; see [`SignedPushPayload::epoch`].
+        epoch: u64,
+        /// Monotonic sequence number within `epoch`.
         seq: u64,
         /// Task update payload.
         event: Value,
@@ -919,8 +921,8 @@ struct SessionInner {
     tasks: DashMap<String, Arc<TaskStreamState>>,
     /// Serializes task eviction + per-owner/total cap checks during insertion.
     task_insert_lock: Mutex<()>,
-    /// corrId → (subscriber AgentId, cancellation token) for active server streams.
-    active_server_streams: DashMap<String, (AgentId, CancellationToken)>,
+    /// (subscriber, corrId) → cancellation token for active server streams.
+    active_server_streams: DashMap<(AgentId, String), CancellationToken>,
     /// Serializes per-peer/total stream cap checks during stream reservation.
     stream_insert_lock: Mutex<()>,
     /// Backpressure cap on concurrently running inbound unary/setup handlers.
@@ -929,6 +931,8 @@ struct SessionInner {
     busy_reply_semaphore: Arc<Semaphore>,
     /// Replay/sequence guard for inbound signed push payloads.
     push_replay_guard: PushReplayGuard,
+    /// Last verified push per task, for subscribers that attach late or lag.
+    retained_pushes: RetainedPushes<A2aLocalEvent>,
     /// Monotonic per-session source of call/stream tokens.
     call_tokens: AtomicU64,
     /// Newest task epoch handed out; see [`SignedPushPayload::epoch`].
@@ -969,7 +973,7 @@ impl SessionInner {
 
     fn next_task_epoch(&self) -> u64 {
         // Wall-clock based so epochs also increase across restarts.
-        let now_ms = current_unix_secs().saturating_mul(1000);
+        let now_ms = current_unix_millis();
         let next = |last: u64| now_ms.max(last.saturating_add(1));
         self.last_task_epoch
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
@@ -1191,16 +1195,16 @@ impl SessionInner {
         let peer_count = self
             .active_server_streams
             .iter()
-            .filter(|entry| entry.value().0 == peer)
+            .filter(|entry| entry.key().0 == peer)
             .count();
         if peer_count >= self.config.max_streams_per_peer.max(1) {
             return None;
         }
         let cancel = CancellationToken::new();
-        match self.active_server_streams.entry(corr_id) {
+        match self.active_server_streams.entry((peer, corr_id)) {
             DashEntry::Occupied(_) => None,
             DashEntry::Vacant(slot) => {
-                slot.insert((peer, cancel.clone()));
+                slot.insert(cancel.clone());
                 Some(cancel)
             }
         }
@@ -1273,13 +1277,13 @@ impl PeerReachable {
 
 struct ActiveStreamGuard {
     inner: Arc<SessionInner>,
-    corr_id: String,
+    key: (AgentId, String),
     subscriber_gone: CancellationToken,
 }
 
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
-        self.inner.active_server_streams.remove(&self.corr_id);
+        self.inner.active_server_streams.remove(&self.key);
         self.subscriber_gone.cancel();
     }
 }
@@ -1434,6 +1438,7 @@ impl BindingSession {
             handler_semaphore: Arc::new(Semaphore::new(cap)),
             busy_reply_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_BUSY_REPLIES)),
             push_replay_guard: PushReplayGuard::new(),
+            retained_pushes: RetainedPushes::new(),
             call_tokens: AtomicU64::new(1),
             last_task_epoch: AtomicU64::new(0),
             webhook_client: OnceLock::new(),
@@ -1453,9 +1458,27 @@ impl BindingSession {
     }
 
     /// Subscribe to verified stream and push events delivered to this session.
+    ///
+    /// The receiver sees only events that arrive after this call. After
+    /// subscribing, and again on `RecvError::Lagged`, read
+    /// [`Self::retained_pushes`] for the pushes it did not see.
     #[must_use]
     pub fn subscribe_events(&self) -> broadcast::Receiver<A2aLocalEvent> {
         self.inner.local_events_tx.subscribe()
+    }
+
+    /// The last verified push of each task, oldest first.
+    ///
+    /// Bounded and in memory. A push may also arrive on the receiver from
+    /// [`Self::subscribe_events`]; dedupe on `(peer, task_id, epoch, seq)`.
+    #[must_use]
+    pub fn retained_pushes(&self) -> Vec<A2aLocalEvent> {
+        self.inner
+            .retained_pushes
+            .snapshot()
+            .into_iter()
+            .map(|(_, event)| event)
+            .collect()
     }
 
     /// Register `handler` for a unary A2A method (e.g. `message/send`).
@@ -2035,9 +2058,9 @@ async fn receive_loop(inner: Arc<SessionInner>, mut rx: crate::direct::DirectMes
             }
             KIND_STREAM_CANCEL => {
                 if msg.verified {
-                    if let Some((_, (_owner, token))) = inner
+                    if let Some((_, token)) = inner
                         .active_server_streams
-                        .remove_if(&envelope.corr_id, |_, (owner, _)| *owner == msg.sender)
+                        .remove(&(msg.sender, envelope.corr_id))
                     {
                         token.cancel();
                     }
@@ -2062,20 +2085,32 @@ async fn receive_loop(inner: Arc<SessionInner>, mut rx: crate::direct::DirectMes
                     warn!(corr_id = %envelope.corr_id, %err, "dropping unverified or stale A2A push payload");
                     continue;
                 }
+                let hand_off = || {
+                    let event = inner.retained_pushes.retain(
+                        msg.sender,
+                        &signed,
+                        msg.payload.len(),
+                        |_| A2aLocalEvent::Push {
+                            peer: msg.sender,
+                            task_id: signed.task_id.clone(),
+                            epoch: signed.epoch,
+                            seq: signed.seq,
+                            event: signed.event.clone(),
+                            token: signed.token.clone(),
+                        },
+                    );
+                    let Some(event) = event else {
+                        return false;
+                    };
+                    let _ = inner.local_events_tx.send(event);
+                    true
+                };
                 if !inner
                     .push_replay_guard
-                    .check_and_record(msg.sender, &signed, now)
+                    .check_and_record(msg.sender, &signed, now, hand_off)
                 {
-                    warn!(corr_id = %envelope.corr_id, task_id = %signed.task_id, seq = signed.seq, "dropping replayed A2A push payload");
-                    continue;
+                    warn!(corr_id = %envelope.corr_id, task_id = %signed.task_id, seq = signed.seq, "dropping replayed or refused A2A push payload");
                 }
-                let _ = inner.local_events_tx.send(A2aLocalEvent::Push {
-                    peer: msg.sender,
-                    task_id: signed.task_id,
-                    seq: signed.seq,
-                    event: signed.event,
-                    token: signed.token,
-                });
             }
             other => {
                 trace!(kind = %other, "skipping unknown A2A binding envelope kind");
@@ -2297,7 +2332,7 @@ impl SessionInner {
         };
         let guard = ActiveStreamGuard {
             inner: Arc::clone(&self),
-            corr_id: corr_id.clone(),
+            key: (peer, corr_id.clone()),
             subscriber_gone: cancel.clone(),
         };
 
@@ -2460,7 +2495,7 @@ impl SessionInner {
         };
         let guard = ActiveStreamGuard {
             inner: Arc::clone(&self),
-            corr_id: corr_id.clone(),
+            key: (peer, corr_id.clone()),
             subscriber_gone: cancel.clone(),
         };
         let feeder_inner = Arc::clone(&self);
@@ -4027,7 +4062,7 @@ mod tests {
                 .expect("push delivered")
                 .expect("webhook open");
             if status == 200 {
-                assert!(guard.check_and_record(AgentId([9; 32]), &push, push.timestamp));
+                assert!(guard.check_and_record(AgentId([9; 32]), &push, push.timestamp, || true));
                 accepted.push(push.seq);
             }
         }
@@ -4037,21 +4072,38 @@ mod tests {
 
     #[tokio::test]
     async fn permanently_refused_push_does_not_block_the_next_one() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let session = BindingSession::start(offline_agent(&dir).await, fast_retry_config());
-        let owner = AgentId([1; 32]);
-        let (url, mut received) = scripted_webhook(vec![410]).await;
-        let sink = session.create_task_stream("t", owner).expect("task");
-        set_push_target(&session, "t", owner, url);
-        sink.emit(json!({})).await.expect("emit");
-        sink.emit(completed()).await.expect("emit terminal");
+        for refusal in [410, 302] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let session = BindingSession::start(offline_agent(&dir).await, fast_retry_config());
+            let owner = AgentId([1; 32]);
+            let (url, mut received) = scripted_webhook(vec![refusal]).await;
+            let sink = session.create_task_stream("t", owner).expect("task");
+            set_push_target(&session, "t", owner, url);
+            sink.emit(json!({})).await.expect("emit");
+            sink.emit(completed()).await.expect("emit terminal");
 
-        let mut seen = Vec::new();
-        for _ in 0..2 {
-            let (status, push) = received.recv().await.expect("request");
-            seen.push((status, push.seq));
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let (status, push) = received.recv().await.expect("request");
+                seen.push((status, push.seq));
+            }
+            assert_eq!(seen, [(refusal, 0), (200, 1)]);
         }
-        assert_eq!(seen, [(410, 0), (200, 1)]);
+    }
+
+    #[tokio::test]
+    async fn server_streams_with_one_corr_id_are_separate_per_peer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = BindingSession::start(offline_agent(&dir).await, BindingConfig::default());
+        let reserve = |peer: u8| {
+            session
+                .inner
+                .try_reserve_stream(AgentId([peer; 32]), "same".to_string())
+        };
+        assert!(reserve(1).is_some());
+        assert!(reserve(2).is_some());
+        assert!(reserve(1).is_none());
+        assert_eq!(session.active_server_streams_len(), 2);
     }
 
     #[tokio::test]

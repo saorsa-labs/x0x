@@ -999,6 +999,7 @@ pub(in crate::server) async fn direct_send(
         );
     }
 
+    let a2a_outbound = state.a2a_tracker.observe_outbound(&agent_id, &payload);
     let is_owner_rider_dm = req.target_sub_agent_id.is_some();
     let payload = if let Some(raw_target_sub) = req.target_sub_agent_id.as_deref() {
         use base64::Engine as _;
@@ -1069,10 +1070,6 @@ pub(in crate::server) async fn direct_send(
         payload
     };
 
-    state
-        .a2a_tracker
-        .observe_outbound(&state.broadcast_tx, &agent_id, &payload);
-
     // #1109: a send with a deadline is stored and sent by the worker.
     if let Some(deadline) = deadline {
         let obligation = queued_obligation(
@@ -1093,6 +1090,9 @@ pub(in crate::server) async fn direct_send(
             ledger,
         )
         .await;
+        if queued.0.is_success() {
+            a2a_outbound.confirm(&state.broadcast_tx);
+        }
         if makes_contact && queued.0.is_success() {
             super::contacts::note_dm_interaction(&state, agent_id).await;
         }
@@ -1123,6 +1123,7 @@ pub(in crate::server) async fn direct_send(
     }
     match result {
         Ok((receipt, observed_ack_ingress)) => {
+            a2a_outbound.confirm(&state.broadcast_tx);
             let path_str = match receipt.path {
                 x0x::dm::DmPath::Loopback => "loopback",
                 x0x::dm::DmPath::GossipInbox => "gossip_inbox",
@@ -1226,6 +1227,7 @@ pub(in crate::server) async fn direct_send(
             )
             .await
             {
+                a2a_outbound.confirm(&state.broadcast_tx);
                 return queued;
             }
             direct_send_error_response(

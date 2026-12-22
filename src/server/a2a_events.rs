@@ -1,6 +1,6 @@
 //! Bridges verified inbound A2A-over-x0x stream and push envelopes to local SSE and WebSocket clients.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
 
@@ -11,8 +11,8 @@ use crate::a2a::binding::{
     KIND_RESPONSE, KIND_STREAM, KIND_STREAM_CANCEL, KIND_STREAM_END, X0X_BINDING_VERSION,
 };
 use crate::a2a::push::{
-    current_unix_secs, verify_push_payload_fresh, PushReplayGuard, SignedPushPayload,
-    DEFAULT_PUSH_MAX_CLOCK_SKEW_SECS,
+    current_unix_secs, verify_push_payload_fresh, PushReplayGuard, RetainedPushes,
+    SignedPushPayload, DEFAULT_PUSH_MAX_CLOCK_SKEW_SECS,
 };
 use crate::direct::DirectMessage;
 use crate::identity::AgentId;
@@ -28,13 +28,101 @@ pub(super) const A2A_STREAM_END_EVENT: &str = "a2a.stream_end";
 /// Local SSE/WebSocket event name for a verified A2A push notification.
 pub(super) const A2A_PUSH_EVENT: &str = "a2a.push";
 
+/// `resync` stream name covering every `a2a.*` event.
+pub(super) const A2A_RESYNC_STREAM: &str = "a2a";
+
 /// Maximum outbound stream correlations tracked by the daemon event bridge.
 const MAX_EXPECTED_STREAMS: usize = 1024;
 
-/// Tracks outbound A2A stream requests and push replay state for the daemon event bridge.
+struct ExpectedStream {
+    last_active: Instant,
+    /// The request was sent, or the peer has already answered it.
+    confirmed: bool,
+}
+
+/// Tracks outbound A2A stream requests, push replay state, and the last push
+/// of each task for the daemon event bridge.
 pub(super) struct A2aEventTracker {
-    expected_streams: StdMutex<HashMap<(AgentId, String), Instant>>,
+    expected_streams: StdMutex<HashMap<(AgentId, String), ExpectedStream>>,
     push_replay_guard: PushReplayGuard,
+    retained_pushes: RetainedPushes<SseEvent>,
+}
+
+enum OutboundEffect {
+    None,
+    OpenStream((AgentId, String)),
+    CancelStream((AgentId, String)),
+}
+
+/// Effect of one outbound DM on stream tracking, settled by the send outcome.
+///
+/// Dropping it without [`Self::confirm`] means the send failed.
+#[must_use]
+pub(super) struct PendingOutbound<'a> {
+    tracker: &'a A2aEventTracker,
+    effect: OutboundEffect,
+}
+
+impl PendingOutbound<'_> {
+    /// The DM was sent or durably queued.
+    ///
+    /// Above capacity the least recently active stream is dropped, and its
+    /// local consumer gets an `a2a.stream_end` event carrying a JSON-RPC error.
+    pub(super) fn confirm(mut self, broadcast_tx: &broadcast::Sender<SseEvent>) {
+        let effect = std::mem::replace(&mut self.effect, OutboundEffect::None);
+        let Ok(mut map) = self.tracker.expected_streams.lock() else {
+            return;
+        };
+        match effect {
+            OutboundEffect::None => return,
+            OutboundEffect::CancelStream(key) => {
+                map.remove(&key);
+                return;
+            }
+            OutboundEffect::OpenStream(key) => {
+                if let Some(stream) = map.get_mut(&key) {
+                    stream.confirmed = true;
+                }
+            }
+        }
+        while map.values().filter(|s| s.confirmed).count() > MAX_EXPECTED_STREAMS {
+            let Some((peer, corr_id)) = map
+                .iter()
+                .filter(|(_, stream)| stream.confirmed)
+                .min_by_key(|(_, stream)| stream.last_active)
+                .map(|(key, _)| key.clone())
+            else {
+                return;
+            };
+            map.remove(&(peer, corr_id.clone()));
+            tracing::warn!(%corr_id, "A2A stream tracking full; ending least recently active stream");
+            let error = JsonRpcError::internal("local stream tracking limit reached");
+            let _ = broadcast_tx.send(SseEvent {
+                event_type: A2A_STREAM_END_EVENT.to_string(),
+                data: serde_json::json!({
+                    "sender": hex::encode(peer.as_bytes()),
+                    "corr_id": corr_id.clone(),
+                    "task_id": null,
+                    "seq": null,
+                    "jsonrpc": JsonRpcResponse::error(error, corr_id.into()),
+                }),
+            });
+        }
+    }
+}
+
+impl Drop for PendingOutbound<'_> {
+    fn drop(&mut self) {
+        let OutboundEffect::OpenStream(key) = &self.effect else {
+            return;
+        };
+        let Ok(mut map) = self.tracker.expected_streams.lock() else {
+            return;
+        };
+        if map.get(key).is_some_and(|stream| !stream.confirmed) {
+            map.remove(key);
+        }
+    }
 }
 
 impl A2aEventTracker {
@@ -42,59 +130,52 @@ impl A2aEventTracker {
         Self {
             expected_streams: StdMutex::new(HashMap::new()),
             push_replay_guard: PushReplayGuard::new(),
+            retained_pushes: RetainedPushes::new(),
         }
     }
 
-    /// Record or clear expected stream correlation IDs observed on outbound DMs.
+    /// Start tracking a DM that is about to be sent.
     ///
-    /// At capacity the least recently active stream is dropped, and its local
-    /// consumer gets an `a2a.stream_end` event carrying a JSON-RPC error.
+    /// Call this before the send: the first stream frame can arrive before the
+    /// send returns. `payload` must be the application payload, without an
+    /// owner-rider wrapper.
     pub(super) fn observe_outbound(
         &self,
-        broadcast_tx: &broadcast::Sender<SseEvent>,
         recipient: &AgentId,
         payload: &[u8],
-    ) {
-        if payload.first() != Some(&b'{') {
-            return;
+    ) -> PendingOutbound<'_> {
+        PendingOutbound {
+            tracker: self,
+            effect: self.outbound_effect(recipient, payload),
         }
-        if probe_binding_version(payload).as_deref() != Some(X0X_BINDING_VERSION) {
-            return;
+    }
+
+    fn outbound_effect(&self, recipient: &AgentId, payload: &[u8]) -> OutboundEffect {
+        if payload.first() != Some(&b'{')
+            || probe_binding_version(payload).as_deref() != Some(X0X_BINDING_VERSION)
+        {
+            return OutboundEffect::None;
         }
         let Ok(envelope) = decode_envelope(payload) else {
-            return;
-        };
-        let Ok(mut map) = self.expected_streams.lock() else {
-            return;
+            return OutboundEffect::None;
         };
         let key = (*recipient, envelope.corr_id);
-        if envelope.kind == KIND_REQUEST && envelope.stream == Some(true) {
-            if !map.contains_key(&key) && map.len() >= MAX_EXPECTED_STREAMS {
-                if let Some(oldest) = map
-                    .iter()
-                    .min_by_key(|(_, ts)| **ts)
-                    .map(|(k, _)| k.clone())
-                {
-                    map.remove(&oldest);
-                    let (peer, corr_id) = oldest;
-                    tracing::warn!(%corr_id, "A2A stream tracking full; ending least recently active stream");
-                    let error = JsonRpcError::internal("local stream tracking limit reached");
-                    let _ = broadcast_tx.send(SseEvent {
-                        event_type: A2A_STREAM_END_EVENT.to_string(),
-                        data: serde_json::json!({
-                            "sender": hex::encode(peer.as_bytes()),
-                            "corr_id": corr_id.clone(),
-                            "task_id": null,
-                            "seq": null,
-                            "jsonrpc": JsonRpcResponse::error(error, corr_id.into()),
-                        }),
-                    });
-                }
-            }
-            map.insert(key, Instant::now());
-        } else if envelope.kind == KIND_STREAM_CANCEL {
-            map.remove(&key);
+        if envelope.kind == KIND_STREAM_CANCEL {
+            return OutboundEffect::CancelStream(key);
         }
+        if envelope.kind != KIND_REQUEST || envelope.stream != Some(true) {
+            return OutboundEffect::None;
+        }
+        let Ok(mut map) = self.expected_streams.lock() else {
+            return OutboundEffect::None;
+        };
+        map.entry(key.clone())
+            .or_insert(ExpectedStream {
+                last_active: Instant::now(),
+                confirmed: false,
+            })
+            .last_active = Instant::now();
+        OutboundEffect::OpenStream(key)
     }
 
     fn touch_expected_stream(&self, sender: &AgentId, corr_id: &str) -> bool {
@@ -102,8 +183,9 @@ impl A2aEventTracker {
             return false;
         };
         match map.get_mut(&(*sender, corr_id.to_string())) {
-            Some(last_active) => {
-                *last_active = Instant::now();
+            Some(stream) => {
+                stream.last_active = Instant::now();
+                stream.confirmed = true;
                 true
             }
             None => false,
@@ -118,8 +200,73 @@ impl A2aEventTracker {
     }
 }
 
+/// Which pushes one `/events` or `/ws` client has already been given.
+///
+/// A push can reach a client both from the retained store and from the live
+/// broadcast. Its `delivery_id` identifies it on both paths.
+#[derive(Default)]
+pub(super) struct A2aPushCursor {
+    /// Replayed ids whose live copy may still be queued.
+    replayed: BTreeSet<u64>,
+    newest: u64,
+}
+
+impl A2aPushCursor {
+    /// Retained pushes this client has not been given, oldest first, keeping
+    /// the newest `limit`. Pushes cut by `limit` are not offered again.
+    ///
+    /// Subscribe to the broadcast before the first call.
+    pub(super) async fn catch_up(
+        &mut self,
+        state: &AppState,
+        limit: Option<usize>,
+    ) -> Vec<SseEvent> {
+        let mut missed = self.take_missed(&state.a2a_tracker);
+        if let Some(limit) = limit {
+            missed.drain(..missed.len().saturating_sub(limit));
+        }
+        let mut allowed = Vec::with_capacity(missed.len());
+        for event in missed {
+            let sender = event.data["sender"].as_str().unwrap_or_default();
+            if !super::delivery_gate::stored_sender_delivery_refused(state, sender).await {
+                allowed.push(event);
+            }
+        }
+        allowed
+    }
+
+    fn take_missed(&mut self, tracker: &A2aEventTracker) -> Vec<SseEvent> {
+        let seen = self.newest;
+        let mut missed = Vec::new();
+        for (id, event) in tracker.retained_pushes.snapshot() {
+            if id > seen {
+                self.replayed.insert(id);
+                self.newest = id;
+                missed.push(event);
+            }
+        }
+        missed
+    }
+
+    /// `false` when the live `event` is a push this client already got from
+    /// [`Self::catch_up`].
+    pub(super) fn admit_live(&mut self, event: &SseEvent) -> bool {
+        if event.event_type != A2A_PUSH_EVENT {
+            return true;
+        }
+        let Some(id) = event.data["delivery_id"].as_u64() else {
+            return true;
+        };
+        // The broadcast delivers ids in order, so lower ones cannot follow.
+        self.replayed = self.replayed.split_off(&id);
+        self.newest = self.newest.max(id);
+        !self.replayed.remove(&id)
+    }
+}
+
 /// Inspect an inbound direct message and broadcast verified A2A stream/push events.
 ///
+/// The last push of each task is also retained for clients that attach later.
 /// Unverified senders, rejected trust decisions, unrequested stream frames,
 /// stale or replayed pushes, and push payloads whose ML-DSA-65 signature fails
 /// verification against `msg.sender` are dropped.
@@ -201,25 +348,35 @@ pub(super) fn handle_inbound_a2a_dm(
             {
                 return false;
             }
-            if !tracker
+            let hand_off = || {
+                let event = tracker.retained_pushes.retain(
+                    msg.sender,
+                    &signed,
+                    msg.payload.len(),
+                    |delivery_id| SseEvent {
+                        event_type: A2A_PUSH_EVENT.to_string(),
+                        data: serde_json::json!({
+                            "sender": sender,
+                            "corr_id": envelope.corr_id,
+                            "task_id": signed.task_id,
+                            "epoch": signed.epoch,
+                            "seq": signed.seq,
+                            "event": signed.event,
+                            "token": signed.token,
+                            "timestamp": signed.timestamp,
+                            "delivery_id": delivery_id,
+                        }),
+                    },
+                );
+                let Some(event) = event else {
+                    return false;
+                };
+                let _ = broadcast_tx.send(event);
+                true
+            };
+            tracker
                 .push_replay_guard
-                .check_and_record(msg.sender, &signed, now)
-            {
-                return false;
-            }
-            let _ = broadcast_tx.send(SseEvent {
-                event_type: A2A_PUSH_EVENT.to_string(),
-                data: serde_json::json!({
-                    "sender": sender,
-                    "corr_id": envelope.corr_id,
-                    "task_id": signed.task_id,
-                    "seq": signed.seq,
-                    "event": signed.event,
-                    "token": signed.token,
-                    "timestamp": signed.timestamp,
-                }),
-            });
-            true
+                .check_and_record(msg.sender, &signed, now, hand_off)
         }
         _ => false,
     }
@@ -240,7 +397,7 @@ pub(super) async fn run_a2a_event_listener(state: Arc<AppState>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::a2a::binding::{encode_envelope, BindingEnvelope, JsonRpcRequest};
     use crate::a2a::push::{sign_push_payload, PushNotification};
@@ -273,7 +430,6 @@ mod tests {
         .expect("stream env");
         let stream_bytes = encode_envelope(&stream_env).expect("encode");
 
-        // Unrequested stream frames must be dropped.
         assert!(!handle_inbound_a2a_dm(
             &tx,
             &tracker,
@@ -281,20 +437,19 @@ mod tests {
         ));
         assert!(rx.try_recv().is_err());
 
-        // Observe outbound stream request from local agent to sender_kp.
         let req_env = BindingEnvelope::new_stream_request(
             "corr-s".to_string(),
             None,
             &JsonRpcRequest::new("message/stream", None, Value::String("corr-s".to_string())),
         )
         .expect("stream req");
-        tracker.observe_outbound(
-            &tx,
-            &sender_kp.agent_id(),
-            &encode_envelope(&req_env).expect("enc"),
-        );
+        tracker
+            .observe_outbound(
+                &sender_kp.agent_id(),
+                &encode_envelope(&req_env).expect("enc"),
+            )
+            .confirm(&tx);
 
-        // Unverified sender still dropped even when correlation is expected.
         assert!(!handle_inbound_a2a_dm(
             &tx,
             &tracker,
@@ -302,7 +457,6 @@ mod tests {
         ));
         assert!(rx.try_recv().is_err());
 
-        // Requested & verified frame passes.
         assert!(handle_inbound_a2a_dm(
             &tx,
             &tracker,
@@ -384,7 +538,6 @@ mod tests {
         assert_eq!(ev.data["task_id"], "task-1");
         assert_eq!(ev.data["token"], "tok");
 
-        // Replaying the same push seq must be dropped.
         assert!(!handle_inbound_a2a_dm(
             &tx,
             &tracker,
@@ -407,7 +560,6 @@ mod tests {
         let ev = rx.try_recv().expect("end event");
         assert_eq!(ev.event_type, A2A_STREAM_END_EVENT);
 
-        // Subsequent frames after stream-end must be dropped.
         assert!(!handle_inbound_a2a_dm(
             &tx,
             &tracker,
@@ -415,24 +567,22 @@ mod tests {
         ));
         assert!(rx.try_recv().is_err());
 
-        // stream-cancel clears expected tracking immediately.
         let req2 = BindingEnvelope::new_stream_request(
             "corr-c".to_string(),
             None,
             &JsonRpcRequest::new("message/stream", None, Value::String("corr-c".to_string())),
         )
         .expect("stream req2");
-        tracker.observe_outbound(
-            &tx,
-            &sender_kp.agent_id(),
-            &encode_envelope(&req2).expect("enc"),
-        );
+        tracker
+            .observe_outbound(&sender_kp.agent_id(), &encode_envelope(&req2).expect("enc"))
+            .confirm(&tx);
         let cancel = BindingEnvelope::new_stream_cancel("corr-c".to_string(), None);
-        tracker.observe_outbound(
-            &tx,
-            &sender_kp.agent_id(),
-            &encode_envelope(&cancel).expect("enc"),
-        );
+        tracker
+            .observe_outbound(
+                &sender_kp.agent_id(),
+                &encode_envelope(&cancel).expect("enc"),
+            )
+            .confirm(&tx);
         let after_cancel = BindingEnvelope::new_stream_event(
             "corr-c".to_string(),
             Some("task-2".to_string()),
@@ -464,7 +614,9 @@ mod tests {
         let peer_kp = AgentKeypair::generate().expect("peer");
         let (tx, mut rx) = broadcast::channel(4);
         let tracker = A2aEventTracker::new();
-        tracker.observe_outbound(&tx, &peer_kp.agent_id(), &stream_request("c1"));
+        tracker
+            .observe_outbound(&peer_kp.agent_id(), &stream_request("c1"))
+            .confirm(&tx);
         assert!(tracker.touch_expected_stream(&peer_kp.agent_id(), "c1"));
 
         let refusal = BindingEnvelope::new(
@@ -492,12 +644,16 @@ mod tests {
         let (tx, mut rx) = broadcast::channel(4);
         let tracker = A2aEventTracker::new();
         for i in 0..MAX_EXPECTED_STREAMS {
-            tracker.observe_outbound(&tx, &peer, &stream_request(&format!("c{i}")));
+            tracker
+                .observe_outbound(&peer, &stream_request(&format!("c{i}")))
+                .confirm(&tx);
         }
         assert!(tracker.touch_expected_stream(&peer, "c0"));
         assert!(rx.try_recv().is_err());
 
-        tracker.observe_outbound(&tx, &peer, &stream_request("extra"));
+        tracker
+            .observe_outbound(&peer, &stream_request("extra"))
+            .confirm(&tx);
         let ended = rx.try_recv().expect("eviction event");
         assert_eq!(ended.event_type, A2A_STREAM_END_EVENT);
         assert_eq!(ended.data["corr_id"], "c1");
@@ -505,5 +661,127 @@ mod tests {
         assert!(tracker.touch_expected_stream(&peer, "c0"));
         assert!(!tracker.touch_expected_stream(&peer, "c1"));
         assert!(tracker.touch_expected_stream(&peer, "extra"));
+    }
+
+    #[test]
+    fn stream_tracking_follows_the_send_outcome() {
+        let peer = AgentKeypair::generate().expect("peer").agent_id();
+        let (tx, mut rx) = broadcast::channel(4);
+        let tracker = A2aEventTracker::new();
+        let tracked = |corr_id: &str| {
+            let map = tracker.expected_streams.lock().expect("lock");
+            map.contains_key(&(peer, corr_id.to_string()))
+        };
+
+        drop(tracker.observe_outbound(&peer, &stream_request("failed")));
+        assert!(!tracked("failed"));
+
+        let answered = tracker.observe_outbound(&peer, &stream_request("answered"));
+        assert!(tracker.touch_expected_stream(&peer, "answered"));
+        drop(answered);
+        assert!(tracked("answered"), "the peer is already streaming");
+
+        let ended = tracker.observe_outbound(&peer, &stream_request("ended"));
+        assert!(tracker.finish_expected_stream(&peer, "ended"));
+        ended.confirm(&tx);
+        assert!(!tracked("ended"));
+
+        let cancel = BindingEnvelope::new_stream_cancel("answered".to_string(), None);
+        let cancel = encode_envelope(&cancel).expect("encode");
+        drop(tracker.observe_outbound(&peer, &cancel));
+        assert!(tracked("answered"));
+        tracker.observe_outbound(&peer, &cancel).confirm(&tx);
+        assert!(!tracked("answered"));
+
+        for i in 0..MAX_EXPECTED_STREAMS {
+            tracker
+                .observe_outbound(&peer, &stream_request(&format!("c{i}")))
+                .confirm(&tx);
+        }
+        drop(tracker.observe_outbound(&peer, &stream_request("over-capacity")));
+        assert!(tracked("c0"), "a failed send must not end a live stream");
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// Deliver a signed push from `sender` through the inbound DM path.
+    pub(in crate::server) fn push_from(
+        broadcast_tx: &broadcast::Sender<SseEvent>,
+        tracker: &A2aEventTracker,
+        sender: &AgentKeypair,
+        task_id: &str,
+        seq: u64,
+    ) {
+        let signed = sign_push_payload(
+            sender,
+            &PushNotification {
+                task_id,
+                epoch: 1,
+                seq,
+                event: &json!({"status": {"state": "completed"}}),
+            },
+            None,
+            current_unix_secs(),
+        )
+        .expect("sign");
+        let envelope = BindingEnvelope::new_push(
+            format!("push-{task_id}-{seq}"),
+            task_id.to_string(),
+            seq,
+            &signed,
+        )
+        .expect("push envelope");
+        assert!(handle_inbound_a2a_dm(
+            broadcast_tx,
+            tracker,
+            &dm_from(sender, encode_envelope(&envelope).expect("encode"), true)
+        ));
+    }
+
+    #[test]
+    fn push_cursor_offers_each_push_once_across_attach_and_lag() {
+        let peer = AgentKeypair::generate().expect("peer");
+        let (tx, _) = broadcast::channel(2);
+        let tracker = A2aEventTracker::new();
+        let seqs = |events: &[SseEvent]| -> Vec<(String, u64)> {
+            events
+                .iter()
+                .map(|e| {
+                    let task = e.data["task_id"].as_str().expect("task").to_string();
+                    (task, e.data["seq"].as_u64().expect("seq"))
+                })
+                .collect()
+        };
+
+        push_from(&tx, &tracker, &peer, "a", 0);
+        push_from(&tx, &tracker, &peer, "a", 1);
+        let mut rx = tx.subscribe();
+        push_from(&tx, &tracker, &peer, "b", 0);
+
+        let mut cursor = A2aPushCursor::default();
+        let attached = cursor.take_missed(&tracker);
+        assert_eq!(
+            seqs(&attached),
+            [("a".to_string(), 1), ("b".to_string(), 0)]
+        );
+        assert!(!cursor.admit_live(&rx.try_recv().expect("live b")));
+        push_from(&tx, &tracker, &peer, "b", 1);
+        assert!(cursor.admit_live(&rx.try_recv().expect("live b1")));
+
+        for task in ["c", "d", "e"] {
+            push_from(&tx, &tracker, &peer, task, 0);
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(1))
+        ));
+        let missed = cursor.take_missed(&tracker);
+        assert_eq!(
+            seqs(&missed),
+            ["c", "d", "e"].map(|task| (task.to_string(), 0))
+        );
+        assert!(!cursor.admit_live(&rx.try_recv().expect("live d")));
+        assert!(!cursor.admit_live(&rx.try_recv().expect("live e")));
+        assert!(cursor.take_missed(&tracker).is_empty());
+        assert!(cursor.replayed.is_empty());
     }
 }

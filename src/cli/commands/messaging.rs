@@ -87,9 +87,12 @@ pub(crate) fn format_events_sse_frame(
         Some("resync") => {
             let stream =
                 format_untrusted_cli_token(payload["stream"].as_str().unwrap_or("unknown"));
-            Some(format!(
-                "[resync] stream={stream}: missed events; re-read pending requests"
-            ))
+            let action = if payload["stream"] == "a2a" {
+                "resubscribe open A2A streams"
+            } else {
+                "re-read pending requests"
+            };
+            Some(format!("[resync] stream={stream}: missed events; {action}"))
         }
         _ => None,
     }

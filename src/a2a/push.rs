@@ -10,9 +10,11 @@ use ant_quic::crypto::raw_public_keys::pqc::{
 };
 use ant_quic::MlDsaPublicKey;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -32,6 +34,13 @@ const MAX_PUSH_REPLAY_ENTRIES_PER_SENDER: usize = 512;
 /// Maximum tasks tracked across all senders in [`PushReplayGuard`].
 const MAX_PUSH_REPLAY_ENTRIES: usize = 8192;
 
+/// Maximum tasks held in [`RetainedPushes`].
+const MAX_RETAINED_PUSHES: usize = 512;
+
+/// Maximum total payload bytes held in [`RetainedPushes`]. Above
+/// [`crate::direct::MAX_DIRECT_PAYLOAD_SIZE`], so one push always fits.
+const MAX_RETAINED_PUSH_BYTES: usize = 32 * 1024 * 1024;
+
 /// Receive ACK wait applied to DM pushes when the send config sets none.
 const PUSH_RAW_QUIC_ACK_TIMEOUT: Duration = Duration::from_secs(4);
 
@@ -47,6 +56,10 @@ pub struct PushAuthenticationInfo {
 }
 
 impl PushAuthenticationInfo {
+    fn has_scheme(&self, scheme: &str) -> bool {
+        self.schemes.iter().any(|s| s.eq_ignore_ascii_case(scheme))
+    }
+
     /// Return a copy with secret credentials stripped.
     #[must_use]
     pub fn redacted(&self) -> Self {
@@ -163,6 +176,9 @@ pub enum PushConfigError {
     /// `x0x://agent/...` target does not match the task's authenticated owner.
     #[error("push notification agent target must match the task owner")]
     UnauthorizedTarget,
+    /// The named field cannot be sent as an HTTP header value.
+    #[error("push notification {0} is not a valid HTTP header value")]
+    InvalidHeaderValue(&'static str),
     /// Signing or signature verification failed.
     #[error("push notification signature error: {0}")]
     SignFailed(String),
@@ -380,6 +396,28 @@ fn parse_x0x_agent_target(url: &str) -> Result<AgentId, PushConfigError> {
         .ok_or_else(|| PushConfigError::InvalidUrl("agent card contained invalid agent_id".into()))
 }
 
+/// Credentials used only as an HMAC key never become a header, so any bytes are
+/// allowed there.
+fn validate_webhook_headers(cfg: &PushNotificationConfig) -> Result<(), PushConfigError> {
+    let is_header_value = |value: &str| HeaderValue::from_str(value).is_ok();
+    if cfg.token.as_deref().is_some_and(|t| !is_header_value(t)) {
+        return Err(PushConfigError::InvalidHeaderValue("token"));
+    }
+    if let Some(auth) = &cfg.authentication {
+        if auth.has_scheme("bearer")
+            && auth
+                .credentials
+                .as_deref()
+                .is_some_and(|c| !is_header_value(c))
+        {
+            return Err(PushConfigError::InvalidHeaderValue(
+                "authentication.credentials",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validate a push notification configuration for a task owned by `owner`.
 ///
 /// Security invariants:
@@ -439,6 +477,7 @@ pub fn validate_push_config(
             check_ip_allowed(ip, policy.allow_insecure_loopback)?;
         }
 
+        validate_webhook_headers(cfg)?;
         PushTarget::Webhook(url)
     };
 
@@ -677,7 +716,10 @@ fn remove_oldest_replay_entry(tasks: &mut HashMap<String, PushReplayEntry>) {
 /// Bounded replay guard requiring `(epoch, seq)` to increase per
 /// `(sender, task_id)`.
 ///
-/// Capacity pressure from one sender evicts only that sender's entries.
+/// An unexpired entry is evicted only by a new task from the same sender, when
+/// that sender is at its own cap or the guard is full. No sender can evict
+/// another sender's unexpired entry. When the guard is full, a push from a
+/// sender with no entries is refused until entries expire.
 pub(crate) struct PushReplayGuard {
     senders: Mutex<HashMap<AgentId, HashMap<String, PushReplayEntry>>>,
 }
@@ -689,13 +731,16 @@ impl PushReplayGuard {
         }
     }
 
-    /// Record a payload that already passed [`verify_push_payload_fresh`].
-    /// Returns `false` for a replay.
+    /// Pass a payload that already passed [`verify_push_payload_fresh`] to
+    /// `hand_off`, and record it only if `hand_off` accepts it.
+    ///
+    /// Returns `false` for a replay, a full guard, or a refused hand-off.
     pub(crate) fn check_and_record(
         &self,
         sender: AgentId,
         payload: &SignedPushPayload,
         now_unix_secs: u64,
+        hand_off: impl FnOnce() -> bool,
     ) -> bool {
         let Ok(mut senders) = self.senders.lock() else {
             return false;
@@ -708,7 +753,7 @@ impl PushReplayGuard {
             // A refused duplicate still extends the entry, or its later
             // timestamp would outlive the entry and be accepted once more.
             entry.latest_timestamp = entry.latest_timestamp.max(payload.timestamp);
-            if position <= entry.position {
+            if position <= entry.position || !hand_off() {
                 return false;
             }
             entry.position = position;
@@ -723,15 +768,21 @@ impl PushReplayGuard {
                 !tasks.is_empty()
             });
         }
-        if let Some(own) = senders.get_mut(&sender) {
-            if own.len() >= MAX_PUSH_REPLAY_ENTRIES_PER_SENDER {
-                remove_oldest_replay_entry(own);
-            }
+        let full = senders.values().map(HashMap::len).sum::<usize>() >= MAX_PUSH_REPLAY_ENTRIES;
+        let own_len = senders.get(&sender).map_or(0, HashMap::len);
+        if full && own_len == 0 {
+            tracing::warn!(
+                sender = %hex::encode(sender.0),
+                "A2A push replay guard is full; refusing a push from a new sender"
+            );
+            return false;
         }
-        if senders.values().map(HashMap::len).sum::<usize>() >= MAX_PUSH_REPLAY_ENTRIES {
-            match senders.values_mut().max_by_key(|tasks| tasks.len()) {
-                Some(heaviest) if heaviest.len() > 1 => remove_oldest_replay_entry(heaviest),
-                _ => return false,
+        if !hand_off() {
+            return false;
+        }
+        if full || own_len >= MAX_PUSH_REPLAY_ENTRIES_PER_SENDER {
+            if let Some(own) = senders.get_mut(&sender) {
+                remove_oldest_replay_entry(own);
             }
         }
         senders.entry(sender).or_default().insert(
@@ -742,6 +793,125 @@ impl PushReplayGuard {
             },
         );
         true
+    }
+}
+
+struct RetainedPush<T> {
+    id: u64,
+    position: (u64, u64),
+    bytes: usize,
+    value: T,
+}
+
+struct RetainedPushMap<T> {
+    last_id: u64,
+    senders: HashMap<AgentId, HashMap<String, RetainedPush<T>>>,
+}
+
+impl<T> RetainedPushMap<T> {
+    /// Drop the oldest entries of the heaviest sender until within bounds. The
+    /// entry `newest` is never dropped.
+    fn enforce_bounds(&mut self, newest: u64) {
+        loop {
+            let entries = || self.senders.values().flat_map(HashMap::values);
+            let over_bytes = entries().map(|e| e.bytes).sum::<usize>() > MAX_RETAINED_PUSH_BYTES;
+            if !over_bytes && entries().count() <= MAX_RETAINED_PUSHES {
+                return;
+            }
+            let victim = self
+                .senders
+                .iter()
+                .filter_map(|(sender, tasks)| {
+                    let (task_id, oldest) = tasks
+                        .iter()
+                        .filter(|(_, e)| e.id != newest)
+                        .min_by_key(|(_, e)| e.id)?;
+                    let weight = if over_bytes {
+                        tasks.values().map(|e| e.bytes).sum()
+                    } else {
+                        tasks.len()
+                    };
+                    Some(((weight, Reverse(oldest.id)), *sender, task_id.clone()))
+                })
+                .max_by_key(|(rank, _, _)| *rank);
+            let Some((_, sender, task_id)) = victim else {
+                return;
+            };
+            tracing::debug!(%task_id, "A2A push retention full; dropping an older push");
+            if let Some(tasks) = self.senders.get_mut(&sender) {
+                tasks.remove(&task_id);
+                if tasks.is_empty() {
+                    self.senders.remove(&sender);
+                }
+            }
+        }
+    }
+}
+
+/// Bounded store of the last verified push per `(sender, task_id)`.
+///
+/// The sender's retry ends at the transport ACK, so a push that no local
+/// consumer was attached for exists only here.
+pub(crate) struct RetainedPushes<T>(Mutex<RetainedPushMap<T>>);
+
+impl<T: Clone> RetainedPushes<T> {
+    pub(crate) fn new() -> Self {
+        Self(Mutex::new(RetainedPushMap {
+            last_id: 0,
+            senders: HashMap::new(),
+        }))
+    }
+
+    /// Retain the value `build` makes from the new entry's id, and return it.
+    ///
+    /// Ids increase with each call. Returns `None` when a push at the same or a
+    /// later `(epoch, seq)` is already held for this task.
+    pub(crate) fn retain(
+        &self,
+        sender: AgentId,
+        payload: &SignedPushPayload,
+        bytes: usize,
+        build: impl FnOnce(u64) -> T,
+    ) -> Option<T> {
+        let mut map = self.0.lock().ok()?;
+        let position = (payload.epoch, payload.seq);
+        if map
+            .senders
+            .get(&sender)
+            .and_then(|tasks| tasks.get(&payload.task_id))
+            .is_some_and(|held| position <= held.position)
+        {
+            return None;
+        }
+        map.last_id += 1;
+        let id = map.last_id;
+        let value = build(id);
+        map.senders.entry(sender).or_default().insert(
+            payload.task_id.clone(),
+            RetainedPush {
+                id,
+                position,
+                bytes,
+                value: value.clone(),
+            },
+        );
+        map.enforce_bounds(id);
+        Some(value)
+    }
+
+    /// Held pushes with their ids, oldest first.
+    pub(crate) fn snapshot(&self) -> Vec<(u64, T)> {
+        let Ok(map) = self.0.lock() else {
+            return Vec::new();
+        };
+        let mut held: Vec<(u64, T)> = map
+            .senders
+            .values()
+            .flat_map(HashMap::values)
+            .map(|entry| (entry.id, entry.value.clone()))
+            .collect();
+        held.sort_by_key(|(id, _)| *id);
+        held
     }
 }
 
@@ -781,6 +951,13 @@ pub(crate) fn current_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub(crate) fn current_unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
 }
 
@@ -850,14 +1027,8 @@ pub async fn deliver_push_notification(
             }
             if let Some(auth) = &config.raw.authentication {
                 if let Some(cred) = &auth.credentials {
-                    let has_bearer = auth
-                        .schemes
-                        .iter()
-                        .any(|s| s.eq_ignore_ascii_case("bearer"));
-                    let has_hmac = auth
-                        .schemes
-                        .iter()
-                        .any(|s| s.eq_ignore_ascii_case("hmac-sha256"));
+                    let has_bearer = auth.has_scheme("bearer");
+                    let has_hmac = auth.has_scheme("hmac-sha256");
                     if has_bearer {
                         req = req.header("Authorization", format!("Bearer {cred}"));
                     }
@@ -878,7 +1049,9 @@ pub async fn deliver_push_notification(
                 return Ok(());
             }
             let reason = format!("webhook responded with HTTP {status}");
-            let transient = !status.is_client_error() || matches!(status.as_u16(), 408 | 425 | 429);
+            // Redirects are never followed, so a 3xx cannot succeed on retry.
+            let permanent = status.is_client_error() || status.is_redirection();
+            let transient = !permanent || matches!(status.as_u16(), 408 | 425 | 429);
             Err(if transient {
                 PushConfigError::DeliveryFailed(reason)
             } else {
@@ -1107,7 +1280,7 @@ mod tests {
         let now = 1_700_000_000;
         let guard = PushReplayGuard::new();
         let check = |task: &str, epoch, seq| {
-            guard.check_and_record(sender, &unsigned(task, epoch, seq, now), now)
+            guard.check_and_record(sender, &unsigned(task, epoch, seq, now), now, || true)
         };
         assert!(check("t1", 1, 0));
         assert!(check("t1", 1, 1));
@@ -1124,20 +1297,20 @@ mod tests {
         let skew = DEFAULT_PUSH_MAX_CLOCK_SKEW_SECS;
         let t0 = 1_700_000_000;
         let guard = PushReplayGuard::new();
-        assert!(guard.check_and_record(sender, &unsigned("t", 1, 0, t0), t0));
+        assert!(guard.check_and_record(sender, &unsigned("t", 1, 0, t0), t0, || true));
         let resent = unsigned("t", 1, 0, t0 + skew);
-        assert!(!guard.check_and_record(sender, &resent, t0 + skew));
+        assert!(!guard.check_and_record(sender, &resent, t0 + skew, || true));
 
         let last_fresh = t0 + 2 * skew;
         for i in 1..MAX_PUSH_REPLAY_ENTRIES_PER_SENDER {
             let filler = unsigned(&format!("f{i}"), 1, 0, last_fresh);
-            assert!(guard.check_and_record(sender, &filler, last_fresh));
+            assert!(guard.check_and_record(sender, &filler, last_fresh, || true));
         }
-        assert!(!guard.check_and_record(sender, &resent, last_fresh));
+        assert!(!guard.check_and_record(sender, &resent, last_fresh, || true));
 
         let expired_at = t0 + 3 * skew + 1;
         let newcomer = unsigned("new", 1, 0, expired_at);
-        assert!(guard.check_and_record(sender, &newcomer, expired_at));
+        assert!(guard.check_and_record(sender, &newcomer, expired_at, || true));
         let senders = guard.senders.lock().expect("lock");
         assert!(!senders[&sender].contains_key("t"), "expired entry pruned");
         assert!(senders[&sender].contains_key("f1"), "live entry kept");
@@ -1149,16 +1322,92 @@ mod tests {
         let guard = PushReplayGuard::new();
         let victim = AgentId([1; 32]);
         let captured = unsigned("victim-task", 1, 0, now - 1);
-        assert!(guard.check_and_record(victim, &captured, now));
+        assert!(guard.check_and_record(victim, &captured, now, || true));
 
         let flooder = AgentId([2; 32]);
         for i in 0..(MAX_PUSH_REPLAY_ENTRIES + 10) {
             let push = unsigned(&format!("t{i}"), 1, 0, now);
-            assert!(guard.check_and_record(flooder, &push, now));
+            assert!(guard.check_and_record(flooder, &push, now, || true));
         }
-        assert!(!guard.check_and_record(victim, &captured, now));
+        assert!(!guard.check_and_record(victim, &captured, now, || true));
         let senders = guard.senders.lock().expect("lock");
         assert_eq!(senders[&flooder].len(), MAX_PUSH_REPLAY_ENTRIES_PER_SENDER);
+    }
+
+    #[test]
+    fn full_replay_guard_refuses_new_senders_instead_of_evicting_others() {
+        let now = 1_700_000_000;
+        let guard = PushReplayGuard::new();
+        let accept = |sender: u8, push: &SignedPushPayload, now| {
+            guard.check_and_record(AgentId([sender; 32]), push, now, || true)
+        };
+        let senders = u8::try_from(MAX_PUSH_REPLAY_ENTRIES / MAX_PUSH_REPLAY_ENTRIES_PER_SENDER)
+            .expect("sender count");
+        let captured: Vec<SignedPushPayload> = (0..MAX_PUSH_REPLAY_ENTRIES_PER_SENDER)
+            .map(|i| unsigned(&format!("t{i}"), 1, 0, now))
+            .collect();
+        for sender in 0..senders {
+            assert!(captured.iter().all(|push| accept(sender, push, now)));
+        }
+
+        for newcomer in senders..=u8::MAX {
+            assert!(!accept(newcomer, &unsigned("new", 1, 0, now), now));
+        }
+        let own_new = unsigned("own-new", 1, 0, now + 1);
+        assert!(accept(0, &own_new, now), "a known sender evicts its own");
+
+        for sender in 1..senders {
+            assert!(!captured.iter().any(|push| accept(sender, push, now)));
+        }
+
+        let expired_at = now + 2 * DEFAULT_PUSH_MAX_CLOCK_SKEW_SECS + 2;
+        assert!(accept(
+            senders,
+            &unsigned("new", 1, 0, expired_at),
+            expired_at
+        ));
+    }
+
+    #[test]
+    fn refused_hand_off_is_not_recorded_as_seen() {
+        let sender = AgentId([1; 32]);
+        let now = 1_700_000_000;
+        let guard = PushReplayGuard::new();
+        for push in [unsigned("t", 1, 0, now), unsigned("t", 1, 1, now)] {
+            assert!(!guard.check_and_record(sender, &push, now, || false));
+            assert!(guard.check_and_record(sender, &push, now, || true));
+            assert!(!guard.check_and_record(sender, &push, now, || true));
+        }
+    }
+
+    #[test]
+    fn retained_pushes_keep_the_latest_per_task_within_bounds() {
+        let store = RetainedPushes::new();
+        let retain = |sender: u8, task: &str, seq, bytes| {
+            let push = unsigned(task, 1, seq, 0);
+            store.retain(AgentId([sender; 32]), &push, bytes, |_| {
+                (sender, task.to_string(), seq)
+            })
+        };
+        assert!(retain(1, "quiet", 0, 10).is_some());
+        assert!(retain(1, "quiet", 2, 10).is_some());
+        assert!(
+            retain(1, "quiet", 1, 10).is_none(),
+            "older than the held one"
+        );
+
+        for i in 0..(MAX_RETAINED_PUSHES + 5) {
+            assert!(retain(2, &format!("t{i}"), 0, 10).is_some());
+        }
+        let held = store.snapshot();
+        assert_eq!(held.len(), MAX_RETAINED_PUSHES);
+        assert_eq!(held[0].1, (1, "quiet".to_string(), 2));
+        assert_eq!(held[1].1 .1, "t6");
+        assert!(held.windows(2).all(|pair| pair[0].0 < pair[1].0));
+
+        assert!(retain(2, "huge", 0, MAX_RETAINED_PUSH_BYTES - 10).is_some());
+        let held: Vec<_> = store.snapshot().into_iter().map(|(_, v)| v.1).collect();
+        assert_eq!(held, ["quiet", "huge"]);
     }
 
     #[test]
@@ -1254,6 +1503,82 @@ mod tests {
         let mut tampered_token = round_trip;
         tampered_token.token = Some("other-tok".to_string());
         assert!(verify_push_payload(&tampered_token, None).is_err());
+    }
+
+    #[test]
+    fn signature_survives_json_round_trips_of_floats() {
+        let server_kp = test_kp();
+        let mut floats = vec![
+            0.0,
+            -0.0,
+            0.1 + 0.2,
+            1.0 / 3.0,
+            1e23,
+            122.416_294_033_786_58,
+            f64::EPSILON,
+            f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            f64::from_bits(0x000f_ffff_ffff_ffff),
+            f64::MAX,
+            f64::MIN,
+        ];
+        let mut bits: u64 = 0x9e37_79b9_7f4a_7c15;
+        while floats.len() < 20_000 {
+            bits ^= bits << 13;
+            bits ^= bits >> 7;
+            bits ^= bits << 17;
+            for candidate in [
+                f64::from_bits(bits),
+                (bits >> 11) as f64 / (1u64 << 53) as f64,
+            ] {
+                if candidate.is_finite() {
+                    floats.push(candidate);
+                }
+            }
+        }
+        let event = json!({"kind": "artifact-update", "values": floats});
+        let signed = sign_push_payload(&server_kp, &note("t", 1, 0, &event), None, 1_700_000_000)
+            .expect("sign");
+        let envelope = BindingEnvelope::new_push("c".to_string(), "t".to_string(), 0, &signed)
+            .expect("envelope");
+        let received =
+            crate::a2a::binding::decode_envelope(&encode_envelope(&envelope).expect("encode"))
+                .expect("decode");
+        let received: SignedPushPayload =
+            serde_json::from_value(received.jsonrpc).expect("payload");
+        assert!(verify_push_payload(&received, Some(&server_kp.agent_id())).is_ok());
+        assert_eq!(received.event, event);
+    }
+
+    #[test]
+    fn webhook_header_values_are_validated_at_config_time() {
+        let owner = test_kp().agent_id();
+        let check = |url: &str, token: &str, scheme: &str, credentials: &str| {
+            let cfg = PushNotificationConfig {
+                url: url.to_string(),
+                token: Some(token.to_string()),
+                authentication: Some(PushAuthenticationInfo {
+                    schemes: vec![scheme.to_string()],
+                    credentials: Some(credentials.to_string()),
+                }),
+            };
+            validate_push_config(&owner, &cfg, &PushPolicy::default()).map(|_| ())
+        };
+        let hook = "https://example.com/hook";
+        assert_eq!(check(hook, "tok", "Bearer", "cred"), Ok(()));
+        assert_eq!(
+            check(hook, "tok\n", "Bearer", "cred"),
+            Err(PushConfigError::InvalidHeaderValue("token"))
+        );
+        assert_eq!(
+            check(hook, "tok", "bearer", "cr\r\ned"),
+            Err(PushConfigError::InvalidHeaderValue(
+                "authentication.credentials"
+            ))
+        );
+        assert_eq!(check(hook, "tok", "HMAC-SHA256", "cr\ned"), Ok(()));
+        let agent_url = format!("x0x://agent/{}", hex::encode(owner.0));
+        assert_eq!(check(&agent_url, "tok\n", "Bearer", "cred"), Ok(()));
     }
 
     #[tokio::test]

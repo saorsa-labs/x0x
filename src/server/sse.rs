@@ -59,6 +59,7 @@ pub(super) struct SseEvent {
 pub(super) struct EventsParams {
     /// Replay up to N pending DM requests and pending group join requests
     /// before emitting a `live` marker and switching to the live stream.
+    /// Retained A2A pushes are always replayed; N also limits those.
     #[serde(default)]
     backfill: Option<usize>,
 }
@@ -184,6 +185,9 @@ pub(super) async fn events_sse(
         }
     }
 
+    let mut a2a_pushes = super::a2a_events::A2aPushCursor::default();
+    let retained_a2a_pushes = a2a_pushes.catch_up(&state, params.backfill).await;
+
     let stream = async_stream::stream! {
         let mut seen_dm_request_ids: std::collections::HashSet<String> =
             std::collections::HashSet::new();
@@ -209,6 +213,10 @@ pub(super) async fn events_sse(
             let data = serde_json::to_string(&event).unwrap_or_default();
             yield Ok(Event::default().event(GROUP_JOIN_REQUEST_EVENT).data(data));
         }
+        for event in retained_a2a_pushes {
+            let data = serde_json::to_string(&event).unwrap_or_default();
+            yield Ok(Event::default().event(event.event_type).data(data));
+        }
         if emit_marker {
             let live_event = SseEvent {
                 event_type: "live".to_string(),
@@ -227,6 +235,9 @@ pub(super) async fn events_sse(
                 result = rx.recv() => {
                     match result {
                         Ok(event) => {
+                            if !a2a_pushes.admit_live(&event) {
+                                continue;
+                            }
                             if event.event_type == GROUP_JOIN_REQUEST_EVENT {
                                 let gid = event.data.get("group_id").and_then(|v| v.as_str()).unwrap_or("");
                                 let rid = event.data.get("request_id").and_then(|v| v.as_str()).unwrap_or("");
@@ -250,6 +261,11 @@ pub(super) async fn events_sse(
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                             tracing::warn!(skipped, "[6/6 x0xd] SSE client lagged behind broadcast stream");
                             yield Ok(resync_sse_event(GROUP_JOIN_REQUEST_EVENT));
+                            yield Ok(resync_sse_event(super::a2a_events::A2A_RESYNC_STREAM));
+                            for event in a2a_pushes.catch_up(&state, None).await {
+                                let data = serde_json::to_string(&event).unwrap_or_default();
+                                yield Ok(Event::default().event(event.event_type).data(data));
+                            }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
@@ -1391,6 +1407,81 @@ pub(super) mod tests {
                     && direct_text.contains("\"stream\":\"direct.request\""),
                 "{direct_text}"
             );
+        });
+    }
+
+    async fn open_events(
+        state: &Arc<AppState>,
+        params: EventsParams,
+    ) -> axum::body::BodyDataStream {
+        axum::response::IntoResponse::into_response(
+            events_sse(
+                State(Arc::clone(state)),
+                Some(axum::extract::Extension(
+                    crate::server::rider_auth::ActorContext::Owner { durable: true },
+                )),
+                axum::extract::Query(params),
+            )
+            .await,
+        )
+        .into_body()
+        .into_data_stream()
+    }
+
+    #[test]
+    fn a2a_push_without_a_subscriber_reaches_clients_that_attach_later() {
+        run_with_large_stack(async {
+            let (state, _dir) = isolated_test_state().await;
+            let peer = crate::identity::AgentKeypair::generate().expect("peer");
+            let push = |task: &str| {
+                crate::server::a2a_events::tests::push_from(
+                    &state.broadcast_tx,
+                    &state.a2a_tracker,
+                    &peer,
+                    task,
+                    0,
+                );
+            };
+            push("detached-1");
+            push("detached-2");
+
+            let mut plain = open_events(&state, EventsParams::default()).await;
+            let text = read_sse_until(&mut plain, "detached-2").await;
+            assert!(text.contains("event: a2a.push"), "{text}");
+            assert!(text.contains("detached-1"), "{text}");
+
+            let limited = EventsParams { backfill: Some(1) };
+            let mut limited = open_events(&state, limited).await;
+            let text = read_sse_until(&mut limited, "event: live").await;
+            assert!(text.contains("detached-2"), "{text}");
+            assert!(!text.contains("detached-1"), "{text}");
+        });
+    }
+
+    #[test]
+    fn a2a_push_lost_to_broadcast_lag_is_replayed_after_resync() {
+        run_with_large_stack(async {
+            let (state, _dir) = isolated_test_state().await;
+            let peer = crate::identity::AgentKeypair::generate().expect("peer");
+            let mut events = open_events(&state, EventsParams::default()).await;
+
+            crate::server::a2a_events::tests::push_from(
+                &state.broadcast_tx,
+                &state.a2a_tracker,
+                &peer,
+                "lagged-task",
+                0,
+            );
+            for i in 0..270u16 {
+                let _ = state.broadcast_tx.send(SseEvent {
+                    event_type: "test.noise".to_string(),
+                    data: serde_json::json!({ "seq": i }),
+                });
+            }
+
+            let text = read_sse_until(&mut events, "lagged-task").await;
+            let resync = text.find("\"stream\":\"a2a\"").expect("a2a resync");
+            assert!(resync < text.find("lagged-task").expect("push"), "{text}");
         });
     }
 

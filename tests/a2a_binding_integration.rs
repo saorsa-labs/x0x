@@ -859,6 +859,11 @@ async fn push_notification_delivers_verified_dm_push_to_owner(
             other => panic!("expected verified A2aLocalEvent::Push, got {other:?}"),
         }
     };
+    assert_eq!(
+        pair.alice_session.retained_pushes(),
+        std::slice::from_ref(&push_event),
+        "a subscriber that attaches now must still find the push"
+    );
     match push_event {
         A2aLocalEvent::Push {
             peer,
@@ -866,6 +871,7 @@ async fn push_notification_delivers_verified_dm_push_to_owner(
             seq,
             event,
             token,
+            ..
         } => {
             assert_eq!(peer, pair.bob_id);
             assert_eq!(task_id, "task-push-1");

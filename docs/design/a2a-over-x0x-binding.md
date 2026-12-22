@@ -157,7 +157,8 @@ Supported targets in `src/a2a/push.rs`:
   `PushPolicy::allow_insecure_loopback = true`, default `false`). Uses a
   no-proxy, no-redirect `reqwest::Client` (one per session) with
   DNS-time SSRF validation so proxy environment variables cannot bypass the
-  resolver. Attaches `X-X0x-Agent-Id`, `X-X0x-Agent-Public-Key`,
+  resolver. A `token` or bearer credential that is not a valid HTTP header value
+  is refused with `-32602`. Attaches `X-X0x-Agent-Id`, `X-X0x-Agent-Public-Key`,
   `X-X0x-Timestamp`, `X-X0x-Signature` (ML-DSA-65), optional
   `X-A2A-Notification-Token`, and optional `Authorization: Bearer` /
   `X-A2A-Hmac-Signature`.
@@ -172,8 +173,36 @@ sender's ML-DSA-65 public key and `AgentId` binding. Receivers also enforce a
 freshness clock-skew window (`DEFAULT_PUSH_MAX_CLOCK_SKEW_SECS`, 300 s) and a
 replay guard (`PushReplayGuard`): `(epoch, seq)` must increase per
 `(sender, task_id)`. `epoch` identifies one incarnation of the task stream, so a
-server may reuse a task id. Guard entries expire after twice the skew window,
-and one sender can evict only its own entries.
+server may reuse a task id. Guard entries expire after twice the skew window.
+The guard holds 512 tasks per sender and 8,192 in total:
+
+- An unexpired entry is evicted only by a new task from the same sender, when
+  that sender is at its cap or the guard is full. That sender's oldest push can
+  then be replayed until its timestamp leaves the skew window. No sender can
+  evict another sender's unexpired entry.
+- When the guard is full, a push from a sender with no entries is refused, with
+  a warning, until entries expire (at most 15 minutes after the last push that
+  filled it). 16 trusted senders at their cap can cause this.
+
+The signed JSON is serialised again by the receiver, so both ends must parse and
+print numbers the same way. x0x enables `float_roundtrip` in `serde_json` for
+this. A webhook that verifies `X-X0x-Signature` in another language must keep
+the number text of the body and sort object keys.
+
+Local hand-off: the sender stops retrying at the transport ACK, so a receiver
+keeps the last verified push of each `(sender, task_id)` in memory (512 tasks,
+32 MiB; when full, the sender that uses the most loses its oldest). A push enters
+the replay guard only after it is kept.
+
+- `GET /events`, `/ws` and `/ws/direct` replay the kept pushes to each client
+  that attaches, and again after a `resync` with `stream: "a2a"` when a client
+  lagged behind the broadcast.
+- An embedded session calls `BindingSession::retained_pushes` after
+  `subscribe_events` and after `RecvError::Lagged`.
+- Only the last push of a task is kept. A client that sees a gap in `seq` calls
+  `tasks/resubscribe`. A client that reconnects gets the same push again and
+  dedupes on `(sender, task_id, epoch, seq)`. A receiver restart loses the kept
+  pushes.
 
 A receiver does not know which peers it configured. Any verified, trusted peer
 can send a push for any `task_id`, so a client **must** set a `token` and check
@@ -187,8 +216,9 @@ Delivery contract:
 - A failed attempt is retried with exponential backoff (1 s to 300 s) and signed
   again, so a client that was offline longer than the freshness window still
   accepts it. A new connection from the owner, or any binding message from it,
-  wakes the worker at once. The client never polls. HTTP 4xx (except 408, 425
-  and 429) and a recipient rejection are permanent and are not retried.
+  wakes the worker at once. The client never polls. HTTP 3xx (redirects are not
+  followed), HTTP 4xx (except 408, 425 and 429) and a recipient rejection are
+  permanent and are not retried.
 - Limits (`PushPolicy`): a notification is dropped with a warning after
   `retry_deadline` (24 h). At most `max_pending_per_task` (64) wait per task; the
   oldest is dropped first, so the terminal notification is kept. A client that
@@ -235,7 +265,9 @@ tracks outbound `stream: true` requests and bridges only matching verified
 inbound stream frames (and fresh, non-replayed verified pushes) to local SSE
 (`GET /events`) and WebSocket (`GET /ws`) clients with no polling loops. The
 bridge forwards raw stream frames in arrival order: it does not reorder, dedupe
-or report gaps, so a REST/WebSocket consumer must sequence by `seq`.
+or report gaps, so a REST/WebSocket consumer must sequence by `seq`. After a
+`resync` with `stream: "a2a"`, stream frames may be missing: use
+`tasks/resubscribe`.
 
 `x0xd` runs no `BindingSession`, so the Agent Card it serves at
 `GET /.well-known/agent-card.json` advertises `capabilities.streaming: false`

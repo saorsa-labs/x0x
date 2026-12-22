@@ -2091,14 +2091,15 @@ Each gossip message arrives as an envelope with the fields nested under
 - `event: direct.request` — `{"type":"direct.request","data":{...}}` carrying a `DmRequestSummary` whenever a pending DM request is stored in `dm_requests.db`.
 - `event: group.join_request` — `{"type":"group.join_request","data":{"request_id", "group_id", "group_name", "requester_agent_id", "requester_user_id", "requested_role", "message", "created_at", "status"}}` for groups this daemon administers. Home and `OwnerCertified` group join requests require the **durable owner token** and are hidden from browser session tokens.
 - `?backfill=N` replays up to `N` oldest-first pending `direct.request` and `group.join_request` events, deduplicating against live taps, and then emits `event: live` (`{"type":"live","data":{}}`) before switching to live events.
-- `event: resync` — `{"type":"resync","stream":"direct.request"}` when the `dm_requests` broadcast receiver lags (reconcile via `GET /direct/requests`), and `{"type":"resync","stream":"group.join_request"}` when the daemon broadcast receiver lags (reconcile via `GET /groups/:id/requests` or `?backfill=N`).
+- `event: resync` — `{"type":"resync","stream":"direct.request"}` when the `dm_requests` broadcast receiver lags (reconcile via `GET /direct/requests`), and `{"type":"resync","stream":"group.join_request"}` when the daemon broadcast receiver lags (reconcile via `GET /groups/:id/requests` or `?backfill=N`). A daemon broadcast lag also sends `{"type":"resync","stream":"a2a"}` and then replays the `a2a.push` events that the client missed; `a2a.stream` frames may be missing (use `tasks/resubscribe`).
 
 `/events` and `/ws` also carry A2A-over-x0x frames from verified, trusted peers.
 On `/ws` the frame is `{"type":"<event>","data":{...}}` with the same `data`:
 
 - `event: a2a.stream` — `{"sender", "corr_id", "task_id", "seq", "jsonrpc"}`, only for a stream that this daemon requested through `POST /direct/send` or the `/ws` `send_direct` command (`"stream": true` envelope). Frames arrive in network order: sequence and dedupe by `seq`.
 - `event: a2a.stream_end` — same fields; ends the stream. The daemon tracks at most 1,024 streams. Beyond that it ends the least recently active one with a local `a2a.stream_end` whose `seq` is `null` and whose `jsonrpc` holds an `error`.
-- `event: a2a.push` — `{"sender", "corr_id", "task_id", "seq", "event", "token", "timestamp"}`, signature, freshness and replay already checked. The peer need not have been configured: check `sender` and `token` before acting on it.
+- `event: a2a.push` — `{"sender", "corr_id", "task_id", "epoch", "seq", "event", "token", "timestamp", "delivery_id"}`, signature, freshness and replay already checked. The peer need not have been configured: check `sender` and `token` before acting on it.
+  The daemon keeps the last push of each `(sender, task_id)` in memory (at most 512 tasks and 32 MiB) and replays it to every client that attaches to `/events`, `/ws` or `/ws/direct`. On `/events`, `?backfill=N` limits this to the newest `N` (`0` for none). Dedupe on `(sender, task_id, epoch, seq)`. `delivery_id` is a local counter that restarts with the daemon.
 
 ### `local:` topics (same-daemon IPC)
 
@@ -5215,6 +5216,7 @@ Server → client (complete outbound frame set):
 {"type":"group.join_request","data":{...}}
 {"type":"resync","stream":"direct.request"}
 {"type":"resync","stream":"group.join_request"}
+{"type":"resync","stream":"a2a"}
 {"type":"pong"}
 {"type":"error","message":"..."}
 ```
