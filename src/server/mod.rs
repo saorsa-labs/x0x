@@ -30,6 +30,8 @@ pub(crate) mod harness_supervisor;
 /// registry — the ERROR-event count is the verdict's log input.
 pub mod health_verdict;
 mod instance_lock;
+#[cfg(test)]
+pub(crate) use instance_lock::{InstanceLockError, LockTarget};
 mod kv_change_events;
 mod legacy_store_migration;
 mod report;
@@ -150,7 +152,6 @@ use routes::{
     KV_STORE_DELTA_DM_PREFIX,
 };
 use sse::{direct_events_sse, events_sse, peer_events_handler, presence_events, SseEvent};
-#[cfg(test)]
 pub(crate) use state::resolve_daemon_data_dir_in;
 pub use state::{
     default_api_address, default_bind_address, default_data_dir, default_data_dir_for_instance,
@@ -386,6 +387,60 @@ impl std::error::Error for OwnerMismatchError {}
 
 pub fn is_owner_mismatch_error(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| cause.is::<OwnerMismatchError>())
+}
+
+/// Process exit status for a fatal `x0xd` startup or runtime error.
+///
+/// Maps [`OwnerMismatchError`] (all platforms) and — on Linux when running
+/// under `systemd` supervision — an `instance_lock::InstanceLockError::Held`
+/// whose recorded holder PID is a live peer `x0xd` to
+/// [`EXIT_CODE_CONFIG_ERROR`] (`78`), so `RestartPreventExitStatus=78` stops
+/// the respawn loop without masking unrelated errors.
+pub fn daemon_exit_status_for_error(err: &anyhow::Error) -> u8 {
+    #[cfg(target_os = "linux")]
+    {
+        let supervised = crate::upgrade::restart::is_supervised(
+            &crate::upgrade::restart::SupervisionSignals::sample(),
+        );
+        daemon_exit_status_for_error_with(
+            err,
+            true,
+            supervised,
+            std::process::id(),
+            crate::lifecycle::supervisor::pid_is_live_x0xd,
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        daemon_exit_status_for_error_with(err, false, false, std::process::id(), |_| false)
+    }
+}
+
+pub(crate) fn daemon_exit_status_for_error_with(
+    err: &anyhow::Error,
+    is_linux: bool,
+    supervised: bool,
+    self_pid: u32,
+    pid_is_live_x0xd: impl Fn(u32) -> bool,
+) -> u8 {
+    if is_owner_mismatch_error(err) {
+        return EXIT_CODE_CONFIG_ERROR;
+    }
+    if is_linux
+        && supervised
+        && err.chain().any(|cause| {
+            matches!(
+                cause.downcast_ref::<instance_lock::InstanceLockError>(),
+                Some(instance_lock::InstanceLockError::Held {
+                    holder_pid: Some(pid),
+                    ..
+                }) if *pid != self_pid && pid_is_live_x0xd(*pid)
+            )
+        })
+    {
+        return EXIT_CODE_CONFIG_ERROR;
+    }
+    1
 }
 
 fn owner_profile_path(config: &DaemonConfig, identity_dir: &Option<PathBuf>) -> Option<PathBuf> {

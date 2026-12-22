@@ -56,6 +56,27 @@ enum ServiceCommand {
         #[arg(long)]
         foreground: bool,
     },
+    /// Stop a running daemon.
+    Stop {
+        /// Named instance.
+        #[arg(long)]
+        name: Option<String>,
+        /// Daemon API address override, `host:port` or a full URL.
+        #[arg(long)]
+        api: Option<String>,
+        /// Unload an active autostart supervisor so the daemon stays stopped until next login.
+        #[arg(long)]
+        for_good: bool,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restart the x0xd daemon.
+    Restart {
+        /// Named instance.
+        #[arg(long)]
+        name: Option<String>,
+    },
     /// Configure daemon to start on boot (systemd, launchd or a Windows scheduled task).
     Autostart {
         /// Named instance.
@@ -218,6 +239,13 @@ async fn dispatch(command: Lifecycle) -> anyhow::Result<()> {
                 let _ctrl_c = foreground.then(tokio::signal::windows::ctrl_c);
                 service::start(name.as_deref(), config.as_deref(), foreground).await
             }
+            ServiceCommand::Stop {
+                name,
+                api,
+                for_good,
+                json,
+            } => service::stop(name.as_deref(), api.as_deref(), for_good, json).await,
+            ServiceCommand::Restart { name } => service::restart(name.as_deref()).await,
             ServiceCommand::Autostart {
                 name,
                 launcher,
@@ -344,6 +372,25 @@ mod tests {
                     name: Some("alice".into()),
                     config: Some("/etc/x0x/a.toml".into()),
                     foreground: true,
+                }
+            }
+        );
+        assert_eq!(
+            parse(&["service", "stop", "--name=alice", "--for-good", "--json"]),
+            Lifecycle::Service {
+                sub: ServiceCommand::Stop {
+                    name: Some("alice".into()),
+                    api: None,
+                    for_good: true,
+                    json: true,
+                }
+            }
+        );
+        assert_eq!(
+            parse(&["service", "restart", "--name=alice"]),
+            Lifecycle::Service {
+                sub: ServiceCommand::Restart {
+                    name: Some("alice".into()),
                 }
             }
         );

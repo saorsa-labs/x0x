@@ -3,6 +3,7 @@ Stop a running daemon
 Usage: x0x stop [OPTIONS]
 
 Options:
+      --for-good         Unload an active autostart supervisor so the daemon stays stopped until next login
       --name <INSTANCE>  Named instance to target (reads port + token from that instance's data dir)
       --api <API>        Daemon API address override, `host:port` or a full URL (default: auto-detect). Never reads the local `api-token` file; set `X0X_API_TOKEN` for authenticated requests
       --json             Output as JSON

@@ -59,6 +59,7 @@ const COMMAND_HELP_GROUPS: &[HelpGroup] = &[
         entries: &[
             ("start", "Start the x0xd daemon", CommandSurface::Launch),
             ("stop", "Stop a running daemon", CommandSurface::Launch),
+            ("restart", "Restart the x0xd daemon", CommandSurface::Launch),
             ("health", "Health check", CommandSurface::Launch),
             (
                 "status",
@@ -674,7 +675,13 @@ enum Commands {
         foreground: bool,
     },
     /// Stop a running daemon.
-    Stop,
+    Stop {
+        /// Unload an active autostart supervisor so the daemon stays stopped until next login.
+        #[arg(long)]
+        for_good: bool,
+    },
+    /// Restart the x0xd daemon.
+    Restart,
     /// Create a redacted problem-report bundle in the daemon's data
     /// directory (`reports/`), or list/inspect received problem reports.
     /// One report per minute. Nothing is sent unless `--deliver-to` names
@@ -1295,9 +1302,12 @@ enum HarnessSub {
     },
     /// Read (and by default acknowledge) unread messages in a harness's scoped rider inbox.
     Inbox {
-        /// Harness label.
+        /// Harness label (optional when exactly one harness is enrolled locally).
         #[arg(long = "as", value_name = "LABEL")]
-        label: String,
+        label: Option<String>,
+        /// Block up to SECS seconds on /rider/events until an unread inbound message arrives.
+        #[arg(long, value_name = "SECS")]
+        wait: Option<u64>,
         /// Do not advance the durable inbox cursor.
         #[arg(long)]
         peek: bool,
@@ -3742,6 +3752,21 @@ async fn run(
         Commands::Start { config, foreground } => {
             return commands::lifecycle::start(name, config.as_deref(), *foreground).await;
         }
+        Commands::Stop { for_good: true } if api.is_some() => {
+            anyhow::bail!(
+                "x0x stop --for-good does not manage a daemon specified with --api; it unloads a \
+                 supervisor on this machine. Drop --api, or drop --for-good"
+            );
+        }
+        Commands::Stop { for_good } if !dump_request && api.is_none() => {
+            return commands::lifecycle::stop_local(name, format, *for_good).await;
+        }
+        Commands::Restart => {
+            if api.is_some() {
+                anyhow::bail!("x0x restart does not manage a daemon specified with --api");
+            }
+            return commands::lifecycle::restart(name).await;
+        }
         Commands::Autostart {
             remove,
             repair,
@@ -4055,6 +4080,7 @@ async fn run(
             }
             HarnessSub::Inbox {
                 label,
+                wait,
                 peek,
                 defer_ack,
                 limit,
@@ -4064,7 +4090,8 @@ async fn run(
                 return commands::harness::inbox(
                     name,
                     api,
-                    label,
+                    label.as_deref(),
+                    *wait,
                     *peek,
                     *defer_ack,
                     *limit,
@@ -5331,7 +5358,7 @@ async fn run(
                 include_protocol,
             }) => commands::ws::direct(&client, backfill, include_protocol).await,
         },
-        Commands::Stop => commands::lifecycle::stop(&client).await,
+        Commands::Stop { .. } => commands::lifecycle::stop(&client).await,
         Commands::Report {
             sub,
             deliver_to,
@@ -5638,6 +5665,7 @@ async fn run(
         | Commands::UserId { .. }
         | Commands::Setup { .. }
         | Commands::Start { .. }
+        | Commands::Restart
         | Commands::Instances
         | Commands::Autostart { .. } => {
             anyhow::bail!("command dispatched earlier — dispatch table out of sync")
@@ -5707,6 +5735,10 @@ const TREE_SECTIONS: &[TreeSection] = &[
             TreeNode {
                 surface: CommandSurface::Launch,
                 lines: &["stop               Stop a running daemon"],
+            },
+            TreeNode {
+                surface: CommandSurface::Launch,
+                lines: &["restart            Restart the x0xd daemon"],
             },
             TreeNode {
                 surface: CommandSurface::Launch,
@@ -7755,6 +7787,7 @@ mod tests {
             let expected_launch = vec![
                 "start",
                 "stop",
+                "restart",
                 "health",
                 "status",
                 "doctor",
@@ -8377,6 +8410,38 @@ mod tests {
             missing_daemon.is_err(),
             "daemon_agent_id must remain required when --to-rider is set"
         );
+    }
+
+    #[test]
+    fn harness_inbox_parses_wait_with_optional_as_label() {
+        let with_label = Cli::try_parse_from([
+            "x0x", "harness", "inbox", "--as", "claude", "--wait", "30", "--peek",
+        ])
+        .expect("harness inbox --as claude --wait 30 --peek must parse");
+        match with_label.command {
+            Commands::Harness {
+                sub: HarnessSub::Inbox {
+                    label, wait, peek, ..
+                },
+            } => {
+                assert_eq!(label.as_deref(), Some("claude"));
+                assert_eq!(wait, Some(30));
+                assert!(peek);
+            }
+            _ => panic!("expected HarnessSub::Inbox"),
+        }
+
+        let default_label = Cli::try_parse_from(["x0x", "harness", "inbox", "--wait", "15"])
+            .expect("harness inbox --wait 15 without --as must parse");
+        match default_label.command {
+            Commands::Harness {
+                sub: HarnessSub::Inbox { label, wait, .. },
+            } => {
+                assert_eq!(label, None);
+                assert_eq!(wait, Some(15));
+            }
+            _ => panic!("expected HarnessSub::Inbox"),
+        }
     }
 
     #[test]
