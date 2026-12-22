@@ -18,20 +18,24 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::contacts::{ContactStore, IdentityType, TrustLevel};
 use crate::dm_inbox::{DmTypedPayload, DmTypedPayloadCompletion};
 use crate::groups::eviction::WaitingCause;
 use crate::identity::{AgentId, MachineId};
+use crate::revocation::RevocationSet;
 use crate::share_grant::data_read::{
     DataChangedNotice, DataReadEntry, DataReadKey, DataReadOp, DataReadReply, DataReadRequest,
     DataReadStatus, DataWriteOp, DataWriteRefusal, DataWriteRequest, DATA_READ_REPLY_DM_PREFIX,
     DATA_READ_REQUEST_DM_PREFIX, DATA_WRITE_REQUEST_DM_PREFIX, MAX_DATA_READ_CONTENT_TYPE_BYTES,
     MAX_DATA_READ_VALUE_BYTES, MAX_DATA_WRITE_VALUE_BYTES,
 };
+use crate::share_grant::ShareGrant;
+use crate::trust::{TrustContext, TrustDecision, TrustEvaluator};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use base64::Engine as _;
-use tokio::sync::{oneshot, Semaphore};
+use tokio::sync::{oneshot, Notify, Semaphore};
 
 use super::state::AppState;
 use super::{api_error, parse_agent_id_hex};
@@ -80,11 +84,15 @@ pub(in crate::server) const GRANT_DATA_CHANGED_EVENT: &str = "grant.data_changed
 pub(in crate::server) const GRANT_DATA_RESYNC_EVENT: &str = "grant.data_changed.resync";
 
 pub(in crate::server) const MAX_RETAINED_DATA_CHANGES: usize = 256;
-const DATA_CHANGED_INBOUND_PER_WINDOW: u32 = 60;
-const DATA_CHANGED_INBOUND_WINDOW_MS: u64 = 10_000;
+/// Senders whose notices are taken at once, one task each.
 const DATA_CHANGED_INBOUND_SENDERS_CAP: usize = 256;
-/// Inbound notices checked at once on this daemon.
-const DATA_CHANGED_INBOUND_SLOTS: usize = 16;
+/// Stores (per grant) followed at once for one sender: every notice that one
+/// granted agent can owe this install.
+const DATA_CHANGED_INBOUND_STORES_CAP: usize = super::data_watch::MAX_NOTICES_PER_GRANTEE;
+/// Notices for one store closer than this are merged. A granted agent sends no
+/// faster.
+const DATA_CHANGED_INBOUND_INTERVAL: Duration = Duration::from_secs(1);
+const DATA_CHANGED_RESYNC_DELAY: Duration = Duration::from_secs(10);
 
 /// Verified invalidation event broadcast locally and retained for `?backfill`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -175,8 +183,7 @@ struct RetainedChange {
 pub(super) struct DataChangedTracker {
     last_received_at: u64,
     entries: HashMap<GrantDataChangeKey, RetainedChange>,
-    inbound_limits: DataReadServeCounts,
-    in_flight: usize,
+    inbound: HashMap<AgentId, SenderInbox>,
     resync_scheduled: bool,
 }
 
@@ -254,7 +261,7 @@ pub(super) async fn handle_data_read_typed(
         if let Some(reply) = DataReadReply::decode(&typed.payload) {
             complete_waiter(state, &typed.sender, reply);
         } else if let Some(notice) = DataChangedNotice::decode(&typed.payload) {
-            receive_data_changed_notice(state, typed.sender, typed.machine_id, notice).await;
+            receive_data_changed_notice(state, typed.sender, typed.machine_id, notice);
         }
     }
 }
@@ -520,7 +527,12 @@ fn send_payload(state: &AppState, to: AgentId, payload: Vec<u8>) {
 /// acknowledged it.
 pub(super) async fn send_frame(state: &AppState, to: AgentId, payload: Vec<u8>) -> bool {
     #[cfg(test)]
-    test_seam::record(state, to, payload.clone());
+    {
+        test_seam::record(state, to, payload.clone());
+        if test_seam::is_online(state, &to) {
+            return true;
+        }
+    }
     send_once(&state.agent, to, payload).await
 }
 
@@ -554,78 +566,180 @@ pub(super) fn complete_waiter(state: &AppState, from: &AgentId, reply: DataReadR
     }
 }
 
-/// Holds one of the [`DATA_CHANGED_INBOUND_SLOTS`].
-struct InboundNoticeSlot(Arc<AppState>);
+/// The machine is part of the key, so a notice from another machine of the
+/// sender cannot replace one that is still to be checked.
+type InboundKey = (MachineId, String, String, String);
 
-impl Drop for InboundNoticeSlot {
-    fn drop(&mut self) {
-        let mut tracker = tracker(&self.0);
-        tracker.in_flight = tracker.in_flight.saturating_sub(1);
+fn inbound_key(machine: MachineId, notice: &DataChangedNotice) -> InboundKey {
+    (
+        machine,
+        notice.grant_id.clone(),
+        notice.group_id.clone(),
+        notice.store_id.clone(),
+    )
+}
+
+/// One store of one sender: the newest notice not yet handled, and when it may
+/// be.
+#[derive(Debug)]
+struct InboundStore {
+    due: tokio::time::Instant,
+    waiting: Option<DataChangedNotice>,
+}
+
+/// Notices of one sender, merged per store. It exists while its task runs.
+#[derive(Debug, Default)]
+struct SenderInbox {
+    stores: HashMap<InboundKey, InboundStore>,
+    wake: Arc<Notify>,
+}
+
+enum InboxStep {
+    Handle(Vec<(MachineId, DataChangedNotice)>),
+    Wait(tokio::time::Instant, Arc<Notify>),
+}
+
+impl SenderInbox {
+    /// Whether the notice was taken or is covered by a newer one.
+    fn push(&mut self, machine: MachineId, notice: DataChangedNotice) -> bool {
+        let key = inbound_key(machine, &notice);
+        if let Some(store) = self.stores.get_mut(&key) {
+            if store
+                .waiting
+                .as_ref()
+                .is_none_or(|waiting| waiting.revision < notice.revision)
+            {
+                store.waiting = Some(notice);
+            }
+        } else if self.stores.len() < DATA_CHANGED_INBOUND_STORES_CAP {
+            self.stores.insert(
+                key,
+                InboundStore {
+                    due: tokio::time::Instant::now(),
+                    waiting: Some(notice),
+                },
+            );
+        } else {
+            return false;
+        }
+        self.wake.notify_one();
+        true
+    }
+
+    /// What its task does next; `None` when nothing is left.
+    fn step(&mut self) -> Option<InboxStep> {
+        let now = tokio::time::Instant::now();
+        self.stores
+            .retain(|_, store| store.waiting.is_some() || store.due > now);
+        let mut ready = Vec::new();
+        for ((machine, ..), store) in &mut self.stores {
+            if store.due <= now {
+                if let Some(notice) = store.waiting.take() {
+                    store.due = now + DATA_CHANGED_INBOUND_INTERVAL;
+                    ready.push((*machine, notice));
+                }
+            }
+        }
+        if !ready.is_empty() {
+            return Some(InboxStep::Handle(ready));
+        }
+        let due = self.stores.values().map(|store| store.due).min()?;
+        Some(InboxStep::Wait(due, Arc::clone(&self.wake)))
     }
 }
 
-fn admit_inbound_notice(
-    state: &Arc<AppState>,
-    sender: &AgentId,
-    now: u64,
-) -> Option<InboundNoticeSlot> {
-    let mut tracker = tracker(state);
-    tracker
-        .inbound_limits
-        .retain(|_, (start, _)| now.saturating_sub(*start) < DATA_CHANGED_INBOUND_WINDOW_MS);
-    if tracker.in_flight >= DATA_CHANGED_INBOUND_SLOTS
-        || (!tracker.inbound_limits.contains_key(sender)
-            && tracker.inbound_limits.len() >= DATA_CHANGED_INBOUND_SENDERS_CAP)
-    {
-        return None;
-    }
-    let (_, count) = tracker.inbound_limits.entry(*sender).or_insert((now, 0));
-    if *count >= DATA_CHANGED_INBOUND_PER_WINDOW {
-        return None;
-    }
-    *count += 1;
-    tracker.in_flight += 1;
-    Some(InboundNoticeSlot(Arc::clone(state)))
-}
-
-/// Grantee side: take one notice from the wire. Only an accepted grantor with
-/// an active grant ([`grant_standing`]) can use a slot or the rate limit or
-/// cause a `resync`, so nobody else can suppress a grantor's notices. A
-/// grantor's notice that is dropped here becomes a `resync`.
-async fn receive_data_changed_notice(
+/// Grantee side: take one notice from the wire, without waiting: replies need
+/// this task. Only an accepted grantor with an active grant
+/// ([`grant_standing`]) may use an inbox, so nobody else can suppress a
+/// grantor's notices. While a writer holds the contacts or revocations, the
+/// sender cannot be checked here; its inbox task then waits for the locks. A
+/// notice with no room becomes a `resync`.
+fn receive_data_changed_notice(
     state: &Arc<AppState>,
     sender: AgentId,
     machine: MachineId,
     notice: DataChangedNotice,
 ) {
-    let Some(grant_id) = notice.grant_id_bytes() else {
+    let Some(grant) = notice
+        .grant_id_bytes()
+        .and_then(|id| held_grant(state, &id, &sender, &notice.group_id, &notice.store_id))
+    else {
         return;
     };
-    let standing = notice_standing(
-        state,
-        &grant_id,
-        &sender,
-        &machine,
-        &notice.group_id,
-        &notice.store_id,
-    )
-    .await;
-    if standing == NoticeStanding::Denied {
+    if try_grant_standing(state, &grant, &sender, &machine) == Some(NoticeStanding::Denied) {
         return;
     }
-    let Some(slot) = admit_inbound_notice(state, &sender, now_ms()) else {
-        schedule_data_changed_resync(state);
-        return;
+    let (taken, start) = {
+        let mut tracker = tracker(state);
+        let start = !tracker.inbound.contains_key(&sender);
+        if start && tracker.inbound.len() >= DATA_CHANGED_INBOUND_SENDERS_CAP {
+            (false, false)
+        } else {
+            let inbox = tracker.inbound.entry(sender).or_default();
+            (inbox.push(machine, notice), start)
+        }
     };
-    let task_state = Arc::clone(state);
-    state.spawn_detached(async move {
-        let _slot = slot;
-        handle_data_changed_notice(&task_state, sender, machine, notice).await;
-    });
+    if !taken {
+        schedule_data_changed_resync(state);
+    }
+    if start {
+        let task_state = Arc::clone(state);
+        if !state.spawn_detached(async move { run_sender_inbox(&task_state, sender).await }) {
+            tracker(state).inbound.remove(&sender);
+        }
+    }
 }
 
-/// Tell every listener to re-read its granted stores, once, at the end of
-/// the current window, so the one `resync` covers every drop before it.
+async fn run_sender_inbox(state: &Arc<AppState>, sender: AgentId) {
+    loop {
+        let step = {
+            let mut tracker = tracker(state);
+            let step = tracker.inbound.get_mut(&sender).and_then(SenderInbox::step);
+            if step.is_none() {
+                tracker.inbound.remove(&sender);
+            }
+            step
+        };
+        match step {
+            None => return,
+            Some(InboxStep::Handle(ready)) => {
+                for (machine, notice) in ready {
+                    let key = inbound_key(machine, &notice);
+                    let standing = handle_data_changed_notice(state, sender, machine, notice).await;
+                    if standing == NoticeStanding::Denied {
+                        forget_denied(state, &sender, &key);
+                    }
+                }
+            }
+            Some(InboxStep::Wait(due, wake)) => tokio::select! {
+                biased;
+                () = state.shutdown_started.cancelled() => {
+                    tracker(state).inbound.remove(&sender);
+                    return;
+                }
+                () = wake.notified() => {}
+                () = tokio::time::sleep_until(due) => {}
+            },
+        }
+    }
+}
+
+/// Free the room of a sender that turned out not to be accepted.
+fn forget_denied(state: &AppState, sender: &AgentId, key: &InboundKey) {
+    if let Some(inbox) = tracker(state).inbound.get_mut(sender) {
+        if inbox
+            .stores
+            .get(key)
+            .is_some_and(|store| store.waiting.is_none())
+        {
+            inbox.stores.remove(key);
+        }
+    }
+}
+
+/// Tell every listener to re-read its granted stores, once, after
+/// [`DATA_CHANGED_RESYNC_DELAY`], so the one `resync` covers every drop before
+/// it.
 fn schedule_data_changed_resync(state: &Arc<AppState>) {
     if std::mem::replace(&mut tracker(state).resync_scheduled, true) {
         return;
@@ -635,7 +749,7 @@ fn schedule_data_changed_resync(state: &Arc<AppState>) {
         tokio::select! {
             biased;
             () = task_state.shutdown_started.cancelled() => return,
-            () = tokio::time::sleep(Duration::from_millis(DATA_CHANGED_INBOUND_WINDOW_MS)) => {}
+            () = tokio::time::sleep(DATA_CHANGED_RESYNC_DELAY) => {}
         }
         tracker(&task_state).resync_scheduled = false;
         let _ = task_state.broadcast_tx.send(super::sse::SseEvent {
@@ -656,6 +770,19 @@ enum NoticeStanding {
     Denied,
 }
 
+fn held_grant(
+    state: &AppState,
+    grant_id: &[u8; 32],
+    sender: &AgentId,
+    group_id: &str,
+    store_id: &str,
+) -> Option<ShareGrant> {
+    state
+        .agent
+        .share_grant_store()?
+        .data_grant_from(grant_id, sender, group_id, store_id)
+}
+
 /// What the grant `grant_id` says about a notice from `(sender, machine)` for
 /// `(group_id, store_id)`.
 async fn notice_standing(
@@ -666,11 +793,7 @@ async fn notice_standing(
     group_id: &str,
     store_id: &str,
 ) -> NoticeStanding {
-    let grant = state
-        .agent
-        .share_grant_store()
-        .and_then(|grants| grants.data_grant_from(grant_id, sender, group_id, store_id));
-    match grant {
+    match held_grant(state, grant_id, sender, group_id, store_id) {
         Some(grant) => grant_standing(state, &grant, sender, Some(machine)).await,
         None => NoticeStanding::Denied,
     }
@@ -683,48 +806,93 @@ async fn notice_standing(
 /// machine is known; its checks are then skipped.
 async fn grant_standing(
     state: &AppState,
-    grant: &crate::share_grant::ShareGrant,
+    grant: &ShareGrant,
     sender: &AgentId,
     machine: Option<&MachineId>,
 ) -> NoticeStanding {
-    use crate::contacts::{IdentityType, TrustLevel};
-    use crate::trust::{TrustContext, TrustDecision, TrustEvaluator};
-
-    let same_owner = state
-        .agent
-        .share_grant_store()
-        .and_then(|grants| grants.local_owner())
-        == Some(grant.owner);
-    {
-        let contacts = state.contacts.read().await;
-        let accepted = match machine {
-            Some(machine_id) => {
-                match TrustEvaluator::new(&contacts).evaluate(&TrustContext {
-                    agent_id: sender,
-                    machine_id,
-                }) {
-                    TrustDecision::Accept | TrustDecision::AcceptWithFlag => true,
-                    TrustDecision::Unknown => same_owner,
-                    TrustDecision::RejectBlocked | TrustDecision::RejectMachineMismatch => false,
-                }
-            }
-            None => match contacts.get(sender) {
-                Some(contact) => match contact.trust_level {
-                    TrustLevel::Blocked => false,
-                    TrustLevel::Known | TrustLevel::Trusted => true,
-                    TrustLevel::Unknown => {
-                        same_owner || contact.identity_type == IdentityType::Pinned
-                    }
-                },
-                None => same_owner,
-            },
-        };
-        if !accepted || contacts.is_revoked(sender) {
-            return NoticeStanding::Denied;
-        }
+    if !contacts_accept(
+        &*state.contacts.read().await,
+        same_owner(state, grant),
+        sender,
+        machine,
+    ) {
+        return NoticeStanding::Denied;
     }
     let revocations = state.agent.revocation_set();
     let revoked = revocations.read().await;
+    unrevoked_standing(state, &revoked, grant, sender, machine)
+}
+
+/// [`grant_standing`] without waiting: `None` while a writer holds the
+/// contacts or the revocations.
+fn try_grant_standing(
+    state: &AppState,
+    grant: &ShareGrant,
+    sender: &AgentId,
+    machine: &MachineId,
+) -> Option<NoticeStanding> {
+    let accepted = contacts_accept(
+        &*state.contacts.try_read().ok()?,
+        same_owner(state, grant),
+        sender,
+        Some(machine),
+    );
+    if !accepted {
+        return Some(NoticeStanding::Denied);
+    }
+    let revocations = state.agent.revocation_set();
+    let revoked = revocations.try_read().ok()?;
+    Some(unrevoked_standing(
+        state,
+        &revoked,
+        grant,
+        sender,
+        Some(machine),
+    ))
+}
+
+fn same_owner(state: &AppState, grant: &ShareGrant) -> bool {
+    state
+        .agent
+        .share_grant_store()
+        .and_then(|grants| grants.local_owner())
+        == Some(grant.owner)
+}
+
+fn contacts_accept(
+    contacts: &ContactStore,
+    same_owner: bool,
+    sender: &AgentId,
+    machine: Option<&MachineId>,
+) -> bool {
+    let accepted = match machine {
+        Some(machine_id) => match TrustEvaluator::new(contacts).evaluate(&TrustContext {
+            agent_id: sender,
+            machine_id,
+        }) {
+            TrustDecision::Accept | TrustDecision::AcceptWithFlag => true,
+            TrustDecision::Unknown => same_owner,
+            TrustDecision::RejectBlocked | TrustDecision::RejectMachineMismatch => false,
+        },
+        None => match contacts.get(sender) {
+            Some(contact) => match contact.trust_level {
+                TrustLevel::Blocked => false,
+                TrustLevel::Known | TrustLevel::Trusted => true,
+                TrustLevel::Unknown => same_owner || contact.identity_type == IdentityType::Pinned,
+            },
+            None => same_owner,
+        },
+    };
+    accepted && !contacts.is_revoked(sender)
+}
+
+fn unrevoked_standing(
+    state: &AppState,
+    revoked: &RevocationSet,
+    grant: &ShareGrant,
+    sender: &AgentId,
+    machine: Option<&MachineId>,
+) -> NoticeStanding {
     if revoked.is_share_grant_revoked(&grant.grant_id, &grant.owner)
         || revoked.is_agent_revoked(sender)
         || machine.is_some_and(|machine| {
@@ -766,11 +934,11 @@ async fn handle_data_changed_notice(
     sender: AgentId,
     machine: MachineId,
     notice: DataChangedNotice,
-) {
+) -> NoticeStanding {
     let Some(grant_id) = notice.grant_id_bytes() else {
-        return;
+        return NoticeStanding::Denied;
     };
-    match notice_standing(
+    let standing = notice_standing(
         state,
         &grant_id,
         &sender,
@@ -778,14 +946,14 @@ async fn handle_data_changed_notice(
         &notice.group_id,
         &notice.store_id,
     )
-    .await
-    {
+    .await;
+    match standing {
         NoticeStanding::Allowed => {}
         NoticeStanding::Held => {
             schedule_data_changed_resync(state);
-            return;
+            return standing;
         }
-        NoticeStanding::Denied => return,
+        NoticeStanding::Denied => return standing,
     }
     let mut event = GrantDataChangedEvent {
         grant_id: notice.grant_id,
@@ -799,7 +967,7 @@ async fn handle_data_changed_notice(
     let mut tracker = tracker(state);
     let known = tracker.entries.get(&key);
     if known.is_some_and(|prev| prev.event.revision >= event.revision) {
-        return;
+        return standing;
     }
     if known.is_none() && tracker.entries.len() >= MAX_RETAINED_DATA_CHANGES {
         let oldest = tracker
@@ -825,6 +993,7 @@ async fn handle_data_changed_notice(
         event_type: GRANT_DATA_CHANGED_EVENT.to_string(),
         data: serde_json::to_value(&event).unwrap_or_default(),
     });
+    standing
 }
 
 /// Snapshot up to `limit` active, non-revoked retained `grant.data_changed`
@@ -1216,6 +1385,25 @@ pub(super) mod test_seam {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .any(|(agent, to)| *agent == me && to == grantee)
+    }
+
+    static ONLINE: Mutex<Vec<(String, AgentId)>> = Mutex::new(Vec::new());
+
+    /// Make `peer` acknowledge every notice `state` sends it.
+    pub(in crate::server) fn set_online(state: &AppState, peer: AgentId) {
+        ONLINE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((hex::encode(state.agent.agent_id().as_bytes()), peer));
+    }
+
+    pub(super) fn is_online(state: &AppState, peer: &AgentId) -> bool {
+        let me = hex::encode(state.agent.agent_id().as_bytes());
+        ONLINE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|(agent, to)| *agent == me && to == peer)
     }
 
     /// Wait while a hold on `state` is open.

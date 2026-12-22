@@ -217,8 +217,8 @@ pub(in crate::server) async fn forward_grant_data_invalidations(
                     return;
                 }
             },
-            seen = grantees.next() => {
-                for topic in super::data_watch::requeue_parked(&state, seen) {
+            signal = grantees.next() => {
+                for topic in super::data_watch::apply_signal(&state, signal) {
                     schedule.mark(&state, topic, false);
                 }
             }

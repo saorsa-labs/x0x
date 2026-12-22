@@ -3,10 +3,11 @@
 //!
 //! A watch ends only when its grant is revoked or expires, its grantee is
 //! blocked or revoked, or the grantee stops asking for it. A notice that
-//! cannot be delivered is parked and sent again when the grantee is next seen
-//! (capability advert, binding, connection or presence). A notice that could
-//! not be decided (`Busy`) or whose revision could not be reserved on disk
-//! stays queued for the next flush of its store, one minimum interval later.
+//! cannot be delivered is parked: later changes only raise its revision, and it
+//! is sent when the grantee is next seen (request, capability advert, binding,
+//! connection or presence). A notice that could not be decided (`Busy`) or
+//! whose revision could not be reserved on disk stays queued for the next
+//! flush of its store, one minimum interval later.
 //! Watches are kept on disk, so a restarted daemon still knows whom to tell.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -16,7 +17,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::{error::RecvError, Receiver};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use super::data_read::now_ms;
 use super::state::AppState;
@@ -24,15 +25,21 @@ use crate::identity::{AgentId, MachineId};
 use crate::network::NetworkEvent;
 use crate::owner_trust::NonblockingEval;
 use crate::presence::PresenceEvent;
-use crate::share_grant::data_read::{DataChangedKind, DataChangedNotice};
+use crate::share_grant::data_read::{store_id_ok, DataChangedKind, DataChangedNotice};
 use crate::share_grant::{Grantee, ShareCap};
 
 const MAX_DATA_WATCHED_STORES: usize = 256;
 const MAX_DATA_WATCHERS_PER_STORE: usize = 64;
 const MAX_GRANTS_PER_NOTICE_FANOUT: usize = 2;
+/// Most (grant, store) pairs one granted agent notifies one grantee about.
+pub(super) const MAX_NOTICES_PER_GRANTEE: usize =
+    MAX_DATA_WATCHED_STORES * MAX_GRANTS_PER_NOTICE_FANOUT;
 /// Watchers sent to at once on this daemon. An unreachable grantee holds its
 /// slot until the send times out.
 const MAX_NOTICE_SENDS: usize = 16;
+/// Slots open to grantees that may be offline. The rest stay free for
+/// reachable ones.
+const MAX_UNREACHABLE_SENDS: usize = 12;
 const GRANT_READ_BUDGET: Duration = Duration::from_secs(1);
 
 const FILE_NAME: &str = "data-watches.json";
@@ -49,7 +56,10 @@ enum Delivery {
     Current,
     /// Owed; the next flush sends it.
     Queued,
-    /// Owed; waits until the grantee is seen again.
+    /// Owed, but the grants or bindings do not allow it now. Decided again at
+    /// the next change, or when the grantee is seen.
+    Held,
+    /// Owed; the grantee is unreachable. Waits until it is seen again.
     Parked,
 }
 
@@ -61,6 +71,28 @@ struct Watcher {
     registration: u64,
     revision: u64,
     delivery: Delivery,
+    /// The last sign of the grantee says it can be reached.
+    reachable: bool,
+    /// Seen since the send in flight started, so its failure is not proof that
+    /// the grantee is still unreachable.
+    seen_in_flight: bool,
+}
+
+impl Watcher {
+    /// The grantee was seen. Returns whether a waiting notice is now queued.
+    fn seen(&mut self) -> bool {
+        self.reachable = true;
+        self.requeue_waiting()
+    }
+
+    fn requeue_waiting(&mut self) -> bool {
+        self.seen_in_flight = true;
+        let waiting = matches!(self.delivery, Delivery::Held | Delivery::Parked);
+        if waiting {
+            self.delivery = Delivery::Queued;
+        }
+        waiting
+    }
 }
 
 #[derive(Debug)]
@@ -77,37 +109,96 @@ enum Registered {
     Full,
 }
 
-/// Watchers waiting for one of the [`MAX_NOTICE_SENDS`] slots, oldest first.
-/// A newer notice for the same watcher replaces the waiting one, so the queue
-/// is never longer than the number of watchers.
+type OutboxKey = (String, AgentId);
+
+/// Watchers waiting for one of the [`MAX_NOTICE_SENDS`] slots, oldest first,
+/// reachable ones before the rest. Each has at most one notice waiting (the
+/// newest revision) and one in flight.
 #[derive(Debug)]
 struct Outbox {
-    order: VecDeque<(String, AgentId)>,
-    notices: HashMap<(String, AgentId), OwedNotice>,
+    reachable: VecDeque<OutboxKey>,
+    unreachable: VecDeque<OutboxKey>,
+    /// Revisions waiting. A key is in one of the queues, or in flight.
+    revisions: HashMap<OutboxKey, u64>,
+    in_flight: HashSet<OutboxKey>,
     slots: Arc<Semaphore>,
+    unreachable_slots: Arc<Semaphore>,
 }
 
 impl Default for Outbox {
     fn default() -> Self {
         Self {
-            order: VecDeque::new(),
-            notices: HashMap::new(),
+            reachable: VecDeque::new(),
+            unreachable: VecDeque::new(),
+            revisions: HashMap::new(),
+            in_flight: HashSet::new(),
             slots: Arc::new(Semaphore::new(MAX_NOTICE_SENDS)),
+            unreachable_slots: Arc::new(Semaphore::new(MAX_UNREACHABLE_SENDS)),
         }
     }
 }
 
+struct NoticeSend {
+    key: OutboxKey,
+    revision: u64,
+    slots: (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>),
+}
+
 impl Outbox {
-    fn push(&mut self, notice: OwedNotice) {
-        let key = (notice.watch.topic.clone(), notice.watch.agent);
-        if self.notices.insert(key.clone(), notice).is_none() {
-            self.order.push_back(key);
+    fn enqueue(&mut self, key: OutboxKey, reachable: bool) {
+        if reachable {
+            self.reachable.push_back(key);
+        } else {
+            self.unreachable.push_back(key);
         }
     }
 
-    fn pop(&mut self) -> Option<OwedNotice> {
-        let key = self.order.pop_front()?;
-        self.notices.remove(&key)
+    fn push(&mut self, key: OutboxKey, revision: u64, reachable: bool) {
+        let waiting = self.revisions.insert(key.clone(), revision).is_some();
+        if self.in_flight.contains(&key) {
+            return;
+        }
+        if !waiting {
+            self.enqueue(key, reachable);
+        } else if reachable {
+            self.promote(&key);
+        }
+    }
+
+    fn promote(&mut self, key: &OutboxKey) {
+        if let Some(at) = self.unreachable.iter().position(|waiting| waiting == key) {
+            if let Some(key) = self.unreachable.remove(at) {
+                self.reachable.push_back(key);
+            }
+        }
+    }
+
+    /// The next notice to send, when a slot is free for it.
+    fn start(&mut self) -> Option<NoticeSend> {
+        let slot = Arc::clone(&self.slots).try_acquire_owned().ok()?;
+        let (key, unreachable_slot) = match self.reachable.pop_front() {
+            Some(key) => (key, None),
+            None => {
+                let slot = Arc::clone(&self.unreachable_slots)
+                    .try_acquire_owned()
+                    .ok()?;
+                (self.unreachable.pop_front()?, Some(slot))
+            }
+        };
+        let revision = self.revisions.remove(&key)?;
+        self.in_flight.insert(key.clone());
+        Some(NoticeSend {
+            key,
+            revision,
+            slots: (slot, unreachable_slot),
+        })
+    }
+
+    fn finish(&mut self, key: OutboxKey, reachable: bool) {
+        self.in_flight.remove(&key);
+        if self.revisions.contains_key(&key) {
+            self.enqueue(key, reachable);
+        }
     }
 }
 
@@ -124,6 +215,10 @@ pub(super) struct DataWatchRegistry {
     unsaved: bool,
     outbox: Outbox,
     stores: HashMap<String, WatchedStore>,
+    /// Topics with a notice queued outside a flush. `retry_wake` tells the
+    /// forwarder.
+    retry: HashSet<String>,
+    retry_wake: Arc<Notify>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -179,6 +274,9 @@ impl DataWatchRegistry {
         registry.last_revision = file.revision_floor;
         registry.reserved_revision = file.revision_floor;
         for entry in file.watches {
+            if !store_id_ok(&entry.group) || !store_id_ok(&entry.store) {
+                continue;
+            }
             if let (Some(agent), Some(machine)) =
                 (id_bytes(&entry.agent_id), id_bytes(&entry.machine_id))
             {
@@ -188,6 +286,11 @@ impl DataWatchRegistry {
                     AgentId(agent),
                     MachineId(machine),
                 );
+            }
+        }
+        for entry in registry.stores.values_mut() {
+            for watcher in entry.watchers.values_mut() {
+                watcher.reachable = false;
             }
         }
         registry.restored = !registry.stores.is_empty();
@@ -207,18 +310,27 @@ impl DataWatchRegistry {
         }
         self.last_registration += 1;
         let registration = self.last_registration;
-        let entry = self.stores.entry(topic).or_insert_with(|| WatchedStore {
-            group: group.to_string(),
-            store: store.to_string(),
-            watchers: HashMap::new(),
-        });
+        let entry = self
+            .stores
+            .entry(topic.clone())
+            .or_insert_with(|| WatchedStore {
+                group: group.to_string(),
+                store: store.to_string(),
+                watchers: HashMap::new(),
+            });
         if let Some(watcher) = entry.watchers.get_mut(&agent) {
             watcher.registration = registration;
-            if watcher.machine == machine {
-                return Registered::Known;
+            let moved = std::mem::replace(&mut watcher.machine, machine) != machine;
+            let owed = watcher.seen();
+            self.outbox.promote(&(topic.clone(), agent));
+            if owed {
+                self.request_retry(&topic);
             }
-            watcher.machine = machine;
-            return Registered::Added;
+            return if moved {
+                Registered::Added
+            } else {
+                Registered::Known
+            };
         }
         if entry.watchers.len() >= MAX_DATA_WATCHERS_PER_STORE {
             return Registered::Full;
@@ -230,9 +342,43 @@ impl DataWatchRegistry {
                 registration,
                 revision: 0,
                 delivery: Delivery::Current,
+                reachable: true,
+                seen_in_flight: false,
             },
         );
         Registered::Added
+    }
+
+    fn request_retry(&mut self, topic: &str) {
+        self.retry.insert(topic.to_string());
+        self.retry_wake.notify_one();
+    }
+
+    fn watcher(&mut self, (topic, agent): &OutboxKey) -> Option<&mut Watcher> {
+        self.stores.get_mut(topic)?.watchers.get_mut(agent)
+    }
+
+    fn watch_ref(&self, (topic, agent): &OutboxKey) -> Option<WatchRef> {
+        let entry = self.stores.get(topic)?;
+        let watcher = entry.watchers.get(agent)?;
+        Some(WatchRef::new(topic, entry, *agent, watcher))
+    }
+
+    /// Decide the notice of `key` again at the next flush of its store.
+    fn requeue(&mut self, key: &OutboxKey, revision: u64) {
+        let Some(watcher) = self.watcher(key) else {
+            return;
+        };
+        // A later change already queued or sent a newer notice.
+        if watcher.revision == revision && watcher.delivery == Delivery::Current {
+            watcher.delivery = Delivery::Queued;
+            self.request_retry(&key.0);
+        }
+    }
+
+    /// Whether the next revision can be sent without a disk write.
+    fn has_reserve(&self) -> bool {
+        self.reserved_revision > self.last_revision.max(now_ms())
     }
 
     fn remove(&mut self, topic: &str, agent: &AgentId) -> bool {
@@ -276,7 +422,9 @@ impl DataWatchRegistry {
         self.last_revision = self.last_revision.saturating_add(1).max(now_ms());
         for watcher in entry.watchers.values_mut() {
             watcher.revision = self.last_revision;
-            watcher.delivery = Delivery::Queued;
+            if watcher.delivery != Delivery::Parked {
+                watcher.delivery = Delivery::Queued;
+            }
         }
     }
 
@@ -348,8 +496,8 @@ async fn persist(state: &AppState) -> bool {
 }
 
 /// Apply the `watch` field of an admitted request. `Some(true)` when the
-/// grantee is watching, `Some(false)` when this daemon has no room for it,
-/// `None` when it did not ask. A request without `watch` ends the sender's
+/// grantee is watching, `Some(false)` when this daemon has no room for it or
+/// cannot save what its first notice needs, `None` when it did not ask. A request without `watch` ends the sender's
 /// watch: it comes from a daemon that cannot read notices.
 pub(super) async fn apply_watch_request(
     state: &AppState,
@@ -372,10 +520,12 @@ pub(super) async fn apply_watch_request(
         prune_ended(state).await;
         outcome = registry(state).register(group, store, agent, machine);
     }
-    if outcome == Registered::Added {
-        persist(state).await;
+    if outcome == Registered::Full {
+        return Some(false);
     }
-    Some(outcome != Registered::Full)
+    let write = outcome == Registered::Added || registry(state).unsaved;
+    let saved = !write || persist(state).await;
+    Some(saved || registry(state).has_reserve())
 }
 
 /// What the held grants say about a watcher, without its live binding.
@@ -410,13 +560,6 @@ impl WatchRef {
             registration: watcher.registration,
         }
     }
-}
-
-#[derive(Debug)]
-struct OwedNotice {
-    watch: WatchRef,
-    revision: u64,
-    grant_ids: Vec<[u8; 32]>,
 }
 
 async fn standings(state: &AppState, watches: &[WatchRef]) -> Vec<Standing> {
@@ -625,20 +768,19 @@ fn settle(state: &AppState, topic: &str, decided: Vec<(WatchRef, u64, Standing)>
     for (watch, revision, standing) in decided {
         let Some(watcher) = registry
             .current(&watch)
-            .filter(|watcher| watcher.revision == revision)
+            .filter(|watcher| watcher.revision == revision && watcher.delivery == Delivery::Queued)
         else {
             continue;
         };
         match standing {
-            Standing::Covered(grant_ids) => {
+            Standing::Covered(_) => {
                 watcher.delivery = Delivery::Current;
-                registry.outbox.push(OwedNotice {
-                    watch,
-                    revision,
-                    grant_ids,
-                });
+                let reachable = watcher.reachable;
+                registry
+                    .outbox
+                    .push((watch.topic, watch.agent), revision, reachable);
             }
-            Standing::Unknown => watcher.delivery = Delivery::Parked,
+            Standing::Unknown => watcher.delivery = Delivery::Held,
             Standing::Ended => ended |= registry.remove(topic, &watch.agent),
         }
     }
@@ -671,32 +813,44 @@ async fn evaluate(state: &AppState, watch: &WatchRef) -> NonblockingEval<Vec<[u8
     }
 }
 
-/// Start a sender for the outbox if a slot is free. At most
-/// [`MAX_NOTICE_SENDS`] senders run, and each empties the outbox before it
-/// ends.
+/// Everything known about one watcher now: the grant evaluator first, because
+/// only it can match a grant to a user, then [`standings`].
+async fn decide(state: &AppState, watch: &WatchRef) -> NonblockingEval<Standing> {
+    match evaluate(state, watch).await {
+        NonblockingEval::Busy => NonblockingEval::Busy,
+        NonblockingEval::Done(ids) if !ids.is_empty() => {
+            NonblockingEval::Done(Standing::Covered(ids))
+        }
+        NonblockingEval::Done(_) => NonblockingEval::Done(
+            standings(state, std::slice::from_ref(watch))
+                .await
+                .pop()
+                .unwrap_or(Standing::Unknown),
+        ),
+    }
+}
+
+/// Start a task for each notice in the outbox that has a free slot.
 fn send_owed(state: &Arc<AppState>) {
     loop {
-        let slot = {
-            let registry = registry(state);
-            if registry.outbox.order.is_empty() {
-                return;
-            }
-            let Ok(slot) = Arc::clone(&registry.outbox.slots).try_acquire_owned() else {
-                return;
-            };
-            slot
-        };
-        let Some(first) = registry(state).outbox.pop() else {
-            continue;
+        let next = registry(state).outbox.start();
+        let Some(NoticeSend {
+            key,
+            revision,
+            slots,
+        }) = next
+        else {
+            return;
         };
         let task_state = Arc::clone(state);
         let admitted = state.spawn_detached(async move {
-            let mut next = Some(first);
-            while let Some(owed) = next {
-                send_notices(&task_state, owed).await;
-                next = registry(&task_state).outbox.pop();
+            send_notices(&task_state, &key, revision).await;
+            drop(slots);
+            {
+                let mut registry = registry(&task_state);
+                let reachable = registry.watcher(&key).is_some_and(|w| w.reachable);
+                registry.outbox.finish(key, reachable);
             }
-            drop(slot);
             send_owed(&task_state);
         });
         if !admitted {
@@ -705,28 +859,53 @@ fn send_owed(state: &Arc<AppState>) {
     }
 }
 
-async fn send_notices(state: &AppState, owed: OwedNotice) {
+/// Send the notice of `key`. It may have waited for a slot, so everything is
+/// decided again, for the registration that holds now.
+async fn send_notices(state: &AppState, key: &OutboxKey, revision: u64) {
     #[cfg(test)]
     super::data_read::test_seam::wait_hold(state).await;
-    let OwedNotice {
-        watch,
-        revision,
-        grant_ids,
-    } = owed;
-    let still_owed = registry(state)
-        .stores
-        .get(&watch.topic)
-        .and_then(|entry| entry.watchers.get(&watch.agent))
-        .is_some_and(|watcher| watcher.revision == revision);
-    if !still_owed {
+    let watch = {
+        let mut registry = registry(state);
+        let Some(watcher) = registry
+            .watcher(key)
+            .filter(|watcher| watcher.revision == revision)
+        else {
+            return;
+        };
+        watcher.seen_in_flight = false;
+        registry.watch_ref(key)
+    };
+    let Some(watch) = watch else { return };
+    let decision = decide(state, &watch).await;
+    let grant_ids = {
+        let mut registry = registry(state);
+        let Some(watcher) = registry
+            .current(&watch)
+            .filter(|watcher| watcher.revision == revision)
+        else {
+            registry.requeue(key, revision);
+            return;
+        };
+        match decision {
+            NonblockingEval::Done(Standing::Covered(ids)) => Some(ids),
+            NonblockingEval::Done(Standing::Unknown) => {
+                watcher.delivery = Delivery::Held;
+                return;
+            }
+            NonblockingEval::Done(Standing::Ended) => {
+                registry.remove(&watch.topic, &watch.agent);
+                None
+            }
+            NonblockingEval::Busy => {
+                registry.requeue(key, revision);
+                return;
+            }
+        }
+    };
+    let Some(grant_ids) = grant_ids else {
+        persist(state).await;
         return;
-    }
-    // The grant may have ended while the notice waited for a slot.
-    let standing = standings(state, std::slice::from_ref(&watch)).await;
-    if matches!(standing.first(), Some(Standing::Ended)) {
-        park_undelivered(state, &watch, revision);
-        return;
-    }
+    };
     let mut delivered = true;
     for grant_id in grant_ids.into_iter().take(MAX_GRANTS_PER_NOTICE_FANOUT) {
         let notice = DataChangedNotice {
@@ -737,50 +916,79 @@ async fn send_notices(state: &AppState, owed: OwedNotice) {
             revision,
         };
         if let Some(payload) = notice.encode() {
-            delivered &= super::data_read::send_frame(state, watch.agent, payload).await;
+            delivered = super::data_read::send_frame(state, watch.agent, payload).await;
+            if !delivered {
+                break;
+            }
         }
     }
-    if !delivered {
-        park_undelivered(state, &watch, revision);
-    }
-}
-
-fn park_undelivered(state: &AppState, watch: &WatchRef, revision: u64) {
     let mut registry = registry(state);
-    if let Some(watcher) = registry
-        .stores
-        .get_mut(&watch.topic)
-        .and_then(|entry| entry.watchers.get_mut(&watch.agent))
-    {
-        // A later change already queued or sent a newer notice.
-        if watcher.revision == revision && watcher.delivery == Delivery::Current {
-            watcher.delivery = Delivery::Parked;
-        }
+    let Some(watcher) = registry.watcher(key) else {
+        return;
+    };
+    if delivered {
+        watcher.reachable = true;
+    } else if watcher.seen_in_flight {
+        registry.requeue(key, revision);
+    } else {
+        // Later changes too: they would only wait for the same grantee.
+        watcher.reachable = false;
+        watcher.delivery = Delivery::Parked;
+        registry.outbox.revisions.remove(key);
     }
 }
 
-/// A sign that a grantee may be reachable again.
 #[derive(Debug, Clone, Copy)]
-pub(super) enum GranteeSeen {
+pub(super) enum GranteeId {
     Agent(AgentId),
     Machine(MachineId),
-    /// Signals were lost: any grantee may be back.
-    Any,
 }
 
-/// Queue the parked notices of the grantee that was seen. Returns the topics
-/// that now need [`deliver_queued`].
-pub(super) fn requeue_parked(state: &AppState, seen: GranteeSeen) -> HashSet<String> {
-    let mut topics = HashSet::new();
-    for (topic, entry) in &mut registry(state).stores {
+#[derive(Debug, Clone, Copy)]
+pub(super) enum GranteeSignal {
+    /// The grantee may be reachable again.
+    Seen(GranteeId),
+    /// The grantee went offline.
+    Lost(GranteeId),
+    /// Signals were lost: any grantee may be back.
+    Missed,
+    /// A notice was queued outside a flush.
+    Retry,
+}
+
+/// Apply `signal` to the watchers. Returns the topics that now need
+/// [`deliver_queued`].
+pub(super) fn apply_signal(state: &AppState, signal: GranteeSignal) -> HashSet<String> {
+    let mut guard = registry(state);
+    let registry = &mut *guard;
+    let mut topics = std::mem::take(&mut registry.retry);
+    let who = match signal {
+        GranteeSignal::Retry => return topics,
+        GranteeSignal::Missed => None,
+        GranteeSignal::Seen(who) | GranteeSignal::Lost(who) => Some(who),
+    };
+    for (topic, entry) in &mut registry.stores {
         for (agent, watcher) in &mut entry.watchers {
-            let matches = match seen {
-                GranteeSeen::Agent(seen) => seen == *agent,
-                GranteeSeen::Machine(seen) => seen == watcher.machine,
-                GranteeSeen::Any => true,
+            let matches = match who {
+                Some(GranteeId::Agent(id)) => id == *agent,
+                Some(GranteeId::Machine(id)) => id == watcher.machine,
+                None => true,
             };
-            if matches && watcher.delivery == Delivery::Parked {
-                watcher.delivery = Delivery::Queued;
+            if !matches {
+                continue;
+            }
+            let queued = match signal {
+                GranteeSignal::Lost(_) => {
+                    watcher.reachable = false;
+                    false
+                }
+                GranteeSignal::Seen(_) => {
+                    registry.outbox.promote(&(topic.clone(), *agent));
+                    watcher.seen()
+                }
+                GranteeSignal::Missed | GranteeSignal::Retry => watcher.requeue_waiting(),
+            };
+            if queued {
                 topics.insert(topic.clone());
             }
         }
@@ -788,12 +996,13 @@ pub(super) fn requeue_parked(state: &AppState, seen: GranteeSeen) -> HashSet<Str
     topics
 }
 
-/// The signals that a grantee is reachable, merged.
+/// The signals that say whether a grantee is reachable, merged.
 pub(super) struct GranteeSignals {
     adverts: Option<Receiver<AgentId>>,
     bindings: Option<Receiver<(AgentId, MachineId)>>,
     peers: Option<Receiver<NetworkEvent>>,
     presence: Option<Receiver<PresenceEvent>>,
+    retry: Arc<Notify>,
 }
 
 /// The next event, `None` when some were lost. Never returns once the
@@ -816,32 +1025,42 @@ impl GranteeSignals {
             bindings: Some(state.agent.subscribe_authenticated_bindings()),
             peers: state.agent.network().map(|network| network.subscribe()),
             presence: state.agent.subscribe_presence().await.ok(),
+            retry: Arc::clone(&registry(state).retry_wake),
         }
     }
 
-    pub(super) async fn next(&mut self) -> GranteeSeen {
+    pub(super) async fn next(&mut self) -> GranteeSignal {
+        use GranteeSignal::{Lost, Missed, Seen};
         loop {
             tokio::select! {
+                () = self.retry.notified() => return GranteeSignal::Retry,
                 advert = next_event(&mut self.adverts) => {
-                    return advert.map_or(GranteeSeen::Any, GranteeSeen::Agent);
+                    return advert.map_or(Missed, |agent| Seen(GranteeId::Agent(agent)));
                 }
                 binding = next_event(&mut self.bindings) => {
-                    return binding.map_or(GranteeSeen::Any, |(agent, _)| GranteeSeen::Agent(agent));
+                    return binding.map_or(Missed, |(agent, _)| Seen(GranteeId::Agent(agent)));
                 }
                 peer = next_event(&mut self.peers) => match peer {
                     Some(NetworkEvent::PeerConnected { peer_id, .. }) => {
-                        return GranteeSeen::Machine(MachineId(peer_id));
+                        return Seen(GranteeId::Machine(MachineId(peer_id)));
+                    }
+                    Some(NetworkEvent::PeerDisconnected { peer_id, .. }) => {
+                        return Lost(GranteeId::Machine(MachineId(peer_id)));
                     }
                     Some(_) => {}
-                    None => return GranteeSeen::Any,
+                    None => return Missed,
                 },
-                presence = next_event(&mut self.presence) => match presence {
-                    Some(PresenceEvent::AgentOnline { agent_id, .. }) => {
-                        return GranteeSeen::Agent(agent_id);
-                    }
-                    Some(PresenceEvent::AgentOffline { .. }) => {}
-                    None => return GranteeSeen::Any,
-                },
+                presence = next_event(&mut self.presence) => {
+                    return match presence {
+                        Some(PresenceEvent::AgentOnline { agent_id, .. }) => {
+                            Seen(GranteeId::Agent(agent_id))
+                        }
+                        Some(PresenceEvent::AgentOffline { agent_id, .. }) => {
+                            Lost(GranteeId::Agent(agent_id))
+                        }
+                        None => Missed,
+                    };
+                }
             }
         }
     }

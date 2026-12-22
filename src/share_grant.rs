@@ -928,12 +928,6 @@ impl ShareGrantStore {
         }
     }
 
-    /// Look up one received grant by id.
-    #[must_use]
-    pub fn received_grant(&self, grant_id: &[u8; 32]) -> Option<ShareGrant> {
-        self.read_state().received.get(grant_id).cloned()
-    }
-
     /// The held grant `grant_id`, if it gives this install `Data` access to
     /// `(group, store)` on `agent`. A grant from this install's own owner is
     /// held as `Issued`, so both roles are read.
@@ -2309,25 +2303,13 @@ impl crate::Agent {
         agent_id: &AgentId,
         machine_id: &MachineId,
     ) -> GrantAccess {
-        self.share_grant_access_eval(agent_id, machine_id, true)
-            .await
-            .access
-    }
-
-    pub(crate) async fn share_grant_access_eval(
-        &self,
-        agent_id: &AgentId,
-        machine_id: &MachineId,
-        allow_evidence_lookup: bool,
-    ) -> GrantAccessEval {
         self.owner_trust()
-            .grant_access_at(
+            .grant_access(
                 &self.contact_store,
                 &self.identity_discovery_cache,
                 &self.revocation_set,
                 agent_id,
                 machine_id,
-                allow_evidence_lookup,
             )
             .await
     }

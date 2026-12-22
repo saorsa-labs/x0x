@@ -94,14 +94,40 @@ fn delivery(state: &AppState, agent: &AgentId) -> Option<Delivery> {
     )
 }
 
-async fn wait_parked(state: &AppState, agent: &AgentId) {
+async fn wait_delivery(state: &AppState, agent: &AgentId, wanted: Option<Delivery>) {
     tokio::time::timeout(Duration::from_secs(20), async {
-        while delivery(state, agent) != Some(Delivery::Parked) {
+        while delivery(state, agent) != wanted {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .expect("undelivered notice is parked");
+    .unwrap_or_else(|_| panic!("{wanted:?}, not {:?}", delivery(state, agent)));
+}
+
+async fn wait_parked(state: &AppState, agent: &AgentId) {
+    wait_delivery(state, agent, Some(Delivery::Parked)).await;
+}
+
+/// Flush a change while no send can finish, so the notice of `peer` waits
+/// where its grant, binding or registration can still change.
+async fn flush_held(state: &Arc<AppState>, peer: AgentId) -> Arc<Semaphore> {
+    let gate = crate::server::data_read::test_seam::hold_serves(state);
+    assert!(!flush_store_change(state, &topic()).await);
+    assert!(registry(state).outbox.in_flight.contains(&(topic(), peer)));
+    gate
+}
+
+async fn wait_sends_done(state: &AppState) {
+    let slots = Arc::clone(&registry(state).outbox.slots);
+    let all = u32::try_from(MAX_NOTICE_SENDS).expect("slots");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        drop(slots.acquire_many(all).await.expect("slots"));
+        while !registry(state).outbox.in_flight.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("sends end");
 }
 
 fn spawn_forwarder(
@@ -138,6 +164,7 @@ async fn data_changed_watch_and_revision_survive_a_grantor_restart() {
     assert!(!flush_store_change(&state, &topic()).await);
     let before = wait_revisions(&state, peer.0, 1).await;
     assert_eq!(before, vec![ahead + 1]);
+    wait_parked(&state, &peer.0).await;
 
     *registry(&state) = DataWatchRegistry::load(dir.path()).await;
     let (_kv_tx, task) = spawn_forwarder(&state);
@@ -213,7 +240,7 @@ async fn data_changed_watch_ends_only_for_a_definite_reason() {
     install_grants(&state, &[Grantee::User(user)]).await;
     watch(&state, peer).await;
     flush_store_change(&state, &topic()).await;
-    assert_eq!(delivery(&state, &peer.0), Some(Delivery::Parked));
+    assert_eq!(delivery(&state, &peer.0), Some(Delivery::Held));
     assert!(revisions_to(&state, peer.0).is_empty());
 
     install_grants(&state, &[]).await;
@@ -308,8 +335,8 @@ async fn data_changed_is_not_sent_to_a_grantee_bound_to_another_machine() {
         )
         .await;
     assert!(!flush_store_change(&state, &topic()).await);
-    assert_eq!(delivery(&state, &peer.0), Some(Delivery::Parked));
-    assert!(registry(&state).outbox.order.is_empty());
+    assert_eq!(delivery(&state, &peer.0), Some(Delivery::Held));
+    assert!(registry(&state).outbox.revisions.is_empty());
     assert!(revisions_to(&state, peer.0).is_empty());
 }
 
@@ -358,7 +385,7 @@ async fn data_changed_sends_are_bounded_and_reach_every_watcher() {
     for _ in 0..2 {
         assert!(!flush_store_change(&state, &topic()).await);
         assert_eq!(slots.available_permits(), 0);
-        assert!(registry(&state).outbox.order.len() <= peers.len());
+        assert!(registry(&state).outbox.revisions.len() <= peers.len());
     }
     assert!(peers.iter().all(|p| revisions_to(&state, p.0).is_empty()));
 
@@ -377,7 +404,7 @@ async fn data_changed_sends_are_bounded_and_reach_every_watcher() {
         .await
         .expect("every watcher is told of the last change");
     }
-    assert!(registry(&state).outbox.order.is_empty());
+    assert!(registry(&state).outbox.revisions.is_empty());
     assert!(
         revisions_to(&state, gone.0).is_empty(),
         "a watch that ended while its notice waited gets nothing"
@@ -401,7 +428,7 @@ async fn data_changed_waits_until_its_revision_is_reserved_on_disk() {
     }
     assert!(flush_store_change(&state, &topic()).await, "tried again");
     assert_eq!(delivery(&state, &peer.0), Some(Delivery::Queued));
-    assert!(registry(&state).outbox.order.is_empty());
+    assert!(registry(&state).outbox.revisions.is_empty());
     assert!(revisions_to(&state, peer.0).is_empty());
 
     registry(&state).path = good;
@@ -409,4 +436,323 @@ async fn data_changed_waits_until_its_revision_is_reserved_on_disk() {
     let sent = wait_revisions(&state, peer.0, 1).await;
     let reloaded = DataWatchRegistry::load(dir.path()).await;
     assert!(reloaded.last_revision >= sent[0]);
+}
+
+/// WHY: an unreachable grantee costs a send slot until the send times out. A
+/// busy store must not pay that again on every change, and the grantee must
+/// still get the newest revision when it is seen.
+#[tokio::test]
+async fn data_changed_offline_watchers_stay_parked_over_repeated_changes() {
+    use crate::server::data_read::test_seam;
+    let (state, _dir) = test_state().await;
+    let online = new_peer();
+    let offline: Vec<_> = (0..MAX_NOTICE_SENDS * 2).map(|_| new_peer()).collect();
+    let grantees: Vec<Grantee> = offline
+        .iter()
+        .chain([&online])
+        .map(|p| Grantee::Agent(p.0))
+        .collect();
+    install_grants(&state, &grantees).await;
+    test_seam::set_online(&state, online.0);
+    for peer in offline.iter().chain([&online]) {
+        watch(&state, *peer).await;
+    }
+    for change in 1..=5 {
+        assert!(!flush_store_change(&state, &topic()).await);
+        assert_eq!(wait_revisions(&state, online.0, change).await.len(), change);
+        for peer in &offline {
+            wait_parked(&state, &peer.0).await;
+        }
+        wait_sends_done(&state).await;
+    }
+    for peer in &offline {
+        assert_eq!(
+            revisions_to(&state, peer.0).len(),
+            1,
+            "sent once, then parked"
+        );
+    }
+
+    let back = offline[0];
+    let topics = apply_signal(&state, GranteeSignal::Seen(GranteeId::Machine(back.1)));
+    assert_eq!(topics, HashSet::from([topic()]));
+    assert!(!deliver_queued(&state, &topic()).await);
+    let told = wait_revisions(&state, back.0, 2).await;
+    assert_eq!(told[1], registry(&state).last_revision, "the newest change");
+    assert_eq!(revisions_to(&state, offline[1].0).len(), 1);
+}
+
+/// WHY: changes that come while a send to an offline grantee is still timing
+/// out must neither take more slots nor keep it from being parked.
+#[tokio::test]
+async fn data_changed_during_a_failing_send_does_not_send_again() {
+    let (state, _dir) = test_state().await;
+    let peer = new_peer();
+    install_grants(&state, &[Grantee::Agent(peer.0)]).await;
+    watch(&state, peer).await;
+    let slots = Arc::clone(&registry(&state).outbox.slots);
+    let gate = flush_held(&state, peer.0).await;
+    for _ in 0..3 {
+        assert!(!flush_store_change(&state, &topic()).await);
+        assert_eq!(slots.available_permits(), MAX_NOTICE_SENDS - 1);
+    }
+    gate.close();
+    wait_parked(&state, &peer.0).await;
+    wait_sends_done(&state).await;
+    let last = registry(&state).last_revision;
+    assert_eq!(revisions_to(&state, peer.0), vec![last]);
+    assert!(registry(&state).outbox.revisions.is_empty());
+}
+
+/// WHY: grantees known to be offline must leave slots free for reachable
+/// ones, also on the first change after they went.
+#[tokio::test]
+async fn data_changed_reachable_watchers_do_not_wait_behind_offline_ones() {
+    let (state, _dir) = test_state().await;
+    let offline: Vec<_> = (0..MAX_NOTICE_SENDS * 3).map(|_| new_peer()).collect();
+    let online = new_peer();
+    let grantees: Vec<Grantee> = offline
+        .iter()
+        .chain([&online])
+        .map(|p| Grantee::Agent(p.0))
+        .collect();
+    install_grants(&state, &grantees).await;
+    for peer in offline.iter().chain([&online]) {
+        watch(&state, *peer).await;
+    }
+    for peer in &offline {
+        let gone = GranteeSignal::Lost(GranteeId::Agent(peer.0));
+        assert!(apply_signal(&state, gone).is_empty());
+    }
+    let gate = flush_held(&state, online.0).await;
+    {
+        let registry = registry(&state);
+        assert_eq!(registry.outbox.in_flight.len(), MAX_UNREACHABLE_SENDS + 1);
+        assert_eq!(
+            registry.outbox.slots.available_permits(),
+            MAX_NOTICE_SENDS - MAX_UNREACHABLE_SENDS - 1
+        );
+    }
+    let back = registry(&state).outbox.unreachable[5].clone();
+    apply_signal(&state, GranteeSignal::Seen(GranteeId::Agent(back.1)));
+    send_owed(&state);
+    assert!(
+        registry(&state).outbox.in_flight.contains(&back),
+        "a waiting grantee that is seen again goes first"
+    );
+    gate.close();
+    wait_sends_done(&state).await;
+}
+
+/// WHY: the binding or the evidence can go while a notice waits for a slot.
+/// Then it must not be sent, and the watch must be kept.
+#[tokio::test]
+async fn data_changed_waiting_notice_is_held_when_it_can_no_longer_be_decided() {
+    for case in ["rebound", "user-grant-without-proof"] {
+        let (state, _dir) = test_state().await;
+        let peer = new_peer();
+        install_grants(&state, &[Grantee::Agent(peer.0)]).await;
+        crate::server::data_read::test_seam::set_online(&state, peer.0);
+        watch(&state, peer).await;
+        let gate = flush_held(&state, peer.0).await;
+        if case == "rebound" {
+            state
+                .agent
+                .record_authenticated_binding_for_testing(
+                    peer.0,
+                    MachineId(rand::random()),
+                    now_ms() / 1000,
+                )
+                .await;
+        } else {
+            let user = UserKeypair::generate().expect("user").user_id();
+            install_grants(&state, &[Grantee::User(user)]).await;
+        }
+        gate.close();
+        wait_delivery(&state, &peer.0, Some(Delivery::Held)).await;
+        assert!(revisions_to(&state, peer.0).is_empty(), "{case}");
+    }
+}
+
+/// WHY: only the grant evaluator can match a grant to a user. A grantee that
+/// holds no other grant must still be told.
+#[tokio::test]
+async fn data_changed_is_sent_to_a_proven_grantee_of_a_user_grant() {
+    let (state, _dir) = test_state().await;
+    let user = UserKeypair::generate().expect("user");
+    let key = AgentKeypair::generate().expect("agent");
+    let peer = (key.agent_id(), MachineId(rand::random()));
+    install_grants(&state, &[Grantee::User(user.user_id())]).await;
+    crate::server::data_read::test_seam::set_online(&state, peer.0);
+    let cert = crate::identity::AgentCertificate::issue(&user, &key).expect("cert");
+    state
+        .agent
+        .record_authenticated_binding_for_testing(peer.0, peer.1, now_ms() / 1000)
+        .await;
+    state
+        .agent
+        .upsert_discovered_agent_for_test(crate::DiscoveredAgent {
+            self_name: None,
+            agent_id: peer.0,
+            machine_id: peer.1,
+            user_id: Some(user.user_id()),
+            addresses: Vec::new(),
+            announced_at: now_ms() / 1000,
+            last_seen: now_ms() / 1000,
+            machine_public_key: Vec::new(),
+            nat_type: None,
+            can_receive_direct: None,
+            is_relay: None,
+            is_coordinator: None,
+            reachable_via: Vec::new(),
+            relay_candidates: Vec::new(),
+            cert_not_after: cert.not_after(),
+            agent_certificate: Some(cert),
+            agent_public_key: key.public_key().as_bytes().to_vec(),
+            cert_digest: None,
+        })
+        .await;
+    watch(&state, peer).await;
+    assert!(!flush_store_change(&state, &topic()).await);
+    assert_eq!(wait_revisions(&state, peer.0, 1).await.len(), 1);
+}
+
+/// WHY: a grant that ends while the notice waits for a slot ends the watch,
+/// on disk too, so it does not keep one of the store's places.
+#[tokio::test]
+async fn data_changed_waiting_notice_of_an_ended_grant_removes_the_watch() {
+    let (state, dir) = test_state().await;
+    let peer = new_peer();
+    install_grants(&state, &[Grantee::Agent(peer.0)]).await;
+    watch(&state, peer).await;
+    let gate = flush_held(&state, peer.0).await;
+    install_grants(&state, &[]).await;
+    gate.close();
+    wait_delivery(&state, &peer.0, None).await;
+    wait_sends_done(&state).await;
+    assert!(revisions_to(&state, peer.0).is_empty());
+    let reloaded = DataWatchRegistry::load(dir.path()).await;
+    assert!(!reloaded.is_topic_watched(&topic()));
+}
+
+/// WHY: a waiting notice was allowed for the machine that had asked then. If
+/// the grantee registers from another machine meanwhile, that decision must
+/// not be used: the notice goes out only if the new registration allows it.
+#[tokio::test]
+async fn data_changed_waiting_notice_is_decided_for_the_new_registration() {
+    for new_machine_allowed in [false, true] {
+        let (state, _dir) = test_state().await;
+        let old = new_peer();
+        let new = (old.0, MachineId(rand::random()));
+        install_grants(&state, &[Grantee::Agent(old.0)]).await;
+        crate::server::data_read::test_seam::set_online(&state, old.0);
+        watch(&state, old).await;
+        let gate = flush_held(&state, old.0).await;
+        let bound = if new_machine_allowed { new.1 } else { old.1 };
+        state
+            .agent
+            .record_authenticated_binding_for_testing(old.0, bound, now_ms() / 1000)
+            .await;
+        watch(&state, new).await;
+        gate.close();
+        wait_sends_done(&state).await;
+        if new_machine_allowed {
+            assert_eq!(delivery(&state, &old.0), Some(Delivery::Current));
+            assert_eq!(revisions_to(&state, old.0).len(), 1);
+        } else {
+            assert_eq!(delivery(&state, &old.0), Some(Delivery::Held));
+            assert!(revisions_to(&state, old.0).is_empty());
+        }
+    }
+}
+
+/// WHY: a grant evaluation that is busy just before the send must neither
+/// send nor lose the notice.
+#[tokio::test]
+async fn data_changed_busy_at_send_time_is_sent_by_the_forwarder() {
+    use crate::server::data_read::test_seam;
+    let (state, _dir) = test_state().await;
+    let peer = new_peer();
+    install_grants(&state, &[Grantee::Agent(peer.0)]).await;
+    test_seam::set_online(&state, peer.0);
+    watch(&state, peer).await;
+    let gate = flush_held(&state, peer.0).await;
+    test_seam::set_busy(&state, peer.0, true);
+    gate.close();
+    wait_delivery(&state, &peer.0, Some(Delivery::Queued)).await;
+    assert!(revisions_to(&state, peer.0).is_empty());
+    let (_kv_tx, task) = spawn_forwarder(&state);
+    test_seam::set_busy(&state, peer.0, false);
+    assert_eq!(wait_revisions(&state, peer.0, 1).await.len(), 1);
+    task.abort();
+}
+
+/// WHY: a request from a parked grantee shows that it is back, so its owed
+/// notice must go out without another change.
+#[tokio::test]
+async fn data_changed_parked_notice_is_sent_when_the_grantee_asks_again() {
+    let (state, _dir) = test_state().await;
+    let peer = new_peer();
+    install_grants(&state, &[Grantee::Agent(peer.0)]).await;
+    watch(&state, peer).await;
+    flush_store_change(&state, &topic()).await;
+    wait_parked(&state, &peer.0).await;
+    wait_sends_done(&state).await;
+    let (_kv_tx, task) = spawn_forwarder(&state);
+    watch(&state, peer).await;
+    assert_eq!(wait_revisions(&state, peer.0, 2).await.len(), 2);
+    task.abort();
+}
+
+/// WHY: without a saved revision reservation the first notice is not sent, so
+/// the grantee must not be told that it will be.
+#[tokio::test]
+async fn data_changed_watch_is_not_promised_when_it_cannot_be_saved() {
+    let (state, dir) = test_state().await;
+    let peer = new_peer();
+    install_grants(&state, &[Grantee::Agent(peer.0)]).await;
+    let not_a_dir = dir.path().join("not-a-dir");
+    std::fs::write(&not_a_dir, b"x").expect("write");
+    let good = registry(&state).path.replace(not_a_dir.join(FILE_NAME));
+    assert_eq!(watch(&state, peer).await, Some(false));
+    assert_eq!(watch(&state, peer).await, Some(false), "still not saved");
+    registry(&state).path = good;
+    assert_eq!(watch(&state, peer).await, Some(true));
+    let reloaded = DataWatchRegistry::load(dir.path()).await;
+    assert!(reloaded.is_topic_watched(&topic()));
+}
+
+/// WHY: a name that no notice can carry would hold a place for ever.
+#[tokio::test]
+async fn data_watch_file_entries_with_invalid_names_are_ignored() {
+    let dir = tempfile::tempdir().expect("dir");
+    let long = "x".repeat(257);
+    let names = [
+        (GROUP, STORE),
+        ("", STORE),
+        (GROUP, ""),
+        (GROUP, ".."),
+        ("a/b", STORE),
+        (GROUP, long.as_str()),
+    ];
+    let file = WatchFile {
+        version: FORMAT_VERSION,
+        revision_floor: 1,
+        watches: names
+            .iter()
+            .map(|(group, store)| WatchEntry {
+                group: (*group).to_string(),
+                store: (*store).to_string(),
+                agent_id: "11".repeat(32),
+                machine_id: "22".repeat(32),
+            })
+            .collect(),
+    };
+    std::fs::write(
+        dir.path().join(FILE_NAME),
+        serde_json::to_vec(&file).expect("json"),
+    )
+    .expect("write");
+    let loaded = DataWatchRegistry::load(dir.path()).await;
+    assert_eq!(loaded.watched_topics(), vec![topic()]);
 }

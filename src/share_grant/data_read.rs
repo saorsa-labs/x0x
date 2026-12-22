@@ -577,7 +577,7 @@ pub struct DataChangedNotice {
     pub revision: u64,
 }
 
-fn store_id_ok(part: &str) -> bool {
+pub(crate) fn store_id_ok(part: &str) -> bool {
     field_ok(part) && !matches!(part, "." | "..") && !part.contains('/')
 }
 

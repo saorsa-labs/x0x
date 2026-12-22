@@ -1397,6 +1397,7 @@ async fn sharecap_data_mutation_pushes_notice_and_emits_on_events_ws_and_webhook
     let grantor_agent = grantor.agent.agent_id();
     let grantor_machine = grantor.agent.machine_id();
     let grantee_agent = grantee.agent.agent_id();
+    test_seam::set_online(&grantor, grantee_agent);
 
     let inv_task = tokio::spawn(
         crate::server::kv_change_events::forward_grant_data_invalidations(
@@ -2176,6 +2177,7 @@ async fn sharecap_data_old_grantee_without_opt_in_receives_nothing_new() {
 async fn sharecap_data_coalescing_and_rate_cap_bound_fanout() {
     let (grantor, _dir) = state_with_store().await;
     let (grantee, machine) = bound_sender(&grantor).await;
+    test_seam::set_online(&grantor, grantee);
     install_grant(&grantor, grantee, vec![data_cap(DataAccess::Ro)]).await;
 
     let (_, reply_bytes) = serve_data_read(
@@ -2283,8 +2285,10 @@ async fn sharecap_data_strangers_cannot_suppress_a_grantors_notice() {
     }
     {
         let tracker = tracker(&grantee);
-        assert_eq!(tracker.in_flight, 0, "a stranger must not start a task");
-        assert!(tracker.inbound_limits.is_empty());
+        assert!(
+            tracker.inbound.is_empty(),
+            "a stranger must not start a task"
+        );
         assert!(!tracker.resync_scheduled);
     }
     deliver(
@@ -2298,27 +2302,177 @@ async fn sharecap_data_strangers_cannot_suppress_a_grantors_notice() {
     assert_eq!(event.data["revision"], 1);
 }
 
-/// WHY: a grantor over its limit loses notices, so listeners must be told to
-/// re-read, once for the whole window.
+async fn wait_inboxes_done(state: &AppState) {
+    while !tracker(state).inbound.is_empty() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// WHY: a grantor that sends faster than it may must not flood listeners, and
+/// what is merged must end with its newest change, not with a `resync`.
 #[tokio::test(start_paused = true)]
-async fn sharecap_data_changed_drops_over_the_cap_give_one_resync() {
+async fn sharecap_data_changed_bursts_for_one_store_are_merged() {
     let now = unix_secs();
     let (grantor, _gdir, _owner, grantee, _edir, _gm, grant) =
         setup_grantor_and_grantee(DataAccess::Ro, now.saturating_sub(30), now + 3_600).await;
     let from = (grantor.agent.agent_id(), grantor.agent.machine_id());
     let mut rx = grantee.broadcast_tx.subscribe();
-
-    for revision in 1..=(DATA_CHANGED_INBOUND_SLOTS as u64 + 5) {
+    deliver(&grantee, from, &notice(&grant, 1)).await;
+    assert_eq!(next_event(&mut rx).await.data["revision"], 1);
+    for revision in 2..=200 {
         deliver(&grantee, from, &notice(&grant, revision)).await;
     }
-    assert_eq!(
-        tracker(&grantee).in_flight,
-        DATA_CHANGED_INBOUND_SLOTS,
-        "notice tasks in flight are bounded"
-    );
-    while tracker(&grantee).in_flight > 0 {
-        tokio::task::yield_now().await;
+    assert_eq!(next_event(&mut rx).await.data["revision"], 200);
+    wait_inboxes_done(&grantee).await;
+    assert!(rx.try_recv().is_err());
+    assert!(!tracker(&grantee).resync_scheduled);
+}
+
+/// WHY: one grantor may push once a second for each store and grant. A
+/// grantee of many busy stores must get every change, and never the `resync`
+/// that makes its listeners re-read everything.
+#[tokio::test(start_paused = true)]
+async fn sharecap_data_changed_many_busy_stores_cause_no_resync() {
+    const STORES: usize = 40;
+    let now = unix_secs();
+    let (grantor, _gdir, owner, grantee, _edir, _gm, _grant) =
+        setup_grantor_and_grantee(DataAccess::Ro, now - 30, now + 3_600).await;
+    let from = (grantor.agent.agent_id(), grantor.agent.machine_id());
+    let stores: Vec<String> = (0..STORES).map(|i| format!("store-{i}")).collect();
+    let caps: Vec<ShareCap> = stores
+        .iter()
+        .map(|store| ShareCap::Data {
+            group: GROUP.to_string(),
+            store: store.clone(),
+            access: DataAccess::Ro,
+        })
+        .collect();
+    let held = Arc::new(ShareGrantStore::in_memory(grantee.agent.agent_id(), None));
+    let mut grants = Vec::new();
+    for _ in 0..2 {
+        let grant = ShareGrant::sign(
+            &owner,
+            rand::random(),
+            Grantee::Agent(grantee.agent.agent_id()),
+            vec![from.0],
+            caps.clone(),
+            now - 30,
+            now + 3_600,
+        )
+        .expect("sign");
+        held.accept(grant.clone(), now).await.expect("accept");
+        grants.push(grant);
     }
+    grantee.agent.install_share_grant_store(held);
+
+    for revision in 1..=30 {
+        for store in &stores {
+            for grant in &grants {
+                let notice = DataChangedNotice {
+                    store_id: store.clone(),
+                    ..notice(grant, revision)
+                };
+                deliver(&grantee, from, &notice).await;
+            }
+        }
+        tokio::time::sleep(DATA_CHANGED_INBOUND_INTERVAL).await;
+        let tracker = tracker(&grantee);
+        assert!(!tracker.resync_scheduled, "round {revision}");
+        assert_eq!(tracker.entries.len(), STORES * 2);
+        assert!(tracker
+            .entries
+            .values()
+            .all(|retained| retained.event.revision == revision));
+    }
+}
+
+/// WHY: the consumer also hands replies to waiting reads, so a writer that
+/// holds the contacts must not stop it. The notice is checked when the lock
+/// is free, and a stranger's then leaves nothing behind.
+#[tokio::test]
+async fn sharecap_data_changed_does_not_hold_the_consumer_on_a_busy_lock() {
+    let now = unix_secs();
+    let (grantor, _gdir, _owner, grantee, _edir, _gm, grant) =
+        setup_grantor_and_grantee(DataAccess::Ro, now.saturating_sub(30), now + 3_600).await;
+    let from = (grantor.agent.agent_id(), grantor.agent.machine_id());
+    let stranger_owner = UserKeypair::generate().expect("stranger");
+    let stranger = AgentKeypair::generate().expect("stranger").agent_id();
+    let self_signed = ShareGrant::sign(
+        &stranger_owner,
+        rand::random(),
+        Grantee::Agent(grantee.agent.agent_id()),
+        vec![stranger],
+        vec![data_cap(DataAccess::Ro)],
+        now - 30,
+        now + 3_600,
+    )
+    .expect("sign");
+    grantee
+        .agent
+        .share_grant_store()
+        .expect("grants")
+        .accept(self_signed.clone(), now)
+        .await
+        .expect("accept");
+    let mut rx = grantee.broadcast_tx.subscribe();
+    let (tx, reply_rx) = oneshot::channel();
+    let request_id = "ab".repeat(16);
+    grantee
+        .data_read_waiters
+        .lock()
+        .unwrap()
+        .insert(request_id.clone(), (from.0, tx));
+
+    let contacts = Arc::clone(&grantee.contacts);
+    let held = contacts.write().await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        deliver(
+            &grantee,
+            (stranger, MachineId([7; 32])),
+            &notice(&self_signed, 1),
+        )
+        .await;
+        deliver(&grantee, from, &notice(&grant, 1)).await;
+        let reply = DataReadReply::status(&request_id, DataReadStatus::NotFound)
+            .encode()
+            .expect("reply");
+        handle_data_read_typed(&grantee, &serve_slots(), typed(from.0, from.1, reply)).await;
+        reply_rx.await.expect("reply");
+    })
+    .await
+    .expect("the consumer does not wait for the contacts");
+    assert!(rx.try_recv().is_err(), "nothing is emitted unchecked");
+    drop(held);
+
+    let event = next_event(&mut rx).await;
+    assert_eq!(event.data["grant_id"], grant.id_hex());
+    tokio::time::timeout(Duration::from_secs(20), wait_inboxes_done(&grantee))
+        .await
+        .expect("inboxes end");
+    assert!(rx.try_recv().is_err(), "nothing from the stranger");
+    assert!(!tracker(&grantee).resync_scheduled);
+}
+
+/// WHY: notices with no room are lost, so listeners must be told to re-read,
+/// once for all of them.
+#[tokio::test(start_paused = true)]
+async fn sharecap_data_changed_drops_over_the_cap_give_one_resync() {
+    let now = unix_secs();
+    let (grantor, _gdir, _owner, grantee, _edir, _gm, grant) =
+        setup_grantor_and_grantee(DataAccess::Ro, now.saturating_sub(30), now + 3_600).await;
+    let agent = grantor.agent.agent_id();
+    let mut rx = grantee.broadcast_tx.subscribe();
+
+    for i in 0..DATA_CHANGED_INBOUND_STORES_CAP + 5 {
+        let mut machine = [0; 32];
+        machine[..8].copy_from_slice(&i.to_be_bytes());
+        deliver(&grantee, (agent, MachineId(machine)), &notice(&grant, 1)).await;
+    }
+    assert_eq!(
+        tracker(&grantee).inbound[&agent].stores.len(),
+        DATA_CHANGED_INBOUND_STORES_CAP
+    );
+    wait_inboxes_done(&grantee).await;
     let sse = crate::server::sse::events_sse(
         State(Arc::clone(&grantee)),
         Some(axum::extract::Extension(
@@ -2546,13 +2700,12 @@ async fn sharecap_data_changed_needs_an_accepted_grantor_and_an_active_grant() {
             _ => {}
         }
         let mut rx = grantee.broadcast_tx.subscribe();
-        for revision in 1..=u64::from(DATA_CHANGED_INBOUND_PER_WINDOW) + 5 {
+        for revision in 1..=20 {
             deliver(&grantee, from, &notice(&grant, revision)).await;
         }
         {
             let tracker = tracker(&grantee);
-            assert_eq!(tracker.in_flight, 0, "{case}: no slot");
-            assert!(tracker.inbound_limits.is_empty(), "{case}: no rate limit");
+            assert!(tracker.inbound.is_empty(), "{case}: no inbox");
             assert!(!tracker.resync_scheduled, "{case}: no resync");
             assert!(tracker.entries.is_empty(), "{case}: nothing retained");
         }
@@ -2600,7 +2753,7 @@ async fn sharecap_data_changed_is_accepted_between_agents_of_one_owner() {
 
     let mut rx = grantee.broadcast_tx.subscribe();
     deliver(&grantee, from, &notice(&for_another, 1)).await;
-    assert!(tracker(&grantee).inbound_limits.is_empty());
+    assert!(tracker(&grantee).inbound.is_empty());
     deliver(&grantee, from, &notice(&grant, 2)).await;
     let event = next_event(&mut rx).await;
     assert_eq!(event.event_type, GRANT_DATA_CHANGED_EVENT);
