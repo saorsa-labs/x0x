@@ -1,11 +1,11 @@
-//! Cross-version wire compatibility test pinning `fips204` 0.4.6 → 0.5.1 for ML-DSA-65.
+//! Cross-version wire compatibility test pinning `fips204` 0.4.6 → 0.5.2 for ML-DSA-65.
 //!
 //! Provenance: the fixture in `tests/fixtures/fips204_046_ml_dsa_65.json` was
 //! generated under `fips204 0.4.6` by `saorsa-pqc`'s `scripts/gen_fips204_046_vectors`.
 //!
 //! These tests back the `CHANGELOG.md` claim that ML-DSA-65 key and signature
 //! encodings, deterministic seeded keygen/signing, and verification results are
-//! unchanged between `fips204 0.4.6` and `fips204 0.5.1`.
+//! unchanged between `fips204 0.4.6` and `fips204 0.5.2`.
 
 use ant_quic::crypto::raw_public_keys::pqc::{verify_with_ml_dsa, MlDsaSignature};
 use fips204::ml_dsa_65::{self, PK_LEN, SIG_LEN, SK_LEN};
@@ -107,7 +107,7 @@ fn ml_dsa_65_046_keys_deserialize_and_match_seeded_keygen() {
     {
         let pk = Box::new(
             ml_dsa_65::PublicKey::try_from_bytes(*to_boxed_array::<PK_LEN>(&v.pk))
-                .expect("0.4.6 public key must deserialize under 0.5.1"),
+                .expect("0.4.6 public key must deserialize under 0.5.2"),
         );
         assert_eq!(pk.into_bytes().as_slice(), v.pk.as_slice());
     }
@@ -115,7 +115,7 @@ fn ml_dsa_65_046_keys_deserialize_and_match_seeded_keygen() {
     {
         let sk = Box::new(
             ml_dsa_65::PrivateKey::try_from_bytes(*to_boxed_array::<SK_LEN>(&v.sk))
-                .expect("0.4.6 secret key must deserialize under 0.5.1"),
+                .expect("0.4.6 secret key must deserialize under 0.5.2"),
         );
         assert_eq!(sk.get_public_key().into_bytes().as_slice(), v.pk.as_slice());
         assert_eq!(sk.into_bytes().as_slice(), v.sk.as_slice());
@@ -134,20 +134,20 @@ fn ml_dsa_65_046_signatures_verify_reproduce_and_reject_tampering() {
 
     let pk = Box::new(
         ml_dsa_65::PublicKey::try_from_bytes(*to_boxed_array::<PK_LEN>(&v.pk))
-            .expect("0.4.6 public key must deserialize under 0.5.1"),
+            .expect("0.4.6 public key must deserialize under 0.5.2"),
     );
     let sk = Box::new(
         ml_dsa_65::PrivateKey::try_from_bytes(*to_boxed_array::<SK_LEN>(&v.sk))
-            .expect("0.4.6 secret key must deserialize under 0.5.1"),
+            .expect("0.4.6 secret key must deserialize under 0.5.2"),
     );
     let sig_empty = to_boxed_array::<SIG_LEN>(&v.sig_empty_ctx);
     let sig_ctx = to_boxed_array::<SIG_LEN>(&v.sig_with_ctx);
 
-    // 0.4.6 signatures verify under 0.5.1 with both empty and non-empty contexts.
+    // 0.4.6 signatures verify under 0.5.2 with both empty and non-empty contexts.
     assert!(pk.verify(&v.message, &sig_empty, &[]));
     assert!(pk.verify(&v.message, &sig_ctx, &v.context));
 
-    // Seeded signing under 0.5.1 reproduces the 0.4.6 signature bytes verbatim.
+    // Seeded signing under 0.5.2 reproduces the 0.4.6 signature bytes verbatim.
     let repro_empty = Box::new(
         sk.try_sign_with_seed(&v.sign_seed, &v.message, &[])
             .expect("seeded sign with empty context"),
