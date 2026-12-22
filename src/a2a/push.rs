@@ -1,6 +1,6 @@
 //! A2A-over-x0x push notification configuration, SSRF validation, signing, and delivery.
 
-use crate::a2a::binding::{encode_envelope, BindingEnvelope, KIND_PUSH_RECEIPT};
+use crate::a2a::binding::{encode_envelope, BindingEnvelope, KIND_PUSH_RECEIPT, MAX_PEER_ID_BYTES};
 use crate::dm::{DmError, DmSendConfig};
 use crate::groups::card::AgentCard;
 use crate::identity::{AgentId, AgentKeypair};
@@ -1042,8 +1042,8 @@ impl<T: Clone> RetainedPushes<T> {
 ///
 /// # Errors
 ///
-/// Returns an error when the signature does not verify for `sender`. Such a
-/// push gets no receipt.
+/// Returns an error when the `task_id` is longer than [`MAX_PEER_ID_BYTES`] or
+/// the signature does not verify for `sender`. Such a push gets no receipt.
 pub(crate) fn admit_push<T: Clone>(
     guard: &PushReplayGuard,
     retained: &RetainedPushes<T>,
@@ -1053,6 +1053,17 @@ pub(crate) fn admit_push<T: Clone>(
     build: impl FnOnce(u64) -> T,
     publish: impl FnOnce(T),
 ) -> Result<PushAdmission, PushConfigError> {
+    // The replay guard bounds its entries by count, not by size.
+    if payload.task_id.len() > MAX_PEER_ID_BYTES {
+        tracing::warn!(
+            sender = %hex::encode(sender.0),
+            len = payload.task_id.len(),
+            "dropping A2A push whose task id is too long"
+        );
+        return Err(PushConfigError::Rejected(format!(
+            "task id is longer than {MAX_PEER_ID_BYTES} bytes"
+        )));
+    }
     let now = current_unix_secs();
     let admission = match verify_push_payload_fresh(
         payload,
@@ -1768,6 +1779,36 @@ mod tests {
             SignedPushReceipt::sign(&kp, "c".to_string(), &push, PushAdmission::Duplicate)
                 .expect("sign");
         assert_eq!(duplicate.into_result(), Ok(()));
+    }
+
+    #[test]
+    fn a_push_with_an_oversized_task_id_leaves_no_state() {
+        let kp = test_kp();
+        let guard = PushReplayGuard::new();
+        let retained = RetainedPushes::new();
+        let offer = |len: usize| {
+            let task_id = "t".repeat(len);
+            let push = sign_push_payload(&kp, &note(&task_id, 1, 0, &Value::Null), None, {
+                current_unix_secs()
+            })
+            .expect("sign");
+            admit_push(
+                &guard,
+                &retained,
+                kp.agent_id(),
+                &push,
+                len,
+                |_| (),
+                |()| {},
+            )
+        };
+        assert!(matches!(
+            offer(MAX_PEER_ID_BYTES + 1),
+            Err(PushConfigError::Rejected(_))
+        ));
+        assert!(guard.senders.lock().expect("lock").is_empty());
+        assert!(retained.snapshot().is_empty());
+        assert_eq!(offer(MAX_PEER_ID_BYTES), Ok(PushAdmission::Accepted));
     }
 
     #[test]

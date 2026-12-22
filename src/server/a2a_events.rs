@@ -1,15 +1,16 @@
 //! Bridges verified inbound A2A-over-x0x stream and push envelopes to local SSE and WebSocket clients.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Instant;
 
 use tokio::sync::{broadcast, Semaphore};
 
 use crate::a2a::binding::{
-    decode_envelope, probe_binding_version, BindingConfig, JsonRpcError, JsonRpcResponse,
-    KIND_PUSH, KIND_REQUEST, KIND_RESPONSE, KIND_STREAM, KIND_STREAM_CANCEL, KIND_STREAM_END,
-    MAX_CONCURRENT_PUSH_RECEIPTS, X0X_BINDING_VERSION,
+    decode_envelope, probe_binding_version, send_stream_cancel, BindingConfig, JsonRpcError,
+    JsonRpcResponse, StreamOwner, KIND_PUSH, KIND_REQUEST, KIND_RESPONSE, KIND_STREAM,
+    KIND_STREAM_CANCEL, KIND_STREAM_END, MAX_CONCURRENT_ORPHAN_CANCELS,
+    MAX_CONCURRENT_PUSH_RECEIPTS, MAX_PEER_ID_BYTES, X0X_BINDING_VERSION,
 };
 use crate::a2a::push::{
     admit_push, send_push_receipt, PushAdmission, PushReplayGuard, RetainedPushes,
@@ -201,6 +202,14 @@ impl A2aEventTracker {
     }
 }
 
+impl StreamOwner for A2aEventTracker {
+    fn owns_stream(&self, peer: &AgentId, corr_id: &str) -> bool {
+        self.expected_streams
+            .lock()
+            .map_or(true, |map| map.contains_key(&(*peer, corr_id.to_string())))
+    }
+}
+
 /// Which pushes one `/events` or `/ws` client has already been given.
 ///
 /// A push can reach a client both from the retained store and from the live
@@ -266,7 +275,15 @@ impl A2aPushCursor {
     }
 }
 
-/// Answer owed to a peer for one push.
+/// Answer owed to a peer for one inbound A2A DM.
+pub(super) enum A2aReplyDue {
+    PushReceipt(PushReceiptDue),
+    /// The peer streams to a `corrId` that this daemon does not track.
+    CancelStream {
+        corr_id: String,
+    },
+}
+
 pub(super) struct PushReceiptDue {
     corr_id: String,
     payload: SignedPushPayload,
@@ -279,12 +296,13 @@ pub(super) struct PushReceiptDue {
 /// Unverified senders, rejected trust decisions, unrequested stream frames,
 /// stale or replayed pushes, and push payloads whose ML-DSA-65 signature fails
 /// verification against `msg.sender` are dropped. A push with a valid signature
-/// gets a receipt even when it is refused.
+/// gets a receipt even when it is refused, and an unrequested stream frame is
+/// answered with a `stream-cancel`.
 pub(super) fn handle_inbound_a2a_dm(
     broadcast_tx: &broadcast::Sender<SseEvent>,
     tracker: &A2aEventTracker,
     msg: &DirectMessage,
-) -> Option<PushReceiptDue> {
+) -> Option<A2aReplyDue> {
     if msg
         .trust_decision
         .is_some_and(|d| d != TrustDecision::Accept)
@@ -303,11 +321,15 @@ pub(super) fn handle_inbound_a2a_dm(
     let sender = hex::encode(msg.sender.as_bytes());
     match envelope.kind.as_str() {
         KIND_STREAM => {
-            if envelope.seq.is_none()
-                || !tracker.touch_expected_stream(&msg.sender, &envelope.corr_id)
-            {
-                return None;
+            if !tracker.touch_expected_stream(&msg.sender, &envelope.corr_id) {
+                return (envelope.corr_id.len() <= MAX_PEER_ID_BYTES).then_some(
+                    A2aReplyDue::CancelStream {
+                        corr_id: envelope.corr_id,
+                    },
+                );
             }
+            // A frame without `seq` only asks whether the stream is still open.
+            envelope.seq?;
             let _ = broadcast_tx.send(SseEvent {
                 event_type: A2A_STREAM_EVENT.to_string(),
                 data: serde_json::json!({
@@ -376,11 +398,11 @@ pub(super) fn handle_inbound_a2a_dm(
                 },
             )
             .ok()?;
-            Some(PushReceiptDue {
+            Some(A2aReplyDue::PushReceipt(PushReceiptDue {
                 corr_id: envelope.corr_id,
                 payload: signed,
                 admission,
-            })
+            }))
         }
         _ => None,
     }
@@ -409,10 +431,34 @@ fn spawn_push_receipt(
     });
 }
 
+fn spawn_orphan_cancel(
+    state: &Arc<AppState>,
+    slots: &Arc<Semaphore>,
+    peer: AgentId,
+    corr_id: String,
+) {
+    if state.agent.a2a_stream_owners().any_owns(&peer, &corr_id) {
+        return;
+    }
+    // Without a slot the next frame of that stream tries again.
+    let Ok(slot) = Arc::clone(slots).try_acquire_owned() else {
+        return;
+    };
+    let agent = Arc::clone(&state.agent);
+    let _ = state.spawn_detached_with_abort(async move {
+        let _slot = slot;
+        let send_config = BindingConfig::default().send_config;
+        send_stream_cancel(&agent, send_config, peer, corr_id, None).await;
+    });
+}
+
 /// Background listener forwarding verified A2A stream/push DMs to `state.broadcast_tx`.
 pub(super) async fn run_a2a_event_listener(state: Arc<AppState>) {
+    let owner: Weak<dyn StreamOwner> = Arc::<A2aEventTracker>::downgrade(&state.a2a_tracker);
+    state.agent.a2a_stream_owners().register(owner);
     let mut rx = state.agent.subscribe_direct();
     let receipt_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_PUSH_RECEIPTS));
+    let cancel_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_ORPHAN_CANCELS));
     loop {
         let msg = tokio::select! {
             biased;
@@ -420,9 +466,14 @@ pub(super) async fn run_a2a_event_listener(state: Arc<AppState>) {
             msg = rx.recv() => msg,
         };
         let Some(msg) = msg else { break };
-        let due = handle_inbound_a2a_dm(&state.broadcast_tx, &state.a2a_tracker, &msg);
-        if let Some(due) = due {
-            spawn_push_receipt(&state, &receipt_slots, msg.sender, due);
+        match handle_inbound_a2a_dm(&state.broadcast_tx, &state.a2a_tracker, &msg) {
+            None => {}
+            Some(A2aReplyDue::PushReceipt(due)) => {
+                spawn_push_receipt(&state, &receipt_slots, msg.sender, due);
+            }
+            Some(A2aReplyDue::CancelStream { corr_id }) => {
+                spawn_orphan_cancel(&state, &cancel_slots, msg.sender, corr_id);
+            }
         }
     }
 }
@@ -665,9 +716,12 @@ pub(super) mod tests {
             let msg = dm_from(&sender, encode_envelope(&envelope).expect("encode"), true);
             let forwarded = tx.subscribe();
             let due = handle_inbound_a2a_dm(&tx, &tracker, &msg);
-            let admission = due.map(|due| {
-                assert_eq!(due.corr_id, "c");
-                due.admission
+            let admission = due.map(|due| match due {
+                A2aReplyDue::PushReceipt(due) => {
+                    assert_eq!(due.corr_id, "c");
+                    due.admission
+                }
+                A2aReplyDue::CancelStream { .. } => panic!("a push is not a stream"),
             });
             assert_eq!(
                 !forwarded.is_empty(),
@@ -697,6 +751,39 @@ pub(super) mod tests {
         let envelope = BindingEnvelope::new_stream_request(corr_id.to_string(), None, &request)
             .expect("stream request");
         encode_envelope(&envelope).expect("encode")
+    }
+
+    #[test]
+    fn frames_of_an_untracked_stream_are_due_a_cancel() {
+        let peer = AgentKeypair::generate().expect("peer");
+        let (tx, mut rx) = broadcast::channel(4);
+        let tracker = A2aEventTracker::new();
+        let cancels = |envelope: &BindingEnvelope, verified| {
+            let bytes = encode_envelope(envelope).expect("encode");
+            matches!(
+                handle_inbound_a2a_dm(&tx, &tracker, &dm_from(&peer, bytes, verified)),
+                Some(A2aReplyDue::CancelStream { .. })
+            )
+        };
+        let probe = BindingEnvelope::new_stream_probe("c".to_string());
+        let mut event = probe.clone();
+        event.seq = Some(0);
+
+        assert!(cancels(&probe, true));
+        assert!(cancels(&event, true));
+        assert!(!cancels(&event, false), "unverified senders get no answer");
+        let long = BindingEnvelope::new_stream_probe("c".repeat(MAX_PEER_ID_BYTES + 1));
+        assert!(!cancels(&long, true));
+
+        assert!(!tracker.owns_stream(&peer.agent_id(), "c"));
+        tracker
+            .observe_outbound(&peer.agent_id(), &stream_request("c"))
+            .confirm(&tx);
+        assert!(tracker.owns_stream(&peer.agent_id(), "c"));
+        assert!(!cancels(&probe, true));
+        assert!(rx.try_recv().is_err(), "a probe is not an event");
+        assert!(!cancels(&event, true));
+        assert_eq!(rx.try_recv().expect("event").event_type, A2A_STREAM_EVENT);
     }
 
     #[test]

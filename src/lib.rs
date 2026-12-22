@@ -903,6 +903,8 @@ pub struct Agent {
     contact_store: std::sync::Arc<tokio::sync::RwLock<contacts::ContactStore>>,
     /// Direct messaging infrastructure for point-to-point communication.
     direct_messaging: std::sync::Arc<direct::DirectMessaging>,
+    /// Who on this agent has A2A client streams open.
+    a2a_stream_owners: a2a::binding::StreamOwners,
     /// Local SQLite requests queue for verified non-trusted DMs.
     dm_requests:
         std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<dm_requests::DmRequestsStore>>>>,
@@ -18093,6 +18095,19 @@ impl Agent {
         &self.direct_messaging
     }
 
+    pub(crate) fn a2a_stream_owners(&self) -> &a2a::binding::StreamOwners {
+        &self.a2a_stream_owners
+    }
+
+    /// The machine that the identity discovery cache names for `agent_id`.
+    pub(crate) async fn cached_machine_id(
+        &self,
+        agent_id: &identity::AgentId,
+    ) -> Option<identity::MachineId> {
+        let cache = self.identity_discovery_cache.read().await;
+        cache.get(agent_id).map(|d| d.machine_id)
+    }
+
     /// Check if an agent is currently connected for direct messaging.
     ///
     /// # Arguments
@@ -18107,13 +18122,7 @@ impl Agent {
             return false;
         };
 
-        // Look up machine_id from discovery cache
-        let machine_id = {
-            let cache = self.identity_discovery_cache.read().await;
-            cache.get(agent_id).map(|d| d.machine_id)
-        };
-
-        match machine_id {
+        match self.cached_machine_id(agent_id).await {
             Some(mid) => {
                 let ant_peer_id = ant_quic::PeerId(mid.0);
                 network.is_connected(&ant_peer_id).await
@@ -32242,6 +32251,7 @@ impl AgentBuilder {
             rendezvous_advertised: std::sync::atomic::AtomicBool::new(false),
             contact_store,
             direct_messaging,
+            a2a_stream_owners: a2a::binding::StreamOwners::default(),
             dm_requests: std::sync::Arc::new(std::sync::RwLock::new(None)),
             stranger_rate_limiter: std::sync::Arc::new(
                 dm_requests::DualTokenBucketLimiter::stranger_dm_default(),

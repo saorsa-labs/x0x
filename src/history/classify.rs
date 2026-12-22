@@ -322,6 +322,7 @@ fn classify_dm_detailed(payload: &[u8]) -> (DmContentClassification, DmPayloadCl
 
     if payload.first() == Some(&b'{') {
         let a2a_envelope = crate::a2a::binding::probe_binding_version(payload)
+            .filter(|version| version == crate::a2a::binding::X0X_BINDING_VERSION)
             .and_then(|_| crate::a2a::binding::decode_envelope(payload).ok());
         if let Some(env) = a2a_envelope {
             if matches!(

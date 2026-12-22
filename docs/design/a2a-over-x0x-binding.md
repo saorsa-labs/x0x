@@ -103,8 +103,9 @@ events. Over x0x (same `x0xBinding: "a2a/1"` version, no new capability bit):
   application's unary handler, or with `-32601` at once when there is none.
 - Server validates `DirectMessage.verified == true`, assigns task IDs on the
   server (ignoring client-supplied IDs on `message/stream`), and binds each
-  task to the authenticated originating `AgentId`. `tasks/resubscribe` refuses
-  any peer other than the task owner with JSON-RPC `-32005`, and returns a
+  task to the authenticated originating `AgentId`. `tasks/resubscribe` answers
+  any peer other than the task owner with `-32001`, the same as for a task that
+  does not exist, and returns a
   clear `-32602` error (`data.evicted = true`) when `afterSeq` predates the
   retained replay buffer. An `afterSeq` at or above the next sequence is also
   refused with `-32602` (`data.nextSeq` gives that sequence).
@@ -117,6 +118,20 @@ events. Over x0x (same `x0xBinding: "a2a/1"` version, no new capability bit):
 - A `stream-cancel` stops the frames, not the task, so the owner can
   resubscribe. `StreamRequestContext::subscriber_gone` tells the handler; a
   handler without detached work should return on it to release the task slot.
+- A `corrId` or JSON-RPC `id` longer than 256 bytes in a stream request is
+  refused with `-32600`. A task id has the same limit.
+- A `stream-cancel` can arrive before the request it cancels. The server holds it
+  for 60 s (64 per peer, 1,024 in total) and answers that request with an error.
+  No task is created. Use a new `corrId` for each stream.
+- A receiver (an embedded session or `x0xd`) answers a verified `stream` frame
+  with `stream-cancel` when nothing on that agent has the `corrId` open, as after
+  a restart or a lost cancel. An application that opens streams with raw DMs in
+  a process that also runs a `BindingSession` gets its streams cancelled.
+- A `stream` frame without `seq` is a probe: it carries no event, and a receiver
+  that has the stream open ignores it. The server probes a peer's streams when
+  that peer reconnects and when it reaches a stream limit, so a stream that is
+  idle is also released after its subscriber is gone. A disconnect alone does not
+  end a stream.
 - Server emits ordered `RawQuicAcked`-preferred DMs with
   `{ "x0xBinding": "a2a/1", "corrId": "...", "kind": "stream", "seq": N, "taskId": "...", "jsonrpc": { "jsonrpc": "2.0", "result": <event>, "id": "..." } }`,
   terminated by `kind: "stream-end"` at `seq: next_seq`.
@@ -153,7 +168,9 @@ events. Over x0x (same `x0xBinding: "a2a/1"` version, no new capability bit):
 ## 6. Push notifications (long-running tasks, disconnected client)
 
 Push configuration CRUD (`tasks/pushNotificationConfig/{set,get,delete}`) is
-authorized strictly for the verified task owner (`-32005` otherwise). Secret
+authorized strictly for the verified task owner. Another peer gets `-32001`, the
+same as for a task that does not exist. An unverified sender, or a push target
+that is not the owner, gets `-32005`. Secret
 `authentication.credentials` are redacted in `set`/`get` responses.
 
 Supported targets in `src/a2a/push.rs`:
@@ -220,8 +237,8 @@ logged by both sides.
 - **Clock skew.** While two clocks differ by more than 300 s, no push between
   the agents is accepted. Both sides log a warning. Delivery starts at a retry
   after the clocks are corrected, if that is within `retry_deadline`.
-- A receiver that does not trust the sender, or that drops a push as malformed or
-  wrongly signed, sends no receipt.
+- A receiver that does not trust the sender, or that drops a push as malformed,
+  wrongly signed or with a `taskId` longer than 256 bytes, sends no receipt.
 - A sender waits `PushPolicy::receipt_timeout` (10 s) for the receipt. If none
   comes, it logs a warning and counts the transport ACK as delivery. A refusal
   whose receipt is lost is therefore not retried.
@@ -254,9 +271,12 @@ Delivery contract:
   receipt (see above), a webhook push only on HTTP 2xx.
 - A failed attempt is retried with exponential backoff (1 s to 300 s) and signed
   again, so a client that was offline longer than the freshness window still
-  accepts it. A new connection from the owner, or any binding message from it,
-  wakes the worker at once, except after a refusal receipt: the owner is then
-  reachable, and only the wait it asked for or the backoff applies. The client never polls. HTTP 3xx (redirects are not
+  accepts it. For an `x0x` target, a new connection from the owner, or any binding
+  message from it, wakes the worker at once, except after a refusal receipt: the
+  owner is then reachable, and only the wait it asked for or the backoff applies.
+  A webhook is retried on the full backoff whatever the owner does. A changed
+  push config restarts the backoff, and a deleted one drops the undelivered
+  notifications. The client never polls. HTTP 3xx (redirects are not
   followed), HTTP 4xx (except 408, 425 and 429) and a recipient rejection are
   permanent and are not retried.
 - Limits (`PushPolicy`): a notification is dropped with a warning after

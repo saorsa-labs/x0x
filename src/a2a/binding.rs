@@ -52,14 +52,14 @@ use dashmap::DashMap;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{broadcast, mpsc, oneshot, Semaphore};
+use tokio::sync::{broadcast, mpsc, oneshot, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, trace, warn};
 use uuid::Uuid;
@@ -125,6 +125,23 @@ const PEER_ACTIVITY_CAPACITY: usize = 64;
 
 /// Maximum push receipts being sent at one time.
 pub(crate) const MAX_CONCURRENT_PUSH_RECEIPTS: usize = 64;
+
+/// Longest peer-chosen id (`taskId` of a push, `corrId` and JSON-RPC `id` of a
+/// stream request) that a receiver stores, in bytes. A longer one is refused.
+pub const MAX_PEER_ID_BYTES: usize = 256;
+
+/// Maximum `stream-cancel` replies being sent at one time for streams that
+/// nothing on this agent has open.
+pub(crate) const MAX_CONCURRENT_ORPHAN_CANCELS: usize = 64;
+
+/// How long a `stream-cancel` waits for the request it overtook.
+const EARLY_CANCEL_TTL: Duration = Duration::from_secs(60);
+
+/// Maximum early cancels held per peer.
+const MAX_EARLY_CANCELS_PER_PEER: usize = 64;
+
+/// Maximum early cancels held for all peers.
+const MAX_EARLY_CANCELS: usize = 1024;
 
 /// Maximum concurrent tasks spawned solely to reply "server busy".
 const MAX_CONCURRENT_BUSY_REPLIES: usize = 16;
@@ -247,6 +264,23 @@ impl BindingEnvelope {
             seq: None,
             stream: None,
             task_id,
+            jsonrpc: json!({}),
+        }
+    }
+
+    /// Build a `stream` envelope without `seq`, which carries no event.
+    ///
+    /// A receiver that has `corr_id` open ignores it. One that does not answers
+    /// `stream-cancel`, so an idle server stream learns its subscriber is gone.
+    #[must_use]
+    pub fn new_stream_probe(corr_id: String) -> Self {
+        Self {
+            binding: X0X_BINDING_VERSION.to_string(),
+            corr_id,
+            kind: KIND_STREAM.to_string(),
+            seq: None,
+            stream: None,
+            task_id: None,
             jsonrpc: json!({}),
         }
     }
@@ -472,7 +506,7 @@ impl JsonRpcError {
         Self::new(A2A_UNSUPPORTED_OPERATION, reason)
     }
 
-    /// `-32005` — caller is not verified or does not own the task.
+    /// `-32005` — caller is not verified, or a push target is not the task owner.
     #[must_use]
     pub fn unauthorized(reason: impl Into<String>) -> Self {
         Self::new(A2A_UNAUTHORIZED, reason)
@@ -627,7 +661,8 @@ pub struct StreamRequestContext {
 
 impl StreamRequestContext {
     /// Resolve once the stream that opened this task has no subscriber: the
-    /// peer cancelled, received `stream-end`, or stayed unreachable for
+    /// peer cancelled, received `stream-end`, no longer has the stream open
+    /// after a reconnect, or stayed unreachable for
     /// [`PushPolicy::retry_deadline`].
     ///
     /// The task itself stays open so its owner can use `tasks/resubscribe`. A
@@ -741,9 +776,30 @@ struct TaskStreamState {
     inner: Mutex<TaskStreamData>,
     notify: broadcast::Sender<TaskSignal>,
     evicted: CancellationToken,
+    /// Wakes a push worker that waits to retry against the old push config.
+    push_config_changed: Notify,
 }
 
 impl TaskStreamState {
+    /// Replace the push config, waking a waiting worker if it changed. Without
+    /// a config, undelivered pushes are dropped at once so that they no longer
+    /// keep a terminal task from being evicted.
+    fn set_push_config(&self, config: Option<ValidatedPushConfig>) -> Result<(), JsonRpcError> {
+        let mut data = self
+            .inner
+            .lock()
+            .map_err(|_| JsonRpcError::internal("task state poisoned"))?;
+        let changed = data.push_config.as_ref().map(|c| &c.raw) != config.as_ref().map(|c| &c.raw);
+        if config.is_none() {
+            data.pending_pushes.clear();
+        }
+        data.push_config = config;
+        if changed && data.push_worker_running {
+            self.push_config_changed.notify_one();
+        }
+        Ok(())
+    }
+
     /// Oldest undelivered push and the current target. Clears the worker flag
     /// when there is none, under the lock that `emit` uses to set it.
     fn next_push(&self) -> Option<(u64, Arc<Value>, Instant, ValidatedPushConfig)> {
@@ -946,8 +1002,13 @@ struct SessionInner {
     task_insert_lock: Mutex<()>,
     /// (subscriber, corrId) → the server stream that currently holds that key.
     active_server_streams: DashMap<(AgentId, String), ActiveServerStream>,
-    /// Serializes per-peer/total stream cap checks during stream reservation.
-    stream_insert_lock: Mutex<()>,
+    /// Cancels that came before their request. The lock also serializes stream
+    /// reservation (including its cap checks) with cancellation.
+    early_cancels: Mutex<EarlyCancels>,
+    /// Peers whose streams are being probed.
+    probing: DashMap<AgentId, ()>,
+    /// Bounds spawned tasks cancelling streams that nothing here has open.
+    orphan_cancel_semaphore: Arc<Semaphore>,
     /// Backpressure cap on concurrently running inbound unary/setup handlers.
     handler_semaphore: Arc<Semaphore>,
     /// Bounds spawned tasks sending "server busy" rejections.
@@ -1034,7 +1095,9 @@ impl SessionInner {
                 continue;
             }
             // Subscribed before the attempt so a reconnect during it is not missed.
-            let reachable = PeerReachable::subscribe(&self, task.owner);
+            // The owner being reachable says nothing about its webhook.
+            let reachable = matches!(config.target, PushTarget::X0xAgent(_))
+                .then(|| PeerReachable::subscribe(&self, task.owner));
             let notification = PushNotification {
                 task_id,
                 epoch: task.epoch,
@@ -1062,22 +1125,31 @@ impl SessionInner {
             }
             failures = failures.saturating_add(1);
             debug!(%task_id, seq, failures, %err, "A2A push delivery failed; will retry");
+            let backoff = policy.retry_delay(failures);
             let wait = async {
-                let PushConfigError::Deferred {
-                    retry_after_secs, ..
-                } = err
-                else {
-                    return self.wait_before_retry(reachable, failures, deadline).await;
+                let delay = match (err, reachable) {
+                    // The owner is reachable, so its traffic is no reason to retry early.
+                    (
+                        PushConfigError::Deferred {
+                            retry_after_secs, ..
+                        },
+                        _,
+                    ) => Duration::from_secs(retry_after_secs.unwrap_or(0)).max(backoff),
+                    (_, Some(reachable)) => {
+                        return self.wait_before_retry(reachable, failures, deadline).await;
+                    }
+                    (_, None) => backoff,
                 };
-                // The owner is reachable, so its traffic is no reason to retry early.
-                let delay = Duration::from_secs(retry_after_secs.unwrap_or(0))
-                    .max(policy.retry_delay(failures))
-                    .min(deadline.saturating_duration_since(Instant::now()));
-                tokio::time::sleep(delay).await;
+                let left = deadline.saturating_duration_since(Instant::now());
+                tokio::time::sleep(delay.min(left)).await;
             };
             tokio::select! {
                 () = task.evicted.cancelled() => {}
                 () = wait => {}
+                () = task.push_config_changed.notified() => {
+                    failures = 0;
+                    tokio::time::sleep(policy.retry_initial_backoff).await;
+                }
             }
         }
         self.tasks
@@ -1168,7 +1240,8 @@ impl SessionInner {
             return;
         }
         let matched = self.pending_receipts.remove_if(&corr_id, |_, pending| {
-            receipt.corr_id == corr_id
+            pending.peer == sender
+                && receipt.corr_id == corr_id
                 && receipt.task_id == pending.task_id
                 && (receipt.epoch, receipt.seq) == pending.position
         });
@@ -1315,6 +1388,7 @@ impl SessionInner {
             }),
             notify,
             evicted: CancellationToken::new(),
+            push_config_changed: Notify::new(),
         });
         match self.tasks.entry(task_id) {
             DashEntry::Occupied(existing) => Err(TaskInsertError::AlreadyExists {
@@ -1331,10 +1405,20 @@ impl SessionInner {
         self: &Arc<Self>,
         peer: AgentId,
         corr_id: String,
-    ) -> Option<ActiveStreamGuard> {
-        let _guard = self.stream_insert_lock.lock().ok()?;
+    ) -> Result<ActiveStreamGuard, StreamRefusal> {
+        if corr_id.len() > MAX_PEER_ID_BYTES {
+            return Err(StreamRefusal::IdTooLong);
+        }
+        let key = (peer, corr_id);
+        let mut early_cancels = self
+            .early_cancels
+            .lock()
+            .map_err(|_| StreamRefusal::LimitReached)?;
+        if early_cancels.take(&key, Instant::now()) {
+            return Err(StreamRefusal::Cancelled);
+        }
         if self.active_server_streams.len() >= self.config.max_total_streams.max(1) {
-            return None;
+            return Err(StreamRefusal::LimitReached);
         }
         let peer_count = self
             .active_server_streams
@@ -1342,19 +1426,19 @@ impl SessionInner {
             .filter(|entry| entry.key().0 == peer)
             .count();
         if peer_count >= self.config.max_streams_per_peer.max(1) {
-            return None;
+            return Err(StreamRefusal::LimitReached);
         }
-        let stream_token = next_call_token(&self.call_tokens).ok()?;
+        let stream_token =
+            next_call_token(&self.call_tokens).map_err(|_| StreamRefusal::LimitReached)?;
         let cancel = CancellationToken::new();
-        let key = (peer, corr_id);
         match self.active_server_streams.entry(key.clone()) {
-            DashEntry::Occupied(_) => None,
+            DashEntry::Occupied(_) => Err(StreamRefusal::LimitReached),
             DashEntry::Vacant(slot) => {
                 slot.insert(ActiveServerStream {
                     stream_token,
                     cancel: cancel.clone(),
                 });
-                Some(ActiveStreamGuard {
+                Ok(ActiveStreamGuard {
                     session: Arc::clone(self),
                     key,
                     stream_token,
@@ -1364,28 +1448,236 @@ impl SessionInner {
         }
     }
 
+    /// Reserve a stream for a request from `peer`, or say why not.
+    fn open_server_stream(
+        self: &Arc<Self>,
+        peer: AgentId,
+        corr_id: &str,
+        jsonrpc_id: &Value,
+    ) -> Result<ActiveStreamGuard, JsonRpcError> {
+        let id_fits = match jsonrpc_id {
+            Value::String(id) => id.len() <= MAX_PEER_ID_BYTES,
+            Value::Number(_) | Value::Null => true,
+            _ => false,
+        };
+        let reserved = if id_fits {
+            self.try_reserve_stream(peer, corr_id.to_string())
+        } else {
+            Err(StreamRefusal::IdTooLong)
+        };
+        reserved.map_err(|refusal| match refusal {
+            StreamRefusal::IdTooLong => JsonRpcError::invalid_request(format!(
+                "corrId and id of a stream request are limited to {MAX_PEER_ID_BYTES} bytes"
+            )),
+            StreamRefusal::Cancelled => JsonRpcError::internal("stream was cancelled"),
+            StreamRefusal::LimitReached => {
+                // Streams whose subscriber is gone answer with a cancel, which
+                // makes room for the peer's next request.
+                self.probe_server_streams(peer);
+                JsonRpcError::internal("stream limit reached")
+            }
+        })
+    }
+
     fn cancel_server_stream(&self, peer: AgentId, corr_id: String) {
-        if let Some((_, stream)) = self.active_server_streams.remove(&(peer, corr_id)) {
+        let Ok(mut early_cancels) = self.early_cancels.lock() else {
+            return;
+        };
+        let key = (peer, corr_id);
+        if let Some((_, stream)) = self.active_server_streams.remove(&key) {
             stream.cancel.cancel();
+        } else if key.1.len() <= MAX_PEER_ID_BYTES {
+            early_cancels.record(key, Instant::now());
         }
+    }
+
+    /// Ask `peer` to cancel those of its streams that it no longer has open.
+    fn probe_server_streams(self: &Arc<Self>, peer: AgentId) {
+        let corr_ids: Vec<String> = self
+            .active_server_streams
+            .iter()
+            .filter(|entry| entry.key().0 == peer)
+            .map(|entry| entry.key().1.clone())
+            .collect();
+        if corr_ids.is_empty() || self.probing.insert(peer, ()).is_some() {
+            return;
+        }
+        let session = Arc::clone(self);
+        self.spawn_session_task(async move {
+            for corr_id in corr_ids {
+                let Ok(bytes) = encode_envelope(&BindingEnvelope::new_stream_probe(corr_id)) else {
+                    continue;
+                };
+                if let Err(err) = session.send_frame(&peer, bytes).await {
+                    debug!(%err, "A2A stream probe failed");
+                    break;
+                }
+            }
+            session.probing.remove(&peer);
+        });
+    }
+
+    /// Probe a peer's streams each time it reconnects. It may have restarted,
+    /// and an idle stream has no frame to find that out with.
+    async fn probe_streams_on_reconnect(
+        self: Arc<Self>,
+        mut events: broadcast::Receiver<NetworkEvent>,
+    ) {
+        loop {
+            let connected = match events.recv().await {
+                Ok(NetworkEvent::PeerConnected { peer_id, .. }) => Some(peer_id),
+                Ok(_) => continue,
+                Err(broadcast::error::RecvError::Lagged(_)) => None,
+                Err(broadcast::error::RecvError::Closed) => return,
+            };
+            let peers: HashSet<AgentId> = self
+                .active_server_streams
+                .iter()
+                .map(|entry| entry.key().0)
+                .collect();
+            for peer in peers {
+                let machine = self.agent.cached_machine_id(&peer).await;
+                if machine.is_some_and(|machine| connected.is_none_or(|id| id == machine.0)) {
+                    self.probe_server_streams(peer);
+                }
+            }
+        }
+    }
+
+    /// Cancel a stream that `peer` still sends but nothing on this agent has
+    /// open, as after a restart or a lost `stream-cancel`.
+    fn cancel_orphan_stream(&self, peer: AgentId, corr_id: String) {
+        if corr_id.len() > MAX_PEER_ID_BYTES
+            || self.agent.a2a_stream_owners().any_owns(&peer, &corr_id)
+        {
+            return;
+        }
+        // Without a permit the next frame of that stream tries again.
+        let Ok(permit) = Arc::clone(&self.orphan_cancel_semaphore).try_acquire_owned() else {
+            return;
+        };
+        let agent = Arc::clone(&self.agent);
+        let send_config = self.config.send_config.clone();
+        self.spawn_session_task(async move {
+            let _permit = permit;
+            send_stream_cancel(&agent, send_config, peer, corr_id, None).await;
+        });
     }
 
     fn spawn_stream_cancel(&self, peer: AgentId, corr_id: String, task_id: Option<String>) {
         let agent = Arc::clone(&self.agent);
         let send_config = self.config.send_config.clone();
         self.spawn_session_task(async move {
-            let env = BindingEnvelope::new_stream_cancel(corr_id, task_id);
-            if let Ok(bytes) = encode_envelope(&env) {
-                let _ = agent
-                    .send_direct_with_config(&peer, bytes, send_config)
-                    .await;
-            }
+            send_stream_cancel(&agent, send_config, peer, corr_id, task_id).await;
         });
+    }
+}
+
+pub(crate) async fn send_stream_cancel(
+    agent: &Agent,
+    send_config: DmSendConfig,
+    peer: AgentId,
+    corr_id: String,
+    task_id: Option<String>,
+) {
+    let env = BindingEnvelope::new_stream_cancel(corr_id, task_id);
+    if let Ok(bytes) = encode_envelope(&env) {
+        let _ = agent
+            .send_direct_with_config(&peer, bytes, send_config)
+            .await;
+    }
+}
+
+/// Something on an agent that opens client streams.
+pub(crate) trait StreamOwner: Send + Sync {
+    /// Whether the stream `corr_id` from `peer` is open here.
+    fn owns_stream(&self, peer: &AgentId, corr_id: &str) -> bool;
+}
+
+impl StreamOwner for SessionInner {
+    fn owns_stream(&self, peer: &AgentId, corr_id: &str) -> bool {
+        !self.shutdown.is_cancelled()
+            && self
+                .in_flight_streams
+                .get(corr_id)
+                .is_some_and(|stream| stream.expected_peer == *peer)
+    }
+}
+
+/// Every [`StreamOwner`] of one agent.
+///
+/// All of them see all inbound DMs, so none may cancel a stream that it does
+/// not know without asking the others.
+#[derive(Default)]
+pub(crate) struct StreamOwners(Mutex<Vec<Weak<dyn StreamOwner>>>);
+
+impl StreamOwners {
+    pub(crate) fn register(&self, owner: Weak<dyn StreamOwner>) {
+        if let Ok(mut owners) = self.0.lock() {
+            owners.retain(|owner| owner.strong_count() > 0);
+            owners.push(owner);
+        }
+    }
+
+    pub(crate) fn any_owns(&self, peer: &AgentId, corr_id: &str) -> bool {
+        let owners: Vec<_> = match self.0.lock() {
+            Ok(owners) => owners.iter().filter_map(Weak::upgrade).collect(),
+            Err(_) => return true,
+        };
+        owners.iter().any(|owner| owner.owns_stream(peer, corr_id))
+    }
+}
+
+/// `stream-cancel`s for streams that were not open, oldest first.
+///
+/// A cancel is handled in the receive loop and its request in a spawned task,
+/// so the cancel can win.
+#[derive(Default)]
+struct EarlyCancels(VecDeque<(Instant, (AgentId, String))>);
+
+impl EarlyCancels {
+    fn expire(&mut self, now: Instant) {
+        while self
+            .0
+            .front()
+            .is_some_and(|(at, _)| now.duration_since(*at) >= EARLY_CANCEL_TTL)
+        {
+            self.0.pop_front();
+        }
+    }
+
+    fn record(&mut self, key: (AgentId, String), now: Instant) {
+        self.expire(now);
+        if self.0.iter().any(|(_, held)| *held == key) {
+            return;
+        }
+        let same_peer = |(_, held): &(Instant, (AgentId, String))| held.0 == key.0;
+        if self.0.iter().filter(|held| same_peer(held)).count() >= MAX_EARLY_CANCELS_PER_PEER {
+            if let Some(oldest) = self.0.iter().position(same_peer) {
+                self.0.remove(oldest);
+            }
+        } else if self.0.len() >= MAX_EARLY_CANCELS {
+            self.0.pop_front();
+        }
+        self.0.push_back((now, key));
+    }
+
+    fn take(&mut self, key: &(AgentId, String), now: Instant) -> bool {
+        self.expire(now);
+        let held = self.0.iter().position(|(_, held)| held == key);
+        held.and_then(|index| self.0.remove(index)).is_some()
     }
 }
 
 enum TaskInsertError {
     AlreadyExists { same_owner: bool },
+    LimitReached,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamRefusal {
+    IdTooLong,
+    Cancelled,
     LimitReached,
 }
 
@@ -1773,7 +2065,9 @@ impl BindingSession {
             tasks: DashMap::new(),
             task_insert_lock: Mutex::new(()),
             active_server_streams: DashMap::new(),
-            stream_insert_lock: Mutex::new(()),
+            early_cancels: Mutex::new(EarlyCancels::default()),
+            probing: DashMap::new(),
+            orphan_cancel_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_ORPHAN_CANCELS)),
             handler_semaphore: Arc::new(Semaphore::new(cap)),
             busy_reply_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_BUSY_REPLIES)),
             receipt_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_PUSH_RECEIPTS)),
@@ -1791,6 +2085,12 @@ impl BindingSession {
             #[cfg(test)]
             failing_frames: std::sync::atomic::AtomicU32::new(0),
         });
+        let owner: Weak<dyn StreamOwner> = Arc::<SessionInner>::downgrade(&inner);
+        inner.agent.a2a_stream_owners().register(owner);
+        if let Some(network) = inner.agent.network() {
+            let events = network.subscribe();
+            inner.spawn_session_task(Arc::clone(&inner).probe_streams_on_reconnect(events));
+        }
         let rx = inner.agent.subscribe_direct();
         let loop_inner = Arc::clone(&inner);
         let receive_task = tokio::spawn(async move { receive_loop(loop_inner, rx).await });
@@ -1866,14 +2166,20 @@ impl BindingSession {
     ///
     /// # Errors
     ///
-    /// Returns [`BindingError::InvalidResponse`] if `task_id` already exists
-    /// or the session/owner task cap has been reached.
+    /// Returns [`BindingError::InvalidResponse`] if `task_id` already exists or
+    /// is longer than [`MAX_PEER_ID_BYTES`], or the session/owner task cap has
+    /// been reached.
     pub fn create_task_stream(
         &self,
         task_id: impl Into<String>,
         owner: AgentId,
     ) -> Result<TaskEventSink, BindingError> {
         let task_id = task_id.into();
+        if task_id.len() > MAX_PEER_ID_BYTES {
+            return Err(BindingError::InvalidResponse(format!(
+                "task id is longer than {MAX_PEER_ID_BYTES} bytes"
+            )));
+        }
         let state = match self.inner.try_insert_task(task_id, owner) {
             Ok(state) => state,
             Err(TaskInsertError::AlreadyExists { .. }) => {
@@ -2376,6 +2682,8 @@ async fn receive_loop(inner: Arc<SessionInner>, mut rx: crate::direct::DirectMes
                     if outcome.needs_cancel {
                         inner.spawn_stream_cancel(msg.sender, envelope.corr_id, envelope.task_id);
                     }
+                } else if msg.verified {
+                    inner.cancel_orphan_stream(msg.sender, envelope.corr_id);
                 }
             }
             KIND_STREAM_END => {
@@ -2616,11 +2924,13 @@ impl SessionInner {
             return;
         }
 
-        let Some(guard) = self.try_reserve_stream(peer, corr_id.clone()) else {
-            let resp =
-                JsonRpcResponse::error(JsonRpcError::internal("stream limit reached"), request.id);
-            self.send_response(&peer, corr_id, &resp).await;
-            return;
+        let guard = match self.open_server_stream(peer, &corr_id, &request.id) {
+            Ok(guard) => guard,
+            Err(err) => {
+                let resp = JsonRpcResponse::error(err, request.id);
+                self.send_response(&peer, corr_id, &resp).await;
+                return;
+            }
         };
 
         let task_id = format!("task-{}", Uuid::new_v4());
@@ -2708,16 +3018,8 @@ impl SessionInner {
             self.send_response(&peer, corr_id, &resp).await;
             return;
         };
-        if self.evict_if_expired(&task_id, &task_state) {
+        if self.evict_if_expired(&task_id, &task_state) || task_state.owner != peer {
             let resp = JsonRpcResponse::error(JsonRpcError::task_not_found(&task_id), request.id);
-            self.send_response(&peer, corr_id, &resp).await;
-            return;
-        }
-        if task_state.owner != peer {
-            let resp = JsonRpcResponse::error(
-                JsonRpcError::unauthorized("subscriber does not own this task"),
-                request.id,
-            );
             self.send_response(&peer, corr_id, &resp).await;
             return;
         }
@@ -2780,11 +3082,13 @@ impl SessionInner {
             }
         };
 
-        let Some(guard) = self.try_reserve_stream(peer, corr_id.clone()) else {
-            let resp =
-                JsonRpcResponse::error(JsonRpcError::internal("stream limit reached"), request.id);
-            self.send_response(&peer, corr_id, &resp).await;
-            return;
+        let guard = match self.open_server_stream(peer, &corr_id, &request.id) {
+            Ok(guard) => guard,
+            Err(err) => {
+                let resp = JsonRpcResponse::error(err, request.id);
+                self.send_response(&peer, corr_id, &resp).await;
+                return;
+            }
         };
         let feeder = StreamFeeder {
             guard,
@@ -2829,13 +3133,9 @@ impl SessionInner {
         let Some(task) = self.tasks.get(&task_id).map(|e| Arc::clone(e.value())) else {
             return Err(JsonRpcError::task_not_found(&task_id));
         };
-        if self.evict_if_expired(&task_id, &task) {
+        // A foreign task answers like a missing one, so ids cannot be probed.
+        if self.evict_if_expired(&task_id, &task) || task.owner != peer {
             return Err(JsonRpcError::task_not_found(&task_id));
-        }
-        if task.owner != peer {
-            return Err(JsonRpcError::unauthorized(
-                "requester does not own this task",
-            ));
         }
         Ok(task)
     }
@@ -2893,14 +3193,8 @@ impl SessionInner {
                 );
             }
         }
-        {
-            let Ok(mut data) = task.inner.lock() else {
-                return JsonRpcResponse::error(
-                    JsonRpcError::internal("task state poisoned"),
-                    request.id.clone(),
-                );
-            };
-            data.push_config = Some(validated);
+        if let Err(err) = task.set_push_config(Some(validated)) {
+            return JsonRpcResponse::error(err, request.id.clone());
         }
         JsonRpcResponse::result(
             json!({
@@ -2951,14 +3245,8 @@ impl SessionInner {
             Ok(task) => task,
             Err(err) => return JsonRpcResponse::error(err, request.id.clone()),
         };
-        {
-            let Ok(mut data) = task.inner.lock() else {
-                return JsonRpcResponse::error(
-                    JsonRpcError::internal("task state poisoned"),
-                    request.id.clone(),
-                );
-            };
-            data.push_config = None;
+        if let Err(err) = task.set_push_config(None) {
+            return JsonRpcResponse::error(err, request.id.clone());
         }
         JsonRpcResponse::result(
             json!({
@@ -3783,6 +4071,9 @@ mod tests {
             BindingEnvelope::new_stream_cancel("s1".to_string(), Some("t1".to_string())),
             BindingEnvelope::new_push("p1".to_string(), "t1".to_string(), 0, &json!({"ok": true}))
                 .expect("push"),
+            BindingEnvelope::new_stream_probe("s1".to_string()),
+            BindingEnvelope::new(KIND_PUSH_RECEIPT, "p1".to_string(), &json!({"ok": true}))
+                .expect("push receipt"),
         ] {
             let bytes = encode_envelope(&env).expect("encode new kind");
             let decoded: LegacyBindingEnvelope =
@@ -4323,8 +4614,8 @@ mod tests {
         };
         let first = reserve(1);
         let second = reserve(2);
-        assert!(first.is_some() && second.is_some());
-        assert!(reserve(1).is_none());
+        assert!(first.is_ok() && second.is_ok());
+        assert!(reserve(1).is_err());
         assert_eq!(session.active_server_streams_len(), 2);
     }
 
@@ -4346,7 +4637,7 @@ mod tests {
         drop(old);
 
         assert_eq!(session.active_server_streams_len(), 1);
-        assert!(reserve("other").is_none(), "the new stream still counts");
+        assert!(reserve("other").is_err(), "the new stream still counts");
         assert!(!new.cancel.is_cancelled());
         session.inner.cancel_server_stream(peer, "same".to_string());
         assert!(new.cancel.is_cancelled(), "the new stream can be cancelled");
@@ -4758,5 +5049,262 @@ mod tests {
             .await;
         assert_eq!(session.tasks_len(), 1);
         wait_until("handler started", || started.load(Ordering::SeqCst) == 1).await;
+    }
+
+    fn stream_request(corr_id: &str, id: Value) -> BindingEnvelope {
+        let request = JsonRpcRequest::new("message/stream", None, id);
+        BindingEnvelope::new_stream_request(corr_id.to_string(), None, &request).expect("envelope")
+    }
+
+    async fn deliver(agent: &Agent, envelope: &BindingEnvelope) {
+        let bytes = encode_envelope(envelope).expect("encode");
+        agent
+            .send_direct_with_config(&agent.agent_id(), bytes, DmSendConfig::default())
+            .await
+            .expect("send to self");
+    }
+
+    #[tokio::test]
+    async fn a_cancel_that_overtakes_its_request_stops_the_stream() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = BindingSession::start(offline_agent(&dir).await, BindingConfig::default());
+        let started = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&started);
+        session.register_stream_handler("message/stream", move |ctx, _sink| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async move { ctx.subscriber_gone().await }
+        });
+        let (peer, other) = (AgentId([1; 32]), AgentId([2; 32]));
+        session.inner.cancel_server_stream(peer, "c".to_string());
+
+        let open = |peer| {
+            Arc::clone(&session.inner).handle_request(peer, true, stream_request("c", json!("c")))
+        };
+        open(peer).await;
+        assert_eq!(
+            (session.tasks_len(), session.active_server_streams_len()),
+            (0, 0)
+        );
+        assert_eq!(started.load(Ordering::SeqCst), 0);
+
+        open(other).await;
+        assert_eq!(
+            session.active_server_streams_len(),
+            1,
+            "only that peer's stream"
+        );
+        open(peer).await;
+        assert_eq!(
+            session.active_server_streams_len(),
+            2,
+            "one cancel stops one request"
+        );
+    }
+
+    #[test]
+    fn early_cancels_are_bounded_per_peer_and_expire() {
+        let mut cancels = EarlyCancels::default();
+        let now = Instant::now();
+        let key = |peer: u8, n: usize| (AgentId([peer; 32]), n.to_string());
+        cancels.record(key(1, 0), now);
+        for n in 0..=MAX_EARLY_CANCELS_PER_PEER {
+            cancels.record(key(2, n), now);
+        }
+        assert_eq!(cancels.0.len(), MAX_EARLY_CANCELS_PER_PEER + 1);
+        assert!(
+            !cancels.take(&key(2, 0), now),
+            "a peer's own oldest goes first"
+        );
+        assert!(cancels.take(&key(1, 0), now));
+
+        for peer in 3..=u8::MAX {
+            for n in 0..MAX_EARLY_CANCELS_PER_PEER {
+                cancels.record(key(peer, n), now);
+            }
+        }
+        assert_eq!(cancels.0.len(), MAX_EARLY_CANCELS);
+        assert!(cancels.take(&key(u8::MAX, 0), now));
+        assert!(!cancels.take(&key(u8::MAX, 1), now + EARLY_CANCEL_TTL));
+        assert!(cancels.0.is_empty());
+    }
+
+    #[tokio::test]
+    async fn oversized_stream_ids_are_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = BindingSession::start(offline_agent(&dir).await, BindingConfig::default());
+        let peer = AgentId([1; 32]);
+        let fits = "x".repeat(MAX_PEER_ID_BYTES);
+        let long = "x".repeat(MAX_PEER_ID_BYTES + 1);
+        let open = |corr_id: &str, id: Value| {
+            session
+                .inner
+                .open_server_stream(peer, corr_id, &id)
+                .map(drop)
+                .map_err(|err| err.code)
+        };
+        assert_eq!(open(&fits, json!(fits)), Ok(()));
+        assert_eq!(open(&long, json!("c")), Err(JSONRPC_INVALID_REQUEST));
+        assert_eq!(open("c", json!(long)), Err(JSONRPC_INVALID_REQUEST));
+        assert_eq!(open("c", json!([1])), Err(JSONRPC_INVALID_REQUEST));
+
+        session.inner.cancel_server_stream(peer, long.clone());
+        assert!(session
+            .inner
+            .early_cancels
+            .lock()
+            .expect("lock")
+            .0
+            .is_empty());
+        assert!(session.create_task_stream(long, peer).is_err());
+        assert!(session.create_task_stream(fits, peer).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_probe_releases_only_streams_that_no_session_has_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent = offline_agent(&dir).await;
+        let me = agent.agent_id();
+        let server = BindingSession::start(Arc::clone(&agent), BindingConfig::default());
+        let client = BindingSession::start(Arc::clone(&agent), BindingConfig::default());
+        let _live_rx = register_stream(&client.inner.in_flight_streams, me, "live", 1, 0);
+        let reserve = |corr_id: &str| {
+            server
+                .inner
+                .try_reserve_stream(me, corr_id.to_string())
+                .expect("reserve")
+        };
+        let (live, orphan) = (reserve("live"), reserve("orphan"));
+
+        server.inner.probe_server_streams(me);
+        tokio::time::timeout(Duration::from_secs(10), orphan.cancel.cancelled())
+            .await
+            .expect("the orphan is cancelled");
+        wait_until("probe finished", || server.inner.probing.is_empty()).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !live.cancel.is_cancelled(),
+            "a stream that another session has open must survive"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_event_for_an_unknown_stream_is_answered_with_a_cancel() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent = offline_agent(&dir).await;
+        let session = BindingSession::start(Arc::clone(&agent), BindingConfig::default());
+        let orphan = session
+            .inner
+            .try_reserve_stream(agent.agent_id(), "orphan".to_string())
+            .expect("reserve");
+        deliver(&agent, &stream_env("orphan", "t", 0, json!({}))).await;
+        tokio::time::timeout(Duration::from_secs(10), orphan.cancel.cancelled())
+            .await
+            .expect("cancelled");
+    }
+
+    #[tokio::test]
+    async fn owner_activity_does_not_shorten_webhook_backoff() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = fast_retry_config();
+        config.push_policy.retry_initial_backoff = Duration::from_millis(400);
+        config.push_policy.retry_max_backoff = Duration::from_secs(3600);
+        let session = BindingSession::start(offline_agent(&dir).await, config);
+        let owner = AgentId([1; 32]);
+        let sink = session.create_task_stream("t", owner).expect("task");
+        let (url, mut hits) = scripted_webhook(vec![503; 8]).await;
+        set_push_target(&session, "t", owner, url.clone());
+        sink.emit(json!({})).await.expect("emit");
+
+        hits.recv().await.expect("first attempt");
+        hits.recv().await.expect("first retry");
+        let second = Instant::now();
+        let busy_owner = async {
+            loop {
+                let _ = session.inner.peer_activity.send(owner);
+                set_push_target(&session, "t", owner, url.clone());
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            () = busy_owner => {}
+            hit = hits.recv() => { hit.expect("second retry"); }
+        }
+        assert!(
+            second.elapsed() >= Duration::from_millis(700),
+            "retried after {:?}, before the doubled backoff",
+            second.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_changed_push_config_wakes_a_waiting_worker() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = fast_retry_config();
+        config.push_policy.retry_initial_backoff = Duration::from_millis(50);
+        config.push_policy.retry_max_backoff = Duration::from_secs(3600);
+        let session = BindingSession::start(offline_agent(&dir).await, config);
+        let owner = AgentId([1; 32]);
+        let (broken, mut broken_hits) = scripted_webhook(vec![503; 64]).await;
+        let (fixed, mut fixed_hits) = scripted_webhook(Vec::new()).await;
+        let sink = session.create_task_stream("t", owner).expect("task");
+        set_push_target(&session, "t", owner, broken);
+        sink.emit(json!({})).await.expect("emit");
+        for _ in 0..6 {
+            broken_hits.recv().await.expect("failed attempt");
+        }
+        set_push_target(&session, "t", owner, fixed);
+        let (status, push) = tokio::time::timeout(Duration::from_secs(1), fixed_hits.recv())
+            .await
+            .expect("woken before the 1.6 s backoff")
+            .expect("hit");
+        assert_eq!((status, push.seq), (200, 0));
+    }
+
+    #[tokio::test]
+    async fn deleting_the_push_config_releases_a_terminal_task() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = fast_retry_config();
+        config.push_policy.retry_initial_backoff = Duration::from_millis(50);
+        config.push_policy.retry_max_backoff = Duration::from_secs(3600);
+        let session = BindingSession::start(offline_agent(&dir).await, config);
+        let owner = AgentId([1; 32]);
+        let (url, mut hits) = scripted_webhook(vec![503; 64]).await;
+        let sink = session.create_task_stream("t", owner).expect("task");
+        set_push_target(&session, "t", owner, url);
+        sink.emit(completed()).await.expect("emit");
+        for _ in 0..3 {
+            hits.recv().await.expect("failed attempt");
+        }
+        let request = JsonRpcRequest::new(
+            "tasks/pushNotificationConfig/delete",
+            Some(json!({"id": "t"})),
+            Value::Null,
+        );
+        let response = session
+            .inner
+            .handle_push_config_delete(owner, true, None, &request);
+        assert!(response.error.is_none());
+        let task = &sink.shared.task;
+        assert!(task.inner.lock().expect("lock").pending_pushes.is_empty());
+        wait_until("task released", || session.tasks_len() == 0).await;
+    }
+
+    #[tokio::test]
+    async fn a_foreign_task_answers_like_a_missing_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = BindingSession::start(offline_agent(&dir).await, BindingConfig::default());
+        let _sink = session
+            .create_task_stream("t", AgentId([1; 32]))
+            .expect("task");
+        let request =
+            JsonRpcRequest::new("tasks/resubscribe", Some(json!({"id": "t"})), Value::Null);
+        let resolve = |peer| {
+            session
+                .inner
+                .resolve_owned_task(AgentId([peer; 32]), true, None, &request)
+                .map(|task| task.task_id.clone())
+        };
+        assert_eq!(resolve(1), Ok("t".to_string()));
+        assert_eq!(resolve(2), Err(JsonRpcError::task_not_found("t")));
     }
 }

@@ -16,11 +16,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use x0x::a2a::binding::{
-    A2aLocalEvent, BindingConfig, BindingError, BindingSession, JsonRpcError, A2A_UNAUTHORIZED,
+    A2aLocalEvent, BindingConfig, BindingError, BindingSession, JsonRpcError, A2A_TASK_NOT_FOUND,
     JSONRPC_INVALID_PARAMS, JSONRPC_METHOD_NOT_FOUND,
 };
 use x0x::a2a::push::{PushAuthenticationInfo, PushNotificationConfig};
-use x0x::network::NetworkConfig;
+use x0x::network::{NetworkConfig, NetworkEvent};
 use x0x::{Agent, DiscoveredAgent};
 
 fn loopback_network_config() -> NetworkConfig {
@@ -770,8 +770,8 @@ async fn unauthorized_subscriber_rejected_on_resubscribe_and_push_config(
         .err()
         .expect("charlie must be denied resubscribe");
     assert!(
-        matches!(resub_err, BindingError::Remote { code, .. } if code == A2A_UNAUTHORIZED),
-        "expected A2A_UNAUTHORIZED on resubscribe, got {resub_err:?}"
+        matches!(resub_err, BindingError::Remote { code, .. } if code == A2A_TASK_NOT_FOUND),
+        "expected A2A_TASK_NOT_FOUND on resubscribe, got {resub_err:?}"
     );
 
     let push_cfg = PushNotificationConfig {
@@ -784,8 +784,8 @@ async fn unauthorized_subscriber_rejected_on_resubscribe_and_push_config(
         .await
         .expect_err("charlie must be denied push config set");
     assert!(
-        matches!(set_err, BindingError::Remote { code, .. } if code == A2A_UNAUTHORIZED),
-        "expected A2A_UNAUTHORIZED on push set, got {set_err:?}"
+        matches!(set_err, BindingError::Remote { code, .. } if code == A2A_TASK_NOT_FOUND),
+        "expected A2A_TASK_NOT_FOUND on push set, got {set_err:?}"
     );
     Ok(())
 }
@@ -1435,5 +1435,59 @@ async fn terminal_push_reaches_an_owner_that_was_offline_at_completion(
         ),
         "unexpected event {event:?}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reconnect_releases_idle_streams_that_a_restarted_client_forgot(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = TempDir::new().unwrap();
+    let pair = setup_pair(&temp_dir, Duration::from_secs(15)).await?;
+    let (resume_tx, _) = tokio::sync::broadcast::channel::<()>(1);
+    let resume = resume_tx.clone();
+    pair.bob_session
+        .register_stream_handler("message/stream", move |ctx, sink| {
+            let mut resume = resume.subscribe();
+            async move {
+                let _ = sink.emit(serde_json::json!({"step": 0})).await;
+                tokio::select! {
+                    () = ctx.subscriber_gone() => {}
+                    _ = resume.recv() => {
+                        let _ = sink.emit(serde_json::json!({"step": 1})).await;
+                    }
+                }
+            }
+        });
+
+    let forgotten = pair
+        .alice_session
+        .stream_call(&pair.bob_id, "message/stream", None)
+        .await?;
+    drop(pair.alice_session);
+    drop(forgotten);
+
+    let restarted = BindingSession::start(Arc::clone(&pair.alice), BindingConfig::default());
+    let mut live = restarted
+        .stream_call(&pair.bob_id, "message/stream", None)
+        .await?;
+    assert_eq!(live.next().await.expect("first")?.seq, 0);
+    assert_eq!(pair.bob_session.active_server_streams_len(), 2);
+
+    pair.bob
+        .network()
+        .expect("bob network")
+        .emit_event(NetworkEvent::PeerConnected {
+            peer_id: pair.alice.machine_id().0,
+            address: pair.bob_addr,
+        });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while pair.bob_session.active_server_streams_len() > 1 {
+        assert!(Instant::now() < deadline, "forgotten stream not released");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    resume_tx.send(())?;
+    let event = tokio::time::timeout(Duration::from_secs(10), live.next()).await?;
+    assert_eq!(event.expect("live stream survives")?.seq, 1);
     Ok(())
 }
