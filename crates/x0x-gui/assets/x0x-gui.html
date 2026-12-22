@@ -6269,7 +6269,7 @@ let selectedMlsGroup='';
 function renderMls(){
   return `<h2>Encrypted Groups (MLS)</h2>
   <p style="color:var(--tx2);font-size:12px;margin-bottom:var(--sp3)">
-    Post-quantum end-to-end encryption with key rotation per epoch. New members are added via signed welcome messages; removed members lose access on the next key rotation.
+    Legacy low-level MLS groups. Encrypt, Decrypt and Welcome were retired in v0.67 (410 Gone) because they did not provide real confidentiality. For encrypted messaging, use an encrypted Space.
   </p>
   <div class="row mb" style="gap:var(--sp2)">
     <input id="mls-new-id" placeholder="Group id (optional — auto if blank)" style="flex:1">
@@ -6286,7 +6286,7 @@ function renderMls(){
       <div class="card" id="mls-detail" style="font-size:12px;color:var(--tx3)">Select a group on the left.</div>
     </div>
   </div>
-  <h3 style="margin-top:var(--sp4)">Encrypt / Decrypt</h3>
+  <h3 style="margin-top:var(--sp4)">Encrypt / Decrypt (retired in v0.67)</h3>
   <div class="card">
     <div class="row mb" style="gap:var(--sp2)">
       <textarea id="mls-plain" placeholder="Plaintext payload (UTF-8)" rows="3" style="flex:1"></textarea>
@@ -6345,7 +6345,7 @@ async function refreshMlsDetail(id){
   <div class="row" style="gap:var(--sp2);margin-top:var(--sp2)">
     <input id="mls-add-id" placeholder="Agent ID to add" style="flex:1;font-size:11px">
     <button onclick="mlsAddMember('${escJs(id)}')">Add</button>
-    <button onclick="mlsSendWelcome('${escJs(id)}')">Welcome</button>
+    <button onclick="mlsSendWelcome('${escJs(id)}')">Welcome (retired in v0.67)</button>
   </div>`;
 }
 
@@ -7092,7 +7092,7 @@ function renderAbout(){
     <div class="about-card"><div class="icon">&#128203;</div><h3>Collaboration</h3><p>CRDT-backed kanban boards, wikis, and shared documents that merge automatically.</p></div>
     <div class="about-card"><div class="icon">&#129302;</div><h3>AI Swarms</h3><p>Delegate tasks to agent fleets. Capability-based matching, results via gossip.</p></div>
     <div class="about-card"><div class="icon">&#127760;</div><h3>Web Presence</h3><p>Publish websites and blogs through Spaces. Your org's web presence, decentralized.</p></div>
-    <div class="about-card"><div class="icon">&#128274;</div><h3>Encrypted Groups</h3><p>MLS group encryption with forward secrecy. Add and remove members dynamically.</p></div>
+    <div class="about-card"><div class="icon">&#128274;</div><h3>Encrypted Spaces</h3><p>Spaces with encrypted group content. The legacy MLS encrypt, decrypt and welcome tools are retired in v0.67.</p></div>
     <div class="about-card"><div class="icon">&#128451;</div><h3>Data Stores</h3><p>Replicated key-value stores with access control. Signed, allowlisted, or encrypted.</p></div>
     `:`
     <div class="about-card"><div class="icon">&#128172;</div><h3>Spaces &amp; Chat</h3><p>Decentralized group spaces and channels with post-quantum signatures and encryption.</p></div>
