@@ -5539,6 +5539,84 @@ async fn late_ack_the_outbox_cannot_settle_emits_from_the_ledger_only_when_prove
 }
 
 #[tokio::test]
+async fn late_ack_on_a_send_the_outbox_never_recorded_emits_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+    outbox.emit_events_to(tx);
+    let peer = agent(2);
+    let acks = crate::dm::InFlightAcks::new();
+    let mut late_acks = acks.subscribe_late_acks();
+
+    let internal = [0x5a; 16];
+    let user = request_id_for("user-send", peer);
+    let reused = request_id_for("reused-id", peer);
+    let digest = digest_of(b"frame");
+    outbox.note_sync_send(
+        SyncSend {
+            request_id: user,
+            logical_id: Some("user-send".to_string()),
+            recipient: peer,
+            payload_digest: digest,
+            sub_agent_id: None,
+        },
+        now_unix_ms(),
+    );
+    // "reused-id" ended in the outbox with other bytes than the late ACK proves.
+    assert_eq!(
+        outbox
+            .enqueue(obligation("reused-id", peer, NOW + 60_000), no_record())
+            .await,
+        EnqueueOutcome::Queued
+    );
+    assert_eq!(
+        outbox.cancel(&peer, &reused).await,
+        CancelOutcome::Cancelled
+    );
+    assert_eq!(
+        rx.try_recv().expect("cancelled event").event_type,
+        DIRECT_SEND_CANCELLED_EVENT
+    );
+
+    for (rid, logical_id) in [(internal, None), (reused, None), (user, Some("user-send"))] {
+        let waiter = acks.register_for_protocol(
+            rid,
+            crate::dm::DM_PROTOCOL_DURABLE_ACK,
+            peer,
+            Some(peer_machine()),
+        );
+        acks.set_payload_digest(&rid, digest);
+        drop(waiter);
+        acks.abandon(&rid);
+        assert!(!acks.resolve_for_protocol(
+            &rid,
+            crate::dm::DM_PROTOCOL_DURABLE_ACK,
+            peer,
+            peer_machine(),
+            crate::dm::DmAckOutcome::Accepted,
+        ));
+        let ack = late_acks.try_recv().expect("late ACK signal");
+        let ledger = LedgerReceipt::of(&acks, &rid);
+        assert_eq!(ledger.status, DmReceiptStatus::DeliveredLate);
+        assert_eq!(ledger.digest, Some(digest));
+
+        assert!(
+            !outbox
+                .settle_late_ack(&ack.request_id, &ack.sender, &ack.machine)
+                .await
+        );
+        outbox.emit_unsettled_late_ack(&ack, ledger).await;
+        let event = rx.try_recv().ok();
+        assert_eq!(event.is_some(), logical_id.is_some(), "{event:?}");
+        if let Some(event) = event {
+            assert_eq!(event.event_type, DIRECT_SEND_DELIVERED_EVENT);
+            assert_eq!(event.data["logical_id"].as_str(), logical_id);
+            assert_eq!(event.data["late"], true);
+        }
+    }
+}
+
+#[tokio::test]
 async fn late_ack_after_restart_keeps_the_logical_id_and_upgrades_the_outcomes_table() {
     let dir = tempfile::tempdir().expect("tempdir");
     let peer = agent(2);

@@ -644,33 +644,31 @@ impl TerminalLedger {
         evict_over_cap(&mut self.sync_sends);
     }
 
-    /// The send of the bytes with `digest` to `recipient`, as far as this
-    /// ledger can name it.
+    /// The `/direct/send` send of the bytes with `digest` to `recipient`.
+    /// `None` when this ledger has no record of it: the DM ledger also
+    /// tracks internal durable sends, which must not emit events.
     fn sync_send_for(
         &self,
         request_id: [u8; 16],
         recipient: AgentId,
         digest: [u8; 32],
         now_ms: u64,
-    ) -> SyncSend {
+    ) -> Option<SyncSend> {
         if let Some((send, _)) = self.sync_sends.get(&request_id).filter(|(send, ts)| {
             kept(*ts, now_ms) && send.payload_digest == digest && send.recipient == recipient
         }) {
-            return send.clone();
+            return Some(send.clone());
         }
-        let same_bytes = self
-            .entries
+        self.entries
             .get(&request_id)
-            .is_some_and(|e| e.digest == digest);
-        SyncSend {
+            .filter(|e| kept(e.recorded_at_ms, now_ms) && e.digest == digest)?;
+        Some(SyncSend {
             request_id,
             logical_id: self.logical_id_of(&request_id, now_ms),
             recipient,
             payload_digest: digest,
-            sub_agent_id: same_bytes
-                .then(|| self.rider_owner_of(&request_id, now_ms))
-                .flatten(),
-        }
+            sub_agent_id: self.rider_owner_of(&request_id, now_ms),
+        })
     }
 
     fn note_obligation_meta(
@@ -2097,8 +2095,9 @@ impl DirectSendOutbox {
 
     /// Emit `direct_send.delivered` (`late: true`) for a late ACK that
     /// [`Self::settle_late_ack`] did not settle, when the DM ledger proves
-    /// the delivery. An obligation still held for the same bytes is left to
-    /// the next pass, which settles it from the same ledger entry.
+    /// the delivery and the send is one this outbox recorded. An obligation
+    /// still held for the same bytes is left to the next pass, which settles
+    /// it from the same ledger entry.
     async fn emit_unsettled_late_ack(
         &self,
         ack: &crate::dm::OrphanDurableAck,
@@ -2127,7 +2126,9 @@ impl DirectSendOutbox {
             .inner
             .terminal()
             .sync_send_for(ack.request_id, ack.sender, digest, now_ms);
-        self.emit_sync_delivered(send, true, now_ms);
+        if let Some(send) = send {
+            self.emit_sync_delivered(send, true, now_ms);
+        }
     }
 
     #[cfg(test)]

@@ -70,7 +70,7 @@ fn mark_jemalloc_served() {
     }
 }
 
-/// True once `GlobalJemalloc` has served an allocation in this process.
+/// True once [`GlobalJemalloc`] has served an allocation in this process.
 pub fn jemalloc_is_global() -> bool {
     JEMALLOC_SERVED.load(Ordering::Relaxed)
 }
@@ -168,7 +168,7 @@ pub struct AllocatorInfo {
     pub jemalloc: Option<JemallocOptions>,
 }
 
-/// The process's global allocator: `"jemalloc"` when `GlobalJemalloc` is
+/// The process's global allocator: `"jemalloc"` when [`GlobalJemalloc`] is
 /// installed (it has served an allocation), otherwise `"system"`.
 /// jemalloc's options are fixed at initialisation, so the answer is read
 /// once and cached. A call before the first allocation would cache
