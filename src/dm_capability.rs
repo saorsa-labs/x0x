@@ -594,9 +594,11 @@ impl CapabilityStore {
     ) -> Result<(), crate::dm::DmError> {
         let Ok(mut inner) = self.inner.lock() else {
             return match crate::dm::CapabilityRegistry::required_for_payload(payload) {
-                Some((crate::dm::CapabilityRegistry::OWNER_RIDER_DM_V1, capability)) => {
-                    Err(crate::dm::DmError::RecipientCapabilityPending { capability })
-                }
+                Some((
+                    crate::dm::CapabilityRegistry::OWNER_RIDER_DM_V1
+                    | crate::dm::CapabilityRegistry::CERT_DISCLOSURE_V1,
+                    capability,
+                )) => Err(crate::dm::DmError::RecipientCapabilityPending { capability }),
                 Some((
                     crate::dm::CapabilityRegistry::WIRE_V4_ENVELOPE
                     | crate::dm::CapabilityRegistry::NEGENTROPY_SYNC_V1
@@ -615,7 +617,11 @@ impl CapabilityStore {
             }
         }
         match crate::dm::CapabilityRegistry::required_for_payload(payload) {
-            Some((crate::dm::CapabilityRegistry::OWNER_RIDER_DM_V1, capability)) => {
+            Some((
+                crate::dm::CapabilityRegistry::OWNER_RIDER_DM_V1
+                | crate::dm::CapabilityRegistry::CERT_DISCLOSURE_V1,
+                capability,
+            )) => {
                 return Err(crate::dm::DmError::RecipientCapabilityPending { capability });
             }
             Some((
@@ -2578,6 +2584,79 @@ mod owner_rider_capability_tests {
             Err(DmError::RecipientCapabilityUnavailable {
                 capability: "wire_v4_envelope"
             })
+        ));
+    }
+}
+
+#[cfg(test)]
+mod cert_disclosure_capability_tests {
+    use super::*;
+    use crate::dm::{CapabilityRegistry, DmCapabilities, DmError};
+    use x0x_identity::cert_disclosure::CERT_DISCLOSURE_V1_PREFIX;
+
+    /// #2477: the disclosure follows the strict owner-rider rule. Unknown,
+    /// expired or poisoned advert state is a retryable
+    /// `RecipientCapabilityPending`; a current verified advert without bit
+    /// 29 is the terminal `RecipientUpgradeRequired`; one with bit 29 passes.
+    #[test]
+    fn cert_disclosure_missing_or_expired_advert_is_pending_and_lacking_bit_is_upgrade_required() {
+        let store = CapabilityStore::new();
+        let recipient = AgentId([19; 32]);
+        let payload = [CERT_DISCLOSURE_V1_PREFIX, &[0u8; 8]].concat();
+        let now = Instant::now();
+        let pending = |r: Result<(), DmError>| {
+            matches!(
+                r,
+                Err(DmError::RecipientCapabilityPending {
+                    capability: "cert_disclosure_v1"
+                })
+            )
+        };
+
+        // Unknown recipient (empty advert cache) -> Pending.
+        assert!(pending(
+            store.require_payload_capability_at(&recipient, &payload, now)
+        ));
+
+        // Current verified advert with bit 29 passes.
+        let t0 = now_unix_ms();
+        let mut ready = DmCapabilities::v2_durable_gossip_ready(vec![42; 1184]);
+        ready.application_registry = CapabilityRegistry {
+            version: 1,
+            bits: CapabilityRegistry::current().bits | CapabilityRegistry::CERT_DISCLOSURE_V1,
+        };
+        assert!(store.insert(recipient, MachineId([7; 32]), ready, t0));
+        store
+            .require_payload_capability_at(&recipient, &payload, now)
+            .expect("advert with cert_disclosure_v1 bit must pass");
+
+        // Expired advert -> Pending.
+        let after_ttl = now + Duration::from_secs(ADVERT_CACHE_TTL_SECS + 1);
+        assert!(pending(
+            store.require_payload_capability_at(&recipient, &payload, after_ttl)
+        ));
+
+        // Current verified advert lacking bit 29 -> UpgradeRequired.
+        let legacy = DmCapabilities::v2_durable_gossip_ready(vec![42; 1184]);
+        assert!(!legacy
+            .application_registry
+            .supports(CapabilityRegistry::CERT_DISCLOSURE_V1));
+        assert!(store.insert(recipient, MachineId([7; 32]), legacy, t0 + 1));
+        assert!(matches!(
+            store.require_payload_capability_at(&recipient, &payload, now),
+            Err(DmError::RecipientUpgradeRequired {
+                capability: "cert_disclosure_v1"
+            })
+        ));
+
+        // Poisoned lock -> Pending.
+        let poisoned = CapabilityStore::new();
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = poisoned.inner.lock().expect("lock for deliberate poison");
+            panic!("deliberate poison");
+        });
+        assert!(pending(
+            poisoned.require_payload_capability_at(&recipient, &payload, now)
         ));
     }
 }
