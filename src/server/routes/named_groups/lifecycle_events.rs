@@ -777,7 +777,7 @@ pub(in crate::server) async fn emit_durable_group_transitions(
                 {
                     notify_secure_group_listener(state);
                 }
-                if false {
+                if !prev.has_active_member(&local_hex) && curr.has_active_member(&local_hex) {
                     ensure_join_tracking_if_untracked(state, &stable_id, &curr.mls_group_id);
                 }
 
