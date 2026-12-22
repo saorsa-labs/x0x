@@ -1,0 +1,7 @@
+Restart the x0xd daemon
+
+Usage: x0xd service restart [OPTIONS]
+
+Options:
+      --name <NAME>  Named instance
+  -h, --help         Print help

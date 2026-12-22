@@ -145,11 +145,7 @@ fn resolve_instance_startup(
 }
 
 fn exit_status_for_error(err: &anyhow::Error) -> u8 {
-    if x0x::server::is_owner_mismatch_error(err) {
-        x0x::server::EXIT_CODE_CONFIG_ERROR
-    } else {
-        1
-    }
+    x0x::server::daemon_exit_status_for_error(err)
 }
 
 fn exit_code_for_error(err: &anyhow::Error) -> std::process::ExitCode {
