@@ -5475,8 +5475,10 @@ async fn wait_for_inbound_inbox_via_sse(
                 }
                 Ok(Ok(None)) | Ok(Err(_)) => {
                     drop(stream_resp);
-                    if let Ok(Ok(fresh)) = tokio::time::timeout_at(deadline, async {
-                        let initial = rc.get_json(inbox_path).await?;
+                    match tokio::time::timeout_at(deadline, async {
+                        let Ok(initial) = rc.get_json(inbox_path).await else {
+                            return Ok(None);
+                        };
                         advance_or_scan_past_self_echoes(
                             rc,
                             label,
@@ -5488,14 +5490,18 @@ async fn wait_for_inbound_inbox_via_sse(
                             initial,
                         )
                         .await
+                        .map(Some)
                     })
                     .await
                     {
-                        if fresh.1.iter().any(is_inbound_unacked_inbox_item) {
+                        Ok(Ok(Some(fresh)))
+                            if fresh.1.iter().any(is_inbound_unacked_inbox_item) =>
+                        {
                             return Ok(fresh);
                         }
+                        Ok(Err(err)) => return Err(err),
+                        _ => break,
                     }
-                    break;
                 }
                 Err(_) => return Err(inbox_wait_timeout_err(wait_secs, label)),
             }
@@ -8582,6 +8588,7 @@ mod tests {
         ack_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         inbox_gets: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         sse_gets: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        sse_eof: std::sync::Arc<std::sync::atomic::AtomicBool>,
         server: tokio::task::JoinHandle<()>,
     }
 
@@ -8609,15 +8616,17 @@ mod tests {
         sse_rows: Vec<serde_json::Value>,
     ) -> InboxWaitMock {
         use std::convert::Infallible;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::Arc;
 
         let ack_calls = Arc::new(AtomicUsize::new(0));
         let inbox_gets = Arc::new(AtomicUsize::new(0));
         let sse_gets = Arc::new(AtomicUsize::new(0));
+        let sse_eof = Arc::new(AtomicBool::new(false));
         let ack_route = Arc::clone(&ack_calls);
         let inbox_route = Arc::clone(&inbox_gets);
         let sse_route = Arc::clone(&sse_gets);
+        let eof_route = Arc::clone(&sse_eof);
 
         let app = axum::Router::new()
             .route(
@@ -8655,6 +8664,7 @@ mod tests {
                 axum::routing::get(move || {
                     sse_route.fetch_add(1, Ordering::SeqCst);
                     let rows = sse_rows.clone();
+                    let eof = eof_route.load(Ordering::SeqCst);
                     async move {
                         let stream = async_stream::stream! {
                             for row in rows {
@@ -8663,7 +8673,9 @@ mod tests {
                                 ));
                                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                             }
-                            std::future::pending::<()>().await;
+                            if !eof {
+                                std::future::pending::<()>().await;
+                            }
                         };
                         axum::response::Response::builder()
                             .status(200)
@@ -8706,6 +8718,7 @@ mod tests {
             ack_calls,
             inbox_gets,
             sse_gets,
+            sse_eof,
             server,
         }
     }
@@ -8799,6 +8812,37 @@ mod tests {
             format!("{err:#}").contains("ack store unavailable"),
             "{err:#}"
         );
+        assert_eq!(mock.sse_gets.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.ack_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn harness_inbox_wait_sse_eof_surfaces_ack_failure_and_keeps_pending_hook_ack() {
+        use std::sync::atomic::Ordering;
+
+        let mut mock = inbox_wait_mock(500, vec![inbox_wait_row(4, true)], Vec::new()).await;
+        mock.sse_eof.store(true, Ordering::SeqCst);
+        save_pending_hook_ack(mock.dir.path(), "claude", 3).unwrap();
+        let started = tokio::time::Instant::now();
+        let err = wait_for_inbound_inbox_via_sse(
+            &mut mock.rc,
+            "claude",
+            "/rider/inbox?limit=1",
+            1,
+            false,
+            false,
+            10,
+            started + std::time::Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            format!("{err:#}").contains("ack store unavailable"),
+            "{err:#}"
+        );
+        assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
+        assert_eq!(load_pending_hook_ack(mock.dir.path(), "claude"), Some(3));
         assert_eq!(mock.sse_gets.load(Ordering::SeqCst), 1);
         assert_eq!(mock.ack_calls.load(Ordering::SeqCst), 1);
     }
