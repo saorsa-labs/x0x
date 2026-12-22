@@ -2687,6 +2687,7 @@ fn gui_push_events_replace_setinterval_polling() {
   const origSignedPublicPoll=ctx.signedPublicPoll;
   const origPollDiscovered=ctx.pollDiscovered;
   const origHydrateDm=ctx.hydrateDm;
+  const origPollTransfers=ctx.pollTransfers;
   const calls={
     hydrateDm:[],pollBoard:0,pollTransfers:0,pollDash:0,pollNetworkView:0,
     refreshUpgradeBanner:0,pollContacts:0,pollDiscovered:0,pollGroups:0,checkNewMachines:0,
@@ -2712,7 +2713,7 @@ fn gui_push_events_replace_setinterval_polling() {
     calls.pollNetworkView=0;calls.refreshUpgradeBanner=0;calls.pollContacts=0;
     calls.pollDiscovered=0;calls.pollGroups=0;calls.checkNewMachines=0;calls.nagFetchDiscover=0;
     calls.pollPresence=0;calls.signedPublicPoll=[];calls.addChatMsg=[];calls.toasts=[];
-    vm.runInContext('clearPushRefreshTimers(true);signedPublicBackfillTimer=null;signedPublicBackfillLastAt=0;',ctx);
+    vm.runInContext('clearPushRefreshTimers(true);stopDmFollowUp();for(const o of [pushRefreshInFlight,pushRefreshLastAt])for(const k of Object.keys(o))delete o[k];signedPublicBackfillTimer=null;signedPublicBackfillLastAt=0;',ctx);
     timers.clear();
   };
 
@@ -2860,30 +2861,29 @@ fn gui_push_events_replace_setinterval_polling() {
   flushTimers();
   assert.deepEqual(calls.signedPublicPoll,[['g1',true]],'mention on open signed-public space schedules backfill');
 
-  // 9. wsConnect: initial open does not catch up; reconnect after drop does.
+  // 9. wsConnect: the first open and every reconnect catch up once.
   reset();
   ctx.refreshAgentIdentity=async()=>({ok:true});
   ctx.advertiseGuiVisibility=()=>{};
   let catchUpCalls=0;
-  const origCatchUp=ctx.catchUpAfterWsReconnect;
-  ctx.catchUpAfterWsReconnect=()=>{catchUpCalls++;};
-  vm.runInContext('wsHasConnectedOnce=false;wsNeedsCatchUp=false;',ctx);
+  const origCatchUp=ctx.catchUpAfterWsOpen;
+  ctx.catchUpAfterWsOpen=()=>{catchUpCalls++;};
   ctx.wsConnect();
   assert.equal(sockets.length,1);
   await sockets[0].onopen();
-  assert.equal(catchUpCalls,0,'initial ws.onopen must not fire reconnect catch-up');
+  assert.equal(catchUpCalls,1,'the first ws.onopen catches up');
   sockets[0].readyState=3;
   sockets[0].onclose({code:1006});
   flushTimers();
   assert.equal(sockets.length,2,'ws reconnect opens a new socket');
   await sockets[1].onopen();
-  assert.equal(catchUpCalls,1,'reconnected ws.onopen fires catchUpAfterWsReconnect once');
+  assert.equal(catchUpCalls,2,'a reconnect catches up once more');
 
-  // Verify real catchUpAfterWsReconnect refreshes visible views and chains checkNewMachines.
+  // Verify real catchUpAfterWsOpen refreshes visible views and chains checkNewMachines.
   reset();
-  ctx.catchUpAfterWsReconnect=origCatchUp;
+  ctx.catchUpAfterWsOpen=origCatchUp;
   S.set('view','discover');
-  await ctx.catchUpAfterWsReconnect();
+  await ctx.catchUpAfterWsOpen();
   assert.equal(calls.pollContacts,1,'reconnect catch-up refreshes contacts');
   assert.equal(calls.pollGroups,1,'reconnect catch-up refreshes groups');
   assert.equal(calls.checkNewMachines,1,'reconnect catch-up runs checkNewMachines after pollContacts');
@@ -2893,7 +2893,7 @@ fn gui_push_events_replace_setinterval_polling() {
 
   reset();
   S.set('view','home');
-  await ctx.catchUpAfterWsReconnect();
+  await ctx.catchUpAfterWsOpen();
   assert.equal(calls.pollDash,1,'reconnect catch-up on home calls pollDash');
   assert.equal(calls.refreshUpgradeBanner,0,'reconnect catch-up on home relies on pollDash for upgrade banner');
   assert.equal(calls.pollDiscovered,0,'reconnect catch-up on home relies on pollDash for discovered agents');
@@ -2901,7 +2901,7 @@ fn gui_push_events_replace_setinterval_polling() {
   reset();
   S.set('view','space');S.set('spaceId','g1');S.set('spaceApp','chat');
   vm.runInContext("currentSpaceConfidentiality='signed_public';",ctx);
-  await ctx.catchUpAfterWsReconnect();
+  await ctx.catchUpAfterWsOpen();
   assert.deepEqual(calls.signedPublicPoll,[['g1',false]],'reconnect catch-up refreshes signed-public chat');
 
   // 10. closeActiveWs cancels pending push-refresh timers.
@@ -3229,11 +3229,11 @@ fn gui_push_events_replace_setinterval_polling() {
   ctx.api=origApiDisc;
 
   // 18. Carbon 3: initial /ws connect failure (close before onopen, or throw) triggers catch-up on first open.
-  ctx.catchUpAfterWsReconnect=()=>{catchUpCalls++;};
+  ctx.catchUpAfterWsOpen=()=>{catchUpCalls++;};
   catchUpCalls=0;
   sockets.length=0;
   timers.clear();
-  vm.runInContext('ws=null;wsHasConnectedOnce=false;wsNeedsCatchUp=false;sessionExpired=false;',ctx);
+  vm.runInContext('ws=null;sessionExpired=false;',ctx);
   ctx.wsConnect();
   assert.equal(sockets.length,1);
   sockets[0].readyState=3;
@@ -3241,20 +3241,20 @@ fn gui_push_events_replace_setinterval_polling() {
   flushTimers();
   assert.equal(sockets.length,2,'retry opens second socket after initial close');
   await sockets[1].onopen();
-  assert.equal(catchUpCalls,1,'first open after pre-open close must run catchUpAfterWsReconnect');
+  assert.equal(catchUpCalls,1,'first open after pre-open close must run catchUpAfterWsOpen');
 
   catchUpCalls=0;
   sockets.length=0;
   timers.clear();
-  vm.runInContext('ws=null;wsHasConnectedOnce=false;wsNeedsCatchUp=false;sessionExpired=false;',ctx);
+  vm.runInContext('ws=null;sessionExpired=false;',ctx);
   throwNextWs=true;
   ctx.wsConnect();
   assert.equal(sockets.length,0,'throwing constructor fails before creating socket');
   flushTimers();
   assert.equal(sockets.length,1,'retry opens socket after constructor throw');
   await sockets[0].onopen();
-  assert.equal(catchUpCalls,1,'first open after constructor throw must run catchUpAfterWsReconnect');
-  ctx.catchUpAfterWsReconnect=origCatchUp;
+  assert.equal(catchUpCalls,1,'first open after constructor throw must run catchUpAfterWsOpen');
+  ctx.catchUpAfterWsOpen=origCatchUp;
 
   // 19. Carbon 4a + Opus B2: network view refreshes on status, rider:*, and peer-events SSE regardless of toggle.
   reset();
@@ -3510,13 +3510,13 @@ fn gui_push_events_replace_setinterval_polling() {
   ctx.api=async()=>({ok:true,group_id:'stable-g1'});
   reset();
   vm.runInContext(unsubscribed,ctx);
-  await ctx.catchUpAfterWsReconnect();await flushMicrotasks();
+  await ctx.catchUpAfterWsOpen();await flushMicrotasks();
   assert.deepEqual([...vm.runInContext('[...wsSubs]',ctx)],['x0x.groups.public.stable-g1','x0x.groups.public.v1'],'catch-up restores both subscriptions');
   reset();
   vm.runInContext(unsubscribed,ctx);
   let resolveState=null;
   ctx.api=()=>new Promise(r=>{resolveState=r;});
-  ctx.catchUpAfterWsReconnect();
+  ctx.catchUpAfterWsOpen();
   S.set('view','people');
   resolveState({ok:true,group_id:'stable-g1'});
   await flushMicrotasks();
@@ -3625,7 +3625,7 @@ fn gui_push_events_replace_setinterval_polling() {
   reset();
   S.set('view','dm');S.set('dmTarget',ALICE);
   setDm([]);
-  await ctx.catchUpAfterWsReconnect();
+  await ctx.catchUpAfterWsOpen();
   await flushMicrotasks();
   assert.deepEqual(calls.hydrateDm,[ALICE],'reconnect hydrates the open DM');
   reset();
@@ -3642,7 +3642,7 @@ fn gui_push_events_replace_setinterval_polling() {
   const held={text:'hold',own:true,state:'pending_approval',msg_id:'m-held',timestamp:1};
   setDm([held]);
   ctx.api=async path=>path.startsWith('/history?')?{records:[{msg_id:'m-held',direction:'Outbound',delivery_state:'delivered'}]}:{ok:false};
-  await ctx.catchUpAfterWsReconnect();
+  await ctx.catchUpAfterWsOpen();
   await flushMicrotasks();
   assert.equal(held.state,'delivered','catch-up settles pending_approval');
   ctx.api=origApiDm;
@@ -3765,6 +3765,241 @@ fn gui_push_events_replace_setinterval_polling() {
   assert.equal(calls.pollContacts,2,'contacts refresh is retried once');
   assert.equal(calls.checkNewMachines,2,'the retry repeats the machine check');
   ctx.checkNewMachines=async()=>{calls.checkNewMachines++;};
+  reset();
+
+  // 39. A DM still unsettled after a cue or catch-up is read again on a
+  // bounded backoff, so a later delivery shows without navigation.
+  const origApiChain=ctx.api;
+  ctx.hydrateDm=origHydrateDm;
+  let history=()=>'pending';
+  let reads=[];
+  ctx.api=async path=>{
+    if(!path.startsWith('/history?'))return {ok:false};
+    reads.push(now);
+    const state=history();
+    return state===null?{ok:false}:{records:[{msg_id:'m-chain',direction:'Outbound',delivery_state:state}]};
+  };
+  const runTo=async target=>{
+    await flushMicrotasks(20);
+    while(now<target){advanceTo(Math.min(now+250,target));await flushMicrotasks(20);}
+  };
+  const openDmWith=state=>{
+    reset();
+    reads=[];
+    S.set('view','dm');S.set('dmTarget',ALICE);
+    const row={text:'w',own:true,state,msg_id:'m-chain',timestamp:1};
+    setDm([row]);
+    return row;
+  };
+  const gaps=()=>reads.slice(1).map((t,i)=>t-reads[i]);
+  const triggers={
+    presence:()=>ctx.handleWsMsg({type:'presence.online',data:{agent_id:ALICE}}),
+    resync:()=>ctx.handleWsMsg({type:'resync'}),
+    'ws open':()=>ctx.catchUpAfterWsOpen(),
+    'opening the DM':()=>ctx.mountDm(),
+  };
+  for(const [name,trigger] of Object.entries(triggers)){
+    for(const [state,raw] of [['queued','pending'],['pending_approval','pending_approval'],['ack_unknown','ack_unknown']]){
+      const row=openDmWith(state);
+      const deliveredAt=now+5000;
+      history=()=>now>=deliveredAt?'delivered':raw;
+      trigger();
+      await runTo(now+1500);
+      assert.equal(row.state,state,name+': still '+state+' at the first read');
+      assert.equal(reads.length,1,name+': one read so far');
+      await runTo(now+10000);
+      assert.equal(row.state,'delivered',name+': '+state+' converges to delivered');
+      const settledReads=reads.length;
+      await runTo(now+120000);
+      assert.equal(reads.length,settledReads,name+': no read after the send settled');
+      assert.equal(timers.size,0,name+': no timer left');
+    }
+  }
+
+  // 40. The chain ends when the send never settles, also when every read fails.
+  for(const state of ['pending',null]){
+    openDmWith('queued');
+    history=()=>state;
+    ctx.mountDm();
+    await runTo(now+300000);
+    assert.deepEqual(gaps(),[2000,4000,8000,15000,30000],'backoff, then stop');
+    assert.equal(timers.size,0,'no timer after the last step');
+  }
+
+  const chainTimer=()=>vm.runInContext('dmFollowUpTimer',ctx);
+  // 41. The chain ends when the user leaves the DM or the session ends.
+  history=()=>'pending';
+  ctx.renderView=()=>{};ctx.updateSidebarActive=()=>{};ctx.hideDetail=()=>{};ctx.syncHash=()=>{};
+  for(const [why,leave] of [
+    ['navigation',"navigate('people');"],
+    ['another DM',"navigate('dm',{dmTarget:'"+BOB+"'});"],
+    ['session end',"endSession('done',false);"],
+  ]){
+    openDmWith('queued');
+    ctx.mountDm();
+    await runTo(now+2500);
+    assert.equal(reads.length,2,why+': the chain is running');
+    assert(timers.size>0,why+': the next step is armed');
+    vm.runInContext(leave,ctx);
+    assert.equal(chainTimer(),null,why+' cancels the next step');
+    await runTo(now+120000);
+    assert.equal(reads.length,2,why+': no further read');
+    vm.runInContext("sessionExpired=false;SESSION_TOKEN='test-token';",ctx);
+  }
+  // Leaving while a step is in flight must not arm the next one.
+  openDmWith('queued');
+  ctx.mountDm();
+  await runTo(now+1900);
+  let releaseHistory=null;
+  const chainApi=ctx.api;
+  ctx.api=()=>new Promise(res=>{releaseHistory=res;});
+  await runTo(now+200);
+  assert(releaseHistory,'a chain step is in flight');
+  vm.runInContext("navigate('people');",ctx);
+  releaseHistory({records:[]});
+  await flushMicrotasks(20);
+  assert.equal(timers.size,0,'a late result does not restart the chain');
+  ctx.api=chainApi;
+  ctx.renderView=origRenderView;ctx.updateSidebarActive=origUpdateSidebarActive;ctx.hideDetail=origHideDetail;ctx.syncHash=origSyncHash;
+
+  // 42. Sending starts the chain only when the send stays unsettled.
+  const dmIn=getEl('dm-in');
+  for(const [resp,state,settles] of [
+    [{ok:true,outcome:'queued'},'queued',true],
+    [{ok:false,reason:'queued_pending_approval',error:'held'},'pending_approval',true],
+    [{ok:false,outcome:'ack_unknown',error:'timeout'},'ack_unknown',true],
+    [{ok:true,outcome:'delivered'},'delivered',false],
+  ]){
+    reset();
+    reads=[];
+    S.set('view','dm');S.set('dmTarget',ALICE);
+    setDm([]);
+    let payload='';
+    const deliveredAt=now+5000;
+    ctx.api=async(path,opt)=>{
+      if(path==='/direct/send'){payload=JSON.parse(opt.body).payload;return resp;}
+      if(!path.startsWith('/history?'))return {ok:false};
+      reads.push(now);
+      const raw=state==='queued'?'pending':state;
+      return {records:[{msg_id:'m-sent',direction:'Outbound',author_agent:ME,sent_at_ms:now,payload,delivery_state:now>=deliveredAt?'delivered':raw}]};
+    };
+    dmIn.value='hello '+state;
+    await ctx.sendDm();
+    const sent=vm.runInContext("dmHistory['"+ALICE+"'][0]",ctx);
+    assert.equal(sent.state,state);
+    await runTo(now+120000);
+    assert.equal(sent.state,'delivered',state+' send ends as delivered');
+    assert.equal(reads.length,settles?2:0,state+' send: reads of /history');
+    assert.equal(timers.size,0);
+  }
+  ctx.api=origApiChain;
+  ctx.hydrateDm=async t=>{calls.hydrateDm.push(t);};
+  setDm([]);
+
+  // 43. Catch-up of the board and files views: one retry, one request at a time.
+  const catchUps={
+    'ws open':()=>ctx.catchUpAfterWsOpen(),
+    resync:()=>{ctx.handleWsMsg({type:'resync'});flushTimers();},
+  };
+  for(const [app,poll,event] of [['board','pollBoard','task:changed'],['files','pollTransfers','file:progress']]){
+    for(const [name,catchUp] of Object.entries(catchUps)){
+      reset();
+      S.set('view','space');S.set('spaceApp',app);
+      ctx[poll]=async()=>{calls[poll]++;return false;};
+      catchUp();
+      await flushMicrotasks();
+      assert.equal(calls[poll],1,name+' refreshes '+app);
+      for(let i=0;i<4;i++){flushTimers();await flushMicrotasks();}
+      assert.equal(calls[poll],2,name+' retries '+app+' once');
+      assert.equal(timers.size,0);
+
+      reset();
+      const pending=[];
+      ctx[poll]=()=>{calls[poll]++;return new Promise(res=>pending.push(res));};
+      ctx.handleWsMsg({type:event,data:{}});
+      flushTimers();
+      assert.equal(calls[poll],1);
+      catchUp();
+      await flushMicrotasks();
+      assert.equal(calls[poll],1,name+' does not overlap a running '+app+' refresh');
+      pending[0]();
+      await flushMicrotasks();
+      assert.equal(calls[poll],2,name+' refreshes '+app+' after the running one');
+
+      ctx.handleWsMsg({type:event,data:{}});
+      flushTimers();
+      S.set('view','people');
+      pending[1]();
+      await flushMicrotasks();
+      assert.equal(calls[poll],2,app+' is not fetched after the user left');
+    }
+    ctx[poll]=async()=>{calls[poll]++;};
+  }
+
+  // An older transfers response does not replace a newer one, whoever asked.
+  reset();
+  const transferReplies=[];
+  ctx.api=()=>new Promise(res=>transferReplies.push(res));
+  const older=origPollTransfers(),newer=origPollTransfers();
+  transferReplies[1]({transfers:[{filename:'new.bin'}]});
+  await newer;
+  transferReplies[0]({transfers:[{filename:'old.bin'}]});
+  await older;
+  assert(getEl('file-transfers').innerHTML.includes('new.bin'),'the newer transfers response stays');
+  ctx.api=origApiChain;
+
+  // 44. Churn does not delay a refresh that is already queued.
+  reset();
+  S.set('view','home');
+  ctx.handleWsMsg({type:'status',data:{}});
+  const queuedAt=now;
+  advanceTo(queuedAt+50);
+  ctx.handleWsMsg({type:'presence.offline',data:{}});
+  advanceTo(queuedAt+150);
+  assert.equal(calls.pollDash,1,'status keeps its 150 ms delay');
+  await flushMicrotasks();
+  ctx.handleWsMsg({type:'status',data:{}});
+  advanceTo(now+50);
+  ctx.handleWsMsg({type:'presence.offline',data:{}});
+  advanceTo(now+100);
+  assert.equal(calls.pollDash,2,'also when the churn gap is running');
+
+  // 45. Joined-group events refresh the network view, only while it is open.
+  reset();
+  S.set('view','network');
+  ctx.handleWsMsg({type:'group.member_changed',data:{group_id:'g1'}});
+  flushTimers();
+  assert.equal(calls.pollNetworkView,1,'group.* refreshes the network view');
+  reset();
+  S.set('view','people');
+  ctx.handleWsMsg({type:'group.member_changed',data:{group_id:'g1'}});
+  flushTimers();
+  assert.equal(calls.pollNetworkView,0,'group.* leaves a closed network view alone');
+
+  // 46. endSession clears timers that /peers/events asked for.
+  reset();
+  S.set('view','network');
+  ctx.schedulePeerEventsRefresh();
+  assert.equal(timers.size,1);
+  vm.runInContext("endSession('done',false);",ctx);
+  assert.equal(vm.runInContext('Object.keys(pushRefreshTimers).length',ctx),0,'no refresh timer after the session ended');
+  vm.runInContext("sessionExpired=false;SESSION_TOKEN='test-token';",ctx);
+
+  // 47. People joins the contacts request that startup has in flight.
+  reset();
+  S.set('view','people');
+  let releaseContacts=null;
+  ctx.pollContacts=()=>{calls.pollContacts++;return new Promise(res=>{releaseContacts=res;});};
+  ctx.startPushRefresh('contacts',ctx.refreshContactsAndMachines);
+  const mounted=ctx.mountPeople();
+  assert.equal(calls.pollContacts,1,'no second /contacts request');
+  releaseContacts();
+  await mounted;
+  await flushMicrotasks();
+  assert.equal(calls.pollContacts,1);
+  ctx.pollContacts=async()=>{calls.pollContacts++;};
+  await ctx.mountPeople();
+  assert.equal(calls.pollContacts,2,'a later mount fetches contacts itself');
   reset();
 
   console.log('PASS gui_push_events_replace_setinterval_polling');

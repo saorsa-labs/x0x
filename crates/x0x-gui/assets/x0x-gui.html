@@ -906,6 +906,8 @@ function endSession(message,revoke){
   el.textContent=message;
   document.getElementById('toasts').appendChild(el);
   if(typeof closeActiveWs==='function')closeActiveWs();
+  if(typeof clearPushRefreshTimers==='function')clearPushRefreshTimers(true);
+  if(typeof stopDmFollowUp==='function')stopDmFollowUp();
   if(typeof closePeerEventsStream==='function')closePeerEventsStream();
   if(typeof showSessionOverlay==='function')showSessionOverlay(message);
 }
@@ -1119,8 +1121,6 @@ function closeActiveWs(){
   if(prev){try{prev.close()}catch(e){}}
   S.set('connected',false);
 }
-let wsHasConnectedOnce=false;
-let wsNeedsCatchUp=false;
 let pendingMachineCheck=false;
 const PUSH_REFRESH_MAX_WAIT_MS=1000;
 const PUSH_REFRESH_RETRY_MS=2000;
@@ -1134,7 +1134,7 @@ const pushRefreshLastAt={};
 function setPushRefreshTimer(key,fn,dueAt,deadline,peerEvents,isRetry){
   pushRefreshTimers[key]={
     timer:setTimeout(()=>runPushRefresh(key),Math.max(0,dueAt-Date.now())),
-    deadline,fn,peerEvents,isRetry
+    dueAt,deadline,fn,peerEvents,isRetry
   };
 }
 function runPushRefresh(key){
@@ -1178,7 +1178,9 @@ function schedulePushRefresh(key,fn,delayMs,minGapMs,peerEvents){
   const earliest=minGapMs&&pushRefreshLastAt[key]?pushRefreshLastAt[key]+minGapMs:now;
   const prev=pushRefreshTimers[key];
   const deadline=Math.min(prev?prev.deadline:Infinity,Math.max(now+PUSH_REFRESH_MAX_WAIT_MS,earliest));
-  const dueAt=Math.min(Math.max(now+(delayMs==null?150:delayMs),earliest),deadline);
+  let dueAt=Math.min(Math.max(now+(delayMs==null?150:delayMs),earliest),deadline);
+  // Churn joins a refresh that is already queued; it must not delay it.
+  if(prev&&minGapMs)dueAt=Math.min(prev.dueAt,dueAt);
   if(prev)clearTimeout(prev.timer);
   setPushRefreshTimer(key,fn,dueAt,deadline,!!peerEvents||!!(prev&&prev.peerEvents),false);
   if(dueAt<=now)runPushRefresh(key);
@@ -1210,9 +1212,8 @@ function clearPushRefreshTimers(includePeerEvents){
     clearTimeout(pushRefreshTimers[k].timer);
     delete pushRefreshTimers[k];
   });
-  if(includePeerEvents)[pushRefreshInFlight,pushRefreshLastAt].forEach(o=>Object.keys(o).forEach(k=>{delete o[k]}));
 }
-function catchUpAfterWsReconnect(){
+function catchUpAfterWsOpen(){
   if(sessionExpired||!SESSION_TOKEN)return Promise.resolve();
   pollAll();
   if(S.get('view')!=='home'){
@@ -1233,21 +1234,18 @@ function catchUpAfterWsReconnect(){
 }
 function wsConnect(){
   if(ws&&ws.readyState<2)return;
-  try{ws=new WebSocket(wsUrl())}catch(e){wsNeedsCatchUp=true;if(!sessionExpired)setTimeout(wsConnect,3000);return}
+  try{ws=new WebSocket(wsUrl())}catch(e){if(!sessionExpired)setTimeout(wsConnect,3000);return}
   const sock=ws;
   ws.onopen=async()=>{
     if(ws!==sock)return;
-    const shouldCatchUp=wsHasConnectedOnce||wsNeedsCatchUp;
-    wsHasConnectedOnce=true;
-    wsNeedsCatchUp=false;
     await refreshAgentIdentity();
     if(ws!==sock)return;
     S.set('connected',true);
     advertiseGuiVisibility();
     wsSubs.forEach(t=>wsSend({type:'subscribe',topics:[t]}));
-    if(shouldCatchUp&&SESSION_TOKEN&&!sessionExpired){
-      catchUpAfterWsReconnect();
-    }
+    // The first open catches up too: events sent between the startup fetches
+    // and this open are not replayed.
+    catchUpAfterWsOpen();
   };
   // #2079: the daemon closes a signed-out or idle-expired session's socket
   // with 1008; reconnecting would only retry a dead token.
@@ -1255,7 +1253,6 @@ function wsConnect(){
     if(ws!==sock)return;
     S.set('connected',false);
     if(e&&e.code===1008){endSession('Session ended — reopen with `x0x gui`');return}
-    wsNeedsCatchUp=true;
     if(!sessionExpired)setTimeout(wsConnect,3000);
   };
   ws.onerror=()=>{};
@@ -1353,12 +1350,43 @@ function dmHasUnsettledSend(target){
   const now=Date.now();
   return (dmHistory[target]||[]).some(m=>m&&m.own&&(m.state==='queued'||m.state==='sending'||m.state==='pending_approval'||m.state==='ack_unknown'||(m.state==='failed'&&!m.msg_id&&now-(m.timestamp||0)<60000)));
 }
-// The daemon pushes no event when a queued or held DM is delivered. A frame
-// that shows the recipient is reachable is the cue to read the state again.
+// The daemon pushes no event when a queued or held DM is delivered. The state
+// is read again on a frame that shows the recipient is reachable, and then a
+// few more times, because delivery normally follows that frame.
+const DM_FOLLOW_UP_DELAYS_MS=[2000,4000,8000,15000,30000];
+let dmFollowUpTimer=null;
+function stopDmFollowUp(){
+  clearTimeout(dmFollowUpTimer);
+  dmFollowUpTimer=null;
+}
+function dmNeedsFollowUp(target){
+  return !sessionExpired&&!!SESSION_TOKEN&&S.get('view')==='dm'&&S.get('dmTarget')===target&&dmHasUnsettledSend(target);
+}
+function startDmFollowUp(target,step=0){
+  // A late result for a DM that is no longer open must not stop the open DM's chain.
+  if(S.get('view')!=='dm'||S.get('dmTarget')!==target)return;
+  stopDmFollowUp();
+  if(step>=DM_FOLLOW_UP_DELAYS_MS.length||!dmNeedsFollowUp(target))return;
+  dmFollowUpTimer=setTimeout(()=>{
+    dmFollowUpTimer=null;
+    if(!dmNeedsFollowUp(target))return;
+    // Resolves to undefined on failure too: the next step is the retry.
+    startPushRefresh('dm',async()=>{
+      if(!dmNeedsFollowUp(target))return;
+      try{await hydrateDm(target)}catch(e){}
+      startDmFollowUp(target,step+1);
+    });
+  },DM_FOLLOW_UP_DELAYS_MS[step]);
+}
+async function refreshOpenDm(){
+  const target=S.get('dmTarget');
+  if(S.get('view')!=='dm'||!target)return;
+  try{return await hydrateDm(target)}finally{startDmFollowUp(target)}
+}
 function refreshUnsettledDm(peer,delayMs,minGapMs){
   const target=S.get('dmTarget');
   if(S.get('view')!=='dm'||!target||(peer&&peer!==target)||!dmHasUnsettledSend(target))return;
-  schedulePushRefresh('dm',()=>{const cur=S.get('dmTarget');if(S.get('view')==='dm'&&cur)return hydrateDm(cur);},delayMs,minGapMs);
+  schedulePushRefresh('dm',refreshOpenDm,delayMs,minGapMs);
 }
 function handleWsPushEvent(m){
   if(!m||typeof m.type!=='string')return;
@@ -1371,7 +1399,7 @@ function handleWsPushEvent(m){
       // type it may be the sender, so it must not suppress the refresh.
       const tgt=d.recipient||d.recipient_agent_id||d.target_agent_id||(t==='direct_send.expired'?d.agent_id:'');
       if(!tgt||tgt===S.get('dmTarget')){
-        schedulePushRefresh('dm',()=>{const cur=S.get('dmTarget');if(S.get('view')==='dm'&&cur)return hydrateDm(cur);},100);
+        schedulePushRefresh('dm',refreshOpenDm,100);
       }
     }
     return;
@@ -1380,7 +1408,7 @@ function handleWsPushEvent(m){
     scheduleContactsRefresh(250,false);
     if(view==='home')schedulePushRefresh('dash',()=>{if(S.get('view')==='home')return pollDash();},200);
     if(view==='dm'&&S.get('dmTarget')){
-      schedulePushRefresh('dm',()=>{const cur=S.get('dmTarget');if(S.get('view')==='dm'&&cur)return hydrateDm(cur);},150);
+      schedulePushRefresh('dm',refreshOpenDm,150);
     }
     return;
   }
@@ -1413,6 +1441,7 @@ function handleWsPushEvent(m){
   }
   if(t.startsWith('group.')){
     schedulePushRefresh('groups',pollGroups,200);
+    if(view==='network')schedulePushRefresh('network',()=>{if(S.get('view')==='network')return pollNetworkView();},250,CHURN_REFRESH_GAP_MS);
     if(view==='home')schedulePushRefresh('dash',()=>{if(S.get('view')==='home')return pollDash();},200);
     if(view==='discover'){
       schedulePushRefresh('discover',()=>{if(S.get('view')==='discover')return nagFetchDiscover();},250);
@@ -1449,7 +1478,7 @@ function handleWsPushEvent(m){
     scheduleContactsRefresh(250,false);
     if(view==='home')schedulePushRefresh('dash',()=>{if(S.get('view')==='home')return pollDash();},200);
     if(view==='dm'&&S.get('dmTarget')){
-      schedulePushRefresh('dm',()=>{const cur=S.get('dmTarget');if(S.get('view')==='dm'&&cur)return hydrateDm(cur);},150);
+      schedulePushRefresh('dm',refreshOpenDm,150);
     }
     return;
   }
@@ -1475,7 +1504,7 @@ function handleWsPushEvent(m){
     return;
   }
   if(t==='resync'){
-    schedulePushRefresh('resync',catchUpAfterWsReconnect,200);
+    schedulePushRefresh('resync',catchUpAfterWsOpen,200);
   }
 }
 function onGuiShow(m){
@@ -1531,6 +1560,7 @@ function navigate(view,data){
   // must drop the group's signed-public gossip subscription — mountSpace
   // only unsubscribes the PREVIOUS topic when another space is mounted.
   if(view!=='space')resetSignedPublicSpace();
+  stopDmFollowUp();
   hideDetail();
   S.set('view',view);
   if(data)Object.entries(data).forEach(([k,v])=>S.set(k,v));
@@ -4290,8 +4320,11 @@ async function handleFileDrop(file){
   pollTransfers();
 }
 
+let transfersPollSeq=0;
 async function pollTransfers(){
+  const seq=++transfersPollSeq;
   const r=await api('/files/transfers');if(!r||!r.transfers)return false;
+  if(seq!==transfersPollSeq)return;
   const tb=document.getElementById('file-transfers');
   if(tb)tb.innerHTML=r.transfers.map(x=>`<tr>
     <td>${esc(x.filename||'—')}</td><td>${x.direction||'—'}</td>
@@ -5219,7 +5252,7 @@ function mountDm(){
     (dmHistory[target]||[]).forEach(m=>appendChatMsg(msgs,m));
     msgs.scrollTop=msgs.scrollHeight;
   }
-  hydrateDm(target).catch(()=>{});
+  hydrateDm(target).catch(()=>{}).then(()=>startDmFollowUp(target));
 }
 
 function normalizeDmDeliveryState(raw){
@@ -5298,6 +5331,9 @@ async function sendDm(){
     resp={_http_ok:false,ok:false,error:e&&e.message?e.message:'network error'};
   }finally{
     dmSendingInFlight.delete(msg);
+    // The bubble is still 'sending' here. The chain checks the final state
+    // before it reads, so a send that settles now causes no request.
+    startDmFollowUp(target);
   }
   if(!resp||resp._http_ok===false||resp.ok===false){
     const err=dmSendError(resp);
@@ -5552,7 +5588,9 @@ function renderPeople(){
 }
 
 async function mountPeople(){
-  await Promise.all([pollContacts(),pollDiscovered()]);
+  // On a direct #people start the startup contacts fetch is still in flight.
+  const running=pushRefreshInFlight.contacts;
+  await Promise.all([running?running.done:pollContacts(),pollDiscovered()]);
   renderPeopleList();
 }
 
@@ -8654,10 +8692,14 @@ async function pollAll(){
   if(S.get('view')==='home')startPushRefresh('dash',()=>pollDash());
   if(S.get('view')==='network')startPushRefresh('network',()=>pollNetworkView());
   if(S.get('view')==='dm'&&S.get('dmTarget')){
-    startPushRefresh('dm',()=>{const cur=S.get('dmTarget');if(S.get('view')==='dm'&&cur)return hydrateDm(cur);});
+    startPushRefresh('dm',refreshOpenDm);
   }
-  if(S.get('view')==='space'&&S.get('spaceApp')==='board')pollBoard();
-  if(S.get('view')==='space'&&S.get('spaceApp')==='files')pollTransfers();
+  if(S.get('view')==='space'&&S.get('spaceApp')==='board'){
+    startPushRefresh('board',()=>{if(S.get('view')==='space'&&S.get('spaceApp')==='board')return pollBoard();});
+  }
+  if(S.get('view')==='space'&&S.get('spaceApp')==='files'){
+    startPushRefresh('files',()=>{if(S.get('view')==='space'&&S.get('spaceApp')==='files')return pollTransfers();});
+  }
 }
 
 // Apply theme on startup
@@ -8666,8 +8708,6 @@ applyParkedVisibility();
 
 // Init. Confirm the daemon token clock before the socket says this tab is live.
 function startGuiActive(){
-  wsHasConnectedOnce=false;
-  wsNeedsCatchUp=false;
   pendingMachineCheck=true;
   wsConnect();
   fetchDaemonStatus();
