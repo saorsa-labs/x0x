@@ -56,7 +56,7 @@ fn queued_after_timeout_notice(resp: &serde_json::Value) -> Option<String> {
     };
     Some(format!(
         "QUEUED, not delivered: {cause}; the daemon keeps retrying{until}.\n  \
-         receipt: x0x direct receipt {logical_id} {agent_id}"
+         await receipt: x0x direct receipt {logical_id} {agent_id} --wait 60 (or stream `x0x direct events` for `direct_send.*`)"
     ))
 }
 
@@ -98,10 +98,56 @@ pub async fn send(
     verbose: bool,
     target_sub_agent_id: Option<&str>,
 ) -> Result<()> {
+    send_with_alias_dir(
+        client,
+        agent_id,
+        message,
+        require_ack_ms,
+        prefer_raw_quic_if_connected,
+        raw_quic_receive_ack_ms,
+        stop_fallback_on_raw_error,
+        require_gossip,
+        require_durable_app_ack,
+        logical_id,
+        deliver_until_ms,
+        ack_timeout_ms,
+        queue_on_ack_timeout_ms,
+        verbose,
+        target_sub_agent_id,
+        client.instance_dir(),
+    )
+    .await
+}
+
+/// Variant of [`send`] that resolves non-64-hex targets against `alias_dir/aliases.json`.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_with_alias_dir(
+    client: &DaemonClient,
+    agent_id: &str,
+    message: &str,
+    require_ack_ms: Option<u64>,
+    prefer_raw_quic_if_connected: Option<bool>,
+    raw_quic_receive_ack_ms: Option<u64>,
+    stop_fallback_on_raw_error: bool,
+    require_gossip: bool,
+    require_durable_app_ack: bool,
+    logical_id: Option<&str>,
+    deliver_until_ms: Option<u64>,
+    ack_timeout_ms: Option<u64>,
+    queue_on_ack_timeout_ms: Option<u64>,
+    verbose: bool,
+    target_sub_agent_id: Option<&str>,
+    alias_dir: Option<&std::path::Path>,
+) -> Result<()> {
     client.ensure_running().await?;
+    let (resolved_agent_id, resolved_from_alias) =
+        crate::cli::commands::alias::resolve_agent_target_in(alias_dir, agent_id)?;
+    let resolved_rider = target_sub_agent_id
+        .map(|raw| crate::cli::commands::alias::resolve_rider_target_in(alias_dir, raw))
+        .transpose()?;
     let encoded = base64::engine::general_purpose::STANDARD.encode(message.as_bytes());
     let mut body = serde_json::json!({
-        "agent_id": agent_id,
+        "agent_id": resolved_agent_id,
         "payload": encoded,
         "require_durable_app_ack": require_durable_app_ack,
     });
@@ -134,19 +180,31 @@ pub async fn send(
     if let Some(ms) = queue_on_ack_timeout_ms {
         body["queue_on_ack_timeout_ms"] = serde_json::json!(ms);
     }
-    if let Some(target_sub_agent_id) = target_sub_agent_id {
+    if let Some(target_sub_agent_id) = resolved_rider.as_deref() {
         body["target_sub_agent_id"] = serde_json::json!(target_sub_agent_id);
     }
-    let resp = if ack_timeout_ms.is_some() {
+    let post_res = if ack_timeout_ms.is_some() {
         client
             .post_with_timeout(
                 "/direct/send",
                 &body,
                 x0x_client::direct_send_timeout_for(ack_timeout_ms),
             )
-            .await?
+            .await
     } else {
-        client.post("/direct/send", &body).await?
+        client.post("/direct/send", &body).await
+    };
+    let resp = match post_res {
+        Ok(resp) => resp,
+        Err(err) => {
+            if !resolved_from_alias && !crate::cli::commands::alias::is_hex64(agent_id) {
+                anyhow::bail!(
+                    "{err:#}\n{}",
+                    crate::cli::commands::alias::unknown_target_alias_hint(agent_id)
+                );
+            }
+            return Err(err);
+        }
     };
     if full_output(client, verbose) {
         print_value(client.format(), &resp);
@@ -158,7 +216,12 @@ pub async fn send(
     } else {
         println!(
             "{}",
-            send_outcome(&resp, agent_id, logical_id, require_durable_app_ack)
+            send_outcome(
+                &resp,
+                &resolved_agent_id,
+                logical_id,
+                require_durable_app_ack
+            )
         );
     }
     Ok(())
@@ -199,9 +262,6 @@ fn send_outcome_line(
 ) -> String {
     let str_field = |key: &str| resp.get(key).and_then(|v| v.as_str());
     let logical_id = str_field("logical_id").or(logical_id);
-    let receipt = logical_id
-        .map(|id| format!("\ncheck with: x0x direct receipt {id} {agent_id}"))
-        .unwrap_or_default();
     if str_field("outcome") == Some("queued") {
         let after = str_field("queued_after")
             .filter(|s| !s.is_empty())
@@ -212,8 +272,18 @@ fn send_outcome_line(
             .and_then(|v| v.as_u64())
             .map(|ms| format!(" until {ms} (unix ms)"))
             .unwrap_or_default();
-        return format!("pending: queued{after}; the daemon keeps retrying{until}{receipt}");
+        let wait_hint = logical_id
+            .map(|id| {
+                format!(
+                    "\nawait with: x0x direct receipt {id} {agent_id} --wait 60 (or stream `x0x direct events`)"
+                )
+            })
+            .unwrap_or_default();
+        return format!("pending: queued{after}; the daemon keeps retrying{until}{wait_hint}");
     }
+    let receipt = logical_id
+        .map(|id| format!("\ncheck with: x0x direct receipt {id} {agent_id}"))
+        .unwrap_or_default();
     let path = str_field("path").unwrap_or("unknown");
     let retries = resp
         .get("retries_used")
@@ -242,16 +312,143 @@ pub async fn connections(client: &DaemonClient) -> Result<()> {
     client.run_get("/direct/connections").await
 }
 
+pub const MAX_RECEIPT_WAIT_SECS: u64 = 86_400;
+
+#[derive(Debug)]
+struct FetchedReceipt {
+    /// The daemon's answer.
+    resp: serde_json::Value,
+    /// What [`receipt`] prints: in text output a held send reads
+    /// "waiting for <contact> to approve"; JSON output is the daemon's answer.
+    shown: serde_json::Value,
+    cap_notice: Option<String>,
+}
+
+async fn fetch_receipt(
+    client: &DaemonClient,
+    logical_id: &str,
+    agent_id: &str,
+    wait: Option<u64>,
+    alias_dir: Option<&std::path::Path>,
+) -> Result<FetchedReceipt> {
+    let (resolved, from_alias) =
+        crate::cli::commands::alias::resolve_agent_target_in(alias_dir, agent_id)?;
+    let path = format!("/direct/receipts/{logical_id}");
+    let (result, cap_notice) = match wait {
+        Some(secs) => {
+            let over_cap = !client.dumping_requests() && secs > MAX_RECEIPT_WAIT_SECS;
+            let effective = if over_cap {
+                MAX_RECEIPT_WAIT_SECS
+            } else {
+                secs
+            };
+            let cap_notice = over_cap.then(|| {
+                format!(
+                    "note: --wait {secs} exceeds the {MAX_RECEIPT_WAIT_SECS} s (24 h) cap; \
+                     clamping wait to {MAX_RECEIPT_WAIT_SECS} s"
+                )
+            });
+            let wait_str = effective.to_string();
+            let timeout = std::time::Duration::from_secs(
+                effective.min(MAX_RECEIPT_WAIT_SECS).saturating_add(10),
+            );
+            let result = client
+                .get_query_with_timeout(
+                    &path,
+                    &[("agent_id", &resolved), ("wait", &wait_str)],
+                    timeout,
+                )
+                .await;
+            (result, cap_notice)
+        }
+        None => (
+            client.get_query(&path, &[("agent_id", &resolved)]).await,
+            None,
+        ),
+    };
+    let resp = match result {
+        Ok(resp) => resp,
+        Err(err) if !from_alias && !crate::cli::commands::alias::is_hex64(agent_id) => {
+            anyhow::bail!(
+                "{err:#}\n{}",
+                crate::cli::commands::alias::unknown_target_alias_hint(agent_id)
+            );
+        }
+        Err(err) => return Err(err),
+    };
+    let shown =
+        if matches!(client.format(), OutputFormat::Text) && is_receipt_pending_approval(&resp) {
+            let labels = super::history::load_contact_labels(client).await;
+            let label = labels
+                .get(&resolved.to_ascii_lowercase())
+                .map(String::as_str);
+            format_receipt_for_text(&resp, label)
+        } else {
+            resp.clone()
+        };
+    Ok(FetchedReceipt {
+        resp,
+        shown,
+        cap_notice,
+    })
+}
+
+fn is_receipt_pending_approval(resp: &serde_json::Value) -> bool {
+    resp.get("reason").and_then(|v| v.as_str())
+        == Some(x0x_api::dm_hints::DM_ACK_REASON_QUEUED_PENDING_APPROVAL)
+        || resp.get("error").and_then(|v| v.as_str())
+            == Some(x0x_api::dm_hints::DM_ACK_REASON_QUEUED_PENDING_APPROVAL)
+}
+
+pub(crate) fn format_receipt_for_text(
+    resp: &serde_json::Value,
+    recipient_label: Option<&str>,
+) -> serde_json::Value {
+    let mut out = resp.clone();
+    if is_receipt_pending_approval(&out) {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert(
+                "status".to_string(),
+                serde_json::Value::String(super::history::pending_approval_text(recipient_label)),
+            );
+        }
+    }
+    out
+}
+
 /// `x0x direct receipt` — GET /direct/receipts/{logical_id}?agent_id=...
 ///
 /// #1109: reports what this daemon knows about a durable send made under
-/// `logical_id` to `agent_id`: `delivered`, `delivered_late`, `pending` or
-/// `unknown`. A logical id uses only `[a-z0-9-_.:]`, so it needs no escaping
-/// in the path.
-pub async fn receipt(client: &DaemonClient, logical_id: &str, agent_id: &str) -> Result<()> {
-    let path = format!("/direct/receipts/{logical_id}");
-    let resp = client.get_query(&path, &[("agent_id", agent_id)]).await?;
-    print_value(client.format(), &resp);
+/// `logical_id` to `agent_id`: `delivered`, `delivered_late`, `queued`,
+/// `expired`, `failed`, `cancelled`, `pending`, or `unknown`. Optional
+/// `--wait <secs>` blocks on the daemon up to 86,400 s (24 h) and exits
+/// non-zero if the wait times out while still non-final. A logical id uses
+/// only `[a-z0-9-_.:]`, so it needs no escaping in the path.
+///
+/// A non-64-hex `agent_id` resolves against `alias_dir/aliases.json`.
+pub async fn receipt(
+    client: &DaemonClient,
+    logical_id: &str,
+    agent_id: &str,
+    wait: Option<u64>,
+    alias_dir: Option<&std::path::Path>,
+) -> Result<()> {
+    let FetchedReceipt {
+        resp,
+        shown,
+        cap_notice,
+    } = fetch_receipt(client, logical_id, agent_id, wait, alias_dir).await?;
+    if let Some(note) = cap_notice {
+        eprintln!("{note}");
+    }
+    print_value(client.format(), &shown);
+    if !client.dumping_requests() && resp.get("timed_out").and_then(|v| v.as_bool()) == Some(true) {
+        let status = resp
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        anyhow::bail!("timed out waiting for receipt {logical_id} (status: {status})");
+    }
     Ok(())
 }
 
@@ -529,7 +726,7 @@ mod tests {
             format!(
                 "ok: true\n\
                  pending: queued; the daemon keeps retrying until 1796940000000 (unix ms)\n\
-                 check with: x0x direct receipt order-42 {PEER}"
+                 await with: x0x direct receipt order-42 {PEER} --wait 60 (or stream `x0x direct events`)"
             )
         );
     }
@@ -1101,7 +1298,7 @@ mod tests {
             format!(
                 "ok: true\n\
                  pending: queued (after ack_timeout); the daemon keeps retrying until 1800000900000 (unix ms)\n\
-                 check with: x0x direct receipt auto:0b6c3e1e-8d43-4f43-9a51-0d2c9f6a7b10 {PEER}"
+                 await with: x0x direct receipt auto:0b6c3e1e-8d43-4f43-9a51-0d2c9f6a7b10 {PEER} --wait 60 (or stream `x0x direct events`)"
             )
         );
         assert!(!out.contains("delivered"), "{out}");
@@ -1434,6 +1631,365 @@ mod tests {
             requests_accept(&client_trusted, &"11".repeat(16), Some(true), false)
                 .await
                 .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn receipt_with_wait_sends_wait_query_and_returns_on_delivery_or_timeout() {
+        let dump_client = DaemonClient::new(None, Some("http://127.0.0.1:9"), OutputFormat::Json)
+            .unwrap()
+            .dump_requests(true);
+        assert!(receipt(&dump_client, "order-7", PEER, Some(15), None)
+            .await
+            .is_ok());
+        assert!(receipt(&dump_client, "order-7", PEER, None, None)
+            .await
+            .is_ok());
+
+        let captured_uris: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cap_clone = std::sync::Arc::clone(&captured_uris);
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let cap = std::sync::Arc::clone(&cap_clone);
+            let uri = req
+                .uri()
+                .path_and_query()
+                .map(|pq| pq.to_string())
+                .unwrap_or_default();
+            cap.lock().unwrap().push(uri);
+            async move {
+                let body = serde_json::to_vec(&serde_json::json!({
+                    "ok": true,
+                    "logical_id": "order-7",
+                    "agent_id": PEER,
+                    "status": "delivered",
+                }))
+                .unwrap();
+                axum::response::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(async {
+                    let _ = stop_rx.await;
+                })
+                .await
+                .ok();
+        });
+        let url_deliv = format!("http://{addr}");
+        let client_deliv = DaemonClient::new(None, Some(&url_deliv), OutputFormat::Json).unwrap();
+        let delivered = fetch_receipt(&client_deliv, "order-7", PEER, Some(15), None)
+            .await
+            .expect("delivered receipt");
+        assert_eq!(delivered.resp["status"], "delivered");
+        assert_eq!(delivered.resp["logical_id"], "order-7");
+        assert!(delivered.cap_notice.is_none());
+        assert!(receipt(&client_deliv, "order-7", PEER, Some(15), None)
+            .await
+            .is_ok());
+
+        let capped = fetch_receipt(&client_deliv, "order-7", PEER, Some(100_000), None)
+            .await
+            .expect("capped receipt");
+        assert_eq!(capped.resp["status"], "delivered");
+        let note = capped.cap_notice.expect("expected 86400 s cap notice");
+        assert!(note.contains("86400"), "unexpected cap notice: {note}");
+
+        let seen_paths = captured_uris.lock().unwrap().clone();
+        assert!(
+            seen_paths
+                .iter()
+                .any(|p| p.starts_with("/direct/receipts/order-7?") && p.contains("wait=15")),
+            "expected wait=15 in query, got {seen_paths:?}"
+        );
+        assert!(
+            seen_paths
+                .iter()
+                .any(|p| p.starts_with("/direct/receipts/order-7?") && p.contains("wait=86400")),
+            "expected wait=86400 clamped query, got {seen_paths:?}"
+        );
+        let _ = stop_tx.send(());
+
+        let (url_timeout, _s2) = start_mock_server(serde_json::json!({
+            "ok": true,
+            "logical_id": "order-8",
+            "agent_id": PEER,
+            "status": "queued",
+            "timed_out": true,
+        }))
+        .await;
+        let client_timeout =
+            DaemonClient::new(None, Some(&url_timeout), OutputFormat::Text).unwrap();
+        let timed_out = fetch_receipt(&client_timeout, "order-8", PEER, Some(1), None)
+            .await
+            .expect("timed-out HTTP 200 payload");
+        assert_eq!(timed_out.resp["status"], "queued");
+        assert_eq!(timed_out.resp["timed_out"], true);
+        let err = receipt(&client_timeout, "order-8", PEER, Some(1), None)
+            .await
+            .expect_err("timed_out receipt must return non-zero CLI error");
+        assert!(
+            err.to_string()
+                .contains("timed out waiting for receipt order-8 (status: queued)"),
+            "unexpected timeout error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_resolves_local_alias_and_hints_on_unknown_non_hex() {
+        use crate::cli::commands::alias::AliasStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let agent_id = "11".repeat(32);
+        let sub_id = "22".repeat(32);
+        let mut store = AliasStore::default();
+        store.add("klaus@olga", &agent_id, Some(&sub_id)).unwrap();
+        store.save(dir.path()).unwrap();
+
+        let (url, _shutdown, captured) =
+            crate::cli::commands::test_support::start_capturing_mock_server(
+                serde_json::json!({"ok": true, "path": "gossip_inbox"}),
+            )
+            .await;
+        let client = DaemonClient::new(None, Some(&url), OutputFormat::Json).unwrap();
+
+        send_with_alias_dir(
+            &client,
+            "klaus@olga",
+            "hello",
+            None,
+            None,
+            None,
+            false,
+            false,
+            true,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            Some(dir.path()),
+        )
+        .await
+        .expect("send via alias");
+
+        send_with_alias_dir(
+            &client,
+            "klaus@olga",
+            "wake",
+            None,
+            None,
+            None,
+            false,
+            false,
+            true,
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some("klaus@olga"),
+            Some(dir.path()),
+        )
+        .await
+        .expect("send via alias with --to-rider alias");
+
+        let requests: Vec<serde_json::Value> = captured
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path == "/direct/send")
+            .map(|(_, body)| body.clone())
+            .collect();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["agent_id"], agent_id);
+        assert!(
+            requests[0].get("target_sub_agent_id").is_none(),
+            "plain direct send must not implicitly inject target_sub_agent_id"
+        );
+        assert_eq!(requests[1]["agent_id"], agent_id);
+        assert_eq!(requests[1]["target_sub_agent_id"], sub_id);
+
+        // Unknown non-hex target keeps error and appends `x0x alias list` hint.
+        let app = axum::Router::new()
+            .route(
+                "/health",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({"ok": true, "status": "ok"}))
+                }),
+            )
+            .route(
+                "/direct/send",
+                axum::routing::post(|| async {
+                    (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        axum::Json(serde_json::json!({"ok": false, "error": "invalid agent_id"})),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let err_client = DaemonClient::new(None, Some(&err_url), OutputFormat::Text).unwrap();
+
+        let err = send_with_alias_dir(
+            &err_client,
+            "unknown@peer",
+            "hello",
+            None,
+            None,
+            None,
+            false,
+            false,
+            true,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            Some(dir.path()),
+        )
+        .await
+        .expect_err("unknown alias should fail with daemon error");
+        server.abort();
+        let msg = err.to_string();
+        assert!(msg.contains("invalid agent_id"), "{msg}");
+        assert!(msg.contains("x0x alias list"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn receipt_resolves_alias_and_names_the_contact_for_a_held_send() {
+        use crate::cli::commands::alias::AliasStore;
+        use axum::extract::Query;
+        use std::collections::HashMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let agent_id = "11".repeat(32);
+        let mut store = AliasStore::default();
+        store.add("klaus@olga", &agent_id, None).unwrap();
+        store.save(dir.path()).unwrap();
+
+        let known = agent_id.clone();
+        let contact = agent_id.clone();
+        let app = axum::Router::new()
+            .route(
+                "/health",
+                axum::routing::get(|| async { axum::Json(serde_json::json!({"ok": true})) }),
+            )
+            .route(
+                "/contacts",
+                axum::routing::get(move || async move {
+                    axum::Json(serde_json::json!({
+                        "ok": true,
+                        "contacts": [{"agent_id": contact, "label": "Klaus"}]
+                    }))
+                }),
+            )
+            .route(
+                "/direct/receipts/:id",
+                axum::routing::get(move |Query(q): Query<HashMap<String, String>>| async move {
+                    if q.get("agent_id") == Some(&known) {
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(serde_json::json!({
+                                "ok": true,
+                                "status": "failed",
+                                "error": "recipient_rejected",
+                                "reason": "queued_pending_approval"
+                            })),
+                        )
+                    } else {
+                        (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            axum::Json(
+                                serde_json::json!({"ok": false, "error": "invalid agent_id"}),
+                            ),
+                        )
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let text = DaemonClient::new(None, Some(&url), OutputFormat::Text).unwrap();
+        let json = DaemonClient::new(None, Some(&url), OutputFormat::Json).unwrap();
+
+        let held = fetch_receipt(&text, "order-42", "klaus@olga", None, Some(dir.path()))
+            .await
+            .expect("text receipt via alias");
+        assert_eq!(held.shown["status"], "waiting for Klaus to approve");
+
+        let raw = fetch_receipt(&json, "order-42", "klaus@olga", None, Some(dir.path()))
+            .await
+            .expect("json receipt via alias");
+        assert_eq!(
+            raw.shown["status"], "failed",
+            "JSON stays the daemon's answer"
+        );
+
+        let waited = fetch_receipt(&text, "order-42", "klaus@olga", Some(15), Some(dir.path()))
+            .await
+            .expect("text receipt via alias with --wait");
+        assert_eq!(waited.shown["status"], "waiting for Klaus to approve");
+
+        let err = fetch_receipt(&text, "order-42", "unknown@peer", None, Some(dir.path()))
+            .await
+            .expect_err("unknown alias must fail");
+        server.abort();
+        let msg = err.to_string();
+        assert!(msg.contains("invalid agent_id"), "{msg}");
+        assert!(msg.contains("x0x alias list"), "{msg}");
+    }
+
+    #[test]
+    fn format_receipt_for_text_surfaces_pending_approval_plain_english() {
+        let held_reason = serde_json::json!({
+            "ok": true,
+            "status": "failed",
+            "error": "recipient_rejected",
+            "reason": "queued_pending_approval"
+        });
+        assert_eq!(
+            format_receipt_for_text(&held_reason, Some("Bob"))["status"],
+            "waiting for Bob to approve"
+        );
+        assert_eq!(
+            format_receipt_for_text(&held_reason, None)["status"],
+            "waiting for the recipient to approve"
+        );
+        assert_eq!(
+            held_reason["status"], "failed",
+            "source JSON must stay unchanged"
+        );
+
+        let held_legacy = serde_json::json!({
+            "ok": true,
+            "status": "failed",
+            "error": "queued_pending_approval"
+        });
+        assert_eq!(
+            format_receipt_for_text(&held_legacy, Some("Bob"))["status"],
+            "waiting for Bob to approve"
+        );
+
+        let hard_fail = serde_json::json!({
+            "ok": true,
+            "status": "failed",
+            "error": "recipient_rejected",
+            "reason": "reject_unverified_sender"
+        });
+        assert_eq!(
+            format_receipt_for_text(&hard_fail, Some("Bob"))["status"],
+            "failed"
         );
     }
 }

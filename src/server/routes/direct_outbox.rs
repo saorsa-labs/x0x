@@ -56,7 +56,20 @@ use store::{OutcomeRow, RescheduleRow, SqliteOutboxStore};
 
 pub(in crate::server) const DIRECT_SEND_OUTBOX_FILE: &str = "direct_send_outbox.db";
 pub(in crate::server) const DIRECT_SEND_OUTBOX_LEGACY_FILE: &str = "direct_send_outbox.json";
+pub(in crate::server) const DIRECT_SEND_DELIVERED_EVENT: &str = "direct_send.delivered";
+pub(in crate::server) const DIRECT_SEND_FAILED_EVENT: &str = "direct_send.failed";
+pub(in crate::server) const DIRECT_SEND_CANCELLED_EVENT: &str = "direct_send.cancelled";
 pub(in crate::server) const DIRECT_SEND_EXPIRED_EVENT: &str = "direct_send.expired";
+
+pub(in crate::server) fn is_direct_send_event(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        DIRECT_SEND_DELIVERED_EVENT
+            | DIRECT_SEND_FAILED_EVENT
+            | DIRECT_SEND_CANCELLED_EVENT
+            | DIRECT_SEND_EXPIRED_EVENT
+    )
+}
 
 /// Sidecar format version.
 const DIRECT_SEND_OUTBOX_VERSION: u32 = 1;
@@ -201,6 +214,12 @@ impl LedgerReceipt {
     /// The ledger proves delivery of exactly the bytes with `digest`.
     fn delivered_bytes(&self, digest: &[u8; 32]) -> bool {
         self.delivered() && self.digest.as_ref() == Some(digest)
+    }
+
+    /// The ledger proves delivery of exactly the bytes with `digest`, by an
+    /// ACK that arrived after the send gave up.
+    fn delivered_late_bytes(&self, digest: &[u8; 32]) -> bool {
+        self.status == DmReceiptStatus::DeliveredLate && self.delivered_bytes(digest)
     }
 
     /// The ledger proves delivery of other bytes than `digest`.
@@ -442,6 +461,13 @@ impl DirectSendTerminal {
         match self {
             Self::Delivered | Self::DeliveredLate => DmDeliveryState::Delivered,
             Self::Expired => DmDeliveryState::Expired,
+            Self::Failed { code, reason }
+                if reason.as_deref()
+                    == Some(crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL)
+                    || code == crate::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL =>
+            {
+                DmDeliveryState::PendingApproval
+            }
             Self::Failed { .. } | Self::Cancelled => DmDeliveryState::Failed,
         }
     }
@@ -557,6 +583,32 @@ struct TerminalLedger {
     order: VecDeque<([u8; 16], u64)>,
     next_seq: u64,
     attempts: HashMap<[u8; 16], AttemptEntry>,
+    logical_ids: HashMap<[u8; 16], (String, u64)>,
+    rider_owners: HashMap<[u8; 16], (Option<String>, u64)>,
+    emitted_sync_delivered: HashMap<[u8; 16], ([u8; 32], u64)>,
+    sync_sends: HashMap<[u8; 16], (SyncSend, u64)>,
+}
+
+/// What a `direct_send.delivered` event needs to name a synchronous durable
+/// send, which has no outbox obligation.
+#[derive(Debug, Clone)]
+pub(in crate::server) struct SyncSend {
+    pub(in crate::server) request_id: [u8; 16],
+    pub(in crate::server) logical_id: Option<String>,
+    pub(in crate::server) recipient: AgentId,
+    /// BLAKE3 of the payload sent.
+    pub(in crate::server) payload_digest: [u8; 32],
+    /// The verified rider that authored the payload, if any.
+    pub(in crate::server) sub_agent_id: Option<String>,
+}
+
+fn evict_over_cap<V>(map: &mut HashMap<[u8; 16], (V, u64)>) {
+    while map.len() > DIRECT_SEND_OUTCOMES_CAP {
+        let Some(oldest) = map.iter().min_by_key(|(_, (_, ts))| *ts).map(|(id, _)| *id) else {
+            break;
+        };
+        map.remove(&oldest);
+    }
 }
 
 fn decode_hex_array<const N: usize>(text: &str) -> Option<[u8; N]> {
@@ -579,6 +631,96 @@ impl TerminalLedger {
             self.order.pop_front();
         }
         self.attempts.retain(|_, a| kept(a.last_ms, now_ms));
+        self.logical_ids.retain(|_, (_, ts)| kept(*ts, now_ms));
+        self.rider_owners.retain(|_, (_, ts)| kept(*ts, now_ms));
+        self.emitted_sync_delivered
+            .retain(|_, (_, ts)| kept(*ts, now_ms));
+        self.sync_sends.retain(|_, (_, ts)| kept(*ts, now_ms));
+    }
+
+    fn note_sync_send(&mut self, send: SyncSend, now_ms: u64) {
+        self.prune(now_ms);
+        self.sync_sends.insert(send.request_id, (send, now_ms));
+        evict_over_cap(&mut self.sync_sends);
+    }
+
+    /// The `/direct/send` send of the bytes with `digest` to `recipient`.
+    /// `None` when this ledger has no record of it: the DM ledger also
+    /// tracks internal durable sends, which must not emit events.
+    fn sync_send_for(
+        &self,
+        request_id: [u8; 16],
+        recipient: AgentId,
+        digest: [u8; 32],
+        now_ms: u64,
+    ) -> Option<SyncSend> {
+        if let Some((send, _)) = self.sync_sends.get(&request_id).filter(|(send, ts)| {
+            kept(*ts, now_ms) && send.payload_digest == digest && send.recipient == recipient
+        }) {
+            return Some(send.clone());
+        }
+        self.entries
+            .get(&request_id)
+            .filter(|e| kept(e.recorded_at_ms, now_ms) && e.digest == digest)?;
+        Some(SyncSend {
+            request_id,
+            logical_id: self.logical_id_of(&request_id, now_ms),
+            recipient,
+            payload_digest: digest,
+            sub_agent_id: self.rider_owner_of(&request_id, now_ms),
+        })
+    }
+
+    fn note_obligation_meta(
+        &mut self,
+        request_id: [u8; 16],
+        logical_id: &str,
+        rider_owner: Option<String>,
+        now_ms: u64,
+    ) {
+        self.logical_ids
+            .insert(request_id, (logical_id.to_string(), now_ms));
+        evict_over_cap(&mut self.logical_ids);
+        self.rider_owners.insert(request_id, (rider_owner, now_ms));
+        evict_over_cap(&mut self.rider_owners);
+    }
+
+    fn logical_id_of(&self, request_id: &[u8; 16], now_ms: u64) -> Option<String> {
+        self.logical_ids
+            .get(request_id)
+            .filter(|(_, ts)| kept(*ts, now_ms))
+            .map(|(id, _)| id.clone())
+    }
+
+    fn cached_rider_owner_of(&self, request_id: &[u8; 16], now_ms: u64) -> Option<Option<String>> {
+        self.rider_owners
+            .get(request_id)
+            .filter(|(_, ts)| kept(*ts, now_ms))
+            .map(|(sub, _)| sub.clone())
+    }
+
+    fn rider_owner_of(&self, request_id: &[u8; 16], now_ms: u64) -> Option<String> {
+        self.cached_rider_owner_of(request_id, now_ms).flatten()
+    }
+
+    fn note_sync_delivered(&mut self, request_id: [u8; 16], digest: [u8; 32], now_ms: u64) -> bool {
+        self.prune(now_ms);
+        if self.entries.get(&request_id).is_some_and(|e| {
+            kept(e.recorded_at_ms, now_ms) && e.outcome.delivered() && e.digest == digest
+        }) {
+            return false;
+        }
+        if self
+            .emitted_sync_delivered
+            .get(&request_id)
+            .is_some_and(|(d, ts)| kept(*ts, now_ms) && *d == digest)
+        {
+            return false;
+        }
+        self.emitted_sync_delivered
+            .insert(request_id, (digest, now_ms));
+        evict_over_cap(&mut self.emitted_sync_delivered);
+        true
     }
 
     fn record(
@@ -688,6 +830,9 @@ impl TerminalLedger {
 
     fn forget(&mut self, request_id: &[u8; 16]) {
         self.entries.remove(request_id);
+        self.logical_ids.remove(request_id);
+        self.rider_owners.remove(request_id);
+        self.emitted_sync_delivered.remove(request_id);
     }
 
     fn get(
@@ -1137,6 +1282,92 @@ struct ExpiredOutboxNotice {
     last_error: Option<String>,
 }
 
+#[derive(Clone)]
+struct TerminalEventMeta {
+    logical_id: Option<String>,
+    agent_id: String,
+    retry_count: u32,
+    last_error: Option<String>,
+    sub_agent_id: Option<String>,
+    expired_at_ms: Option<u64>,
+    late_ack: bool,
+}
+
+fn build_terminal_sse_event(
+    request_id: [u8; 16],
+    outcome: &DirectSendTerminal,
+    digest: [u8; 32],
+    now_ms: u64,
+    meta: &TerminalEventMeta,
+) -> crate::server::sse::SseEvent {
+    let request_id_hex = hex::encode(request_id);
+    let digest_hex = hex::encode(digest);
+    let (event_type, mut data) = match outcome {
+        DirectSendTerminal::Delivered => (
+            DIRECT_SEND_DELIVERED_EVENT,
+            serde_json::json!({
+                "logical_id": meta.logical_id,
+                "request_id": request_id_hex,
+                "agent_id": meta.agent_id,
+                "late": meta.late_ack,
+                "payload_digest": digest_hex,
+                "delivered_at_ms": now_ms,
+            }),
+        ),
+        DirectSendTerminal::DeliveredLate => (
+            DIRECT_SEND_DELIVERED_EVENT,
+            serde_json::json!({
+                "logical_id": meta.logical_id,
+                "request_id": request_id_hex,
+                "agent_id": meta.agent_id,
+                "late": true,
+                "payload_digest": digest_hex,
+                "delivered_at_ms": now_ms,
+            }),
+        ),
+        DirectSendTerminal::Failed { code, .. } => (
+            DIRECT_SEND_FAILED_EVENT,
+            serde_json::json!({
+                "logical_id": meta.logical_id,
+                "request_id": request_id_hex,
+                "agent_id": meta.agent_id,
+                "error": code,
+                "retry_count": meta.retry_count,
+                "payload_digest": digest_hex,
+                "failed_at_ms": now_ms,
+            }),
+        ),
+        DirectSendTerminal::Cancelled => (
+            DIRECT_SEND_CANCELLED_EVENT,
+            serde_json::json!({
+                "logical_id": meta.logical_id,
+                "request_id": request_id_hex,
+                "agent_id": meta.agent_id,
+                "payload_digest": digest_hex,
+                "cancelled_at_ms": now_ms,
+            }),
+        ),
+        DirectSendTerminal::Expired => (
+            DIRECT_SEND_EXPIRED_EVENT,
+            serde_json::json!({
+                "logical_id": meta.logical_id,
+                "request_id": request_id_hex,
+                "agent_id": meta.agent_id,
+                "retry_count": meta.retry_count,
+                "last_error": meta.last_error,
+                "expired_at_ms": meta.expired_at_ms.unwrap_or(now_ms),
+            }),
+        ),
+    };
+    if let (Some(sub), Some(obj)) = (&meta.sub_agent_id, data.as_object_mut()) {
+        obj.insert("sub_agent_id".to_string(), serde_json::json!(sub));
+    }
+    crate::server::sse::SseEvent {
+        event_type: event_type.to_string(),
+        data,
+    }
+}
+
 struct DirectSendOutboxInner {
     entries: RwLock<OutboxMap<DirectSendObligation>>,
     store: SqliteOutboxStore,
@@ -1165,8 +1396,9 @@ struct DirectSendOutboxInner {
     woken: std::sync::Mutex<HashSet<String>>,
     /// #2454: where committed outcomes are mirrored. Unset: no mirror.
     history: std::sync::OnceLock<crate::history::HistoryHandle>,
-    /// #2359: broadcast channel for `direct_send.expired` SSE/WS events.
+    /// Broadcast channel for `direct_send.*` SSE/WS events.
     events: std::sync::OnceLock<tokio::sync::broadcast::Sender<crate::server::sse::SseEvent>>,
+    local_agent_id: std::sync::OnceLock<String>,
 }
 
 /// The durable send outbox: the SQLite store, the locks and the
@@ -1239,6 +1471,44 @@ impl DirectSendOutboxInner {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn obligation_rider_owner(&self, obligation: &DirectSendObligation) -> Option<String> {
+        let local_hex = self.local_agent_id.get()?;
+        super::rider::verified_outbound_rider_sub_agent_id(
+            &obligation.payload,
+            local_hex,
+            obligation.first_seen_ms / 1_000,
+        )
+    }
+
+    fn meta_for_obligation(
+        &self,
+        obligation: &DirectSendObligation,
+        expired_at_ms: Option<u64>,
+    ) -> TerminalEventMeta {
+        let cached_rider = obligation
+            .request_id_bytes()
+            .and_then(|id| self.terminal().cached_rider_owner_of(&id, now_unix_ms()));
+        let sub_agent_id = match cached_rider {
+            Some(owner) => owner,
+            None => self.obligation_rider_owner(obligation),
+        };
+        TerminalEventMeta {
+            logical_id: Some(obligation.logical_id.clone()),
+            agent_id: obligation.recipient.clone(),
+            retry_count: obligation.retry_count,
+            last_error: obligation.last_error.clone(),
+            sub_agent_id,
+            expired_at_ms,
+            late_ack: false,
+        }
+    }
+
+    fn emit_sse_event(&self, event: Option<crate::server::sse::SseEvent>) {
+        if let (Some(tx), Some(event)) = (self.events.get(), event) {
+            let _ = tx.send(event);
+        }
+    }
+
     /// Record a committed outcome in the terminal ledger and mirror it to
     /// the send's history row (#2454). Every terminal outcome goes through
     /// here.
@@ -1249,24 +1519,47 @@ impl DirectSendOutboxInner {
         outcome: DirectSendTerminal,
         digest: [u8; 32],
         now_ms: u64,
-    ) {
+        meta: Option<TerminalEventMeta>,
+    ) -> Option<crate::server::sse::SseEvent> {
+        let already_same = terminal.entries.get(&request_id).is_some_and(|e| {
+            kept(e.recorded_at_ms, now_ms) && e.outcome == outcome && e.digest == digest
+        }) || (outcome.delivered()
+            && terminal
+                .emitted_sync_delivered
+                .get(&request_id)
+                .is_some_and(|(d, ts)| kept(*ts, now_ms) && *d == digest));
+        if let Some(ref m) = meta {
+            if let Some(ref lid) = m.logical_id {
+                terminal.note_obligation_meta(request_id, lid, m.sub_agent_id.clone(), now_ms);
+            }
+        }
         if let Some(history) = self.history.get() {
             history.mirror_dm_delivery(request_id, None, outcome.history_state());
         }
-        terminal.record(request_id, outcome, digest, now_ms);
+        terminal.record(request_id, outcome.clone(), digest, now_ms);
+        if already_same || self.events.get().is_none() {
+            return None;
+        }
+        meta.map(|m| build_terminal_sse_event(request_id, &outcome, digest, now_ms, &m))
     }
 
-    fn build_outcome_rows(&self, outcomes: &[Outcome], wall_now_ms: u64) -> Vec<OutcomeRow> {
+    fn build_outcome_rows<'a>(
+        &self,
+        outcomes: impl IntoIterator<Item = (&'a Outcome, Option<&'a TerminalEventMeta>)>,
+        wall_now_ms: u64,
+    ) -> Vec<OutcomeRow> {
         let mut seq = self.terminal().next_seq;
         outcomes
-            .iter()
-            .map(|(request_id, outcome, digest)| {
+            .into_iter()
+            .map(|((request_id, outcome, digest), meta)| {
                 let row = OutcomeRow {
                     request_id: *request_id,
                     outcome: outcome.clone(),
                     digest: *digest,
                     recorded_at_ms: wall_now_ms,
                     seq,
+                    logical_id: meta.and_then(|m| m.logical_id.clone()),
+                    sub_agent_id: meta.and_then(|m| m.sub_agent_id.clone()),
                 };
                 seq = seq.wrapping_add(1);
                 row
@@ -1424,6 +1717,15 @@ impl DirectSendOutboxInner {
         if let Some(id) = forget_id {
             self.terminal().forget(&id);
         }
+        if let Some(id) = request_id {
+            let rider_owner = self.obligation_rider_owner(&obligation);
+            self.terminal().note_obligation_meta(
+                id,
+                &obligation.logical_id,
+                rider_owner,
+                wall_now_ms,
+            );
+        }
         // A new send under this key: an outcome an earlier pass could not
         // write was about a send that is gone.
         if let Some(id) = request_id {
@@ -1458,8 +1760,9 @@ impl DirectSendOutboxInner {
         let _persist = self.persist_lock.lock().await;
         let wall_now_ms = now_unix_ms();
         let digest = held.payload_digest();
-        let outcomes = vec![(request_id, DirectSendTerminal::Cancelled, digest)];
-        let rows = self.build_outcome_rows(&outcomes, wall_now_ms);
+        let meta = self.meta_for_obligation(&held, None);
+        let outcome = (request_id, DirectSendTerminal::Cancelled, digest);
+        let rows = self.build_outcome_rows([(&outcome, Some(&meta))], wall_now_ms);
         if let Err(e) = self
             .store
             .settle_outcomes_and_remove_tx(
@@ -1472,14 +1775,16 @@ impl DirectSendOutboxInner {
         {
             return CancelOutcome::NotDurable(e);
         }
-        self.record_terminal(
+        let event = self.record_terminal(
             &mut self.terminal(),
             request_id,
             DirectSendTerminal::Cancelled,
             digest,
             wall_now_ms,
+            Some(meta),
         );
         self.remove_held_in_memory(&[held]).await;
+        self.emit_sse_event(event);
         CancelOutcome::Cancelled
     }
 
@@ -1511,14 +1816,17 @@ impl DirectSendOutboxInner {
         if held.is_empty() {
             return marked;
         }
-        let outcomes: Vec<Outcome> = held
+        let outcomes_with_meta: Vec<(Outcome, TerminalEventMeta)> = held
             .iter()
             .filter_map(|o| {
                 o.request_id_bytes().map(|id| {
                     (
-                        id,
-                        DirectSendTerminal::failed(code.clone()),
-                        o.payload_digest(),
+                        (
+                            id,
+                            DirectSendTerminal::failed(code.clone()),
+                            o.payload_digest(),
+                        ),
+                        self.meta_for_obligation(o, None),
                     )
                 })
             })
@@ -1529,7 +1837,10 @@ impl DirectSendOutboxInner {
             .collect();
         let _persist = self.persist_lock.lock().await;
         let wall_now_ms = now_unix_ms();
-        let rows = self.build_outcome_rows(&outcomes, wall_now_ms);
+        let rows = self.build_outcome_rows(
+            outcomes_with_meta.iter().map(|(o, m)| (o, Some(m))),
+            wall_now_ms,
+        );
         if let Err(e) = self
             .store
             .settle_outcomes_and_remove_tx(rows, remove_keys, None, wall_now_ms)
@@ -1538,14 +1849,25 @@ impl DirectSendOutboxInner {
             tracing::error!("#1109: failed to record dropped sends to a blocked contact: {e}");
             return marked;
         }
+        let mut pending_events = Vec::with_capacity(outcomes_with_meta.len());
         {
             let mut terminal = self.terminal();
-            for (request_id, outcome, digest) in outcomes {
-                self.record_terminal(&mut terminal, request_id, outcome, digest, wall_now_ms);
+            for ((request_id, outcome, digest), meta) in outcomes_with_meta {
+                pending_events.push(self.record_terminal(
+                    &mut terminal,
+                    request_id,
+                    outcome,
+                    digest,
+                    wall_now_ms,
+                    Some(meta),
+                ));
             }
         }
         let count = held.len();
         self.remove_held_in_memory(&held).await;
+        for event in pending_events {
+            self.emit_sse_event(event);
+        }
         count + marked
     }
 
@@ -1587,8 +1909,10 @@ impl DirectSendOutboxInner {
             }
             let _persist = self.persist_lock.lock().await;
             let wall_now_ms = now_unix_ms();
-            let outcomes = vec![(request_id, DirectSendTerminal::Delivered, attempted)];
-            let rows = self.build_outcome_rows(&outcomes, wall_now_ms);
+            let mut meta = self.meta_for_obligation(&held, None);
+            meta.late_ack = true;
+            let outcome = (request_id, DirectSendTerminal::Delivered, attempted);
+            let rows = self.build_outcome_rows([(&outcome, Some(&meta))], wall_now_ms);
             if let Err(e) = self
                 .store
                 .settle_outcomes_and_remove_tx(
@@ -1602,15 +1926,17 @@ impl DirectSendOutboxInner {
                 tracing::error!("#1109: failed to record a late ACK: {e}");
                 return false;
             }
-            self.record_terminal(
+            let event = self.record_terminal(
                 &mut self.terminal(),
                 request_id,
                 DirectSendTerminal::Delivered,
                 attempted,
                 wall_now_ms,
+                Some(meta),
             );
             self.remove_held_in_memory(&[held]).await;
             self.mark_recipient_responsive(&sender_hex, 0).await;
+            self.emit_sse_event(event);
             tracing::info!(
                 request_id = %request_hex,
                 "#1109: a late durable ACK settled a queued direct send"
@@ -1622,8 +1948,20 @@ impl DirectSendOutboxInner {
             Some((outcome, digest)) if !outcome.delivered() && digest == attempted => {
                 let _persist = self.persist_lock.lock().await;
                 let wall_now_ms = now_unix_ms();
-                let late = vec![(request_id, DirectSendTerminal::DeliveredLate, digest)];
-                let rows = self.build_outcome_rows(&late, wall_now_ms);
+                let meta = {
+                    let terminal = self.terminal();
+                    TerminalEventMeta {
+                        logical_id: terminal.logical_id_of(&request_id, wall_now_ms),
+                        agent_id: sender_hex.clone(),
+                        retry_count: 0,
+                        last_error: None,
+                        sub_agent_id: terminal.rider_owner_of(&request_id, wall_now_ms),
+                        expired_at_ms: None,
+                        late_ack: true,
+                    }
+                };
+                let late = (request_id, DirectSendTerminal::DeliveredLate, digest);
+                let rows = self.build_outcome_rows([(&late, Some(&meta))], wall_now_ms);
                 match self
                     .store
                     .settle_outcomes_and_remove_tx(
@@ -1635,14 +1973,16 @@ impl DirectSendOutboxInner {
                     .await
                 {
                     Ok(()) => {
-                        self.record_terminal(
+                        let event = self.record_terminal(
                             &mut self.terminal(),
                             request_id,
                             DirectSendTerminal::DeliveredLate,
                             digest,
                             wall_now_ms,
+                            Some(meta),
                         );
                         self.mark_recipient_responsive(&sender_hex, 0).await;
+                        self.emit_sse_event(event);
                         true
                     }
                     Err(e) => {
@@ -1675,6 +2015,7 @@ impl DirectSendOutbox {
                 woken: std::sync::Mutex::new(HashSet::new()),
                 history: std::sync::OnceLock::new(),
                 events: std::sync::OnceLock::new(),
+                local_agent_id: std::sync::OnceLock::new(),
             }),
         }
     }
@@ -1685,13 +2026,109 @@ impl DirectSendOutbox {
         let _ = self.inner.history.set(history);
     }
 
-    /// #2359: broadcast `direct_send.expired` events to `events` from now on.
+    /// Broadcast `direct_send.*` events to `events` from now on.
     /// Only the first call takes effect.
     pub(in crate::server) fn emit_events_to(
         &self,
         events: tokio::sync::broadcast::Sender<crate::server::sse::SseEvent>,
     ) {
         let _ = self.inner.events.set(events);
+    }
+
+    pub(in crate::server) fn set_local_agent_id(&self, agent_id_hex: String) {
+        let _ = self.inner.local_agent_id.set(agent_id_hex);
+    }
+
+    pub(in crate::server) fn rider_owner_for_payload(
+        &self,
+        payload: &[u8],
+        now_ms: u64,
+    ) -> Option<String> {
+        let local_hex = self.inner.local_agent_id.get()?;
+        super::rider::verified_outbound_rider_sub_agent_id(payload, local_hex, now_ms / 1_000)
+    }
+
+    /// Remember a synchronous durable send before it goes out, so a late ACK
+    /// can name it. In memory, as the DM ledger's tombstones are.
+    pub(in crate::server) fn note_sync_send(&self, send: SyncSend, now_ms: u64) {
+        self.inner.terminal().note_sync_send(send, now_ms);
+    }
+
+    /// Emit `direct_send.delivered` for `send` unless this delivery was
+    /// already emitted.
+    pub(in crate::server) fn emit_sync_delivered(&self, send: SyncSend, late: bool, now_ms: u64) {
+        if self.inner.events.get().is_none() {
+            return;
+        }
+        let SyncSend {
+            request_id,
+            logical_id,
+            recipient,
+            payload_digest,
+            sub_agent_id,
+        } = send;
+        let should_emit =
+            self.inner
+                .terminal()
+                .note_sync_delivered(request_id, payload_digest, now_ms);
+        if !should_emit {
+            return;
+        }
+        let meta = TerminalEventMeta {
+            logical_id,
+            agent_id: hex::encode(recipient.as_bytes()),
+            retry_count: 0,
+            last_error: None,
+            sub_agent_id,
+            expired_at_ms: None,
+            late_ack: late,
+        };
+        let event = build_terminal_sse_event(
+            request_id,
+            &DirectSendTerminal::Delivered,
+            payload_digest,
+            now_ms,
+            &meta,
+        );
+        self.inner.emit_sse_event(Some(event));
+    }
+
+    /// Emit `direct_send.delivered` (`late: true`) for a late ACK that
+    /// [`Self::settle_late_ack`] did not settle, when the DM ledger proves
+    /// the delivery and the send is one this outbox recorded. An obligation
+    /// still held for the same bytes is left to the next pass, which settles
+    /// it from the same ledger entry.
+    async fn emit_unsettled_late_ack(
+        &self,
+        ack: &crate::dm::OrphanDurableAck,
+        ledger: LedgerReceipt,
+    ) {
+        if ledger.status != DmReceiptStatus::DeliveredLate
+            || ledger.machine.is_some_and(|m| m != ack.machine)
+        {
+            return;
+        }
+        let Some(digest) = ledger.digest else {
+            return;
+        };
+        let _admission = self.inner.admission.lock().await;
+        let held = self
+            .held(
+                &hex::encode(ack.sender.as_bytes()),
+                &hex::encode(ack.request_id),
+            )
+            .await;
+        if held == Some(digest) {
+            return;
+        }
+        let now_ms = now_unix_ms();
+        let send = self
+            .inner
+            .terminal()
+            .sync_send_for(ack.request_id, ack.sender, digest, now_ms);
+        if let Some(send) = send {
+            self.emit_sync_delivered(send, true, now_ms);
+        }
     }
 
     #[cfg(test)]
@@ -1748,15 +2185,23 @@ impl DirectSendOutbox {
         }
         let _persist = self.inner.persist_lock.lock().await;
         let wall_now_ms = now_unix_ms();
-        let rows = self.inner.build_outcome_rows(&outcomes, wall_now_ms);
+        let rows = self
+            .inner
+            .build_outcome_rows(outcomes.iter().map(|o| (o, None)), wall_now_ms);
         self.inner
             .store
             .settle_outcomes_and_remove_tx(rows, Vec::new(), None, wall_now_ms)
             .await?;
         let mut terminal = self.inner.terminal();
         for (request_id, outcome, digest) in outcomes {
-            self.inner
-                .record_terminal(&mut terminal, request_id, outcome, digest, wall_now_ms);
+            self.inner.record_terminal(
+                &mut terminal,
+                request_id,
+                outcome,
+                digest,
+                wall_now_ms,
+                None,
+            );
         }
         Ok(())
     }
@@ -1865,6 +2310,17 @@ impl DirectSendOutbox {
                         probes.insert(recipient, now.mono_ms.saturating_add(remaining));
                     }
                 }
+            }
+        }
+        for obligation in loaded.entries.values().flatten() {
+            if let Some(id) = obligation.request_id_bytes() {
+                let rider_owner = self.inner.obligation_rider_owner(obligation);
+                loaded.terminal.note_obligation_meta(
+                    id,
+                    &obligation.logical_id,
+                    rider_owner,
+                    now.wall_ms,
+                );
             }
         }
         self.inner.woken().clear();
@@ -2530,6 +2986,14 @@ impl DirectSendOutbox {
             .filter_map(|id| ledger(id).machine.map(|machine| (*id, machine)))
             .collect();
 
+        let late_ids: HashSet<[u8; 16]> = ending
+            .iter()
+            .filter(|(_, (id, outcome, digest))| {
+                *outcome == DirectSendTerminal::Delivered && ledger(id).delivered_late_bytes(digest)
+            })
+            .map(|(_, (id, _, _))| *id)
+            .collect();
+
         let inner = Arc::clone(&self.inner);
         let _ = tokio::spawn(async move {
             {
@@ -2548,9 +3012,19 @@ impl DirectSendOutbox {
                     }
                 }
 
-                let outcomes: Vec<Outcome> = active_ending
+                let outcomes_with_meta: Vec<(Outcome, TerminalEventMeta)> = active_ending
                     .iter()
-                    .map(|(_, outcome)| outcome.clone())
+                    .map(|(o, outcome)| {
+                        let expired_at = matches!(outcome.1, DirectSendTerminal::Expired)
+                            .then_some(now.wall_ms);
+                        let mut meta = inner.meta_for_obligation(o, expired_at);
+                        meta.late_ack = late_ids.contains(&outcome.0);
+                        (outcome.clone(), meta)
+                    })
+                    .collect();
+                let outcomes: Vec<Outcome> = outcomes_with_meta
+                    .iter()
+                    .map(|(outcome, _)| outcome.clone())
                     .collect();
                 let expired_for_log: Vec<ExpiredOutboxNotice> = active_ending
                     .iter()
@@ -2690,7 +3164,10 @@ impl DirectSendOutbox {
                     || !rescheduled_rows.is_empty()
                     || !woken_recipients.is_empty();
                 if needs_tx {
-                    let outcome_rows = inner.build_outcome_rows(&outcomes, wall_now_ms);
+                    let outcome_rows = inner.build_outcome_rows(
+                        outcomes_with_meta.iter().map(|(o, m)| (o, Some(m))),
+                        wall_now_ms,
+                    );
                     match inner
                         .store
                         .settle_pass_tx(
@@ -2705,19 +3182,21 @@ impl DirectSendOutbox {
                         .await
                     {
                         Ok(()) => {
+                            let mut pending_events = Vec::with_capacity(outcomes_with_meta.len());
                             {
                                 let mut terminal = inner.terminal();
                                 for (request_id, machine) in pinned {
                                     terminal.note_machine(&request_id, machine);
                                 }
-                                for (request_id, outcome, digest) in &outcomes {
-                                    inner.record_terminal(
+                                for ((request_id, outcome, digest), meta) in &outcomes_with_meta {
+                                    pending_events.push(inner.record_terminal(
                                         &mut terminal,
                                         *request_id,
                                         outcome.clone(),
                                         *digest,
                                         wall_now_ms,
-                                    );
+                                        Some(meta.clone()),
+                                    ));
                                 }
                             }
                             {
@@ -2750,19 +3229,9 @@ impl DirectSendOutbox {
                                     last_error = %expired.last_error.as_deref().unwrap_or("none"),
                                     "queued direct send expired past deliver_until_ms (retry_count counts failed attempts and offline-gated skips)"
                                 );
-                                if let Some(tx) = inner.events.get() {
-                                    let _ = tx.send(crate::server::sse::SseEvent {
-                                        event_type: DIRECT_SEND_EXPIRED_EVENT.to_string(),
-                                        data: serde_json::json!({
-                                            "logical_id": expired.logical_id,
-                                            "request_id": expired.request_id,
-                                            "agent_id": expired.agent_id,
-                                            "retry_count": expired.retry_count,
-                                            "last_error": expired.last_error,
-                                            "expired_at_ms": now.wall_ms,
-                                        }),
-                                    });
-                                }
+                            }
+                            for event in pending_events {
+                                inner.emit_sse_event(event);
                             }
                         }
                         Err(e) => {
@@ -2795,6 +3264,37 @@ pub(in crate::server) enum DirectSendWake {
     SystemResume,
 }
 
+/// Forward `orphan_acks` and `late_acks` signals from [`crate::dm::InFlightAcks`]
+/// onto the outbox worker's `DirectSendWake::LateAck` channel until shutdown.
+pub(in crate::server) async fn forward_late_and_orphan_acks(
+    mut orphan_acks: tokio::sync::broadcast::Receiver<crate::dm::OrphanDurableAck>,
+    mut late_acks: tokio::sync::broadcast::Receiver<crate::dm::OrphanDurableAck>,
+    ack_tx: tokio::sync::mpsc::Sender<DirectSendWake>,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    use tokio::sync::broadcast::error::RecvError;
+    let mut orphan_open = true;
+    let mut late_open = true;
+    while orphan_open || late_open {
+        let recv = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break,
+            recv = orphan_acks.recv(), if orphan_open => (true, recv),
+            recv = late_acks.recv(), if late_open => (false, recv),
+        };
+        match recv {
+            (_, Ok(ack)) => {
+                if ack_tx.send(DirectSendWake::LateAck(ack)).await.is_err() {
+                    break;
+                }
+            }
+            (_, Err(RecvError::Lagged(_))) => {}
+            (true, Err(RecvError::Closed)) => orphan_open = false,
+            (false, Err(RecvError::Closed)) => late_open = false,
+        }
+    }
+}
+
 /// #1109: the worker loop. One interval drives the passes: it is kept
 /// across iterations (missed ticks delay, never burst), so a stream of
 /// wake-ups can run extra passes but never delays the scheduled one. The
@@ -2820,11 +3320,14 @@ pub(in crate::server) async fn run_direct_send_worker(
             }
             wake = wakes.recv(), if wakes_open => match wake {
                 Some(DirectSendWake::LateAck(ack)) => {
-                    if outbox
+                    let settled = outbox
                         .settle_late_ack(&ack.request_id, &ack.sender, &ack.machine)
-                        .await
-                        && outbox.has_held_for(&ack.sender).await
-                    {
+                        .await;
+                    if !settled {
+                        outbox
+                            .emit_unsettled_late_ack(&ack, ledger(&ack.request_id))
+                            .await;
+                    } else if outbox.has_held_for(&ack.sender).await {
                         outbox.step(clock(), ledger, transport).await;
                     }
                 }

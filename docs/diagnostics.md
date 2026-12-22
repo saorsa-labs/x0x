@@ -108,8 +108,9 @@ curl http://127.0.0.1:12700/diagnostics/ws
 Each WebSocket session has a **bounded** outbound queue (`ws_outbound_capacity`, default `1024`).
 Two feeder policies are distinguished when the queue fills:
 
-- **`ws_outbound_dropped`** — topic/control/error frames dropped on a full queue.
-  Topic data is re-obtainable via gossip, so dropping is safe and the session stays alive.
+- **`ws_outbound_dropped`** — topic/control/error frames dropped on a full queue, and
+  request and `file:progress` frames dropped when only 64 slots are free. The session stays
+  alive. Topic data is re-obtainable via gossip, and a dropped request frame sends a `resync`.
 - **`ws_slow_consumer_closes`** — sessions closed with WebSocket close code `1013`
   ("try again later"). A full queue on the direct-message or keepalive feeder means the
   client reader is stalled; the daemon fails loud (closes the session) rather than

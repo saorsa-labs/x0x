@@ -180,7 +180,7 @@ tr:hover td{background:rgba(255,255,255,.01)}
 .chat-msg .meta .who.unknown{color:var(--tx3)}
 .chat-msg .meta .dm-state{font-size:10px;padding:0 5px;border-radius:3px;font-weight:500}
 .chat-msg .meta .dm-state-sending{color:var(--tx3);background:var(--bg3)}
-.chat-msg .meta .dm-state-queued{color:var(--am);background:var(--am-dim)}
+.chat-msg .meta .dm-state-queued,.chat-msg .meta .dm-state-pending_approval{color:var(--am);background:var(--am-dim)}
 .chat-msg .meta .dm-state-delivered{color:var(--gn);background:var(--gn-dim)}
 .chat-msg .meta .dm-state-ack_unknown{color:var(--tx2);background:var(--bg3)}
 .chat-msg .meta .dm-state-expired,.chat-msg .meta .dm-state-failed{color:var(--rd);background:var(--rd-dim)}
@@ -906,6 +906,9 @@ function endSession(message,revoke){
   el.textContent=message;
   document.getElementById('toasts').appendChild(el);
   if(typeof closeActiveWs==='function')closeActiveWs();
+  if(typeof clearPushRefreshTimers==='function')clearPushRefreshTimers(true);
+  if(typeof stopDmFollowUp==='function')stopDmFollowUp();
+  if(typeof closePeerEventsStream==='function')closePeerEventsStream();
   if(typeof showSessionOverlay==='function')showSessionOverlay(message);
 }
 function maybeRefreshSession(){
@@ -1112,14 +1115,126 @@ async function refreshAgentIdentity(){
 }
 
 function closeActiveWs(){
+  clearPushRefreshTimers();
   const prev=ws;
   ws=null;
   if(prev){try{prev.close()}catch(e){}}
   S.set('connected',false);
 }
+let pendingMachineCheck=false;
+const PUSH_REFRESH_MAX_WAIT_MS=1000;
+const PUSH_REFRESH_RETRY_MS=2000;
+// Least time between refreshes that peer or presence churn alone can cause.
+const CHURN_REFRESH_GAP_MS=5000;
+// A request that never settles must not hold its key for ever.
+const PUSH_REFRESH_STUCK_MS=30000;
+const pushRefreshTimers={};
+const pushRefreshInFlight={};
+const pushRefreshLastAt={};
+function setPushRefreshTimer(key,fn,dueAt,deadline,peerEvents,isRetry){
+  pushRefreshTimers[key]={
+    timer:setTimeout(()=>runPushRefresh(key),Math.max(0,dueAt-Date.now())),
+    dueAt,deadline,fn,peerEvents,isRetry
+  };
+}
+function runPushRefresh(key){
+  const entry=pushRefreshTimers[key];
+  if(!entry)return;
+  clearTimeout(entry.timer);
+  delete pushRefreshTimers[key];
+  if(sessionExpired||!SESSION_TOKEN)return;
+  startPushRefresh(key,entry.fn,entry.isRetry,entry.peerEvents);
+}
+// One request per key at a time, so an older response cannot land last. A
+// refresh asked for meanwhile runs once afterwards. A refresh fails when it
+// throws or resolves to false; it is retried once, not until it succeeds.
+function startPushRefresh(key,fn,isRetry,peerEvents){
+  const running=pushRefreshInFlight[key];
+  if(running&&Date.now()-running.startedAt<PUSH_REFRESH_STUCK_MS){
+    running.rerun={fn,peerEvents:!!peerEvents||!!(running.rerun&&running.rerun.peerEvents)};
+    return running.done;
+  }
+  const slot={startedAt:Date.now(),rerun:null,done:null};
+  pushRefreshInFlight[key]=slot;
+  pushRefreshLastAt[key]=slot.startedAt;
+  let res;
+  try{res=Promise.resolve(fn())}catch(e){res=Promise.resolve(false)}
+  slot.done=res.then(v=>v!==false,()=>false).then(ok=>{
+    if(pushRefreshInFlight[key]!==slot)return;
+    delete pushRefreshInFlight[key];
+    if(sessionExpired||!SESSION_TOKEN)return;
+    if(slot.rerun){
+      startPushRefresh(key,slot.rerun.fn,false,slot.rerun.peerEvents);
+    }else if(!ok&&!isRetry&&!pushRefreshTimers[key]){
+      const dueAt=Date.now()+PUSH_REFRESH_RETRY_MS;
+      setPushRefreshTimer(key,fn,dueAt,dueAt,peerEvents,true);
+    }
+  });
+  return slot.done;
+}
+function schedulePushRefresh(key,fn,delayMs,minGapMs,peerEvents){
+  if(sessionExpired||!SESSION_TOKEN)return;
+  const now=Date.now();
+  const earliest=minGapMs&&pushRefreshLastAt[key]?pushRefreshLastAt[key]+minGapMs:now;
+  const prev=pushRefreshTimers[key];
+  const deadline=Math.min(prev?prev.deadline:Infinity,Math.max(now+PUSH_REFRESH_MAX_WAIT_MS,earliest));
+  let dueAt=Math.min(Math.max(now+(delayMs==null?150:delayMs),earliest),deadline);
+  // Churn joins a refresh that is already queued; it must not delay it.
+  if(prev&&minGapMs)dueAt=Math.min(prev.dueAt,dueAt);
+  if(prev)clearTimeout(prev.timer);
+  setPushRefreshTimer(key,fn,dueAt,deadline,!!peerEvents||!!(prev&&prev.peerEvents),false);
+  if(dueAt<=now)runPushRefresh(key);
+}
+async function refreshContactsAndMachines(){
+  const shouldCheck=pendingMachineCheck;
+  pendingMachineCheck=false;
+  let done=false;
+  try{
+    if(await pollContacts()===false)return false;
+    if(shouldCheck&&SESSION_TOKEN&&!sessionExpired)await checkNewMachines();
+    done=true;
+  }finally{
+    if(!done&&shouldCheck)pendingMachineCheck=true;
+  }
+}
+function scheduleContactsRefresh(delayMs,checkMachines,minGapMs){
+  if(sessionExpired||!SESSION_TOKEN)return;
+  if(checkMachines)pendingMachineCheck=true;
+  schedulePushRefresh('contacts',refreshContactsAndMachines,delayMs,minGapMs);
+}
+// A /ws close keeps refreshes that /peers/events asked for: that stream is
+// separate and may still be up. Requests in flight stay tracked too, so a
+// later refresh queues behind them and their queued rerun still happens.
+function clearPushRefreshTimers(includePeerEvents){
+  pendingMachineCheck=false;
+  Object.keys(pushRefreshTimers).forEach(k=>{
+    if(pushRefreshTimers[k].peerEvents&&!includePeerEvents)return;
+    clearTimeout(pushRefreshTimers[k].timer);
+    delete pushRefreshTimers[k];
+  });
+}
+function catchUpAfterWsOpen(){
+  if(sessionExpired||!SESSION_TOKEN)return Promise.resolve();
+  pollAll();
+  if(S.get('view')!=='home'){
+    refreshUpgradeBanner();
+    startPushRefresh('discovered',()=>pollDiscovered());
+  }
+  pendingMachineCheck=true;
+  const contactsChain=startPushRefresh('contacts',refreshContactsAndMachines);
+  startPushRefresh('groups',()=>pollGroups());
+  if(S.get('view')==='discover')nagFetchDiscover();
+  if(S.get('view')==='presence')pollPresence();
+  if(S.get('view')==='space'&&currentSpaceConfidentiality==='signed_public'&&S.get('spaceId')){
+    const sid=S.get('spaceId');
+    if(!signedPublicTopic)subscribeSignedPublic(sid,signedPublicMountGuard(sid)).catch(()=>{});
+    signedPublicPoll(sid,false);
+  }
+  return contactsChain;
+}
 function wsConnect(){
   if(ws&&ws.readyState<2)return;
-  try{ws=new WebSocket(wsUrl())}catch(e){setTimeout(wsConnect,3000);return}
+  try{ws=new WebSocket(wsUrl())}catch(e){if(!sessionExpired)setTimeout(wsConnect,3000);return}
   const sock=ws;
   ws.onopen=async()=>{
     if(ws!==sock)return;
@@ -1128,6 +1243,9 @@ function wsConnect(){
     S.set('connected',true);
     advertiseGuiVisibility();
     wsSubs.forEach(t=>wsSend({type:'subscribe',topics:[t]}));
+    // The first open catches up too: events sent between the startup fetches
+    // and this open are not replayed.
+    catchUpAfterWsOpen();
   };
   // #2079: the daemon closes a signed-out or idle-expired session's socket
   // with 1008; reconnecting would only retry a dead token.
@@ -1190,11 +1308,26 @@ function handleWsMsg(m){
     toast(m.reason==='delegation'
       ?'Delegation grant in '+where+' from '+who
       :'Mentioned by '+who+' in '+where,'info');
+    if(S.get('view')==='space'&&currentSpaceConfidentiality==='signed_public'){
+      const sid=signedPublicSpaceId||S.get('spaceId');
+      if(sid&&(m.topic===signedPublicTopic||m.group_id===sid||(m.group_id&&signedPublicTopic==='x0x.groups.public.'+m.group_id))){
+        scheduleSignedPublicBackfill(sid);
+      }
+    }
     return;
   }
   if(m.type==='message'){
-    if(m.origin===S.get('agentId'))return;
-    onGossipMessage(m.topic,m.origin,b64d(m.payload));
+    const isSignedPubTopic=!!(signedPublicTopic&&(m.topic===signedPublicTopic||m.topic===SIGNED_PUBLIC_GLOBAL_TOPIC));
+    if(m.origin===S.get('agentId')&&!isSignedPubTopic)return;
+    const decoded=b64d(m.payload);
+    if(isSignedPubTopic&&!decoded){
+      if(S.get('view')==='space'&&currentSpaceConfidentiality==='signed_public'){
+        const targetSid=signedPublicSpaceId||S.get('spaceId');
+        if(targetSid)scheduleSignedPublicBackfill(targetSid,m.topic===SIGNED_PUBLIC_GLOBAL_TOPIC);
+      }
+      return;
+    }
+    onGossipMessage(m.topic,m.origin,decoded);
     return;
   }
   // ADR 0083: navigate in place + origin banner.
@@ -1210,6 +1343,168 @@ function handleWsMsg(m){
       toast(msg,'error');
     }
     console.warn('ws error:',m.message||m);
+  }
+  handleWsPushEvent(m);
+}
+function dmHasUnsettledSend(target){
+  const now=Date.now();
+  return (dmHistory[target]||[]).some(m=>m&&m.own&&(m.state==='queued'||m.state==='sending'||m.state==='pending_approval'||m.state==='ack_unknown'||(m.state==='failed'&&!m.msg_id&&now-(m.timestamp||0)<60000)));
+}
+// The daemon pushes no event when a queued or held DM is delivered. The state
+// is read again on a frame that shows the recipient is reachable, and then a
+// few more times, because delivery normally follows that frame.
+const DM_FOLLOW_UP_DELAYS_MS=[2000,4000,8000,15000,30000];
+let dmFollowUpTimer=null;
+function stopDmFollowUp(){
+  clearTimeout(dmFollowUpTimer);
+  dmFollowUpTimer=null;
+}
+function dmNeedsFollowUp(target){
+  return !sessionExpired&&!!SESSION_TOKEN&&S.get('view')==='dm'&&S.get('dmTarget')===target&&dmHasUnsettledSend(target);
+}
+function startDmFollowUp(target,step=0){
+  // A late result for a DM that is no longer open must not stop the open DM's chain.
+  if(S.get('view')!=='dm'||S.get('dmTarget')!==target)return;
+  stopDmFollowUp();
+  if(step>=DM_FOLLOW_UP_DELAYS_MS.length||!dmNeedsFollowUp(target))return;
+  dmFollowUpTimer=setTimeout(()=>{
+    dmFollowUpTimer=null;
+    if(!dmNeedsFollowUp(target))return;
+    // Resolves to undefined on failure too: the next step is the retry.
+    startPushRefresh('dm',async()=>{
+      if(!dmNeedsFollowUp(target))return;
+      try{await hydrateDm(target)}catch(e){}
+      startDmFollowUp(target,step+1);
+    });
+  },DM_FOLLOW_UP_DELAYS_MS[step]);
+}
+async function refreshOpenDm(){
+  const target=S.get('dmTarget');
+  if(S.get('view')!=='dm'||!target)return;
+  try{return await hydrateDm(target)}finally{startDmFollowUp(target)}
+}
+function refreshUnsettledDm(peer,delayMs,minGapMs){
+  const target=S.get('dmTarget');
+  if(S.get('view')!=='dm'||!target||(peer&&peer!==target)||!dmHasUnsettledSend(target))return;
+  schedulePushRefresh('dm',refreshOpenDm,delayMs,minGapMs);
+}
+function handleWsPushEvent(m){
+  if(!m||typeof m.type!=='string')return;
+  const t=m.type;
+  const d=(m.data&&typeof m.data==='object')?m.data:m;
+  const view=S.get('view');
+  if(t.startsWith('direct_send.')){
+    if(view==='dm'&&S.get('dmTarget')){
+      // `agent_id` is the recipient on direct_send.expired only. On any other
+      // type it may be the sender, so it must not suppress the refresh.
+      const tgt=d.recipient||d.recipient_agent_id||d.target_agent_id||(t==='direct_send.expired'?d.agent_id:'');
+      if(!tgt||tgt===S.get('dmTarget')){
+        schedulePushRefresh('dm',refreshOpenDm,100);
+      }
+    }
+    return;
+  }
+  if(t==='direct.request'||t.startsWith('direct.request.')){
+    scheduleContactsRefresh(250,false);
+    if(view==='home')schedulePushRefresh('dash',()=>{if(S.get('view')==='home')return pollDash();},200);
+    if(view==='dm'&&S.get('dmTarget')){
+      schedulePushRefresh('dm',refreshOpenDm,150);
+    }
+    return;
+  }
+  if(t.startsWith('task:')||t.startsWith('kv:')){
+    if(view==='space'&&S.get('spaceApp')==='board'){
+      schedulePushRefresh('board',()=>{if(S.get('view')==='space'&&S.get('spaceApp')==='board')return pollBoard();},150);
+    }
+    return;
+  }
+  if(t.startsWith('file:')){
+    if(view==='space'&&S.get('spaceApp')==='files'){
+      schedulePushRefresh('files',()=>{if(S.get('view')==='space'&&S.get('spaceApp')==='files')return pollTransfers();},150);
+    }
+    return;
+  }
+  if(t==='group.discovered'){
+    if(view==='discover'){
+      schedulePushRefresh('discover',()=>{if(S.get('view')==='discover')return nagFetchDiscover();},200);
+    }
+    return;
+  }
+  if(t==='group.public_message'){
+    if(view==='space'&&currentSpaceConfidentiality==='signed_public'){
+      const sid=signedPublicSpaceId||S.get('spaceId');
+      if(sid&&(!d.group_id||d.group_id===sid||signedPublicTopic==='x0x.groups.public.'+d.group_id)){
+        scheduleSignedPublicBackfill(sid);
+      }
+    }
+    return;
+  }
+  if(t.startsWith('group.')){
+    schedulePushRefresh('groups',pollGroups,200);
+    if(view==='network')schedulePushRefresh('network',()=>{if(S.get('view')==='network')return pollNetworkView();},250,CHURN_REFRESH_GAP_MS);
+    if(view==='home')schedulePushRefresh('dash',()=>{if(S.get('view')==='home')return pollDash();},200);
+    if(view==='discover'){
+      schedulePushRefresh('discover',()=>{if(S.get('view')==='discover')return nagFetchDiscover();},250);
+    }
+    if(view==='space'&&S.get('spaceApp')==='board'&&(t==='group.keys_ready'||t==='group.epoch_changed'||t==='group.updated')){
+      schedulePushRefresh('board',()=>{if(S.get('view')==='space'&&S.get('spaceApp')==='board')return pollBoard();},200);
+    }
+    return;
+  }
+  if(t.startsWith('presence.')){
+    const checkMachines=t==='presence.machine_discovered'||t==='presence.agent_discovered'||t==='presence.online';
+    scheduleContactsRefresh(250,checkMachines,CHURN_REFRESH_GAP_MS);
+    refreshUnsettledDm(d.agent_id,1000,CHURN_REFRESH_GAP_MS);
+    if(view==='home'){
+      schedulePushRefresh('dash',()=>{if(S.get('view')==='home')return pollDash();},200,CHURN_REFRESH_GAP_MS);
+    }else{
+      schedulePushRefresh('discovered',()=>{if(S.get('view')!=='home')return pollDiscovered();},250,CHURN_REFRESH_GAP_MS);
+    }
+    if(view==='network')schedulePushRefresh('network',()=>{if(S.get('view')==='network')return pollNetworkView();},250,CHURN_REFRESH_GAP_MS);
+    if(view==='presence')schedulePushRefresh('presence',()=>{if(S.get('view')==='presence')return pollPresence();},200,CHURN_REFRESH_GAP_MS);
+    return;
+  }
+  if(t.startsWith('owner.')){
+    const changed=Array.isArray(d.changed)?d.changed:(Array.isArray(d.registers)?d.registers:null);
+    const checkMachines=!changed||changed.includes('devices')||changed.includes('agents');
+    scheduleContactsRefresh(250,checkMachines);
+    refreshUnsettledDm('',250);
+    schedulePushRefresh('groups',pollGroups,250);
+    if(view==='home')schedulePushRefresh('dash',()=>{if(S.get('view')==='home')return pollDash();},200);
+    if(view==='network')schedulePushRefresh('network',()=>{if(S.get('view')==='network')return pollNetworkView();},250);
+    return;
+  }
+  if(t.startsWith('grant.')){
+    scheduleContactsRefresh(250,false);
+    if(view==='home')schedulePushRefresh('dash',()=>{if(S.get('view')==='home')return pollDash();},200);
+    if(view==='dm'&&S.get('dmTarget')){
+      schedulePushRefresh('dm',refreshOpenDm,150);
+    }
+    return;
+  }
+  if(t.startsWith('identity.')){
+    scheduleContactsRefresh(200,true);
+    if(view==='home')schedulePushRefresh('dash',()=>{if(S.get('view')==='home')return pollDash();},150);
+    return;
+  }
+  if(t.startsWith('system.')||t==='status'||t.startsWith('rider:')){
+    if(t==='system.network_resume'||t==='system.health_verdict')refreshUnsettledDm('',1000);
+    if(t==='system.upgrade_state'){
+      if(view==='home')schedulePushRefresh('dash',()=>{if(S.get('view')==='home')return pollDash();},150);
+      else schedulePushRefresh('upgrade',()=>{if(S.get('view')!=='home')return refreshUpgradeBanner();},150);
+    }else if(view==='home'){
+      schedulePushRefresh('dash',()=>{if(S.get('view')==='home')return pollDash();},150);
+    }
+    if((t==='system.network_resume'||t==='system.health_verdict'||t==='status'||t.startsWith('rider:'))&&view==='network'){
+      schedulePushRefresh('network',()=>{if(S.get('view')==='network')return pollNetworkView();},150);
+    }
+    if(t==='system.revocation_status'||t==='status'){
+      scheduleContactsRefresh(250,false);
+    }
+    return;
+  }
+  if(t==='resync'){
+    schedulePushRefresh('resync',catchUpAfterWsOpen,200);
   }
 }
 function onGuiShow(m){
@@ -1264,11 +1559,13 @@ function navigate(view,data){
   // Leaving the space view for any non-space view (Home, DMs, admin, …)
   // must drop the group's signed-public gossip subscription — mountSpace
   // only unsubscribes the PREVIOUS topic when another space is mounted.
-  if(view!=='space'&&signedPublicTopic)wsUnsub(signedPublicTopic);
+  if(view!=='space')resetSignedPublicSpace();
+  stopDmFollowUp();
   hideDetail();
   S.set('view',view);
   if(data)Object.entries(data).forEach(([k,v])=>S.set(k,v));
   renderView();
+  syncPeerEventsStream();
   updateSidebarActive();
   const sb=document.getElementById('sidebar');
   if(sb)sb.classList.remove('open');
@@ -2649,7 +2946,8 @@ function renderHome(){
 }
 
 function mountHome(){
-  pollDash();
+  syncPeerEventsStream();
+  startPushRefresh('dash',()=>pollDash());
 }
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -2817,6 +3115,24 @@ async function refreshUpgradeBanner(force=false){
   }
 }
 
+async function pollDiscovered(){
+  const d=await api('/agents/discovered');
+  if(d&&Array.isArray(d.agents)){
+    S.set('discovered',d.agents);
+    const tb=document.getElementById('h-agents');
+    if(tb)tb.innerHTML=d.agents.map(x=>`<tr>
+      <td><span style="cursor:pointer" onclick="showAgentDetail('${x.agent_id}')">${esc(agentDisplayName(x.agent_id,(S.get('contacts')||[]).find(c=>c.agent_id===x.agent_id),x))}</span><div class="aid-short">${short(x.agent_id)}</div></td>
+      <td>${x.user_id?'<span style="color:var(--lv)">'+short(x.user_id,8)+'</span>':'—'}</td>
+      <td style="font-size:11px">${(x.addresses||[]).join(', ')||'—'}</td>
+      <td>${x.nat_type?esc(x.nat_type):'—'}</td>
+      <td>${x.last_seen?fmtTime(x.last_seen):'—'}</td>
+    </tr>`).join('')||'<tr><td colspan="5" style="color:var(--tx3)">No agents discovered</td></tr>';
+    if(S.get('view')==='people')renderPeopleList();
+    return;
+  }
+  return false;
+}
+
 async function pollDash(){
   const h=await api('/health');
   if(h&&h.ok){
@@ -2831,18 +3147,8 @@ async function pollDash(){
   await refreshAgentIdentity();
   await refreshUpgradeBanner();
 
-  const d=await api('/agents/discovered');
-  if(d&&d.agents){
-    S.set('discovered',d.agents);
-    const tb=document.getElementById('h-agents');
-    if(tb)tb.innerHTML=d.agents.map(x=>`<tr>
-      <td><span style="cursor:pointer" onclick="showAgentDetail('${x.agent_id}')">${esc(agentDisplayName(x.agent_id,(S.get('contacts')||[]).find(c=>c.agent_id===x.agent_id),x))}</span><div class="aid-short">${short(x.agent_id)}</div></td>
-      <td>${x.user_id?'<span style="color:var(--lv)">'+short(x.user_id,8)+'</span>':'—'}</td>
-      <td style="font-size:11px">${(x.addresses||[]).join(', ')||'—'}</td>
-      <td>${x.nat_type?esc(x.nat_type):'—'}</td>
-      <td>${x.last_seen?fmtTime(x.last_seen):'—'}</td>
-    </tr>`).join('')||'<tr><td colspan="5" style="color:var(--tx3)">No agents discovered</td></tr>';
-  }
+  const discovered=await pollDiscovered();
+  if(!h||!h.ok||discovered===false)return false;
 }
 
 async function applyUpgrade(){
@@ -3066,16 +3372,17 @@ function renderSpace(){
 async function mountSpace(){
   const sid=S.get('spaceId');
   const app=S.get('spaceApp');
-  const gen=++spaceMountGen;
-  const stale=()=>gen!==spaceMountGen||S.get('view')!=='space'||S.get('spaceId')!==sid;
+  ++spaceMountGen;
+  const stale=signedPublicMountGuard(sid);
   currentSwarmTopics.forEach(t=>wsUnsub(t));
   currentSwarmTopics=[];
+  // A push event during the fetches below must not see the previous space.
+  resetSignedPublicSpace();
   const g=await api('/groups/'+sid);
   if(stale())return;
   currentSpacePolicy=null;
   currentSpaceRole=null;
   currentSpaceMembershipState='';
-  currentSpaceConfidentiality='';
   spaceChatTopic='';
   if(g&&g.ok){
     spaceChatTopic=g.chat_topic||'';
@@ -3102,24 +3409,13 @@ async function mountSpace(){
     if(!channelErrors[sid]&&!channelKeysIncomplete[sid]&&!loaded.some(c=>c.name===curChan))S.set('channel','general');
   }
   renderSidebar();
-  if(signedPublicPollTimer){clearInterval(signedPublicPollTimer);signedPublicPollTimer=null}
-  if(signedPublicBackfillTimer){clearTimeout(signedPublicBackfillTimer);signedPublicBackfillTimer=null}
-  if(signedPublicTopic){wsUnsub(signedPublicTopic);signedPublicTopic=''}
   signedPublicSeen.clear();
   signedPublicIdByKey.clear();
   if(currentSpaceConfidentiality==='signed_public'){
-    const st=await api('/groups/'+encSeg(sid)+'/state');
+    await subscribeSignedPublic(sid,stale);
     if(stale())return;
-    if(st&&st.ok&&st.group_id){
-      signedPublicTopic='x0x.groups.public.'+st.group_id;
-      signedPublicSpaceId=sid;
-      wsSub(signedPublicTopic);
-    }
     currentChannelTopic='';
     signedPublicPoll(sid,true);
-    signedPublicPollTimer=setInterval(()=>{
-      if(S.get('view')==='space'&&S.get('spaceId')===sid)signedPublicPoll(sid,false);
-    },30000);
   }else{
     if(spaceChatTopic)wsSub(spaceChatTopic);
     const chan=S.get('channel')||'general';
@@ -3290,26 +3586,67 @@ async function sendSpaceChatSignedPublic(sid,text,inp){
   }
 }
 
-let signedPublicPollTimer=null;
 let signedPublicBackfillTimer=null;
+const SIGNED_PUBLIC_GLOBAL_TOPIC='x0x.groups.public.v1';
+let signedPublicGroupId='';
 let signedPublicTopic='';
 let spaceMountGen=0;
 let signedPublicSpaceId='';
 const signedPublicSeen=new Set();
 const signedPublicIdByKey=new Map();
 
+function resetSignedPublicSpace(){
+  if(signedPublicBackfillTimer){clearTimeout(signedPublicBackfillTimer);signedPublicBackfillTimer=null}
+  signedPublicBackfillLastAt=0;
+  if(signedPublicTopic){wsUnsub(signedPublicTopic);signedPublicTopic=''}
+  if(wsSubs.has(SIGNED_PUBLIC_GLOBAL_TOPIC))wsUnsub(SIGNED_PUBLIC_GLOBAL_TOPIC);
+  signedPublicSpaceId='';
+  signedPublicGroupId='';
+  currentSpaceConfidentiality='';
+}
+
 function isCanonicalMsgId(id){
   return typeof id==='string'&&/^[0-9a-f]{64}$/.test(id);
 }
 
-function scheduleSignedPublicBackfill(sid){
-  if(!sid||signedPublicBackfillTimer)return;
+function signedPublicMountGuard(sid){
+  const gen=spaceMountGen;
+  return ()=>gen!==spaceMountGen||S.get('view')!=='space'||S.get('spaceId')!==sid;
+}
+
+async function subscribeSignedPublic(sid,stale){
+  const st=await api('/groups/'+encSeg(sid)+'/state');
+  if(stale()||signedPublicTopic||!st||!st.ok||!st.group_id)return;
+  signedPublicTopic='x0x.groups.public.'+st.group_id;
+  signedPublicSpaceId=sid;
+  signedPublicGroupId=st.group_id;
+  wsSub(signedPublicTopic);
+  wsSub(SIGNED_PUBLIC_GLOBAL_TOPIC);
+}
+
+// The first call sets the time; later calls never push it back. An opaque
+// frame may belong to any group, so opaque frames alone cause at most one
+// backfill per SIGNED_PUBLIC_OPAQUE_GAP_MS.
+const SIGNED_PUBLIC_OPAQUE_GAP_MS=30000;
+let signedPublicBackfillDueAt=0;
+let signedPublicBackfillLastAt=0;
+function scheduleSignedPublicBackfill(sid,opaque){
+  if(!sid)return;
+  const now=Date.now();
+  const earliest=opaque&&signedPublicBackfillLastAt?signedPublicBackfillLastAt+SIGNED_PUBLIC_OPAQUE_GAP_MS:0;
+  const dueAt=Math.max(now+250,earliest);
+  if(signedPublicBackfillTimer){
+    if(dueAt>=signedPublicBackfillDueAt)return;
+    clearTimeout(signedPublicBackfillTimer);
+  }
+  signedPublicBackfillDueAt=dueAt;
   signedPublicBackfillTimer=setTimeout(()=>{
     signedPublicBackfillTimer=null;
     if(S.get('view')==='space'&&S.get('spaceId')===sid&&currentSpaceConfidentiality==='signed_public'){
+      signedPublicBackfillLastAt=Date.now();
       signedPublicPoll(sid,true);
     }
-  },250);
+  },dueAt-now);
 }
 
 function upgradeSignedPublicMsgId(sid,chatKey,dedupKey,canonicalMsg){
@@ -3555,8 +3892,11 @@ function appendChatMsg(container,m,spaceId){
     '<button class="rxn'+(users.includes(me)?' mine':'')+'" onclick="toggleReaction(\''+escJs(chatKey)+'\',\''+escJs(msgId)+'\',\''+escJs(emoji)+'\')">'+esc(emoji)+'<span class="cnt">'+users.length+'</span></button>'
   ).join('')+'</div>':'';
 
+  const dmTarget=S.get('dmTarget')||'';
+  const dmContact=(!spaceId&&dmTarget)?(S.get('contacts')||[]).find(c=>c.agent_id===dmTarget):null;
+  const dmRecipientLabel=dmContact&&dmContact.label?String(dmContact.label).trim():'';
   const dmState=(isOwn&&!spaceId)?normalizeDmDeliveryState(m.state):null;
-  const dmStateLabel=dmState?dmDeliveryStateLabel(dmState):'';
+  const dmStateLabel=dmState?dmDeliveryStateLabel(dmState,dmRecipientLabel):'';
   const dmStateTitle=dmState&&m.state_error?(' title="'+esc(m.state_error)+'"'):'';
   const dmStateHtml=dmStateLabel?'<span class="dm-state dm-state-'+dmState+'" data-delivery-state="'+dmState+'"'+dmStateTitle+'>'+esc(dmStateLabel)+'</span>':'';
 
@@ -3788,7 +4128,7 @@ function boardSymphonyBadges(meta){
 async function pollBoard(){
   if(!spaceBoardId)return;
   const seq=++boardPollSeq;
-  const r=await api('/task-lists/'+spaceBoardId+'/tasks');if(!r||!r.tasks)return;
+  const r=await api('/task-lists/'+spaceBoardId+'/tasks');if(!r||!r.tasks)return false;
   if(r.board_migration_pending&&!r.tasks.length){const e=document.getElementById('kb-todo');if(e)e.innerHTML='<div style="color:var(--tx3);font-size:11px;padding:8px">Board migration pending — a member with write access will move this board to the encrypted list.</div>';return;}
   const sidecars=await boardFetchSymphonySidecars(spaceBoardId,r.tasks);
   if(seq!==boardPollSeq)return;
@@ -3980,8 +4320,11 @@ async function handleFileDrop(file){
   pollTransfers();
 }
 
+let transfersPollSeq=0;
 async function pollTransfers(){
-  const r=await api('/files/transfers');if(!r||!r.transfers)return;
+  const seq=++transfersPollSeq;
+  const r=await api('/files/transfers');if(!r||!r.transfers)return false;
+  if(seq!==transfersPollSeq)return;
   const tb=document.getElementById('file-transfers');
   if(tb)tb.innerHTML=r.transfers.map(x=>`<tr>
     <td>${esc(x.filename||'—')}</td><td>${x.direction||'—'}</td>
@@ -4909,20 +5252,21 @@ function mountDm(){
     (dmHistory[target]||[]).forEach(m=>appendChatMsg(msgs,m));
     msgs.scrollTop=msgs.scrollHeight;
   }
-  hydrateDm(target).catch(()=>{});
+  hydrateDm(target).catch(()=>{}).then(()=>startDmFollowUp(target));
 }
 
 function normalizeDmDeliveryState(raw){
   if(typeof raw!=='string')return null;
   const s=raw.trim().toLowerCase();
   if(s==='pending'||s==='queued')return 'queued';
-  if(s==='sending'||s==='delivered'||s==='ack_unknown'||s==='expired'||s==='failed')return s;
+  if(s==='sending'||s==='delivered'||s==='pending_approval'||s==='ack_unknown'||s==='expired'||s==='failed')return s;
   return null;
 }
-function dmDeliveryStateLabel(state){
+function dmDeliveryStateLabel(state,recipientLabel){
   switch(state){
     case 'sending':return 'Sending…';
     case 'queued':return 'Queued';
+    case 'pending_approval':return recipientLabel?('waiting for '+recipientLabel+' to approve'):'waiting for the recipient to approve';
     case 'delivered':return 'Delivered';
     case 'ack_unknown':return 'Sent (unconfirmed)';
     case 'expired':return 'Expired';
@@ -4943,10 +5287,11 @@ function dmStateAllows(prev,next,fromHistory){
   if(!prev)return true;
   if(prev==='delivered'||next==='sending')return false;
   if(prev==='sending')return true;
+  if(prev==='pending_approval')return next==='delivered';
   if(prev==='failed')return !!fromHistory;
   if(prev==='expired')return next==='delivered';
-  if(prev==='ack_unknown')return next==='delivered'||next==='expired'||(!!fromHistory&&next==='failed');
-  if(prev==='queued')return next==='ack_unknown'||next==='delivered'||next==='expired'||(!!fromHistory&&next==='failed');
+  if(prev==='ack_unknown')return next==='delivered'||next==='pending_approval'||next==='expired'||(!!fromHistory&&next==='failed');
+  if(prev==='queued')return next==='pending_approval'||next==='ack_unknown'||next==='delivered'||next==='expired'||(!!fromHistory&&next==='failed');
   return false;
 }
 function updateDmMsgState(target,msg,state,extra){
@@ -4986,9 +5331,19 @@ async function sendDm(){
     resp={_http_ok:false,ok:false,error:e&&e.message?e.message:'network error'};
   }finally{
     dmSendingInFlight.delete(msg);
+    // The bubble is still 'sending' here. The chain checks the final state
+    // before it reads, so a send that settles now causes no request.
+    startDmFollowUp(target);
   }
   if(!resp||resp._http_ok===false||resp.ok===false){
     const err=dmSendError(resp);
+    if(resp&&resp.reason==='queued_pending_approval'){
+      const c=(S.get('contacts')||[]).find(x=>x.agent_id===target);
+      const lbl=c&&c.label?String(c.label).trim():'';
+      updateDmMsgState(target,msg,'pending_approval',{logical_id:resp.logical_id,request_id:resp.request_id,state_error:err});
+      toast(dmDeliveryStateLabel('pending_approval',lbl),'info');
+      return;
+    }
     // #1109: a durable send that ran out of its ACK budget answers an HTTP
     // error with outcome "ack_unknown": the recipient may hold the message,
     // so show it as unconfirmed, not failed (history records ack_unknown too).
@@ -5036,6 +5391,7 @@ function addDmMsg(agentId,msg){
 }
 
 function onDirectMessage(sender,data){
+  refreshUnsettledDm(sender,250);
   const msg={text:data.text,sender_name:data.sender_name||short(sender),sender_id:sender,timestamp:data.ts||Date.now(),own:false};
   if(data._b64)msg.pk=dmPk(sender,data._b64);
   if(addDmMsg(sender,msg)===false)return;
@@ -5059,10 +5415,11 @@ function rerenderPreservingScroll(el,renderFn){
   renderFn(el);
   el.scrollTop=atBottom?el.scrollHeight:Math.max(0,prevTop+((el.scrollHeight||0)-prevHeight));
 }
-async function historyRecords(scope){const r=await api('/history?scope='+encodeURIComponent(scope)+'&limit=100');return r&&Array.isArray(r.records)?r.records.slice().reverse():[]}
+async function historyPage(scope){const r=await api('/history?scope='+encodeURIComponent(scope)+'&limit=100');return r&&Array.isArray(r.records)?r.records.slice().reverse():null}
+async function historyRecords(scope){return (await historyPage(scope))||[]}
 async function hydrateDm(target){
   const me=S.get('agentId')||'';if(!target||!me)return;
-  const rows=await historyRecords('dm:'+target);
+  const page=await historyPage('dm:'+target),rows=page||[],result=page?undefined:false;
   if(!dmHistory[target])dmHistory[target]=LS.get('dm_'+target,[]);
   const arr=dmHistory[target];let ch=false,domChanged=false;
   for(const row of rows){
@@ -5096,13 +5453,14 @@ async function hydrateDm(target){
       x.state='failed';x.state_error='Send interrupted before confirmation';ch=true;domChanged=true;
     }
   }
-  if(!ch)return;
+  if(!ch)return result;
   arr.sort((a,b)=>(a.timestamp||0)-(b.timestamp||0));
   if(arr.length>200)arr.splice(0,arr.length-200);
   LS.set('dm_'+target,arr);
-  if(!domChanged)return;
+  if(!domChanged)return result;
   const el=S.get('view')==='dm'&&S.get('dmTarget')===target&&document.getElementById('dm-msgs');
   if(el)rerenderPreservingScroll(el,c=>arr.forEach(m=>appendChatMsg(c,m)));
+  return result;
 }
 // History scopes use the stable group id; the GUI's space id is the MLS group id.
 const stableGroupIds={};
@@ -5230,13 +5588,25 @@ function renderPeople(){
 }
 
 async function mountPeople(){
-  await pollContacts();
+  // On a direct #people start the startup contacts fetch is still in flight.
+  const running=pushRefreshInFlight.contacts;
+  await Promise.all([running?running.done:pollContacts(),pollDiscovered()]);
   renderPeopleList();
 }
 
 function renderPeopleList(){
   const contacts=S.get('contacts')||[];
   const el=document.getElementById('people-list');if(!el)return;
+  const prevBlocked=document.getElementById('blocked-list');
+  const blockedOpen=!!(prevBlocked&&prevBlocked.style&&prevBlocked.style.display==='block');
+  const collapsedUsers=new Set();
+  if(typeof el.querySelectorAll==='function'){
+    el.querySelectorAll('.person-group').forEach(g=>{
+      const uid=g.getAttribute&&g.getAttribute('data-user-id');
+      const list=g.querySelector&&g.querySelector('.person-agents');
+      if(uid&&list&&list.style&&list.style.display==='none')collapsedUsers.add(uid);
+    });
+  }
 
   // Split into active and blocked
   const active=contacts.filter(c=>!isBlockedContact(c));
@@ -5264,13 +5634,13 @@ function renderPeopleList(){
   let h='';
   // User groups
   groups.forEach(group=>{
-    h+=`<div class="person-group">
+    h+=`<div class="person-group" data-user-id="${esc(group.userId)}">
       <div class="person-header" onclick="this.nextElementSibling.style.display=this.nextElementSibling.style.display==='none'?'block':'none'">
         <span style="font-size:16px">&#128100;</span>
         <span class="user-name">User ${short(group.userId,8)}</span>
         <span style="color:var(--tx3);font-size:11px">${group.agents.length} agent${group.agents.length>1?'s':''}</span>
       </div>
-      <div class="person-agents">`;
+      <div class="person-agents" style="display:${collapsedUsers.has(group.userId)?'none':'block'}">`;
     group.agents.forEach(c=>{
       h+=renderAgentRow(c);
     });
@@ -5293,14 +5663,19 @@ function renderPeopleList(){
       <div class="sb-section-title" style="cursor:pointer" onclick="const s=document.getElementById('blocked-list');s.style.display=s.style.display==='none'?'block':'none'">
         <span>Blocked (${blocked.length})</span>
       </div>
-      <div id="blocked-list" style="display:none">`;
+      <div id="blocked-list" style="display:${blockedOpen?'block':'none'}">`;
     blocked.map(c=>({...c,discovered:(S.get('discovered')||[]).find(d=>d.agent_id===c.agent_id)}))
       .sort(comparePeople)
       .forEach(c=>{h+=renderAgentRow(c)});
     h+='</div></div>';
   }
 
+  if(el._lastPeopleHtml===h)return;
+  const scroller=document.getElementById('main');
+  const prevScroll=(scroller&&typeof scroller.scrollTop==='number')?scroller.scrollTop:null;
   el.innerHTML=h;
+  el._lastPeopleHtml=h;
+  if(scroller&&prevScroll!==null)scroller.scrollTop=prevScroll;
 }
 
 function renderAgentRow(c){
@@ -5428,7 +5803,7 @@ function renderNetwork(){
   <h3>Peers</h3>
   <div class="card mb">
     <div class="row mb" style="justify-content:flex-end">
-      <label style="font-size:12px;color:var(--tx2)"><input type="checkbox" onchange="togglePeerEvents(this.checked)"> Live peer events</label>
+      <label style="font-size:12px;color:var(--tx2)"><input type="checkbox"${peerEventsLogEnabled?' checked':''} onchange="togglePeerEvents(this.checked)"> Live peer events</label>
     </div>
     <table><thead><tr><th>Peer ID</th><th>Health</th><th>Probe RTT</th><th>State</th></tr></thead><tbody id="n-peers"></tbody></table>
     <div id="n-peer-events" style="margin-top:var(--sp2);font-size:11px;color:var(--tx3);max-height:96px;overflow:auto"></div>
@@ -5452,9 +5827,72 @@ function renderNetwork(){
   <div class="card" id="n-cache" style="font-size:12px">—</div>`;
 }
 
-async function mountNetwork(){pollNetworkView()}
+async function mountNetwork(){syncPeerEventsStream();startPushRefresh('network',()=>pollNetworkView())}
 
 let peerEventsSse=null;
+let peerEventsLogEnabled=false;
+let peerEventsReconnectTimer=null;
+// A hidden tab holds no stream: browsers allow about six HTTP/1.1
+// connections per origin. Reopening it on reveal refreshes the view.
+function shouldKeepPeerEventsStream(){
+  if(sessionExpired||!SESSION_TOKEN)return false;
+  return peerEventsLogEnabled||(guiTabVisible()&&(S.get('view')==='network'||S.get('view')==='home'));
+}
+function schedulePeerEventsRefresh(){
+  if(S.get('view')==='network')schedulePushRefresh('network',()=>{if(S.get('view')==='network')return pollNetworkView();},300,CHURN_REFRESH_GAP_MS,true);
+  if(S.get('view')==='home')schedulePushRefresh('dash',()=>{if(S.get('view')==='home')return pollDash();},300,CHURN_REFRESH_GAP_MS,true);
+}
+function closePeerEventsStream(){
+  if(peerEventsReconnectTimer!=null){clearTimeout(peerEventsReconnectTimer);peerEventsReconnectTimer=null}
+  if(peerEventsSse){try{peerEventsSse.close()}catch(e){}peerEventsSse=null}
+}
+function openPeerEventsStream(){
+  if(peerEventsSse||!shouldKeepPeerEventsStream())return;
+  if(typeof EventSource!=='function')return;
+  try{
+    const url=BASE+'/peers/events'+(SESSION_TOKEN?'?token='+encodeURIComponent(SESSION_TOKEN):'');
+    const es=new EventSource(url);
+    peerEventsSse=es;
+    es.addEventListener('peer-lifecycle',e=>{
+      if(peerEventsSse!==es)return;
+      const out=document.getElementById('n-peer-events');
+      if(peerEventsLogEnabled&&out){
+        const line=document.createElement('div');
+        line.textContent=new Date().toLocaleString()+' '+e.data;
+        out.prepend(line);
+        while(out.children.length>20)out.removeChild(out.lastChild);
+      }
+      schedulePeerEventsRefresh();
+    });
+    // The stream has no replay, so events before it opened are lost.
+    es.onopen=()=>{if(peerEventsSse===es)schedulePeerEventsRefresh()};
+    // #893: never let EventSource auto-retry — it reuses the original URL,
+    // whose session token a refresh has revoked. Close and reopen with the
+    // current SESSION_TOKEN instead while the stream is still needed.
+    es.onerror=()=>{
+      if(peerEventsSse!==es)return;
+      const out=document.getElementById('n-peer-events');
+      if(peerEventsLogEnabled&&out)out.innerHTML='<span style="color:var(--am)">peer event stream unavailable</span>';
+      try{es.close()}catch(e){}
+      peerEventsSse=null;
+      if(peerEventsReconnectTimer!=null){clearTimeout(peerEventsReconnectTimer);peerEventsReconnectTimer=null}
+      if(shouldKeepPeerEventsStream()){
+        peerEventsReconnectTimer=setTimeout(()=>{
+          peerEventsReconnectTimer=null;
+          syncPeerEventsStream();
+        },3000);
+      }
+    };
+  }catch(e){
+    peerEventsSse=null;
+    const out=document.getElementById('n-peer-events');
+    if(peerEventsLogEnabled&&out)out.innerHTML='<span style="color:var(--rd)">failed to open peer events</span>';
+  }
+}
+function syncPeerEventsStream(){
+  if(shouldKeepPeerEventsStream())openPeerEventsStream();
+  else closePeerEventsStream();
+}
 
 function peerHealthText(h){
   if(!h)return 'Unavailable';
@@ -5562,33 +6000,10 @@ async function refreshDiagExec(){
 }
 
 function togglePeerEvents(on){
-  if(peerEventsSse){peerEventsSse.close();peerEventsSse=null}
+  peerEventsLogEnabled=!!on;
   const out=document.getElementById('n-peer-events');
-  if(!on){if(out)out.innerHTML='';return}
-  try{
-    const url=BASE+'/peers/events'+(SESSION_TOKEN?'?token='+encodeURIComponent(SESSION_TOKEN):'');
-    peerEventsSse=new EventSource(url);
-    // Server emits NAMED SSE events (`event: peer-lifecycle`) —
-    // `onmessage` only fires for unnamed events.
-    peerEventsSse.addEventListener('peer-lifecycle',e=>{
-      if(!out)return;
-      const line=document.createElement('div');
-      line.textContent=new Date().toLocaleString()+' '+e.data;
-      out.prepend(line);
-      while(out.children.length>20)out.removeChild(out.lastChild);
-    });
-    // #893: never let EventSource auto-retry — it reuses the original URL,
-    // whose session token a refresh has revoked. Close and reopen with the
-    // current SESSION_TOKEN instead (unless the user toggled it off).
-    const es=peerEventsSse;
-    peerEventsSse.onerror=()=>{
-      if(out)out.innerHTML='<span style="color:var(--am)">peer event stream unavailable</span>';
-      es.close();
-      setTimeout(()=>{if(peerEventsSse===es&&!sessionExpired)togglePeerEvents(true)},3000);
-    };
-  }catch(e){
-    if(out)out.innerHTML='<span style="color:var(--rd)">failed to open peer events</span>';
-  }
+  if(!peerEventsLogEnabled&&out)out.innerHTML='';
+  syncPeerEventsStream();
 }
 
 async function pollNetworkView(){
@@ -5706,6 +6121,7 @@ async function pollNetworkView(){
     refreshDiagGroups(),
     refreshDiagExec(),
   ]);
+  if(!s||!s.ok||!p||!p.peers)return false;
 }
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -5853,7 +6269,7 @@ let selectedMlsGroup='';
 function renderMls(){
   return `<h2>Encrypted Groups (MLS)</h2>
   <p style="color:var(--tx2);font-size:12px;margin-bottom:var(--sp3)">
-    Post-quantum end-to-end encryption with key rotation per epoch. New members are added via signed welcome messages; removed members lose access on the next key rotation.
+    Legacy low-level MLS groups. Encrypt, Decrypt and Welcome were retired in v0.67 (410 Gone) because they did not provide real confidentiality. For encrypted messaging, use an encrypted Space.
   </p>
   <div class="row mb" style="gap:var(--sp2)">
     <input id="mls-new-id" placeholder="Group id (optional — auto if blank)" style="flex:1">
@@ -5870,7 +6286,7 @@ function renderMls(){
       <div class="card" id="mls-detail" style="font-size:12px;color:var(--tx3)">Select a group on the left.</div>
     </div>
   </div>
-  <h3 style="margin-top:var(--sp4)">Encrypt / Decrypt</h3>
+  <h3 style="margin-top:var(--sp4)">Encrypt / Decrypt (retired in v0.67)</h3>
   <div class="card">
     <div class="row mb" style="gap:var(--sp2)">
       <textarea id="mls-plain" placeholder="Plaintext payload (UTF-8)" rows="3" style="flex:1"></textarea>
@@ -5929,7 +6345,7 @@ async function refreshMlsDetail(id){
   <div class="row" style="gap:var(--sp2);margin-top:var(--sp2)">
     <input id="mls-add-id" placeholder="Agent ID to add" style="flex:1;font-size:11px">
     <button onclick="mlsAddMember('${escJs(id)}')">Add</button>
-    <button onclick="mlsSendWelcome('${escJs(id)}')">Welcome</button>
+    <button onclick="mlsSendWelcome('${escJs(id)}')">Welcome (retired in v0.67)</button>
   </div>`;
 }
 
@@ -6676,7 +7092,7 @@ function renderAbout(){
     <div class="about-card"><div class="icon">&#128203;</div><h3>Collaboration</h3><p>CRDT-backed kanban boards, wikis, and shared documents that merge automatically.</p></div>
     <div class="about-card"><div class="icon">&#129302;</div><h3>AI Swarms</h3><p>Delegate tasks to agent fleets. Capability-based matching, results via gossip.</p></div>
     <div class="about-card"><div class="icon">&#127760;</div><h3>Web Presence</h3><p>Publish websites and blogs through Spaces. Your org's web presence, decentralized.</p></div>
-    <div class="about-card"><div class="icon">&#128274;</div><h3>Encrypted Groups</h3><p>MLS group encryption with forward secrecy. Add and remove members dynamically.</p></div>
+    <div class="about-card"><div class="icon">&#128274;</div><h3>Encrypted Spaces</h3><p>Spaces with encrypted group content. The legacy MLS encrypt, decrypt and welcome tools are retired in v0.67.</p></div>
     <div class="about-card"><div class="icon">&#128451;</div><h3>Data Stores</h3><p>Replicated key-value stores with access control. Signed, allowlisted, or encrypted.</p></div>
     `:`
     <div class="about-card"><div class="icon">&#128172;</div><h3>Spaces &amp; Chat</h3><p>Decentralized group spaces and channels with post-quantum signatures and encryption.</p></div>
@@ -7013,7 +7429,7 @@ function showSpaceInfo(groupId){
    ═══════════════════════════════════════════════════════════════════ */
 
 // Persistent state for the Discover view.
-const nagDiscover={mode:'all',query:'',cards:[],err:null,reqStatus:{},joinStatus:{},seq:0,pollTimer:null,debounceTimer:null};
+const nagDiscover={mode:'all',query:'',cards:[],err:null,reqStatus:{},joinStatus:{},seq:0,debounceTimer:null};
 
 function nagLabelDiscoverability(v){return {hidden:'hidden',listed_to_contacts:'contacts',public_directory:'public'}[v]||v||'?'}
 function nagLabelAdmission(v){return {invite_only:'invite only',request_access:'request access',open_join:'open join'}[v]||v||'?'}
@@ -7063,9 +7479,7 @@ function mountDiscover(){
     nagDiscover.mode='nearby';
     navigate('discover');
   });
-  if(nagDiscover.pollTimer){clearInterval(nagDiscover.pollTimer);nagDiscover.pollTimer=null}
   nagFetchDiscover();
-  nagDiscover.pollTimer=setInterval(()=>{if(S.get('view')==='discover')nagFetchDiscover()},10000);
 }
 
 async function nagSearchMesh(){
@@ -8096,6 +8510,16 @@ async function onGossipMessage(topic,origin,data){
   const sid=S.get('spaceId');
   const chan=S.get('channel')||'general';
 
+  if(signedPublicTopic&&topic===SIGNED_PUBLIC_GLOBAL_TOPIC){
+    if(S.get('view')!=='space')return;
+    const targetSid=signedPublicSpaceId||sid;
+    const gid=data.group_id||'';
+    if(targetSid&&gid&&(gid===signedPublicGroupId||gid===targetSid||signedPublicTopic==='x0x.groups.public.'+gid)){
+      scheduleSignedPublicBackfill(targetSid);
+    }
+    return;
+  }
+
   // SignedPublic push path. Always pinned to #general.
   if(signedPublicTopic && topic===signedPublicTopic && data.signature){
     const targetSid=signedPublicSpaceId||sid;
@@ -8192,12 +8616,19 @@ async function onGossipMessage(topic,origin,data){
    ═══════════════════════════════════════════════════════════════════ */
 async function pollContacts(){
   const c=await api('/contacts');
-  if(c&&c.contacts){S.set('contacts',c.contacts);renderSidebar()}
+  if(c&&c.contacts){
+    S.set('contacts',c.contacts);
+    renderSidebar();
+    if(S.get('view')==='people')renderPeopleList();
+    return;
+  }
+  return false;
 }
 
 async function pollGroups(){
   const g=await api('/groups');
-  if(g&&g.groups){S.set('groups',g.groups);renderSidebar()}
+  if(!g||!g.groups)return false;
+  S.set('groups',g.groups);renderSidebar();
 }
 
 // Track new machines for alerts
@@ -8257,16 +8688,18 @@ async function checkNewMachines(){
   }
 }
 
-// Main polling loop
 async function pollAll(){
-  if(S.get('view')==='home')pollDash();
-  if(S.get('view')==='network')pollNetworkView();
+  if(S.get('view')==='home')startPushRefresh('dash',()=>pollDash());
+  if(S.get('view')==='network')startPushRefresh('network',()=>pollNetworkView());
   if(S.get('view')==='dm'&&S.get('dmTarget')){
-    const t=S.get('dmTarget'),h=dmHistory[t]||[],now=Date.now();
-    if(h.some(m=>m&&m.own&&(m.state==='queued'||m.state==='sending'||m.state==='ack_unknown'||(m.state==='failed'&&!m.msg_id&&now-(m.timestamp||0)<60000))))hydrateDm(t).catch(()=>{});
+    startPushRefresh('dm',refreshOpenDm);
   }
-  if(S.get('view')==='space'&&S.get('spaceApp')==='board')pollBoard();
-  if(S.get('view')==='space'&&S.get('spaceApp')==='files')pollTransfers();
+  if(S.get('view')==='space'&&S.get('spaceApp')==='board'){
+    startPushRefresh('board',()=>{if(S.get('view')==='space'&&S.get('spaceApp')==='board')return pollBoard();});
+  }
+  if(S.get('view')==='space'&&S.get('spaceApp')==='files'){
+    startPushRefresh('files',()=>{if(S.get('view')==='space'&&S.get('spaceApp')==='files')return pollTransfers();});
+  }
 }
 
 // Apply theme on startup
@@ -8275,12 +8708,14 @@ applyParkedVisibility();
 
 // Init. Confirm the daemon token clock before the socket says this tab is live.
 function startGuiActive(){
+  pendingMachineCheck=true;
   wsConnect();
   fetchDaemonStatus();
-  pollDash();
-  pollContacts();
-  pollGroups();
+  startPushRefresh('contacts',refreshContactsAndMachines);
+  startPushRefresh('groups',()=>pollGroups());
   if(!applyHashRoute())renderView();
+  // mountHome() has already started this refresh when Home is the first view.
+  if(S.get('view')!=='home')startPushRefresh('dash',()=>pollDash());
   renderSidebar();
 }
 async function startGui(){
@@ -8305,6 +8740,7 @@ document.addEventListener('visibilitychange',async()=>{
   if(document.visibilityState==='visible')noteUserActivity();
   if(document.visibilityState==='visible'&&sessionIssuedAt>0&&Date.now()-sessionIssuedAt>=SESSION_REFRESH_MS)await refreshSession();
   advertiseGuiVisibility();
+  syncPeerEventsStream();
 });
 // A sleeping machine fires no visibilitychange and delays the interval.
 window.onfocus=window.onpageshow=()=>{noteUserActivity();maybeRefreshSession()};
@@ -8312,10 +8748,6 @@ window.ononline=()=>maybeRefreshSession();
 for(const type of ['pointerdown','pointermove','keydown','wheel','touchstart','input']){
   document.addEventListener(type,noteUserActivity,{capture:true,passive:true});
 }
-
-setInterval(()=>{if(SESSION_TOKEN&&!sessionExpired)pollAll()},5000);
-setInterval(()=>{if(SESSION_TOKEN&&!sessionExpired){pollContacts();pollGroups()}},8000);
-setInterval(()=>{if(SESSION_TOKEN&&!sessionExpired)checkNewMachines()},30000);
 
 // Restore last view
 const lastView=LS.get('last_view','home');

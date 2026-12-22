@@ -400,17 +400,10 @@ if [ -n "$MG" ]; then
         R=$(Lp "/mls/groups/$MG/members" "{\"agent_id\":\"$SGP_AID\"}"); check_ok "add Singapore to MLS" "$R"
     fi
 
-    # Encrypt and decrypt round-trip
-    PLAIN_B64=$(b64 "PQC encrypted from local node across live network")
-    R=$(Lp "/mls/groups/$MG/encrypt" "{\"payload\":\"$PLAIN_B64\"}"); check_json "encrypt" "$R" "ciphertext"
-    CT=$(jq_field "$R" "ciphertext")
-    EPOCH=$(jq_int "$R" "epoch")
-
-    if [ -n "$CT" ]; then
-        R=$(Lp "/mls/groups/$MG/decrypt" "{\"ciphertext\":\"$CT\",\"epoch\":$EPOCH}")
-        DECRYPTED=$(echo "$R"|python3 -c "import sys,json,base64;print(base64.b64decode(json.load(sys.stdin).get('payload','')).decode())" 2>/dev/null||echo "")
-        check_eq "decrypt round-trip" "$DECRYPTED" "PQC encrypted from local node across live network"
-    fi
+    # Legacy crypto stubs are retired (410) since v0.67
+    PLAIN_B64=$(b64 "retired MLS stub")
+    R=$(Lp "/mls/groups/$MG/encrypt" "{\"payload\":\"$PLAIN_B64\"}"); check_contains "encrypt retired" "$R" "legacy_mls_stub_retired"
+    R=$(Lp "/mls/groups/$MG/decrypt" "{\"ciphertext\":\"$PLAIN_B64\",\"epoch\":0}"); check_contains "decrypt retired" "$R" "legacy_mls_stub_retired"
 
     # Remove NYC member
     R=$(Ld "/mls/groups/$MG/members/$NYC_AID"); check_not_error "remove NYC from MLS" "$R"

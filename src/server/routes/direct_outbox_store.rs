@@ -46,7 +46,9 @@ CREATE TABLE IF NOT EXISTS terminal_outcomes (
     payload_digest BLOB NOT NULL,
     recorded_at_ms INTEGER NOT NULL,
     seq INTEGER NOT NULL,
-    reason TEXT
+    reason TEXT,
+    logical_id TEXT,
+    sub_agent_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_terminal_outcomes_seq
     ON terminal_outcomes (seq);
@@ -74,6 +76,9 @@ pub(super) struct OutcomeRow {
     pub(super) digest: [u8; 32],
     pub(super) recorded_at_ms: u64,
     pub(super) seq: u64,
+    pub(super) logical_id: Option<String>,
+    /// The verified rider that authored the payload, if any.
+    pub(super) sub_agent_id: Option<String>,
 }
 
 pub(super) struct RescheduleRow {
@@ -696,7 +701,7 @@ fn open_and_init(db_path: &Path, busy_timeout_ms: i64) -> Result<Connection, Sto
                     )));
                 }
             }
-            ensure_terminal_outcomes_reason_column(&mut conn, db_path)?;
+            ensure_terminal_outcomes_added_columns(&mut conn, db_path)?;
         }
         other => {
             return Err(StoreOpenError::corrupt(format!(
@@ -710,42 +715,46 @@ fn open_and_init(db_path: &Path, busy_timeout_ms: i64) -> Result<Connection, Sto
     Ok(conn)
 }
 
-fn ensure_terminal_outcomes_reason_column(
+/// Nullable columns added to `terminal_outcomes` since schema version 1.
+/// They are added in place, so an older daemon can still open the database.
+const ADDED_OUTCOME_COLUMNS: &[&str] = &["reason", "logical_id", "sub_agent_id"];
+
+fn ensure_terminal_outcomes_added_columns(
     conn: &mut Connection,
     db_path: &Path,
 ) -> Result<(), StoreOpenError> {
-    let has_reason = {
+    let existing = {
         let mut stmt = conn
             .prepare("PRAGMA table_info(terminal_outcomes)")
             .map_err(|e| classify_sqlite_error("inspect terminal_outcomes columns", e))?;
-        let mut rows = stmt
-            .query([])
-            .map_err(|e| classify_sqlite_error("query terminal_outcomes columns", e))?;
-        let mut found = false;
-        while let Some(row) = rows
-            .next()
-            .map_err(|e| classify_sqlite_error("step terminal_outcomes columns", e))?
-        {
-            let name: String = row
-                .get(1)
-                .map_err(|e| classify_sqlite_error("read terminal_outcomes column name", e))?;
-            if name == "reason" {
-                found = true;
-                break;
-            }
-        }
-        found
+        let names = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| classify_sqlite_error("query terminal_outcomes columns", e))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| classify_sqlite_error("read terminal_outcomes column name", e))?;
+        names
     };
-    if !has_reason {
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| classify_sqlite_error("begin add terminal_outcomes.reason tx", e))?;
-        tx.execute("ALTER TABLE terminal_outcomes ADD COLUMN reason TEXT", [])
-            .map_err(|e| classify_sqlite_error("add terminal_outcomes.reason", e))?;
-        tx.commit()
-            .map_err(|e| classify_sqlite_error("commit add terminal_outcomes.reason", e))?;
-        enforce_wal_permissions(db_path);
+    let missing: Vec<&str> = ADDED_OUTCOME_COLUMNS
+        .iter()
+        .copied()
+        .filter(|column| !existing.iter().any(|name| name == column))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
     }
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| classify_sqlite_error("begin add terminal_outcomes columns tx", e))?;
+    for column in missing {
+        tx.execute(
+            &format!("ALTER TABLE terminal_outcomes ADD COLUMN {column} TEXT"),
+            [],
+        )
+        .map_err(|e| classify_sqlite_error(&format!("add terminal_outcomes.{column}"), e))?;
+    }
+    tx.commit()
+        .map_err(|e| classify_sqlite_error("commit add terminal_outcomes columns", e))?;
+    enforce_wal_permissions(db_path);
     Ok(())
 }
 
@@ -1073,6 +1082,8 @@ fn maybe_migrate_legacy_json(
                 digest,
                 recorded_at_ms,
                 seq: next_seq,
+                logical_id: None,
+                sub_agent_id: None,
             };
             next_seq = next_seq.saturating_add(1);
             insert_ignore_outcome_tx(&tx, &row).map_err(StoreOpenError::transient)?;
@@ -1220,6 +1231,8 @@ fn decode_outcome_row(row: &rusqlite::Row<'_>) -> Result<OutcomeRow, String> {
     let recorded_raw: i64 = row.get(4).map_err(|e| format!("recorded_at_ms: {e}"))?;
     let seq_raw: i64 = row.get(5).map_err(|e| format!("seq: {e}"))?;
     let reason: Option<String> = row.get(6).map_err(|e| format!("reason: {e}"))?;
+    let logical_id: Option<String> = row.get(7).map_err(|e| format!("logical_id: {e}"))?;
+    let sub_agent_id: Option<String> = row.get(8).map_err(|e| format!("sub_agent_id: {e}"))?;
 
     let request_id: [u8; 16] = rid_blob
         .try_into()
@@ -1237,6 +1250,8 @@ fn decode_outcome_row(row: &rusqlite::Row<'_>) -> Result<OutcomeRow, String> {
         digest,
         recorded_at_ms,
         seq,
+        logical_id: logical_id.filter(|id| crate::dm::DmLogicalId::parse(id).is_ok()),
+        sub_agent_id: sub_agent_id.filter(|id| decode_hex_array::<32>(id).is_some()),
     })
 }
 
@@ -1375,7 +1390,8 @@ fn read_and_validate_db(
     {
         let mut stmt = conn
             .prepare(
-                "SELECT request_id, status, error, payload_digest, recorded_at_ms, seq, reason
+                "SELECT request_id, status, error, payload_digest, recorded_at_ms, seq, reason,
+                        logical_id, sub_agent_id
                  FROM terminal_outcomes
                  ORDER BY seq DESC",
             )
@@ -1426,6 +1442,14 @@ fn read_and_validate_db(
                 row.recorded_at_ms,
                 row.seq,
             );
+            if let Some(logical_id) = &row.logical_id {
+                terminal.note_obligation_meta(
+                    row.request_id,
+                    logical_id,
+                    row.sub_agent_id,
+                    row.recorded_at_ms,
+                );
+            }
         }
     }
 
@@ -1551,8 +1575,9 @@ fn upsert_outcome_tx(tx: &Transaction<'_>, row: &OutcomeRow) -> Result<(), Strin
     let (status, error, reason) = row.outcome.wire();
     tx.execute(
         "INSERT OR REPLACE INTO terminal_outcomes (
-             request_id, status, error, payload_digest, recorded_at_ms, seq, reason
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             request_id, status, error, payload_digest, recorded_at_ms, seq, reason,
+             logical_id, sub_agent_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             row.request_id.as_slice(),
             status,
@@ -1561,6 +1586,8 @@ fn upsert_outcome_tx(tx: &Transaction<'_>, row: &OutcomeRow) -> Result<(), Strin
             u64_to_i64(row.recorded_at_ms),
             u64_to_i64(row.seq),
             reason.as_deref(),
+            row.logical_id.as_deref(),
+            row.sub_agent_id.as_deref(),
         ],
     )
     .map_err(|e| format!("upsert terminal_outcomes: {e}"))?;
@@ -1571,8 +1598,9 @@ fn insert_ignore_outcome_tx(tx: &Transaction<'_>, row: &OutcomeRow) -> Result<()
     let (status, error, reason) = row.outcome.wire();
     tx.execute(
         "INSERT OR IGNORE INTO terminal_outcomes (
-             request_id, status, error, payload_digest, recorded_at_ms, seq, reason
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             request_id, status, error, payload_digest, recorded_at_ms, seq, reason,
+             logical_id, sub_agent_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             row.request_id.as_slice(),
             status,
@@ -1581,6 +1609,8 @@ fn insert_ignore_outcome_tx(tx: &Transaction<'_>, row: &OutcomeRow) -> Result<()
             u64_to_i64(row.recorded_at_ms),
             u64_to_i64(row.seq),
             reason.as_deref(),
+            row.logical_id.as_deref(),
+            row.sub_agent_id.as_deref(),
         ],
     )
     .map_err(|e| format!("migrate terminal_outcomes: {e}"))?;

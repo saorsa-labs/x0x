@@ -2,6 +2,7 @@
 
 pub mod acl;
 pub mod ai;
+pub mod alias;
 pub mod auth;
 pub mod call;
 pub mod connect;
@@ -10,6 +11,7 @@ pub mod contacts;
 pub mod direct;
 pub mod discovery;
 pub mod exec;
+pub mod feedback;
 pub mod files;
 pub mod find;
 pub mod forward;

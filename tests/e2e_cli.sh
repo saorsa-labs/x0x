@@ -62,6 +62,12 @@ alice() {
     tok=$(cat /tmp/x0x-cli-alice/api-token 2>/dev/null || true)
     X0X_API_TOKEN="$tok" "$X0X" --json --api "http://127.0.0.1:19101" "$@" 2>/dev/null || echo '{"error":"cli_failed"}'
 }
+# Merges stderr, where the CLI reports a refused request.
+alice_err() {
+    local tok
+    tok=$(cat /tmp/x0x-cli-alice/api-token 2>/dev/null || true)
+    X0X_API_TOKEN="$tok" "$X0X" --json --api "http://127.0.0.1:19101" "$@" 2>&1 || true
+}
 bob() {
     local tok
     tok=$(cat /tmp/x0x-cli-bob/api-token 2>/dev/null || true)
@@ -326,9 +332,9 @@ sleep 2
 R=$(bob direct send "$ALICE_AID" "hey alice, got your message"); check_not_error "bob direct send" "$R"
 
 # ═════════════════════════════════════════════════════════════════════════
-# 8. MLS GROUPS (PQC encryption)
+# 8. MLS GROUPS (membership; legacy encrypt/decrypt/welcome are retired)
 # ═════════════════════════════════════════════════════════════════════════
-echo -e "\n${CYAN}[8/13] MLS Groups (PQC Encryption)${NC}"
+echo -e "\n${CYAN}[8/13] MLS Groups${NC}"
 
 R=$(alice groups create); check_contains "create MLS group" "$R" "group_id"
 MLS_GID=$(jq_field "$R" "group_id")
@@ -341,20 +347,10 @@ if [ -n "$MLS_GID" ]; then
     # Add bob to group
     R=$(alice groups add-member "$MLS_GID" "$BOB_AID"); check_not_error "add bob to MLS" "$R"
 
-    # Encrypt
-    R=$(alice groups encrypt "$MLS_GID" "PQC encrypted secret via CLI"); check_contains "encrypt" "$R" "ciphertext"
-    CIPHERTEXT=$(jq_field "$R" "ciphertext")
-    EPOCH=$(echo "$R" | python3 -c "import sys,json;print(json.load(sys.stdin).get('epoch',0))" 2>/dev/null || echo "0")
-
-    # Decrypt round-trip
-    if [ -n "$CIPHERTEXT" ]; then
-        R=$(alice groups decrypt "$MLS_GID" "$CIPHERTEXT" --epoch "$EPOCH"); check_contains "decrypt" "$R" "payload"
-        DECRYPTED=$(echo "$R" | python3 -c "import sys,json,base64;print(base64.b64decode(json.load(sys.stdin).get('payload','')).decode())" 2>/dev/null || echo "")
-        check "decrypt round-trip matches" "$([ "$DECRYPTED" = "PQC encrypted secret via CLI" ] && echo true || echo false)"
-    fi
-
-    # Welcome message
-    R=$(alice groups welcome "$MLS_GID" "$BOB_AID"); check_not_error "create welcome" "$R"
+    # Legacy crypto stubs are retired (410) since v0.67
+    R=$(alice_err groups encrypt "$MLS_GID" "retired MLS stub"); check_contains "encrypt retired" "$R" "legacy_mls_stub_retired"
+    R=$(alice_err groups decrypt "$MLS_GID" "c2VjcmV0" --epoch 0); check_contains "decrypt retired" "$R" "legacy_mls_stub_retired"
+    R=$(alice_err groups welcome "$MLS_GID" "$BOB_AID"); check_contains "welcome retired" "$R" "legacy_mls_stub_retired"
 fi
 
 # ═════════════════════════════════════════════════════════════════════════
