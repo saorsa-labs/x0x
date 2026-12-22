@@ -516,23 +516,23 @@ Trust-gated introduction card served at `GET /introduction`. Filters visible fie
 | 4 | curl | Remove self | Appropriate behavior |
 | 5 | CLI | Remove member via CLI | Success |
 
-### 6.4 Encrypt/Decrypt (5×)
+### 6.4 Retired Encrypt/Decrypt (5×)
 | # | Interface | Action | Expected |
 |---|-----------|--------|----------|
-| 1 | curl | Alice encrypts → bob decrypts | Plaintext matches |
-| 2 | curl | Bob encrypts → alice decrypts | Bidirectional |
-| 3 | curl | Encrypt with non-member → cannot decrypt | Fails correctly |
-| 4 | curl | Multiple encrypt/decrypt cycles | All succeed |
-| 5 | curl | Large payload encrypt/decrypt | Works for big data |
+| 1 | curl | `POST /mls/groups/$GID/encrypt` with `{"payload":"c2VjcmV0"}` on alice | 410, `legacy_mls_stub_retired`, no `ciphertext` |
+| 2 | curl | `POST /mls/groups/$GID/decrypt` with `{"ciphertext":"c2VjcmV0","epoch":0}` on alice | 410, `legacy_mls_stub_retired`, no `payload` |
+| 3 | curl | Encrypt for a non-existent group | 410 |
+| 4 | curl | Encrypt with a session token | 403 |
+| 5 | CLI | `x0x --name alice groups encrypt $GID secret` | Fails with `legacy_mls_stub_retired (HTTP 410)` |
 
-### 6.5 Welcome Message (5×)
+### 6.5 Retired Welcome (5×)
 | # | Interface | Action | Expected |
 |---|-----------|--------|----------|
-| 1 | curl | `POST /mls/groups/$GID/welcome` for bob | Welcome blob returned |
-| 2 | curl | Welcome for charlie | Different welcome |
-| 3 | curl | Welcome for non-member | Error |
-| 4 | curl | Welcome for VPS node | Remote welcome |
-| 5 | curl | Multiple welcomes for same member | Idempotent or error |
+| 1 | curl | `POST /mls/groups/$GID/welcome` for bob | 410, `legacy_mls_stub_retired`, no `welcome` |
+| 2 | curl | Welcome for a non-member | 410 |
+| 3 | curl | Welcome on a non-existent group | 410 |
+| 4 | curl | Welcome with a session token | 403 |
+| 5 | CLI | `x0x --name alice groups welcome $GID $BOB_ID` | Fails with `legacy_mls_stub_retired (HTTP 410)` |
 
 ### 6.6 List/Get MLS Groups (5×)
 | # | Interface | Action | Expected |

@@ -181,6 +181,15 @@ s1_post() {
          'http://127.0.0.1:$S1_API_PORT$path'" \
         2>/dev/null || echo '{"error":"curl_failed"}'
 }
+# Keeps the body of a non-2xx response, which `curl -f` in s1_post drops.
+s1_post_any_status() {
+    local path="$1" body="${2:-$_EMPTY_BODY}"
+    $SSH "$S1_TARGET" \
+        "curl -s -m 15 -X POST -H 'Authorization: Bearer $S1_TK' \
+         -H 'Content-Type: application/json' -d '$body' \
+         'http://127.0.0.1:$S1_API_PORT$path'" \
+        2>/dev/null || echo '{"error":"curl_failed"}'
+}
 s1_put() {
     local path="$1" body="${2:-$_EMPTY_BODY}"
     $SSH "$S1_TARGET" \
@@ -726,9 +735,9 @@ R=$($SSH "$S1_TARGET" \
 check_json "studio1 CLI: contacts list" "$R" "contacts"
 
 # ═════════════════════════════════════════════════════════════════════════
-# 10. MLS GROUP ENCRYPTION — PQC PROOF
+# 10. LEGACY MLS GROUPS (crypto stubs retired)
 # ═════════════════════════════════════════════════════════════════════════
-echo -e "\n${CYAN}[10/18] MLS Group Encryption (Post-Quantum)${NC}"
+echo -e "\n${CYAN}[10/18] Legacy MLS Groups${NC}"
 
 # Create MLS group on studio1
 MLS_NAME="${PROOF_TOKEN}-mls"
@@ -743,24 +752,14 @@ check_ok "studio1 adds peer to MLS group" "$R"
 MLS_EPOCH=$(jq_field "$R" "epoch")
 echo -e "  [PROOF: MLS epoch after add=$MLS_EPOCH]"
 
-# Create welcome for peer
-R=$(s1_post "/mls/groups/$MLS_ID/welcome" "{\"agent_id\":\"$S2_AID\"}")
-check_ok "studio1 creates MLS welcome" "$R"
-
-# Encrypt a PROOF message
-PLAINTEXT="${PROOF_TOKEN}-mls-encrypted"
-PT_B64=$(b64 "$PLAINTEXT")
-R=$(s1_post "/mls/groups/$MLS_ID/encrypt" "{\"payload\":\"$PT_B64\"}")
-check_ok "studio1 MLS encrypt" "$R"
-CIPHERTEXT=$(jq_field "$R" "ciphertext")
-echo -e "  [PROOF: encrypted ${#CIPHERTEXT} chars of ciphertext]"
-
-# Decrypt on studio1 (round-trip proof)
-R=$(s1_post "/mls/groups/$MLS_ID/decrypt" "{\"ciphertext\":\"$CIPHERTEXT\",\"epoch\":$MLS_EPOCH}")
-check_ok "studio1 MLS decrypt round-trip" "$R"
-DECRYPTED_B64=$(jq_field "$R" "payload")
-DECRYPTED=$(b64d "$DECRYPTED_B64")
-check_proof_roundtrip "MLS encrypt→decrypt proof" "$PLAINTEXT" "$DECRYPTED"
+# Legacy crypto stubs are retired (410) since v0.67
+PT_B64=$(b64 "${PROOF_TOKEN}-mls-retired")
+R=$(s1_post_any_status "/mls/groups/$MLS_ID/welcome" "{\"agent_id\":\"$S2_AID\"}")
+check_contains "studio1 MLS welcome retired" "$R" "legacy_mls_stub_retired"
+R=$(s1_post_any_status "/mls/groups/$MLS_ID/encrypt" "{\"payload\":\"$PT_B64\"}")
+check_contains "studio1 MLS encrypt retired" "$R" "legacy_mls_stub_retired"
+R=$(s1_post_any_status "/mls/groups/$MLS_ID/decrypt" "{\"ciphertext\":\"$PT_B64\",\"epoch\":0}")
+check_contains "studio1 MLS decrypt retired" "$R" "legacy_mls_stub_retired"
 
 # List MLS groups
 R=$(s1_curl /mls/groups); check_json "studio1 list MLS groups" "$R" "groups"

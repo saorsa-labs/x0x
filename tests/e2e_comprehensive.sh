@@ -511,22 +511,11 @@ if [ -n "$MG" ]; then
     MEMBER_COUNT=$(echo "$R" | python3 -c "import sys,json;d=json.load(sys.stdin);print(len(d.get('members',[])))" 2>/dev/null || echo "0")
     check_eq "MLS has 2 members" "$MEMBER_COUNT" "2"
 
-    # Encrypt
-    PLAIN_B64=$(b64 "PQC encrypted secret message via saorsa-mls")
-    R=$(Ap "/mls/groups/$MG/encrypt" "{\"payload\":\"$PLAIN_B64\"}"); check_json "encrypt" "$R" "ciphertext"
-    CT=$(jq_field "$R" "ciphertext")
-    EPOCH=$(jq_int "$R" "epoch")
-
-    # Decrypt round-trip
-    if [ -n "$CT" ]; then
-        R=$(Ap "/mls/groups/$MG/decrypt" "{\"ciphertext\":\"$CT\",\"epoch\":$EPOCH}")
-        check_json "decrypt" "$R" "payload"
-        DECRYPTED=$(echo "$R"|python3 -c "import sys,json,base64;print(base64.b64decode(json.load(sys.stdin).get('payload','')).decode())" 2>/dev/null||echo "")
-        check_eq "decrypt round-trip" "$DECRYPTED" "PQC encrypted secret message via saorsa-mls"
-    fi
-
-    # Welcome for bob
-    R=$(Ap "/mls/groups/$MG/welcome" "{\"agent_id\":\"$BID\"}"); check_not_error "create welcome" "$R"
+    # Legacy crypto stubs are retired (410) since v0.67
+    PLAIN_B64=$(b64 "retired MLS stub")
+    R=$(Ap "/mls/groups/$MG/encrypt" "{\"payload\":\"$PLAIN_B64\"}"); check_contains "encrypt retired" "$R" "legacy_mls_stub_retired"
+    R=$(Ap "/mls/groups/$MG/decrypt" "{\"ciphertext\":\"$PLAIN_B64\",\"epoch\":0}"); check_contains "decrypt retired" "$R" "legacy_mls_stub_retired"
+    R=$(Ap "/mls/groups/$MG/welcome" "{\"agent_id\":\"$BID\"}"); check_contains "welcome retired" "$R" "legacy_mls_stub_retired"
 
     # Remove bob
     R=$(Ad "/mls/groups/$MG/members/$BID"); check_not_error "remove bob from MLS" "$R"
@@ -546,18 +535,6 @@ if [ -n "$MG" ]; then
         PASS=$((PASS+1)); echo -e "  ${GREEN}PASS${NC} epoch incremented ($EPOCH1 -> $EPOCH2)"
     else
         FAIL=$((FAIL+1)); echo -e "  ${RED}FAIL${NC} epoch not incremented ($EPOCH1 -> $EPOCH2)"
-    fi
-
-    # Encrypt again after membership change
-    PLAIN2_B64=$(b64 "second encrypted message after member churn")
-    R=$(Ap "/mls/groups/$MG/encrypt" "{\"payload\":\"$PLAIN2_B64\"}"); check_json "2nd encrypt" "$R" "ciphertext"
-    CT2=$(jq_field "$R" "ciphertext")
-    EPOCH_NEW=$(jq_int "$R" "epoch")
-
-    if [ -n "$CT2" ]; then
-        R=$(Ap "/mls/groups/$MG/decrypt" "{\"ciphertext\":\"$CT2\",\"epoch\":$EPOCH_NEW}")
-        DECRYPTED2=$(echo "$R"|python3 -c "import sys,json,base64;print(base64.b64decode(json.load(sys.stdin).get('payload','')).decode())" 2>/dev/null||echo "")
-        check_eq "2nd decrypt round-trip" "$DECRYPTED2" "second encrypted message after member churn"
     fi
 fi
 
