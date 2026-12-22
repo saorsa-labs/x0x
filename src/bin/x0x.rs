@@ -621,7 +621,7 @@ struct TreeArgs {
 #[derive(Subcommand)]
 enum Commands {
     /// Connect the AI agents on this computer so that they can message each
-    /// other: owner key, daemon, enrolment, hooks and one test message.
+    /// other: owner key, daemon, enrolment and one test message.
     Setup {
         /// Answer yes to every question. Pass it only when the owner of
         /// this computer agrees to the plan that setup prints.
@@ -631,10 +631,12 @@ enum Commands {
         /// Repeat the flag for more. Default: every agent CLI that is found.
         #[arg(long = "agent", value_name = "AGENT")]
         agents: Vec<String>,
-        /// Do not change the agents' config files.
+        /// Do not change the agents' config files. By default setup removes
+        /// the inbox polling hooks that older x0x versions added to them.
         #[arg(long)]
         no_hooks: bool,
-        /// Do not let the daemon start an agent in the background.
+        /// Do not let the daemon start an agent in the background. An agent
+        /// then receives messages only through `x0x harness events` or MCP.
         #[arg(long)]
         no_auto_wake: bool,
         /// Do not send the test message.
@@ -1283,6 +1285,12 @@ enum HarnessSub {
     List,
     /// List locally enrolled harnesses and known peers.
     Who,
+    /// Show recent headless harness wakes recorded locally (non-destructive; works even when x0xd is stopped).
+    Wakes {
+        /// Maximum number of recent wakes to show.
+        #[arg(long, default_value_t = x0x_api::harness_wakes::DEFAULT_HARNESS_WAKES_CLI_LIMIT)]
+        limit: usize,
+    },
     /// Send a message as an enrolled harness rider to a peer label, `all`, or 64-hex id.
     ///
     /// Best-effort group message: no delivery ACK, a member offline longer than
@@ -1335,18 +1343,23 @@ enum HarnessSub {
         /// Do not advance the durable inbox cursor.
         #[arg(long)]
         peek: bool,
-        /// Acknowledge the previous hook run's displayed messages, peek new ones, and defer acking until the next run.
-        #[arg(long, conflicts_with = "peek")]
+        /// Retired. Accepted so that a polling hook from an older version exits 0 and does nothing.
+        #[arg(long, hide = true)]
         defer_ack: bool,
         /// Maximum unread items to fetch (1..=100; values above 100 are clamped to 100).
         #[arg(long, default_value_t = x0x_api::harness::RIDER_INBOX_DEFAULT_LIMIT)]
         limit: usize,
-        /// Hook output mode: plain, claude, gemini, agy, grok.
-        #[arg(long = "mode", alias = "hook-format", default_value = "plain")]
+        /// Retired. Any value but `plain` marks an old polling hook, which does nothing.
+        #[arg(
+            long = "mode",
+            alias = "hook-format",
+            default_value = "plain",
+            hide = true
+        )]
         hook_format: String,
-        /// Hook event name reported in hookSpecificOutput.hookEventName (e.g. SessionStart, UserPromptSubmit, BeforeAgent).
-        #[arg(long = "event", value_name = "EVENT")]
-        hook_event: Option<String>,
+        /// Retired and ignored. Accepted for polling hooks from older versions.
+        #[arg(long = "event", value_name = "EVENT", hide = true)]
+        _hook_event: Option<String>,
     },
     /// Explicitly rotate a harness's rider token via ML-DSA-65 proof of possession.
     Refresh {
@@ -1390,12 +1403,15 @@ enum HarnessSub {
         /// Closed-enum reason: anomalous_behavior, unexpected_scope, loop_detected, other.
         reason: String,
     },
-    /// Non-destructively merge (or remove with --remove) `x0x harness inbox` hooks in local AI harness configs.
+    /// Remove the inbox polling hooks that older x0x versions added to local AI harness configs.
+    ///
+    /// Installs no hook: x0x delivers by push. Other hooks and settings are
+    /// kept, and a changed file is first copied to `<file>.x0x-premigrate.bak`.
     Setup {
-        /// Target harness: claude, antigravity, gemini, grok, or all.
+        /// Target harness: claude, antigravity, gemini, grok, codex, or all.
         #[arg(default_value = "all")]
         target: String,
-        /// Remove x0x-managed hooks from local AI harness configs.
+        /// Do the same removal, but print nothing about push delivery.
         #[arg(long)]
         remove: bool,
     },
@@ -3001,16 +3017,26 @@ enum GroupSub {
         /// `owner_mismatch`). Only meaningful with `--home`.
         #[arg(long, value_name = "HEX", requires = "home")]
         owner: Option<String>,
-        /// #477: poll the join status until terminal (or this many
-        /// seconds) and print the typed refusal when one is recorded.
-        #[arg(long, value_name = "SECS")]
-        wait: Option<u64>,
+        /// Block until membership is active and encryption keys are ready,
+        /// or a terminal refusal/timeout lands on `/events` SSE.
+        #[arg(long)]
+        wait: bool,
+        /// Maximum seconds to wait with `--wait` (default: 60).
+        #[arg(long, value_name = "SECS", requires = "wait")]
+        timeout: Option<u64>,
     },
     /// #477: show a group's join status (pending / typed terminal
     /// outcome).
     JoinStatus {
         /// Group ID.
         group_id: String,
+        /// Block until membership is active and encryption keys are ready,
+        /// or a terminal refusal/timeout lands on `/events` SSE.
+        #[arg(long)]
+        wait: bool,
+        /// Maximum seconds to wait with `--wait` (default: 60).
+        #[arg(long, value_name = "SECS", requires = "wait")]
+        timeout: Option<u64>,
     },
     /// Set your display name in a group.
     SetName {
@@ -3133,6 +3159,13 @@ enum GroupSub {
         /// Optional message to the admins.
         #[arg(long)]
         message: Option<String>,
+        /// Block until the request is approved (with membership active and
+        /// encryption keys ready) or rejected/refused/timed out via `/events` SSE.
+        #[arg(long)]
+        wait: bool,
+        /// Maximum seconds to wait with `--wait` (default: 60).
+        #[arg(long, value_name = "SECS", requires = "wait")]
+        timeout: Option<u64>,
     },
     /// Approve a pending join request (admin+).
     ApproveRequest {
@@ -3281,6 +3314,13 @@ enum GroupSub {
         /// Optional display name in this group.
         #[arg(long)]
         display_name: Option<String>,
+        /// Block until membership is active or a terminal refusal/timeout
+        /// lands on `/events` SSE.
+        #[arg(long)]
+        wait: bool,
+        /// Maximum seconds to wait with `--wait` (default: 60).
+        #[arg(long, value_name = "SECS", requires = "wait")]
+        timeout: Option<u64>,
     },
     /// Inspect the state-commit chain for a group.
     State {
@@ -4138,6 +4178,7 @@ async fn run(
         }
         Commands::Harness { sub } => match sub {
             HarnessSub::Who => return commands::harness::who(name, format).await,
+            HarnessSub::Wakes { limit } => return commands::harness::wakes(name, *limit, format),
             HarnessSub::Setup { target, remove } => {
                 return commands::harness::setup(target, *remove)
             }
@@ -4187,7 +4228,7 @@ async fn run(
                 defer_ack,
                 limit,
                 hook_format,
-                hook_event,
+                _hook_event: _,
             } => {
                 return commands::harness::inbox(
                     name,
@@ -4198,7 +4239,6 @@ async fn run(
                     *defer_ack,
                     *limit,
                     hook_format,
-                    hook_event.as_deref(),
                     format,
                 )
                 .await;
@@ -5041,6 +5081,7 @@ async fn run(
                 home,
                 owner,
                 wait,
+                timeout,
             }) => {
                 commands::group::join(
                     &client,
@@ -5049,12 +5090,15 @@ async fn run(
                     home,
                     owner.as_deref(),
                     wait,
+                    timeout,
                 )
                 .await
             }
-            Some(GroupSub::JoinStatus { group_id }) => {
-                commands::group::join_status(&client, &group_id).await
-            }
+            Some(GroupSub::JoinStatus {
+                group_id,
+                wait,
+                timeout,
+            }) => commands::group::join_status(&client, &group_id, wait, timeout).await,
             Some(GroupSub::SetName { group_id, name }) => {
                 commands::group::set_name(&client, &group_id, &name).await
             }
@@ -5129,8 +5173,20 @@ async fn run(
             Some(GroupSub::Requests { group_id }) => {
                 commands::group::requests(&client, &group_id).await
             }
-            Some(GroupSub::RequestAccess { group_id, message }) => {
-                commands::group::request_access(&client, &group_id, message.as_deref()).await
+            Some(GroupSub::RequestAccess {
+                group_id,
+                message,
+                wait,
+                timeout,
+            }) => {
+                commands::group::request_access(
+                    &client,
+                    &group_id,
+                    message.as_deref(),
+                    wait,
+                    timeout,
+                )
+                .await
             }
             Some(GroupSub::ApproveRequest {
                 group_id,
@@ -5227,7 +5283,18 @@ async fn run(
             Some(GroupSub::OpenJoin {
                 group_id,
                 display_name,
-            }) => commands::group::open_join(&client, &group_id, display_name.as_deref()).await,
+                wait,
+                timeout,
+            }) => {
+                commands::group::open_join(
+                    &client,
+                    &group_id,
+                    display_name.as_deref(),
+                    wait,
+                    timeout,
+                )
+                .await
+            }
             Some(GroupSub::Store {
                 sub: GroupStoreSub::Create { group_id, name },
             }) => commands::group::group_store_create(&client, &group_id, &name).await,
@@ -6249,10 +6316,11 @@ const TREE_SECTIONS: &[TreeSection] = &[
                     "harness enrol      Enrol a local AI harness (--adapter)",
                     "harness status     Show enrolled harness adapters and status",
                     "harness who        List locally enrolled harnesses and peers",
+                    "harness wakes      Show recent headless harness wakes (non-destructive)",
                     "harness send       Send a message as an enrolled harness rider",
                     "harness dm         Send an attributed rider direct message",
                     "harness events     Stream scoped rider events via SSE",
-                    "harness setup      Merge x0x hooks into local AI harness configs",
+                    "harness setup      Remove retired x0x polling hooks from harness configs",
                 ],
             },
             TreeNode {
@@ -8759,6 +8827,97 @@ mod tests {
             missing_daemon.is_err(),
             "daemon_agent_id must remain required when --to-rider is set"
         );
+    }
+
+    #[test]
+    fn harness_wakes_parses_default_limit_and_json_flag() {
+        let defaults = Cli::try_parse_from(["x0x", "harness", "wakes"]).expect("default wakes");
+        assert!(!defaults.json);
+        match defaults.command {
+            Commands::Harness {
+                sub: HarnessSub::Wakes { limit },
+            } => assert_eq!(
+                limit,
+                x0x_api::harness_wakes::DEFAULT_HARNESS_WAKES_CLI_LIMIT
+            ),
+            _ => panic!("expected HarnessSub::Wakes"),
+        }
+
+        let custom = Cli::try_parse_from(["x0x", "harness", "wakes", "--limit", "15", "--json"])
+            .expect("wakes --limit 15 --json");
+        assert!(custom.json);
+        match custom.command {
+            Commands::Harness {
+                sub: HarnessSub::Wakes { limit },
+            } => assert_eq!(limit, 15),
+            _ => panic!("expected HarnessSub::Wakes"),
+        }
+    }
+
+    #[test]
+    fn group_join_commands_parse_wait_and_require_wait_for_timeout() -> anyhow::Result<()> {
+        for argv in [
+            &["x0x", "group", "join", "x0x://invite/tok", "--wait"][..],
+            &[
+                "x0x",
+                "group",
+                "join",
+                "x0x://invite/tok",
+                "--wait",
+                "--timeout",
+                "15",
+            ][..],
+            &[
+                "x0x",
+                "group",
+                "open-join",
+                "g1",
+                "--wait",
+                "--timeout",
+                "20",
+            ][..],
+            &[
+                "x0x",
+                "group",
+                "join-status",
+                "g1",
+                "--wait",
+                "--timeout",
+                "25",
+            ][..],
+            &[
+                "x0x",
+                "group",
+                "request-access",
+                "g1",
+                "--wait",
+                "--timeout",
+                "30",
+            ][..],
+        ] {
+            Cli::try_parse_from(argv)
+                .map_err(|e| anyhow::anyhow!("expected {argv:?} to parse: {e}"))?;
+        }
+
+        for invalid in [
+            &[
+                "x0x",
+                "group",
+                "join",
+                "x0x://invite/tok",
+                "--timeout",
+                "15",
+            ][..],
+            &["x0x", "group", "open-join", "g1", "--timeout", "15"][..],
+            &["x0x", "group", "join-status", "g1", "--timeout", "15"][..],
+            &["x0x", "group", "request-access", "g1", "--timeout", "15"][..],
+        ] {
+            assert!(
+                Cli::try_parse_from(invalid).is_err(),
+                "expected {invalid:?} without --wait to be rejected"
+            );
+        }
+        Ok(())
     }
 
     #[test]

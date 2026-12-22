@@ -2743,8 +2743,6 @@ async fn end_to_end_real_daemon_rider_events_pushes_to_mcp_and_unblocks_inbox_wa
         false,
         false,
         50,
-        "plain",
-        None,
         crate::cli::OutputFormat::Text,
         &mut immediate_out,
     )
@@ -2777,8 +2775,6 @@ async fn end_to_end_real_daemon_rider_events_pushes_to_mcp_and_unblocks_inbox_wa
         false,
         false,
         50,
-        "plain",
-        None,
         crate::cli::OutputFormat::Text,
         &mut waited_out,
     )
@@ -3044,8 +3040,6 @@ async fn real_daemon_inbox_wait_limit_one_handles_self_echo_in_normal_and_peek_m
         true,
         false,
         1,
-        "plain",
-        None,
         crate::cli::OutputFormat::Text,
         &mut peek_out,
     )
@@ -3071,8 +3065,6 @@ async fn real_daemon_inbox_wait_limit_one_handles_self_echo_in_normal_and_peek_m
         false,
         false,
         1,
-        "plain",
-        None,
         crate::cli::OutputFormat::Text,
         &mut normal_out,
     )

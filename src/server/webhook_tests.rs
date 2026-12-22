@@ -499,7 +499,10 @@ fn hermetic_daemon_config(
         "network_id": plane
     }))
     .expect("daemon config");
-    cfg.notify = NotifyConfig { webhook: webhooks };
+    cfg.notify = NotifyConfig {
+        webhook: webhooks,
+        ..NotifyConfig::default()
+    };
     cfg
 }
 
@@ -1559,6 +1562,19 @@ fn dm_webhook_item_includes_ids_when_present_and_keeps_dedupe_key() {
     let v_with = serde_json::to_value(&with_ids.item).expect("serialize");
     assert_eq!(v_with["request_id"], req_id);
     assert_eq!(v_with["msg_id"], msg_id);
+}
+
+#[test]
+fn notify_config_wake_notifications_defaults_true_and_parses_opt_out_cleanly() {
+    let (default_cfg, default_findings) = crate::server::config::analyze("").expect("empty toml");
+    assert!(default_cfg.notify.wake_notifications);
+    assert!(default_findings.is_clean());
+
+    let (opt_out_cfg, opt_out_findings) =
+        crate::server::config::analyze("[notify]\nwake_notifications = false\n")
+            .expect("notify wake_notifications toml");
+    assert!(!opt_out_cfg.notify.wake_notifications);
+    assert!(opt_out_findings.is_clean());
 }
 
 #[tokio::test]

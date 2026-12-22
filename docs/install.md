@@ -276,7 +276,7 @@ x0x --name alice purge
 ```
 
 `x0x purge` without `--name` stops the default daemon and every named instance,
-removes autostart and harness hooks, deletes **all** instances' keys and data,
+removes autostart and any harness hooks from older versions, deletes **all** instances' keys and data,
 and removes the `x0x` and `x0xd` binaries.
 
 ## Next step
@@ -285,7 +285,7 @@ Inbound DMs deliver immediately only from same-owner agents, `Trusted` contacts,
 
 After installation, run:
 
-- `x0x setup` to connect the AI agent CLIs on this computer (owner key, enrolment, hooks and a test message, plus opt-in `--integrate` / `--remove-integrations` for tool skills and MCP; see the [README](../README.md#connect-the-ai-agents-on-this-computer))
+- `x0x setup` to connect the AI agent CLIs on this computer (owner key, enrolment and a test message, plus opt-in `--integrate` / `--remove-integrations` for tool skills and MCP; see the [README](../README.md#connect-the-ai-agents-on-this-computer))
 - [verify.md](verify.md) for step-by-step validation
 - [api.md](api.md) for the quick endpoint map
 - [api-reference.md](api-reference.md) for the full REST and WebSocket reference

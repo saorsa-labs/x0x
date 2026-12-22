@@ -3524,7 +3524,8 @@ fn gui_push_events_replace_setinterval_polling() {
   ctx.api=origApiSub;
 
   // 30. Every event type the daemon broadcasts schedules a refresh in some view.
-  const NOT_REFRESHES=new Set(['message','gui.show','live','resync']);
+  // No GUI view shows harness inboxes, so harness_unread_manual_wake refreshes nothing.
+  const NOT_REFRESHES=new Set(['message','gui.show','live','resync','harness_unread_manual_wake']);
   const VIEWS=[['home',''],['network',''],['people',''],['dm',''],['discover',''],['presence',''],['space','board'],['space','files']];
   const unhandled=DAEMON_EVENTS.filter(type=>{
     if(NOT_REFRESHES.has(type)||type.startsWith('call.'))return false;

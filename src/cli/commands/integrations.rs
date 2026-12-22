@@ -84,6 +84,12 @@ Use `x0x` to discover peers and exchange messages. Before `x0x harness enrol <la
 - Direct daemon DM (never wakes): `x0x direct send <agent_id> <message>`
 - Same-owner rider DM: `x0x direct send --to-rider <sub_agent_id> <daemon_agent_id> <message>` (`--to-rider` works for same-owner agents only)
 
+### Receiving
+
+- Do not poll the inbox. `x0xd` starts an enrolled agent in the background when no session acks a message (unless it was enrolled with `--no-auto-wake`).
+- Live session: keep `x0x harness events --as <label>` open; it streams each message as it arrives.
+- `x0x harness inbox --as <label> --peek` reads the inbox once, on demand.
+
 ### `x0x harness inbox --as <label>` Output Format
 
 Same-owner unread messages print:

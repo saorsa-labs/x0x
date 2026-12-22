@@ -27,7 +27,8 @@ use crate::{Agent, KvStoreHandle, TaskListHandle};
 // they are imported here and claimed by their own submodules later.
 use super::auth::SessionStore;
 use super::routes::named_groups::{
-    RequesterOfferObligation, SelfLeaveFence, StartupCatchupObligation, TreeKemPageBookkeeping,
+    RequesterOfferObligation, SelfLeaveFence, StartupCatchupObligation, TrackedJoinStatus,
+    TreeKemPageBookkeeping,
 };
 use super::routes::public_group_bootstrap_outbox::PublicGroupBootstrapObligation;
 use super::routes::{
@@ -2121,6 +2122,8 @@ pub(super) struct AppState {
     pub(super) health_snapshot: Arc<super::routes::status::HealthSnapshot>,
     pub(super) broadcast_tx: broadcast::Sender<SseEvent>,
     pub(super) presence_sse_tx: broadcast::Sender<super::push_bridges::PresenceSseFrame>,
+    pub(super) secure_group_listener_notify: Arc<tokio::sync::Notify>,
+    pub(super) join_status_tracker: StdMutex<HashMap<String, TrackedJoinStatus>>,
     /// ADR-0073 call lifecycle registry (slice 1: signalling only).
     pub(super) calls: tokio::sync::Mutex<x0x::calls::CallRegistry>,
     /// Active file transfers.

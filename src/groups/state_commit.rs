@@ -19,8 +19,9 @@
 //!
 //! Apply-side validation ([`validate_apply`]) enforces:
 //!
-//! 1. **Monotonic revision** — a new event must have `revision == current + 1`
-//!    (or `> current` for idempotent replays we silently skip).
+//! 1. **Exact successor revision** — a new event must have
+//!    `revision == current + 1`. A used revision is refused as stale; a
+//!    revision further ahead is refused as an invariant violation.
 //! 2. **Prev-hash chain** — `prev_state_hash` must equal the current
 //!    `state_hash` of the local `GroupInfo`.
 //! 3. **Authority** — the signer's role at the local view must permit the
@@ -1058,6 +1059,16 @@ fn validate_apply_with_terminal_mode(
         });
     }
 
+    // Checked after the previous hash: an honest commit from further ahead
+    // must stay a `PrevHashMismatch`, which gap adoption and fork evidence
+    // key on. A jump that names our own head as its parent is malformed.
+    if ctx.current_revision.checked_add(1) != Some(commit.revision) {
+        return Err(ApplyError::Invariant(format!(
+            "revision {} is not the successor of {}",
+            commit.revision, ctx.current_revision
+        )));
+    }
+
     if ctx.current_withdrawn && !commit.withdrawn {
         return Err(ApplyError::Withdrawn);
     }
@@ -1246,7 +1257,7 @@ pub fn validate_alternate_chain(
             chain_withdrawn = true;
         }
         let commit_link = &link.commit;
-        if commit_link.revision != previous_revision + 1 {
+        if previous_revision.checked_add(1) != Some(commit_link.revision) {
             return Err("chain is not consecutive from the stub revision");
         }
         if commit_link.prev_state_hash.as_deref() != Some(previous_hash.as_str()) {
@@ -1292,7 +1303,7 @@ pub fn validate_alternate_chain(
         previous_revision = commit_link.revision;
     }
 
-    if terminal.revision != previous_revision + 1
+    if previous_revision.checked_add(1) != Some(terminal.revision)
         || terminal.prev_state_hash.as_deref() != Some(previous_hash.as_str())
     {
         return Err("terminal commit does not chain from the reconstructed head");
@@ -1860,6 +1871,111 @@ mod tests {
         let err = validate_apply(&ctx, &commit, ActionKind::AdminOrHigher).unwrap_err();
         assert!(matches!(err, ApplyError::StaleRevision { got: 1, have: 1 }));
         let _ = owner_hex;
+    }
+
+    fn apply_at(current: u64, revision: u64, prev: &str) -> Result<(), ApplyError> {
+        let kp = AgentKeypair::generate().unwrap();
+        let signer_hex = hex::encode(kp.agent_id().as_bytes());
+        let members = BTreeMap::from([(signer_hex.clone(), make_owner(&signer_hex))]);
+        let commit = GroupStateCommit::sign(
+            "g1".into(),
+            revision,
+            Some(prev.into()),
+            "r".into(),
+            "p".into(),
+            "m".into(),
+            None,
+            false,
+            0,
+            &kp,
+        )
+        .unwrap();
+        let ctx = ApplyContext {
+            current_state_hash: "head",
+            current_revision: current,
+            current_withdrawn: false,
+            members_v2: &members,
+            join_seat_marker_agents: BTreeSet::new(),
+            group_id: "g1",
+        };
+        validate_apply(&ctx, &commit, ActionKind::AdminOrHigher)
+    }
+
+    #[test]
+    fn validate_apply_accepts_only_the_exact_successor() {
+        assert_eq!(apply_at(4, 5, "head"), Ok(()));
+        assert_eq!(apply_at(u64::MAX - 1, u64::MAX, "head"), Ok(()));
+        for jump in [6, 7, u64::MAX] {
+            assert!(
+                matches!(apply_at(4, jump, "head"), Err(ApplyError::Invariant(_))),
+                "jump to {jump}"
+            );
+        }
+        for used in [0, 3, 4] {
+            assert_eq!(
+                apply_at(4, used, "head"),
+                Err(ApplyError::StaleRevision { got: used, have: 4 })
+            );
+        }
+    }
+
+    #[test]
+    fn validate_apply_at_max_revision_refuses_without_overflow() {
+        for revision in [0, 1, u64::MAX] {
+            assert_eq!(
+                apply_at(u64::MAX, revision, "head"),
+                Err(ApplyError::StaleRevision {
+                    got: revision,
+                    have: u64::MAX
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn validate_apply_keeps_prev_hash_mismatch_for_a_gapped_commit() {
+        assert!(matches!(
+            apply_at(4, 7, "later-head"),
+            Err(ApplyError::PrevHashMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn validate_apply_rejects_non_member_request_revision_jump() {
+        let owner = "aa".repeat(32);
+        let members = BTreeMap::from([(owner.clone(), make_owner(&owner))]);
+        let outsider = AgentKeypair::generate().unwrap();
+        let ctx = ApplyContext {
+            current_state_hash: "head",
+            current_revision: 4,
+            current_withdrawn: false,
+            members_v2: &members,
+            join_seat_marker_agents: BTreeSet::new(),
+            group_id: "g1",
+        };
+        let request = |revision| {
+            GroupStateCommit::sign(
+                "g1".into(),
+                revision,
+                Some("head".into()),
+                "r".into(),
+                "p".into(),
+                "m".into(),
+                None,
+                false,
+                0,
+                &outsider,
+            )
+            .unwrap()
+        };
+        assert!(matches!(
+            validate_apply(&ctx, &request(u64::MAX), ActionKind::NonMemberRequest),
+            Err(ApplyError::Invariant(_))
+        ));
+        assert_eq!(
+            validate_apply(&ctx, &request(5), ActionKind::NonMemberRequest),
+            Ok(())
+        );
     }
 
     #[test]
@@ -2746,6 +2862,34 @@ mod tests {
         assert_eq!(
             err,
             "terminal committer is not an active admin in the reconstructed predecessor roster"
+        );
+    }
+
+    #[test]
+    fn alternate_walk_at_max_revision_does_not_wrap() {
+        let mut f = walk_fixture();
+        f.with_real_ids();
+        let base_hash = f.base_state_hash.clone();
+
+        let wrapped = f.link(&f.a, 0, &base_hash, f.base.clone());
+        let err = validate_alternate_chain(
+            &f.base(u64::MAX, &base_hash),
+            std::slice::from_ref(&wrapped),
+            &f.terminal(&f.a, 1, &wrapped.commit.state_hash),
+        )
+        .expect_err("no link can follow the last revision");
+        assert_eq!(err, "chain is not consecutive from the stub revision");
+
+        let last = f.link(&f.a, u64::MAX, &base_hash, f.base.clone());
+        let err = validate_alternate_chain(
+            &f.base(u64::MAX - 1, &base_hash),
+            std::slice::from_ref(&last),
+            &f.terminal(&f.a, 0, &last.commit.state_hash),
+        )
+        .expect_err("no terminal can follow the last revision");
+        assert_eq!(
+            err,
+            "terminal commit does not chain from the reconstructed head"
         );
     }
 

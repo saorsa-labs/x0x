@@ -1832,6 +1832,8 @@ async fn serve_with_options_inner(
         },
         broadcast_tx,
         presence_sse_tx,
+        secure_group_listener_notify: Arc::new(tokio::sync::Notify::new()),
+        join_status_tracker: StdMutex::new(HashMap::new()),
         calls: routes::calls::new_registry(),
         file_transfers: FileTransferTable::new(),
         file_requests: FileRequestQueue::new(),
@@ -1894,7 +1896,8 @@ async fn serve_with_options_inner(
             harness_supervisor::HarnessRegistry::load(
                 config.data_dir.join(harness_supervisor::HARNESSES_FILE),
             )
-            .await,
+            .await
+            .with_wake_notifications(config.notify.wake_notifications),
         )),
         cert_journal_lock: tokio::sync::Mutex::new(()),
         exec_service: Arc::clone(&exec_service),
@@ -1977,6 +1980,7 @@ async fn serve_with_options_inner(
     // or seal a commit. A recorded attestation conflict then bounds the
     // first commit after a restart.
     boxed_future(|| routes::named_groups::restore_group_recovery_containment(&state)).await;
+    routes::named_groups::lifecycle_events::seed_join_status_tracker(&state).await;
 
     // Startup recovery (engineer ruling 23 Oct 2026): a receipt-less
     // upgrade-flush.json or an upgrade-flush-rollback.json whose owning
@@ -4454,6 +4458,14 @@ async fn serve_with_options_inner(
     bg_tasks.push((
         "harness_supervisor",
         harness_supervisor::spawn_harness_supervisor(
+            Arc::clone(&state),
+            Arc::clone(&state.harness_registry),
+        ),
+    ));
+
+    bg_tasks.push((
+        "dm_request_notifier",
+        harness_supervisor::spawn_dm_request_notifier(
             Arc::clone(&state),
             Arc::clone(&state.harness_registry),
         ),

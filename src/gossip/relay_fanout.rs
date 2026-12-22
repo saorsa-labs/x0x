@@ -1,6 +1,6 @@
 use saorsa_gossip_pubsub::{TopicValidator, ValidationAction};
 use saorsa_gossip_types::TopicId;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -20,6 +20,12 @@ pub const MAX_BUDGET_BYTES_PER_SEC: u64 = 128 * 1024 * 1024;
 pub(crate) const RELAY_TOPIC_IDLE_SECS: u64 = 3600;
 
 pub(crate) const RELAY_TOPIC_EVICT_POLL_SECS: u64 = 600;
+
+/// Topics are registered before the frame's signature is verified, so any peer
+/// can name new ones. Past this many entries a new topic replaces the
+/// longest-idle one that is neither subscribed nor base. A new topic is never
+/// refused: without a composite, saorsa-gossip forwards it unbudgeted.
+pub(crate) const RELAY_TOPIC_CAP: usize = 16_384;
 
 fn unix_now_secs() -> u64 {
     SystemTime::now()
@@ -123,11 +129,133 @@ impl ByteTokenBucket {
     }
 }
 
+/// Position in [`RegisteredTopics::idle_order`]: last use in unix seconds, then
+/// insertion order.
+type IdleKey = (u64, u64);
+
+struct RegisteredTopic {
+    last_use: AtomicU64,
+    /// `None` while the topic is held out of `idle_order`.
+    idle_key: Option<IdleKey>,
+}
+
+/// The registered topics with an index from longest to most recently idle.
+///
+/// A use only stores `last_use`, because it runs under the read lock, so an
+/// index key can lag. `pop_longest_idle` re-files a lagging entry under its
+/// real last use before it considers it. Each re-file is paid for by an
+/// earlier use, so the amortised cost per frame is O(log n).
+#[derive(Default)]
+struct RegisteredTopics {
+    topics: HashMap<TopicId, RegisteredTopic>,
+    idle_order: BTreeMap<IdleKey, TopicId>,
+    next_seq: u64,
+}
+
+impl RegisteredTopics {
+    fn next_key(&mut self, last_use: u64) -> IdleKey {
+        let key = (last_use, self.next_seq);
+        self.next_seq = self.next_seq.wrapping_add(1);
+        key
+    }
+
+    fn touch(&self, topic: &TopicId, now_secs: u64) -> bool {
+        self.topics.get(topic).is_some_and(|entry| {
+            entry.last_use.store(now_secs, Ordering::Relaxed);
+            true
+        })
+    }
+
+    fn insert(&mut self, topic: TopicId, last_use: u64) {
+        let key = self.next_key(last_use);
+        self.idle_order.insert(key, topic);
+        let replaced = self.topics.insert(
+            topic,
+            RegisteredTopic {
+                last_use: AtomicU64::new(last_use),
+                idle_key: Some(key),
+            },
+        );
+        if let Some(old_key) = replaced.and_then(|entry| entry.idle_key) {
+            self.idle_order.remove(&old_key);
+        }
+    }
+
+    /// Remove and return the longest-idle unprotected topic.
+    ///
+    /// Protected topics that come up are held out of the index, so later calls
+    /// do not walk over them again. One that loses its protection can be
+    /// evicted only after the next `remove_idle` puts it back.
+    fn pop_longest_idle(&mut self, is_protected: impl Fn(&TopicId) -> bool) -> Option<TopicId> {
+        while let Some((key, topic)) = self.idle_order.pop_first() {
+            let Some(last_use) = self
+                .topics
+                .get(&topic)
+                .map(|entry| entry.last_use.load(Ordering::Relaxed))
+            else {
+                continue;
+            };
+            let new_key = if is_protected(&topic) {
+                None
+            } else if last_use != key.0 {
+                let key = self.next_key(last_use);
+                self.idle_order.insert(key, topic);
+                Some(key)
+            } else {
+                self.topics.remove(&topic);
+                return Some(topic);
+            };
+            if let Some(entry) = self.topics.get_mut(&topic) {
+                entry.idle_key = new_key;
+            }
+        }
+        None
+    }
+
+    /// Remove every unprotected topic idle for `idle_secs`, and put held-out
+    /// topics that are no longer protected back in the index.
+    fn remove_idle(
+        &mut self,
+        now_secs: u64,
+        idle_secs: u64,
+        is_protected: impl Fn(&TopicId) -> bool,
+    ) -> Vec<TopicId> {
+        let mut removed = Vec::new();
+        let mut released = Vec::new();
+        let idle_order = &mut self.idle_order;
+        self.topics.retain(|topic, entry| {
+            if is_protected(topic) {
+                return true;
+            }
+            let last_use = entry.last_use.load(Ordering::Relaxed);
+            if now_secs.saturating_sub(last_use) < idle_secs {
+                if entry.idle_key.is_none() {
+                    released.push((*topic, last_use));
+                }
+                return true;
+            }
+            if let Some(key) = entry.idle_key {
+                idle_order.remove(&key);
+            }
+            removed.push(*topic);
+            false
+        });
+        for (topic, last_use) in released {
+            let key = self.next_key(last_use);
+            self.idle_order.insert(key, topic);
+            if let Some(entry) = self.topics.get_mut(&topic) {
+                entry.idle_key = Some(key);
+            }
+        }
+        removed
+    }
+}
+
 pub(crate) struct RelayFanout {
     base: RwLock<HashMap<TopicId, TopicValidator>>,
     /// sg keeps validators in a separate map from topic state, so they
     /// survive sg `unsubscribe`.
-    registered: RwLock<HashMap<TopicId, AtomicU64>>,
+    registered: RwLock<RegisteredTopics>,
     buckets: RwLock<HashMap<TopicId, TokenBucket>>,
     byte_buckets: RwLock<HashMap<TopicId, ByteTokenBucket>>,
     budget: RwLock<u64>,
@@ -210,7 +338,7 @@ impl RelayFanout {
     ) -> Arc<Self> {
         Arc::new(Self {
             base: RwLock::new(HashMap::new()),
-            registered: RwLock::new(HashMap::new()),
+            registered: RwLock::new(RegisteredTopics::default()),
             buckets: RwLock::new(HashMap::new()),
             byte_buckets: RwLock::new(HashMap::new()),
             budget: RwLock::new(super::config::default_relay_fanout_budget()),
@@ -278,35 +406,91 @@ impl RelayFanout {
 
     /// The registry install runs under the `registered` write lock, so map
     /// membership and the validator's presence on the registry cannot disagree.
+    ///
+    /// The composite is installed for every new topic, also at
+    /// [`RELAY_TOPIC_CAP`]. When `pop_longest_idle` finds no topic to evict,
+    /// the map grows past the cap instead.
     pub(crate) fn ensure_registered<R: ValidatorRegistry + ?Sized>(
         self: &Arc<Self>,
         registry: &R,
         topic: TopicId,
     ) {
+        self.ensure_registered_with_cap(registry, topic, RELAY_TOPIC_CAP);
+    }
+
+    fn ensure_registered_with_cap<R: ValidatorRegistry + ?Sized>(
+        self: &Arc<Self>,
+        registry: &R,
+        topic: TopicId,
+        cap: usize,
+    ) {
         if self.note_topic_use(&topic) {
             return;
         }
         let mut registered = write_unpoisoned(&self.registered);
-        if registered.contains_key(&topic) {
-            if let Some(last_use) = registered.get(&topic) {
-                last_use.store(unix_now_secs(), Ordering::Relaxed);
-            }
+        let now_secs = unix_now_secs();
+        if registered.touch(&topic, now_secs) {
             return;
         }
+        let evicted = self.evict_to_below_cap(&mut registered, cap, registry);
         let fanout = Arc::clone(self);
         let validator: TopicValidator =
             Arc::new(move |topic, payload| fanout.verdict(topic, payload));
         registry.install_topic_validator(topic, validator);
-        registered.insert(topic, AtomicU64::new(unix_now_secs()));
+        registered.insert(topic, now_secs);
+        drop(registered);
+        self.drop_buckets(&evicted);
+    }
+
+    /// Takes the contents of the `registered` write guard, so the registry
+    /// clear cannot interleave with a concurrent install.
+    fn evict_to_below_cap<R: ValidatorRegistry + ?Sized>(
+        &self,
+        registered: &mut RegisteredTopics,
+        cap: usize,
+        registry: &R,
+    ) -> Vec<TopicId> {
+        let mut evicted = Vec::new();
+        if registered.topics.len() < cap {
+            return evicted;
+        }
+        {
+            let subscribed = read_unpoisoned(&self.subscribed_topic_ids);
+            let base = read_unpoisoned(&self.base);
+            while registered.topics.len() >= cap {
+                let Some(victim) = registered.pop_longest_idle(|topic| {
+                    subscribed.contains(topic) || base.contains_key(topic)
+                }) else {
+                    break;
+                };
+                evicted.push(victim);
+            }
+        }
+        // The guards above are released first: saorsa-gossip runs `verdict`,
+        // which reads both, while it holds its own validator lock.
+        for topic in &evicted {
+            registry.clear_topic_validator(*topic);
+        }
+        evicted
     }
 
     fn note_topic_use(&self, topic: &TopicId) -> bool {
-        read_unpoisoned(&self.registered)
-            .get(topic)
-            .is_some_and(|last_use| {
-                last_use.store(unix_now_secs(), Ordering::Relaxed);
-                true
-            })
+        read_unpoisoned(&self.registered).touch(topic, unix_now_secs())
+    }
+
+    fn drop_buckets(&self, topics: &[TopicId]) {
+        if topics.is_empty() {
+            return;
+        }
+        let mut buckets = write_unpoisoned(&self.buckets);
+        for topic in topics {
+            buckets.remove(topic);
+        }
+        drop(buckets);
+        let mut byte_buckets = write_unpoisoned(&self.byte_buckets);
+        for topic in topics {
+            byte_buckets.remove(topic);
+        }
     }
 
     fn evict_idle<R: ValidatorRegistry + ?Sized>(
@@ -316,36 +500,20 @@ impl RelayFanout {
         registry: &R,
     ) -> Vec<TopicId> {
         let mut registered = write_unpoisoned(&self.registered);
-        let subscribed = read_unpoisoned(&self.subscribed_topic_ids);
-        let base = read_unpoisoned(&self.base);
-        let mut evicted = Vec::new();
-        registered.retain(|topic, last_use| {
-            let idle = now_secs.saturating_sub(last_use.load(Ordering::Relaxed));
-            let keep = idle < idle_secs || subscribed.contains(topic) || base.contains_key(topic);
-            if !keep {
-                evicted.push(*topic);
-            }
-            keep
-        });
-        drop(base);
-        drop(subscribed);
+        let evicted = {
+            let subscribed = read_unpoisoned(&self.subscribed_topic_ids);
+            let base = read_unpoisoned(&self.base);
+            registered.remove_idle(now_secs, idle_secs, |topic| {
+                subscribed.contains(topic) || base.contains_key(topic)
+            })
+        };
         // Still under the `registered` write lock: the registry clear must not
         // interleave with a concurrent install.
         for topic in &evicted {
             registry.clear_topic_validator(*topic);
         }
         drop(registered);
-        if !evicted.is_empty() {
-            let mut buckets = write_unpoisoned(&self.buckets);
-            for topic in &evicted {
-                buckets.remove(topic);
-            }
-            drop(buckets);
-            let mut byte_buckets = write_unpoisoned(&self.byte_buckets);
-            for topic in &evicted {
-                byte_buckets.remove(topic);
-            }
-        }
+        self.drop_buckets(&evicted);
         evicted
     }
 
@@ -364,7 +532,7 @@ impl RelayFanout {
     }
 
     pub(crate) fn registered_topics(&self) -> usize {
-        read_unpoisoned(&self.registered).len()
+        read_unpoisoned(&self.registered).topics.len()
     }
 
     pub(crate) fn forward_msgs(&self) -> u64 {
@@ -724,7 +892,7 @@ mod tests {
                 (idle_sub, stale),
                 (idle_base, stale),
             ] {
-                registered.insert(topic, AtomicU64::new(stamp));
+                registered.insert(topic, stamp);
             }
         }
         write_unpoisoned(&subscribed).insert(idle_sub);
@@ -772,7 +940,7 @@ mod tests {
                 let mut bytes = [0u8; 32];
                 bytes[..4].copy_from_slice(&i.to_be_bytes());
                 let topic = TopicId::new(bytes);
-                registered.insert(topic, AtomicU64::new(stale));
+                registered.insert(topic, stale);
                 buckets.insert(topic, TokenBucket::full());
             }
         }
@@ -796,7 +964,7 @@ mod tests {
     fn inbound_sight_refreshes_last_use_against_eviction() {
         let fanout = RelayFanout::new(subscriber_set());
         let topic = TopicId::new([15; 32]);
-        write_unpoisoned(&fanout.registered).insert(topic, AtomicU64::new(0));
+        write_unpoisoned(&fanout.registered).insert(topic, 0);
 
         fanout.note_topic_use(&topic);
 
@@ -818,8 +986,7 @@ mod tests {
         fanout.ensure_registered(&registry, topic);
         assert_eq!(fanout.registered_topics(), 1);
 
-        write_unpoisoned(&fanout.registered)
-            .insert(topic, AtomicU64::new(now - 2 * RELAY_TOPIC_IDLE_SECS));
+        write_unpoisoned(&fanout.registered).insert(topic, now - 2 * RELAY_TOPIC_IDLE_SECS);
         let evicted = fanout.evict_idle(now, RELAY_TOPIC_IDLE_SECS, &registry);
         assert_eq!(evicted, vec![topic]);
         assert_eq!(fanout.registered_topics(), 0);
@@ -833,6 +1000,216 @@ mod tests {
             vec![("install", topic), ("clear", topic), ("install", topic)],
             "exactly one coherent install/clear/install lifecycle"
         );
+    }
+
+    /// Holds the validators as saorsa-gossip does, so a test can see which
+    /// topics would run a composite.
+    struct ValidatorMapRegistry {
+        fanout: Arc<RelayFanout>,
+        validators: Mutex<HashMap<TopicId, TopicValidator>>,
+        cleared: Mutex<Vec<TopicId>>,
+    }
+
+    impl ValidatorMapRegistry {
+        fn new(fanout: &Arc<RelayFanout>) -> Self {
+            Self {
+                fanout: Arc::clone(fanout),
+                validators: Mutex::new(HashMap::new()),
+                cleared: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn action(&self, topic: &TopicId, payload: &[u8]) -> Option<ValidationAction> {
+            let validator = self.validators.lock().unwrap().get(topic).cloned()?;
+            Some(validator(topic, payload))
+        }
+
+        fn has(&self, topic: &TopicId) -> bool {
+            self.validators.lock().unwrap().contains_key(topic)
+        }
+
+        fn take_cleared(&self) -> Vec<TopicId> {
+            std::mem::take(&mut *self.cleared.lock().unwrap())
+        }
+    }
+
+    impl ValidatorRegistry for ValidatorMapRegistry {
+        fn install_topic_validator(&self, topic: TopicId, validator: TopicValidator) {
+            assert!(self.fanout.registered_write_locked_for_test());
+            self.validators.lock().unwrap().insert(topic, validator);
+        }
+
+        fn clear_topic_validator(&self, topic: TopicId) {
+            assert!(self.fanout.registered_write_locked_for_test());
+            self.validators.lock().unwrap().remove(&topic);
+            self.cleared.lock().unwrap().push(topic);
+        }
+    }
+
+    fn numbered_topic(i: usize) -> TopicId {
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        TopicId::new(bytes)
+    }
+
+    fn assert_index_consistent(fanout: &RelayFanout) {
+        let registered = read_unpoisoned(&fanout.registered);
+        let indexed = registered
+            .topics
+            .iter()
+            .filter_map(|(topic, entry)| entry.idle_key.map(|key| (key, *topic)))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(registered.idle_order, indexed);
+    }
+
+    #[test]
+    fn cap_holds_under_a_topic_flood_and_every_new_topic_gets_a_composite() {
+        let fanout = RelayFanout::new(subscriber_set());
+        let registry = ValidatorMapRegistry::new(&fanout);
+        let flood = RELAY_TOPIC_CAP + 500;
+        for i in 0..flood {
+            let topic = numbered_topic(i);
+            fanout.ensure_registered(&registry, topic);
+            assert!(fanout.registered_topics() <= RELAY_TOPIC_CAP);
+            assert_eq!(
+                registry.action(&topic, b"payload"),
+                Some(ValidationAction::LazyForward),
+                "a new topic must never be left on the fail-open default"
+            );
+        }
+        assert_eq!(fanout.registered_topics(), RELAY_TOPIC_CAP);
+        assert_eq!(registry.validators.lock().unwrap().len(), RELAY_TOPIC_CAP);
+        let cleared = registry.take_cleared();
+        assert_eq!(cleared.len(), 500);
+        assert!(cleared.iter().all(|topic| !registry.has(topic)));
+        assert_index_consistent(&fanout);
+    }
+
+    #[test]
+    fn cap_evicts_the_longest_idle_topic_and_its_buckets() {
+        let fanout = RelayFanout::new(subscriber_set());
+        let registry = ValidatorMapRegistry::new(&fanout);
+        let now = unix_now_secs();
+        let [refreshed, oldest, newer, incoming] = [1, 2, 3, 4].map(numbered_topic);
+        for (topic, idle) in [(newer, 100), (refreshed, 300), (oldest, 200)] {
+            fanout.ensure_registered(&registry, topic);
+            write_unpoisoned(&fanout.registered).insert(topic, now - idle);
+            write_unpoisoned(&fanout.buckets).insert(topic, TokenBucket::full());
+            write_unpoisoned(&fanout.byte_buckets).insert(topic, ByteTokenBucket::full());
+        }
+        assert!(fanout.note_topic_use(&refreshed));
+
+        fanout.ensure_registered_with_cap(&registry, incoming, 3);
+
+        assert_eq!(registry.take_cleared(), vec![oldest]);
+        assert_eq!(fanout.registered_topics(), 3);
+        assert!(!registry.has(&oldest));
+        for topic in [refreshed, newer, incoming] {
+            assert!(registry.has(&topic));
+        }
+        let buckets = read_unpoisoned(&fanout.buckets);
+        let byte_buckets = read_unpoisoned(&fanout.byte_buckets);
+        assert!(!buckets.contains_key(&oldest) && !byte_buckets.contains_key(&oldest));
+        assert!(buckets.contains_key(&newer) && byte_buckets.contains_key(&newer));
+        assert_index_consistent(&fanout);
+    }
+
+    #[test]
+    fn cap_never_evicts_subscribed_or_base_topics() {
+        let subscribed = subscriber_set();
+        let fanout = RelayFanout::new(Arc::clone(&subscribed));
+        let registry = ValidatorMapRegistry::new(&fanout);
+        let stale = unix_now_secs() - 2 * RELAY_TOPIC_IDLE_SECS;
+        let [own, base] = [1, 2].map(numbered_topic);
+        write_unpoisoned(&subscribed).insert(own);
+        fanout.register_base(base, Arc::new(|_, _| ValidationAction::ForwardAndDeliver));
+        for topic in [own, base] {
+            fanout.ensure_registered(&registry, topic);
+            write_unpoisoned(&fanout.registered).insert(topic, stale);
+        }
+        for i in 100..200 {
+            fanout.ensure_registered_with_cap(&registry, numbered_topic(i), 4);
+            assert!(fanout.registered_topics() <= 4);
+        }
+        assert!(registry.has(&own) && registry.has(&base));
+        let cleared = registry.take_cleared();
+        assert!(!cleared.contains(&own) && !cleared.contains(&base));
+        assert_index_consistent(&fanout);
+    }
+
+    #[test]
+    fn own_subscription_at_the_cap_is_registered_with_its_composite() {
+        let subscribed = subscriber_set();
+        let fanout = RelayFanout::new(Arc::clone(&subscribed));
+        let registry = ValidatorMapRegistry::new(&fanout);
+        for i in 0..4 {
+            fanout.ensure_registered_with_cap(&registry, numbered_topic(i), 4);
+        }
+        let own = numbered_topic(50);
+        write_unpoisoned(&subscribed).insert(own);
+        fanout.ensure_registered_with_cap(&registry, own, 4);
+        assert_eq!(fanout.registered_topics(), 4);
+        assert_eq!(
+            registry.action(&own, b"payload"),
+            Some(ValidationAction::ForwardAndDeliver)
+        );
+        assert_eq!(
+            registry.action(&own, b"\0\x01tdata"),
+            Some(ValidationAction::Drop),
+            "the composite's unsigned-inner drop applies"
+        );
+    }
+
+    #[test]
+    fn without_an_eligible_victim_the_map_grows_and_later_shrinks_to_the_cap() {
+        let subscribed = subscriber_set();
+        let fanout = RelayFanout::new(Arc::clone(&subscribed));
+        let registry = ValidatorMapRegistry::new(&fanout);
+        let own = [0, 1, 2, 3, 4].map(numbered_topic);
+        write_unpoisoned(&subscribed).extend(own);
+        for topic in own {
+            fanout.ensure_registered_with_cap(&registry, topic, 3);
+            assert!(registry.has(&topic));
+        }
+        assert_eq!(fanout.registered_topics(), own.len());
+
+        for i in 100..110 {
+            let relay = numbered_topic(i);
+            fanout.ensure_registered_with_cap(&registry, relay, 3);
+            assert!(registry.has(&relay));
+            assert_eq!(
+                fanout.registered_topics(),
+                own.len() + 1,
+                "one relay topic replaces the last"
+            );
+        }
+        assert!(own.iter().all(|topic| registry.has(topic)));
+
+        write_unpoisoned(&subscribed).clear();
+        assert!(fanout
+            .evict_idle(unix_now_secs(), RELAY_TOPIC_IDLE_SECS, &registry)
+            .is_empty());
+        assert_index_consistent(&fanout);
+        fanout.ensure_registered_with_cap(&registry, numbered_topic(200), 3);
+        assert_eq!(fanout.registered_topics(), 3);
+        assert_index_consistent(&fanout);
+    }
+
+    #[test]
+    fn idle_sweep_keeps_the_index_consistent() {
+        let fanout = RelayFanout::new(subscriber_set());
+        let registry = ValidatorMapRegistry::new(&fanout);
+        let now = unix_now_secs();
+        let [idle, live] = [1, 2].map(numbered_topic);
+        fanout.ensure_registered(&registry, live);
+        fanout.ensure_registered(&registry, idle);
+        write_unpoisoned(&fanout.registered).insert(idle, now - 2 * RELAY_TOPIC_IDLE_SECS);
+        assert_eq!(
+            fanout.evict_idle(now, RELAY_TOPIC_IDLE_SECS, &registry),
+            vec![idle]
+        );
+        assert!(!registry.has(&idle) && registry.has(&live));
+        assert_index_consistent(&fanout);
     }
 
     #[test]
@@ -947,8 +1324,7 @@ mod tests {
         let fanout = RelayFanout::new(subscriber_set());
         let idle = TopicId::new([77; 32]);
         let now = 20_000u64;
-        write_unpoisoned(&fanout.registered)
-            .insert(idle, AtomicU64::new(now - 2 * RELAY_TOPIC_IDLE_SECS));
+        write_unpoisoned(&fanout.registered).insert(idle, now - 2 * RELAY_TOPIC_IDLE_SECS);
         write_unpoisoned(&fanout.byte_buckets).insert(idle, ByteTokenBucket::full());
 
         let evicted = fanout.evict_idle(now, RELAY_TOPIC_IDLE_SECS, &NoopRegistry);

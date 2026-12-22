@@ -1346,6 +1346,7 @@ mod tests {
             let wh_service = WebhookService::new(
                 &NotifyConfig {
                     webhook: vec![wh_cfg],
+                    ..NotifyConfig::default()
                 },
                 dir.path(),
             )
@@ -3123,8 +3124,14 @@ mod tests {
                     ..WebhookConfig::default()
                 })
                 .collect();
-            let service =
-                WebhookService::new(&NotifyConfig { webhook }, dir.path()).expect("webhooks");
+            let service = WebhookService::new(
+                &NotifyConfig {
+                    webhook,
+                    ..NotifyConfig::default()
+                },
+                dir.path(),
+            )
+            .expect("webhooks");
             service.start(Arc::clone(&state)).await;
             let shutdown = || state.shutdown_notify.subscribe();
             let _presence = spawn_presence_discovery_bridge(Arc::clone(&state), shutdown()).await;

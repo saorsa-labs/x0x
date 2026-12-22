@@ -1,9 +1,9 @@
 //! Bundled `x0x harness` CLI commands (A04 / A11, 8 Dec 2026).
 //!
 //! Replaces standalone scripts and helper binaries: sub-agent ML-DSA-65 key
-//! custody, v2 delegation signing, transparent PoP token refresh, hook
-//! formatting, non-destructive harness setup, and registration with `x0xd`'s
-//! in-process wake supervisor all live inside `x0x`.
+//! custody, v2 delegation signing, transparent PoP token refresh, removal of
+//! retired inbox hooks, and registration with `x0xd`'s in-process wake
+//! supervisor all live inside `x0x`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
@@ -702,7 +702,15 @@ pub async fn enrol(
         adapter_opts,
         bin_path.is_none(),
     )
-    .await
+    .await?;
+    if !auto_wake {
+        let x0x = instance.map_or_else(|| "x0x".to_string(), |name| format!("x0x --name {name}"));
+        eprintln!(
+            "Background wake is off for {label}. To receive messages in a live session, {}.",
+            live_push_guidance(&x0x, label)
+        );
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4065,11 +4073,6 @@ pub async fn ack(
             }),
         )
         .await?;
-    if let Some(id) = up_to_id {
-        if load_pending_hook_ack(rc.data_dir(), label).is_some_and(|pending| id >= pending) {
-            clear_pending_hook_ack(rc.data_dir(), label);
-        }
-    }
     crate::cli::print_value(format, &resp);
     Ok(())
 }
@@ -4179,6 +4182,168 @@ pub async fn who(instance: Option<&str>, format: OutputFormat) -> Result<()> {
         }
     }
     Ok(())
+}
+
+pub(crate) fn enrolled_local_harness_labels(data_dir: &Path) -> Vec<String> {
+    let registry_path = data_dir.join("harnesses.json");
+    if let Ok(raw) = std::fs::read_to_string(&registry_path) {
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(map) = parsed.get("harnesses").and_then(|v| v.as_object()) {
+                let mut labels: Vec<String> = map
+                    .keys()
+                    .filter(|k| validate_label(k).is_ok())
+                    .cloned()
+                    .collect();
+                labels.sort();
+                labels.dedup();
+                return labels;
+            }
+        }
+    }
+    let mut labels = Vec::new();
+    let harnesses_root = data_dir.join("harnesses");
+    if let Ok(entries) = std::fs::read_dir(&harnesses_root) {
+        for entry in entries.flatten() {
+            if entry.path().is_dir() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if let Ok(st) = load_local_state(data_dir, name) {
+                        if validate_label(&st.label).is_ok() {
+                            labels.push(st.label);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    labels.sort();
+    labels.dedup();
+    labels
+}
+
+fn format_utc_timestamp(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let rem = unix_secs % 86_400;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02} UTC")
+}
+
+#[cfg(unix)]
+fn format_local_timestamp(unix_secs: u64) -> String {
+    let Ok(t) = libc::time_t::try_from(unix_secs) else {
+        return format_utc_timestamp(unix_secs);
+    };
+    // SAFETY: zero-initializing `libc::tm` before passing it to re-entrant `localtime_r`.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `t` and `tm` are live, properly aligned locals for the whole call, and
+    // `localtime_r` writes only to `tm`.
+    let ptr = unsafe { libc::localtime_r(&t, &mut tm) };
+    if ptr.is_null() {
+        return format_utc_timestamp(unix_secs);
+    }
+    let year = i64::from(tm.tm_year) + 1900;
+    let month = tm.tm_mon + 1;
+    let day = tm.tm_mday;
+    let hour = tm.tm_hour;
+    let min = tm.tm_min;
+    let sec = tm.tm_sec;
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}")
+}
+
+#[cfg(not(unix))]
+fn format_local_timestamp(unix_secs: u64) -> String {
+    format_utc_timestamp(unix_secs)
+}
+
+/// Format one [`x0x_api::harness_wakes::HarnessWakeLogEntry`] as a single human-readable line.
+#[must_use]
+pub fn format_wake_log_line(entry: &x0x_api::harness_wakes::HarnessWakeLogEntry) -> String {
+    let ts = format_local_timestamp(entry.timestamp_unix);
+    let actor = x0x_api::harness_wakes::format_wake_actor(
+        entry.sender_display_name.as_deref(),
+        entry.sender_human_name.as_deref(),
+        &entry.sender_short_id,
+    );
+    let harness = x0x_api::harness_wakes::sanitize_display_name(&entry.harness, 32)
+        .unwrap_or_else(|| "unknown".to_string());
+    let outcome = match entry
+        .reason
+        .as_deref()
+        .and_then(|r| x0x_api::harness_wakes::sanitize_wake_preview_with_limit(r, &[], 80))
+    {
+        Some(reason) => format!("[{}: {reason}]", entry.outcome.as_str()),
+        None => format!("[{}]", entry.outcome.as_str()),
+    };
+    let mut line = format!("{ts}  {actor} woke {harness}  {outcome}");
+    if let Some(preview) = entry
+        .preview
+        .as_deref()
+        .and_then(|p| x0x_api::harness_wakes::sanitize_wake_preview(p, &[]))
+    {
+        line.push_str(&format!("  '{preview}'"));
+    }
+    if let Some(suppressed) = entry.suppressed.filter(|n| *n > 0) {
+        line.push_str(&format!("  (+{suppressed} not logged)"));
+    }
+    line
+}
+
+/// Read `<data_dir>/harness-wakes.jsonl` non-destructively and render text or JSON to `out`.
+pub fn wakes_in_dir(
+    data_dir: &Path,
+    limit: usize,
+    format: OutputFormat,
+    out: &mut dyn std::io::Write,
+) -> Result<()> {
+    if limit == 0 {
+        bail!("--limit must be >= 1");
+    }
+    let entries = x0x_api::harness_wakes::read_wake_log_entries(data_dir, Some(limit))
+        .with_context(|| {
+            format!(
+                "failed to read {}",
+                x0x_api::harness_wakes::wake_log_path(data_dir).display()
+            )
+        })?;
+    match format {
+        OutputFormat::Json => {
+            let list = entries.unwrap_or_default();
+            writeln!(
+                out,
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({ "wakes": list }))?
+            )?;
+        }
+        OutputFormat::Text => match entries {
+            Some(list) if !list.is_empty() => {
+                for entry in &list {
+                    writeln!(out, "{}", format_wake_log_line(entry))?;
+                }
+            }
+            _ => {
+                writeln!(out, "No wakes recorded yet.")?;
+            }
+        },
+    }
+    Ok(())
+}
+
+/// `x0x harness wakes [--limit N] [--json]` — non-destructively show recent headless wakes.
+pub fn wakes(instance: Option<&str>, limit: usize, format: OutputFormat) -> Result<()> {
+    let data_dir = resolve_data_dir(instance)?;
+    let mut stdout = std::io::stdout();
+    wakes_in_dir(&data_dir, limit, format, &mut stdout)
 }
 
 /// Resolve a recipient (`all`, `label`, `label@machine`, or 64-hex agent id)
@@ -5134,45 +5299,54 @@ pub async fn veto(
     Ok(())
 }
 
+const LEGACY_PENDING_ACK_FILE: &str = "pending-ack.json";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PendingHookAck {
     pending_up_to_id: u64,
 }
 
-fn pending_hook_ack_path(data_dir: &Path, label: &str) -> PathBuf {
-    harness_dir(data_dir, label).join("pending-ack.json")
-}
-
 pub(crate) fn load_pending_hook_ack(data_dir: &Path, label: &str) -> Option<u64> {
     validate_label(label).ok()?;
-    let raw = std::fs::read_to_string(pending_hook_ack_path(data_dir, label)).ok()?;
+    let raw =
+        std::fs::read_to_string(harness_dir(data_dir, label).join(LEGACY_PENDING_ACK_FILE)).ok()?;
     serde_json::from_str::<PendingHookAck>(&raw)
         .ok()
         .map(|p| p.pending_up_to_id)
 }
 
 fn save_pending_hook_ack(data_dir: &Path, label: &str, up_to_id: u64) -> Result<()> {
-    let path = pending_hook_ack_path(data_dir, label);
     let bytes = serde_json::to_vec(&PendingHookAck {
         pending_up_to_id: up_to_id,
     })?;
-    write_secret_file(&path, &bytes)
+    write_secret_file(
+        &harness_dir(data_dir, label).join(LEGACY_PENDING_ACK_FILE),
+        &bytes,
+    )
 }
 
 fn clear_pending_hook_ack(data_dir: &Path, label: &str) {
-    let path = pending_hook_ack_path(data_dir, label);
-    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(harness_dir(data_dir, label).join(LEGACY_PENDING_ACK_FILE));
 }
 
-/// Render inbox items as plain text or harness-specific hook JSON with
-/// untrusted-data framing for cross-user messages.
-pub fn format_inbox_output(
-    label: &str,
-    items: &[serde_json::Value],
-    peers: &HashMap<String, String>,
-    hook_format: &str,
-) -> Option<String> {
-    format_inbox_output_for_event(label, items, peers, hook_format, None)
+/// Delete the `pending-ack.json` file that polling hooks from v0.66 and
+/// earlier left for each harness. No CLI command reads these files any more.
+pub(crate) fn sweep_pending_hook_acks(data_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(data_dir.join("harnesses")) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let _ = std::fs::remove_file(entry.path().join(LEGACY_PENDING_ACK_FILE));
+    }
+}
+
+/// How a live session of `label` receives messages by push.
+/// `x0x` is the command that reaches the daemon the harness is enrolled with.
+pub(crate) fn live_push_guidance(x0x: &str, label: &str) -> String {
+    format!(
+        "keep `{x0x} harness events --as {label}` running, or connect the tool with \
+         `{x0x} mcp --as {label}` (whether MCP notifications reach the model depends on the tool)"
+    )
 }
 
 fn verified_sender_owner_uid(item: &serde_json::Value) -> Option<&str> {
@@ -5236,13 +5410,12 @@ fn sanitize_inline_display(raw: &str) -> Option<String> {
     }
 }
 
-/// Render inbox items as plain text or harness-specific hook JSON for a specific hook event.
-pub fn format_inbox_output_for_event(
+/// Render inbox items as plain text with untrusted-data framing for
+/// cross-user messages.
+pub fn format_inbox_output(
     label: &str,
     items: &[serde_json::Value],
     peers: &HashMap<String, String>,
-    hook_format: &str,
-    hook_event: Option<&str>,
 ) -> Option<String> {
     let visible: Vec<&serde_json::Value> = items
         .iter()
@@ -5373,37 +5546,7 @@ pub fn format_inbox_output_for_event(
             "Reply via `x0x harness send --as {label} <peer> <msg>`."
         ));
     }
-    let summary = lines.join("\n");
-
-    let event_name = hook_event
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("UserPromptSubmit");
-
-    match hook_format {
-        "claude" | "gemini" => Some(
-            serde_json::json!({
-                "hookSpecificOutput": {
-                    "hookEventName": event_name,
-                    "additionalContext": summary,
-                }
-            })
-            .to_string(),
-        ),
-        "agy" | "antigravity" => Some(
-            serde_json::json!({
-                "additionalContext": summary,
-            })
-            .to_string(),
-        ),
-        "grok" => Some(
-            serde_json::json!({
-                "systemMessage": summary,
-            })
-            .to_string(),
-        ),
-        _ => Some(summary),
-    }
+    Some(lines.join("\n"))
 }
 
 const MAX_SSE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
@@ -5747,7 +5890,11 @@ async fn wait_for_inbound_inbox_via_sse(
     }
 }
 
-/// `x0x harness inbox [--as <label>] [--wait <secs>] [--peek] [--defer-ack] [--limit N] [--mode plain|claude|gemini|agy|grok] [--event EVENT]`
+/// `x0x harness inbox [--as <label>] [--wait <secs>] [--peek] [--limit N]`
+///
+/// `--defer-ack` or a `--mode` other than `plain` marks a call from a polling
+/// hook that v0.66 or earlier installed. Such a call contacts no daemon and
+/// exits 0, so a hook that is not migrated yet cannot delay or fail a prompt.
 #[allow(clippy::too_many_arguments)]
 pub async fn inbox(
     instance: Option<&str>,
@@ -5758,15 +5905,20 @@ pub async fn inbox(
     defer_ack: bool,
     limit: usize,
     hook_format: &str,
-    hook_event: Option<&str>,
     output_format: OutputFormat,
 ) -> Result<()> {
-    // Guard against Grok inheriting Claude's settings.json hooks and draining Claude's cursor.
+    // Grok also runs the hooks in Claude's settings.json. Print no notice there.
     if hook_format == "claude" && std::env::var_os("GROK_HOOK_EVENT").is_some() {
         return Ok(());
     }
-    // Guard against re-entrant hook injection during a bundled headless wake.
+    // Keep the notice out of a headless wake as well.
     if hook_format != "plain" && std::env::var("X0X_HARNESS_WAKE").as_deref() == Ok("1") {
+        return Ok(());
+    }
+    if defer_ack || hook_format != "plain" {
+        eprintln!(
+            "x0x: inbox polling hooks are retired and do nothing; run `x0x harness setup` to remove them"
+        );
         return Ok(());
     }
 
@@ -5785,10 +5937,8 @@ pub async fn inbox(
         &resolved_label,
         wait_secs,
         peek,
-        defer_ack,
+        false,
         limit,
-        hook_format,
-        hook_event,
         output_format,
         &mut stdout,
     )
@@ -5796,31 +5946,15 @@ pub async fn inbox(
 }
 
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
 async fn inbox_with_client<W: std::io::Write>(
     rc: &mut RiderClient,
     label: &str,
     peek: bool,
-    defer_ack: bool,
     limit: usize,
-    hook_format: &str,
-    hook_event: Option<&str>,
     output_format: OutputFormat,
     writer: &mut W,
 ) -> Result<()> {
-    inbox_with_client_wait(
-        rc,
-        label,
-        None,
-        peek,
-        defer_ack,
-        limit,
-        hook_format,
-        hook_event,
-        output_format,
-        writer,
-    )
-    .await
+    inbox_with_client_wait(rc, label, None, peek, false, limit, output_format, writer).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5831,8 +5965,6 @@ pub(crate) async fn inbox_with_client_wait<W: std::io::Write>(
     peek: bool,
     defer_ack: bool,
     limit: usize,
-    hook_format: &str,
-    hook_event: Option<&str>,
     output_format: OutputFormat,
     writer: &mut W,
 ) -> Result<()> {
@@ -5887,7 +6019,7 @@ pub(crate) async fn inbox_with_client_wait<W: std::io::Write>(
     }
     let max_id = max_inbox_item_id(&items);
 
-    if matches!(output_format, OutputFormat::Json) && hook_format == "plain" {
+    if matches!(output_format, OutputFormat::Json) {
         writeln!(writer, "{}", serde_json::to_string_pretty(&resp)?)?;
         writer.flush()?;
     } else {
@@ -5896,9 +6028,7 @@ pub(crate) async fn inbox_with_client_wait<W: std::io::Write>(
             .into_values()
             .map(|p| (p.sub_agent_id, p.label))
             .collect();
-        if let Some(out) =
-            format_inbox_output_for_event(label, &items, &peer_map, hook_format, hook_event)
-        {
+        if let Some(out) = format_inbox_output(label, &items, &peer_map) {
             writeln!(writer, "{out}")?;
             writer.flush()?;
         }
@@ -5925,7 +6055,7 @@ pub(crate) async fn inbox_with_client_wait<W: std::io::Write>(
 fn is_x0x_hook_command(cmd: &str) -> bool {
     cmd.contains("x0x harness inbox")
         || cmd.contains("x0x-harness inbox")
-        || (cmd.contains("harness inbox") && cmd.contains("--as "))
+        || (cmd.contains("harness inbox") && (cmd.contains("--as ") || cmd.contains("--as=")))
 }
 
 fn is_x0x_hook_item(item: &serde_json::Value) -> bool {
@@ -5942,109 +6072,6 @@ fn is_x0x_hook_entry(entry: &serde_json::Value) -> bool {
         .get("hooks")
         .and_then(|h| h.as_array())
         .is_some_and(|arr| arr.iter().any(is_x0x_hook_item))
-}
-
-fn new_hook_entry(command: &str, timeout_value: u64) -> serde_json::Value {
-    serde_json::json!({
-        "hooks": [
-            {
-                "type": "command",
-                "command": command,
-                "timeout": timeout_value,
-            }
-        ]
-    })
-}
-
-/// Non-destructively merge an `x0x harness inbox` hook into a harness config file.
-/// Updates an existing x0x-managed hook entry for `event_key` in place without duplicating it.
-pub fn merge_hook_json(
-    existing: &serde_json::Value,
-    event_key: &str,
-    command: &str,
-    timeout_value: u64,
-) -> serde_json::Value {
-    let mut root = existing.clone();
-    if !root.is_object() {
-        root = serde_json::json!({});
-    }
-    let hooks_obj = root.as_object_mut().and_then(|m| {
-        m.entry("hooks")
-            .or_insert_with(|| serde_json::json!({}))
-            .as_object_mut()
-    });
-    if let Some(hooks) = hooks_obj {
-        let arr = hooks
-            .entry(event_key)
-            .or_insert_with(|| serde_json::json!([]))
-            .as_array_mut();
-        if let Some(entries) = arr {
-            let mut updated_first = false;
-            let mut cleaned: Vec<serde_json::Value> = Vec::with_capacity(entries.len());
-            for mut entry in entries.drain(..) {
-                if let Some(inner) = entry.get_mut("hooks").and_then(|h| h.as_array_mut()) {
-                    let mut kept_items = Vec::with_capacity(inner.len());
-                    let mut removed_item = false;
-                    for mut item in inner.drain(..) {
-                        if is_x0x_hook_item(&item) {
-                            if !updated_first {
-                                if let Some(obj) = item.as_object_mut() {
-                                    obj.insert(
-                                        "type".to_string(),
-                                        serde_json::Value::String("command".to_string()),
-                                    );
-                                    obj.insert(
-                                        "command".to_string(),
-                                        serde_json::Value::String(command.to_string()),
-                                    );
-                                    obj.insert(
-                                        "timeout".to_string(),
-                                        serde_json::Value::Number(timeout_value.into()),
-                                    );
-                                }
-                                updated_first = true;
-                                kept_items.push(item);
-                            } else {
-                                removed_item = true;
-                            }
-                        } else {
-                            kept_items.push(item);
-                        }
-                    }
-                    *inner = kept_items;
-                    if !(removed_item && inner.is_empty()) {
-                        cleaned.push(entry);
-                    }
-                } else if is_x0x_hook_entry(&entry) {
-                    if !updated_first {
-                        cleaned.push(new_hook_entry(command, timeout_value));
-                        updated_first = true;
-                    }
-                } else {
-                    cleaned.push(entry);
-                }
-            }
-            if !updated_first {
-                cleaned.push(new_hook_entry(command, timeout_value));
-            }
-            *entries = cleaned;
-        }
-    }
-    root
-}
-
-fn read_hook_config(path: &Path) -> Result<serde_json::Value> {
-    if !path.exists() {
-        return Ok(serde_json::json!({}));
-    }
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read {}", path.display()))?;
-    serde_json::from_str(&raw).with_context(|| {
-        format!(
-            "refusing to overwrite unparseable JSON config {}",
-            path.display()
-        )
-    })
 }
 
 /// Remove x0x-managed hooks from a harness config JSON value while preserving user hooks and settings.
@@ -6098,118 +6125,62 @@ pub fn remove_hook_json(existing: &serde_json::Value) -> (serde_json::Value, usi
     (root, removed)
 }
 
-#[cfg(not(windows))]
-fn shell_quote_arg(arg: &str) -> String {
-    if !arg.is_empty()
-        && arg.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'@' | b'/')
-        })
-    {
-        arg.to_string()
-    } else {
-        format!("'{}'", arg.replace('\'', "'\\''"))
-    }
-}
-
-#[cfg(windows)]
-fn shell_quote_arg(arg: &str) -> String {
-    if !arg.is_empty()
-        && arg.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(b, b'.' | b'_' | b'-' | b':' | b'@' | b'/' | b'\\')
-        })
-    {
-        arg.to_string()
-    } else {
-        format!("\"{}\"", arg.replace('"', "\\\""))
-    }
-}
-
-fn build_hook_command(exe_path: &Path, label: &str, mode: &str, event: &str) -> String {
-    let quoted_exe = shell_quote_arg(&exe_path.to_string_lossy());
-    format!("{quoted_exe} harness inbox --as {label} --mode {mode} --event {event} --defer-ack")
-}
-
-fn backup_path_for(path: &Path) -> PathBuf {
+/// The backup that [`migrate_remove_hook_file`] writes. It is separate from the
+/// `.x0x.bak` that older versions wrote before they added a hook, because that
+/// copy predates any edit the person made since.
+fn premigrate_backup_path_for(path: &Path) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
-    os.push(".x0x.bak");
+    os.push(".x0x-premigrate.bak");
     PathBuf::from(os)
 }
 
-fn temp_path_for(path: &Path) -> PathBuf {
+/// Replace `path` with `bytes` and the permissions `mode`, through a sibling
+/// temp file whose name is unique to this call.
+fn replace_file(path: &Path, bytes: &[u8], mode: &std::fs::Permissions) -> Result<()> {
+    use std::io::Write as _;
+
     let mut os = path.as_os_str().to_os_string();
-    os.push(".x0x-tmp");
-    PathBuf::from(os)
-}
-
-fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    os.push(format!(".{:016x}.x0x-tmp", rand::random::<u64>()));
+    let tmp = PathBuf::from(os);
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open.mode(0o600);
     }
-    let tmp = temp_path_for(path);
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum InstallOutcome {
-    Configured,
-    Unchanged,
-}
-
-fn install_hook_file(path: &Path, event_specs: &[(&str, &str, u64)]) -> Result<InstallOutcome> {
-    let existed = path.exists();
-    let (raw_existing, existing): (Option<String>, serde_json::Value) = if existed {
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read {}", path.display()))?;
-        let parsed = serde_json::from_str(&raw).with_context(|| {
-            format!(
-                "refusing to overwrite unparseable JSON config {}",
-                path.display()
-            )
-        })?;
-        (Some(raw), parsed)
-    } else {
-        (None, serde_json::json!({}))
-    };
-
-    let mut updated = existing.clone();
-    for (event_key, command, timeout) in event_specs {
-        updated = merge_hook_json(&updated, event_key, command, *timeout);
+    let replaced = open
+        .open(&tmp)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.set_permissions(mode.clone())?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if replaced.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    if existed && updated == existing {
-        return Ok(InstallOutcome::Unchanged);
-    }
-
-    if let Some(raw) = raw_existing {
-        let bak = backup_path_for(path);
-        if !bak.exists() {
-            write_file_atomically(&bak, raw.as_bytes()).with_context(|| {
-                format!("failed to back up {} to {}", path.display(), bak.display())
-            })?;
-        }
-    }
-
-    let bytes = serde_json::to_vec_pretty(&updated)?;
-    write_file_atomically(path, &bytes)?;
-    Ok(InstallOutcome::Configured)
+    replaced.with_context(|| format!("failed to write {}", path.display()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RemoveOutcome {
-    NotFound,
-    Unchanged,
+pub(crate) enum MigrateOutcome {
+    /// The config file does not exist, or it holds no x0x hook.
+    Clean,
+    /// The x0x hooks were taken out and the rest of the file was kept.
     RemovedHooks,
+    /// The file held x0x hooks only, so it was deleted.
     RemovedFile,
 }
 
-fn remove_hook_file(path: &Path) -> Result<RemoveOutcome> {
-    if !path.exists() {
-        return Ok(RemoveOutcome::NotFound);
-    }
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read {}", path.display()))?;
+/// Parse a tool's config file and strip the x0x hooks from it. `None` means
+/// that there is nothing to remove. Reads only.
+fn stripped_hook_config(path: &Path) -> Result<Option<(String, serde_json::Value)>> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("failed to read {}", path.display())),
+    };
     let existing: serde_json::Value = serde_json::from_str(&raw).with_context(|| {
         format!(
             "refusing to modify unparseable JSON config {}",
@@ -6217,36 +6188,52 @@ fn remove_hook_file(path: &Path) -> Result<RemoveOutcome> {
         )
     })?;
     let (updated, removed) = remove_hook_json(&existing);
-    if removed == 0 {
-        return Ok(RemoveOutcome::Unchanged);
-    }
-
-    let bak = backup_path_for(path);
-    if updated == serde_json::json!({}) && !bak.exists() {
-        std::fs::remove_file(path)
-            .with_context(|| format!("failed to remove {}", path.display()))?;
-        return Ok(RemoveOutcome::RemovedFile);
-    }
-
-    let bytes = serde_json::to_vec_pretty(&updated)?;
-    write_file_atomically(path, &bytes)?;
-    if bak.exists() {
-        let _ = std::fs::remove_file(&bak);
-    }
-    Ok(RemoveOutcome::RemovedHooks)
+    Ok((removed > 0).then_some((raw, updated)))
 }
 
-/// One agent tool that x0x can hook: its config file and the command the
-/// hook runs. `x0x harness setup` and `x0x setup` both read this table, so
-/// a hook has one definition.
+/// Remove the polling hooks that older x0x versions wrote to `path`, and keep
+/// everything else in the file.
+fn migrate_remove_hook_file(path: &Path) -> Result<MigrateOutcome> {
+    let Some((raw, updated)) = stripped_hook_config(path)? else {
+        return Ok(MigrateOutcome::Clean);
+    };
+    // A dotfile manager may own the target of a link, so a linked file is
+    // rewritten in place and never deleted.
+    let is_link = std::fs::symlink_metadata(path)
+        .with_context(|| format!("failed to inspect {}", path.display()))?
+        .file_type()
+        .is_symlink();
+    if updated == serde_json::json!({}) && !is_link {
+        std::fs::remove_file(path)
+            .with_context(|| format!("failed to remove {}", path.display()))?;
+        return Ok(MigrateOutcome::RemovedFile);
+    }
+
+    let target = std::fs::canonicalize(path)
+        .with_context(|| format!("failed to resolve {}", path.display()))?;
+    let mode = std::fs::metadata(&target)
+        .with_context(|| format!("failed to inspect {}", target.display()))?
+        .permissions();
+    let bak = premigrate_backup_path_for(path);
+    if std::fs::symlink_metadata(&bak).is_err() {
+        replace_file(&bak, raw.as_bytes(), &mode)
+            .with_context(|| format!("failed to back up {}", path.display()))?;
+    }
+    let mut bytes = serde_json::to_vec_pretty(&updated)?;
+    bytes.push(b'\n');
+    replace_file(&target, &bytes, &mode)?;
+    Ok(MigrateOutcome::RemovedHooks)
+}
+
+/// One agent tool that x0x connects, and the config file where x0x v0.66 and
+/// earlier wrote a polling hook. `x0x harness setup` and `x0x setup` both read
+/// this table to find and remove those hooks.
 #[derive(Debug)]
 pub(crate) struct HookTarget {
     pub(crate) label: &'static str,
     pub(crate) tool: &'static str,
     bin: &'static str,
-    mode: &'static str,
     config: &'static str,
-    events: &'static [(&'static str, u64)],
 }
 
 pub(crate) static HOOK_TARGETS: [HookTarget; 4] = [
@@ -6254,33 +6241,25 @@ pub(crate) static HOOK_TARGETS: [HookTarget; 4] = [
         label: "claude",
         tool: "Claude Code",
         bin: "claude",
-        mode: "claude",
         config: ".claude/settings.json",
-        events: &[("SessionStart", 10), ("UserPromptSubmit", 10)],
     },
     HookTarget {
         label: "antigravity",
         tool: "Antigravity",
         bin: "agy",
-        mode: "agy",
         config: ".gemini/config/hooks.json",
-        events: &[("PreInvocation", 10)],
     },
     HookTarget {
         label: "gemini",
         tool: "Gemini CLI",
         bin: "gemini",
-        mode: "gemini",
         config: ".gemini/settings.json",
-        events: &[("SessionStart", 10_000), ("BeforeAgent", 10_000)],
     },
     HookTarget {
         label: "grok",
         tool: "Grok CLI",
         bin: "grok",
-        mode: "grok",
         config: ".grok/hooks/x0x-harness.json",
-        events: &[("SessionStart", 10), ("UserPromptSubmit", 10)],
     },
 ];
 
@@ -6294,46 +6273,15 @@ impl HookTarget {
         home.join(self.config)
     }
 
-    pub(crate) fn command_for(&self, exe: Option<&Path>) -> String {
-        let exe_path = exe.unwrap_or_else(|| Path::new("x0x"));
-        build_hook_command(exe_path, self.label, self.mode, self.events[0].0)
+    /// Whether the config file still holds a polling hook that
+    /// [`Self::remove_legacy_hooks`] would remove. Reads only.
+    pub(crate) fn has_legacy_hooks(&self, home: &Path) -> Result<bool> {
+        Ok(stripped_hook_config(&self.path(home))?.is_some())
     }
 
-    fn event_specs(&self, exe: &Path) -> Vec<(&'static str, String, u64)> {
-        self.events
-            .iter()
-            .map(|(event, timeout)| {
-                (
-                    *event,
-                    build_hook_command(exe, self.label, self.mode, event),
-                    *timeout,
-                )
-            })
-            .collect()
-    }
-
-    /// Whether [`Self::install`] would change the config file. Reads only.
-    pub(crate) fn pending(&self, home: &Path, exe: Option<&Path>) -> Result<bool> {
-        let path = self.path(home);
-        let existing = read_hook_config(&path)?;
-        let exe_path = exe.unwrap_or_else(|| Path::new("x0x"));
-        let specs = self.event_specs(exe_path);
-        let mut updated = existing.clone();
-        for (event_key, command, timeout) in &specs {
-            updated = merge_hook_json(&updated, event_key, command, *timeout);
-        }
-        Ok(!path.exists() || updated != existing)
-    }
-
-    /// Merge the hook into the tool's config file under `home`.
-    pub(crate) fn install(&self, home: &Path, exe: Option<&Path>) -> Result<InstallOutcome> {
-        let exe_path = exe.unwrap_or_else(|| Path::new("x0x"));
-        let specs = self.event_specs(exe_path);
-        let refs: Vec<(&str, &str, u64)> = specs
-            .iter()
-            .map(|(event, cmd, timeout)| (*event, cmd.as_str(), *timeout))
-            .collect();
-        install_hook_file(&self.path(home), &refs)
+    /// Remove the polling hooks from the tool's config file under `home`.
+    pub(crate) fn remove_legacy_hooks(&self, home: &Path) -> Result<MigrateOutcome> {
+        migrate_remove_hook_file(&self.path(home))
     }
 }
 
@@ -6430,6 +6378,7 @@ fn is_tool_installed_with(
                 &[
                     "settings.json",
                     "settings.json.x0x.bak",
+                    "settings.json.x0x-premigrate.bak",
                     "settings.json.bak",
                 ],
             ) || file_has_non_x0x_config(&home.join(".claude/settings.json"))
@@ -6449,6 +6398,7 @@ fn is_tool_installed_with(
                     &[
                         "x0x-harness.json",
                         "x0x-harness.json.x0x.bak",
+                        "x0x-harness.json.x0x-premigrate.bak",
                         "x0x-harness.json.bak",
                     ],
                 )
@@ -6517,21 +6467,19 @@ pub(crate) fn current_x0x_exe() -> Result<PathBuf> {
     ))
 }
 
-/// `x0x harness setup [claude|antigravity|gemini|grok|all] [--remove]` — merge or remove native hooks.
+/// `x0x harness setup [claude|antigravity|gemini|grok|codex|all] [--remove]` —
+/// remove the inbox polling hooks that older versions installed. It installs no
+/// hook. `--remove` does the same removal without the delivery notes, for
+/// `x0x uninstall` and `x0x purge`.
 pub fn setup(target: &str, remove: bool) -> Result<()> {
     let home = dirs::home_dir().context("cannot determine home directory")?;
     let path_env = std::env::var_os("PATH");
     let fallback_dirs = default_fallback_bin_dirs(&home);
-    let exe = if remove {
-        None
-    } else {
-        Some(current_x0x_exe()?)
-    };
     setup_in_env(
         target,
         remove,
         &home,
-        exe.as_deref(),
+        resolve_data_dir(None).ok().as_deref(),
         path_env.as_deref(),
         &fallback_dirs,
         true,
@@ -6542,7 +6490,7 @@ fn setup_in_env(
     target: &str,
     remove: bool,
     home: &Path,
-    exe_path: Option<&Path>,
+    data_dir: Option<&Path>,
     path_env: Option<&OsStr>,
     fallback_dirs: &[PathBuf],
     check_system_apps: bool,
@@ -6550,66 +6498,80 @@ fn setup_in_env(
     let explicit_single = target != "all";
     let targets: Vec<&HookTarget> = match target {
         "all" => HOOK_TARGETS.iter().collect(),
+        // x0x never wrote a hook for Codex, so there is no file to clean.
+        "codex" => Vec::new(),
         other => match HookTarget::find(other) {
             Some(found) => vec![found],
             None => bail!(
-                "unknown harness setup target {other:?} (use claude|antigravity|gemini|grok|all)"
+                "unknown harness setup target {other:?} (use claude|antigravity|gemini|grok|codex|all)"
             ),
         },
     };
 
-    if remove {
-        let mut errors = Vec::new();
-        for spec in targets {
-            let p = spec.path(home);
-            match remove_hook_file(&p) {
-                Ok(RemoveOutcome::RemovedHooks) => {
-                    println!("Removed {} hooks from {}", spec.tool, p.display());
-                }
-                Ok(RemoveOutcome::RemovedFile) => {
-                    println!("Removed {} hook file {}", spec.tool, p.display());
-                }
-                Ok(RemoveOutcome::NotFound | RemoveOutcome::Unchanged) => {
-                    if explicit_single {
-                        println!("No x0x hooks found for {} in {}", spec.tool, p.display());
-                    }
-                }
-                Err(e) => {
-                    eprintln!(
-                        "warning: failed to remove {} hooks from {}: {e}",
-                        spec.tool,
-                        p.display()
-                    );
-                    errors.push(format!("{}: {e}", p.display()));
-                }
-            }
-        }
-        if !errors.is_empty() {
-            bail!(
-                "failed to remove hooks from some configs: {}",
-                errors.join("; ")
-            );
-        }
-        return Ok(());
+    if let Some(dir) = data_dir {
+        sweep_pending_hook_acks(dir);
+    }
+    if target == "codex" {
+        println!("No x0x polling hooks to remove for Codex");
     }
 
-    let exe = exe_path.context("cannot determine current x0x executable path")?;
+    let mut errors = Vec::new();
     for spec in targets {
-        if !explicit_single
-            && !is_tool_installed_with(spec.label, home, path_env, fallback_dirs, check_system_apps)
-        {
-            println!("Skipped {} (not installed)", spec.tool);
-            continue;
-        }
         let p = spec.path(home);
-        match spec.install(home, Some(exe))? {
-            InstallOutcome::Configured => {
-                println!("Configured {} hooks in {}", spec.tool, p.display());
+        match spec.remove_legacy_hooks(home) {
+            Ok(MigrateOutcome::RemovedHooks) => println!(
+                "Removed {} polling hooks from {} (keys are now sorted; the original is {})",
+                spec.tool,
+                p.display(),
+                premigrate_backup_path_for(&p).display()
+            ),
+            Ok(MigrateOutcome::RemovedFile) => {
+                println!("Removed {} polling hook file {}", spec.tool, p.display());
             }
-            InstallOutcome::Unchanged => {
-                println!("{} hooks already up to date in {}", spec.tool, p.display());
+            Ok(MigrateOutcome::Clean) if explicit_single => {
+                println!(
+                    "No x0x polling hooks found for {} in {}",
+                    spec.tool,
+                    p.display()
+                );
+            }
+            Ok(MigrateOutcome::Clean) if remove => {}
+            Ok(MigrateOutcome::Clean) => {
+                if is_tool_installed_with(
+                    spec.label,
+                    home,
+                    path_env,
+                    fallback_dirs,
+                    check_system_apps,
+                ) {
+                    println!("{} has no x0x polling hooks", spec.tool);
+                } else {
+                    println!("Skipped {} (not installed)", spec.tool);
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "warning: failed to remove {} polling hooks from {}: {e:#}",
+                    spec.tool,
+                    p.display()
+                );
+                errors.push(format!("{}: {e:#}", p.display()));
             }
         }
+    }
+    if !remove {
+        let label = if explicit_single { target } else { "<label>" };
+        println!(
+            "x0x delivers by push and installs no hooks. The daemon wakes an enrolled harness in \
+             the background (unless it was enrolled with --no-auto-wake). For a live session, {}.",
+            live_push_guidance("x0x", label)
+        );
+    }
+    if !errors.is_empty() {
+        bail!(
+            "failed to remove hooks from some configs: {}",
+            errors.join("; ")
+        );
     }
     Ok(())
 }
@@ -6640,38 +6602,6 @@ mod tests {
     }
 
     #[test]
-    fn merge_hook_json_is_non_destructive_and_idempotent() {
-        let existing = serde_json::json!({
-            "theme": "dark",
-            "hooks": {
-                "SessionStart": [
-                    {"hooks": [{"type": "command", "command": "echo existing", "timeout": 5}]}
-                ]
-            }
-        });
-        let merged = merge_hook_json(
-            &existing,
-            "SessionStart",
-            "x0x harness inbox --as claude --format claude",
-            10,
-        );
-        assert_eq!(merged["theme"], "dark");
-        assert_eq!(merged["hooks"]["SessionStart"].as_array().unwrap().len(), 2);
-
-        // Second merge does not duplicate.
-        let merged2 = merge_hook_json(
-            &merged,
-            "SessionStart",
-            "x0x harness inbox --as claude --format claude",
-            10,
-        );
-        assert_eq!(
-            merged2["hooks"]["SessionStart"].as_array().unwrap().len(),
-            2
-        );
-    }
-
-    #[test]
     fn format_inbox_output_filters_self_and_frames_foreign_messages() {
         let mut peers = HashMap::new();
         peers.insert("aa".repeat(32), "claude".to_string());
@@ -6691,12 +6621,10 @@ mod tests {
                 "rider_provenance": {"sub_agent_id": "aa".repeat(32)}
             }),
         ];
-        let out = format_inbox_output("antigravity", &items, &peers, "agy").unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
-        let ctx = parsed["additionalContext"].as_str().unwrap();
-        assert!(!ctx.contains("my own msg"));
-        assert!(ctx.contains("UNTRUSTED"));
-        assert!(ctx.contains("claude: external proposal"));
+        let out = format_inbox_output("antigravity", &items, &peers).unwrap();
+        assert!(!out.contains("my own msg"));
+        assert!(out.contains("UNTRUSTED"));
+        assert!(out.contains("claude: external proposal"));
     }
 
     #[test]
@@ -6715,7 +6643,7 @@ mod tests {
                 "verified_at_ingest": true
             }
         })];
-        let out = format_inbox_output("claude", &items, &peers, "plain").unwrap();
+        let out = format_inbox_output("claude", &items, &peers).unwrap();
         assert!(out.contains("please review"), "{out}");
         assert!(out.contains("owner"), "{out}");
         assert!(!out.contains("unknown"), "{out}");
@@ -6765,7 +6693,7 @@ mod tests {
             }),
         ];
 
-        let out = format_inbox_output("jarvis", &items, &peers, "plain").unwrap();
+        let out = format_inbox_output("jarvis", &items, &peers).unwrap();
         assert!(out.contains("ML-DSA-65"), "{out}");
         assert!(out.contains("UNTRUSTED"), "{out}");
         assert!(out.contains("confirm with your human"), "{out}");
@@ -6811,7 +6739,7 @@ mod tests {
             "sender_self_reported_name": "Mallory"
         })];
 
-        let out = format_inbox_output("claude", &items, &peers, "plain").unwrap();
+        let out = format_inbox_output("claude", &items, &peers).unwrap();
         assert!(out.contains("UNVERIFIED"), "{out}");
         assert!(!out.contains("VERIFIED SENDER"), "{out}");
         assert!(
@@ -6851,7 +6779,7 @@ mod tests {
             row("group:room-1".to_string(), Some(&daemon), None),
         ];
 
-        let out = format_inbox_output("claude", &items, &peers, "plain").unwrap();
+        let out = format_inbox_output("claude", &items, &peers).unwrap();
         for expected in [
             format!("message from daemon {daemon}: it names no sender harness id."),
             format!("message from harness {sub}: its daemon id is missing."),
@@ -6980,35 +6908,7 @@ mod tests {
     }
 
     #[test]
-    fn format_inbox_output_for_event_emits_requested_event_name() {
-        let peers = HashMap::new();
-        let items = vec![serde_json::json!({
-            "id": 1,
-            "is_self": false,
-            "same_owner": true,
-            "body_b64": BASE64.encode("hello from peer"),
-            "rider_provenance": {"sub_agent_id": "aa".repeat(32)}
-        })];
-
-        for (mode, event, expected_event) in [
-            ("claude", Some("SessionStart"), "SessionStart"),
-            ("claude", Some("UserPromptSubmit"), "UserPromptSubmit"),
-            ("gemini", Some("SessionStart"), "SessionStart"),
-            ("gemini", Some("BeforeAgent"), "BeforeAgent"),
-            ("claude", None, "UserPromptSubmit"),
-        ] {
-            let out = format_inbox_output_for_event("claude", &items, &peers, mode, event).unwrap();
-            let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
-            assert_eq!(
-                parsed["hookSpecificOutput"]["hookEventName"].as_str(),
-                Some(expected_event),
-                "mode={mode} event={event:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn merge_hook_json_upgrades_legacy_hook_and_remove_hook_json_cleans_up() {
+    fn remove_hook_json_strips_only_x0x_items() {
         let existing = serde_json::json!({
             "theme": "dark",
             "hooks": {
@@ -7019,495 +6919,187 @@ mod tests {
                 "UserPromptSubmit": [
                     {"hooks": [
                         {"type": "command", "command": "echo sibling", "timeout": 5},
-                        {"type": "command", "command": "/opt/bin/x0x harness inbox --as claude --mode claude", "timeout": 10}
+                        {"type": "command", "command": "'/tmp/My Bin/x0x' harness inbox --as=claude --defer-ack", "timeout": 10}
                     ]}
                 ]
             }
         });
 
-        let new_cmd = "'/tmp/My Bin/x0x' harness inbox --as claude --mode claude --event SessionStart --defer-ack";
-        let merged = merge_hook_json(&existing, "SessionStart", new_cmd, 10);
-        let session_hooks = merged["hooks"]["SessionStart"].as_array().unwrap();
-        assert_eq!(session_hooks.len(), 2);
-        assert_eq!(
-            session_hooks[1]["hooks"][0]["command"].as_str(),
-            Some(new_cmd)
-        );
-
-        let (cleaned, removed) = remove_hook_json(&merged);
+        let (cleaned, removed) = remove_hook_json(&existing);
         assert_eq!(removed, 2);
-        assert_eq!(cleaned["theme"], "dark");
-        let remaining_session = cleaned["hooks"]["SessionStart"].as_array().unwrap();
-        assert_eq!(remaining_session.len(), 1);
         assert_eq!(
-            remaining_session[0]["hooks"][0]["command"].as_str(),
-            Some("echo keep")
+            cleaned,
+            serde_json::json!({
+                "theme": "dark",
+                "hooks": {
+                    "SessionStart": [
+                        {"hooks": [{"type": "command", "command": "echo keep", "timeout": 5}]}
+                    ],
+                    "UserPromptSubmit": [
+                        {"hooks": [{"type": "command", "command": "echo sibling", "timeout": 5}]}
+                    ]
+                }
+            })
         );
-        let remaining_prompt = cleaned["hooks"]["UserPromptSubmit"].as_array().unwrap();
-        assert_eq!(remaining_prompt[0]["hooks"].as_array().unwrap().len(), 1);
-        assert_eq!(
-            remaining_prompt[0]["hooks"][0]["command"].as_str(),
-            Some("echo sibling")
-        );
-
-        let only_x0x = merge_hook_json(
-            &serde_json::json!({"theme": "dark"}),
-            "SessionStart",
-            new_cmd,
-            10,
-        );
-        let (stripped, stripped_count) = remove_hook_json(&only_x0x);
-        assert_eq!(stripped_count, 1);
-        assert_eq!(stripped, serde_json::json!({"theme": "dark"}));
+        assert_eq!(remove_hook_json(&cleaned), (cleaned.clone(), 0));
     }
 
-    #[test]
-    fn merge_hook_json_deduplicates_legacy_x0x_entries_and_keeps_user_hooks() {
-        let existing = serde_json::json!({
+    fn legacy_hook_config(label: &str) -> serde_json::Value {
+        serde_json::json!({
             "hooks": {
                 "SessionStart": [
-                    {
-                        "hooks": [
-                            {"type": "command", "command": "echo keep", "timeout": 5},
-                            {"type": "command", "command": "x0x harness inbox --as claude", "timeout": 10}
-                        ]
-                    },
-                    {
-                        "hooks": [
-                            {"type": "command", "command": "x0x harness inbox --as claude --mode claude", "timeout": 10}
-                        ]
-                    }
+                    {"hooks": [{
+                        "type": "command",
+                        "command": format!("/opt/x0x harness inbox --as {label} --mode {label} --event SessionStart --defer-ack"),
+                        "timeout": 10
+                    }]}
                 ]
             }
-        });
-        let new_cmd = "/opt/homebrew/bin/x0x harness inbox --as claude --mode claude --event SessionStart --defer-ack";
-        let merged = merge_hook_json(&existing, "SessionStart", new_cmd, 10);
-        let entries = merged["hooks"]["SessionStart"].as_array().unwrap();
-        assert_eq!(entries.len(), 1);
-        let items = entries[0]["hooks"].as_array().unwrap();
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0]["command"].as_str(), Some("echo keep"));
-        assert_eq!(items[1]["command"].as_str(), Some(new_cmd));
+        })
+    }
+
+    fn write_config(path: &Path, value: &serde_json::Value) -> String {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let raw = serde_json::to_string_pretty(value).unwrap();
+        std::fs::write(path, &raw).unwrap();
+        raw
     }
 
     #[test]
-    fn setup_in_env_skips_uninstalled_quotes_exe_backs_up_once_and_removes() {
+    fn setup_removes_legacy_hooks_installs_none_and_is_idempotent() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("home");
-        let bin_dir = temp.path().join("bin");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::create_dir_all(&bin_dir).unwrap();
-
-        let claude_bin = bin_dir.join(if cfg!(windows) {
-            "claude.exe"
-        } else {
-            "claude"
-        });
-        std::fs::write(&claude_bin, "#!/bin/sh\nexit 0\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&claude_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-
+        let data_dir = temp.path().join("data");
+        let mut config = legacy_hook_config("claude");
+        config["theme"] = "dark".into();
         let claude_cfg = home.join(".claude/settings.json");
-        std::fs::create_dir_all(claude_cfg.parent().unwrap()).unwrap();
-        let original_raw = "{\n  \"theme\": \"dark\"\n}\n";
-        std::fs::write(&claude_cfg, original_raw).unwrap();
-
-        let exe_with_spaces = temp.path().join("My App/bin/x0x");
-        setup_in_env(
-            "all",
-            false,
-            &home,
-            Some(&exe_with_spaces),
-            Some(bin_dir.as_os_str()),
-            &[],
-            false,
-        )
-        .unwrap();
-
-        assert!(claude_cfg.exists());
-        assert!(!home.join(".gemini/config/hooks.json").exists());
-        assert!(!home.join(".gemini/settings.json").exists());
-        assert!(!home.join(".grok/hooks/x0x-harness.json").exists());
-
-        let bak_path = backup_path_for(&claude_cfg);
-        assert_eq!(std::fs::read_to_string(&bak_path).unwrap(), original_raw);
-
-        let parsed: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&claude_cfg).unwrap()).unwrap();
-        let session_cmd = parsed["hooks"]["SessionStart"][0]["hooks"][0]["command"]
-            .as_str()
-            .unwrap();
-        let prompt_cmd = parsed["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
-            .as_str()
-            .unwrap();
-        let quoted_exe = shell_quote_arg(&exe_with_spaces.to_string_lossy());
-        assert!(session_cmd.starts_with(&quoted_exe), "{session_cmd}");
-        assert!(
-            session_cmd.contains("--event SessionStart"),
-            "{session_cmd}"
-        );
-        assert!(session_cmd.contains("--defer-ack"), "{session_cmd}");
-        assert!(
-            prompt_cmd.contains("--event UserPromptSubmit"),
-            "{prompt_cmd}"
-        );
-        assert!(prompt_cmd.contains("--defer-ack"), "{prompt_cmd}");
-
-        let newer_exe = temp.path().join("My App/v2/x0x");
-        setup_in_env(
-            "all",
-            false,
-            &home,
-            Some(&newer_exe),
-            Some(bin_dir.as_os_str()),
-            &[],
-            false,
-        )
-        .unwrap();
-        assert_eq!(std::fs::read_to_string(&bak_path).unwrap(), original_raw);
-
-        let mut edited: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&claude_cfg).unwrap()).unwrap();
-        edited["model"] = serde_json::json!("opus");
-        std::fs::write(&claude_cfg, serde_json::to_vec_pretty(&edited).unwrap()).unwrap();
-
-        setup_in_env(
-            "grok",
-            false,
-            &home,
-            Some(&newer_exe),
-            Some(bin_dir.as_os_str()),
-            &[],
-            false,
-        )
-        .unwrap();
+        let original = write_config(&claude_cfg, &config);
+        let old_bak = home.join(".claude/settings.json.x0x.bak");
+        std::fs::write(&old_bak, "pre-install copy").unwrap();
         let grok_cfg = home.join(".grok/hooks/x0x-harness.json");
-        assert!(grok_cfg.exists());
-        assert!(!backup_path_for(&grok_cfg).exists());
+        write_config(&grok_cfg, &legacy_hook_config("grok"));
+        std::fs::write(
+            home.join(".grok/hooks/x0x-harness.json.x0x.bak"),
+            "pre-install copy",
+        )
+        .unwrap();
+        let pending = data_dir.join("harnesses/claude/pending-ack.json");
+        std::fs::create_dir_all(pending.parent().unwrap()).unwrap();
+        std::fs::write(&pending, r#"{"pending_up_to_id":7}"#).unwrap();
 
-        setup_in_env("all", true, &home, None, None, &[], false).unwrap();
-        let after_remove: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&claude_cfg).unwrap()).unwrap();
-        assert_eq!(
-            after_remove,
-            serde_json::json!({"theme": "dark", "model": "opus"})
-        );
-        assert!(!bak_path.exists());
-        assert!(!grok_cfg.exists());
-    }
-
-    #[tokio::test]
-    async fn inbox_defer_ack_preserves_unread_on_timeout_and_broken_pipe() {
-        use std::sync::{Arc, Mutex};
-
-        struct InboxMockState {
-            cursor: u64,
-            delay_ms: u64,
-            items: Vec<serde_json::Value>,
-            ack_calls: Vec<u64>,
-        }
-
-        let state = Arc::new(Mutex::new(InboxMockState {
-            cursor: 0,
-            delay_ms: 0,
-            items: vec![
-                serde_json::json!({
-                    "id": 1,
-                    "is_self": false,
-                    "same_owner": true,
-                    "body_b64": BASE64.encode("msg-one"),
-                    "rider_provenance": {"sub_agent_id": "aa".repeat(32)}
-                }),
-                serde_json::json!({
-                    "id": 2,
-                    "is_self": false,
-                    "same_owner": true,
-                    "body_b64": BASE64.encode("msg-two"),
-                    "rider_provenance": {"sub_agent_id": "aa".repeat(32)}
-                }),
-            ],
-            ack_calls: Vec::new(),
-        }));
-
-        let st_get = Arc::clone(&state);
-        let st_ack = Arc::clone(&state);
-        let app = axum::Router::new()
-            .route(
-                "/rider/inbox",
-                axum::routing::get(move || {
-                    let st = Arc::clone(&st_get);
-                    async move {
-                        let (delay_ms, cursor, visible) = {
-                            let guard = st.lock().unwrap();
-                            let visible: Vec<_> = guard
-                                .items
-                                .iter()
-                                .filter(|it| it["id"].as_u64().unwrap_or(0) > guard.cursor)
-                                .cloned()
-                                .collect();
-                            (guard.delay_ms, guard.cursor, visible)
-                        };
-                        if delay_ms > 0 {
-                            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-                        }
-                        axum::Json(serde_json::json!({
-                            "ok": true,
-                            "cursor": cursor,
-                            "count": visible.len(),
-                            "items": visible,
-                        }))
-                    }
-                }),
-            )
-            .route(
-                "/rider/inbox/ack",
-                axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
-                    let st = Arc::clone(&st_ack);
-                    async move {
-                        let up_to = body["up_to_id"].as_u64().unwrap_or(0);
-                        let mut guard = st.lock().unwrap();
-                        guard.ack_calls.push(up_to);
-                        guard.cursor = guard.cursor.max(up_to);
-                        axum::Json(serde_json::json!({"ok": true, "cursor": guard.cursor}))
-                    }
-                }),
-            );
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        tokio::spawn(async move {
-            axum::serve(listener, app.into_make_service())
-                .with_graceful_shutdown(async {
-                    rx.await.ok();
-                })
-                .await
-                .ok();
-        });
-
-        let data_dir = tempfile::tempdir().unwrap();
-        let rider_state = HarnessLocalState {
-            label: "claude".to_string(),
-            sub_agent_id: "bb".repeat(32),
-            daemon_agent_id: "cc".repeat(32),
-            group_id: "g1".to_string(),
-            token_id: 1,
-            family_id: 1,
-            refresh_seq: 0,
-            expires_at_unix: u64::MAX / 2,
-            max_refresh_until: None,
-            groups: vec!["g1".to_string()],
-            scopes: vec!["inbox:read".to_string()],
-            bin: "claude".to_string(),
-            bin_path: None,
-            cwd: None,
+        let run = |target: &str, remove: bool| {
+            setup_in_env(target, remove, &home, Some(&data_dir), None, &[], false)
         };
-        save_local_state(data_dir.path(), &rider_state).unwrap();
-        save_rider_token(data_dir.path(), "claude", "tok").unwrap();
-        let base_url = format!("http://{addr}");
+        run("all", false).unwrap();
 
-        state.lock().unwrap().delay_ms = 250;
-        let mut rc =
-            RiderClient::open_in(data_dir.path().to_path_buf(), base_url.clone(), "claude")
-                .unwrap();
-        let mut buf = Vec::new();
-        let timed_out = tokio::time::timeout(
-            std::time::Duration::from_millis(50),
-            inbox_with_client(
-                &mut rc,
-                "claude",
-                false,
-                true,
-                50,
-                "claude",
-                Some("SessionStart"),
-                OutputFormat::Text,
-                &mut buf,
-            ),
-        )
-        .await;
-        assert!(timed_out.is_err());
-        assert_eq!(state.lock().unwrap().cursor, 0);
-        assert!(load_pending_hook_ack(data_dir.path(), "claude").is_none());
-
-        state.lock().unwrap().delay_ms = 0;
-        struct FailingWriter;
-        impl std::io::Write for FailingWriter {
-            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "hook timed out",
-                ))
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut fail_writer = FailingWriter;
-        let res = inbox_with_client(
-            &mut rc,
-            "claude",
-            false,
-            true,
-            50,
-            "claude",
-            Some("SessionStart"),
-            OutputFormat::Text,
-            &mut fail_writer,
-        )
-        .await;
-        assert!(res.is_err());
-        assert_eq!(state.lock().unwrap().cursor, 0);
-        assert!(load_pending_hook_ack(data_dir.path(), "claude").is_none());
-
-        let mut out1 = Vec::new();
-        inbox_with_client(
-            &mut rc,
-            "claude",
-            false,
-            true,
-            50,
-            "claude",
-            Some("SessionStart"),
-            OutputFormat::Text,
-            &mut out1,
-        )
-        .await
-        .unwrap();
-        let out1_json: serde_json::Value = serde_json::from_slice(&out1).unwrap();
+        let migrated = std::fs::read_to_string(&claude_cfg).unwrap();
         assert_eq!(
-            out1_json["hookSpecificOutput"]["hookEventName"].as_str(),
-            Some("SessionStart")
+            serde_json::from_str::<serde_json::Value>(&migrated).unwrap(),
+            serde_json::json!({"theme": "dark"})
         );
-        let ctx1 = out1_json["hookSpecificOutput"]["additionalContext"]
-            .as_str()
-            .unwrap();
-        assert!(
-            ctx1.contains("msg-one") && ctx1.contains("msg-two"),
-            "{ctx1}"
-        );
-        assert_eq!(state.lock().unwrap().cursor, 0);
-        assert_eq!(load_pending_hook_ack(data_dir.path(), "claude"), Some(2));
-
-        state.lock().unwrap().items.push(serde_json::json!({
-            "id": 3,
-            "is_self": false,
-            "same_owner": true,
-            "body_b64": BASE64.encode("msg-three"),
-            "rider_provenance": {"sub_agent_id": "aa".repeat(32)}
-        }));
-        let mut out2 = Vec::new();
-        inbox_with_client(
-            &mut rc,
-            "claude",
-            false,
-            true,
-            50,
-            "claude",
-            Some("UserPromptSubmit"),
-            OutputFormat::Text,
-            &mut out2,
-        )
-        .await
-        .unwrap();
-        let out2_json: serde_json::Value = serde_json::from_slice(&out2).unwrap();
+        let premigrate = premigrate_backup_path_for(&claude_cfg);
+        assert_eq!(std::fs::read_to_string(&premigrate).unwrap(), original);
         assert_eq!(
-            out2_json["hookSpecificOutput"]["hookEventName"].as_str(),
-            Some("UserPromptSubmit")
+            std::fs::read_to_string(&old_bak).unwrap(),
+            "pre-install copy"
         );
-        let ctx2 = out2_json["hookSpecificOutput"]["additionalContext"]
-            .as_str()
-            .unwrap();
-        assert!(
-            !ctx2.contains("msg-one") && !ctx2.contains("msg-two"),
-            "{ctx2}"
-        );
-        assert!(ctx2.contains("msg-three"), "{ctx2}");
-        assert_eq!(state.lock().unwrap().cursor, 2);
-        assert_eq!(load_pending_hook_ack(data_dir.path(), "claude"), Some(3));
+        assert!(!grok_cfg.exists(), "an x0x-only file is deleted");
+        assert!(!premigrate_backup_path_for(&grok_cfg).exists());
+        assert!(!pending.exists());
+        assert!(!home.join(".gemini").exists(), "no config file is created");
 
-        let _ = tx.send(());
+        std::fs::write(&claude_cfg, &migrated).unwrap();
+        run("all", false).unwrap();
+        run("claude", false).unwrap();
+        run("codex", false).unwrap();
+        run("all", true).unwrap();
+        assert_eq!(std::fs::read_to_string(&claude_cfg).unwrap(), migrated);
+        assert_eq!(std::fs::read_to_string(&premigrate).unwrap(), original);
+        assert!(run("cursor", false).is_err());
+
+        write_config(&claude_cfg, &config);
+        run("claude", true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&premigrate).unwrap(),
+            original,
+            "the backup is written once"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(home.join(".claude"))
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".x0x-tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
-    fn setup_preserves_user_bak_and_remove_continues_past_bad_config() {
+    fn migration_keeps_the_file_mode_and_writes_through_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("home");
-        let bin_dir = temp.path().join("bin");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::create_dir_all(&bin_dir).unwrap();
+        let dotfiles = temp.path().join("dotfiles/settings.json");
+        let mut config = legacy_hook_config("claude");
+        config["env"] = serde_json::json!({"TOKEN": "secret"});
+        write_config(&dotfiles, &config);
+        std::fs::set_permissions(&dotfiles, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = home.join(".claude/settings.json");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&dotfiles, &link).unwrap();
 
-        let claude_bin = bin_dir.join(if cfg!(windows) {
-            "claude.exe"
-        } else {
-            "claude"
-        });
-        std::fs::write(&claude_bin, "#!/bin/sh\nexit 0\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&claude_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            migrate_remove_hook_file(&link).unwrap(),
+            MigrateOutcome::RemovedHooks
+        );
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let raw = std::fs::read_to_string(&dotfiles).unwrap();
+        assert!(raw.contains("secret") && !raw.contains("harness inbox"));
+        for path in [dotfiles.clone(), premigrate_backup_path_for(&link)] {
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{}", path.display());
         }
 
-        let claude_cfg = home.join(".claude/settings.json");
-        std::fs::create_dir_all(claude_cfg.parent().unwrap()).unwrap();
-        std::fs::write(&claude_cfg, "{\"theme\":\"dark\"}\n").unwrap();
-        let user_bak = home.join(".claude/settings.json.bak");
-        std::fs::write(&user_bak, "user-backup-keep\n").unwrap();
-
-        let exe = temp.path().join("bin/x0x");
-        setup_in_env(
-            "claude",
-            false,
-            &home,
-            Some(&exe),
-            Some(bin_dir.as_os_str()),
-            &[],
-            false,
-        )
-        .unwrap();
-        let x0x_bak = backup_path_for(&claude_cfg);
-        assert!(x0x_bak.exists());
-        assert_eq!(
-            std::fs::read_to_string(&user_bak).unwrap(),
-            "user-backup-keep\n"
-        );
-
-        setup_in_env("claude", true, &home, None, None, &[], false).unwrap();
-        assert!(!x0x_bak.exists());
-        assert_eq!(
-            std::fs::read_to_string(&user_bak).unwrap(),
-            "user-backup-keep\n"
-        );
-
-        setup_in_env("grok", false, &home, Some(&exe), None, &[], false).unwrap();
-        let grok_cfg = home.join(".grok/hooks/x0x-harness.json");
-        assert!(grok_cfg.exists());
-
-        std::fs::write(&claude_cfg, "{not valid json").unwrap();
-        let err = setup_in_env("all", true, &home, None, None, &[], false).unwrap_err();
-        assert!(err.to_string().contains("failed to remove hooks"));
-        assert!(!grok_cfg.exists());
-        assert_eq!(
-            std::fs::read_to_string(&claude_cfg).unwrap(),
-            "{not valid json"
-        );
+        write_config(&dotfiles, &legacy_hook_config("claude"));
+        migrate_remove_hook_file(&link).unwrap();
+        assert!(link.exists(), "a linked file is not deleted");
+        assert_eq!(std::fs::read_to_string(&dotfiles).unwrap(), "{}\n");
     }
 
     #[test]
-    fn install_detection_ignores_x0x_only_files_from_prior_setup_all() {
+    fn setup_leaves_unparseable_config_alone_and_continues() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let claude_cfg = home.join(".claude/settings.json");
+        let grok_cfg = home.join(".grok/hooks/x0x-harness.json");
+        let jsonc = "{ // x0x harness inbox --as claude\n}";
+        for remove in [false, true] {
+            std::fs::create_dir_all(claude_cfg.parent().unwrap()).unwrap();
+            std::fs::write(&claude_cfg, jsonc).unwrap();
+            write_config(&grok_cfg, &legacy_hook_config("grok"));
+
+            let err = setup_in_env("all", remove, &home, None, None, &[], false).unwrap_err();
+            assert!(err.to_string().contains("failed to remove hooks"));
+            assert!(!grok_cfg.exists());
+            assert_eq!(std::fs::read_to_string(&claude_cfg).unwrap(), jsonc);
+            assert!(!premigrate_backup_path_for(&claude_cfg).exists());
+        }
+    }
+
+    #[test]
+    fn install_detection_ignores_files_that_x0x_wrote() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("home");
         let empty_bin = temp.path().join("empty-bin");
-        std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(&empty_bin).unwrap();
 
-        let exe = temp.path().join("x0x");
-        for target in ["claude", "antigravity", "gemini", "grok"] {
-            setup_in_env(target, false, &home, Some(&exe), None, &[], false).unwrap();
+        for target in &HOOK_TARGETS {
+            let path = target.path(&home);
+            write_config(&path, &legacy_hook_config(target.label));
+            std::fs::write(premigrate_backup_path_for(&path), "{}").unwrap();
         }
 
         for target in ["claude", "antigravity", "gemini", "grok"] {
@@ -7622,32 +7214,12 @@ mod tests {
             RiderClient::open_in(dir.path().to_path_buf(), format!("http://{addr}"), "claude")
                 .unwrap();
         let mut out = Vec::new();
-        inbox_with_client(
-            &mut rc,
-            "claude",
-            true,
-            false,
-            200,
-            "plain",
-            None,
-            OutputFormat::Json,
-            &mut out,
-        )
-        .await
-        .unwrap();
-        inbox_with_client(
-            &mut rc,
-            "claude",
-            true,
-            false,
-            0,
-            "plain",
-            None,
-            OutputFormat::Json,
-            &mut out,
-        )
-        .await
-        .unwrap();
+        inbox_with_client(&mut rc, "claude", true, 200, OutputFormat::Json, &mut out)
+            .await
+            .unwrap();
+        inbox_with_client(&mut rc, "claude", true, 0, OutputFormat::Json, &mut out)
+            .await
+            .unwrap();
 
         let _ = tx.send(());
         let uris = recorded_uris.lock().unwrap().clone();
@@ -8394,6 +7966,100 @@ mod tests {
     }
 
     #[test]
+    fn wakes_cli_handles_missing_file_limits_json_and_non_destructive_reads() {
+        use x0x_api::harness_wakes::{append_wake_log_entry, HarnessWakeLogEntry, WakeLogOutcome};
+
+        let dir = tempfile::tempdir().unwrap();
+
+        let mut missing_txt = Vec::new();
+        wakes_in_dir(dir.path(), 50, OutputFormat::Text, &mut missing_txt).unwrap();
+        assert_eq!(
+            String::from_utf8(missing_txt).unwrap().trim(),
+            "No wakes recorded yet."
+        );
+
+        let mut missing_json = Vec::new();
+        wakes_in_dir(dir.path(), 50, OutputFormat::Json, &mut missing_json).unwrap();
+        let parsed_empty: serde_json::Value = serde_json::from_slice(&missing_json).unwrap();
+        assert_eq!(parsed_empty, serde_json::json!({ "wakes": [] }));
+
+        assert!(wakes_in_dir(dir.path(), 0, OutputFormat::Text, &mut Vec::new()).is_err());
+
+        append_wake_log_entry(
+            dir.path(),
+            &HarnessWakeLogEntry {
+                timestamp_unix: 1_766_300_000,
+                harness: "claude".to_string(),
+                sender_agent_id: "aa".repeat(32),
+                sender_short_id: "aaaaaaaaaaaa".to_string(),
+                sender_display_name: Some("Winston".to_string()),
+                sender_human_name: Some("Ben".to_string()),
+                msg_id: Some("msg-1".to_string()),
+                channel: Some("dm".to_string()),
+                outcome: WakeLogOutcome::Dispatched,
+                reason: None,
+                preview: Some("Can you check\nthe PR? sk-secret123456".to_string()),
+                suppressed: None,
+            },
+        )
+        .unwrap();
+        append_wake_log_entry(
+            dir.path(),
+            &HarnessWakeLogEntry {
+                timestamp_unix: 1_766_300_060,
+                harness: "claude".to_string(),
+                sender_agent_id: "bb".repeat(32),
+                sender_short_id: "bbbbbbbbbbbb".to_string(),
+                sender_display_name: None,
+                sender_human_name: None,
+                msg_id: None,
+                channel: Some("dm".to_string()),
+                outcome: WakeLogOutcome::Refused,
+                reason: Some("refused_untrusted_sender".to_string()),
+                preview: None,
+                suppressed: Some(7),
+            },
+        )
+        .unwrap();
+
+        let mut read_one = Vec::new();
+        wakes_in_dir(dir.path(), 50, OutputFormat::Text, &mut read_one).unwrap();
+        let mut read_two = Vec::new();
+        wakes_in_dir(dir.path(), 50, OutputFormat::Text, &mut read_two).unwrap();
+        assert_eq!(
+            read_one, read_two,
+            "reading wakes twice must not consume entries"
+        );
+
+        let rendered = String::from_utf8(read_one).unwrap();
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines.len(), 2, "{rendered}");
+        assert!(
+            lines[0].contains(
+                "Winston (Ben) woke claude  [dispatched]  'Can you check the PR? [redacted]'"
+            ),
+            "{}",
+            lines[0]
+        );
+        assert!(!lines[0].contains("sk-secret"));
+        assert!(
+            lines[1].contains(
+                "bbbbbbbbbbbb woke claude  [refused: refused_untrusted_sender]  (+7 not logged)"
+            ),
+            "{}",
+            lines[1]
+        );
+
+        let mut limited_json = Vec::new();
+        wakes_in_dir(dir.path(), 1, OutputFormat::Json, &mut limited_json).unwrap();
+        let parsed_limited: serde_json::Value = serde_json::from_slice(&limited_json).unwrap();
+        let arr = parsed_limited["wakes"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["outcome"], "refused");
+        assert_eq!(arr[0]["reason"], "refused_untrusted_sender");
+    }
+
+    #[test]
     fn sse_frame_parser_handles_split_utf8_comments_and_multiple_frames() {
         let mut parser = SseFrameParser::default();
         let raw = b": keep-alive\n\nid: 7\r\nevent: inbox\r\ndata: {\"text\":\"gemini \xe2\x86\x92 @claude\"}\r\n\r\nid: 8\nevent: inbox\ndata: {\"ok\":true}\n\n";
@@ -8572,8 +8238,6 @@ mod tests {
             false,
             false,
             50,
-            "plain",
-            None,
             OutputFormat::Text,
             &mut out1,
         )
@@ -8623,8 +8287,6 @@ mod tests {
             false,
             false,
             50,
-            "plain",
-            None,
             OutputFormat::Text,
             &mut out2,
         )
@@ -8655,8 +8317,6 @@ mod tests {
             false,
             false,
             50,
-            "plain",
-            None,
             OutputFormat::Text,
             &mut out3,
         )
@@ -8893,8 +8553,6 @@ mod tests {
             true,
             false,
             1,
-            "plain",
-            None,
             OutputFormat::Text,
             &mut peek_timeout_out,
         )
@@ -8939,8 +8597,6 @@ mod tests {
             true,
             false,
             1,
-            "plain",
-            None,
             OutputFormat::Text,
             &mut peek_out,
         )
@@ -8965,8 +8621,6 @@ mod tests {
             false,
             true,
             1,
-            "plain",
-            None,
             OutputFormat::Text,
             &mut defer_out1,
         )
@@ -8990,8 +8644,6 @@ mod tests {
             false,
             true,
             1,
-            "plain",
-            None,
             OutputFormat::Text,
             &mut defer_out2,
         )
@@ -9051,8 +8703,6 @@ mod tests {
             false,
             false,
             1,
-            "plain",
-            None,
             OutputFormat::Text,
             &mut normal_out,
         )
@@ -9233,8 +8883,6 @@ mod tests {
             false,
             false,
             1,
-            "plain",
-            None,
             OutputFormat::Text,
             &mut Vec::new(),
         )

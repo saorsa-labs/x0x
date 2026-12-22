@@ -290,6 +290,14 @@ pub(in crate::server) async fn handle_join_request_outcome_typed_payload(
     .await
     {
         Ok(true) => {
+            super::lifecycle_events::emit_join_request_refused(
+                state,
+                &outcome.group_id,
+                &outcome.request_id,
+                outcome.reason.as_str(),
+                outcome.reason.is_retryable(),
+            )
+            .await;
             tracing::warn!(
                 group_id = %crate::logging::LogHexId::group(&outcome.group_id),
                 request_id = %outcome.request_id,
@@ -409,18 +417,32 @@ async fn reseal_join_request_over_head(
 
 /// `own_join_request` of `GET /groups/:id`: this daemon's own pending
 /// request on the group, with the authority's refusal when one was
-/// received. `Null` when this daemon has no pending request there.
+/// received, or its newest request when that one was rejected. `Null`
+/// otherwise.
 pub(in crate::server) async fn own_join_request_json(
     state: &AppState,
     info: &crate::groups::GroupInfo,
 ) -> serde_json::Value {
     let local_hex = hex::encode(state.agent.agent_id().as_bytes());
-    let Some(request) = info
-        .join_requests
-        .values()
-        .find(|r| r.requester_agent_id == local_hex && r.is_pending())
-    else {
-        return serde_json::Value::Null;
+    let own_requests = || {
+        info.join_requests
+            .values()
+            .filter(|r| r.requester_agent_id == local_hex)
+    };
+    let Some(request) = own_requests().find(|r| r.is_pending()) else {
+        return own_requests()
+            .max_by_key(|r| (r.created_at, r.reviewed_at))
+            .filter(|r| {
+                r.status == crate::groups::JoinRequestStatus::Rejected
+                    && !info.has_active_member(&local_hex)
+            })
+            .map_or(serde_json::Value::Null, |r| {
+                serde_json::json!({
+                    "request_id": r.request_id,
+                    "status": "rejected",
+                    "created_at": r.created_at,
+                })
+            });
     };
     let refusal = find_requester_offer(state, info.stable_group_id(), &request.request_id)
         .await

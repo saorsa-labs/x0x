@@ -102,6 +102,32 @@ pub async fn profile(client: &DaemonClient) -> Result<()> {
     client.run_get("/profile").await
 }
 
+/// Format the post-`x0x profile set --display-name <X>` human clarification
+/// distinguishing this x0x daemon's display name from enrolled AI harness labels.
+pub(crate) fn format_profile_display_name_note(
+    display_name: &str,
+    enrolled_harnesses: &[String],
+) -> Option<String> {
+    let clean_name = x0x_api::harness_wakes::sanitize_display_name(display_name, 64)?;
+    if enrolled_harnesses.is_empty() {
+        Some(format!(
+            "Note: \"{clean_name}\" is the display name of this x0x daemon shown to peers; enrolled AI harnesses keep their own labels (for example, claude).\n\
+             To let another user wake an enrolled harness by DM, cover its label in the grant: x0x grant dm --user <USER_ID> --harness <label>"
+        ))
+    } else {
+        let labels = enrolled_harnesses.join(", ");
+        let flags = enrolled_harnesses
+            .iter()
+            .map(|label| format!("--harness {label}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        Some(format!(
+            "Note: \"{clean_name}\" is the display name of this x0x daemon shown to peers; enrolled AI harnesses keep their own labels ({labels}).\n\
+             To let another user wake an enrolled harness by DM, cover its label in the grant: x0x grant dm --user <USER_ID> {flags}"
+        ))
+    }
+}
+
 /// `x0x profile set` — PUT /profile (partial update; omitted names are kept).
 ///
 /// The daemon persists the names and, for `display_name`, live-updates the
@@ -112,6 +138,26 @@ pub async fn profile_set(
     display_name: Option<&str>,
     machine_name: Option<&str>,
 ) -> Result<()> {
+    let mut stdout = std::io::stdout();
+    profile_set_with_note_writer(
+        client,
+        client.instance_dir(),
+        human_name,
+        display_name,
+        machine_name,
+        &mut stdout,
+    )
+    .await
+}
+
+async fn profile_set_with_note_writer(
+    client: &DaemonClient,
+    data_dir: Option<&std::path::Path>,
+    human_name: Option<&str>,
+    display_name: Option<&str>,
+    machine_name: Option<&str>,
+    note_out: &mut dyn std::io::Write,
+) -> Result<()> {
     let body = serde_json::json!({
         "human_name": human_name,
         "display_name": display_name,
@@ -119,6 +165,16 @@ pub async fn profile_set(
     });
     let resp = client.put("/profile", &body).await?;
     print_value(client.format(), &resp);
+    if matches!(client.format(), OutputFormat::Text) && !client.dumping_requests() {
+        if let Some(name) = display_name.map(str::trim).filter(|s| !s.is_empty()) {
+            let enrolled = data_dir
+                .map(super::harness::enrolled_local_harness_labels)
+                .unwrap_or_default();
+            if let Some(note) = format_profile_display_name_note(name, &enrolled) {
+                let _ = writeln!(note_out, "{note}");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1741,5 +1797,105 @@ mod tests {
             note_no_addr.contains("dial addresses omitted"),
             "{note_no_addr}"
         );
+    }
+
+    #[tokio::test]
+    async fn profile_set_display_name_prints_harness_note_in_text_mode_only() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("harnesses.json"),
+            r#"{"schema_version":2,"harnesses":{"claude":{"label":"claude"}}}"#,
+        )
+        .unwrap();
+
+        let (url, _shutdown) = start_mock_server(serde_json::json!({
+            "ok": true,
+            "profile": { "display_name": "Klaus" }
+        }))
+        .await;
+
+        let text_client = DaemonClient::new(None, Some(&url), OutputFormat::Text).unwrap();
+        let mut text_note = Vec::new();
+        profile_set_with_note_writer(
+            &text_client,
+            Some(dir.path()),
+            None,
+            Some("Klaus"),
+            None,
+            &mut text_note,
+        )
+        .await
+        .unwrap();
+        let note_str = String::from_utf8(text_note).unwrap();
+        assert!(
+            note_str.contains("\"Klaus\" is the display name of this x0x daemon"),
+            "{note_str}"
+        );
+        assert!(note_str.contains("(claude)"), "{note_str}");
+        assert!(
+            note_str.contains("x0x grant dm --user <USER_ID> --harness claude"),
+            "{note_str}"
+        );
+
+        // Clearing display_name (`""`) or setting only human_name prints no note.
+        let mut empty_note = Vec::new();
+        profile_set_with_note_writer(
+            &text_client,
+            Some(dir.path()),
+            Some("Olga"),
+            Some(""),
+            None,
+            &mut empty_note,
+        )
+        .await
+        .unwrap();
+        assert!(empty_note.is_empty());
+
+        // `--json` output stays untouched (zero extra note lines).
+        let json_client = DaemonClient::new(None, Some(&url), OutputFormat::Json).unwrap();
+        let mut json_note = Vec::new();
+        profile_set_with_note_writer(
+            &json_client,
+            Some(dir.path()),
+            None,
+            Some("Klaus"),
+            None,
+            &mut json_note,
+        )
+        .await
+        .unwrap();
+        assert!(json_note.is_empty());
+    }
+
+    #[test]
+    fn format_profile_display_name_note_lists_enrolled_harnesses_and_skips_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("harnesses.json"),
+            r#"{"schema_version":2,"harnesses":{"claude":{"label":"claude"},"gemini":{"label":"gemini"}}}"#,
+        )
+        .unwrap();
+        let labels = crate::cli::commands::harness::enrolled_local_harness_labels(dir.path());
+        assert_eq!(labels, vec!["claude".to_string(), "gemini".to_string()]);
+
+        let note = format_profile_display_name_note("Klaus", &labels).unwrap();
+        assert!(
+            note.contains("\"Klaus\" is the display name of this x0x daemon shown to peers"),
+            "{note}"
+        );
+        assert!(note.contains("(claude, gemini)"), "{note}");
+        assert!(
+            note.contains("x0x grant dm --user <USER_ID> --harness claude --harness gemini"),
+            "{note}"
+        );
+
+        let fallback = format_profile_display_name_note("Klaus", &[]).unwrap();
+        assert!(fallback.contains("(for example, claude)"), "{fallback}");
+        assert!(
+            fallback.contains("x0x grant dm --user <USER_ID> --harness <label>"),
+            "{fallback}"
+        );
+
+        assert!(format_profile_display_name_note("   \n\t  ", &labels).is_none());
     }
 }
