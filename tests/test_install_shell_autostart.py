@@ -38,6 +38,14 @@ def installer_tools(tmp: Path) -> Path:
     return build_installer_tools(tmp / "installer-tools", extra=("python3",))
 
 
+def unsupervised_env() -> dict[str, str]:
+    """Environment for a mock daemon that install.sh must see as unsupervised.
+    A CI runner that is itself a systemd service exports INVOCATION_ID, and
+    install.sh reads the daemon's own environment from /proc on Linux."""
+    markers = ("INVOCATION_ID", "X0X_SUPERVISED")
+    return {k: v for k, v in os.environ.items() if k not in markers}
+
+
 def write_executable(path: Path, contents: str) -> None:
     path.write_text(contents, encoding="utf-8")
     path.chmod(0o755)
@@ -2755,7 +2763,7 @@ esac
         for os_name in ("Darwin", "Linux"):
             with self.subTest(os_name=os_name), tempfile.TemporaryDirectory() as tmpdir:
                 tmp = Path(tmpdir)
-                sleeper = subprocess.Popen(["sleep", "60"])
+                sleeper = subprocess.Popen(["sleep", "60"], env=unsupervised_env())
                 try:
                     paths = self._prepare_fixture(
                         tmp,
@@ -3030,7 +3038,7 @@ while :; do
 done
 """,
                 )
-                holder = subprocess.Popen(["sh", str(live_x0xd)])
+                holder = subprocess.Popen(["sh", str(live_x0xd)], env=unsupervised_env())
                 write_executable(
                     paths["fake_bin"] / "ps",
                     f"""#!/usr/bin/env sh
@@ -3118,7 +3126,7 @@ exit 0
                 ).items():
                     (tmp / "files" / name).write_bytes(data)
 
-                unrelated = subprocess.Popen(["sleep", "60"])
+                unrelated = subprocess.Popen(["sleep", "60"], env=unsupervised_env())
                 write_executable(
                     paths["fake_bin"] / "ps",
                     f"""#!/usr/bin/env sh

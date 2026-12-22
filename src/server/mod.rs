@@ -391,7 +391,7 @@ pub fn is_owner_mismatch_error(err: &anyhow::Error) -> bool {
 /// Process exit status for a fatal `x0xd` startup or runtime error.
 ///
 /// Maps [`OwnerMismatchError`] (all platforms) and — on Linux when running
-/// under `systemd` supervision — an [`instance_lock::InstanceLockError::Held`]
+/// under `systemd` supervision — an `instance_lock::InstanceLockError::Held`
 /// whose recorded holder PID is a live peer `x0xd` to
 /// [`EXIT_CODE_CONFIG_ERROR`] (`78`), so `RestartPreventExitStatus=78` stops
 /// the respawn loop without masking unrelated errors.
