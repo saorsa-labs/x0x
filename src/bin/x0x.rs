@@ -7167,6 +7167,10 @@ mod tests {
             (true, ForeignWakeProfile::TextOnly)
         );
         assert_eq!(
+            resolve_enrol_foreign_wake("omp", false, false, None)?,
+            (true, ForeignWakeProfile::TextOnly)
+        );
+        assert_eq!(
             resolve_enrol_foreign_wake("claude", false, true, None)?,
             (false, ForeignWakeProfile::Off)
         );
@@ -7175,8 +7179,7 @@ mod tests {
             (true, ForeignWakeProfile::Off)
         );
         for bin in [
-            "gemini", "agy", "grok", "pi", "omp", "codex", "droid", "amp", "legacy", "cursor",
-            "mycli",
+            "gemini", "agy", "grok", "pi", "codex", "droid", "amp", "legacy", "cursor", "mycli",
         ] {
             assert_eq!(
                 resolve_enrol_foreign_wake(bin, false, false, None)?,

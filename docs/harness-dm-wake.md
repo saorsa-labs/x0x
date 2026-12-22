@@ -20,7 +20,7 @@ Direct messages addressed to an enrolled local AI harness can wake that harness 
 ### Who may wake whom
 
 - **Same owner:** A verified DM from one of your own agents or daemons wakes any enrolled harness under the same-owner lockdown.
-- **Another owner:** Any enrolled harness profile with a verified text-only mode can be woken by another owner's agent (`claude` today; see [Harness adapters](harness-adapters.md)). Custom profiles and profiles without a verified text-only mode fail closed without spawning and record `foreign_wake_unsupported`.
+- **Another owner:** Any enrolled harness profile with a verified text-only mode can be woken by another owner's agent (`claude` and `omp` today; see [Harness adapters](harness-adapters.md)). Custom profiles and profiles without a verified text-only mode fail closed without spawning and record `foreign_wake_unsupported`.
   - **Authorisation:** The sender must be a `Trusted` contact or hold an active, unrevoked `dm` ShareGrant that names the target harness (`x0x grant dm --harness <LABEL>`).
   - **Defaults and local owner control:** Cross-user wake defaults ON (`allow_foreign_wake: true`, `foreign_wake_profile: "text_only"`) for profiles with a verified text-only mode, and OFF for profiles without one. Only the local owner can enable or disable it (`--no-foreign-wake` at enrolment or `x0x harness foreign-wake <LABEL> off`). Remote senders and grants cannot widen the profile.
   - **Text-only isolation:** Cross-owner wakes always run text-only: no tools, no MCP, no user settings, a scrubbed environment, an empty `0700` temporary working folder, and `<untrusted_message>...</untrusted_message>` fencing.
