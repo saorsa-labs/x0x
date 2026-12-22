@@ -1576,3 +1576,209 @@ fn notify_config_wake_notifications_defaults_true_and_parses_opt_out_cleanly() {
     assert!(!opt_out_cfg.notify.wake_notifications);
     assert!(opt_out_findings.is_clean());
 }
+
+#[tokio::test]
+async fn webhook_direct_send_selector_delivers_outbox_terminal_events() {
+    let wh_check = WebhookConfig {
+        name: "all-selectors".to_string(),
+        url: "https://example.com/hook".to_string(),
+        allowed_hosts: vec!["example.com".to_string()],
+        events: vec![
+            "dm".to_string(),
+            "mention".to_string(),
+            "direct_send".to_string(),
+            "group:g1".to_string(),
+            "topic:news".to_string(),
+        ],
+        ..WebhookConfig::default()
+    };
+    ValidatedWebhook::validate(&wh_check)
+        .expect("direct_send selector validates alongside existing 4");
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (recv_addr, mut posts, recv_task) = start_capture_receiver().await;
+    let ds_wh = WebhookConfig {
+        name: "outbox-hook".to_string(),
+        url: format!("http://{recv_addr}/hook/secret-path-id"),
+        allowed_hosts: vec!["127.0.0.1".to_string()],
+        events: vec!["direct_send".to_string()],
+        fast_window_ms: 40,
+        batch_window_ms: 200,
+        max_per_hour: 20,
+        max_per_day: 100,
+        body_mode: WebhookBodyMode::Full,
+        max_text_chars: 1000,
+        allow_insecure_loopback_for_test: true,
+        ..WebhookConfig::default()
+    };
+
+    let plane = format!("x0x.test.webhook.direct_send.{}", std::process::id());
+    let cfg = hermetic_daemon_config(tmp.path(), &plane, vec![ds_wh]);
+    let handle = serve_with_options(cfg, test_serve_options())
+        .await
+        .expect("serve daemon");
+    let state = handle.test_state.upgrade().expect("live state");
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let peer = AgentId([0x9a; 32]);
+    let peer_hex = hex::encode(peer.as_bytes());
+    let self_id = state.agent.agent_id();
+    let now_ms = crate::dm::now_unix_ms();
+    let empty_ledger = crate::server::routes::direct_outbox::LedgerReceipt {
+        status: crate::dm::DmReceiptStatus::Unknown,
+        digest: None,
+        machine: None,
+    };
+
+    struct OkTransport;
+    impl crate::server::routes::direct_outbox::DirectSendTransport for OkTransport {
+        fn recipient_blocked(
+            &self,
+            _recipient: AgentId,
+        ) -> crate::server::routes::direct_outbox::TransportFuture<'_, bool> {
+            Box::pin(async { false })
+        }
+        fn send(
+            &self,
+            _recipient: AgentId,
+            _payload: Vec<u8>,
+            _config: crate::dm::DmSendConfig,
+            _budget: Duration,
+        ) -> crate::server::routes::direct_outbox::TransportFuture<'_, Result<(), crate::dm::DmError>>
+        {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let mk_ob = |lid: &str, until_ms: u64| {
+        let rid = crate::dm::DmLogicalId::parse(lid)
+            .unwrap()
+            .request_id(self_id, peer);
+        crate::server::routes::direct_outbox::DirectSendObligation {
+            recipient: peer_hex.clone(),
+            logical_id: lid.to_string(),
+            request_id: hex::encode(rid),
+            payload: b"secret-outbox-dm".to_vec(),
+            deliver_until_ms: until_ms,
+            first_seen_ms: now_ms,
+            retry_count: 0,
+            next_retry_at_ms: 60_000,
+            last_error: None,
+            options: Default::default(),
+        }
+    };
+
+    assert_eq!(
+        state
+            .direct_send_outbox
+            .enqueue(mk_ob("wh-deliv", now_ms + 60_000), empty_ledger)
+            .await,
+        crate::server::routes::direct_outbox::EnqueueOutcome::Queued
+    );
+    assert_eq!(
+        state
+            .direct_send_outbox
+            .enqueue(mk_ob("wh-exp", now_ms + 5_000), empty_ledger)
+            .await,
+        crate::server::routes::direct_outbox::EnqueueOutcome::Queued
+    );
+    state
+        .direct_send_outbox
+        .step(
+            crate::server::routes::direct_outbox::DirectSendNow {
+                wall_ms: now_ms + 5_000,
+                mono_ms: 60_000,
+            },
+            &|_| empty_ledger,
+            &OkTransport,
+        )
+        .await;
+
+    let mut seen_kinds = Vec::new();
+    while seen_kinds.len() < 2 {
+        let post = tokio::time::timeout(Duration::from_secs(3), posts.recv())
+            .await
+            .expect("direct_send webhook timeout")
+            .expect("direct_send webhook post");
+        let body: WebhookPostBody = serde_json::from_slice(&post.body).expect("webhook json");
+        assert_eq!(body.webhook, "outbox-hook");
+        for item in body.items {
+            assert_eq!(item.from, peer_hex);
+            assert!(
+                !item
+                    .text
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("secret-outbox-dm"),
+                "webhook must never leak outbox payload bytes"
+            );
+            seen_kinds.push(item.kind);
+        }
+    }
+    seen_kinds.sort();
+    assert_eq!(
+        seen_kinds,
+        vec![
+            "direct_send.delivered".to_string(),
+            "direct_send.expired".to_string(),
+        ]
+    );
+
+    let cancel_rid = mk_ob("wh-reused", 0).request_id_bytes().unwrap();
+    for round in ["first", "reused"] {
+        assert_eq!(
+            state
+                .direct_send_outbox
+                .enqueue(mk_ob("wh-reused", now_ms + 600_000), empty_ledger)
+                .await,
+            crate::server::routes::direct_outbox::EnqueueOutcome::Queued
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while state.direct_send_outbox.cancel(&peer, &cancel_rid).await
+                != crate::server::routes::direct_outbox::CancelOutcome::Cancelled
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("cancel the queued send");
+        let post = tokio::time::timeout(Duration::from_secs(3), posts.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{round} cancel must reach the webhook"))
+            .expect("cancelled webhook post");
+        let body: WebhookPostBody = serde_json::from_slice(&post.body).expect("webhook json");
+        assert_eq!(body.items.len(), 1);
+        assert_eq!(body.items[0].kind, "direct_send.cancelled");
+        assert_eq!(body.items[0].request_id, Some(hex::encode(cancel_rid)));
+        // The dedupe key is stored after the receiver answers.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    tokio::task::yield_now().await;
+    let noise = crate::server::sse::SseEvent {
+        event_type: "test.noise".to_string(),
+        data: serde_json::Value::Null,
+    };
+    for _ in 0..300u16 {
+        let _ = state.broadcast_tx.send(noise.clone());
+    }
+    let resync_post = tokio::time::timeout(Duration::from_secs(3), posts.recv())
+        .await
+        .expect("direct_send.resync webhook timeout")
+        .expect("direct_send.resync webhook post");
+    let resync_body: WebhookPostBody =
+        serde_json::from_slice(&resync_post.body).expect("resync webhook json");
+    assert!(
+        resync_body
+            .items
+            .iter()
+            .any(|item| item.kind == "direct_send.resync"
+                && item.flags.iter().any(|f| f == "resync")),
+        "expected direct_send.resync item on lag, got {:?}",
+        resync_body.items
+    );
+
+    drop(state);
+    handle.shutdown_and_wait().await.expect("shutdown");
+    recv_task.abort();
+}

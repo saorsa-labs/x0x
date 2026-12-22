@@ -60,7 +60,7 @@ pub(super) use contacts::{
 pub(super) use direct::{
     connect_agent, connect_machine, direct_cancel, direct_connections, direct_message_send_config,
     direct_receipt, direct_requests_accept, direct_requests_drop, direct_requests_list,
-    direct_send,
+    direct_send, DIRECT_REQUEST_ACCEPTED_EVENT, DIRECT_REQUEST_DROPPED_EVENT,
 };
 pub(super) use discovery::{
     agent_reachability, agents_by_user_handler, discovered_agent, discovered_agent_entry,

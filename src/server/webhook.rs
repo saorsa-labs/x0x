@@ -113,7 +113,7 @@ pub struct WebhookConfig {
     /// Optional path to a `0600` file containing the `X-X0x-Signature` HMAC secret.
     #[serde(default)]
     pub signing_secret_file: Option<PathBuf>,
-    /// Event selectors (`dm`, `mention`, `group:<group_id>`, `topic:<topic>`).
+    /// Event selectors (`dm`, `mention`, `direct_send`, `group:<group_id>`, `topic:<topic>`).
     #[serde(default)]
     pub events: Vec<String>,
     /// Optional 64-hex sender allowlist; when non-empty, only verified DMs from listed senders are delivered.
@@ -527,6 +527,7 @@ fn normalize_host(host: &str) -> String {
 enum EventFilter {
     Dm,
     Mention,
+    DirectSend,
     Group(String),
     Topic(String),
 }
@@ -537,6 +538,9 @@ fn parse_event_filter(raw: &str) -> Result<EventFilter, WebhookConfigError> {
     }
     if raw == "mention" {
         return Ok(EventFilter::Mention);
+    }
+    if raw == "direct_send" {
+        return Ok(EventFilter::DirectSend);
     }
     if let Some(gid) = raw.strip_prefix("group:") {
         if !gid.is_empty() {
@@ -671,6 +675,12 @@ impl ValidatedWebhook {
         self.events
             .iter()
             .any(|e| matches!(e, EventFilter::Mention))
+    }
+
+    fn wants_direct_send(&self) -> bool {
+        self.events
+            .iter()
+            .any(|e| matches!(e, EventFilter::DirectSend))
     }
 
     fn group_ids(&self) -> Vec<String> {
@@ -1808,6 +1818,7 @@ impl WebhookService {
         let mut tasks = self.tasks.lock().await;
         let mut dm_subscribers: Vec<TargetSubscriber> = Vec::new();
         let mut mention_subscribers: Vec<TargetSubscriber> = Vec::new();
+        let mut direct_send_subscribers: Vec<TargetSubscriber> = Vec::new();
         let mut group_subscribers: std::collections::HashMap<String, Vec<TargetSubscriber>> =
             std::collections::HashMap::new();
         let mut group_query_aliases: std::collections::HashMap<String, Vec<String>> =
@@ -1838,6 +1849,9 @@ impl WebhookService {
             }
             if target.config.wants_mention() {
                 mention_subscribers.push(make_sub());
+            }
+            if target.config.wants_direct_send() {
+                direct_send_subscribers.push(make_sub());
             }
             for raw_gid in target.config.group_ids() {
                 let resolved = {
@@ -1970,6 +1984,16 @@ impl WebhookService {
             let t_cancel = self.cancel.clone();
             tasks.spawn(async move {
                 run_topic_source(t_state, topic, subs, t_dedupe, t_cancel).await;
+            });
+        }
+
+        if !direct_send_subscribers.is_empty() {
+            let ds_state = Arc::clone(&state);
+            let ds_dedupe = Arc::clone(&dedupe);
+            let ds_cancel = self.cancel.clone();
+            tasks.spawn(async move {
+                run_direct_send_source(ds_state, direct_send_subscribers, ds_dedupe, ds_cancel)
+                    .await;
             });
         }
     }
@@ -2730,6 +2754,150 @@ async fn run_topic_source(
                             msg_id: None,
                             request_id: None,
                             flags: Vec::new(),
+                        },
+                    };
+                    try_enqueue_to_target(&sub.stats, &sub.tx, queued);
+                }
+            }
+        }
+    }
+}
+
+async fn run_direct_send_source(
+    state: Arc<AppState>,
+    subscribers: Vec<TargetSubscriber>,
+    dedupe: Arc<StdMutex<WebhookDedupeStore>>,
+    cancel: CancellationToken,
+) {
+    let mut rx = state.broadcast_tx.subscribe();
+    let mut shutdown_rx = state.shutdown_notify.subscribe();
+    let local_agent_hex = hex::encode(state.agent.agent_id().as_bytes());
+    let mut lag_seq: u64 = 0;
+
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            () = state.shutdown_started.cancelled() => break,
+            _ = shutdown_rx.changed() => break,
+            res = rx.recv() => {
+                let event = match res {
+                    Ok(ev) => ev,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(
+                            skipped,
+                            "webhook direct_send source lagged behind broadcast stream"
+                        );
+                        let now_ms = unix_now_ms();
+                        lag_seq = lag_seq.wrapping_add(1);
+                        let raw_text = serde_json::json!({
+                            "type": "resync",
+                            "stream": "direct_send",
+                            "skipped": skipped,
+                        })
+                        .to_string();
+                        let dedupe_key = format!("direct_send:resync:{now_ms}:{lag_seq}");
+                        for sub in &subscribers {
+                            let text = format_item_text(
+                                &raw_text,
+                                sub.config.body_mode,
+                                sub.config.max_text_chars,
+                            );
+                            let queued = QueuedWebhookItem {
+                                dedupe_key: dedupe_key.clone(),
+                                lane: Lane::Fast,
+                                enqueued_at_ms: now_ms,
+                                item: WebhookPayloadItem {
+                                    kind: "direct_send.resync".to_string(),
+                                    from: local_agent_hex.clone(),
+                                    from_name: None,
+                                    group_id: None,
+                                    topic: None,
+                                    ts: now_ms,
+                                    text,
+                                    msg_id: None,
+                                    request_id: None,
+                                    flags: vec!["resync".to_string()],
+                                },
+                            };
+                            try_enqueue_to_target(&sub.stats, &sub.tx, queued);
+                        }
+                        continue;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
+                if !super::routes::direct_outbox::is_direct_send_event(&event.event_type) {
+                    continue;
+                }
+                let recipient = event
+                    .data
+                    .get("agent_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let request_id = event
+                    .data
+                    .get("request_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let is_late = event
+                    .data
+                    .get("late")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let ts = event
+                    .data
+                    .get("delivered_at_ms")
+                    .or_else(|| event.data.get("failed_at_ms"))
+                    .or_else(|| event.data.get("cancelled_at_ms"))
+                    .or_else(|| event.data.get("expired_at_ms"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or_else(unix_now_ms);
+                let flags = if is_late {
+                    vec!["late".to_string()]
+                } else {
+                    Vec::new()
+                };
+                let from_name = resolve_from_name(&state, &recipient).await;
+                // A logical id can be sent again after `cancelled`, `expired` or
+                // `failed`, so the request id alone does not name one outcome.
+                let dedupe_key = format!(
+                    "direct_send:{}:{}:{}:{ts}:{}",
+                    event.event_type,
+                    request_id.as_deref().unwrap_or_default(),
+                    event
+                        .data
+                        .get("payload_digest")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default(),
+                    if is_late { "late" } else { "0" }
+                );
+                let now_ms = unix_now_ms();
+                let raw_text = event.data.to_string();
+                for sub in &subscribers {
+                    if dedupe_already_delivered(&dedupe, sub.config.name.clone(), dedupe_key.clone()).await {
+                        continue;
+                    }
+                    let text = format_item_text(
+                        &raw_text,
+                        sub.config.body_mode,
+                        sub.config.max_text_chars,
+                    );
+                    let queued = QueuedWebhookItem {
+                        dedupe_key: dedupe_key.clone(),
+                        lane: Lane::Fast,
+                        enqueued_at_ms: now_ms,
+                        item: WebhookPayloadItem {
+                            kind: event.event_type.clone(),
+                            from: recipient.clone(),
+                            from_name: from_name.clone(),
+                            group_id: None,
+                            topic: None,
+                            ts,
+                            text,
+                            msg_id: None,
+                            request_id: request_id.clone(),
+                            flags: flags.clone(),
                         },
                     };
                     try_enqueue_to_target(&sub.stats, &sub.tx, queued);

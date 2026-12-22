@@ -1700,3 +1700,132 @@ fn request_kind(ep: &EndpointDef) -> &'static str {
         RequestSpec::Passthrough => "Passthrough",
     }
 }
+
+#[test]
+fn direct_receipt_wait_cli_checks_help_cap_output_and_exit_status() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    let help = run_cli(&[
+        "direct".to_string(),
+        "receipt".to_string(),
+        "--help".to_string(),
+    ])
+    .expect("spawn help");
+    assert!(help.status.success(), "help failed: {:?}", help);
+    let help_stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        help_stdout.contains("86400"),
+        "CLI help must mention the 86400 s cap: {help_stdout}"
+    );
+
+    let peer = "aa".repeat(32);
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock listener");
+    let addr = listener.local_addr().expect("local addr");
+    let seen_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_requests);
+
+    let server = std::thread::spawn(move || {
+        for idx in 0..3 {
+            let (mut stream, _) = listener.accept().expect("accept request");
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).expect("read request");
+            let req_line = String::from_utf8_lossy(&buf[..n])
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            seen_clone.lock().unwrap().push(req_line);
+            let body = if idx == 1 {
+                serde_json::json!({
+                    "ok": true,
+                    "logical_id": "order-8",
+                    "agent_id": "aa".repeat(32),
+                    "status": "queued",
+                    "timed_out": true,
+                })
+            } else {
+                serde_json::json!({
+                    "ok": true,
+                    "logical_id": "order-7",
+                    "agent_id": "aa".repeat(32),
+                    "status": "delivered",
+                })
+            }
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).expect("write response");
+        }
+    });
+
+    let scratch = tempfile::tempdir().expect("scratch dir");
+    let run_receipt = |extra_args: &[&str]| -> std::process::Output {
+        let scratch_str = scratch.path().to_string_lossy().to_string();
+        let mut cmd = Command::new(bin_path());
+        cmd.arg("--api")
+            .arg(format!("http://{addr}"))
+            .args(extra_args)
+            .env("HOME", &scratch_str)
+            .env("X0X_HOME", &scratch_str)
+            .env("XDG_DATA_HOME", &scratch_str)
+            .env("TMPDIR", &scratch_str)
+            .env("X0X_API_TOKEN", "dummy-test-token")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd.spawn()
+            .expect("spawn x0x")
+            .wait_with_output()
+            .expect("wait x0x")
+    };
+
+    let ok_out = run_receipt(&[
+        "--json", "direct", "receipt", "order-7", &peer, "--wait", "15",
+    ]);
+    assert!(
+        ok_out.status.success(),
+        "delivered receipt must exit 0; stderr={}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_json: serde_json::Value =
+        serde_json::from_slice(&ok_out.stdout).expect("delivered JSON stdout");
+    assert_eq!(ok_json["status"], "delivered");
+    assert_eq!(ok_json["logical_id"], "order-7");
+
+    let timeout_out = run_receipt(&["direct", "receipt", "order-8", &peer, "--wait", "1"]);
+    assert!(
+        !timeout_out.status.success(),
+        "timed_out receipt must exit non-zero"
+    );
+    let timeout_stdout = String::from_utf8_lossy(&timeout_out.stdout);
+    let timeout_stderr = String::from_utf8_lossy(&timeout_out.stderr);
+    assert!(
+        timeout_stdout.contains("status: queued") && timeout_stdout.contains("timed_out: true"),
+        "expected receipt status on stdout, got: {timeout_stdout}"
+    );
+    assert!(
+        timeout_stderr.contains("timed out waiting for receipt order-8 (status: queued)"),
+        "expected timeout error on stderr, got: {timeout_stderr}"
+    );
+
+    let cap_out = run_receipt(&[
+        "--json", "direct", "receipt", "order-7", &peer, "--wait", "100000",
+    ]);
+    assert!(cap_out.status.success());
+    let cap_stderr = String::from_utf8_lossy(&cap_out.stderr);
+    assert!(
+        cap_stderr.contains("86400"),
+        "expected 86400 cap notice on stderr, got: {cap_stderr}"
+    );
+
+    server.join().expect("mock server thread");
+    let reqs = seen_requests.lock().unwrap().clone();
+    assert!(reqs[0].contains("wait=15"), "req 0: {}", reqs[0]);
+    assert!(reqs[1].contains("wait=1"), "req 1: {}", reqs[1]);
+    assert!(reqs[2].contains("wait=86400"), "req 2: {}", reqs[2]);
+}
