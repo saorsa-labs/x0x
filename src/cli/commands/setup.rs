@@ -305,6 +305,25 @@ impl DaemonControl for LocalDaemon {
         if !self.managed() {
             bail!("setup does not start a daemon that is named with --api");
         }
+        let instance_dir = crate::cli::commands::user_id::port_file_path(self.instance.as_deref())
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        match daemon::handover_to_installed_supervisor(
+            self.instance.as_deref(),
+            instance_dir.as_deref(),
+        )
+        .await?
+        {
+            daemon::SupervisorHandover::NotInstalled | daemon::SupervisorHandover::StartFailed => {}
+            daemon::SupervisorHandover::AlreadyRunning | daemon::SupervisorHandover::Started => {
+                if self.answers_within(DAEMON_START_TIMEOUT).await {
+                    return Ok(());
+                }
+                return Err(self.not_back(
+                    "the daemon was started by the service manager but does not answer.",
+                ));
+            }
+        }
         if self
             .spawn_and_wait(Instant::now() + DAEMON_START_TIMEOUT)
             .await?
@@ -316,7 +335,26 @@ impl DaemonControl for LocalDaemon {
 
     async fn restart(&mut self) -> Result<()> {
         let old = self.client()?;
-        let respawns = old.instance_dir().and_then(daemon::respawns_after_exit);
+        let instance_dir = old.instance_dir().map(Path::to_path_buf);
+        let old_pid = instance_dir
+            .as_deref()
+            .and_then(daemon::live_instance_x0xd_pid);
+        let has_supervisor =
+            daemon::has_installed_supervisor(self.instance.as_deref(), instance_dir.as_deref());
+        let respawns = if has_supervisor {
+            Some(true)
+        } else {
+            instance_dir
+                .as_deref()
+                .and_then(daemon::respawns_after_exit)
+        };
+        let strategy = choose_setup_restart_strategy(has_supervisor, respawns);
+        if strategy == SetupRestartStrategy::InstalledSupervisor {
+            daemon::preflight_installed_supervisor(
+                self.instance.as_deref(),
+                instance_dir.as_deref(),
+            )?;
+        }
         let uptime_before = uptime_secs(&old).await;
         let asked = Instant::now();
         lifecycle::request_shutdown(&old)
@@ -324,10 +362,35 @@ impl DaemonControl for LocalDaemon {
             .context("the daemon refused the shutdown request")?;
         wait_until_gone(&old, uptime_before, asked, &self.x0x).await?;
 
-        // A daemon under a service manager comes back by itself. Starting a
-        // second one here would take the data directory from it.
-        if respawns != Some(false) && self.answers_within(RESPAWN_WAIT).await {
-            return Ok(());
+        match strategy {
+            SetupRestartStrategy::InstalledSupervisor => {
+                daemon::wait_for_x0xd_pid_exit(old_pid, DAEMON_STOP_TIMEOUT).await?;
+                match daemon::start_installed_supervisor_after_stop(
+                    self.instance.as_deref(),
+                    instance_dir.as_deref(),
+                ) {
+                    daemon::SupervisorHandover::NotInstalled
+                    | daemon::SupervisorHandover::StartFailed => {}
+                    daemon::SupervisorHandover::AlreadyRunning
+                    | daemon::SupervisorHandover::Started => {
+                        if self.answers_within(DAEMON_START_TIMEOUT).await {
+                            return Ok(());
+                        }
+                        return Err(self.not_back(
+                            "the daemon was restarted through the service manager but does not \
+                             answer.",
+                        ));
+                    }
+                }
+            }
+            SetupRestartStrategy::PassiveRespawnThenSpawn => {
+                // A daemon under a service manager comes back by itself. Starting a
+                // second one here would take the data directory from it.
+                if self.answers_within(RESPAWN_WAIT).await {
+                    return Ok(());
+                }
+            }
+            SetupRestartStrategy::SpawnBackground => {}
         }
         // The stopped daemon holds the data directory until it has drained,
         // and an `x0xd` that starts before that exits at once. Try again.
@@ -339,6 +402,26 @@ impl DaemonControl for LocalDaemon {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetupRestartStrategy {
+    InstalledSupervisor,
+    PassiveRespawnThenSpawn,
+    SpawnBackground,
+}
+
+fn choose_setup_restart_strategy(
+    has_installed_supervisor: bool,
+    respawns_after_exit: Option<bool>,
+) -> SetupRestartStrategy {
+    if has_installed_supervisor {
+        SetupRestartStrategy::InstalledSupervisor
+    } else if respawns_after_exit != Some(false) {
+        SetupRestartStrategy::PassiveRespawnThenSpawn
+    } else {
+        SetupRestartStrategy::SpawnBackground
     }
 }
 
@@ -4278,5 +4361,28 @@ mod tests {
         assert!(!rig.host.home.join(".gemini/settings.json").exists());
         assert!(!rig.host.home.join(".gemini/skills/x0x/SKILL.md").exists());
         assert!(rig.world.lock().unwrap().requests.is_empty());
+    }
+
+    #[test]
+    fn setup_restart_strategy_uses_installed_supervisor_even_when_current_pid_is_unsupervised() {
+        for respawns in [Some(false), Some(true), None] {
+            assert_eq!(
+                choose_setup_restart_strategy(true, respawns),
+                SetupRestartStrategy::InstalledSupervisor,
+                "installed supervisor must win over respawns={respawns:?}"
+            );
+        }
+        assert_eq!(
+            choose_setup_restart_strategy(false, Some(true)),
+            SetupRestartStrategy::PassiveRespawnThenSpawn
+        );
+        assert_eq!(
+            choose_setup_restart_strategy(false, None),
+            SetupRestartStrategy::PassiveRespawnThenSpawn
+        );
+        assert_eq!(
+            choose_setup_restart_strategy(false, Some(false)),
+            SetupRestartStrategy::SpawnBackground
+        );
     }
 }
