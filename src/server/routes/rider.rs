@@ -3724,6 +3724,29 @@ pub(in crate::server) async fn rider_dm_send(
         return (status, Json(body)).into_response();
     }
 
+    // The recipient ACKs an envelope before it checks the delegation, so
+    // recorded bytes with an expired one would read as delivered. They cannot
+    // be rebuilt: the `logical_id` is bound to them. A proven delivery of the
+    // same bytes stays a normal replay.
+    if req.logical_id.is_some()
+        && !ledger.delivered_bytes(&blake3::hash(&payload).into())
+        && serde_json::from_slice::<RiderDmEnvelope>(&payload).is_ok_and(|env| {
+            x0x::groups::public_message::rider_delegation_expired(
+                &env.rider_provenance.delegation,
+                unix_now_secs(),
+            )
+        })
+    {
+        return api_error_with_reason(
+            StatusCode::FORBIDDEN,
+            format!(
+                "the delegation recorded with logical_id {logical_id} has expired; send again with a new logical_id"
+            ),
+            super::direct_outbox::DELEGATION_EXPIRED,
+        )
+        .into_response();
+    }
+
     let queue_horizon_ms = match req.queue_on_ack_timeout_ms {
         Some(0) => None,
         Some(ms) => Some(ms.min(super::direct_outbox::DIRECT_SEND_MAX_HORIZON_MS)),
@@ -3817,6 +3840,18 @@ pub(in crate::server) async fn rider_dm_send(
                     "recipient_machine_revoked",
                 )
                 .into_response(),
+                x0x::dm::DmError::RecipientMachineChanged { .. } => {
+                    let (status, code) = super::direct::dm_error_status_code(&e);
+                    (
+                        status,
+                        Json(serde_json::json!({
+                            "ok": false,
+                            "error": code,
+                            "detail": e.to_string(),
+                        })),
+                    )
+                        .into_response()
+                }
                 x0x::dm::DmError::IdempotencyConflict(detail) => (
                     StatusCode::CONFLICT,
                     Json(serde_json::json!({

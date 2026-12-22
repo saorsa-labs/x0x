@@ -716,17 +716,19 @@ async fn queued_owner_rider_dm_conflicts_with_a_retained_history_row() {
     assert_eq!(refused["error"], "idempotency_conflict");
 }
 
-/// Queue the held send again with a delegation that `delegation` makes, as if
-/// it had been signed that way when the send was accepted.
+/// Queue the held send again with `delegation` from `sub_agent_id`, as if it
+/// had been accepted that way.
 async fn requeue_with_delegation(
     local: &Local,
     daemon: &Remote,
     request_id: &[u8; 16],
+    sub_agent_id: &str,
     delegation: x0x::groups::RiderDelegation,
 ) {
     let mut held = local.held().await.remove(0);
     local.leave_only_history(daemon, request_id).await;
     let mut envelope: RiderDmEnvelope = serde_json::from_slice(&held.payload).unwrap();
+    envelope.rider_provenance.sub_agent_id = sub_agent_id.to_string();
     envelope.rider_provenance.delegation = delegation;
     held.payload = serde_json::to_vec(&envelope).unwrap();
     let acks = local.state.agent.dm_inflight_acks();
@@ -749,16 +751,116 @@ async fn rider_dm_retry_ends_when_the_queued_delegation_expired_or_does_not_veri
     let now = unix_now_secs();
     let expired = delegation_for(&local.owner, &sub, &local.hex(), now - 3_600);
     let other_daemon = delegation_for(&local.owner, &sub, &studio.hex(), now);
-    for (logical_id, delegation, reason) in [
-        ("expired", expired, "delegation_expired"),
-        ("other-daemon", other_daemon, "delegation_invalid"),
+    let other_sub = AgentKeypair::generate().unwrap();
+    let other_sub_hex = hex::encode(other_sub.agent_id().as_bytes());
+    let other_rider = delegation_for(&local.owner, &other_sub, &local.hex(), now);
+    for (logical_id, sub_agent_id, delegation, reason) in [
+        ("expired", &rider.sub_hex, expired, "delegation_expired"),
+        (
+            "other-daemon",
+            &rider.sub_hex,
+            other_daemon,
+            "delegation_invalid",
+        ),
+        (
+            "other-rider",
+            &other_sub_hex,
+            other_rider,
+            "delegation_invalid",
+        ),
     ] {
         let request_id = local
             .queue_ok(&rider, &studio, &sub_hex(), logical_id)
             .await;
-        requeue_with_delegation(&local, &studio, &request_id, delegation).await;
+        requeue_with_delegation(&local, &studio, &request_id, sub_agent_id, delegation).await;
         local.retry().await;
         local.assert_rejected(&studio, &request_id, reason).await;
+    }
+}
+
+#[tokio::test]
+async fn rider_dm_sync_replay_refuses_recorded_bytes_with_an_expired_delegation() {
+    let local = Local::new().await;
+    let sub = AgentKeypair::generate().unwrap();
+    let rider = local.rider_as(&sub).await;
+    let me = local.state.agent.agent_id();
+    let target = sub_hex();
+    let now = unix_now_secs();
+    let replay = |logical_id: &'static str| {
+        let (local, rider, target) = (&local, &rider, &target);
+        async move {
+            read_json(
+                rider_dm_send(
+                    State(Arc::clone(&local.state)),
+                    axum::extract::Extension(rider.actor.clone()),
+                    Json(RiderDmSendRequest {
+                        daemon_agent_id: local.hex(),
+                        target_sub_agent_id: target.clone(),
+                        body: "recorded".to_string(),
+                        logical_id: Some(logical_id.to_string()),
+                        ..Default::default()
+                    }),
+                )
+                .await,
+            )
+            .await
+        }
+    };
+    for (logical_id, signed_at) in [
+        ("live", now),
+        ("expired", now - 3_600),
+        ("expired-delivered", now - 3_600),
+    ] {
+        let envelope = RiderDmEnvelope {
+            version: RIDER_DM_ENVELOPE_VERSION,
+            content_type: RIDER_DM_CONTENT_TYPE.to_string(),
+            target_sub_agent_id: target.clone(),
+            body: "recorded".to_string(),
+            rider_provenance: x0x::groups::RiderProvenance {
+                sub_agent_id: rider.sub_hex.clone(),
+                rider_token_id: rider.record.token_id,
+                rider_token_hash: rider.record.token_hash.clone(),
+                scope: format!("dm:{target}"),
+                delegation: delegation_for(&local.owner, &sub, &local.hex(), signed_at),
+            },
+            sent_at_ms: Some(1),
+        };
+        let payload = serde_json::to_vec(&envelope).unwrap();
+        let request_id = x0x::dm::DmLogicalId::parse(logical_id)
+            .unwrap()
+            .rider_request_id(me, sub.agent_id(), me);
+        assert!(local
+            .state
+            .agent
+            .record_queued_dm(&me, &payload, request_id)
+            .await
+            .is_some());
+        if logical_id == "expired-delivered" {
+            let acks = local.state.agent.dm_inflight_acks();
+            let machine = local.state.agent.machine_id();
+            let durable = x0x::dm::DM_PROTOCOL_DURABLE_ACK;
+            let _rx = acks.register_for_protocol(request_id, durable, me, Some(machine));
+            acks.set_payload_digest(&request_id, blake3::hash(&payload).into());
+            assert!(acks.resolve_for_protocol(
+                &request_id,
+                durable,
+                me,
+                machine,
+                x0x::dm::DmAckOutcome::Accepted,
+            ));
+        }
+    }
+
+    let mut wake_rx = local.state.rider_wake_tx.subscribe();
+    let (status, body) = replay("expired").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["reason"], "delegation_expired", "{body}");
+    assert!(wake_rx.try_recv().is_err());
+    assert!(local.held().await.is_empty());
+
+    for logical_id in ["live", "expired-delivered"] {
+        let (status, body) = replay(logical_id).await;
+        assert_eq!(status, StatusCode::OK, "{logical_id}: {body}");
     }
 }
 

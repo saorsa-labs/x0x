@@ -44,7 +44,7 @@ Offline rider DMs queue durably across restarts for up to 24 hours without clien
 
 - **Durable ACK on the synchronous path.** `POST /rider/dm/send` now requires the durable application ACK. A recipient with no current durable-ACK advert, which previously got a gossip-acknowledged delivery, is queued instead, or gets `502` with `--no-queue`.
 - **Contact writes.** A rider send records a DM interaction. This can add an `Unknown` contact and a machine record to the owner's contact store for a target that a received grant admits. It gives no trust.
-- **Replay provenance.** A replay repeats the stored bytes. After a token refresh they carry the earlier delegation. With DM history off, a replay after a refresh builds different bytes and gets `409`. A replay more than 15 minutes after the first send keeps the first `sent_at_ms`, so it does not wake the recipient; use a new `logical_id` for a new wake.
+- **Replay provenance.** A replay repeats the stored bytes. After a token refresh they carry the earlier delegation. When that delegation has expired and no receipt proves delivery of those bytes, a synchronous replay sends nothing and gets `403` with `reason: "delegation_expired"`; use a new `logical_id`. With DM history off, a replay after a refresh builds different bytes and gets `409`. A replay more than 15 minutes after the first send keeps the first `sent_at_ms`, so it does not wake the recipient; use a new `logical_id` for a new wake.
 
 ## Validation
 

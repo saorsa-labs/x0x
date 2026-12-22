@@ -222,7 +222,7 @@ impl LedgerReceipt {
     }
 
     /// The ledger proves delivery of exactly the bytes with `digest`.
-    fn delivered_bytes(&self, digest: &[u8; 32]) -> bool {
+    pub(in crate::server) fn delivered_bytes(&self, digest: &[u8; 32]) -> bool {
         self.delivered() && self.digest.as_ref() == Some(digest)
     }
 
@@ -1266,14 +1266,14 @@ impl DirectSendTransport for AgentDirectSendTransport<'_> {
             ) {
                 return Err(rejected(DELEGATION_EXPIRED));
             }
-            if crate::groups::verify_rider_provenance(
+            if !crate::groups::verify_rider_provenance(
                 &provenance,
                 &hex::encode(self.0.agent.agent_id().as_bytes()),
                 &format!("dm:{}", sender.target_sub_agent_id),
                 false,
                 now_secs,
             )
-            .is_err()
+            .is_ok_and(|certified_sub| certified_sub.eq_ignore_ascii_case(&sender.sub_agent_id))
             {
                 return Err(rejected(DELEGATION_INVALID));
             }
@@ -1336,7 +1336,7 @@ pub(in crate::server) const SENDER_TOKEN_INACTIVE: &str = "sender_token_inactive
 pub(in crate::server) const DELEGATION_EXPIRED: &str = "delegation_expired";
 
 /// The reason a queued rider DM ends with when the delegation in its bytes does
-/// not verify for this daemon and target.
+/// not verify for this daemon, target and sending sub-agent.
 pub(in crate::server) const DELEGATION_INVALID: &str = "delegation_invalid";
 
 /// Errors after which the worker keeps the obligation and tries again.

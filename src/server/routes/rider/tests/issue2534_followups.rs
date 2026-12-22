@@ -1246,14 +1246,13 @@ async fn rider_dm_send_is_bound_to_admitted_machine() {
         }),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    let err = body["error"].as_str().unwrap_or("");
-    assert!(
-        err.contains("selected machine changed"),
+    assert_eq!(
+        body["error"], "recipient_machine_changed",
         "rider_dm_send must use send_direct_bound_to_machine and fail closed: {body}"
     );
 }
