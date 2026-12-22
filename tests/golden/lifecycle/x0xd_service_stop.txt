@@ -1,0 +1,10 @@
+Stop a running daemon
+
+Usage: x0xd service stop [OPTIONS]
+
+Options:
+      --name <NAME>  Named instance
+      --api <API>    Daemon API address override, `host:port` or a full URL
+      --for-good     Unload an active autostart supervisor so the daemon stays stopped until next login
+      --json         Output as JSON
+  -h, --help         Print help
