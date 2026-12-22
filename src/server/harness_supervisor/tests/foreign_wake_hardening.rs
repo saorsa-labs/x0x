@@ -1080,13 +1080,17 @@ async fn upgrade_preserves_existing_harnesses_json_and_rest_defaults_claude_only
     let reg = HarnessRegistry::load(harnesses_path).await;
     let claude_off = reg.get("claude-off").unwrap();
     assert!(!claude_off.allows_foreign_wake());
-    assert_eq!(claude_off.max_foreign_wakes_per_sender_hour, 2);
-    assert_eq!(claude_off.max_foreign_wakes_per_sender_day, 10);
+    assert_eq!(claude_off.max_wakes_per_hour, 40);
+    assert_eq!(claude_off.max_wakes_per_day, 200);
+    assert_eq!(claude_off.max_foreign_wakes_per_sender_hour, 20);
+    assert_eq!(claude_off.max_foreign_wakes_per_sender_day, 100);
 
     let claude_on = reg.get("claude-on").unwrap();
     assert!(claude_on.allows_foreign_wake());
-    assert_eq!(claude_on.max_foreign_wakes_per_sender_hour, 2);
-    assert_eq!(claude_on.max_foreign_wakes_per_sender_day, 10);
+    assert_eq!(claude_on.max_wakes_per_hour, 40);
+    assert_eq!(claude_on.max_wakes_per_day, 200);
+    assert_eq!(claude_on.max_foreign_wakes_per_sender_hour, 20);
+    assert_eq!(claude_on.max_foreign_wakes_per_sender_day, 100);
 
     let gemini = reg.get("gemini").unwrap();
     assert!(!gemini.allows_foreign_wake());
@@ -1113,7 +1117,7 @@ async fn upgrade_preserves_existing_harnesses_json_and_rest_defaults_claude_only
     .await;
     assert_eq!(status_403, StatusCode::FORBIDDEN);
 
-    // Omitted allow_foreign_wake/profile for bin="claude" defaults ON (text_only) + 2/h, 10/day.
+    // Omitted allow_foreign_wake/profile for bin="claude" defaults ON (text_only) + 20/h, 100/day.
     let (status_claude, Json(body_claude)) = owner_harnesses_register(
         State(Arc::clone(&rig.state)),
         axum::extract::Extension(durable_actor.clone()),
@@ -1133,11 +1137,11 @@ async fn upgrade_preserves_existing_harnesses_json_and_rest_defaults_claude_only
     assert_eq!(body_claude["harness"]["foreign_wake_profile"], "text_only");
     assert_eq!(
         body_claude["harness"]["max_foreign_wakes_per_sender_hour"],
-        2
+        20
     );
     assert_eq!(
         body_claude["harness"]["max_foreign_wakes_per_sender_day"],
-        10
+        100
     );
 
     // Explicit opt-out for claude is respected, and custom per-sender limits round-trip.
@@ -1832,20 +1836,20 @@ async fn foreign_sender_override_raises_named_sender_on_one_harness_only_and_kee
     }
 
     let mut claude_entry = rig.claude_entry();
-    claude_entry.max_wakes_per_hour = 8;
-    claude_entry.max_wakes_per_day = 20;
+    claude_entry.max_wakes_per_hour = 46;
+    claude_entry.max_wakes_per_day = 200;
     claude_entry.foreign_sender_overrides = vec![
         x0x_api::harness::ForeignSenderWakeOverride {
             sender_agent_id: sender_a.daemon_hex.clone(),
-            max_wakes_per_hour: 5,
-            max_wakes_per_day: 12,
+            max_wakes_per_hour: 25,
+            max_wakes_per_day: 120,
         },
         x0x_api::harness::ForeignSenderWakeOverride {
             sender_agent_id: ungranted_with_override.daemon_hex.clone(),
             max_wakes_per_hour: 50,
-            max_wakes_per_day: 100,
+            max_wakes_per_day: 150,
         },
-        // Attempted lower override must never reduce shipped defaults (2/h, 10/day).
+        // Attempted lower override must never reduce shipped defaults (20/h, 100/day).
         x0x_api::harness::ForeignSenderWakeOverride {
             sender_agent_id: sender_b.daemon_hex.clone(),
             max_wakes_per_hour: 1,
@@ -1868,10 +1872,11 @@ async fn foreign_sender_override_raises_named_sender_on_one_harness_only_and_kee
     let mut reg = HarnessRegistry::load(dir.path().join(HARNESSES_FILE)).await;
     reg.upsert(claude_entry.clone()).await.unwrap();
     reg.upsert(other_entry.clone()).await.unwrap();
-    let t0 = now.saturating_sub(100);
+    let t0 = now.saturating_sub(3_000);
 
-    // sender_a gets 5 wakes on claude_entry (override 5/12, bounded by harness cap 8/20).
-    for i in 0..5 {
+    // sender_a gets 25 wakes on claude_entry (override 25/120, bounded by harness cap 46/200)
+    // when paced 100 s apart (> 75 s so the inclusive 4/300s burst breaker does not trip).
+    for i in 0..25u64 {
         assert_eq!(
             reg.try_acquire_wake_for_sender(
                 &claude_entry,
@@ -1880,11 +1885,31 @@ async fn foreign_sender_override_raises_named_sender_on_one_harness_only_and_kee
                     sender_sub_agent_id: None,
                     sender_user_id: Some(&sender_a.user_hex),
                 }),
-                t0 + i,
+                t0 + i * 100,
             ),
             WakeAcquireOutcome::Acquired
         );
         reg.release_wake(&claude_entry.label);
+        // After 4 wakes in [t0, t0 + 300], a 5th wake at t0 + 300 (inclusive boundary) must trip the burst breaker despite the override.
+        if i == 3 {
+            assert_eq!(
+                reg.try_acquire_wake_for_sender(
+                    &claude_entry,
+                    Some(ForeignSenderBudgetKey {
+                        sender_agent_id: &sender_a.daemon_hex,
+                        sender_sub_agent_id: None,
+                        sender_user_id: Some(&sender_a.user_hex),
+                    }),
+                    t0 + 300,
+                ),
+                WakeAcquireOutcome::RateLimited(RateLimitExceeded {
+                    scope: RateLimitScope::SenderAgent,
+                    kind: RateLimitKind::Burst,
+                    limit: 4,
+                    retry_after_secs: 1,
+                })
+            );
+        }
     }
     assert_eq!(
         reg.try_acquire_wake_for_sender(
@@ -1894,17 +1919,17 @@ async fn foreign_sender_override_raises_named_sender_on_one_harness_only_and_kee
                 sender_sub_agent_id: None,
                 sender_user_id: Some(&sender_a.user_hex),
             }),
-            t0 + 10,
+            t0 + 25 * 100,
         ),
         WakeAcquireOutcome::RateLimited(RateLimitExceeded {
             scope: RateLimitScope::SenderAgent,
             kind: RateLimitKind::Hourly,
-            limit: 5,
-            retry_after_secs: 3_590,
+            limit: 25,
+            retry_after_secs: 3_600 - 25 * 100,
         })
     );
 
-    // Another agent of the same user without an override still uses default 2/h (already exceeded by sender_a's 5 wakes).
+    // Another agent of the same user without an override still uses default 20/h (already exceeded by sender_a's 25 wakes).
     assert_eq!(
         reg.try_acquire_wake_for_sender(
             &claude_entry,
@@ -1913,18 +1938,18 @@ async fn foreign_sender_override_raises_named_sender_on_one_harness_only_and_kee
                 sender_sub_agent_id: None,
                 sender_user_id: Some(&sender_a.user_hex),
             }),
-            t0 + 11,
+            t0 + 25 * 100 + 1,
         ),
         WakeAcquireOutcome::RateLimited(RateLimitExceeded {
             scope: RateLimitScope::SenderUser,
             kind: RateLimitKind::Hourly,
-            limit: 2,
-            retry_after_secs: 3_589,
+            limit: 20,
+            retry_after_secs: 3_600 - (25 * 100 + 1),
         })
     );
 
-    // sender_a on a DIFFERENT harness still gets only the default 2/h.
-    for i in 0..2 {
+    // sender_a on a DIFFERENT harness still gets only the default 20/h.
+    for i in 0..20u64 {
         assert_eq!(
             reg.try_acquire_wake_for_sender(
                 &other_entry,
@@ -1933,7 +1958,7 @@ async fn foreign_sender_override_raises_named_sender_on_one_harness_only_and_kee
                     sender_sub_agent_id: None,
                     sender_user_id: Some(&sender_a.user_hex),
                 }),
-                t0 + 20 + i,
+                t0 + i * 100,
             ),
             WakeAcquireOutcome::Acquired
         );
@@ -1947,17 +1972,18 @@ async fn foreign_sender_override_raises_named_sender_on_one_harness_only_and_kee
                 sender_sub_agent_id: None,
                 sender_user_id: Some(&sender_a.user_hex),
             }),
-            t0 + 25,
+            t0 + 20 * 100,
         ),
         WakeAcquireOutcome::RateLimited(RateLimitExceeded {
             scope: RateLimitScope::SenderAgent,
-            limit: 2,
+            kind: RateLimitKind::Hourly,
+            limit: 20,
             ..
         })
     ));
 
-    // sender_b keeps shipped default 2/h (cannot be lowered to 1) and pushes harness total to 7/8.
-    for i in 0..2 {
+    // sender_b keeps shipped default 20/h (cannot be lowered to 1) and pushes harness total to 45/46.
+    for i in 0..20u64 {
         assert_eq!(
             reg.try_acquire_wake_for_sender(
                 &claude_entry,
@@ -1966,7 +1992,7 @@ async fn foreign_sender_override_raises_named_sender_on_one_harness_only_and_kee
                     sender_sub_agent_id: None,
                     sender_user_id: Some(&sender_b.user_hex),
                 }),
-                t0 + 30 + i,
+                t0 + i * 100,
             ),
             WakeAcquireOutcome::Acquired
         );
@@ -1980,18 +2006,19 @@ async fn foreign_sender_override_raises_named_sender_on_one_harness_only_and_kee
                 sender_sub_agent_id: None,
                 sender_user_id: Some(&sender_b.user_hex),
             }),
-            t0 + 35,
+            t0 + 20 * 100,
         ),
         WakeAcquireOutcome::RateLimited(RateLimitExceeded {
             scope: RateLimitScope::SenderAgent,
-            limit: 2,
+            kind: RateLimitKind::Hourly,
+            limit: 20,
             ..
         })
     ));
 
     // Per-harness cap still bounds overridden sender even if override exceeds harness cap.
     let mut capped_entry = claude_entry.clone();
-    capped_entry.max_wakes_per_hour = 7;
+    capped_entry.max_wakes_per_hour = 45;
     assert_eq!(
         reg.try_acquire_wake_for_sender(
             &capped_entry,
@@ -2000,13 +2027,13 @@ async fn foreign_sender_override_raises_named_sender_on_one_harness_only_and_kee
                 sender_sub_agent_id: None,
                 sender_user_id: Some(&sender_a.user_hex),
             }),
-            t0 + 40,
+            t0 + 25 * 100 + 2,
         ),
         WakeAcquireOutcome::RateLimited(RateLimitExceeded {
             scope: RateLimitScope::Harness,
             kind: RateLimitKind::Hourly,
-            limit: 7,
-            retry_after_secs: 3_560,
+            limit: 45,
+            retry_after_secs: 3_600 - (25 * 100 + 2),
         })
     );
 
@@ -2055,8 +2082,8 @@ async fn rest_foreign_sender_overrides_and_caps_round_trip_and_validate() {
     assert_eq!(status_ok, StatusCode::OK);
     assert_eq!(body_ok["harness"]["max_wakes_per_hour"], 30);
     assert_eq!(body_ok["harness"]["max_wakes_per_day"], 200);
-    assert_eq!(body_ok["harness"]["max_foreign_wakes_per_sender_hour"], 2);
-    assert_eq!(body_ok["harness"]["max_foreign_wakes_per_sender_day"], 10);
+    assert_eq!(body_ok["harness"]["max_foreign_wakes_per_sender_hour"], 20);
+    assert_eq!(body_ok["harness"]["max_foreign_wakes_per_sender_day"], 100);
     assert_eq!(
         body_ok["harness"]["foreign_sender_overrides"][0]["sender_agent_id"],
         "ab".repeat(32)
@@ -2967,4 +2994,795 @@ fn grant_dm_with_harness_flag_refuses_revoked_local_harness_with_audit_and_no_wa
             );
         });
     });
+}
+
+#[tokio::test]
+async fn foreign_burst_breaker_refuses_fifth_wake_within_five_minutes_and_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let harnesses_path = dir.path().join(HARNESSES_FILE);
+    let mut reg = HarnessRegistry::load(harnesses_path.clone()).await;
+
+    let entry = test_entry("claude", &"aa".repeat(32), GROUP, true);
+    assert_eq!(entry.max_wakes_per_hour, 40);
+    assert_eq!(entry.max_wakes_per_day, 200);
+    assert_eq!(entry.max_foreign_wakes_per_sender_hour, 20);
+    assert_eq!(entry.max_foreign_wakes_per_sender_day, 100);
+    reg.upsert(entry.clone()).await.unwrap();
+
+    let agent_a1 = "11".repeat(32);
+    let agent_a2 = "22".repeat(32);
+    let user_a = "aa".repeat(32);
+    let t0 = unix_now_secs().saturating_sub(1_000);
+
+    for i in 0..4u64 {
+        assert_eq!(
+            reg.try_acquire_wake_for_sender(
+                &entry,
+                Some(ForeignSenderBudgetKey {
+                    sender_agent_id: &agent_a1,
+                    sender_sub_agent_id: None,
+                    sender_user_id: Some(&user_a),
+                }),
+                t0 + i * 10,
+            ),
+            WakeAcquireOutcome::Acquired
+        );
+        reg.release_wake(&entry.label);
+    }
+
+    let fifth = reg.try_acquire_wake_for_sender(
+        &entry,
+        Some(ForeignSenderBudgetKey {
+            sender_agent_id: &agent_a1,
+            sender_sub_agent_id: None,
+            sender_user_id: Some(&user_a),
+        }),
+        t0 + 40,
+    );
+    let expected_agent_burst = RateLimitExceeded {
+        scope: RateLimitScope::SenderAgent,
+        kind: RateLimitKind::Burst,
+        limit: 4,
+        retry_after_secs: 260,
+    };
+    assert_eq!(fifth, WakeAcquireOutcome::RateLimited(expected_agent_burst));
+    assert_eq!(
+        rate_limit_audit_reason(expected_agent_burst),
+        "burst_limited_sender"
+    );
+    assert!(is_rate_limited_audit_outcome("burst_limited_sender"));
+    assert_eq!(
+        reg.check_foreign_sender_budget_available(
+            &entry,
+            ForeignSenderBudgetKey {
+                sender_agent_id: &agent_a1,
+                sender_sub_agent_id: None,
+                sender_user_id: Some(&user_a),
+            },
+            0,
+            0,
+            t0 + 40,
+        ),
+        Err(expected_agent_burst)
+    );
+
+    // Distinct agent of the same user also trips the shared user burst breaker.
+    let same_user_fifth = reg.try_acquire_wake_for_sender(
+        &entry,
+        Some(ForeignSenderBudgetKey {
+            sender_agent_id: &agent_a2,
+            sender_sub_agent_id: None,
+            sender_user_id: Some(&user_a),
+        }),
+        t0 + 50,
+    );
+    assert_eq!(
+        same_user_fifth,
+        WakeAcquireOutcome::RateLimited(RateLimitExceeded {
+            scope: RateLimitScope::SenderUser,
+            kind: RateLimitKind::Burst,
+            limit: 4,
+            retry_after_secs: 250,
+        })
+    );
+
+    // Same-owner wakes are unaffected by the foreign burst breaker.
+    for i in 0..10u64 {
+        assert_eq!(
+            reg.try_acquire_wake_for_sender(&entry, None, t0 + 60 + i),
+            WakeAcquireOutcome::Acquired
+        );
+        reg.release_wake(&entry.label);
+    }
+
+    // Existing [auto] loop guard remains unchanged.
+    assert!(is_auto_reply_body("[auto] pong"));
+    assert!(is_auto_reply_body("claude [auto]: pong"));
+    assert!(is_auto_reply_body("claude → @gemini [auto]: pong"));
+    assert!(!is_auto_reply_body("hello\n[auto]: quoted"));
+
+    // Persisted wake-state.json reuses existing timestamp maps with no new fields and survives reload.
+    reg.persist_wake_state(t0 + 70).await.unwrap();
+    let wake_state_raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join(WAKE_STATE_FILE)).unwrap()).unwrap();
+    let obj = wake_state_raw.as_object().unwrap();
+    assert!(obj.contains_key("foreign_sender_agent_wake_timestamps"));
+    assert!(obj.contains_key("foreign_sender_user_wake_timestamps"));
+    for key in obj.keys() {
+        assert!(
+            matches!(
+                key.as_str(),
+                "cursor"
+                    | "wake_timestamps"
+                    | "foreign_sender_agent_wake_timestamps"
+                    | "foreign_sender_user_wake_timestamps"
+                    | "in_flight"
+                    | "pending_unverified_dm_rows"
+            ),
+            "unexpected WakeStateFile field: {key}"
+        );
+    }
+
+    let mut reloaded = HarnessRegistry::load(harnesses_path).await;
+    assert_eq!(
+        reloaded.try_acquire_wake_for_sender(
+            &entry,
+            Some(ForeignSenderBudgetKey {
+                sender_agent_id: &agent_a1,
+                sender_sub_agent_id: None,
+                sender_user_id: Some(&user_a),
+            }),
+            t0 + 300,
+        ),
+        WakeAcquireOutcome::RateLimited(RateLimitExceeded {
+            scope: RateLimitScope::SenderAgent,
+            kind: RateLimitKind::Burst,
+            limit: 4,
+            retry_after_secs: 1,
+        })
+    );
+    assert_eq!(
+        reloaded.try_acquire_wake_for_sender(
+            &entry,
+            Some(ForeignSenderBudgetKey {
+                sender_agent_id: &agent_a1,
+                sender_sub_agent_id: None,
+                sender_user_id: Some(&user_a),
+            }),
+            t0 + 301,
+        ),
+        WakeAcquireOutcome::Acquired
+    );
+}
+
+#[tokio::test]
+async fn foreign_burst_breaker_enforced_when_sender_user_id_is_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut reg = HarnessRegistry::load(dir.path().join(HARNESSES_FILE)).await;
+    let entry = test_entry("claude", &"aa".repeat(32), GROUP, true);
+    reg.upsert(entry.clone()).await.unwrap();
+
+    let agent_hex = "AB".repeat(32);
+    let t0 = unix_now_secs().saturating_sub(1_000);
+    let key = ForeignSenderBudgetKey {
+        sender_agent_id: &agent_hex,
+        sender_sub_agent_id: None,
+        sender_user_id: None,
+    };
+
+    for i in 0..4u64 {
+        assert_eq!(
+            reg.try_acquire_wake_for_sender(&entry, Some(key), t0 + i * 20),
+            WakeAcquireOutcome::Acquired
+        );
+        reg.release_wake(&entry.label);
+    }
+
+    let expected = RateLimitExceeded {
+        scope: RateLimitScope::SenderAgent,
+        kind: RateLimitKind::Burst,
+        limit: 4,
+        retry_after_secs: 230,
+    };
+    assert_eq!(rate_limit_audit_reason(expected), "burst_limited_sender");
+    assert_eq!(
+        reg.check_foreign_sender_budget_available(&entry, key, 0, 0, t0 + 70),
+        Err(expected)
+    );
+    assert_eq!(
+        reg.try_acquire_wake_for_sender(&entry, Some(key), t0 + 70),
+        WakeAcquireOutcome::RateLimited(expected)
+    );
+
+    let expected_boundary = RateLimitExceeded {
+        scope: RateLimitScope::SenderAgent,
+        kind: RateLimitKind::Burst,
+        limit: 4,
+        retry_after_secs: 1,
+    };
+    assert_eq!(
+        reg.check_foreign_sender_budget_available(&entry, key, 0, 0, t0 + 300),
+        Err(expected_boundary)
+    );
+    assert_eq!(
+        reg.try_acquire_wake_for_sender(&entry, Some(key), t0 + 300),
+        WakeAcquireOutcome::RateLimited(expected_boundary)
+    );
+
+    assert_eq!(
+        reg.check_foreign_sender_budget_available(&entry, key, 0, 0, t0 + 301),
+        Ok(())
+    );
+    assert_eq!(
+        reg.try_acquire_wake_for_sender(&entry, Some(key), t0 + 301),
+        WakeAcquireOutcome::Acquired
+    );
+}
+
+#[tokio::test]
+async fn foreign_burst_breaker_readonly_counts_pending_in_flight_and_ignores_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut reg = HarnessRegistry::load(dir.path().join(HARNESSES_FILE)).await;
+
+    let agent_a1 = "11".repeat(32);
+    let agent_a2 = "22".repeat(32);
+    let user_a = "aa".repeat(32);
+    let mut entry = test_entry("claude", &"cc".repeat(32), GROUP, true);
+    entry.max_wakes_per_hour = 100;
+    entry.max_wakes_per_day = 500;
+    entry.foreign_sender_overrides = vec![x0x_api::harness::ForeignSenderWakeOverride {
+        sender_agent_id: agent_a1.clone(),
+        max_wakes_per_hour: 50,
+        max_wakes_per_day: 200,
+    }];
+    reg.upsert(entry.clone()).await.unwrap();
+
+    let t0 = unix_now_secs().saturating_sub(500);
+    for i in 0..2u64 {
+        assert_eq!(
+            reg.try_acquire_wake_for_sender(
+                &entry,
+                Some(ForeignSenderBudgetKey {
+                    sender_agent_id: &agent_a1,
+                    sender_sub_agent_id: None,
+                    sender_user_id: Some(&user_a),
+                }),
+                t0 + i * 10,
+            ),
+            WakeAcquireOutcome::Acquired
+        );
+        reg.release_wake(&entry.label);
+    }
+
+    for row_id in [101u64, 102u64] {
+        reg.record_in_flight_in_memory(InFlightWakeRecord {
+            row_id,
+            harness_label: entry.label.clone(),
+            sender_id: agent_a1.clone(),
+            same_owner: false,
+            sender_daemon_id: Some(agent_a1.clone()),
+            sender_user_id: Some(user_a.clone()),
+            reply_channel: ReplyChannel::Dm {
+                daemon: agent_a1.clone(),
+                sub_agent: None,
+            },
+            attempts: 0,
+            started_unix: t0 + 20,
+        });
+    }
+
+    assert_eq!(
+        reg.check_foreign_sender_budget_available(
+            &entry,
+            ForeignSenderBudgetKey {
+                sender_agent_id: &agent_a1,
+                sender_sub_agent_id: None,
+                sender_user_id: Some(&user_a),
+            },
+            0,
+            0,
+            t0 + 25,
+        ),
+        Err(RateLimitExceeded {
+            scope: RateLimitScope::SenderAgent,
+            kind: RateLimitKind::Burst,
+            limit: 4,
+            retry_after_secs: 275,
+        })
+    );
+
+    assert_eq!(
+        reg.check_foreign_sender_budget_available(
+            &entry,
+            ForeignSenderBudgetKey {
+                sender_agent_id: &agent_a2,
+                sender_sub_agent_id: None,
+                sender_user_id: Some(&user_a),
+            },
+            0,
+            0,
+            t0 + 25,
+        ),
+        Err(RateLimitExceeded {
+            scope: RateLimitScope::SenderUser,
+            kind: RateLimitKind::Burst,
+            limit: 4,
+            retry_after_secs: 275,
+        })
+    );
+}
+
+#[test]
+fn foreign_burst_breaker_emits_audit_no_notice_and_leaves_fifth_message_unwoken() {
+    use tracing_subscriber::prelude::*;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let (dir, history, inbox, local_hex, foreign_hex, target_sub, entry) = rt.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let history = Arc::new(x0x::history::Store::open(&dir.path().join("history.db")).unwrap());
+        let inbox = Arc::new(
+            crate::server::rider_inbox::RiderInboxStore::open(&dir.path().join("rider_inbox.db"))
+                .unwrap(),
+        );
+        let local_hex = "11".repeat(32);
+        let foreign_hex = "22".repeat(32);
+        let target_sub = "44".repeat(32);
+        let mut entry = test_entry("claude", &target_sub, GROUP, true);
+        entry.wake_delay_secs = 0;
+        (
+            dir,
+            history,
+            inbox,
+            local_hex,
+            foreign_hex,
+            target_sub,
+            entry,
+        )
+    });
+
+    tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+        emit_foreign_wake_audit_event(
+            "prime",
+            "prime",
+            ForeignWakeProfile::TextOnly,
+            &[],
+            "prime",
+            0,
+        );
+    });
+
+    let capture = AuditEventCapture::default();
+    let subscriber = tracing_subscriber::registry().with(capture.clone());
+
+    tracing::subscriber::with_default(subscriber, || {
+        rt.block_on(async {
+            let harnesses_path = dir.path().join(HARNESSES_FILE);
+            let mut reg = HarnessRegistry::load(harnesses_path).await;
+            reg.upsert(entry).await.unwrap();
+            let registry = Arc::new(Mutex::new(reg));
+
+            let exec = RecordedExecutor::default();
+            exec.trusted_foreign_senders
+                .lock()
+                .unwrap()
+                .insert(foreign_hex.clone());
+            let exec = Arc::new(exec);
+
+            let (wake_tx, _) = tokio::sync::broadcast::channel(32);
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+                history_store: Arc::clone(&history),
+                rider_inbox: Arc::clone(&inbox),
+                local_agent_hex: local_hex,
+                registry: Arc::clone(&registry),
+                wake_tx: wake_tx.clone(),
+                shutdown_rx,
+                executor: exec.clone(),
+                queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+                busy_retry_deadline: Duration::from_secs(5),
+                busy_retry_poll: Duration::from_millis(25),
+                event_tx: tokio::sync::broadcast::channel(16).0,
+                manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
+            }));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+            let mut last_row_id = 0i64;
+            for i in 0..5i64 {
+                last_row_id = insert_encrypted_mention_row(
+                    &history,
+                    GROUP,
+                    &format!("burst-m{i}"),
+                    &foreign_hex,
+                    None,
+                    &target_sub,
+                    &format!("burst-{i}"),
+                    now_ms + i,
+                    now_ms + i,
+                    Direction::Inbound,
+                );
+            }
+            tracing::callsite::rebuild_interest_cache();
+            let _ = wake_tx.send(());
+
+            wait_for_len(&exec.wakes, &exec.wake_notify, 4).await;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                if registry.lock().await.persisted_cursor() >= Some(last_row_id) {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = shutdown_tx.send(true);
+            tokio::time::timeout(Duration::from_secs(5), handle)
+                .await
+                .unwrap()
+                .unwrap();
+
+            assert_eq!(exec.wakes.lock().unwrap().len(), 4);
+            assert!(
+                exec.notices.lock().unwrap().is_empty(),
+                "burst breaker must not send a notice to the sender"
+            );
+            assert_eq!(
+                inbox.get_cursor(&target_sub).unwrap(),
+                0,
+                "fifth message must remain un-acked in inbox"
+            );
+            assert!(
+                !inbox
+                    .is_row_acked(&target_sub, u64::try_from(last_row_id).unwrap())
+                    .unwrap(),
+                "fifth message row must remain un-acked in inbox"
+            );
+
+            let events = capture.events.lock().unwrap();
+            assert!(
+                events.iter().any(|e| {
+                    e.get("outcome").map(String::as_str) == Some("burst_limited_sender")
+                        && e.get("sender_agent_id").map(String::as_str)
+                            == Some(foreign_hex.as_str())
+                }),
+                "expected burst_limited_sender audit event, got {events:?}"
+            );
+        });
+    });
+}
+
+#[tokio::test]
+async fn schema_migration_v1_v2_v3_preserves_custom_values_and_gates_wake_delay_at_v2() {
+    // Schema 2: deliberate wake_delay_secs=30 MUST be preserved while old default caps upgrade to 40/200 and 20/100;
+    // custom and half-modified caps MUST be preserved.
+    let dir_v2 = tempfile::tempdir().unwrap();
+    let path_v2 = dir_v2.path().join(HARNESSES_FILE);
+    let schema2_json = serde_json::json!({
+        "schema_version": 2,
+        "harnesses": {
+            "claude-defaults": {
+                "label": "claude-defaults",
+                "sub_agent_id": "11".repeat(32),
+                "group_id": "g1",
+                "bin": "claude",
+                "auto_wake": true,
+                "allow_foreign_wake": true,
+                "foreign_wake_profile": "text_only",
+                "wake_delay_secs": 30,
+                "max_wakes_per_hour": 6,
+                "max_wakes_per_day": 40,
+                "max_foreign_wakes_per_sender_hour": 2,
+                "max_foreign_wakes_per_sender_day": 10
+            },
+            "claude-custom": {
+                "label": "claude-custom",
+                "sub_agent_id": "22".repeat(32),
+                "group_id": "g1",
+                "bin": "claude",
+                "auto_wake": true,
+                "allow_foreign_wake": true,
+                "foreign_wake_profile": "text_only",
+                "wake_delay_secs": 12,
+                "max_wakes_per_hour": 15,
+                "max_wakes_per_day": 80,
+                "max_foreign_wakes_per_sender_hour": 5,
+                "max_foreign_wakes_per_sender_day": 25
+            },
+            "claude-partial": {
+                "label": "claude-partial",
+                "sub_agent_id": "33".repeat(32),
+                "group_id": "g1",
+                "bin": "claude",
+                "auto_wake": true,
+                "allow_foreign_wake": true,
+                "foreign_wake_profile": "text_only",
+                "wake_delay_secs": 5,
+                "max_wakes_per_hour": 6,
+                "max_wakes_per_day": 50,
+                "max_foreign_wakes_per_sender_hour": 2,
+                "max_foreign_wakes_per_sender_day": 20
+            }
+        }
+    });
+    std::fs::write(&path_v2, serde_json::to_vec_pretty(&schema2_json).unwrap()).unwrap();
+
+    let reg_v2 = HarnessRegistry::load(path_v2.clone()).await;
+    let defaults = reg_v2.get("claude-defaults").unwrap();
+    assert_eq!(defaults.wake_delay_secs, 30);
+    assert_eq!(defaults.max_wakes_per_hour, 40);
+    assert_eq!(defaults.max_wakes_per_day, 200);
+    assert_eq!(defaults.max_foreign_wakes_per_sender_hour, 20);
+    assert_eq!(defaults.max_foreign_wakes_per_sender_day, 100);
+
+    let custom = reg_v2.get("claude-custom").unwrap();
+    assert_eq!(custom.wake_delay_secs, 12);
+    assert_eq!(custom.max_wakes_per_hour, 15);
+    assert_eq!(custom.max_wakes_per_day, 80);
+    assert_eq!(custom.max_foreign_wakes_per_sender_hour, 5);
+    assert_eq!(custom.max_foreign_wakes_per_sender_day, 25);
+
+    let partial = reg_v2.get("claude-partial").unwrap();
+    assert_eq!(partial.max_wakes_per_hour, 6);
+    assert_eq!(partial.max_wakes_per_day, 50);
+    assert_eq!(partial.max_foreign_wakes_per_sender_hour, 2);
+    assert_eq!(partial.max_foreign_wakes_per_sender_day, 20);
+
+    let disk_v2: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path_v2).unwrap()).unwrap();
+    assert_eq!(disk_v2["schema_version"], 3);
+    assert_eq!(
+        disk_v2["harnesses"]["claude-defaults"]["wake_delay_secs"],
+        30
+    );
+    assert_eq!(
+        disk_v2["harnesses"]["claude-defaults"]["max_wakes_per_hour"],
+        40
+    );
+    assert_eq!(
+        disk_v2["harnesses"]["claude-defaults"]["max_wakes_per_day"],
+        200
+    );
+    assert_eq!(
+        disk_v2["harnesses"]["claude-defaults"]["max_foreign_wakes_per_sender_hour"],
+        20
+    );
+    assert_eq!(
+        disk_v2["harnesses"]["claude-defaults"]["max_foreign_wakes_per_sender_day"],
+        100
+    );
+
+    // Schema 1: gets BOTH wake_delay_secs (30 -> 5) AND cap migrations (6/40 -> 40/200, 2/10 -> 20/100).
+    let dir_v1 = tempfile::tempdir().unwrap();
+    let path_v1 = dir_v1.path().join(HARNESSES_FILE);
+    let schema1_json = serde_json::json!({
+        "schema_version": 1,
+        "harnesses": {
+            "claude": {
+                "label": "claude",
+                "sub_agent_id": "44".repeat(32),
+                "group_id": "g1",
+                "bin": "claude",
+                "auto_wake": true,
+                "allow_foreign_wake": false,
+                "wake_delay_secs": 30,
+                "max_wakes_per_hour": 6,
+                "max_wakes_per_day": 40,
+                "max_foreign_wakes_per_sender_hour": 2,
+                "max_foreign_wakes_per_sender_day": 10
+            }
+        }
+    });
+    std::fs::write(&path_v1, serde_json::to_vec_pretty(&schema1_json).unwrap()).unwrap();
+
+    let reg_v1 = HarnessRegistry::load(path_v1.clone()).await;
+    let c1 = reg_v1.get("claude").unwrap();
+    assert_eq!(c1.wake_delay_secs, 5);
+    assert_eq!(c1.max_wakes_per_hour, 40);
+    assert_eq!(c1.max_wakes_per_day, 200);
+    assert_eq!(c1.max_foreign_wakes_per_sender_hour, 20);
+    assert_eq!(c1.max_foreign_wakes_per_sender_day, 100);
+    let disk_v1: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path_v1).unwrap()).unwrap();
+    assert_eq!(disk_v1["schema_version"], 3);
+
+    // Schema 3: file holding old default numbers is left completely untouched.
+    let dir_v3 = tempfile::tempdir().unwrap();
+    let path_v3 = dir_v3.path().join(HARNESSES_FILE);
+    let schema3_json = serde_json::json!({
+        "schema_version": 3,
+        "harnesses": {
+            "claude": {
+                "label": "claude",
+                "sub_agent_id": "55".repeat(32),
+                "group_id": "g1",
+                "bin": "claude",
+                "auto_wake": true,
+                "allow_foreign_wake": true,
+                "foreign_wake_profile": "text_only",
+                "wake_delay_secs": 30,
+                "max_wakes_per_hour": 6,
+                "max_wakes_per_day": 40,
+                "max_foreign_wakes_per_sender_hour": 2,
+                "max_foreign_wakes_per_sender_day": 10
+            }
+        }
+    });
+    let schema3_bytes = serde_json::to_vec_pretty(&schema3_json).unwrap();
+    std::fs::write(&path_v3, &schema3_bytes).unwrap();
+
+    let reg_v3 = HarnessRegistry::load(path_v3.clone()).await;
+    let c3 = reg_v3.get("claude").unwrap();
+    assert_eq!(c3.wake_delay_secs, 30);
+    assert_eq!(c3.max_wakes_per_hour, 6);
+    assert_eq!(c3.max_wakes_per_day, 40);
+    assert_eq!(c3.max_foreign_wakes_per_sender_hour, 2);
+    assert_eq!(c3.max_foreign_wakes_per_sender_day, 10);
+    assert_eq!(std::fs::read(&path_v3).unwrap(), schema3_bytes);
+
+    // Future schema version (> 3): loads without error and is not overwritten.
+    let dir_v4 = tempfile::tempdir().unwrap();
+    let path_v4 = dir_v4.path().join(HARNESSES_FILE);
+    let schema4_json = serde_json::json!({
+        "schema_version": 4,
+        "harnesses": {
+            "claude": {
+                "label": "claude",
+                "sub_agent_id": "66".repeat(32),
+                "group_id": "g1",
+                "bin": "claude",
+                "auto_wake": true,
+                "allow_foreign_wake": true,
+                "foreign_wake_profile": "text_only",
+                "wake_delay_secs": 30,
+                "max_wakes_per_hour": 6,
+                "max_wakes_per_day": 40,
+                "max_foreign_wakes_per_sender_hour": 2,
+                "max_foreign_wakes_per_sender_day": 10
+            }
+        }
+    });
+    let schema4_bytes = serde_json::to_vec_pretty(&schema4_json).unwrap();
+    std::fs::write(&path_v4, &schema4_bytes).unwrap();
+
+    let reg_v4 = HarnessRegistry::load(path_v4.clone()).await;
+    assert_eq!(reg_v4.get("claude").unwrap().max_wakes_per_hour, 6);
+    assert_eq!(std::fs::read(&path_v4).unwrap(), schema4_bytes);
+}
+
+#[tokio::test]
+async fn agent_override_20_200_limits_other_agent_of_same_user_at_default_20h_100d() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut reg = HarnessRegistry::load(dir.path().join(HARNESSES_FILE)).await;
+
+    let agent_a = "11".repeat(32);
+    let agent_b = "22".repeat(32);
+    let user_u = "aa".repeat(32);
+
+    let mut entry = test_entry("claude", &"dd".repeat(32), GROUP, true);
+    entry.max_wakes_per_hour = 40;
+    entry.max_wakes_per_day = 250;
+    entry.foreign_sender_overrides = vec![x0x_api::harness::ForeignSenderWakeOverride {
+        sender_agent_id: agent_a.clone(),
+        max_wakes_per_hour: 20,
+        max_wakes_per_day: 200,
+    }];
+    reg.upsert(entry.clone()).await.unwrap();
+
+    // 100 synthetic wakes spaced 600 s apart fit in < 24 h without tripping either 4/300 s burst or 20/h.
+    let t0 = unix_now_secs().saturating_sub(70_000);
+    for i in 0..100u64 {
+        assert_eq!(
+            reg.try_acquire_wake_for_sender(
+                &entry,
+                Some(ForeignSenderBudgetKey {
+                    sender_agent_id: &agent_a,
+                    sender_sub_agent_id: None,
+                    sender_user_id: Some(&user_u),
+                }),
+                t0 + i * 600,
+            ),
+            WakeAcquireOutcome::Acquired
+        );
+        reg.release_wake(&entry.label);
+    }
+
+    let t100 = t0 + 100 * 600;
+    // Agent B of the same user hits the default 100/day cap on the shared user counter.
+    assert!(matches!(
+        reg.try_acquire_wake_for_sender(
+            &entry,
+            Some(ForeignSenderBudgetKey {
+                sender_agent_id: &agent_b,
+                sender_sub_agent_id: None,
+                sender_user_id: Some(&user_u),
+            }),
+            t100,
+        ),
+        WakeAcquireOutcome::RateLimited(RateLimitExceeded {
+            scope: RateLimitScope::SenderUser,
+            kind: RateLimitKind::Daily,
+            limit: 100,
+            ..
+        })
+    ));
+
+    // Agent A still succeeds on wake #101 under its 20/200 agent override.
+    assert_eq!(
+        reg.try_acquire_wake_for_sender(
+            &entry,
+            Some(ForeignSenderBudgetKey {
+                sender_agent_id: &agent_a,
+                sender_sub_agent_id: None,
+                sender_user_id: Some(&user_u),
+            }),
+            t100,
+        ),
+        WakeAcquireOutcome::Acquired
+    );
+    reg.release_wake(&entry.label);
+
+    // Likewise at 20/hour when agent A has an hourly override > 20.
+    let dir_hr = tempfile::tempdir().unwrap();
+    let mut reg_hr = HarnessRegistry::load(dir_hr.path().join(HARNESSES_FILE)).await;
+    let mut entry_hr = test_entry("claude", &"ee".repeat(32), GROUP, true);
+    entry_hr.max_wakes_per_hour = 40;
+    entry_hr.max_wakes_per_day = 250;
+    entry_hr.foreign_sender_overrides = vec![x0x_api::harness::ForeignSenderWakeOverride {
+        sender_agent_id: agent_a.clone(),
+        max_wakes_per_hour: 25,
+        max_wakes_per_day: 200,
+    }];
+    reg_hr.upsert(entry_hr.clone()).await.unwrap();
+
+    let t_hr = unix_now_secs().saturating_sub(3_000);
+    for i in 0..20u64 {
+        assert_eq!(
+            reg_hr.try_acquire_wake_for_sender(
+                &entry_hr,
+                Some(ForeignSenderBudgetKey {
+                    sender_agent_id: &agent_a,
+                    sender_sub_agent_id: None,
+                    sender_user_id: Some(&user_u),
+                }),
+                t_hr + i * 100,
+            ),
+            WakeAcquireOutcome::Acquired
+        );
+        reg_hr.release_wake(&entry_hr.label);
+    }
+
+    assert_eq!(
+        reg_hr.try_acquire_wake_for_sender(
+            &entry_hr,
+            Some(ForeignSenderBudgetKey {
+                sender_agent_id: &agent_b,
+                sender_sub_agent_id: None,
+                sender_user_id: Some(&user_u),
+            }),
+            t_hr + 20 * 100,
+        ),
+        WakeAcquireOutcome::RateLimited(RateLimitExceeded {
+            scope: RateLimitScope::SenderUser,
+            kind: RateLimitKind::Hourly,
+            limit: 20,
+            retry_after_secs: 3_600 - 20 * 100,
+        })
+    );
+
+    assert_eq!(
+        reg_hr.try_acquire_wake_for_sender(
+            &entry_hr,
+            Some(ForeignSenderBudgetKey {
+                sender_agent_id: &agent_a,
+                sender_sub_agent_id: None,
+                sender_user_id: Some(&user_u),
+            }),
+            t_hr + 20 * 100,
+        ),
+        WakeAcquireOutcome::Acquired
+    );
 }

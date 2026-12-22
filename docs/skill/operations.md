@@ -162,4 +162,11 @@ Default data_dir: Linux ~/.local/share/x0x/ · macOS ~/Library/Application Suppo
 501 Not Implemented ceremony gated off ([key_move] ceremony_enabled = false)
 ```
 
+### 7.7 Build from a checkout
+
+```bash
+git clone https://github.com/saorsa-labs/x0x.git && cd x0x
+cargo build --all-features && cargo nextest run --all-features
+```
+
 Back to [SKILL.md](../../SKILL.md).
