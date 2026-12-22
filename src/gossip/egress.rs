@@ -377,6 +377,7 @@ impl EgressMeter {
                 }
             }
         }
+        self.previous.retain(|topic, _| rows.contains_key(topic));
         let window = Duration::from_secs(EGRESS_WINDOW_SECS);
         self.samples.push_back((now, delta));
         while self
@@ -602,6 +603,43 @@ mod tests {
             iwant: kind("iwant", iwant),
             anti_entropy: kind("anti_entropy", anti_entropy),
         }
+    }
+
+    #[test]
+    fn topic_absent_from_rows_is_dropped_from_previous() {
+        let config = GossipConfig::default();
+        let mut meter = EgressMeter::default();
+        let now = Instant::now();
+        let subscribed = HashSet::from(["gone".to_string(), "kept".to_string()]);
+        let kept = ("kept".to_string(), topic_meter(60, 0, 0, 0));
+        let both = BTreeMap::from([
+            kept.clone(),
+            ("gone".to_string(), topic_meter(6_000, 0, 0, 0)),
+        ]);
+        meter.sample(now, &both, &subscribed, &config);
+        assert_eq!(meter.previous.len(), 2);
+
+        let only_kept = BTreeMap::from([kept.clone()]);
+        meter.sample(
+            now + Duration::from_secs(60),
+            &only_kept,
+            &subscribed,
+            &config,
+        );
+        assert_eq!(meter.previous.keys().collect::<Vec<_>>(), vec!["kept"]);
+        assert_eq!(meter.rate, 0.0, "a surviving topic keeps its baseline");
+
+        let restarted = BTreeMap::from([kept, ("gone".to_string(), topic_meter(120, 0, 0, 0))]);
+        meter.sample(
+            now + Duration::from_secs(120),
+            &restarted,
+            &subscribed,
+            &config,
+        );
+        assert_eq!(
+            meter.rate, 2.0,
+            "a topic whose meter restarted counts from zero, as on first sight"
+        );
     }
 
     #[test]
