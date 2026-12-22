@@ -1338,18 +1338,18 @@ mod enrol_owner_tests {
     #[test]
     fn foreign_sender_override_noop_warning_triggers_only_at_or_below_default() {
         let sender = "aa".repeat(32);
-        for (h, d) in [(2, 10), (1, 5), (2, 5)] {
+        for (h, d) in [(20, 100), (2, 10), (1, 5), (20, 50)] {
             let ov = ForeignSenderWakeOverride {
                 sender_agent_id: sender.clone(),
                 max_wakes_per_hour: h,
                 max_wakes_per_day: d,
             };
             let warn = foreign_sender_override_noop_warning("claude", &ov)
-                .expect("override at or below 2/10 must warn");
+                .expect("override at or below 20/100 must warn");
             assert!(warn.contains(&sender), "{warn}");
             assert!(warn.contains("no effect"), "{warn}");
         }
-        for (h, d) in [(3, 10), (2, 11), (20, 100)] {
+        for (h, d) in [(21, 100), (20, 101), (40, 200)] {
             let ov = ForeignSenderWakeOverride {
                 sender_agent_id: sender.clone(),
                 max_wakes_per_hour: h,
@@ -1383,8 +1383,8 @@ mod enrol_owner_tests {
         let noop_budgets = EnrolWakeBudgets {
             foreign_sender_overrides: vec![ForeignSenderWakeOverride {
                 sender_agent_id: sender.clone(),
-                max_wakes_per_hour: 2,
-                max_wakes_per_day: 10,
+                max_wakes_per_hour: 20,
+                max_wakes_per_day: 100,
             }],
             ..Default::default()
         };
@@ -1416,8 +1416,8 @@ mod enrol_owner_tests {
         let raised_budgets = EnrolWakeBudgets {
             foreign_sender_overrides: vec![ForeignSenderWakeOverride {
                 sender_agent_id: sender,
-                max_wakes_per_hour: 20,
-                max_wakes_per_day: 100,
+                max_wakes_per_hour: 40,
+                max_wakes_per_day: 200,
             }],
             ..Default::default()
         };
