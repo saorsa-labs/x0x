@@ -2788,6 +2788,12 @@ async fn enqueue_broadcast_event_to_webhooks(
     subscribers: &[TargetSubscriber],
     dedupe: &Arc<StdMutex<WebhookDedupeStore>>,
 ) {
+    if !subscribers
+        .iter()
+        .any(|sub| sub.config.matches_broadcast_event(&event.event_type))
+    {
+        return;
+    }
     let now_ms = unix_now_ms();
     let payload_json = event.data.to_string();
     let dedupe_key = if let Some(hash) = event

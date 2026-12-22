@@ -12129,15 +12129,27 @@ impl Agent {
             );
             return;
         }
-        {
-            let mut cache = self.identity_discovery_cache.write().await;
-            if let Some(entry) = cache.get_mut(agent_id) {
-                entry.machine_id = machine_id;
-            }
-        }
+        self.rebind_discovered_machine(agent_id, machine_id).await;
         self.direct_messaging
             .mark_connected(*agent_id, machine_id)
             .await;
+    }
+
+    /// Move the cached entry of `agent_id` to `machine_id`, if it has one.
+    async fn rebind_discovered_machine(
+        &self,
+        agent_id: &identity::AgentId,
+        machine_id: identity::MachineId,
+    ) {
+        let mut cache = self.identity_discovery_cache.write().await;
+        if let Some(entry) = cache.get_mut(agent_id) {
+            if entry.machine_id != machine_id {
+                entry.machine_id = machine_id;
+                let _ = self
+                    .discovery_event_tx
+                    .send(DiscoveryCacheEvent::AgentUpserted(Box::new(entry.clone())));
+            }
+        }
     }
 
     async fn connect_to_agent_inner(
@@ -15825,12 +15837,7 @@ impl Agent {
                 .await
             {
                 if cached_machine_id != Some(machine_id) {
-                    let reconcile = async {
-                        let mut cache = self.identity_discovery_cache.write().await;
-                        if let Some(entry) = cache.get_mut(agent_id) {
-                            entry.machine_id = machine_id;
-                        }
-                    };
+                    let reconcile = self.rebind_discovered_machine(agent_id, machine_id);
                     // A best-effort reconcile; an opted-in send skips it at
                     // the deadline rather than wait on.
                     match cold.deadline() {
@@ -17065,12 +17072,7 @@ impl Agent {
             }
             (_, Some(id)) if transport.is_connected(&ant_quic::PeerId(id.0)).await => {
                 if cached_machine_id != Some(id) {
-                    let reconcile = async {
-                        let mut cache = self.identity_discovery_cache.write().await;
-                        if let Some(entry) = cache.get_mut(agent_id) {
-                            entry.machine_id = id;
-                        }
-                    };
+                    let reconcile = self.rebind_discovered_machine(agent_id, id);
                     // A best-effort reconcile; an opted-in send skips it at
                     // the deadline rather than wait on.
                     match cold.deadline() {

@@ -1178,7 +1178,7 @@ async fn serve_with_options_inner(
         );
     }
 
-    let (broadcast_tx, _) = broadcast::channel::<SseEvent>(256);
+    let (broadcast_tx, _) = broadcast::channel::<SseEvent>(push_bridges::EVENT_CHANNEL_CAPACITY);
     let (presence_sse_tx, _) =
         broadcast::channel::<push_bridges::PresenceSseFrame>(push_bridges::PRESENCE_SSE_CAPACITY);
     // This keypair is the root of trust for `SecureShareDelivered`: only the

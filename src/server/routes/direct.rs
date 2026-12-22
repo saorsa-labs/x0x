@@ -648,6 +648,77 @@ async fn queue_after_ack_timeout(
     Some((status, Json(body)))
 }
 
+/// One bounded connect attempt. `Err` is the per-attempt timeout.
+type ConnectAttempt =
+    Result<x0x::error::Result<x0x::connectivity::ConnectOutcome>, tokio::time::error::Elapsed>;
+
+/// Runs `attempt` until it reaches the agent, or until no fresh discovery of
+/// `agent_id` arrives before `deadline`. Without a deadline it runs once.
+///
+/// Each attempt has a 60-second limit, because an agent can have several
+/// unreachable addresses with a 30-second QUIC timeout each. An attempt that
+/// starts just before `deadline` can therefore end after it.
+pub(in crate::server) async fn connect_with_discovery_retry<F, Fut>(
+    agent: &x0x::Agent,
+    agent_id: x0x::identity::AgentId,
+    deadline: Option<tokio::time::Instant>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    mut attempt: F,
+) -> ConnectAttempt
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = x0x::error::Result<x0x::connectivity::ConnectOutcome>>,
+{
+    loop {
+        // Subscribe per attempt: an older arrival is already in the cache that
+        // this attempt reads, so it must not trigger a redundant retry.
+        let discovery_rx = deadline.map(|_| agent.subscribe_discovery_events());
+        let result = tokio::time::timeout(Duration::from_secs(60), attempt()).await;
+        let retryable = matches!(
+            &result,
+            Err(_)
+                | Ok(Ok(x0x::connectivity::ConnectOutcome::NotFound
+                    | x0x::connectivity::ConnectOutcome::Unreachable))
+        );
+        let (true, Some(deadline), Some(discovery_rx)) = (retryable, deadline, discovery_rx) else {
+            return result;
+        };
+        let fresh = tokio::select! {
+            biased;
+            _ = shutdown_rx.wait_for(|stop| *stop) => false,
+            () = tokio::time::sleep_until(deadline) => false,
+            fresh = fresh_discovery(discovery_rx, agent_id) => fresh,
+        };
+        if !fresh {
+            return result;
+        }
+    }
+}
+
+/// Resolves `true` when discovery news can change the result of a connect to
+/// `agent_id`, and `false` when the event channel closes.
+async fn fresh_discovery(
+    mut rx: tokio::sync::broadcast::Receiver<x0x::DiscoveryCacheEvent>,
+    agent_id: x0x::identity::AgentId,
+) -> bool {
+    use tokio::sync::broadcast::error::RecvError;
+    loop {
+        match rx.recv().await {
+            Ok(x0x::DiscoveryCacheEvent::AgentUpserted(entry)) if entry.agent_id == agent_id => {
+                return true;
+            }
+            Ok(x0x::DiscoveryCacheEvent::MachineUpserted(machine))
+                if machine.agent_ids.contains(&agent_id) =>
+            {
+                return true;
+            }
+            Ok(_) => {}
+            Err(RecvError::Lagged(_)) => return true,
+            Err(RecvError::Closed) => return false,
+        }
+    }
+}
+
 /// POST /agents/connect — connect to a discovered agent.
 pub(in crate::server) async fn connect_agent(
     State(state): State<Arc<AppState>>,
@@ -672,103 +743,53 @@ pub(in crate::server) async fn connect_agent(
         let _ = state.agent.find_agent_with_timeout(agent_id, budget).await;
     }
 
-    loop {
-        // Subscribe per attempt: an older arrival is already in the cache that
-        // this attempt reads, so it must not trigger a redundant retry.
-        let mut discovery_rx = wait_deadline.map(|_| state.agent.subscribe_discovery_events());
-        let connect_result = tokio::time::timeout(
-            std::time::Duration::from_secs(60),
-            state.agent.connect_to_agent(&agent_id),
-        )
-        .await;
+    let connect_result = connect_with_discovery_retry(
+        &state.agent,
+        agent_id,
+        wait_deadline,
+        state.shutdown_notify.subscribe(),
+        || state.agent.connect_to_agent(&agent_id),
+    )
+    .await;
 
-        let retryable_outcome = matches!(
-            &connect_result,
-            Err(_)
-                | Ok(Ok(x0x::connectivity::ConnectOutcome::NotFound
-                    | x0x::connectivity::ConnectOutcome::Unreachable,))
-        );
-
-        if retryable_outcome {
-            if let (Some(deadline), Some(rx)) = (wait_deadline, discovery_rx.as_mut()) {
-                let mut saw_fresh_discovery = false;
-                while tokio::time::Instant::now() < deadline {
-                    let sleep = tokio::time::sleep_until(deadline);
-                    let mut shutdown_rx = state.shutdown_notify.subscribe();
-                    tokio::select! {
-                        _ = shutdown_rx.changed() => break,
-                        _ = sleep => break,
-                        ev = rx.recv() => {
-                            match ev {
-                                Ok(x0x::DiscoveryCacheEvent::AgentUpserted(entry))
-                                    if entry.agent_id == agent_id =>
-                                {
-                                    saw_fresh_discovery = true;
-                                    break;
-                                }
-                                Ok(x0x::DiscoveryCacheEvent::MachineUpserted(machine))
-                                    if machine.agent_ids.contains(&agent_id) =>
-                                {
-                                    saw_fresh_discovery = true;
-                                    break;
-                                }
-                                Ok(_) => {}
-                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                    saw_fresh_discovery = true;
-                                    break;
-                                }
-                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                            }
-                        }
-                    }
+    match connect_result {
+        Ok(Ok(outcome)) => {
+            let (outcome_str, addr) = match outcome {
+                x0x::connectivity::ConnectOutcome::Direct(a) => ("Direct", Some(a.to_string())),
+                x0x::connectivity::ConnectOutcome::Coordinated(a) => {
+                    ("Coordinated", Some(a.to_string()))
                 }
-                if saw_fresh_discovery {
-                    continue;
-                }
-            }
+                x0x::connectivity::ConnectOutcome::AlreadyConnected => ("AlreadyConnected", None),
+                x0x::connectivity::ConnectOutcome::Unreachable => ("Unreachable", None),
+                x0x::connectivity::ConnectOutcome::NotFound => ("NotFound", None),
+            };
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "outcome": outcome_str,
+                    "addr": addr
+                })),
+            )
         }
-
-        return match connect_result {
-            Ok(Ok(outcome)) => {
-                let (outcome_str, addr) = match outcome {
-                    x0x::connectivity::ConnectOutcome::Direct(a) => ("Direct", Some(a.to_string())),
-                    x0x::connectivity::ConnectOutcome::Coordinated(a) => {
-                        ("Coordinated", Some(a.to_string()))
-                    }
-                    x0x::connectivity::ConnectOutcome::AlreadyConnected => {
-                        ("AlreadyConnected", None)
-                    }
-                    x0x::connectivity::ConnectOutcome::Unreachable => ("Unreachable", None),
-                    x0x::connectivity::ConnectOutcome::NotFound => ("NotFound", None),
-                };
-                (
-                    StatusCode::OK,
-                    Json(serde_json::json!({
-                        "ok": true,
-                        "outcome": outcome_str,
-                        "addr": addr
-                    })),
-                )
-            }
-            Ok(Err(e)) => {
-                tracing::error!("connect_agent failed: {e}");
-                api_error(StatusCode::INTERNAL_SERVER_ERROR, "connection failed")
-            }
-            Err(_elapsed) => {
-                tracing::warn!(
-                    "connect_agent timed out after 60s for agent {}",
-                    req.agent_id
-                );
-                (
-                    StatusCode::OK,
-                    Json(serde_json::json!({
-                        "ok": true,
-                        "outcome": "Unreachable",
-                        "addr": null
-                    })),
-                )
-            }
-        };
+        Ok(Err(e)) => {
+            tracing::error!("connect_agent failed: {e}");
+            api_error(StatusCode::INTERNAL_SERVER_ERROR, "connection failed")
+        }
+        Err(_elapsed) => {
+            tracing::warn!(
+                "connect_agent timed out after 60s for agent {}",
+                req.agent_id
+            );
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "outcome": "Unreachable",
+                    "addr": null
+                })),
+            )
+        }
     }
 }
 

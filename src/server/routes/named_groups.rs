@@ -62590,7 +62590,8 @@ pub(in crate::server) mod tests {
         let contacts = Arc::clone(agent.contacts());
         agent.set_contacts(Arc::clone(&contacts));
 
-        let (broadcast_tx, _) = broadcast::channel::<SseEvent>(16);
+        let (broadcast_tx, _) =
+            broadcast::channel::<SseEvent>(crate::server::push_bridges::EVENT_CHANNEL_CAPACITY);
         let (presence_sse_tx, _) = broadcast::channel::<
             crate::server::push_bridges::PresenceSseFrame,
         >(crate::server::push_bridges::PRESENCE_SSE_CAPACITY);

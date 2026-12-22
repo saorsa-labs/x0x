@@ -2432,7 +2432,7 @@ enum AgentsSub {
         #[arg(long)]
         wait: bool,
         /// Wait up to this many seconds (1..=300) for the agent to be
-        /// discovered reactively before answering.
+        /// discovered reactively before answering. 0 reads the cache at once.
         #[arg(long, value_name = "SECS")]
         wait_secs: Option<u64>,
     },
@@ -2611,7 +2611,7 @@ enum DirectSub {
         /// Agent ID (hex).
         agent_id: String,
         /// Wait up to this many seconds (1..=300) for the agent to be
-        /// discovered and reachable before returning.
+        /// discovered and reachable before returning. 0 tries once.
         #[arg(long, value_name = "SECS")]
         wait: Option<u64>,
     },

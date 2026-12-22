@@ -1369,6 +1369,14 @@ impl RevocationSet {
         }
     }
 
+    fn emit_revoked(&self, record: Option<RevocationRecord>) {
+        if let (Some(tx), Some(record)) = (&self.event_tx, record) {
+            let _ = tx.send(RevocationLocalEvent::Revoked {
+                record: Box::new(record),
+            });
+        }
+    }
+
     fn notify_change(&self) {
         if let Some(notify) = &self.change_notify {
             notify.notify_one();
@@ -2472,11 +2480,7 @@ impl RevocationSet {
         });
         self.note_resynced_record(&subject, hash);
         if inserted {
-            if let (Some(tx), Some(ev_record)) = (&self.event_tx, record_for_event) {
-                let _ = tx.send(RevocationLocalEvent::Revoked {
-                    record: Box::new(ev_record),
-                });
-            }
+            self.emit_revoked(record_for_event);
         }
         Ok(inserted)
     }
@@ -3027,8 +3031,10 @@ impl RevocationSet {
             }
         }
         for persisted in other.records_by_hash.into_values() {
+            let record_for_event = self.event_tx.is_some().then(|| persisted.record.clone());
             if self.admit(persisted) {
                 changed = true;
+                self.emit_revoked(record_for_event);
             }
         }
         if changed {
@@ -4301,6 +4307,40 @@ mod tests {
             "a queued save of S must not drop recovered R"
         );
         assert!(saved.is_machine_revoked(&snapshot_machine.machine_id()));
+    }
+
+    #[test]
+    fn merge_v3_announces_each_new_revocation_once() {
+        let owner = crate::identity::UserKeypair::generate().unwrap();
+        let record = RevocationRecord::sign(
+            RevokedSubject::ShareGrant(ShareGrantRevocation {
+                grant_id: [0x44; 32],
+                owner: owner.user_id(),
+                grant_expiry: u64::MAX,
+            }),
+            owner.public_key(),
+            owner.secret_key(),
+            1_000,
+            None,
+        )
+        .unwrap();
+        let mut recovered = RevocationSet::new();
+        assert!(recovered.verify_and_insert(record.clone(), None).unwrap());
+        let bytes = recovered.to_bytes_v3().unwrap();
+
+        let (tx, mut rx) = tokio::sync::broadcast::channel(4);
+        let mut live = RevocationSet::new();
+        live.set_event_sender(tx);
+        for _ in 0..2 {
+            live.merge_v3(RevocationSet::from_bytes_v3(&bytes).unwrap());
+        }
+        match rx.try_recv() {
+            Ok(RevocationLocalEvent::Revoked { record: sent }) => {
+                assert_eq!(sent.record_hash(), record.record_hash());
+            }
+            other => panic!("expected one revocation event, got {other:?}"),
+        }
+        assert!(rx.try_recv().is_err(), "a repeat merge must be silent");
     }
 
     /// #1116: a delayed v3 rebuild must not erase a newer durable revocation.

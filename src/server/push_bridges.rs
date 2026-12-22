@@ -31,9 +31,16 @@ const OWNER_SYNC_COALESCE_WINDOW: Duration = Duration::from_millis(100);
 /// Sub-second margin added to whole-second TTL deadlines so waking guarantees
 /// `unix_now_secs() >= expires_at_secs` without an early-wake retry spin.
 const EXPIRY_DEADLINE_MARGIN_MS: u64 = 25;
-/// Discovery changes emitted between drain waits. Each is at most two events.
-const EMIT_BATCH: usize = 4;
+/// Capacity of `AppState::broadcast_tx`.
+pub(in crate::server) const EVENT_CHANNEL_CAPACITY: usize = 256;
+/// Discovery changes emitted between backlog checks. Each is at most two events.
+const EMIT_BATCH: usize = 16;
+/// Backlog above which a burst slows down. The rest of the channel stays free
+/// for one more batch and for events from other producers.
+const EMIT_BACKLOG_LIMIT: usize = EVENT_CHANNEL_CAPACITY / 2;
+const EMIT_YIELD: Duration = Duration::from_millis(1);
 const EMIT_DRAIN_CAP: Duration = Duration::from_millis(50);
+const EMIT_STALL_COOLDOWN: Duration = Duration::from_secs(1);
 
 /// Typed online/offline transition driving `GET /presence/events` SSE.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,22 +112,41 @@ pub(in crate::server) async fn current_revocation_status(
 /// every other daemon event shares.
 #[derive(Default)]
 struct EmitPacer {
-    since_drain: usize,
+    since_check: usize,
+    stalled_until: Option<tokio::time::Instant>,
 }
 
 impl EmitPacer {
     /// Call after each discovery change. Every [`EMIT_BATCH`] calls it waits for
-    /// subscribers to drain the channel, for at most [`EMIT_DRAIN_CAP`] so a
-    /// stalled client cannot block the bridge.
-    async fn pace(&mut self, state: &AppState) {
-        self.since_drain += 1;
-        if self.since_drain < EMIT_BATCH {
+    /// a backlog above [`EMIT_BACKLOG_LIMIT`] to drain.
+    ///
+    /// The backlog is that of the slowest subscriber, so one stalled client
+    /// pins it at the channel capacity. After a wait that ends at
+    /// [`EMIT_DRAIN_CAP`], the pacer only yields for [`EMIT_YIELD`] per batch
+    /// until [`EMIT_STALL_COOLDOWN`] ends. Live subscribers can still read, and
+    /// the stalled client cannot hold the bridge.
+    async fn pace(&mut self, events: &broadcast::Sender<SseEvent>) {
+        self.since_check += 1;
+        if self.since_check < EMIT_BATCH {
             return;
         }
-        self.since_drain = 0;
-        let deadline = tokio::time::Instant::now() + EMIT_DRAIN_CAP;
-        while !state.broadcast_tx.is_empty() && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(1)).await;
+        self.since_check = 0;
+        if events.len() <= EMIT_BACKLOG_LIMIT {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        if self.stalled_until.is_some_and(|until| now < until) {
+            tokio::time::sleep(EMIT_YIELD).await;
+            return;
+        }
+        let deadline = now + EMIT_DRAIN_CAP;
+        while events.len() > EMIT_BACKLOG_LIMIT {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                self.stalled_until = Some(now + EMIT_STALL_COOLDOWN);
+                return;
+            }
+            tokio::time::sleep(EMIT_YIELD).await;
         }
     }
 }
@@ -355,26 +381,26 @@ async fn run_presence_discovery_bridge(
                                 None => {
                                     live_agents.insert(agent.agent_id, new_state);
                                     emit_agent_online(&state, *agent);
-                                    pacer.pace(&state).await;
+                                    pacer.pace(&state.broadcast_tx).await;
                                 }
                                 Some(prev) => {
                                     let changed = prev.visible != new_state.visible;
                                     live_agents.insert(agent.agent_id, new_state);
                                     if changed {
                                         emit_agent_discovered_update(&state, *agent);
-                                        pacer.pace(&state).await;
+                                        pacer.pace(&state.broadcast_tx).await;
                                     }
                                 }
                             }
                         } else if live_agents.remove(&agent.agent_id).is_some() {
                             emit_agent_offline(&state, agent.agent_id, "ttl_expired");
-                            pacer.pace(&state).await;
+                            pacer.pace(&state.broadcast_tx).await;
                         }
                     }
                     Ok(DiscoveryCacheEvent::AgentRemoved { agent_id, reason }) => {
                         if live_agents.remove(&agent_id).is_some() {
                             emit_agent_offline(&state, agent_id, reason);
-                            pacer.pace(&state).await;
+                            pacer.pace(&state.broadcast_tx).await;
                         }
                     }
                     Ok(DiscoveryCacheEvent::MachineUpserted(machine)) => {
@@ -389,7 +415,7 @@ async fn run_presence_discovery_bridge(
                             known_machines.insert(machine.machine_id, vis);
                             if changed {
                                 emit_machine_discovered(&state, *machine);
-                                pacer.pace(&state).await;
+                                pacer.pace(&state.broadcast_tx).await;
                             }
                         } else {
                             known_machines.remove(&machine.machine_id);
@@ -441,7 +467,7 @@ async fn run_presence_discovery_bridge(
                 for (agent_id, tracked) in expired {
                     let reason = departure_reason(&state, agent_id, &tracked, cutoff).await;
                     emit_agent_offline(&state, agent_id, reason);
-                    pacer.pace(&state).await;
+                    pacer.pace(&state.broadcast_tx).await;
                 }
                 let live_machine_ids: std::collections::HashSet<MachineId> = {
                     let m_cache = state.agent.machine_discovery_cache();
@@ -508,7 +534,7 @@ async fn reconcile_after_lag(
         if let Some(tracked) = live_agents.remove(&id) {
             let reason = departure_reason(state, id, &tracked, cutoff).await;
             emit_agent_offline(state, id, reason);
-            pacer.pace(state).await;
+            pacer.pace(&state.broadcast_tx).await;
         }
     }
 
@@ -518,14 +544,14 @@ async fn reconcile_after_lag(
             None => {
                 live_agents.insert(id, new_state);
                 emit_agent_online(state, agent);
-                pacer.pace(state).await;
+                pacer.pace(&state.broadcast_tx).await;
             }
             Some(prev) => {
                 let changed = prev.visible != new_state.visible;
                 live_agents.insert(id, new_state);
                 if changed {
                     emit_agent_discovered_update(state, agent);
-                    pacer.pace(state).await;
+                    pacer.pace(&state.broadcast_tx).await;
                 }
             }
         }
@@ -547,7 +573,7 @@ async fn reconcile_after_lag(
         next_machines.insert(machine.machine_id, vis);
         if changed {
             emit_machine_discovered(state, machine);
-            pacer.pace(state).await;
+            pacer.pace(&state.broadcast_tx).await;
         }
     }
     *known_machines = next_machines;
@@ -707,6 +733,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::net::SocketAddr;
 
+    use crate::connectivity::ConnectOutcome;
     use crate::groups::directory::GroupCard;
     use crate::groups::policy::{
         GroupAdmission, GroupConfidentiality, GroupDiscoverability, GroupPolicySummary,
@@ -723,7 +750,9 @@ mod tests {
         ShareGrantRevocation, REVOCATION_CARRIER_V1, REVOCATION_RESYNC_STATUS,
     };
     use crate::server::rider_auth::ActorContext;
-    use crate::server::routes::direct::{connect_agent, ConnectAgentRequest};
+    use crate::server::routes::direct::{
+        connect_agent, connect_with_discovery_retry, ConnectAgentRequest,
+    };
     use crate::server::routes::discovery::{discovered_agent, DiscoveredAgentQuery};
     use crate::server::routes::named_groups::{
         group_card_change_is_visible, handle_directory_message,
@@ -1958,7 +1987,7 @@ mod tests {
     #[test]
     fn presence_bridge_lag_reconciles_without_overflowing_the_event_channel() {
         run_with_large_stack(async {
-            const PEERS: u8 = 60;
+            const PEERS: u8 = 180;
             let (state, _dir, _) = build_test_state(60, false).await;
             for seed in 1..=PEERS {
                 state
@@ -1984,7 +2013,7 @@ mod tests {
                 state.shutdown_notify.subscribe(),
             ));
 
-            // The test channel holds 16 events; this pass emits over 180.
+            // The channel holds EVENT_CHANNEL_CAPACITY events; this pass emits over twice that.
             let (mut online, mut machines, mut evicted) = (0, 0, 0);
             tokio::time::timeout(Duration::from_secs(20), async {
                 while online < PEERS || machines < PEERS {
@@ -2032,28 +2061,340 @@ mod tests {
         });
     }
 
+    async fn loopback_agent(dir: &std::path::Path, network_id: &str) -> crate::Agent {
+        crate::Agent::builder()
+            .with_identity_dir(dir)
+            .with_machine_key(dir.join("machine.key"))
+            .with_agent_key_path(dir.join("agent.key"))
+            .with_contact_store_path(dir.join("contacts.json"))
+            .with_peer_cache_disabled()
+            .with_network_config(crate::network::NetworkConfig {
+                bind_addr: Some("127.0.0.1:0".parse().expect("loopback")),
+                bootstrap_nodes: Vec::new(),
+                mdns_enabled: false,
+                port_mapping_enabled: false,
+                network_id: Some(format!("{network_id}-{}", std::process::id())),
+                ..crate::network::NetworkConfig::default()
+            })
+            .build()
+            .await
+            .expect("loopback agent")
+    }
+
+    async fn post_connect(
+        state: Arc<AppState>,
+        agent_id: AgentId,
+        wait_secs: u64,
+    ) -> serde_json::Value {
+        let req: ConnectAgentRequest = serde_json::from_value(serde_json::json!({
+            "agent_id": hex::encode(agent_id.as_bytes()),
+            "wait_secs": wait_secs,
+        }))
+        .expect("connect request");
+        let resp = connect_agent(State(state), Json(req)).await.into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .expect("connect body");
+        serde_json::from_slice(&body).expect("connect json")
+    }
+
+    /// A cached entry that names no machine and no address, so a connect to it
+    /// is `Unreachable`.
+    fn undialable_peer(agent_id: AgentId) -> DiscoveredAgent {
+        DiscoveredAgent {
+            agent_id,
+            machine_id: MachineId([0; 32]),
+            addresses: Vec::new(),
+            ..synthetic_peer(1)
+        }
+    }
+
+    #[test]
+    fn connect_wait_secs_retries_after_discovery_and_reaches_the_peer() {
+        run_with_large_stack(async {
+            let (dir_a, dir_b) = (
+                tempfile::tempdir().expect("tempdir"),
+                tempfile::tempdir().expect("tempdir"),
+            );
+            let peer = loopback_agent(dir_b.path(), "connect-retry").await;
+            let peer_addr = SocketAddr::new(
+                std::net::Ipv4Addr::LOCALHOST.into(),
+                peer.network()
+                    .expect("peer network")
+                    .bound_addr()
+                    .await
+                    .expect("peer bound")
+                    .port(),
+            );
+            let state = crate::server::routes::named_groups::tests::secure_endpoint_test_state_at(
+                dir_a.path(),
+                Arc::new(loopback_agent(dir_a.path(), "connect-retry").await),
+            )
+            .await
+            .expect("test state");
+            let peer_id = peer.agent_id();
+            let undialable = undialable_peer(peer_id);
+            state
+                .agent
+                .insert_discovered_agent_for_testing(undialable.clone())
+                .await;
+
+            let started = std::time::Instant::now();
+            let single = post_connect(Arc::clone(&state), peer_id, 0).await;
+            assert_eq!(single["outcome"], "Unreachable", "{single}");
+            let attempt = started.elapsed();
+
+            let request = tokio::spawn(post_connect(Arc::clone(&state), peer_id, 30));
+            tokio::time::sleep(attempt * 3 + Duration::from_millis(300)).await;
+            assert!(!request.is_finished(), "a failed attempt must keep waiting");
+            state
+                .agent
+                .insert_discovered_agent_for_testing(DiscoveredAgent {
+                    machine_id: peer.machine_id(),
+                    addresses: vec![peer_addr],
+                    can_receive_direct: Some(true),
+                    announced_at: undialable.announced_at + 1,
+                    last_seen: undialable.last_seen + 1,
+                    ..undialable
+                })
+                .await;
+            let body = tokio::time::timeout(Duration::from_secs(25), request)
+                .await
+                .expect("the retry must finish before the budget")
+                .expect("connect task");
+            // The dial ladder chooses which of the two labels a loopback dial gets.
+            let outcome = body["outcome"].as_str().expect("outcome");
+            assert!(matches!(outcome, "Direct" | "Coordinated"), "{body}");
+            assert_eq!(body["addr"], peer_addr.to_string());
+            let network = state.agent.network().expect("network");
+            assert!(
+                network
+                    .is_connected(&ant_quic::PeerId(peer.machine_id().0))
+                    .await
+            );
+            state.agent.shutdown().await;
+            peer.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn connect_wait_secs_ends_at_the_deadline_while_discovery_continues() {
+        run_with_large_stack(async {
+            let (state, _dir, _) = build_test_state(60, false).await;
+            let target = undialable_peer(AgentId([0x51; 32]));
+            let pump_state = Arc::clone(&state);
+            let pump_target = target.clone();
+            let pump = tokio::spawn(async move {
+                loop {
+                    pump_state
+                        .agent
+                        .insert_discovered_agent_for_testing(pump_target.clone())
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            });
+            let started = std::time::Instant::now();
+            let body = tokio::time::timeout(
+                Duration::from_secs(10),
+                post_connect(Arc::clone(&state), target.agent_id, 1),
+            )
+            .await
+            .expect("the request must end while discovery events keep arriving");
+            let elapsed = started.elapsed();
+            assert!(!pump.is_finished());
+            pump.abort();
+            assert_eq!(body["outcome"], "Unreachable", "{body}");
+            assert!(elapsed >= Duration::from_millis(950), "{elapsed:?}");
+        });
+    }
+
+    /// Runs the retry loop with failing first attempts. `during_first` runs
+    /// inside attempt one, after the loop has subscribed.
+    async fn count_connect_attempts(
+        state: &AppState,
+        agent_id: AgentId,
+        budget: Duration,
+        during_first: impl Fn(&crate::Agent),
+    ) -> (usize, ConnectOutcome) {
+        let attempts = std::cell::Cell::new(0);
+        let outcome = connect_with_discovery_retry(
+            &state.agent,
+            agent_id,
+            Some(tokio::time::Instant::now() + budget),
+            state.shutdown_notify.subscribe(),
+            || {
+                attempts.set(attempts.get() + 1);
+                let first = attempts.get() == 1;
+                if first {
+                    during_first(&state.agent);
+                }
+                std::future::ready(Ok(if first {
+                    ConnectOutcome::NotFound
+                } else {
+                    ConnectOutcome::AlreadyConnected
+                }))
+            },
+        )
+        .await
+        .expect("no attempt timeout")
+        .expect("connect outcome");
+        (attempts.get(), outcome)
+    }
+
+    #[tokio::test]
+    async fn connect_retry_wakes_only_for_the_target_or_a_lag() {
+        let (state, _dir, _) = build_test_state(60, false).await;
+        let target = synthetic_peer(1);
+        let id = target.agent_id;
+        let long = Duration::from_secs(30);
+        let machine = |agent: &DiscoveredAgent| {
+            DiscoveryCacheEvent::MachineUpserted(Box::new(
+                DiscoveredMachine::from_discovered_agent(agent),
+            ))
+        };
+        let retried = (2, ConnectOutcome::AlreadyConnected);
+
+        let got = count_connect_attempts(&state, id, long, |agent| {
+            let _ = agent
+                .discovery_event_tx
+                .send(DiscoveryCacheEvent::AgentUpserted(Box::new(target.clone())));
+        })
+        .await;
+        assert_eq!(got, retried);
+
+        let got = count_connect_attempts(&state, id, long, |agent| {
+            let _ = agent.discovery_event_tx.send(machine(&target));
+        })
+        .await;
+        assert_eq!(got, retried);
+
+        let unrelated = |agent: &crate::Agent, count: usize| {
+            for _ in 0..count {
+                let _ = agent
+                    .discovery_event_tx
+                    .send(DiscoveryCacheEvent::MachineRemoved {
+                        machine_id: MachineId([0xEE; 32]),
+                    });
+            }
+        };
+        let got = count_connect_attempts(&state, id, long, |agent| unrelated(agent, 2_000)).await;
+        assert_eq!(got, retried, "a lag can hide the target");
+
+        let other = synthetic_peer(2);
+        let got = count_connect_attempts(&state, id, Duration::from_millis(200), |agent| {
+            unrelated(agent, 2);
+            let _ = agent
+                .discovery_event_tx
+                .send(DiscoveryCacheEvent::AgentUpserted(Box::new(other.clone())));
+            let _ = agent.discovery_event_tx.send(machine(&other));
+        })
+        .await;
+        assert_eq!(got, (1, ConnectOutcome::NotFound));
+
+        // `watch::Sender::send` stores nothing without a receiver.
+        let _receiver = state.shutdown_notify.subscribe();
+        state.shutdown_notify.send(true).expect("signal shutdown");
+        let started = std::time::Instant::now();
+        let got = count_connect_attempts(&state, id, long, |_| {}).await;
+        assert_eq!(got, (1, ConnectOutcome::NotFound));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a shutdown that came first must end the wait"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_machine_rebind_after_a_dial_is_announced_once() {
+        let (state, _dir, _) = build_test_state(60, false).await;
+        let peer = synthetic_peer(1);
+        let machine = MachineId([0xAB; 32]);
+        state
+            .agent
+            .insert_discovered_agent_for_testing(peer.clone())
+            .await;
+        let mut rx = state.agent.subscribe_discovery_events();
+        for _ in 0..2 {
+            state
+                .agent
+                .rebind_discovered_machine(&peer.agent_id, machine)
+                .await;
+        }
+        match rx.try_recv() {
+            Ok(DiscoveryCacheEvent::AgentUpserted(entry)) => {
+                assert_eq!((entry.agent_id, entry.machine_id), (peer.agent_id, machine));
+            }
+            other => panic!("expected an upsert, got {other:?}"),
+        }
+        assert!(rx.try_recv().is_err(), "an unchanged rebind must be silent");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_subscriber_costs_the_pacer_one_drain_wait() {
+        let (tx, _stalled) = broadcast::channel::<SseEvent>(EVENT_CHANNEL_CAPACITY);
+        let mut pacer = EmitPacer::default();
+        let started = tokio::time::Instant::now();
+        for _ in 0..1_000 {
+            let _ = tx.send(SseEvent {
+                event_type: "filler".to_string(),
+                data: serde_json::Value::Null,
+            });
+            pacer.pace(&tx).await;
+        }
+        let elapsed = started.elapsed();
+        assert!(elapsed >= EMIT_DRAIN_CAP, "{elapsed:?}");
+        // One drain wait, then a short yield for each of the ~55 full batches.
+        assert!(elapsed < EMIT_DRAIN_CAP * 5, "{elapsed:?}");
+    }
+
+    #[test]
+    fn a_stalled_events_subscriber_does_not_delay_presence_offline() {
+        run_with_large_stack(async {
+            const PEERS: u8 = 180;
+            let (state, _dir, _) = build_test_state(60, false).await;
+            for seed in 1..=PEERS {
+                state
+                    .agent
+                    .insert_discovered_agent_for_testing(synthetic_peer(seed))
+                    .await;
+            }
+            let revoked = synthetic_peer(1).agent_id;
+            let stalled = state.broadcast_tx.subscribe();
+            let mut live = state.broadcast_tx.subscribe();
+            let (tx, rx) = broadcast::channel(1);
+            for _ in 0..3 {
+                let _ = tx.send(DiscoveryCacheEvent::AgentRemoved {
+                    agent_id: revoked,
+                    reason: "revoked",
+                });
+            }
+            let started = std::time::Instant::now();
+            let _bridge = tokio::spawn(run_presence_discovery_bridge(
+                Arc::clone(&state),
+                rx,
+                HashMap::new(),
+                HashMap::new(),
+                state.shutdown_notify.subscribe(),
+            ));
+            // `next_event` fails if the live subscriber lags.
+            let offline = next_event(&mut live, PRESENCE_OFFLINE_EVENT).await;
+            let elapsed = started.elapsed();
+            assert_eq!(offline.data["reason"], "revoked");
+            assert!(
+                stalled.len() > EVENT_CHANNEL_CAPACITY,
+                "the client never read"
+            );
+            assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+            let _ = state.shutdown_notify.send(true);
+        });
+    }
+
     #[test]
     fn presence_events_reconnect_replays_the_online_snapshot() {
         run_with_large_stack(async {
             // The snapshot reads the cache only when a gossip runtime exists.
             let dir = tempfile::tempdir().expect("tempdir");
-            let agent = crate::Agent::builder()
-                .with_identity_dir(dir.path())
-                .with_machine_key(dir.path().join("machine.key"))
-                .with_agent_key_path(dir.path().join("agent.key"))
-                .with_contact_store_path(dir.path().join("contacts.json"))
-                .with_peer_cache_disabled()
-                .with_network_config(crate::network::NetworkConfig {
-                    bind_addr: Some("127.0.0.1:0".parse().expect("loopback")),
-                    bootstrap_nodes: Vec::new(),
-                    mdns_enabled: false,
-                    port_mapping_enabled: false,
-                    network_id: Some(format!("presence-reconnect-{}", unix_now_ms())),
-                    ..crate::network::NetworkConfig::default()
-                })
-                .build()
-                .await
-                .expect("loopback agent");
+            let agent = loopback_agent(dir.path(), "presence-reconnect").await;
             let state = crate::server::routes::named_groups::tests::secure_endpoint_test_state_at(
                 dir.path(),
                 Arc::new(agent),
