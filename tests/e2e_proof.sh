@@ -637,12 +637,11 @@ PY
 
     R=$(lp_get /direct/connections); lp_check "direct connections" "$R" "connections"
 
-    # ── [11] MLS Encryption PROOF ────────────────────────────────────────
+    # ── [11] Legacy MLS stubs retired ────────────────────────────────────────
     # POST /mls/groups → {"ok":true,"group_id":"<hex>","epoch":0,"members":[...]}
-    # POST /mls/groups/:id/encrypt body: {"payload":"<b64>"} → {"ok":true,"ciphertext":"<b64>","epoch":N}
-    # POST /mls/groups/:id/decrypt body: {"ciphertext":"<b64>","epoch":N} → {"ok":true,"payload":"<b64>"}
+    # POST /mls/groups/:id/{encrypt,decrypt,welcome} → 410 {"ok":false,"error":"legacy_mls_stub_retired",...}
     echo ""
-    echo "  [11/12] MLS Post-Quantum Encryption PROOF"
+    echo "  [11/12] Legacy MLS crypto stubs retired"
     R=$(lp_post /mls/groups '{}')
     lp_check "create MLS group" "$R" "group_id"
     MLS_ID=$(jq_get "$R" "group_id")
@@ -650,21 +649,13 @@ PY
 
     lp_post "/mls/groups/$MLS_ID/members" "{\"agent_id\":\"$LP_BID\"}" > /dev/null
 
-    PT="${PROOF_TOKEN}-mls-plaintext"
-    PT_B64=$(b64enc "$PT")
-    # encrypt: body field is "payload" not "plaintext"
+    PT_B64=$(b64enc "${PROOF_TOKEN}-mls-plaintext")
     R=$(lp_post "/mls/groups/$MLS_ID/encrypt" "{\"payload\":\"$PT_B64\"}")
-    lp_check "MLS encrypt" "$R" "ciphertext"
-    CT=$(jq_get "$R" "ciphertext")
-    MLS_EPOCH=$(jq_get "$R" "epoch")
-    echo -e "  [PROOF] ciphertext length=${#CT} epoch=$MLS_EPOCH"
-
-    # decrypt: body needs ciphertext AND epoch
-    R=$(lp_post "/mls/groups/$MLS_ID/decrypt" "{\"ciphertext\":\"$CT\",\"epoch\":$MLS_EPOCH}")
-    lp_check "MLS decrypt" "$R" "payload"
-    DEC_B64=$(jq_get "$R" "payload")
-    DEC=$(b64dec "$DEC_B64")
-    lp_proof_eq "MLS encrypt→decrypt PROOF" "$PT" "$DEC"
+    lp_checkval "MLS encrypt retired" "$(jq_get "$R" "error")" "legacy_mls_stub_retired"
+    R=$(lp_post "/mls/groups/$MLS_ID/decrypt" "{\"ciphertext\":\"$PT_B64\",\"epoch\":0}")
+    lp_checkval "MLS decrypt retired" "$(jq_get "$R" "error")" "legacy_mls_stub_retired"
+    R=$(lp_post "/mls/groups/$MLS_ID/welcome" "{\"agent_id\":\"$LP_BID\"}")
+    lp_checkval "MLS welcome retired" "$(jq_get "$R" "error")" "legacy_mls_stub_retired"
 
     # ── [12] Named Groups ────────────────────────────────────────────────
     # POST /groups → {"ok":true,"group_id":"<hex>","name":"...","chat_topic":"..."}

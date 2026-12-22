@@ -75989,13 +75989,19 @@ pub(in crate::server) mod tests {
         Ok(())
     }
 
+    fn assert_legacy_mls_retired(status: StatusCode, body: &serde_json::Value, field: &str) {
+        assert_eq!(status, StatusCode::GONE);
+        assert_eq!(body["ok"].as_bool(), Some(false));
+        assert_eq!(body["error"].as_str(), Some("legacy_mls_stub_retired"));
+        assert!(body.get(field).is_none(), "retired route returned {field}");
+    }
+
     #[tokio::test]
-    async fn legacy_mls_encrypt_lost_race_drops_ciphertext() -> Result<()> {
+    async fn legacy_mls_encrypt_is_retired_and_returns_no_ciphertext() -> Result<()> {
         let (state, _dir) = secure_endpoint_test_state().await?;
         let group_id = &"ef".repeat(16);
         install_legacy_mls_endpoint_group(&state, group_id).await?;
 
-        let _guard = force_post_crypto_withdrawn_ids(&[group_id]);
         let (status, body) = mls_encrypt(
             State(Arc::clone(&state)),
             Extension(crate::server::rider_auth::ActorContext::Owner { durable: true }),
@@ -76006,42 +76012,39 @@ pub(in crate::server) mod tests {
         )
         .await;
 
-        assert_lost_race_conflict_drops_fields(status, &body.0, &["ciphertext"]);
+        assert_legacy_mls_retired(status, &body.0, "ciphertext");
         Ok(())
     }
 
     #[tokio::test]
-    async fn legacy_mls_decrypt_lost_race_drops_plaintext() -> Result<()> {
+    async fn legacy_mls_decrypt_is_retired_and_returns_no_plaintext() -> Result<()> {
         let (state, _dir) = secure_endpoint_test_state().await?;
         let group_id = &"01".repeat(16);
         install_legacy_mls_endpoint_group(&state, group_id).await?;
-        let (encrypt_status, encrypted) = mls_encrypt(
-            State(Arc::clone(&state)),
-            Extension(crate::server::rider_auth::ActorContext::Owner { durable: true }),
-            Path(group_id.to_string()),
-            Json(MlsEncryptRequest {
-                payload: BASE64.encode(b"secret"),
-            }),
-        )
-        .await;
-        assert_eq!(encrypt_status, StatusCode::OK);
+        let (ciphertext, epoch) = {
+            let groups = state.mls_groups.read().await;
+            let group = groups.get(group_id).expect("legacy group installed");
+            let keys = x0x::mls::MlsKeySchedule::from_group(group)?;
+            let cipher = x0x::mls::MlsCipher::new(
+                keys.encryption_key().to_vec(),
+                keys.base_nonce().to_vec(),
+            );
+            let epoch = group.current_epoch();
+            (cipher.encrypt(b"secret", &[], epoch)?, epoch)
+        };
 
-        let _guard = force_post_crypto_withdrawn_ids(&[group_id]);
         let (status, body) = mls_decrypt(
             State(Arc::clone(&state)),
             Extension(crate::server::rider_auth::ActorContext::Owner { durable: true }),
             Path(group_id.to_string()),
             Json(MlsDecryptRequest {
-                ciphertext: encrypted.0["ciphertext"]
-                    .as_str()
-                    .expect("ciphertext present")
-                    .to_string(),
-                epoch: encrypted.0["epoch"].as_u64().expect("epoch present"),
+                ciphertext: BASE64.encode(&ciphertext),
+                epoch,
             }),
         )
         .await;
 
-        assert_lost_race_conflict_drops_fields(status, &body.0, &["payload"]);
+        assert_legacy_mls_retired(status, &body.0, "payload");
         Ok(())
     }
 
