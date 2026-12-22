@@ -5423,12 +5423,23 @@ async fn wait_for_inbound_inbox_via_sse(
         if tokio::time::Instant::now() >= deadline {
             return Err(inbox_wait_timeout_err(wait_secs, label));
         }
-        let mut stream_resp =
-            match tokio::time::timeout_at(deadline, rc.get_events_stream(None)).await {
-                Ok(Ok(resp)) => resp,
-                Ok(Err(err)) => return Err(err),
-                Err(_) => return Err(inbox_wait_timeout_err(wait_secs, label)),
-            };
+        let mut stream_resp = match tokio::time::timeout_at(deadline, rc.get_events_stream(None))
+            .await
+        {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(err))
+                if err
+                    .downcast_ref::<x0x_client::rider::RiderEventsHttpError>()
+                    .is_some_and(x0x_client::rider::RiderEventsHttpError::is_too_many_requests) =>
+            {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                tokio::time::sleep(backoff.min(remaining)).await;
+                backoff = backoff.saturating_mul(2).min(max_backoff);
+                continue;
+            }
+            Ok(Err(err)) => return Err(err),
+            Err(_) => return Err(inbox_wait_timeout_err(wait_secs, label)),
+        };
         let mut parser = SseFrameParser::default();
         loop {
             match tokio::time::timeout_at(deadline, stream_resp.chunk()).await {
@@ -8589,6 +8600,8 @@ mod tests {
         inbox_gets: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         sse_gets: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         sse_eof: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        sse_rejections: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        sse_reject_status: std::sync::Arc<std::sync::atomic::AtomicU16>,
         server: tokio::task::JoinHandle<()>,
     }
 
@@ -8616,17 +8629,21 @@ mod tests {
         sse_rows: Vec<serde_json::Value>,
     ) -> InboxWaitMock {
         use std::convert::Infallible;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
         use std::sync::Arc;
 
         let ack_calls = Arc::new(AtomicUsize::new(0));
         let inbox_gets = Arc::new(AtomicUsize::new(0));
         let sse_gets = Arc::new(AtomicUsize::new(0));
         let sse_eof = Arc::new(AtomicBool::new(false));
+        let sse_rejections = Arc::new(AtomicUsize::new(0));
+        let sse_reject_status = Arc::new(AtomicU16::new(429));
         let ack_route = Arc::clone(&ack_calls);
         let inbox_route = Arc::clone(&inbox_gets);
         let sse_route = Arc::clone(&sse_gets);
         let eof_route = Arc::clone(&sse_eof);
+        let rejections_route = Arc::clone(&sse_rejections);
+        let reject_status_route = Arc::clone(&sse_reject_status);
 
         let app = axum::Router::new()
             .route(
@@ -8662,10 +8679,18 @@ mod tests {
             .route(
                 "/rider/events",
                 axum::routing::get(move || {
-                    sse_route.fetch_add(1, Ordering::SeqCst);
+                    let connect = sse_route.fetch_add(1, Ordering::SeqCst);
+                    let rejected = connect < rejections_route.load(Ordering::SeqCst);
+                    let reject_status = reject_status_route.load(Ordering::SeqCst);
                     let rows = sse_rows.clone();
                     let eof = eof_route.load(Ordering::SeqCst);
                     async move {
+                        if rejected {
+                            return axum::response::Response::builder()
+                                .status(reject_status)
+                                .body(axum::body::Body::from("stream rejected"))
+                                .unwrap();
+                        }
                         let stream = async_stream::stream! {
                             for row in rows {
                                 yield Ok::<axum::body::Bytes, Infallible>(axum::body::Bytes::from(
@@ -8719,6 +8744,8 @@ mod tests {
             inbox_gets,
             sse_gets,
             sse_eof,
+            sse_rejections,
+            sse_reject_status,
             server,
         }
     }
@@ -8845,6 +8872,63 @@ mod tests {
         assert_eq!(load_pending_hook_ack(mock.dir.path(), "claude"), Some(3));
         assert_eq!(mock.sse_gets.load(Ordering::SeqCst), 1);
         assert_eq!(mock.ack_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn harness_inbox_wait_retries_sse_slot_limit_until_slot_frees() {
+        use std::sync::atomic::Ordering;
+
+        let row = inbox_wait_row(5, false);
+        let mut mock = inbox_wait_mock(200, vec![row.clone()], vec![row]).await;
+        mock.sse_rejections.store(2, Ordering::SeqCst);
+        let started = tokio::time::Instant::now();
+        let (_, items) = wait_for_inbound_inbox_via_sse(
+            &mut mock.rc,
+            "claude",
+            "/rider/inbox?limit=1",
+            1,
+            false,
+            false,
+            10,
+            started + std::time::Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(max_inbox_item_id(&items), Some(5));
+        assert_eq!(mock.sse_gets.load(Ordering::SeqCst), 3);
+        assert!(
+            elapsed >= std::time::Duration::from_millis(300),
+            "{elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn harness_inbox_wait_persistent_sse_slot_limit_times_out_at_deadline() {
+        use std::sync::atomic::Ordering;
+
+        let mut mock = inbox_wait_mock(200, Vec::new(), Vec::new()).await;
+        mock.sse_rejections.store(usize::MAX, Ordering::SeqCst);
+        let started = tokio::time::Instant::now();
+        let err = run_inbox_wait(&mut mock, 1).await.unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(err.to_string().contains("timed out after 1s"), "{err:#}");
+        assert!(elapsed >= std::time::Duration::from_secs(1), "{elapsed:?}");
+        assert!(elapsed < std::time::Duration::from_secs(3), "{elapsed:?}");
+        let connects = mock.sse_gets.load(Ordering::SeqCst);
+        assert!((2..=4).contains(&connects), "{connects} SSE connects");
+    }
+
+    #[tokio::test]
+    async fn harness_inbox_wait_does_not_retry_sse_auth_failure() {
+        use std::sync::atomic::Ordering;
+
+        let mut mock = inbox_wait_mock(200, Vec::new(), Vec::new()).await;
+        mock.sse_rejections.store(usize::MAX, Ordering::SeqCst);
+        mock.sse_reject_status.store(401, Ordering::SeqCst);
+        let err = run_inbox_wait(&mut mock, 10).await.unwrap_err();
+        assert!(format!("{err:#}").contains("401"), "{err:#}");
+        assert_eq!(mock.sse_gets.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

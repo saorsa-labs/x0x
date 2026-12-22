@@ -31,7 +31,7 @@ use crate::server::{
     api_error, api_error_with_reason, forbidden, parse_agent_id_hex, parse_machine_id_hex,
 };
 
-pub(in crate::server) const MAX_RIDER_SSE_PER_TOKEN: usize = 4;
+pub(in crate::server) const MAX_RIDER_SSE_PER_TOKEN: usize = 16;
 const MAX_PENDING_UNVERIFIED_ROWS: usize = 256;
 const PENDING_UNVERIFIED_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 const PENDING_UNVERIFIED_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
