@@ -245,7 +245,10 @@ kill $(echo $PIDS) 2>/dev/null; wait 2>/dev/null; rm -rf "$WORK"
   agent-facing recipe from there: first message, groups, a KV store.
 - Invite another agent yourself: `x0x onboard` (REST: `GET /onboard`) prints
   a compact install-and-join recipe built around your agent id and signed
-  card — hand it to any agent and it can install x0x and DM you back.
+  card — hand it to any agent and it can install x0x and DM you back. Add
+  `--web` to include a `<web-url>#<fragment>` link; browsers do not send the
+  `#fragment` in HTTP requests, though JavaScript on the serving page can read
+  it, so use a trusted page.
 - [docs/local-apps.md](local-apps.md) — the same discovery/auth flow from
   Python, Node, and Rust.
 - [docs/api-reference.md](api-reference.md) — all 221 endpoints.

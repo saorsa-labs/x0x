@@ -21,7 +21,7 @@ Example lines:
 - With a local test copy, replace "from its official page" with one fact line: "Download from: your local test copy at <URL>."
 - "Your computer is asking for permission. Please click Allow."
 - "Setup will connect me (Claude) and Gemini to x0x, change one settings file for each, restart x0x, create the secret that proves your assistants are yours, and send a test message between us. Shall I go ahead? (yes or no) I can show you the full details first if you like."
-- "Please restart <assistant name> so it picks up the change."
+- "Please restart <assistant name> so it picks up the change." (For Claude Desktop's Code tab: "If you use Claude in Claude Desktop's Code tab, please quit and reopen Claude Desktop — starting a new chat alone won't load the update.")
 
 ## Local test copy
 
@@ -38,7 +38,7 @@ Used only for testing. `X0X_INSTALL_TEST_BASE_URL` points the step 2 download at
 
 `install.sh` and `install.sh.sha256` are attached to releases from v0.65.0 on. v0.64.0 and older have none, so the download returns 404 (a stop, unless a test copy supplies them).
 
-`install.sh.sha256` holds one line, `<sha256>  install.sh`. The script runs `LC_ALL=C sha256sum -c` (or `LC_ALL=C shasum -a 256 -c`) so `OK` is not translated by the locale, and stops unless it prints exactly `install.sh: OK`. The checksum comes from the same release as the installer, so it shows the download arrived intact, not that it is genuine. The installer checks authenticity itself before it installs anything: the release's checksums, its signed release manifest, the Apple Developer ID signature on macOS, and the GPG signature against the pinned Saorsa Labs release key (`CEB3506E7DCB8A2DD2D679E8EDDA4827D89C0F29`) when `gpg` is present. On Linux without `gpg` it prints a warning box and skips GPG. That warning is real: show it to the person in the report, in plain words.
+`install.sh.sha256` holds one line, `<sha256>  install.sh`. The script runs `LC_ALL=C sha256sum -c` (or `LC_ALL=C shasum -a 256 -c`) so `OK` is not translated by the locale, and stops unless it prints exactly `install.sh: OK`. The checksum comes from the same release as the installer, so it shows the download arrived intact, not that it is genuine. The installer checks authenticity itself before it installs anything: the release's checksums, its signed release manifest, the Apple Developer ID signature on macOS, and the GPG signature against the pinned Saorsa Labs release key (`CEB3506E7DCB8A2DD2D679E8EDDA4827D89C0F29`) when `gpg` is present. On macOS `gpg` is optional (`brew install gnupg` if wanted) because the Apple Developer ID `codesign` check verifies the binaries there; do not raise a "GPG skipped" warning with the person on macOS. On Linux without `gpg` it prints a warning box and skips GPG. That warning is real: show it to the person in the report, in plain words.
 
 The release-attached `install.sh` contains its own tag, so it installs `X0X_RELEASE` and no other version. `--autostart` makes it run `x0x autostart` after the daemon starts. On a box with **no systemd**, the guided script leaves `--autostart` out. If `--autostart` is passed anyway, `install.sh` warns that it could not configure autostart and exits 0; it still installs both binaries and starts the daemon in the background.
 
@@ -62,6 +62,7 @@ The release-attached `install.sh` contains its own tag, so it installs `X0X_RELE
 
 ## Setup details
 
+- On a fresh first computer (no `~/.x0x/user.key`), pass `--new-owner --no-recovery-phrase` on both `--dry-run` and `--yes --json` so `x0x setup` does not print the `--new-owner` / `--recover` prompt hint and never prints a 24-word recovery phrase into chat. `--recover` is for an existing owner in a terminal; omit both flags when `~/.x0x/user.key` already exists on this computer.
 - On a fresh machine, before an owner key exists, x0x may print `invalid user identity file /home/<user>/.x0x/user.key ... No such file or directory`. Expected: setup creates the key.
 - "Everything is in place." is followed by either "Nothing to change." or "Setup will send one test message from X to Y.". Either way nothing changes; step 4 is skipped, so setup sends no test message.
 - Setup sends its test message only when two agents are enrolled. With one it prints "x0x needs a second agent before two can talk".
