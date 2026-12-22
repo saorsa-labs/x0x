@@ -1124,6 +1124,9 @@ enum Commands {
         /// Where to write the signed card link (default: <data_dir>/x0x-invite-card.txt).
         #[arg(long, value_name = "PATH")]
         card_file: Option<PathBuf>,
+        /// Encode the signed card link in compact binary v3 format (~8.7 KB vs ~20.7 KB JSON).
+        #[arg(long, conflicts_with = "no_card")]
+        compact: bool,
         /// Also print a web onboarding link (`<web-url>#<payload>`) carrying
         /// your agent id and signed card in the URL fragment.
         #[arg(long)]
@@ -1692,6 +1695,9 @@ enum AgentSub {
         /// Omit dial addresses from the card.
         #[arg(long, conflicts_with = "include_local_addresses")]
         no_addresses: bool,
+        /// Encode the card link in compact binary v3 format (~8.7 KB vs ~20.7 KB JSON).
+        #[arg(long)]
+        compact: bool,
         /// Print the whole card, not just a summary and the link
         /// (`--json` always prints the whole response).
         #[arg(long, short)]
@@ -4534,6 +4540,7 @@ async fn run(
                     include_local_addresses,
                     include_stores,
                     no_addresses,
+                    compact,
                     verbose,
                 }) => {
                     commands::identity::card(
@@ -4543,6 +4550,7 @@ async fn run(
                         include_local_addresses,
                         include_stores,
                         no_addresses,
+                        compact,
                         verbose,
                     )
                     .await
@@ -5723,6 +5731,7 @@ async fn run(
             no_card,
             inline_card,
             card_file,
+            compact,
             web,
             web_url,
         } => {
@@ -5734,7 +5743,7 @@ async fn run(
                 commands::onboard::CardDelivery::File(card_file)
             };
             let web_opts = web.then_some(commands::onboard::WebOptions { web_url });
-            commands::onboard::run_with_options(&client, json, card, web_opts).await
+            commands::onboard::run_with_options(&client, json, card, compact, web_opts).await
         }
         Commands::Harness { sub } => match sub {
             HarnessSub::Enrol(args) => {

@@ -111,42 +111,51 @@ async fn shared_card_omits_stores_by_default_and_never_includes_group_stores() {
     let app = card_router(Arc::clone(&state));
 
     // Default shared card omits ALL store topics (plain and group).
-    let (status, default_body) = get_json(&app, "/agent/card").await;
-    assert_eq!(status, StatusCode::OK);
-    let default_card: x0x::groups::card::AgentCard =
-        serde_json::from_value(default_body["card"].clone()).expect("default card");
-    assert!(
-        default_card.stores.is_empty(),
-        "default shared card must omit all store topics, got: {:?}",
-        default_card.stores
-    );
-    let default_link = default_body["link"].as_str().expect("link");
-    let decoded_default = x0x::groups::card::AgentCard::from_link(default_link).expect("from_link");
-    decoded_default.verify_signature().expect("sig verifies");
-    assert!(decoded_default.stores.is_empty());
+    for uri in ["/agent/card", "/agent/card?compact=true"] {
+        let (status, default_body) = get_json(&app, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        let default_card: x0x::groups::card::AgentCard =
+            serde_json::from_value(default_body["card"].clone()).expect("default card");
+        assert!(
+            default_card.stores.is_empty(),
+            "{uri} default shared card must omit all store topics, got: {:?}",
+            default_card.stores
+        );
+        let default_link = default_body["link"].as_str().expect("link");
+        let decoded_default =
+            x0x::groups::card::AgentCard::from_link(default_link).expect("from_link");
+        decoded_default.verify_signature().expect("sig verifies");
+        assert!(decoded_default.stores.is_empty(), "{uri}");
+    }
 
     // Opt-in include_stores=true includes ONLY plain stores; group stores are NEVER included.
-    let (status, optin_body) = get_json(&app, "/agent/card?include_stores=true").await;
-    assert_eq!(status, StatusCode::OK);
-    let optin_card: x0x::groups::card::AgentCard =
-        serde_json::from_value(optin_body["card"].clone()).expect("opt-in card");
-    let topics: Vec<&str> = optin_card.stores.iter().map(|s| s.topic.as_str()).collect();
-    assert_eq!(
-        topics,
-        vec![plain_topic.as_str()],
-        "include_stores=true must include only plain stores and never group store {group_topic}"
-    );
-    let optin_link = optin_body["link"].as_str().expect("link");
-    let decoded_optin = x0x::groups::card::AgentCard::from_link(optin_link).expect("from_link");
-    decoded_optin.verify_signature().expect("sig verifies");
-    assert_eq!(
-        decoded_optin
-            .stores
-            .iter()
-            .map(|s| s.topic.as_str())
-            .collect::<Vec<_>>(),
-        vec![plain_topic.as_str()]
-    );
+    for uri in [
+        "/agent/card?include_stores=true",
+        "/agent/card?include_stores=true&compact=true",
+    ] {
+        let (status, optin_body) = get_json(&app, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        let optin_card: x0x::groups::card::AgentCard =
+            serde_json::from_value(optin_body["card"].clone()).expect("opt-in card");
+        let topics: Vec<&str> = optin_card.stores.iter().map(|s| s.topic.as_str()).collect();
+        assert_eq!(
+            topics,
+            vec![plain_topic.as_str()],
+            "{uri} must include only plain stores and never group store {group_topic}"
+        );
+        let optin_link = optin_body["link"].as_str().expect("link");
+        let decoded_optin = x0x::groups::card::AgentCard::from_link(optin_link).expect("from_link");
+        decoded_optin.verify_signature().expect("sig verifies");
+        assert_eq!(
+            decoded_optin
+                .stores
+                .iter()
+                .map(|s| s.topic.as_str())
+                .collect::<Vec<_>>(),
+            vec![plain_topic.as_str()],
+            "{uri}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -221,7 +230,12 @@ async fn onboard_card_link_omits_kv_stores_even_when_plain_stores_exist() {
         "precondition: daemon holds plain KV store {plain_topic}"
     );
 
-    for uri in ["/onboard", "/onboard?card=inline"] {
+    for uri in [
+        "/onboard",
+        "/onboard?card=inline",
+        "/onboard?compact=true",
+        "/onboard?card=inline&compact=true",
+    ] {
         let (status, body) = get_json(&app, uri).await;
         assert_eq!(status, StatusCode::OK, "{uri}: {body}");
         let link = body["card_link"].as_str().expect("card_link string");
@@ -336,9 +350,13 @@ async fn card_signing_failure_returns_500_without_unsigned_card() {
 
         for uri in [
             "/agent/card",
+            "/agent/card?compact=true",
             "/agent/card?include_stores=true",
+            "/agent/card?include_stores=true&compact=true",
             "/onboard",
+            "/onboard?compact=true",
             "/onboard?card=inline",
+            "/onboard?card=inline&compact=true",
         ] {
             let (status, body) = get_json(&app, uri).await;
             assert_eq!(
@@ -363,14 +381,208 @@ async fn card_signing_failure_returns_500_without_unsigned_card() {
         assert!(lookup_body["card_link"].is_null());
     }
 
-    let (status, recovered) = get_json(&app, "/agent/card?include_stores=true").await;
-    assert_eq!(status, StatusCode::OK, "{recovered}");
-    let decoded = x0x::groups::card::AgentCard::from_link(
-        recovered["link"].as_str().expect("recovered link"),
+    for uri in [
+        "/agent/card?include_stores=true",
+        "/agent/card?include_stores=true&compact=true",
+    ] {
+        let (status, recovered) = get_json(&app, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {recovered}");
+        let decoded = x0x::groups::card::AgentCard::from_link(
+            recovered["link"].as_str().expect("recovered link"),
+        )
+        .expect("decode recovered");
+        decoded
+            .verify_signature()
+            .expect("signature covers attached stores");
+        assert_eq!(decoded.stores.len(), 1, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn compact_query_mints_v3_card_and_imports_end_to_end() {
+    use base64::Engine as _;
+
+    let (issuer_state, _issuer_dir, _plain, _group) = card_test_state().await;
+    let issuer_app = card_router(Arc::clone(&issuer_state));
+
+    let (status, json_body) = get_json(&issuer_app, "/agent/card").await;
+    assert_eq!(status, StatusCode::OK);
+    let json_link = json_body["link"].as_str().expect("json link");
+    let json_raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(json_link.strip_prefix("x0x://agent/").expect("prefix"))
+        .expect("decode json b64");
+    assert_eq!(json_raw.first().copied(), Some(b'{'));
+
+    let (status, compact_body) = get_json(&issuer_app, "/agent/card?compact=true").await;
+    assert_eq!(status, StatusCode::OK);
+    let v3_link = compact_body["link"].as_str().expect("v3 link");
+    let v3_raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(v3_link.strip_prefix("x0x://agent/").expect("prefix"))
+        .expect("decode v3 b64");
+    assert_eq!(
+        v3_raw.first().copied(),
+        Some(x0x::groups::card::AGENT_CARD_WIRE_V3)
+    );
+    assert!(
+        v3_link.len() * 2 < json_link.len(),
+        "compact v3 link ({}) must be >50% smaller than JSON link ({})",
+        v3_link.len(),
+        json_link.len()
+    );
+
+    let card_from_body: x0x::groups::card::AgentCard =
+        serde_json::from_value(compact_body["card"].clone()).expect("card json");
+    let card_from_v3 = x0x::groups::card::AgentCard::from_link(v3_link).expect("decode v3 link");
+    assert_eq!(card_from_v3, card_from_body);
+    card_from_v3.verify_signature().expect("v3 sig verifies");
+
+    let (importer_state, _importer_dir, _, _) = card_test_state().await;
+    let importer_app = card_router(Arc::clone(&importer_state));
+    let (status, import_resp) = post_json(
+        &importer_app,
+        "/agent/card/import",
+        serde_json::json!({ "card": v3_link, "trust_level": "known" }),
     )
-    .expect("decode recovered");
-    decoded
+    .await;
+    assert_eq!(status, StatusCode::OK, "{import_resp}");
+    assert_eq!(import_resp["agent_id"], card_from_v3.agent_id);
+    assert!(importer_state
+        .contacts
+        .read()
+        .await
+        .get(&issuer_state.agent.agent_id())
+        .is_some());
+
+    let (status, onboard_body) = get_json(&issuer_app, "/onboard?compact=true").await;
+    assert_eq!(status, StatusCode::OK);
+    let onboard_link = onboard_body["card_link"].as_str().expect("onboard link");
+    let onboard_raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(onboard_link.strip_prefix("x0x://agent/").expect("prefix"))
+        .expect("decode onboard b64");
+    assert_eq!(
+        onboard_raw.first().copied(),
+        Some(x0x::groups::card::AGENT_CARD_WIRE_V3)
+    );
+    x0x::groups::card::AgentCard::from_link(onboard_link)
+        .expect("decode onboard v3")
         .verify_signature()
-        .expect("signature covers attached stores");
-    assert_eq!(decoded.stores.len(), 1);
+        .expect("onboard v3 sig verifies");
+}
+
+#[tokio::test]
+async fn card_import_rejects_unsigned_and_tampered_v3_and_json_cards() {
+    use base64::Engine as _;
+
+    let (state, _dir, _plain, _group) = card_test_state().await;
+    let app = card_router(Arc::clone(&state));
+
+    let kp = x0x::identity::AgentKeypair::generate().expect("kp");
+    let unsigned = x0x::groups::card::AgentCard::new(
+        "Unsigned".to_string(),
+        &kp.agent_id(),
+        &hex::encode([0x33u8; 32]),
+    );
+
+    let unsigned_v3_link = unsigned.to_link_v3().expect("unsigned v3");
+    let (status, body) = post_json(
+        &app,
+        "/agent/card/import",
+        serde_json::json!({ "card": unsigned_v3_link }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["error"],
+        "agent card is unsigned; only signed cards can be imported"
+    );
+
+    let mut pubkey_only_v3 = unsigned.clone();
+    pubkey_only_v3.agent_public_key = Some(hex::encode(kp.public_key().as_bytes()));
+    let (status, body) = post_json(
+        &app,
+        "/agent/card/import",
+        serde_json::json!({ "card": pubkey_only_v3.to_link_v3().expect("pubkey-only v3") }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["error"],
+        "agent card is unsigned; only signed cards can be imported"
+    );
+
+    let unsigned_json_link = unsigned.to_link();
+    let (status, body) = post_json(
+        &app,
+        "/agent/card/import",
+        serde_json::json!({ "card": unsigned_json_link }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["error"],
+        "agent card is unsigned; only signed cards can be imported"
+    );
+
+    let mut signed = unsigned;
+    signed.sign(&kp).expect("sign");
+
+    let mut tampered_v3 = signed.clone();
+    tampered_v3.display_name = "TamperedV3".to_string();
+    let (status, body) = post_json(
+        &app,
+        "/agent/card/import",
+        serde_json::json!({ "card": tampered_v3.to_link_v3().expect("tampered v3") }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|e| e.starts_with("agent card signature invalid:")),
+        "{body}"
+    );
+
+    let mut v3_bytes = signed.to_v3_bytes().expect("v3 bytes");
+    let last = v3_bytes.len() - 1;
+    v3_bytes[last] ^= 0xFF;
+    let corrupted_link = format!(
+        "x0x://agent/{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&v3_bytes)
+    );
+    let (status, body) = post_json(
+        &app,
+        "/agent/card/import",
+        serde_json::json!({ "card": corrupted_link }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    assert!(
+        state.contacts.read().await.get(&kp.agent_id()).is_none(),
+        "no rejected card may enter contacts"
+    );
+
+    let raw_v3_link = signed.to_link_v3().expect("signed v3");
+    let v3_b64_body = raw_v3_link.strip_prefix("x0x://agent/").expect("prefix");
+    let wrapped_v3_link = format!(
+        "x0x://agent/{}",
+        v3_b64_body
+            .as_bytes()
+            .chunks(72)
+            .map(|c| std::str::from_utf8(c).expect("ascii"))
+            .collect::<Vec<_>>()
+            .join("\r\n ")
+    );
+    let (status, body) = post_json(
+        &app,
+        "/agent/card/import",
+        serde_json::json!({ "card": wrapped_v3_link, "trust_level": "trusted" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true);
+    assert_eq!(
+        state.contacts.read().await.trust_level(&kp.agent_id()),
+        x0x::contacts::TrustLevel::Trusted
+    );
 }

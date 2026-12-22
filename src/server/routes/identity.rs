@@ -411,6 +411,9 @@ pub(in crate::server) struct CardQuery {
     /// Omit dial addresses from the card (default: false).
     #[serde(default)]
     pub(in crate::server) no_addresses: bool,
+    /// Encode the shareable link in compact binary v3 format (default: false).
+    #[serde(default)]
+    pub(in crate::server) compact: bool,
 }
 
 /// Assemble observed and interface hints while keeping shared cards public-only.
@@ -876,16 +879,17 @@ pub(in crate::server) async fn get_agent_card(
         }
     }
 
-    let link = match finish_signed_card(&state, &mut card, query.include_stores).await {
-        Ok(link) => link,
-        Err(e) => {
-            return api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to sign agent card: {e}"),
-            )
-            .into_response();
-        }
-    };
+    let link =
+        match finish_signed_card(&state, &mut card, query.include_stores, query.compact).await {
+            Ok(link) => link,
+            Err(e) => {
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to sign agent card: {e}"),
+                )
+                .into_response();
+            }
+        };
 
     Json(serde_json::json!({
         "ok": true,
@@ -987,6 +991,7 @@ pub(in crate::server) async fn finish_signed_card(
     state: &Arc<AppState>,
     card: &mut x0x::groups::card::AgentCard,
     include_stores: bool,
+    compact: bool,
 ) -> Result<String, x0x::error::IdentityError> {
     if include_stores {
         let stores: Vec<(String, x0x::KvStoreHandle)> = {
@@ -1025,7 +1030,12 @@ pub(in crate::server) async fn finish_signed_card(
     card.sign(state.agent.identity().agent_keypair())
         .inspect_err(|e| tracing::error!("failed to sign agent card: {e}"))?;
 
-    Ok(card.to_link())
+    if compact {
+        card.to_link_v3()
+            .map_err(x0x::error::IdentityError::Serialization)
+    } else {
+        Ok(card.to_link())
+    }
 }
 
 /// GET /.well-known/agent-card.json — A2A-compatible discovery card (ADR-0017).
@@ -1103,8 +1113,9 @@ pub(in crate::server) async fn import_agent_card(
         }
     };
 
-    // ADR-0017: fail closed on unsigned or tampered cards. Every imported
-    // card must carry a valid signature whose embedded key hashes to agent_id.
+    // ADR-0017: fail closed on unsigned or tampered cards across all encodings
+    // (legacy JSON and compact v3). Every imported card must carry a valid
+    // signature whose embedded key hashes to agent_id.
     if card.signature.is_none() {
         return bad_request("agent card is unsigned; only signed cards can be imported");
     }

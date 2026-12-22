@@ -3,8 +3,9 @@
 #
 # Runs the ignored 100k-message pub/sub stress test that creates one slow
 # subscriber (never drains) and one fast subscriber (drains everything).
-# The pub/sub layer should drop the slow subscriber once its 10k channel
-# fills while the publisher and fast subscriber continue unharmed.
+# The pub/sub layer should drop excess messages for the slow subscriber once
+# its 10k channel fills (keeping the subscriber registered) while the
+# publisher and fast subscriber continue unharmed.
 
 set -euo pipefail
 
@@ -29,6 +30,7 @@ print()
 print('- messages:', d['messages'])
 print('- publish_total:', d['publish_total'])
 print('- delivered_to_subscriber:', d['delivered_to_subscriber'])
+print('- slow_subscriber_dropped:', d['slow_subscriber_dropped'])
 print('- subscriber_channel_closed:', d['subscriber_channel_closed'])
 print('- decode_to_delivery_drops:', d['decode_to_delivery_drops'])
 print('- fast_received:', d['fast_received'])
@@ -36,7 +38,7 @@ print()
 print('## Assertions')
 print()
 print(f"- publisher reached 100000: {'yes' if d['publish_total'] == 100000 else 'no'}")
-print(f"- slow subscriber dropped after filling: {'yes' if d['subscriber_channel_closed'] >= 1 else 'no'}")
+print(f"- messages dropped for slow subscriber (subscriber kept): {'yes' if d['slow_subscriber_dropped'] >= 1 and d['subscriber_channel_closed'] == 0 else 'no'}")
 print(f"- fast subscriber received 100000: {'yes' if d['fast_received'] == 100000 else 'no'}")
 PY
 
