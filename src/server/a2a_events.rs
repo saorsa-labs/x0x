@@ -33,6 +33,13 @@ pub(super) const A2A_PUSH_EVENT: &str = "a2a.push";
 /// `resync` stream name covering every `a2a.*` event.
 pub(super) const A2A_RESYNC_STREAM: &str = "a2a";
 
+/// Capacity of the daemon event broadcast (`AppState::broadcast_tx`).
+pub(super) const EVENT_BROADCAST_CAPACITY: usize = 256;
+
+/// Replayed ids one [`A2aPushCursor`] holds. Older ones cannot still be queued
+/// in the broadcast.
+const MAX_REPLAYED_IDS: usize = 2 * EVENT_BROADCAST_CAPACITY;
+
 /// Maximum outbound stream correlations tracked by the daemon event bridge.
 const MAX_EXPECTED_STREAMS: usize = 1024;
 
@@ -256,6 +263,9 @@ impl A2aPushCursor {
                 missed.push(event);
             }
         }
+        while self.replayed.len() > MAX_REPLAYED_IDS {
+            self.replayed.pop_first();
+        }
         missed
     }
 
@@ -377,6 +387,7 @@ pub(super) fn handle_inbound_a2a_dm(
                 &tracker.push_replay_guard,
                 &tracker.retained_pushes,
                 msg.sender,
+                &envelope.corr_id,
                 &signed,
                 msg.payload.len(),
                 |delivery_id| SseEvent {
@@ -744,6 +755,67 @@ pub(super) mod tests {
         ));
         let imposter = AgentKeypair::generate().expect("imposter");
         assert_eq!(verdict(&imposter, 6, now), None);
+    }
+
+    #[test]
+    fn push_with_an_oversized_corr_id_is_dropped_without_a_trace() {
+        let sender = AgentKeypair::generate().expect("sender");
+        let (tx, mut rx) = broadcast::channel(4);
+        let tracker = A2aEventTracker::new();
+        let mut deliver = |corr_id_len: usize| {
+            let note = PushNotification {
+                task_id: "t",
+                epoch: 1,
+                seq: 0,
+                event: &json!({}),
+            };
+            let signed =
+                sign_push_payload(&sender, &note, None, current_unix_secs()).expect("sign");
+            let envelope =
+                BindingEnvelope::new_push("c".repeat(corr_id_len), "t".to_string(), 0, &signed)
+                    .expect("envelope");
+            let msg = dm_from(&sender, encode_envelope(&envelope).expect("encode"), true);
+            let receipt_due = handle_inbound_a2a_dm(&tx, &tracker, &msg).is_some();
+            let retained = tracker.retained_pushes.snapshot().len();
+            (receipt_due, rx.try_recv().is_ok(), retained)
+        };
+        assert_eq!(deliver(MAX_PEER_ID_BYTES + 1), (false, false, 0));
+        assert_eq!(deliver(MAX_PEER_ID_BYTES), (true, true, 1));
+    }
+
+    #[test]
+    fn push_cursor_stays_bounded_when_no_live_push_is_read() {
+        let sender = AgentKeypair::generate().expect("sender").agent_id();
+        let tracker = A2aEventTracker::new();
+        let mut cursor = A2aPushCursor::default();
+        let total = 2 * MAX_REPLAYED_IDS as u64;
+        let mut newest = None;
+        for seq in 0..total {
+            let push = SignedPushPayload {
+                task_id: "t".to_string(),
+                epoch: 1,
+                seq,
+                event: Value::Null,
+                token: None,
+                timestamp: 0,
+                sender_agent_id: String::new(),
+                sender_public_key: String::new(),
+                signature: String::new(),
+            };
+            let event = tracker
+                .retained_pushes
+                .retain(sender, &push, 0, 1, |delivery_id| SseEvent {
+                    event_type: A2A_PUSH_EVENT.to_string(),
+                    data: json!({ "delivery_id": delivery_id }),
+                })
+                .expect("retained");
+            assert_eq!(cursor.take_missed(&tracker).len(), 1);
+            assert!(cursor.replayed.len() <= MAX_REPLAYED_IDS);
+            newest = Some(event);
+        }
+        assert_eq!(cursor.replayed.len(), MAX_REPLAYED_IDS);
+        assert!(!cursor.admit_live(&newest.expect("pushed")));
+        assert!(cursor.replayed.is_empty());
     }
 
     fn stream_request(corr_id: &str) -> Vec<u8> {

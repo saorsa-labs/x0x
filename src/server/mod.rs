@@ -1233,7 +1233,7 @@ async fn serve_with_options_inner(
         );
     }
 
-    let (broadcast_tx, _) = broadcast::channel::<SseEvent>(256);
+    let (broadcast_tx, _) = broadcast::channel::<SseEvent>(a2a_events::EVENT_BROADCAST_CAPACITY);
     // This keypair is the root of trust for `SecureShareDelivered`: only the
     // holder of the secret half can open group-shared-secret envelopes.
     let agent_kem_path = config.data_dir.join("agent_kem.key");

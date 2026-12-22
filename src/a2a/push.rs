@@ -309,13 +309,11 @@ fn is_ipv6_ssrf_blocked(ip: Ipv6Addr) -> bool {
         return is_ipv4_ssrf_blocked(v4);
     }
     let segs = ip.segments();
-    if segs[0] == 0x0064
-        && segs[1] == 0xff9b
-        && segs[2] == 0
-        && segs[3] == 0
-        && segs[4] == 0
-        && segs[5] == 0
-    {
+    // NAT64 (RFC 6052) and IPv4-translated (RFC 2765) prefixes.
+    if matches!(
+        segs[..6],
+        [0x0064, 0xff9b, 0, 0, 0, 0] | [0, 0, 0, 0, 0xffff, 0]
+    ) {
         let v4 = Ipv4Addr::new(
             (segs[6] >> 8) as u8,
             (segs[6] & 0xff) as u8,
@@ -1042,26 +1040,31 @@ impl<T: Clone> RetainedPushes<T> {
 ///
 /// # Errors
 ///
-/// Returns an error when the `task_id` is longer than [`MAX_PEER_ID_BYTES`] or
-/// the signature does not verify for `sender`. Such a push gets no receipt.
+/// Returns an error when `corr_id` or the `task_id` is longer than
+/// [`MAX_PEER_ID_BYTES`], or the signature does not verify for `sender`. Such a
+/// push gets no receipt.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn admit_push<T: Clone>(
     guard: &PushReplayGuard,
     retained: &RetainedPushes<T>,
     sender: AgentId,
+    corr_id: &str,
     payload: &SignedPushPayload,
     bytes: usize,
     build: impl FnOnce(u64) -> T,
     publish: impl FnOnce(T),
 ) -> Result<PushAdmission, PushConfigError> {
-    // The replay guard bounds its entries by count, not by size.
-    if payload.task_id.len() > MAX_PEER_ID_BYTES {
+    // The replay guard bounds its entries by count, not by size, and a receipt
+    // echoes both ids.
+    if corr_id.len().max(payload.task_id.len()) > MAX_PEER_ID_BYTES {
         tracing::warn!(
             sender = %hex::encode(sender.0),
-            len = payload.task_id.len(),
-            "dropping A2A push whose task id is too long"
+            corr_id_len = corr_id.len(),
+            task_id_len = payload.task_id.len(),
+            "dropping A2A push with an oversized id"
         );
         return Err(PushConfigError::Rejected(format!(
-            "task id is longer than {MAX_PEER_ID_BYTES} bytes"
+            "corrId and task id are limited to {MAX_PEER_ID_BYTES} bytes"
         )));
     }
     let now = current_unix_secs();
@@ -1332,7 +1335,7 @@ pub async fn deliver_push_notification(
     deliver_push(
         agent,
         send_config,
-        webhook_client,
+        || Ok(webhook_client.clone()),
         config,
         notification,
         corr_id,
@@ -1344,10 +1347,11 @@ pub(crate) fn new_push_corr_id(seq: u64) -> String {
     format!("push-{}-{seq}", Uuid::new_v4())
 }
 
+/// `webhook_client` is called only for a webhook target.
 pub(crate) async fn deliver_push(
     agent: &Agent,
     send_config: &DmSendConfig,
-    webhook_client: &WebhookClient,
+    webhook_client: impl FnOnce() -> Result<WebhookClient, PushConfigError>,
     config: &ValidatedPushConfig,
     notification: &PushNotification<'_>,
     corr_id: String,
@@ -1387,7 +1391,7 @@ pub(crate) async fn deliver_push(
         PushTarget::Webhook(url) => {
             let body = serde_json::to_vec(&signed)
                 .map_err(|e| PushConfigError::Rejected(e.to_string()))?;
-            let mut req = webhook_client
+            let mut req = webhook_client()?
                 .0
                 .post(url.clone())
                 .header("Content-Type", "application/json")
@@ -1485,6 +1489,9 @@ mod tests {
             "https://[fc00::1]/hook",
             "https://[::ffff:127.0.0.1]/hook",
             "https://[::ffff:169.254.169.254]/hook",
+            "https://[::ffff:0:127.0.0.1]/hook",
+            "https://[::ffff:0:169.254.169.254]/hook",
+            "https://[64:ff9b::10.0.0.1]/hook",
             "http://example.com/hook",
             "http://127.0.0.1:8080/hook",
             "https://user:pass@example.com/hook",
@@ -1782,12 +1789,12 @@ mod tests {
     }
 
     #[test]
-    fn a_push_with_an_oversized_task_id_leaves_no_state() {
+    fn a_push_with_an_oversized_id_leaves_no_state() {
         let kp = test_kp();
         let guard = PushReplayGuard::new();
         let retained = RetainedPushes::new();
-        let offer = |len: usize| {
-            let task_id = "t".repeat(len);
+        let offer = |corr_id_len: usize, task_id_len: usize| {
+            let task_id = "t".repeat(task_id_len);
             let push = sign_push_payload(&kp, &note(&task_id, 1, 0, &Value::Null), None, {
                 current_unix_secs()
             })
@@ -1796,19 +1803,25 @@ mod tests {
                 &guard,
                 &retained,
                 kp.agent_id(),
+                &"c".repeat(corr_id_len),
                 &push,
-                len,
+                1,
                 |_| (),
                 |()| {},
             )
         };
-        assert!(matches!(
-            offer(MAX_PEER_ID_BYTES + 1),
-            Err(PushConfigError::Rejected(_))
-        ));
+        for (corr_id_len, task_id_len) in [(1, MAX_PEER_ID_BYTES + 1), (MAX_PEER_ID_BYTES + 1, 1)] {
+            assert!(matches!(
+                offer(corr_id_len, task_id_len),
+                Err(PushConfigError::Rejected(_))
+            ));
+        }
         assert!(guard.senders.lock().expect("lock").is_empty());
         assert!(retained.snapshot().is_empty());
-        assert_eq!(offer(MAX_PEER_ID_BYTES), Ok(PushAdmission::Accepted));
+        assert_eq!(
+            offer(MAX_PEER_ID_BYTES, MAX_PEER_ID_BYTES),
+            Ok(PushAdmission::Accepted)
+        );
     }
 
     #[test]

@@ -150,6 +150,9 @@ events. Over x0x (same `x0xBinding: "a2a/1"` version, no new capability bit):
   sends a best-effort `kind: "stream-cancel"` DM unless `stream-end` was
   received; the server cancels only if the verified sender owns that
   subscription.
+- When the client's `BindingSession` is dropped or stops receiving, an open
+  `A2aEventStream` yields the events it already has, then
+  `BindingError::Closed`.
 - Clients reorder out-of-order frames within a bounded window (`64`), ignore
   duplicate/refused frames without advancing state, detect gaps, and surface
   bounded-channel overflow as an error (closing and cancelling the stream).
@@ -179,7 +182,7 @@ Supported targets in `src/a2a/push.rs`:
   target MUST equal the authenticated task owner to prevent DM amplification.
   Delivered as `kind: "push"` carrying an ML-DSA-65 signed `SignedPushPayload`.
 - **Webhook callback** (`https://...`): SSRF-guarded against loopback, private,
-  link-local, multicast, CGNAT, documentation, reserved, IPv4-mapped/NAT64/6to4/
+  link-local, multicast, CGNAT, documentation, reserved, IPv4-mapped/translated/NAT64/6to4/
   Teredo-embedded addresses, `localhost`/`*.localhost`/`*.local`, embedded
   credentials, and non-HTTPS schemes (loopback HTTP requires explicit
   `PushPolicy::allow_insecure_loopback = true`, default `false`). Uses a
@@ -238,7 +241,8 @@ logged by both sides.
   the agents is accepted. Both sides log a warning. Delivery starts at a retry
   after the clocks are corrected, if that is within `retry_deadline`.
 - A receiver that does not trust the sender, or that drops a push as malformed,
-  wrongly signed or with a `taskId` longer than 256 bytes, sends no receipt.
+  wrongly signed or with a `corrId` or `taskId` longer than 256 bytes, sends no
+  receipt.
 - A sender waits `PushPolicy::receipt_timeout` (10 s) for the receipt. If none
   comes, it logs a warning and counts the transport ACK as delivery. A refusal
   whose receipt is lost is therefore not retried.
@@ -275,7 +279,8 @@ Delivery contract:
   message from it, wakes the worker at once, except after a refusal receipt: the
   owner is then reachable, and only the wait it asked for or the backoff applies.
   A webhook is retried on the full backoff whatever the owner does. A changed
-  push config restarts the backoff, and a deleted one drops the undelivered
+  push config restarts the backoff, a push that the replaced target refused for
+  good goes to the new target, and a deleted one drops the undelivered
   notifications. The client never polls. HTTP 3xx (redirects are not
   followed), HTTP 4xx (except 408, 425 and 429) and a recipient rejection are
   permanent and are not retried.
