@@ -1155,6 +1155,10 @@ async fn stop_unsupervised_instance(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(test, target_os = "linux", target_os = "macos")),
+    allow(dead_code)
+)]
 pub(crate) enum StopPlan {
     PlainShutdown {
         wait_for_exit: bool,
@@ -1625,6 +1629,10 @@ async fn execute_stop_plan(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(test, target_os = "linux", target_os = "macos")),
+    allow(dead_code)
+)]
 pub(crate) enum RestartPlan {
     RestartActiveSupervisor {
         label: Option<String>,
@@ -2207,7 +2215,6 @@ fn autostart_missing_daemon_check(instance_dir: &std::path::Path) -> Option<Doct
 
 /// The instance a data directory name belongs to: `Some(None)` for the
 /// default `x0x`, `Some(Some(name))` for `x0x-<name>`, `None` for another.
-#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 pub(crate) fn instance_of_data_dir(dir_name: &str) -> Option<Option<&str>> {
     match dir_name {
         "x0x" => Some(None),
@@ -3152,6 +3159,7 @@ pub async fn instances() -> Result<()> {
 /// (the loaded-policy readbacks) can tell a known template from a drifted
 /// one. Bump when the template's semantics change and teach repair about
 /// the migration.
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 pub(crate) const AUTOSTART_TEMPLATE_VERSION: u32 = 2;
 
 /// Escape one argument for a plist `<string>` element: the five XML
@@ -4595,7 +4603,7 @@ fn stable_daemon(canonical: String, name: Option<&str>) -> Result<String> {
 
 /// The trial-form daemon of `x0x autostart --launcher`: `x0xd` as found,
 /// resolved to its canonical path and refused inside a Homebrew keg.
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(all(test, unix), target_os = "macos"))]
 fn launcher_trial_daemon(x0xd: &Path, name: Option<&str>) -> Result<String> {
     stable_daemon(x0xd.canonicalize()?.to_string_lossy().into_owned(), name)
 }
