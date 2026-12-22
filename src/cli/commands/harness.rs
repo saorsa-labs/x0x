@@ -5334,12 +5334,11 @@ async fn advance_or_scan_past_self_echoes(
             if last_acked_id.is_some_and(|prev| page_max_id <= prev) {
                 break;
             }
-            let _ = rc
-                .post_json(
-                    "/rider/inbox/ack",
-                    &serde_json::json!({ "up_to_id": page_max_id }),
-                )
-                .await;
+            rc.post_json(
+                "/rider/inbox/ack",
+                &serde_json::json!({ "up_to_id": page_max_id }),
+            )
+            .await?;
             clear_pending_hook_ack(rc.data_dir(), label);
             last_acked_id = Some(page_max_id);
             resp = rc.get_json(inbox_path).await?;
@@ -5418,8 +5417,7 @@ async fn wait_for_inbound_inbox_via_sse(
     wait_secs: u64,
     deadline: tokio::time::Instant,
 ) -> Result<(serde_json::Value, Vec<serde_json::Value>)> {
-    let initial_backoff = std::time::Duration::from_millis(100);
-    let mut backoff = initial_backoff;
+    let mut backoff = std::time::Duration::from_millis(100);
     let max_backoff = std::time::Duration::from_secs(2);
     loop {
         if tokio::time::Instant::now() >= deadline {
@@ -5435,9 +5433,6 @@ async fn wait_for_inbound_inbox_via_sse(
         loop {
             match tokio::time::timeout_at(deadline, stream_resp.chunk()).await {
                 Ok(Ok(Some(bytes))) => {
-                    if !bytes.is_empty() {
-                        backoff = initial_backoff;
-                    }
                     let mut saw_inbound = false;
                     for frame in parser.push_chunk(&bytes)? {
                         if frame.event == "inbox" {
@@ -5500,17 +5495,14 @@ async fn wait_for_inbound_inbox_via_sse(
                             return Ok(fresh);
                         }
                     }
-                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    if remaining.is_zero() {
-                        return Err(inbox_wait_timeout_err(wait_secs, label));
-                    }
-                    tokio::time::sleep(backoff.min(remaining)).await;
-                    backoff = backoff.saturating_mul(2).min(max_backoff);
                     break;
                 }
                 Err(_) => return Err(inbox_wait_timeout_err(wait_secs, label)),
             }
         }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::sleep(backoff.min(remaining)).await;
+        backoff = backoff.saturating_mul(2).min(max_backoff);
     }
 }
 
@@ -5636,7 +5628,9 @@ pub(crate) async fn inbox_with_client_wait<W: std::io::Write>(
             if secs == 0 {
                 bail!("timed out after 0s waiting for unread inbox messages for {label:?}");
             }
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(secs);
+            let deadline = tokio::time::Instant::now()
+                .checked_add(std::time::Duration::from_secs(secs))
+                .with_context(|| format!("--wait {secs} is too large"))?;
             (resp, items) = wait_for_inbound_inbox_via_sse(
                 rc,
                 label,
@@ -8580,5 +8574,261 @@ mod tests {
         assert_eq!(sim.lock().unwrap().cursor, 6);
 
         let _ = shutdown_tx.send(());
+    }
+
+    struct InboxWaitMock {
+        rc: RiderClient,
+        dir: tempfile::TempDir,
+        ack_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        inbox_gets: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        sse_gets: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for InboxWaitMock {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    fn inbox_wait_row(id: u64, is_self: bool) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "msg_id": format!("m-{id}"),
+            "is_self": is_self,
+            "same_owner": true,
+            "acked": false,
+            "body_b64": BASE64.encode("hello"),
+            "rider_provenance": { "sub_agent_id": "bb".repeat(32) },
+        })
+    }
+
+    async fn inbox_wait_mock(
+        ack_status: u16,
+        inbox_items: Vec<serde_json::Value>,
+        sse_rows: Vec<serde_json::Value>,
+    ) -> InboxWaitMock {
+        use std::convert::Infallible;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let ack_calls = Arc::new(AtomicUsize::new(0));
+        let inbox_gets = Arc::new(AtomicUsize::new(0));
+        let sse_gets = Arc::new(AtomicUsize::new(0));
+        let ack_route = Arc::clone(&ack_calls);
+        let inbox_route = Arc::clone(&inbox_gets);
+        let sse_route = Arc::clone(&sse_gets);
+
+        let app = axum::Router::new()
+            .route(
+                "/rider/inbox",
+                axum::routing::get(move || {
+                    inbox_route.fetch_add(1, Ordering::SeqCst);
+                    let items = inbox_items.clone();
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "ok": true,
+                            "cursor": 0,
+                            "count": items.len(),
+                            "items": items,
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/rider/inbox/ack",
+                axum::routing::post(move || {
+                    ack_route.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        (
+                            axum::http::StatusCode::from_u16(ack_status).unwrap(),
+                            axum::Json(serde_json::json!({
+                                "ok": ack_status == 200,
+                                "error": "ack store unavailable",
+                            })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/rider/events",
+                axum::routing::get(move || {
+                    sse_route.fetch_add(1, Ordering::SeqCst);
+                    let rows = sse_rows.clone();
+                    async move {
+                        let stream = async_stream::stream! {
+                            for row in rows {
+                                yield Ok::<axum::body::Bytes, Infallible>(axum::body::Bytes::from(
+                                    format!("id: {}\nevent: inbox\ndata: {row}\n\n", row["id"]),
+                                ));
+                                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                            }
+                            std::future::pending::<()>().await;
+                        };
+                        axum::response::Response::builder()
+                            .status(200)
+                            .header("content-type", "text/event-stream")
+                            .body(axum::body::Body::from_stream(stream))
+                            .unwrap()
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = HarnessLocalState {
+            label: "claude".to_string(),
+            sub_agent_id: "aa".repeat(32),
+            daemon_agent_id: "00".repeat(32),
+            group_id: "g1".to_string(),
+            token_id: 1,
+            family_id: 1,
+            refresh_seq: 0,
+            expires_at_unix: u64::MAX / 2,
+            max_refresh_until: None,
+            groups: vec!["g1".to_string()],
+            scopes: vec!["inbox:read".to_string()],
+            bin: "claude".to_string(),
+            bin_path: None,
+            cwd: None,
+        };
+        save_local_state(dir.path(), &state).unwrap();
+        save_rider_token(dir.path(), "claude", "tok").unwrap();
+        let rc = RiderClient::open_in(dir.path().to_path_buf(), format!("http://{addr}"), "claude")
+            .unwrap();
+        InboxWaitMock {
+            rc,
+            dir,
+            ack_calls,
+            inbox_gets,
+            sse_gets,
+            server,
+        }
+    }
+
+    async fn run_inbox_wait(mock: &mut InboxWaitMock, wait_secs: u64) -> Result<()> {
+        inbox_with_client_wait(
+            &mut mock.rc,
+            "claude",
+            Some(wait_secs),
+            false,
+            false,
+            1,
+            "plain",
+            None,
+            OutputFormat::Text,
+            &mut Vec::new(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn harness_self_echo_ack_failure_propagates_and_keeps_pending_hook_ack() {
+        use std::sync::atomic::Ordering;
+
+        let echo = inbox_wait_row(4, true);
+        let page = serde_json::json!({ "ok": true, "count": 1, "items": [echo.clone()] });
+        let mut mock = inbox_wait_mock(500, vec![echo.clone()], Vec::new()).await;
+        save_pending_hook_ack(mock.dir.path(), "claude", 3).unwrap();
+
+        let err = advance_or_scan_past_self_echoes(
+            &mut mock.rc,
+            "claude",
+            "/rider/inbox?limit=1",
+            1,
+            false,
+            false,
+            true,
+            page.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("ack store unavailable"),
+            "{err:#}"
+        );
+        assert_eq!(load_pending_hook_ack(mock.dir.path(), "claude"), Some(3));
+        assert_eq!(mock.ack_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.inbox_gets.load(Ordering::SeqCst), 0);
+
+        let mut healthy = inbox_wait_mock(200, Vec::new(), Vec::new()).await;
+        save_pending_hook_ack(healthy.dir.path(), "claude", 3).unwrap();
+        advance_or_scan_past_self_echoes(
+            &mut healthy.rc,
+            "claude",
+            "/rider/inbox?limit=1",
+            1,
+            false,
+            false,
+            true,
+            page,
+        )
+        .await
+        .unwrap();
+        assert_eq!(load_pending_hook_ack(healthy.dir.path(), "claude"), None);
+    }
+
+    #[tokio::test]
+    async fn harness_inbox_wait_sse_wake_surfaces_ack_failure() {
+        use std::sync::atomic::Ordering;
+
+        let mut mock = inbox_wait_mock(
+            500,
+            vec![inbox_wait_row(4, true)],
+            vec![inbox_wait_row(5, false)],
+        )
+        .await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let err = wait_for_inbound_inbox_via_sse(
+            &mut mock.rc,
+            "claude",
+            "/rider/inbox?limit=1",
+            1,
+            false,
+            false,
+            10,
+            deadline,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("ack store unavailable"),
+            "{err:#}"
+        );
+        assert_eq!(mock.sse_gets.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.ack_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn harness_inbox_wait_backs_off_when_sse_row_is_missing_from_inbox() {
+        use std::sync::atomic::Ordering;
+
+        let mut mock = inbox_wait_mock(
+            200,
+            Vec::new(),
+            vec![inbox_wait_row(4, true), inbox_wait_row(5, false)],
+        )
+        .await;
+        let started = tokio::time::Instant::now();
+        let err = run_inbox_wait(&mut mock, 2).await.unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(err.to_string().contains("timed out after 2s"), "{err:#}");
+        assert!(elapsed >= std::time::Duration::from_secs(2), "{elapsed:?}");
+        assert!(elapsed < std::time::Duration::from_secs(4), "{elapsed:?}");
+        // Sleeps of 100, 200, 400 and 800 ms allow at most five connects in 2 s;
+        // a backoff reset by the replayed self-echo would allow about nineteen.
+        let connects = mock.sse_gets.load(Ordering::SeqCst);
+        assert!((2..=5).contains(&connects), "{connects} SSE connects");
+    }
+
+    #[tokio::test]
+    async fn harness_inbox_wait_rejects_overflowing_seconds() {
+        let mut mock = inbox_wait_mock(200, Vec::new(), Vec::new()).await;
+        let err = run_inbox_wait(&mut mock, u64::MAX).await.unwrap_err();
+        assert!(err.to_string().contains("is too large"), "{err:#}");
     }
 }
