@@ -431,6 +431,12 @@ enum WsOutbound {
     /// Messages wait unread for a harness that has auto-wake off.
     #[serde(rename = "harness_unread_manual_wake")]
     HarnessUnreadManualWake { data: serde_json::Value },
+    /// A local harness stopped accepting cross-owner wakes because its CLI version is not verified.
+    #[serde(rename = "harness.foreign_wake_blocked")]
+    HarnessForeignWakeBlocked { data: serde_json::Value },
+    /// An earlier `harness.foreign_wake_blocked` no longer applies.
+    #[serde(rename = "harness.foreign_wake_unblocked")]
+    HarnessForeignWakeUnblocked { data: serde_json::Value },
     /// ADR 0083: navigate an open GUI tab to a validated view.
     #[serde(rename = "gui.show")]
     GuiShow {
@@ -1939,6 +1945,12 @@ fn spawn_navigation_forwarder(
                         }
                         super::harness_supervisor::HARNESS_UNREAD_MANUAL_WAKE_EVENT => {
                             WsOutbound::HarnessUnreadManualWake { data: event.data }
+                        }
+                        super::harness_supervisor::FOREIGN_WAKE_BLOCKED_EVENT => {
+                            WsOutbound::HarnessForeignWakeBlocked { data: event.data }
+                        }
+                        super::harness_supervisor::FOREIGN_WAKE_UNBLOCKED_EVENT => {
+                            WsOutbound::HarnessForeignWakeUnblocked { data: event.data }
                         }
                         super::sse::GROUP_JOIN_REQUEST_EVENT => {
                             let gid = event
@@ -7266,6 +7278,82 @@ mod tests {
                 "type": "harness_unread_manual_wake",
                 "data": unread_data,
             })
+        );
+        armed.forwarder.abort();
+    }
+
+    #[tokio::test]
+    async fn harness_foreign_wake_events_reach_ws_sessions() {
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+        let (outbound_tx, mut outbound_rx) = mpsc::channel::<WsOutbound>(8);
+        let armed = arm_navigation_and_advertise_session(
+            &state,
+            test_gui_ws_session("harness-blocked"),
+            &outbound_tx,
+            &Arc::new(WsOutboundStats::default()),
+            &tokio_util::sync::CancellationToken::new(),
+            &Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("navigation forwarder admitted");
+
+        let data = serde_json::json!({
+            "label": "pi",
+            "bin": "pi",
+            "reason": "version_mismatch",
+            "expected_version": "0.80.3",
+            "installed_version": "0.81.0",
+            "at_unix": 1_800_000_000u64,
+        });
+        let cleared = serde_json::json!({
+            "label": "pi",
+            "reason": "version_verified",
+            "at_unix": 1_800_000_060u64,
+        });
+        for (event_type, data) in [
+            (
+                crate::server::harness_supervisor::FOREIGN_WAKE_BLOCKED_EVENT,
+                &data,
+            ),
+            (
+                crate::server::harness_supervisor::FOREIGN_WAKE_UNBLOCKED_EVENT,
+                &cleared,
+            ),
+        ] {
+            state
+                .broadcast_tx
+                .send(crate::server::sse::SseEvent {
+                    event_type: event_type.to_string(),
+                    data: data.clone(),
+                })
+                .expect("receiver subscribed");
+        }
+
+        let frames = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut frames = Vec::new();
+            while frames.len() < 2 {
+                match outbound_rx.recv().await {
+                    Some(
+                        frame @ (WsOutbound::HarnessForeignWakeBlocked { .. }
+                        | WsOutbound::HarnessForeignWakeUnblocked { .. }),
+                    ) => frames.push(frame),
+                    Some(_) => continue,
+                    None => panic!("outbound queue closed before the events arrived"),
+                }
+            }
+            frames
+        })
+        .await
+        .expect("event missed on /ws");
+        assert_eq!(
+            serde_json::to_value(&frames).expect("frame json"),
+            serde_json::json!([
+                { "type": "harness.foreign_wake_blocked", "data": data },
+                { "type": "harness.foreign_wake_unblocked", "data": cleared },
+            ])
         );
         armed.forwarder.abort();
     }

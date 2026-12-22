@@ -114,7 +114,7 @@ pub struct WebhookConfig {
     #[serde(default)]
     pub signing_secret_file: Option<PathBuf>,
     /// Event selectors (`dm`, `mention`, `direct_send`, `group:<group_id>`, `topic:<topic>`,
-    /// `grant.data_changed`, `grant`, `system`, `identity`, `presence`, `owner`,
+    /// `grant.data_changed`, `grant`, `system`, `identity`, `presence`, `owner`, `harness`,
     /// `group.discovered`).
     #[serde(default)]
     pub events: Vec<String>,
@@ -537,6 +537,7 @@ enum EventFilter {
     Identity,
     Presence,
     Owner,
+    Harness,
     GroupDiscovered,
 }
 
@@ -548,6 +549,7 @@ fn parse_event_filter(raw: &str) -> Result<EventFilter, WebhookConfigError> {
         "identity" => return Ok(EventFilter::Identity),
         "presence" => return Ok(EventFilter::Presence),
         "owner" => return Ok(EventFilter::Owner),
+        "harness" => return Ok(EventFilter::Harness),
         "group.discovered" => return Ok(EventFilter::GroupDiscovered),
         _ => {}
     }
@@ -706,6 +708,7 @@ impl ValidatedWebhook {
                     | EventFilter::Identity
                     | EventFilter::Presence
                     | EventFilter::Owner
+                    | EventFilter::Harness
                     | EventFilter::GroupDiscovered
             )
         })
@@ -717,6 +720,7 @@ impl ValidatedWebhook {
             EventFilter::Identity => event_type.starts_with("identity."),
             EventFilter::Presence => event_type.starts_with("presence."),
             EventFilter::Owner => event_type.starts_with("owner."),
+            EventFilter::Harness => event_type.starts_with("harness."),
             EventFilter::GroupDiscovered => event_type == "group.discovered",
             EventFilter::Dm
             | EventFilter::Mention
@@ -3802,5 +3806,74 @@ mod lag_tests {
 
         cancel.cancel();
         source.await.expect("source task");
+    }
+}
+
+#[cfg(test)]
+mod harness_selector_tests {
+    use super::*;
+    use crate::server::harness_supervisor::{
+        FOREIGN_WAKE_BLOCKED_EVENT, FOREIGN_WAKE_UNBLOCKED_EVENT,
+    };
+    use crate::server::sse::SseEvent;
+
+    fn subscriber(events: &[&str]) -> (TargetSubscriber, mpsc::Receiver<QueuedWebhookItem>) {
+        let config = ValidatedWebhook::validate(&WebhookConfig {
+            name: events.join("+"),
+            url: "https://example.com/hook".to_string(),
+            events: events.iter().map(ToString::to_string).collect(),
+            ..WebhookConfig::default()
+        })
+        .expect("webhook config");
+        assert!(config.wants_broadcast());
+        let (tx, rx) = mpsc::channel(16);
+        let subscriber = TargetSubscriber {
+            stats: Arc::new(WebhookStats::from_validated(&config)),
+            config: Arc::new(config),
+            tx,
+            backfill_since_ms: None,
+        };
+        (subscriber, rx)
+    }
+
+    #[tokio::test]
+    async fn only_the_harness_selector_delivers_foreign_wake_block_events() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dedupe = Arc::new(StdMutex::new(
+            WebhookDedupeStore::open(&dir.path().join("hook.db")).expect("dedupe store"),
+        ));
+        let (harness, mut harness_rx) = subscriber(&["harness"]);
+        let (other, mut other_rx) = subscriber(&[
+            "system",
+            "identity",
+            "presence",
+            "owner",
+            "group.discovered",
+        ]);
+        let subscribers = [harness, other];
+        let local_agent = "ab".repeat(32);
+        let events = [
+            SseEvent {
+                event_type: FOREIGN_WAKE_BLOCKED_EVENT.to_string(),
+                data: serde_json::json!({ "label": "pi", "reason": "version_mismatch" }),
+            },
+            SseEvent {
+                event_type: FOREIGN_WAKE_UNBLOCKED_EVENT.to_string(),
+                data: serde_json::json!({ "label": "pi", "reason": "version_verified" }),
+            },
+        ];
+        for (seq, event) in (0..).zip(&events) {
+            enqueue_broadcast_event_to_webhooks(&local_agent, event, seq, &subscribers, &dedupe)
+                .await;
+        }
+
+        for event in &events {
+            let item = harness_rx.try_recv().expect("harness event").item;
+            assert_eq!(item.kind, event.event_type);
+            assert_eq!(item.from, local_agent);
+            assert_eq!(item.text, Some(event.data.to_string()));
+        }
+        assert!(harness_rx.try_recv().is_err());
+        assert!(other_rx.try_recv().is_err());
     }
 }

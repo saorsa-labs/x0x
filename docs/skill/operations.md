@@ -135,7 +135,7 @@ mandate_grace_days = 60               # >= 1 (0 refuses startup)
 # bearer_token_file = "/path/0600"    # optional 0600 Authorization: Bearer file
 # signing_secret_file = "/path/0600"  # optional 0600 X-X0x-Signature HMAC file
 # events = ["dm", "mention", "group:<gid>", "topic:<t>", "grant.data_changed"]
-#   also "system" (all system.* events), "identity", "presence", "owner", "group.discovered"
+#   also "system" (all system.* events), "identity", "presence", "owner", "harness", "group.discovered"
 # dm_allowlist = ["<64-hex>"]         # empty = all verified DMs in fast lane
 # fast_window_ms = 5000               # batch_window_ms = 60000
 # max_per_hour = 6                    # max_per_day = 60

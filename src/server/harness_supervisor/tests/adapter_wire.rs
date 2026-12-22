@@ -927,19 +927,37 @@ fn adapter_wire_login_shell_probe_passes_bin_positionally() {
 }
 
 #[tokio::test]
-async fn adapter_wire_register_rejects_text_only_without_spec() {
+async fn adapter_wire_register_accepts_text_only_only_with_verified_spec() {
     let (state, _dir) = crate::server::routes::named_groups::tests::secure_endpoint_test_state()
         .await
         .expect("test state");
     let durable = ActorContext::Owner { durable: true };
 
+    for bin in ["claude", "pi"] {
+        let req: RegisterHarnessRequest = serde_json::from_value(serde_json::json!({
+            "label": format!("ok-{bin}"),
+            "sub_agent_id": "99".repeat(32),
+            "group_id": "g1",
+            "bin": bin,
+            "allow_foreign_wake": true,
+            "foreign_wake_profile": "text_only",
+        }))
+        .unwrap();
+        let (status, Json(body)) = owner_harnesses_register(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(durable.clone()),
+            Json(req),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "bin={bin} body={body}");
+    }
+
     for (bin, adapter) in [
         ("gemini", None),
         ("grok", None),
+        ("omp", None),
         ("agy", None),
         ("codex", None),
-        ("pi", None),
-        ("omp", None),
         ("droid", None),
         ("cursor", None),
         ("amp", Some("amp")),

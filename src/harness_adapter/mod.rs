@@ -10,6 +10,7 @@ pub(crate) mod plan;
 pub(crate) mod reply;
 #[cfg(test)]
 mod tests;
+pub(crate) mod version;
 
 use std::path::{Path, PathBuf};
 
@@ -28,6 +29,7 @@ pub(crate) use custom::{load_custom_profile, CustomProfile, CustomProfileError};
 pub(crate) use env::EnvPlan;
 pub(crate) use plan::{plan_launch, LaunchPlan, PlanError, PromptInput, WakeInputs, WakeIsolation};
 pub(crate) use reply::{extract_reply, read_reply_file, ReplyError, ReplySource};
+pub(crate) use version::{verify_foreign_cli_version, VersionCheckError};
 
 /// Borrowed view of a `LocalHarnessEntry`.
 ///

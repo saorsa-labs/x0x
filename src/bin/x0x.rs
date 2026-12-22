@@ -5798,7 +5798,7 @@ async fn run(
                     .map(str::to_string)
                     .unwrap_or_else(|| commands::harness::default_bin_for_label(&label));
                 let adapter_for_default = adapter.as_deref().unwrap_or(&effective_bin);
-                let (effective_allow_foreign_wake, profile) =
+                let (allow_foreign_wake, foreign_wake_profile) =
                     commands::harness::resolve_enrol_foreign_wake(
                         adapter_for_default,
                         allow_foreign_wake,
@@ -5824,8 +5824,8 @@ async fn run(
                     cwd.as_deref(),
                     ttl_days,
                     !no_auto_wake,
-                    effective_allow_foreign_wake,
-                    profile,
+                    allow_foreign_wake,
+                    foreign_wake_profile,
                     &scopes,
                     &wake_budgets,
                     &adapter_opts,
@@ -7226,30 +7226,33 @@ mod tests {
     }
 
     #[test]
-    fn resolve_enrol_foreign_wake_defaults_claude_on_and_non_claude_off() -> anyhow::Result<()> {
+    fn enrol_foreign_wake_flags_resolve_to_explicit_overrides_only() -> anyhow::Result<()> {
         use commands::harness::resolve_enrol_foreign_wake;
         use x0x_api::harness::ForeignWakeProfile;
 
         assert_eq!(
             resolve_enrol_foreign_wake("claude", false, false, None)?,
-            (true, ForeignWakeProfile::TextOnly)
+            (None, None)
         );
         assert_eq!(
             resolve_enrol_foreign_wake("claude", false, true, None)?,
-            (false, ForeignWakeProfile::Off)
+            (Some(false), Some(ForeignWakeProfile::Off))
         );
         assert_eq!(
             resolve_enrol_foreign_wake("claude", false, false, Some("off"))?,
-            (true, ForeignWakeProfile::Off)
+            (None, Some(ForeignWakeProfile::Off))
+        );
+        assert_eq!(
+            resolve_enrol_foreign_wake("pi", false, false, Some("text-only"))?,
+            (None, Some(ForeignWakeProfile::TextOnly))
         );
         for bin in [
-            "gemini", "agy", "grok", "pi", "omp", "codex", "droid", "amp", "legacy", "cursor",
-            "mycli",
+            "gemini", "agy", "grok", "omp", "codex", "droid", "amp", "legacy", "cursor", "mycli",
         ] {
             assert_eq!(
                 resolve_enrol_foreign_wake(bin, false, false, None)?,
-                (false, ForeignWakeProfile::Off),
-                "{bin} must default to foreign wake off"
+                (None, None),
+                "{bin} without flags must leave the default to the daemon"
             );
             assert!(
                 resolve_enrol_foreign_wake(bin, false, false, Some("text-only")).is_err(),

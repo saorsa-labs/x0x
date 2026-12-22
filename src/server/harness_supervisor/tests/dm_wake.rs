@@ -1,6 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::*;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use x0x::contacts::TrustLevel;
 use x0x::identity::{
     AgentCertificate, AgentId, AgentKeypair, MachineId, MachineKeypair, UserKeypair,
@@ -1351,11 +1353,13 @@ fn stale_dm_older_than_max_age_stays_inbox_only_and_audits_stale_dm() {
 
 #[cfg(unix)]
 #[test]
-fn foreign_grok_agy_gemini_refused_and_dm_failure_notices_never_post_to_group() {
+fn foreign_unsupported_adapters_refused_and_dm_failure_notices_never_post_to_group() {
     use std::os::unix::fs::PermissionsExt;
     use tracing_subscriber::prelude::*;
 
-    for bin in ["grok", "agy", "gemini", "pi", "custom"] {
+    for bin in [
+        "gemini", "grok", "omp", "agy", "codex", "droid", "cursor", "custom",
+    ] {
         let mut e = test_entry(bin, &"44".repeat(32), DM_TEST_GROUP, true);
         e.bin = bin.to_string();
         assert_eq!(
@@ -1368,11 +1372,18 @@ fn foreign_grok_agy_gemini_refused_and_dm_failure_notices_never_post_to_group() 
         );
     }
     let claude_ok = test_entry("claude", &"44".repeat(32), DM_TEST_GROUP, true);
-    assert!(crate::harness_adapter::cross_owner_gate(
-        &crate::harness_adapter::AdapterEntry::from(&claude_ok),
-        &test_auth_witness(),
-    )
-    .is_ok());
+    for bin in ["claude", "pi"] {
+        let mut e = test_entry(bin, &"44".repeat(32), DM_TEST_GROUP, true);
+        e.bin = bin.to_string();
+        assert!(
+            crate::harness_adapter::cross_owner_gate(
+                &crate::harness_adapter::AdapterEntry::from(&e),
+                &test_auth_witness(),
+            )
+            .is_ok(),
+            "{bin} must pass cross_owner_gate"
+        );
+    }
     let claude_off = test_entry("claude", &"44".repeat(32), DM_TEST_GROUP, false);
     assert_eq!(
         crate::harness_adapter::cross_owner_gate(
@@ -1385,17 +1396,17 @@ fn foreign_grok_agy_gemini_refused_and_dm_failure_notices_never_post_to_group() 
     let dir = tempfile::tempdir().unwrap();
     let bin_dir = tempfile::tempdir().unwrap();
     let sentinel = dir.path().join("must-not-spawn");
-    let fake_grok = bin_dir.path().join("grok");
+    let fake_agy = bin_dir.path().join("agy");
     std::fs::write(
-        &fake_grok,
+        &fake_agy,
         format!("#!/bin/sh\ntouch '{}'\necho bad\n", sentinel.display()),
     )
     .unwrap();
-    std::fs::set_permissions(&fake_grok, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let mut grok_entry = test_entry("grok", &"44".repeat(32), DM_TEST_GROUP, true);
-    grok_entry.bin = "grok".to_string();
-    grok_entry.bin_path = Some(fake_grok.display().to_string());
+    let mut agy_entry = test_entry("agy", &"44".repeat(32), DM_TEST_GROUP, true);
+    agy_entry.bin = "agy".to_string();
+    agy_entry.bin_path = Some(fake_agy.display().to_string());
     let foreign_sender = WakeSender {
         label: "remote".to_string(),
         reply_target: "33".repeat(32),
@@ -1423,7 +1434,7 @@ fn foreign_grok_agy_gemini_refused_and_dm_failure_notices_never_post_to_group() 
             tracing::callsite::rebuild_interest_cache();
             execute_headless_wake_checked_for_channel(
                 &reg,
-                &grok_entry,
+                &agy_entry,
                 &foreign_sender,
                 &ForeignWakeAuthSource::Trusted,
                 Some(test_auth_witness()),
@@ -1433,7 +1444,7 @@ fn foreign_grok_agy_gemini_refused_and_dm_failure_notices_never_post_to_group() 
                 },
                 88,
                 1,
-                "hello grok",
+                "hello agy",
                 Some(bin_dir.path().as_os_str()),
                 &[],
                 &[],
@@ -1514,7 +1525,7 @@ fn foreign_grok_agy_gemini_refused_and_dm_failure_notices_never_post_to_group() 
             &fake_x0x,
             Some("alice"),
             WakeFailureNotice {
-                harness_label: "grok".to_string(),
+                harness_label: "agy".to_string(),
                 sender_label: "remote".to_string(),
                 group_text: "MUST NEVER POST TO GROUP".to_string(),
                 owner_dm: Some((
@@ -1539,8 +1550,8 @@ fn foreign_grok_agy_gemini_refused_and_dm_failure_notices_never_post_to_group() 
     assert!(capture.events.lock().unwrap().iter().any(|e| {
         e.get("outcome").map(String::as_str) == Some("refused_unsupported_cli")
             && e.get("channel").map(String::as_str) == Some("dm")
-            && e.get("bin").map(String::as_str) == Some("grok")
-            && e.get("adapter").map(String::as_str) == Some("grok")
+            && e.get("bin").map(String::as_str) == Some("agy")
+            && e.get("adapter").map(String::as_str) == Some("agy")
             && e.get("profile").map(String::as_str) == Some("text_only")
     }));
 }
@@ -5142,4 +5153,703 @@ async fn restart_catchup_stale_dm_below_tip_stays_unread_after_group_ack() {
         fetch_unread_inbox_items(&rig, &claude).await.is_empty(),
         "stale catchup DM must be cleared after rider ack"
     );
+}
+
+/// Runs the real wake code against a fake `pi` whose `--version` output is the file `version`.
+#[cfg(unix)]
+struct PiScriptExecutor {
+    prod: ProdWakeExecutor,
+    replied: Arc<std::sync::Mutex<Vec<String>>>,
+    refused: Arc<std::sync::Mutex<Vec<String>>>,
+    changed: Arc<tokio::sync::Notify>,
+    enqueue_evidence_busy: AtomicBool,
+    worker_evidence_busy: AtomicBool,
+}
+
+#[cfg(unix)]
+#[async_trait::async_trait]
+impl WakeActionExecutor for PiScriptExecutor {
+    async fn execute_wake(
+        &self,
+        registry: &Arc<Mutex<HarnessRegistry>>,
+        job: &WakeJob,
+        auth_witness: Option<crate::harness_adapter::AuthorizedForeignSender>,
+        mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let inbox = &self.prod.state.rider_inbox;
+        let sent = execute_headless_wake_checked_for_channel_with_owner(
+            registry,
+            &job.entry,
+            &job.sender,
+            job.sender_user_id.as_deref(),
+            None,
+            &job.foreign_auth_source,
+            auth_witness,
+            &job.reply_channel,
+            job.row_id,
+            job.attempt,
+            &job.body,
+            Some(OsStr::new("/usr/bin:/bin")),
+            &[],
+            &[],
+            unix_now_secs(),
+            &mut shutdown_rx,
+            |_| async { None },
+            || {
+                is_wake_row_already_read(
+                    inbox,
+                    &job.entry.sub_agent_id,
+                    job.row_id,
+                    job.read_cursor_threshold,
+                )
+            },
+            |entry| async move { self.prod.authorize_foreign_wake(&entry, &job.sender).await },
+            |_| async {},
+            |_, _, _| {
+                send_reply_and_ack_for_channel(
+                    inbox,
+                    &job.entry.sub_agent_id,
+                    job.row_id,
+                    Some(&job.row_msg_id),
+                    &job.reply_channel,
+                    || async { true },
+                )
+            },
+        )
+        .await;
+        let log = if sent { &self.replied } else { &self.refused };
+        log.lock().unwrap().push(job.body.clone());
+        self.changed.notify_one();
+    }
+
+    async fn send_failure_notice(&self, _notice: WakeFailureNotice) {}
+
+    async fn is_same_owner_author(&self, author_agent_hex: &str) -> bool {
+        self.prod.is_same_owner_author(author_agent_hex).await
+    }
+
+    async fn authorize_foreign_wake(
+        &self,
+        entry: &LocalHarnessEntry,
+        sender: &WakeSender,
+    ) -> ForeignWakeDecision {
+        if self.worker_evidence_busy.load(Ordering::SeqCst) {
+            return ForeignWakeDecision::Deny {
+                reason: REFUSED_EVIDENCE_BUSY,
+            };
+        }
+        self.prod.authorize_foreign_wake(entry, sender).await
+    }
+
+    async fn authorize_foreign_wake_for_enqueue(
+        &self,
+        entry: &LocalHarnessEntry,
+        sender: &WakeSender,
+    ) -> ForeignWakeDecision {
+        if self.enqueue_evidence_busy.load(Ordering::SeqCst) {
+            return ForeignWakeDecision::Deny {
+                reason: REFUSED_EVIDENCE_BUSY,
+            };
+        }
+        self.prod
+            .authorize_foreign_wake_for_enqueue(entry, sender)
+            .await
+    }
+
+    async fn verify_dm_wake_row(
+        &self,
+        row: &StoredRecord,
+        target_sub_agent_id: &str,
+    ) -> DmWakeCandidateOutcome {
+        self.prod.verify_dm_wake_row(row, target_sub_agent_id).await
+    }
+}
+
+#[cfg(unix)]
+struct RefusedWakeRig {
+    dm: DmWakeRig,
+    peer: DmPeer,
+    sender_sub: AgentKeypair,
+    entry: LocalHarnessEntry,
+    exec: Arc<PiScriptExecutor>,
+    busy_retry_deadline: Duration,
+}
+
+#[cfg(unix)]
+struct RunningLoop {
+    registry: Arc<Mutex<HarnessRegistry>>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(unix)]
+impl RunningLoop {
+    async fn stop(self) {
+        let _ = self.shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(5), self.handle)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[cfg(unix)]
+impl RefusedWakeRig {
+    async fn new() -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dm = DmWakeRig::new().await;
+        let peer = dm.foreign_peer();
+        dm.set_contact(peer.daemon_id, TrustLevel::Trusted).await;
+        dm.announce_and_bind(&peer).await;
+        let bin = dm.dir.path().join("pi");
+        let version = dm.dir.path().join("version");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then exec cat '{}'; fi\necho ok\n",
+                version.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut entry = dm.claude_entry();
+        entry.label = "pi".to_string();
+        entry.bin = "pi".to_string();
+        entry.bin_path = Some(bin.display().to_string());
+        let exec = Arc::new(PiScriptExecutor {
+            prod: ProdWakeExecutor {
+                state: Arc::clone(&dm.state),
+            },
+            replied: Arc::default(),
+            refused: Arc::default(),
+            changed: Arc::default(),
+            enqueue_evidence_busy: false.into(),
+            worker_evidence_busy: false.into(),
+        });
+        let rig = Self {
+            dm,
+            peer,
+            sender_sub: AgentKeypair::generate().unwrap(),
+            entry,
+            exec,
+            busy_retry_deadline: Duration::from_secs(5),
+        };
+        rig.install("0.81.0");
+        rig
+    }
+
+    fn install(&self, version: &str) {
+        let staged = self.dm.dir.path().join("version.staged");
+        std::fs::write(&staged, version).unwrap();
+        std::fs::rename(staged, self.dm.dir.path().join("version")).unwrap();
+    }
+
+    fn break_version_probe(&self) {
+        std::fs::remove_file(self.dm.dir.path().join("version")).unwrap();
+    }
+
+    fn path(&self) -> PathBuf {
+        self.dm.dir.path().join("refused.json")
+    }
+
+    async fn start(&self) -> RunningLoop {
+        let mut reg = HarnessRegistry::load(self.path()).await;
+        if reg.get("pi").is_none() {
+            reg.upsert(self.entry.clone()).await.unwrap();
+        }
+        let registry = Arc::new(Mutex::new(reg));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+            history_store: Arc::clone(&self.dm.history),
+            rider_inbox: Arc::clone(&self.dm.inbox),
+            local_agent_hex: self.dm.local_hex(),
+            registry: Arc::clone(&registry),
+            wake_tx: self.dm.state.rider_wake_tx.clone(),
+            shutdown_rx,
+            executor: self.exec.clone(),
+            queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+            busy_retry_deadline: self.busy_retry_deadline,
+            busy_retry_poll: Duration::from_millis(25),
+            event_tx: tokio::sync::broadcast::channel(16).0,
+            manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
+        }));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while registry.lock().await.persisted_cursor().is_none() {
+            assert!(tokio::time::Instant::now() < deadline, "no initial cursor");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        RunningLoop {
+            registry,
+            shutdown_tx,
+            handle,
+        }
+    }
+
+    fn send_dm(&self, body: &str, sent_at_ms: i64) -> u64 {
+        let row = insert_dm_history_row(
+            &self.dm.history,
+            body,
+            &self.peer.daemon_hex,
+            &self.peer.daemon_hex,
+            &self.peer.machine_hex,
+            crate::server::routes::rider::RIDER_DM_CONTENT_TYPE,
+            signed_rider_dm_payload(
+                &self.peer.user,
+                &self.peer.daemon_hex,
+                &self.sender_sub,
+                &self.entry.sub_agent_id,
+                body,
+            ),
+            sent_at_ms,
+            i64::try_from(x0x::dm::now_unix_ms()).unwrap(),
+            Direction::Inbound,
+        );
+        let _ = self.dm.state.rider_wake_tx.send(());
+        u64::try_from(row).unwrap()
+    }
+
+    fn send_mention(&self, body: &str) -> u64 {
+        let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+        let row = insert_encrypted_mention_row(
+            &self.dm.history,
+            DM_TEST_GROUP,
+            body,
+            &self.peer.daemon_hex,
+            None,
+            &self.entry.sub_agent_id,
+            body,
+            now_ms,
+            now_ms,
+            Direction::Inbound,
+        );
+        let _ = self.dm.state.rider_wake_tx.send(());
+        u64::try_from(row).unwrap()
+    }
+
+    async fn wait_refused(&self, expected: usize) {
+        wait_for_len(&self.exec.refused, &self.exec.changed, expected).await;
+    }
+
+    async fn wait_replied(&self, expected: &[&str]) {
+        wait_for_len(&self.exec.replied, &self.exec.changed, expected.len()).await;
+        assert_eq!(*self.exec.replied.lock().unwrap(), expected);
+    }
+
+    /// Moves every sender charge out of the burst window, as if that time had passed.
+    async fn pass_burst_window(&self, run: &RunningLoop) {
+        let mut registry = run.registry.lock().await;
+        let registry = &mut *registry;
+        for senders in registry
+            .foreign_sender_agent_wake_timestamps
+            .values_mut()
+            .chain(registry.foreign_sender_user_wake_timestamps.values_mut())
+        {
+            for charged in senders.values_mut().flatten() {
+                *charged -= FOREIGN_SENDER_BURST_WINDOW_SECS + 1;
+            }
+        }
+    }
+
+    /// Has five DMs of one sender refused, one more than the burst limit.
+    async fn refuse_five(&self, run: &RunningLoop) {
+        for body in ["1", "2", "3", "4"] {
+            self.send_dm(body, now_ms());
+        }
+        self.wait_refused(4).await;
+        self.wait_idle(run).await;
+        self.pass_burst_window(run).await;
+        self.send_dm("5", now_ms());
+        self.wait_refused(5).await;
+        self.wait_idle(run).await;
+    }
+
+    async fn wait_parked(&self, run: &RunningLoop, expected: usize) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let registry = run.registry.lock().await;
+            if registry.refused_wakes.len() == expected && registry.released_wakes.is_empty() {
+                return;
+            }
+            drop(registry);
+            assert!(tokio::time::Instant::now() < deadline, "rows not parked");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Waits until the worker of `run` has finished every wake it started.
+    async fn wait_idle(&self, run: &RunningLoop) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !run.registry.lock().await.active.is_empty() {
+            assert!(tokio::time::Instant::now() < deadline, "worker still busy");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
+#[cfg(unix)]
+fn now_ms() -> i64 {
+    i64::try_from(x0x::dm::now_unix_ms()).unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn refused_dms_stay_unread_and_wake_again_after_re_enrolment() {
+    let rig = RefusedWakeRig::new().await;
+    let claude = issue_claude_rider_actor(&rig.dm).await;
+    let run = rig.start().await;
+    let bodies = ["first", "second", "third"];
+    for body in bodies {
+        rig.send_dm(body, now_ms());
+    }
+    rig.wait_refused(3).await;
+    rig.wait_idle(&run).await;
+    rig.dm
+        .inbox
+        .ack_up_to(&rig.entry.sub_agent_id, 1_000, x0x::dm::now_unix_ms())
+        .unwrap();
+    let unread: Vec<String> = fetch_unread_inbox_items(&rig.dm, &claude)
+        .await
+        .iter()
+        .map(decode_item_body)
+        .collect();
+    assert_eq!(unread, bodies, "a refused DM is not read by a cursor move");
+
+    rig.install("0.80.3");
+    run.registry
+        .lock()
+        .await
+        .upsert(rig.entry.clone())
+        .await
+        .unwrap();
+    // Six attempts from one sender exceed the burst limit of four unless refused wakes are refunded.
+    rig.wait_replied(&bodies).await;
+    assert!(fetch_unread_inbox_items(&rig.dm, &claude).await.is_empty());
+    run.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn wake_refused_by_a_failed_probe_is_retried_when_a_later_check_passes() {
+    let rig = RefusedWakeRig::new().await;
+    rig.break_version_probe();
+    let run = rig.start().await;
+    rig.send_dm("during outage", now_ms());
+    rig.wait_refused(1).await;
+
+    rig.install("0.80.3");
+    rig.send_dm("after outage", now_ms());
+    rig.wait_replied(&["after outage", "during outage"]).await;
+    rig.wait_idle(&run).await;
+    {
+        let registry = run.registry.lock().await;
+        assert!(registry.refused_wakes.is_empty() && registry.released_wakes.is_empty());
+        assert_eq!(registry.wake_timestamps["pi"].len(), 2);
+    }
+    run.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn still_blocked_harness_refuses_a_released_wake_once_per_owner_change() {
+    let rig = RefusedWakeRig::new().await;
+    let run = rig.start().await;
+    rig.send_dm("hello", now_ms());
+    rig.wait_refused(1).await;
+    for refusals in 2..=3 {
+        rig.wait_idle(&run).await;
+        run.registry
+            .lock()
+            .await
+            .upsert(rig.entry.clone())
+            .await
+            .unwrap();
+        rig.wait_refused(refusals).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(rig.exec.refused.lock().unwrap().len(), refusals);
+    }
+    run.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn refused_dm_that_was_read_or_is_too_old_does_not_wake_again() {
+    let rig = RefusedWakeRig::new().await;
+    let run = rig.start().await;
+    let window_ms = i64::try_from(DM_WAKE_MAX_AGE_MS).unwrap();
+    let read_row = rig.send_dm("read meanwhile", now_ms());
+    rig.wait_refused(1).await;
+    rig.send_dm("ages out", now_ms() - window_ms + 1_500);
+    rig.wait_refused(2).await;
+    rig.send_dm("still fresh", now_ms());
+    rig.wait_refused(3).await;
+    rig.wait_idle(&run).await;
+    rig.dm
+        .inbox
+        .ack_up_to_and_release_holds(&rig.entry.sub_agent_id, read_row, x0x::dm::now_unix_ms())
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1_600)).await;
+
+    rig.install("0.80.3");
+    run.registry
+        .lock()
+        .await
+        .upsert(rig.entry.clone())
+        .await
+        .unwrap();
+    rig.wait_replied(&["still fresh"]).await;
+    rig.wait_idle(&run).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(*rig.exec.replied.lock().unwrap(), ["still fresh"]);
+    run.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn refused_wakes_survive_a_restart_and_wake_only_the_refusing_harness() {
+    let rig = RefusedWakeRig::new().await;
+    let run = rig.start().await;
+    let mention_row = rig.send_mention("@pi group question");
+    rig.wait_refused(1).await;
+    rig.send_dm("dm question", now_ms());
+    rig.wait_refused(2).await;
+    rig.wait_idle(&run).await;
+    let mut other = rig.entry.clone();
+    other.label = "pi-other".to_string();
+    run.registry.lock().await.upsert(other).await.unwrap();
+    run.stop().await;
+
+    rig.install("0.80.3");
+    let run = rig.start().await;
+    rig.wait_replied(&["@pi group question", "dm question"])
+        .await;
+    rig.wait_idle(&run).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(rig.exec.replied.lock().unwrap().len(), 2);
+    assert!(
+        !rig.dm
+            .inbox
+            .unread_holds(&rig.entry.sub_agent_id)
+            .unwrap()
+            .contains(&mention_row),
+        "an answered mention is no longer held unread"
+    );
+    run.stop().await;
+    let state = std::fs::read_to_string(rig.path().with_file_name(WAKE_STATE_FILE)).unwrap();
+    assert!(!state.contains("refused_wakes"), "{state}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn refused_dm_over_the_burst_limit_stays_parked_until_a_later_wake() {
+    let rig = RefusedWakeRig::new().await;
+    let run = rig.start().await;
+    rig.refuse_five(&run).await;
+
+    rig.install("0.80.3");
+    run.registry
+        .lock()
+        .await
+        .upsert(rig.entry.clone())
+        .await
+        .unwrap();
+    rig.wait_replied(&["1", "2", "3", "4"]).await;
+    rig.wait_idle(&run).await;
+    rig.wait_parked(&run, 1).await;
+
+    rig.pass_burst_window(&run).await;
+    rig.send_dm("6", now_ms());
+    rig.wait_replied(&["1", "2", "3", "4", "6", "5"]).await;
+    rig.wait_idle(&run).await;
+    rig.wait_parked(&run, 0).await;
+    run.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restart_refunds_refused_dms_and_keeps_the_one_over_the_burst_limit() {
+    let rig = RefusedWakeRig::new().await;
+    let run = rig.start().await;
+    rig.refuse_five(&run).await;
+    run.stop().await;
+
+    rig.install("0.80.3");
+    let run = rig.start().await;
+    rig.wait_replied(&["1", "2", "3", "4"]).await;
+    rig.wait_idle(&run).await;
+    rig.wait_parked(&run, 1).await;
+    assert_eq!(run.registry.lock().await.wake_timestamps["pi"].len(), 4);
+    run.stop().await;
+
+    let run = rig.start().await;
+    rig.wait_parked(&run, 1).await;
+    assert_eq!(
+        run.registry.lock().await.wake_timestamps["pi"].len(),
+        4,
+        "a refunded row is not refunded again"
+    );
+    rig.pass_burst_window(&run).await;
+    rig.send_dm("6", now_ms());
+    rig.wait_replied(&["1", "2", "3", "4", "6", "5"]).await;
+    run.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn refused_dm_over_the_harness_budget_stays_parked() {
+    let rig = RefusedWakeRig::new().await;
+    let run = rig.start().await;
+    rig.send_dm("hello", now_ms());
+    rig.wait_refused(1).await;
+    rig.wait_idle(&run).await;
+
+    rig.install("0.80.3");
+    {
+        let mut registry = run.registry.lock().await;
+        let used = vec![unix_now_secs(); rig.entry.max_wakes_per_hour + 1];
+        registry.wake_timestamps.insert("pi".to_string(), used);
+        registry.upsert(rig.entry.clone()).await.unwrap();
+    }
+    rig.wait_parked(&run, 1).await;
+    {
+        let mut registry = run.registry.lock().await;
+        registry.wake_timestamps.clear();
+        registry.upsert(rig.entry.clone()).await.unwrap();
+    }
+    rig.wait_replied(&["hello"]).await;
+    run.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn refused_dm_stays_parked_while_the_evidence_store_is_busy() {
+    for at_enqueue in [true, false] {
+        let rig = RefusedWakeRig::new().await;
+        let busy = if at_enqueue {
+            &rig.exec.enqueue_evidence_busy
+        } else {
+            &rig.exec.worker_evidence_busy
+        };
+        let run = rig.start().await;
+        rig.send_dm("hello", now_ms());
+        rig.wait_refused(1).await;
+        rig.wait_idle(&run).await;
+
+        rig.install("0.80.3");
+        busy.store(true, Ordering::SeqCst);
+        run.registry
+            .lock()
+            .await
+            .upsert(rig.entry.clone())
+            .await
+            .unwrap();
+        rig.wait_parked(&run, 1).await;
+        assert!(rig.exec.replied.lock().unwrap().is_empty());
+
+        busy.store(false, Ordering::SeqCst);
+        rig.send_dm("later", now_ms());
+        rig.wait_replied(&["later", "hello"]).await;
+        rig.wait_idle(&run).await;
+        rig.wait_parked(&run, 0).await;
+        run.stop().await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn refused_dm_stays_parked_when_the_harness_is_busy_past_the_retry_deadline() {
+    let mut rig = RefusedWakeRig::new().await;
+    rig.busy_retry_deadline = Duration::from_millis(80);
+    let run = rig.start().await;
+    rig.send_dm("hello", now_ms());
+    rig.wait_refused(1).await;
+    rig.wait_idle(&run).await;
+
+    rig.install("0.80.3");
+    {
+        let mut registry = run.registry.lock().await;
+        registry.active.insert("pi".to_string(), None);
+        registry.upsert(rig.entry.clone()).await.unwrap();
+    }
+    rig.wait_parked(&run, 1).await;
+    assert!(rig.exec.replied.lock().unwrap().is_empty());
+
+    run.registry.lock().await.release_wake("pi");
+    rig.send_dm("later", now_ms());
+    rig.wait_replied(&["later", "hello"]).await;
+    rig.wait_idle(&run).await;
+    rig.wait_parked(&run, 0).await;
+    run.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn refused_dm_does_not_wake_after_foreign_wake_was_off() {
+    let rig = RefusedWakeRig::new().await;
+    let run = rig.start().await;
+    rig.send_dm("before", now_ms());
+    rig.wait_refused(1).await;
+    rig.wait_idle(&run).await;
+
+    rig.install("0.80.3");
+    {
+        let mut registry = run.registry.lock().await;
+        let mut off = rig.entry.clone();
+        off.allow_foreign_wake = false;
+        assert!(registry.upsert(off).await.unwrap());
+        registry.upsert(rig.entry.clone()).await.unwrap();
+    }
+    rig.send_dm("after", now_ms());
+    rig.wait_replied(&["after"]).await;
+    rig.wait_idle(&run).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(*rig.exec.replied.lock().unwrap(), ["after"]);
+    run.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restart_drops_refused_wakes_of_a_harness_with_foreign_wake_off() {
+    let rig = RefusedWakeRig::new().await;
+    let run = rig.start().await;
+    rig.send_dm("hello", now_ms());
+    rig.wait_refused(1).await;
+    rig.wait_idle(&run).await;
+    let mut off = rig.entry.clone();
+    off.auto_wake = false;
+    run.registry.lock().await.upsert(off).await.unwrap();
+    run.stop().await;
+    let path = rig.path().with_file_name(WAKE_STATE_FILE);
+    assert!(std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("refused_wakes"));
+
+    let registry = HarnessRegistry::load(rig.path()).await;
+    assert!(registry.refused_wakes.is_empty() && registry.released_wakes.is_empty());
+    assert!(!std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("refused_wakes"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn released_wakes_are_drained_when_no_harness_has_auto_wake() {
+    let mut rig = RefusedWakeRig::new().await;
+    rig.entry.auto_wake = false;
+    let run = rig.start().await;
+    {
+        let mut registry = run.registry.lock().await;
+        registry.released_wakes.push(RefusedWakeRow {
+            row_id: 1,
+            harness_label: "pi".to_string(),
+            group_id: None,
+            sender_daemon_id: rig.peer.daemon_hex.clone(),
+            sender_user_id: None,
+            refused_unix: unix_now_secs(),
+            refunded: true,
+        });
+        registry.wakes_released.notify_one();
+    }
+    rig.wait_parked(&run, 0).await;
+    run.stop().await;
 }
