@@ -5223,6 +5223,7 @@ Server → client (complete outbound frame set):
 | `error` | `message` | Malformed command, invalid base64, publish/send failure |
 | `system.health_verdict` / `system.upgrade_state` | `data` (same object as on `GET /events`) | (#1351) The M1 health verdict or its upgrade input changed; every `/ws` and `/ws/direct` session. See the SSE table |
 | `system.network_resume` | `data` (same object as on `GET /events`) | Host sleep/wake, local interface change, or confirmed external IP change triggered resume recovery; every `/ws` and `/ws/direct` session (`x0x_client::daemon::SystemNetworkResumeEvent` decodes `data`) |
+| `harness.foreign_wake_blocked` | `data` (same object as on `GET /events`) | A local harness stopped accepting cross-owner wakes because its CLI version is not the verified one; every `/ws` and `/ws/direct` session |
 | `direct_send.expired` | `data` (same object as on `GET /events`) | (#2359) A queued durable direct send expired past `deliver_until_ms` and was committed to the outbox store; every `/ws` and `/ws/direct` session (`x0x_client::daemon::DirectSendExpiredEvent` decodes `data`) |
 
 **Live `message` delivery is best-effort.** After a subscriber restart,

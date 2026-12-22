@@ -1650,7 +1650,7 @@ pub(super) struct LocalHarnessView {
     pub last_wake_error: Option<String>,
 }
 
-/// `GET /events` event sent when a harness stops accepting cross-owner wakes because its CLI
+/// `GET /events` and `/ws` event sent when a harness stops accepting cross-owner wakes because its CLI
 /// version could not be verified.
 pub(super) const FOREIGN_WAKE_BLOCKED_EVENT: &str = "harness.foreign_wake_blocked";
 

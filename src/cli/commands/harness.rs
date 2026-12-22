@@ -302,10 +302,12 @@ fn resolve_enrol_adapter(
     );
 }
 
-/// Resolve `(allow_foreign_wake, foreign_wake_profile)` for `x0x harness enrol`.
+/// Resolve the `(allow_foreign_wake, foreign_wake_profile)` overrides for `x0x harness enrol`.
 ///
-/// Uses `x0x_api::harness::cross_owner_default`: defaults ON (`TextOnly`) only when the
-/// adapter has a verified cross-owner text-only spec (`claude` in 0.65), else OFF.
+/// `None` means the owner passed no flag for that field. Enrol then omits it, so the daemon
+/// applies its own default: a 0.65/0.66 daemon has no text-only spec for `pi` and answers `400`
+/// to an explicit `text_only`.
+///
 /// Rejects invalid profile names (there is no `full` / full-tools mode) and rejects
 /// `--foreign-wake-profile text-only` for adapters without a verified text-only spec.
 pub fn resolve_enrol_foreign_wake(
@@ -313,36 +315,53 @@ pub fn resolve_enrol_foreign_wake(
     allow_foreign_wake: bool,
     no_foreign_wake: bool,
     foreign_wake_profile: Option<&str>,
-) -> Result<(bool, ForeignWakeProfile)> {
-    let canonical = x0x_api::harness::find_builtin_adapter(adapter_or_bin)
-        .or_else(|| x0x_api::harness::infer_builtin_adapter_for_bin(adapter_or_bin))
-        .map_or(adapter_or_bin, |p| p.name);
-    let (default_allow, default_profile) = x0x_api::harness::cross_owner_default(canonical);
-    let effective_allow = if allow_foreign_wake {
-        true
+) -> Result<(Option<bool>, Option<ForeignWakeProfile>)> {
+    let allow = if allow_foreign_wake {
+        Some(true)
     } else if no_foreign_wake {
-        false
+        Some(false)
     } else {
-        default_allow
+        None
     };
-    let effective_profile = match foreign_wake_profile {
-        Some(raw) => ForeignWakeProfile::parse_cli(raw).ok_or_else(|| {
+    let profile = match foreign_wake_profile {
+        Some(raw) => Some(ForeignWakeProfile::parse_cli(raw).ok_or_else(|| {
             anyhow::anyhow!("invalid --foreign-wake-profile {raw:?}: expected 'off' or 'text-only'")
-        })?,
-        None if no_foreign_wake => ForeignWakeProfile::Off,
-        None => default_profile,
+        })?),
+        None => no_foreign_wake.then_some(ForeignWakeProfile::Off),
     };
-    if effective_profile == ForeignWakeProfile::TextOnly {
-        let has_spec = x0x_api::harness::find_builtin_adapter(canonical)
-            .is_some_and(|p| p.has_foreign_text_only);
-        if !has_spec {
+    if profile == Some(ForeignWakeProfile::TextOnly) {
+        let canonical = x0x_api::harness::find_builtin_adapter(adapter_or_bin)
+            .or_else(|| x0x_api::harness::infer_builtin_adapter_for_bin(adapter_or_bin));
+        if !canonical.is_some_and(|p| p.has_foreign_text_only) {
             bail!(
-                "adapter {canonical:?} has no verified text-only spec for cross-owner wake; only adapters with a verified text-only spec ({}) support --foreign-wake-profile text-only",
+                "adapter {:?} has no verified text-only spec for cross-owner wake; only adapters with a verified text-only spec ({}) support --foreign-wake-profile text-only",
+                canonical.map_or(adapter_or_bin, |p| p.name),
                 x0x_api::harness::FOREIGN_TEXT_ONLY_ADAPTERS.join(", ")
             );
         }
     }
-    Ok((effective_allow, effective_profile))
+    Ok((allow, profile))
+}
+
+/// Cross-owner wake settings the daemon stored, read from its `POST /owner/harnesses` response.
+/// A field missing from the response falls back to the request, then to this CLI's default.
+fn registered_foreign_wake(
+    response: &serde_json::Value,
+    adapter: &str,
+    allow_foreign_wake: Option<bool>,
+    foreign_wake_profile: Option<ForeignWakeProfile>,
+) -> (bool, ForeignWakeProfile) {
+    let entry = &response["harness"];
+    let (default_allow, default_profile) = x0x_api::harness::cross_owner_default(adapter);
+    let allow = entry["allow_foreign_wake"]
+        .as_bool()
+        .or(allow_foreign_wake)
+        .unwrap_or(default_allow);
+    let profile = serde_json::from_value(entry["foreign_wake_profile"].clone())
+        .ok()
+        .or(foreign_wake_profile)
+        .unwrap_or(default_profile);
+    (allow, profile)
 }
 
 fn resolve_enrol_bin_path(
@@ -401,7 +420,7 @@ async fn register_harness_with_fallback<F, Fut>(
     mut reg_body: serde_json::Value,
     allow_drop_bin_path: bool,
     mut post_fn: F,
-) -> Result<(Option<String>, Option<String>)>
+) -> Result<(serde_json::Value, Option<String>, Option<String>)>
 where
     F: FnMut(serde_json::Value) -> Fut,
     Fut: std::future::Future<Output = Result<serde_json::Value>>,
@@ -411,18 +430,19 @@ where
         .and_then(|v| v.as_str())
         .map(str::to_string);
     match post_fn(reg_body.clone()).await {
-        Ok(_) => Ok((initial_bin_path, None)),
+        Ok(resp) => Ok((resp, initial_bin_path, None)),
         Err(err)
             if allow_drop_bin_path && initial_bin_path.is_some() && is_bin_path_rejection(&err) =>
         {
             if let Some(obj) = reg_body.as_object_mut() {
                 obj.remove("bin_path");
             }
-            post_fn(reg_body)
+            let resp = post_fn(reg_body)
                 .await
                 .context("POST /owner/harnesses failed")?;
             let dropped = initial_bin_path.as_deref().unwrap_or("");
             Ok((
+                resp,
                 None,
                 Some(format!(
                     "warning: daemon rejected auto-resolved bin_path {dropped:?} ({err}); registered without bin_path and falling back to wake-time resolution"
@@ -679,8 +699,8 @@ pub async fn enrol(
     cwd: Option<&str>,
     ttl_days: u64,
     auto_wake: bool,
-    allow_foreign_wake: bool,
-    foreign_wake_profile: ForeignWakeProfile,
+    allow_foreign_wake: Option<bool>,
+    foreign_wake_profile: Option<ForeignWakeProfile>,
     extra_scopes: &[String],
     wake_budgets: &EnrolWakeBudgets,
     adapter_opts: &EnrolAdapterOptions<'_>,
@@ -717,8 +737,8 @@ async fn enrol_in_dir(
     cwd: Option<&str>,
     ttl_days: u64,
     auto_wake: bool,
-    allow_foreign_wake: bool,
-    foreign_wake_profile: ForeignWakeProfile,
+    allow_foreign_wake: Option<bool>,
+    foreign_wake_profile: Option<ForeignWakeProfile>,
     extra_scopes: &[String],
     wake_budgets: &EnrolWakeBudgets,
     adapter_opts: &EnrolAdapterOptions<'_>,
@@ -828,8 +848,8 @@ pub(crate) async fn enrol_rider(
     cwd: Option<&str>,
     ttl_days: u64,
     auto_wake: bool,
-    allow_foreign_wake: bool,
-    foreign_wake_profile: ForeignWakeProfile,
+    allow_foreign_wake: Option<bool>,
+    foreign_wake_profile: Option<ForeignWakeProfile>,
     extra_scopes: &[String],
     wake_budgets: &EnrolWakeBudgets,
     adapter_opts: &EnrolAdapterOptions<'_>,
@@ -849,7 +869,7 @@ pub(crate) async fn enrol_rider(
         bin_path,
         adapter_opts.accept_unverified,
     )?;
-    if foreign_wake_profile == ForeignWakeProfile::TextOnly
+    if foreign_wake_profile == Some(ForeignWakeProfile::TextOnly)
         && !resolved_adapter.has_foreign_text_only
     {
         bail!(
@@ -872,12 +892,6 @@ pub(crate) async fn enrol_rider(
     }
     if let Some(warning) = bin_warning {
         warn(warning);
-    }
-    if foreign_wake_profile == ForeignWakeProfile::TextOnly && resolved_adapter.name == "pi" {
-        warn(
-            "note: cross-owner wakes of pi cannot see a stored pi login; set a provider API key in x0xd's environment or they will fail"
-                .to_string(),
-        );
     }
     let daemon_info = client.get("/agent").await?;
     let daemon_agent_id = daemon_info["agent_id"]
@@ -1036,9 +1050,13 @@ pub(crate) async fn enrol_rider(
         "bin": resolved_bin,
         "cwd": effective_cwd,
         "auto_wake": auto_wake,
-        "allow_foreign_wake": allow_foreign_wake,
-        "foreign_wake_profile": foreign_wake_profile,
     });
+    if let Some(allow) = allow_foreign_wake {
+        reg_body["allow_foreign_wake"] = serde_json::json!(allow);
+    }
+    if let Some(profile) = foreign_wake_profile {
+        reg_body["foreign_wake_profile"] = serde_json::json!(profile);
+    }
     if let Some(ref explicit_adapter) = resolved_adapter.explicit_adapter {
         reg_body["adapter"] = serde_json::Value::String(explicit_adapter.clone());
     }
@@ -1055,7 +1073,7 @@ pub(crate) async fn enrol_rider(
         reg_body["foreign_sender_overrides"] =
             serde_json::to_value(&wake_budgets.foreign_sender_overrides)?;
     }
-    let (final_bin_path, reg_warning) =
+    let (registered, final_bin_path, reg_warning) =
         register_harness_with_fallback(reg_body, allow_drop_bin_path, |body| async move {
             client.post("/owner/harnesses", &body).await
         })
@@ -1069,6 +1087,29 @@ pub(crate) async fn enrol_rider(
         })?;
     if let Some(warning) = reg_warning {
         warn(warning);
+    }
+    let expects_text_only = resolved_adapter.has_foreign_text_only
+        && allow_foreign_wake != Some(false)
+        && foreign_wake_profile.is_none();
+    let (allow_foreign_wake, foreign_wake_profile) = registered_foreign_wake(
+        &registered,
+        &resolved_adapter.name,
+        allow_foreign_wake,
+        foreign_wake_profile,
+    );
+    if expects_text_only
+        && !(allow_foreign_wake && foreign_wake_profile == ForeignWakeProfile::TextOnly)
+    {
+        warn(format!(
+            "note: this x0xd enrolled {label:?} with cross-owner wake off, because it has no verified text-only mode for {}; upgrade x0xd and enrol again to turn it on",
+            resolved_adapter.name
+        ));
+    }
+    if foreign_wake_profile == ForeignWakeProfile::TextOnly && resolved_adapter.name == "pi" {
+        warn(
+            "note: cross-owner wakes of pi cannot see a stored pi login; set a provider API key in x0xd's environment or they will fail"
+                .to_string(),
+        );
     }
     if let Some(warning) =
         foreign_wake_master_switch_warning(label, allow_foreign_wake, foreign_wake_profile)
@@ -1250,8 +1291,8 @@ mod enrol_owner_tests {
             None,
             30,
             false,
-            false,
-            ForeignWakeProfile::Off,
+            Some(false),
+            Some(ForeignWakeProfile::Off),
             &[],
             &EnrolWakeBudgets::default(),
             &EnrolAdapterOptions::default(),
@@ -1405,8 +1446,8 @@ mod enrol_owner_tests {
             None,
             30,
             true,
-            true,
-            ForeignWakeProfile::TextOnly,
+            Some(true),
+            Some(ForeignWakeProfile::TextOnly),
             &[],
             &noop_budgets,
             &EnrolAdapterOptions::default(),
@@ -1438,8 +1479,8 @@ mod enrol_owner_tests {
             None,
             30,
             true,
-            true,
-            ForeignWakeProfile::TextOnly,
+            Some(true),
+            Some(ForeignWakeProfile::TextOnly),
             &[],
             &raised_budgets,
             &EnrolAdapterOptions::default(),
@@ -1977,8 +2018,8 @@ mod enrol_owner_tests {
             None,
             30,
             false,
-            false,
-            ForeignWakeProfile::Off,
+            Some(false),
+            Some(ForeignWakeProfile::Off),
             &[],
             &EnrolWakeBudgets::default(),
             &EnrolAdapterOptions::default(),
@@ -2056,8 +2097,8 @@ mod enrol_owner_tests {
             None,
             30,
             false,
-            false,
-            ForeignWakeProfile::Off,
+            Some(false),
+            Some(ForeignWakeProfile::Off),
             &[],
             &EnrolWakeBudgets::default(),
             &EnrolAdapterOptions::default(),
@@ -2121,8 +2162,8 @@ mod enrol_owner_tests {
             None,
             30,
             false,
-            false,
-            ForeignWakeProfile::Off,
+            Some(false),
+            Some(ForeignWakeProfile::Off),
             &[],
             &EnrolWakeBudgets::default(),
             &EnrolAdapterOptions::default(),
@@ -2242,8 +2283,8 @@ mod enrol_owner_tests {
             None,
             30,
             false,
-            false,
-            ForeignWakeProfile::Off,
+            Some(false),
+            Some(ForeignWakeProfile::Off),
             &[],
             &EnrolWakeBudgets::default(),
             &EnrolAdapterOptions::default(),
@@ -2320,8 +2361,8 @@ mod enrol_owner_tests {
             None,
             30,
             false,
-            false,
-            ForeignWakeProfile::Off,
+            Some(false),
+            Some(ForeignWakeProfile::Off),
             &[],
             &EnrolWakeBudgets::default(),
             &EnrolAdapterOptions::default(),
@@ -2376,8 +2417,8 @@ mod enrol_owner_tests {
             None,
             30,
             false,
-            false,
-            ForeignWakeProfile::Off,
+            Some(false),
+            Some(ForeignWakeProfile::Off),
             &[],
             &EnrolWakeBudgets::default(),
             &EnrolAdapterOptions::default(),
@@ -2479,8 +2520,8 @@ mod enrol_owner_tests {
             None,
             30,
             true,
-            false,
-            ForeignWakeProfile::Off,
+            Some(false),
+            Some(ForeignWakeProfile::Off),
             &[],
             &EnrolWakeBudgets::default(),
             &EnrolAdapterOptions::default(),
@@ -2517,8 +2558,8 @@ mod enrol_owner_tests {
             None,
             30,
             true,
-            false,
-            ForeignWakeProfile::Off,
+            Some(false),
+            Some(ForeignWakeProfile::Off),
             &[],
             &EnrolWakeBudgets::default(),
             &EnrolAdapterOptions::default(),
@@ -2620,8 +2661,8 @@ mod enrol_owner_tests {
             None,
             30,
             true,
-            true,
-            ForeignWakeProfile::TextOnly,
+            Some(true),
+            Some(ForeignWakeProfile::TextOnly),
             &[],
             &EnrolWakeBudgets::default(),
             &EnrolAdapterOptions::default(),
@@ -2651,8 +2692,8 @@ mod enrol_owner_tests {
             None,
             30,
             true,
-            true,
-            ForeignWakeProfile::TextOnly,
+            Some(true),
+            Some(ForeignWakeProfile::TextOnly),
             &[],
             &budgets,
             &EnrolAdapterOptions::default(),
@@ -2684,8 +2725,8 @@ mod enrol_owner_tests {
             None,
             30,
             true,
-            true,
-            ForeignWakeProfile::TextOnly,
+            Some(true),
+            Some(ForeignWakeProfile::TextOnly),
             &[],
             &preserved,
             &EnrolAdapterOptions::default(),
@@ -2780,8 +2821,8 @@ mod enrol_owner_tests {
             None,
             30,
             true,
-            false,
-            ForeignWakeProfile::Off,
+            Some(false),
+            Some(ForeignWakeProfile::Off),
             &[],
             &EnrolWakeBudgets::default(),
             &EnrolAdapterOptions::default(),
@@ -2818,8 +2859,8 @@ mod enrol_owner_tests {
             Some(&explicit_str),
             30,
             true,
-            false,
-            ForeignWakeProfile::Off,
+            Some(false),
+            Some(ForeignWakeProfile::Off),
             &[],
             &EnrolWakeBudgets::default(),
             &EnrolAdapterOptions::default(),
@@ -2847,8 +2888,8 @@ mod enrol_owner_tests {
             claude_state.cwd.as_deref(),
             30,
             true,
-            false,
-            ForeignWakeProfile::Off,
+            Some(false),
+            Some(ForeignWakeProfile::Off),
             &[],
             &EnrolWakeBudgets::default(),
             &EnrolAdapterOptions::default(),
@@ -3022,8 +3063,8 @@ mod enrol_owner_tests {
                 None,
                 30,
                 true,
-                false,
-                ForeignWakeProfile::Off,
+                Some(false),
+                Some(ForeignWakeProfile::Off),
                 &[],
                 &EnrolWakeBudgets::default(),
                 &EnrolAdapterOptions::default(),
@@ -3120,8 +3161,8 @@ mod enrol_owner_tests {
             None,
             30,
             true,
-            false,
-            ForeignWakeProfile::Off,
+            Some(false),
+            Some(ForeignWakeProfile::Off),
             &[],
             &EnrolWakeBudgets::default(),
             &EnrolAdapterOptions {
@@ -3175,8 +3216,8 @@ mod enrol_owner_tests {
             None,
             30,
             true,
-            false,
-            ForeignWakeProfile::Off,
+            Some(false),
+            Some(ForeignWakeProfile::Off),
             &[],
             &EnrolWakeBudgets::default(),
             &EnrolAdapterOptions {
@@ -3261,33 +3302,170 @@ mod enrol_owner_tests {
     }
 
     #[test]
-    fn resolve_enrol_foreign_wake_defaults_and_validation() {
-        for name in ["claude", "pi"] {
+    fn resolve_enrol_foreign_wake_overrides_and_validation() {
+        for name in ["claude", "pi", "gemini", "amp", "legacy", "mycli"] {
             assert_eq!(
                 resolve_enrol_foreign_wake(name, false, false, None).unwrap(),
-                (true, ForeignWakeProfile::TextOnly),
-                "{name} must default cross-owner wake text_only"
+                (None, None),
+                "{name} without flags must leave the default to the daemon"
+            );
+            assert_eq!(
+                resolve_enrol_foreign_wake(name, true, false, None).unwrap(),
+                (Some(true), None),
+                "{name}"
             );
             assert_eq!(
                 resolve_enrol_foreign_wake(name, false, true, None).unwrap(),
-                (false, ForeignWakeProfile::Off),
+                (Some(false), Some(ForeignWakeProfile::Off)),
                 "{name} must honour --no-foreign-wake"
+            );
+        }
+        for name in ["claude", "pi"] {
+            assert_eq!(
+                resolve_enrol_foreign_wake(name, false, false, Some("text-only")).unwrap(),
+                (None, Some(ForeignWakeProfile::TextOnly)),
+                "{name}"
             );
         }
         for name in [
             "gemini", "grok", "omp", "agy", "codex", "droid", "amp", "legacy", "cursor", "mycli",
         ] {
-            assert_eq!(
-                resolve_enrol_foreign_wake(name, false, false, None).unwrap(),
-                (false, ForeignWakeProfile::Off),
-                "{name} must default cross-owner wake off"
-            );
             assert!(
                 resolve_enrol_foreign_wake(name, false, false, Some("text-only")).is_err(),
                 "{name} must reject text-only without a verified spec"
             );
         }
         assert!(resolve_enrol_foreign_wake("claude", false, false, Some("full")).is_err());
+    }
+
+    /// Applies the 0.65/0.66 (`pi_has_spec == false`) or current registration rules for `pi`.
+    fn register_pi_like_daemon(body: &serde_json::Value, pi_has_spec: bool) -> (u16, String) {
+        let allow = body["allow_foreign_wake"].as_bool().unwrap_or(pi_has_spec);
+        let profile = match body["foreign_wake_profile"].as_str() {
+            Some(profile) => profile,
+            None if allow && pi_has_spec => "text_only",
+            None => "off",
+        };
+        if profile == "text_only" && !pi_has_spec {
+            return (
+                400,
+                r#"{"ok":false,"error":"harness adapter \"pi\" has no verified text-only spec for cross-owner wake"}"#
+                    .to_string(),
+            );
+        }
+        let mut entry = body.clone();
+        entry["allow_foreign_wake"] = allow.into();
+        entry["foreign_wake_profile"] = profile.into();
+        (
+            200,
+            serde_json::json!({ "ok": true, "harness": entry }).to_string(),
+        )
+    }
+
+    async fn enrol_pi(
+        pi_has_spec: bool,
+        flags: (Option<bool>, Option<ForeignWakeProfile>),
+    ) -> (Result<HarnessLocalState>, serde_json::Value, Vec<String>) {
+        let posted = Arc::new(Mutex::new(serde_json::Value::Null));
+        let cap = Arc::clone(&posted);
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let cap = Arc::clone(&cap);
+            async move {
+                let key = format!("{} {}", req.method(), req.uri().path());
+                let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
+                    .await
+                    .unwrap();
+                let (status, body) = if key == "POST /owner/harnesses" {
+                    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    *cap.lock().unwrap() = body.clone();
+                    register_pi_like_daemon(&body, pi_has_spec)
+                } else {
+                    healthy_routes()
+                        .into_iter()
+                        .find(|(route, _, _)| *route == key)
+                        .map_or((500, "{}".to_string()), |(_, status, body)| (status, body))
+                };
+                axum::response::Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let client = DaemonClient::new(None, Some(&url), OutputFormat::Json).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut warnings = Vec::new();
+        let result = enrol_rider(
+            &client,
+            dir.path(),
+            "pi",
+            None,
+            None,
+            None,
+            None,
+            30,
+            true,
+            flags.0,
+            flags.1,
+            &[],
+            &EnrolWakeBudgets::default(),
+            &EnrolAdapterOptions::default(),
+            true,
+            &mut |w| warnings.push(w),
+        )
+        .await;
+        server.abort();
+        let body = posted.lock().unwrap().clone();
+        (result, body, warnings)
+    }
+
+    #[tokio::test]
+    async fn default_pi_enrol_lets_old_and_new_daemons_pick_the_foreign_wake_default() {
+        let flags = resolve_enrol_foreign_wake("pi", false, false, None).unwrap();
+
+        for pi_has_spec in [false, true] {
+            let (result, body, warnings) = enrol_pi(pi_has_spec, flags).await;
+            result.expect("default enrol must succeed");
+            assert!(body.get("allow_foreign_wake").is_none(), "{body}");
+            assert!(body.get("foreign_wake_profile").is_none(), "{body}");
+            let has = |text: &str| warnings.iter().any(|w| w.contains(text));
+            assert_eq!(has("cross-owner wake off"), !pi_has_spec, "{warnings:?}");
+            assert_eq!(has("stored pi login"), pi_has_spec, "{warnings:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_pi_foreign_wake_flags_reach_the_daemon() {
+        let text_only = resolve_enrol_foreign_wake("pi", true, false, Some("text-only")).unwrap();
+        let (result, body, _) = enrol_pi(false, text_only).await;
+        assert_eq!(body["allow_foreign_wake"], true);
+        assert_eq!(body["foreign_wake_profile"], "text_only");
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("no verified text-only spec"), "{err}");
+
+        let allow = resolve_enrol_foreign_wake("pi", true, false, None).unwrap();
+        let (result, body, warnings) = enrol_pi(false, allow).await;
+        result.unwrap();
+        assert_eq!(body["allow_foreign_wake"], true);
+        assert!(body.get("foreign_wake_profile").is_none(), "{body}");
+        assert!(
+            warnings.iter().any(|w| w.contains("cross-owner wake off")),
+            "{warnings:?}"
+        );
+
+        let off = resolve_enrol_foreign_wake("pi", false, true, None).unwrap();
+        let (result, body, warnings) = enrol_pi(true, off).await;
+        result.unwrap();
+        assert_eq!(body["allow_foreign_wake"], false);
+        assert_eq!(body["foreign_wake_profile"], "off");
+        assert!(
+            !warnings.iter().any(|w| w.contains("cross-owner")),
+            "{warnings:?}"
+        );
     }
 
     #[test]
@@ -3589,8 +3767,8 @@ mod enrol_owner_tests {
             None,
             30,
             true,
-            true,
-            ForeignWakeProfile::TextOnly,
+            Some(true),
+            Some(ForeignWakeProfile::TextOnly),
             &[],
             &EnrolWakeBudgets::default(),
             &EnrolAdapterOptions::default(),
@@ -3617,8 +3795,8 @@ mod enrol_owner_tests {
             None,
             30,
             true,
-            true,
-            ForeignWakeProfile::Off,
+            Some(true),
+            Some(ForeignWakeProfile::Off),
             &[],
             &EnrolWakeBudgets::default(),
             &EnrolAdapterOptions::default(),
@@ -3645,8 +3823,8 @@ mod enrol_owner_tests {
             None,
             30,
             true,
-            false,
-            ForeignWakeProfile::Off,
+            Some(false),
+            Some(ForeignWakeProfile::Off),
             &[],
             &EnrolWakeBudgets::default(),
             &EnrolAdapterOptions::default(),
@@ -3671,8 +3849,8 @@ mod enrol_owner_tests {
             None,
             30,
             true,
-            true,
-            ForeignWakeProfile::TextOnly,
+            Some(true),
+            Some(ForeignWakeProfile::TextOnly),
             &[],
             &EnrolWakeBudgets::default(),
             &EnrolAdapterOptions::default(),
@@ -3796,8 +3974,8 @@ pub async fn renew(
         prev.cwd.as_deref(),
         ttl_days,
         auto_wake,
-        allow_foreign_wake,
-        foreign_wake_profile,
+        Some(allow_foreign_wake),
+        Some(foreign_wake_profile),
         &prev.scopes,
         &wake_budgets,
         &adapter_opts,
@@ -6248,7 +6426,7 @@ mod tests {
 
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
         let seen_ref = std::sync::Arc::clone(&seen);
-        let (final_bp, warn) = register_harness_with_fallback(body.clone(), true, move |payload| {
+        let (_, final_bp, warn) = register_harness_with_fallback(body.clone(), true, move |payload| {
             let seen_inner = std::sync::Arc::clone(&seen_ref);
             async move {
                 seen_inner.lock().unwrap().push(payload.clone());

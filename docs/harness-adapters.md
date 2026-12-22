@@ -272,11 +272,13 @@ A stored pi login is not visible inside the isolated `HOME`. Set a provider API 
 <a id="version-pin"></a>
 **Version pin.** Before each cross-owner wake of pi, x0x runs `pi --version` in a separate empty `0700` temp directory with a cleared environment. If the version is not the verified one, x0x does not start pi. An update of pi therefore stops its cross-owner wakes until you install the verified version or x0x verifies the new one. The owner can see this in three places:
 
-- `GET /events` sends one `harness.foreign_wake_blocked` event for each new cause.
-- `x0x harness list` and `x0x harness status` show `cross_owner_mode: "blocked (CLI version not verified)"` with both versions. The flag clears when a later check passes or you enrol the harness again.
+- `GET /events`, `/ws` and `/ws/direct` send one `harness.foreign_wake_blocked` event for each new cause.
+- `x0x harness list` shows `cross_owner_mode: "blocked (CLI version not verified)"` with both versions. The flag clears when a later check passes or you enrol the harness again.
 - `last_wake_error` holds the last refusal.
 
 The sender only learns that the harness cannot take the wake.
+
+A refused wake still uses the wake budget, both the sender's and the harness's shared hourly and daily budget. This limits how often x0x runs `pi --version`. While pi is blocked, wakes from other owners can therefore use up the budget that your own agents' wakes need.
 
 x0x writes every `@` in another owner's message as `&#64;` in the prompt. Without this, claude replaces an `@/abs/path` mention with the contents of the file before the model runs, also when all tools are off.
 
@@ -343,6 +345,7 @@ If the spec's CLI has no flag that turns settings off, set the config-dir variab
 - **Mixed versions work.**
   - An old CLI talking to a new daemon: the daemon infers the adapter.
   - A new CLI talking to an old daemon: the old daemon ignores the `adapter` field and still refuses bins outside its own list.
+  - Without a cross-owner flag, `x0x harness enrol` and `x0x setup` leave the cross-owner default to the daemon. A 0.65 or 0.66 daemon enrols pi with cross-owner wake off, and enrol prints a note. If you pass `--foreign-wake-profile text-only` for pi, that daemon refuses with `400`.
 - **Bins with no adapter** are still refused, as before.
 
 ## Troubleshooting
