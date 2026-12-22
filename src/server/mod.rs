@@ -1894,7 +1894,8 @@ async fn serve_with_options_inner(
             harness_supervisor::HarnessRegistry::load(
                 config.data_dir.join(harness_supervisor::HARNESSES_FILE),
             )
-            .await,
+            .await
+            .with_wake_notifications(config.notify.wake_notifications),
         )),
         cert_journal_lock: tokio::sync::Mutex::new(()),
         exec_service: Arc::clone(&exec_service),
@@ -4454,6 +4455,14 @@ async fn serve_with_options_inner(
     bg_tasks.push((
         "harness_supervisor",
         harness_supervisor::spawn_harness_supervisor(
+            Arc::clone(&state),
+            Arc::clone(&state.harness_registry),
+        ),
+    ));
+
+    bg_tasks.push((
+        "dm_request_notifier",
+        harness_supervisor::spawn_dm_request_notifier(
             Arc::clone(&state),
             Arc::clone(&state.harness_registry),
         ),

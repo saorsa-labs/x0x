@@ -4184,6 +4184,168 @@ pub async fn who(instance: Option<&str>, format: OutputFormat) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn enrolled_local_harness_labels(data_dir: &Path) -> Vec<String> {
+    let registry_path = data_dir.join("harnesses.json");
+    if let Ok(raw) = std::fs::read_to_string(&registry_path) {
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(map) = parsed.get("harnesses").and_then(|v| v.as_object()) {
+                let mut labels: Vec<String> = map
+                    .keys()
+                    .filter(|k| validate_label(k).is_ok())
+                    .cloned()
+                    .collect();
+                labels.sort();
+                labels.dedup();
+                return labels;
+            }
+        }
+    }
+    let mut labels = Vec::new();
+    let harnesses_root = data_dir.join("harnesses");
+    if let Ok(entries) = std::fs::read_dir(&harnesses_root) {
+        for entry in entries.flatten() {
+            if entry.path().is_dir() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if let Ok(st) = load_local_state(data_dir, name) {
+                        if validate_label(&st.label).is_ok() {
+                            labels.push(st.label);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    labels.sort();
+    labels.dedup();
+    labels
+}
+
+fn format_utc_timestamp(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let rem = unix_secs % 86_400;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02} UTC")
+}
+
+#[cfg(unix)]
+fn format_local_timestamp(unix_secs: u64) -> String {
+    let Ok(t) = libc::time_t::try_from(unix_secs) else {
+        return format_utc_timestamp(unix_secs);
+    };
+    // SAFETY: zero-initializing `libc::tm` before passing it to re-entrant `localtime_r`.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `t` and `tm` are live, properly aligned locals for the whole call, and
+    // `localtime_r` writes only to `tm`.
+    let ptr = unsafe { libc::localtime_r(&t, &mut tm) };
+    if ptr.is_null() {
+        return format_utc_timestamp(unix_secs);
+    }
+    let year = i64::from(tm.tm_year) + 1900;
+    let month = tm.tm_mon + 1;
+    let day = tm.tm_mday;
+    let hour = tm.tm_hour;
+    let min = tm.tm_min;
+    let sec = tm.tm_sec;
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}")
+}
+
+#[cfg(not(unix))]
+fn format_local_timestamp(unix_secs: u64) -> String {
+    format_utc_timestamp(unix_secs)
+}
+
+/// Format one [`x0x_api::harness_wakes::HarnessWakeLogEntry`] as a single human-readable line.
+#[must_use]
+pub fn format_wake_log_line(entry: &x0x_api::harness_wakes::HarnessWakeLogEntry) -> String {
+    let ts = format_local_timestamp(entry.timestamp_unix);
+    let actor = x0x_api::harness_wakes::format_wake_actor(
+        entry.sender_display_name.as_deref(),
+        entry.sender_human_name.as_deref(),
+        &entry.sender_short_id,
+    );
+    let harness = x0x_api::harness_wakes::sanitize_display_name(&entry.harness, 32)
+        .unwrap_or_else(|| "unknown".to_string());
+    let outcome = match entry
+        .reason
+        .as_deref()
+        .and_then(|r| x0x_api::harness_wakes::sanitize_wake_preview_with_limit(r, &[], 80))
+    {
+        Some(reason) => format!("[{}: {reason}]", entry.outcome.as_str()),
+        None => format!("[{}]", entry.outcome.as_str()),
+    };
+    let mut line = format!("{ts}  {actor} woke {harness}  {outcome}");
+    if let Some(preview) = entry
+        .preview
+        .as_deref()
+        .and_then(|p| x0x_api::harness_wakes::sanitize_wake_preview(p, &[]))
+    {
+        line.push_str(&format!("  '{preview}'"));
+    }
+    if let Some(suppressed) = entry.suppressed.filter(|n| *n > 0) {
+        line.push_str(&format!("  (+{suppressed} not logged)"));
+    }
+    line
+}
+
+/// Read `<data_dir>/harness-wakes.jsonl` non-destructively and render text or JSON to `out`.
+pub fn wakes_in_dir(
+    data_dir: &Path,
+    limit: usize,
+    format: OutputFormat,
+    out: &mut dyn std::io::Write,
+) -> Result<()> {
+    if limit == 0 {
+        bail!("--limit must be >= 1");
+    }
+    let entries = x0x_api::harness_wakes::read_wake_log_entries(data_dir, Some(limit))
+        .with_context(|| {
+            format!(
+                "failed to read {}",
+                x0x_api::harness_wakes::wake_log_path(data_dir).display()
+            )
+        })?;
+    match format {
+        OutputFormat::Json => {
+            let list = entries.unwrap_or_default();
+            writeln!(
+                out,
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({ "wakes": list }))?
+            )?;
+        }
+        OutputFormat::Text => match entries {
+            Some(list) if !list.is_empty() => {
+                for entry in &list {
+                    writeln!(out, "{}", format_wake_log_line(entry))?;
+                }
+            }
+            _ => {
+                writeln!(out, "No wakes recorded yet.")?;
+            }
+        },
+    }
+    Ok(())
+}
+
+/// `x0x harness wakes [--limit N] [--json]` — non-destructively show recent headless wakes.
+pub fn wakes(instance: Option<&str>, limit: usize, format: OutputFormat) -> Result<()> {
+    let data_dir = resolve_data_dir(instance)?;
+    let mut stdout = std::io::stdout();
+    wakes_in_dir(&data_dir, limit, format, &mut stdout)
+}
+
 /// Resolve a recipient (`all`, `label`, `label@machine`, or 64-hex agent id)
 /// against live `/rider/directory` entries (plus local `peers.json` fallback).
 pub fn resolve_target_mentions_with_directory(
@@ -7801,6 +7963,100 @@ mod tests {
         );
         assert_eq!(format_dm_body("", "hello", true), "[auto]: hello");
         assert_eq!(format_dm_body("claude", "hello", false), "hello");
+    }
+
+    #[test]
+    fn wakes_cli_handles_missing_file_limits_json_and_non_destructive_reads() {
+        use x0x_api::harness_wakes::{append_wake_log_entry, HarnessWakeLogEntry, WakeLogOutcome};
+
+        let dir = tempfile::tempdir().unwrap();
+
+        let mut missing_txt = Vec::new();
+        wakes_in_dir(dir.path(), 50, OutputFormat::Text, &mut missing_txt).unwrap();
+        assert_eq!(
+            String::from_utf8(missing_txt).unwrap().trim(),
+            "No wakes recorded yet."
+        );
+
+        let mut missing_json = Vec::new();
+        wakes_in_dir(dir.path(), 50, OutputFormat::Json, &mut missing_json).unwrap();
+        let parsed_empty: serde_json::Value = serde_json::from_slice(&missing_json).unwrap();
+        assert_eq!(parsed_empty, serde_json::json!({ "wakes": [] }));
+
+        assert!(wakes_in_dir(dir.path(), 0, OutputFormat::Text, &mut Vec::new()).is_err());
+
+        append_wake_log_entry(
+            dir.path(),
+            &HarnessWakeLogEntry {
+                timestamp_unix: 1_766_300_000,
+                harness: "claude".to_string(),
+                sender_agent_id: "aa".repeat(32),
+                sender_short_id: "aaaaaaaaaaaa".to_string(),
+                sender_display_name: Some("Winston".to_string()),
+                sender_human_name: Some("Ben".to_string()),
+                msg_id: Some("msg-1".to_string()),
+                channel: Some("dm".to_string()),
+                outcome: WakeLogOutcome::Dispatched,
+                reason: None,
+                preview: Some("Can you check\nthe PR? sk-secret123456".to_string()),
+                suppressed: None,
+            },
+        )
+        .unwrap();
+        append_wake_log_entry(
+            dir.path(),
+            &HarnessWakeLogEntry {
+                timestamp_unix: 1_766_300_060,
+                harness: "claude".to_string(),
+                sender_agent_id: "bb".repeat(32),
+                sender_short_id: "bbbbbbbbbbbb".to_string(),
+                sender_display_name: None,
+                sender_human_name: None,
+                msg_id: None,
+                channel: Some("dm".to_string()),
+                outcome: WakeLogOutcome::Refused,
+                reason: Some("refused_untrusted_sender".to_string()),
+                preview: None,
+                suppressed: Some(7),
+            },
+        )
+        .unwrap();
+
+        let mut read_one = Vec::new();
+        wakes_in_dir(dir.path(), 50, OutputFormat::Text, &mut read_one).unwrap();
+        let mut read_two = Vec::new();
+        wakes_in_dir(dir.path(), 50, OutputFormat::Text, &mut read_two).unwrap();
+        assert_eq!(
+            read_one, read_two,
+            "reading wakes twice must not consume entries"
+        );
+
+        let rendered = String::from_utf8(read_one).unwrap();
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines.len(), 2, "{rendered}");
+        assert!(
+            lines[0].contains(
+                "Winston (Ben) woke claude  [dispatched]  'Can you check the PR? [redacted]'"
+            ),
+            "{}",
+            lines[0]
+        );
+        assert!(!lines[0].contains("sk-secret"));
+        assert!(
+            lines[1].contains(
+                "bbbbbbbbbbbb woke claude  [refused: refused_untrusted_sender]  (+7 not logged)"
+            ),
+            "{}",
+            lines[1]
+        );
+
+        let mut limited_json = Vec::new();
+        wakes_in_dir(dir.path(), 1, OutputFormat::Json, &mut limited_json).unwrap();
+        let parsed_limited: serde_json::Value = serde_json::from_slice(&limited_json).unwrap();
+        let arr = parsed_limited["wakes"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["outcome"], "refused");
+        assert_eq!(arr[0]["reason"], "refused_untrusted_sender");
     }
 
     #[test]

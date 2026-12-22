@@ -64,9 +64,27 @@ DM wakes and group `@mention` wakes share one wake budget:
 
 A DM wakes a harness only when **both** its local receive time (`seen_at_ms`) **and** its authored/sent time (`sent_at_ms`, when positive — effectively `min(sent_at_ms, seen_at_ms)`, falling back to `seen_at_ms` when `sent_at_ms <= 0`) are within 15 minutes (on restart catchup, missed DM rows are scanned up to 2,048 rows against the same 15-minute rule so stale DMs are still held unread and audited as `stale_dm`). A DM authored long ago that arrives later — or one received over 15 minutes ago even with a future-skewed sender clock — stays in the inbox without waking and emits an `x0x::harness::audit` event with outcome `stale_dm`. Grant-released `dm_requests` rows record `sent_at_ms` as the initial receipt time and `seen_at_ms` as the release commit time. In 0.65, a DM queued at the sender while the receiver was offline can still wake the receiving agent when delivered, even if it is older than 15 minutes, because retries re-stamp the outer send time. Carrying the original send time on the wire comes in 0.66. A DM that was too old to wake stays unread when a later DM or group mention wakes the harness, until the rider acks it.
 
-### Failure notices and audit
+### Failure notices, wake log, and desktop notifications
 
 Every foreign wake attempt or refusal — plus `stale_dm` drops — emits an `x0x::harness::audit` tracing event carrying `channel=dm` or `channel=group`, the harness bin/adapter, auth source (`trusted` or `grant` with id), isolation (`text_only` or `off`), and outcome, and never logs message bodies or replies (repeated refusal and rate-limit events are rate-limited with a `suppressed` counter). Same-owner wakes and same-owner failures do not emit `x0x::harness::audit` events; wake failures log via `tracing::error!` and update `last_wake_error`. A failed DM wake at most sends an owner DM; failure notices for DM wakes are never posted to a group.
+
+Because a successful headless wake acknowledges the message in `rider_inbox` (so `x0x harness inbox --peek` afterwards is empty), `x0xd` also provides two local visibility aids:
+
+- **Non-destructive wake log (`<data_dir>/harness-wakes.jsonl`):** One JSON line per headless wake (`dispatched`, `failed`, or `refused`, with reason and a secret-redacted ~80-char preview). The file has mode `0600` on Unix. It keeps the most recent 1,000 wakes and, separately, the most recent 250 attempts that never started a harness, so refused peers cannot push real wakes out. Repeated attempts refused before a wake starts are logged at most once per 5 minutes for each harness, sender, and reason (and 20 per minute in total); the next logged entry carries a `suppressed` count. Inspect it at any time — even while `x0xd` is stopped — without consuming entries:
+  ```bash
+  x0x harness wakes
+  x0x harness wakes --limit 20 --json
+  ```
+- **macOS desktop notifications:** On macOS GUI sessions, `x0xd` displays a native notification for:
+  - **Headless wakes:** `<sender> woke <target>: '<preview>'` when the wake child spawns.
+  - **New pending DM requests:** `<sender> wants to connect: '<preview>'`. Review them with `x0x direct requests list`.
+  - **Completed file transfers:** `<sender> sent you <filename> (<size>)` when an inbound file is saved, and `<peer> received <filename>` when an outbound transfer completes, at most once per transfer.
+
+  Names come from your contact labels and accepted owner names. A name the peer chose itself is shown only for a `known` or `trusted` contact (or your own agent) with a verified owner certificate; other senders appear as a short agent id.
+
+  Disable all of these with `X0X_WAKE_NOTIFICATIONS=0` or `[notify] wake_notifications = false` in `config.toml` (no-op on Linux, Windows, `CI`, or headless sessions).
+
+Note that `x0x profile set --display-name <NAME>` names the `x0x` daemon shown to peers, while enrolled harnesses keep their own labels (`claude`, `gemini`, etc.); letting another user wake a harness requires `--harness <LABEL>` on `x0x grant dm`.
 
 ---
 

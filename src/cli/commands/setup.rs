@@ -2318,6 +2318,23 @@ fn finish(
         writeln!(out, "  {}. {step}", number + 1)?;
     }
     if !labels.is_empty() {
+        let label_list = labels.join(", ");
+        let grant_flags = labels
+            .iter()
+            .map(|label| format!("--harness {label}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        writeln!(out)?;
+        writeln!(
+            out,
+            "Note: `{x0x} profile set --display-name <NAME>` names this x0x daemon for peers; \
+             enrolled harnesses keep their own labels ({label_list})."
+        )?;
+        writeln!(
+            out,
+            "To let another user wake a harness by DM, include its label in the grant: \
+             `{x0x} grant dm --user <USER_ID> {grant_flags}`."
+        )?;
         writeln!(out)?;
         writeln!(
             out,
@@ -4333,6 +4350,134 @@ mod tests {
         assert!(!rig.host.home.join(".gemini/settings.json").exists());
         assert!(!rig.host.home.join(".gemini/skills/x0x/SKILL.md").exists());
         assert!(rig.world.lock().unwrap().requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn enrolled_harnesses_print_daemon_name_vs_harness_label_note_without_changing_json_report(
+    ) {
+        let mut two_rig = rig(&["claude", "gemini", "x0x"]).await;
+        let opts = Options {
+            yes: true,
+            no_test: true,
+            ..Options::default()
+        };
+        let (res, out) = two_rig.run(&opts, &mut Script::default()).await;
+        let rep = res.unwrap();
+        assert!(rep.ready);
+        assert!(
+            out.contains("profile set --display-name <NAME>` names this x0x daemon for peers")
+                && out.contains("enrolled harnesses keep their own labels (claude, gemini)")
+                && out.contains("grant dm --user <USER_ID> --harness claude --harness gemini"),
+            "{out}"
+        );
+        assert!(
+            !rep.next_steps
+                .iter()
+                .any(|s| s.contains("enrolled harnesses keep their own labels")),
+            "JSON Report.next_steps must stay unchanged: {:?}",
+            rep.next_steps
+        );
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+
+        let mut single_rig = rig(&["claude", "x0x"]).await;
+        let (single_res, single_out) = single_rig.run(&opts, &mut Script::default()).await;
+        let single_rep = single_res.unwrap();
+        assert!(!single_rep.ready);
+        assert!(
+            single_out
+                .contains("profile set --display-name <NAME>` names this x0x daemon for peers")
+                && single_out.contains("enrolled harnesses keep their own labels (claude)")
+                && single_out.contains("grant dm --user <USER_ID> --harness claude"),
+            "{single_out}"
+        );
+        assert!(
+            !single_rep
+                .next_steps
+                .iter()
+                .any(|s| s.contains("enrolled harnesses keep their own labels")),
+            "JSON Report.next_steps must stay unchanged: {:?}",
+            single_rep.next_steps
+        );
+        assert!(single_rep.warnings.is_empty(), "{:?}", single_rep.warnings);
+    }
+
+    #[test]
+    fn finish_prints_daemon_name_vs_harness_label_note_without_changing_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        executable(&bin.join("x0x"));
+        let host = Host {
+            instance: None,
+            api: None,
+            user_key: dir.path().join("user.key"),
+            data_dir: dir.path().join("data"),
+            home: dir.path().join("home"),
+            path_var: Some(bin.clone().into_os_string()),
+            cwd: dir.path().to_path_buf(),
+            exe: Some(bin.join("x0x")),
+            env: BTreeMap::new(),
+            owner_load_wait: Duration::from_millis(10),
+            test_timeout: Duration::from_millis(10),
+        };
+        let mut report = Report {
+            ready: false,
+            agents: vec![AgentReport {
+                label: "claude",
+                tool: "Claude Code",
+                cli: Some("/usr/local/bin/claude".to_string()),
+                workdir: "/tmp/claude-workdir".to_string(),
+                enrolled: Enrolled::New,
+                auto_wake: true,
+                hook: HookReport {
+                    path: "/tmp/settings.json".to_string(),
+                    state: HookState::None,
+                },
+            }],
+            ..Report::default()
+        };
+        let mut out = Vec::new();
+        finish(&mut out, &host, false, &mut report, &[], &[]).unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(
+            rendered.contains("profile set --display-name <NAME>` names this x0x daemon for peers")
+                && rendered.contains("enrolled harnesses keep their own labels (claude)")
+                && rendered.contains("grant dm --user <USER_ID> --harness claude"),
+            "{rendered}"
+        );
+        for forbidden in [
+            "without an owner key or an agent CLI",
+            "x0x direct send",
+            "x0x direct events",
+            "never wakes",
+            "announce --include-user --consent",
+        ] {
+            assert!(!rendered.contains(forbidden), "{forbidden} in {rendered}");
+        }
+        assert!(
+            !report
+                .next_steps
+                .iter()
+                .any(|s| s.contains("enrolled harnesses keep their own labels")),
+            "{:?}",
+            report.next_steps
+        );
+        assert!(report.warnings.is_empty());
+
+        // When no harnesses are enrolled, the harness-label note is omitted.
+        let mut no_agents_report = Report::default();
+        let mut no_agents_out = Vec::new();
+        finish(
+            &mut no_agents_out,
+            &host,
+            false,
+            &mut no_agents_report,
+            &[],
+            &[],
+        )
+        .unwrap();
+        let no_agents_str = String::from_utf8(no_agents_out).unwrap();
+        assert!(!no_agents_str.contains("enrolled harnesses keep their own labels"));
     }
 
     #[test]

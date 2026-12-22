@@ -1285,6 +1285,12 @@ enum HarnessSub {
     List,
     /// List locally enrolled harnesses and known peers.
     Who,
+    /// Show recent headless harness wakes recorded locally (non-destructive; works even when x0xd is stopped).
+    Wakes {
+        /// Maximum number of recent wakes to show.
+        #[arg(long, default_value_t = x0x_api::harness_wakes::DEFAULT_HARNESS_WAKES_CLI_LIMIT)]
+        limit: usize,
+    },
     /// Send a message as an enrolled harness rider to a peer label, `all`, or 64-hex id.
     ///
     /// Best-effort group message: no delivery ACK, a member offline longer than
@@ -4148,6 +4154,7 @@ async fn run(
         }
         Commands::Harness { sub } => match sub {
             HarnessSub::Who => return commands::harness::who(name, format).await,
+            HarnessSub::Wakes { limit } => return commands::harness::wakes(name, *limit, format),
             HarnessSub::Setup { target, remove } => {
                 return commands::harness::setup(target, *remove)
             }
@@ -6258,6 +6265,7 @@ const TREE_SECTIONS: &[TreeSection] = &[
                     "harness enrol      Enrol a local AI harness (--adapter)",
                     "harness status     Show enrolled harness adapters and status",
                     "harness who        List locally enrolled harnesses and peers",
+                    "harness wakes      Show recent headless harness wakes (non-destructive)",
                     "harness send       Send a message as an enrolled harness rider",
                     "harness dm         Send an attributed rider direct message",
                     "harness events     Stream scoped rider events via SSE",
@@ -8768,6 +8776,31 @@ mod tests {
             missing_daemon.is_err(),
             "daemon_agent_id must remain required when --to-rider is set"
         );
+    }
+
+    #[test]
+    fn harness_wakes_parses_default_limit_and_json_flag() {
+        let defaults = Cli::try_parse_from(["x0x", "harness", "wakes"]).expect("default wakes");
+        assert!(!defaults.json);
+        match defaults.command {
+            Commands::Harness {
+                sub: HarnessSub::Wakes { limit },
+            } => assert_eq!(
+                limit,
+                x0x_api::harness_wakes::DEFAULT_HARNESS_WAKES_CLI_LIMIT
+            ),
+            _ => panic!("expected HarnessSub::Wakes"),
+        }
+
+        let custom = Cli::try_parse_from(["x0x", "harness", "wakes", "--limit", "15", "--json"])
+            .expect("wakes --limit 15 --json");
+        assert!(custom.json);
+        match custom.command {
+            Commands::Harness {
+                sub: HarnessSub::Wakes { limit },
+            } => assert_eq!(limit, 15),
+            _ => panic!("expected HarnessSub::Wakes"),
+        }
     }
 
     #[test]
