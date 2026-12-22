@@ -155,6 +155,12 @@ vps_put()   { vps "$1" "$2" PUT "$3" "$4"; }
 vps_del()   { vps "$1" "$2" DELETE "$3"; }
 vps_patch() { vps "$1" "$2" PATCH "$3" "$4"; }
 
+# Keeps the body of a non-2xx response, which `curl -f` in vps drops.
+vps_post_any_status() {
+    local ip="$1" token="$2" path="$3" body="$4"
+    $SSH "root@$ip" "curl -s -m 18 -X POST -H 'Authorization: Bearer $token' -H 'Content-Type: application/json' -d '$body' 'http://127.0.0.1:${X0X_API_PORT}${path}'" 2>/dev/null || echo '{"error":"curl_failed"}'
+}
+
 # Raw SSH command on VPS
 vps_ssh() {
     local ip="$1"; shift
@@ -714,20 +720,12 @@ if [ -n "$NYC_TK" ]; then
             check_ok "add ${NODE_LABELS[$node]} to MLS" "$R"
         done
 
-        # Encrypt + decrypt round-trip
-        MLS_PROOF="MLS-${PROOF_TOKEN}-pqc-encrypted"
-        PLAIN_B64=$(b64 "$MLS_PROOF")
-        R=$(vps_post "$NYC_IP" "$NYC_TK" "/mls/groups/$MG/encrypt" "{\"payload\":\"$PLAIN_B64\"}")
-        check_json "MLS encrypt" "$R" "ciphertext"
-        CT=$(jq_field "$R" "ciphertext")
-        EPOCH=$(echo "$R"|python3 -c "import sys,json;print(json.load(sys.stdin).get('epoch',0))" 2>/dev/null||echo "0")
-
-        if [ -n "$CT" ]; then
-            R=$(vps_post "$NYC_IP" "$NYC_TK" "/mls/groups/$MG/decrypt" "{\"ciphertext\":\"$CT\",\"epoch\":$EPOCH}")
-            check_json "MLS decrypt" "$R" "payload"
-            DECRYPTED=$(echo "$R"|python3 -c "import sys,json,base64;print(base64.b64decode(json.load(sys.stdin).get('payload','')).decode())" 2>/dev/null||echo "")
-            check_eq "MLS decrypt round-trip" "$DECRYPTED" "$MLS_PROOF"
-        fi
+        # Legacy crypto stubs are retired (410) since v0.67
+        PLAIN_B64=$(b64 "MLS-${PROOF_TOKEN}-retired")
+        R=$(vps_post_any_status "$NYC_IP" "$NYC_TK" "/mls/groups/$MG/encrypt" "{\"payload\":\"$PLAIN_B64\"}")
+        check_contains "MLS encrypt retired" "$R" "legacy_mls_stub_retired"
+        R=$(vps_post_any_status "$NYC_IP" "$NYC_TK" "/mls/groups/$MG/decrypt" "{\"ciphertext\":\"$PLAIN_B64\",\"epoch\":0}")
+        check_contains "MLS decrypt retired" "$R" "legacy_mls_stub_retired"
 
         # Remove Singapore (lifecycle test)
         SGP_AID="${NODE_AIDS[singapore]:-}"

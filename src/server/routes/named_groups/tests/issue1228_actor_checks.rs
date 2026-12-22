@@ -527,7 +527,8 @@ async fn durable_owner_can_create_and_list_an_mls_group() -> Result<()> {
         .into_response(),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(status, StatusCode::GONE, "{body}");
+    assert_eq!(body["error"], "legacy_mls_stub_retired");
 
     let (status, body) = json_response(
         remove_mls_member(

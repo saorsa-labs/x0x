@@ -1,6 +1,6 @@
-**Use named groups for invite-based coordination, and MLS helpers for encryption.**
+**Use named groups for invite-based coordination and, with `confidentiality: mls_encrypted`, for encryption.**
 
-> Status: the current upstream `x0x` daemon has two separate group surfaces: `x0x group ...` for named groups and invites, and `x0x groups ...` for low-level MLS helpers. They are related, but they are not yet one turnkey secure group-chat product.
+> Status: the current upstream `x0x` daemon has two separate group surfaces: `x0x group ...` for named groups, invites and encrypted group content, and the legacy `x0x groups ...`, which does not encrypt anything. Its `encrypt`, `decrypt` and `welcome` commands are retired in v0.67 and return `410 Gone`; only group and member management remains.
 
 ## Stable identity + evolving validity (Phase D.3)
 
@@ -303,54 +303,42 @@ across subscribed peers, so removed members drop the space locally and deleted
 groups retain a keyless tombstone/terminality marker. That said, this is still
 not yet a complete distributed app-level ACL system on its own.
 
-## MLS helpers: encrypt, decrypt, and manage key material
+## Encrypt and decrypt payloads
 
-The lower-level MLS surface is where encryption helpers live.
+Use a named group with confidentiality `mls_encrypted` (the default
+`private_secure` preset).
 
 CLI:
 
 ```bash
-# Create and inspect an MLS group
-x0x groups create
-x0x groups list
-x0x groups get <group_id>
-
-# Encrypt and decrypt payloads
-x0x groups encrypt <group_id> "shared secret"
-x0x groups decrypt <group_id> <ciphertext> --epoch 0
-
-# Create a welcome message for another agent
-x0x groups welcome <group_id> <agent_id>
+x0x group secure-encrypt <group_id> "shared secret"
+x0x group secure-decrypt <group_id> <ciphertext_b64> [nonce_b64] [secret_epoch]
 ```
 
 REST:
 
 ```bash
-# Create an MLS group
-curl -X POST "http://$API/mls/groups" \
-  -H "Authorization: Bearer $TOKEN"
-
 # Encrypt for the group
-curl -X POST "http://$API/mls/groups/<group_id>/encrypt" \
+curl -X POST "http://$API/groups/<group_id>/secure/encrypt" \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"payload":"c2hhcmVkIHNlY3JldA=="}'
-
-# Decrypt
-curl -X POST "http://$API/mls/groups/<group_id>/decrypt" \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"ciphertext":"<ciphertext>","epoch":0}'
+  -d '{"payload_b64":"c2hhcmVkIHNlY3JldA=="}'
 ```
 
-Treat these MLS endpoints as app-building primitives. They are useful when your app wants to carry encrypted payloads over another x0x channel.
+`POST /groups/:id/secure/decrypt` takes the `ciphertext_b64`, `nonce_b64` (absent
+for a TreeKEM group) and `secret_epoch` that the encrypt call returns. These endpoints are useful when
+your app wants to carry encrypted payloads over another x0x channel.
+
+The legacy `POST /mls/groups/:id/encrypt`, `/decrypt` and `/welcome` stubs
+(`x0x groups encrypt`, `decrypt` and `welcome`) did not provide real
+confidentiality. They are retired and return `410 Gone` since v0.67.
 
 ## Good fits today
 
 - invite-based group formation
 - shared group metadata and per-group display names
 - app-defined messaging on top of a named group's `chat_topic`
-- custom encrypted payload workflows built on top of MLS helpers
+- custom encrypted payload workflows built on the secure group endpoints
 
 ## Current limits
 
