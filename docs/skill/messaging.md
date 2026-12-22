@@ -81,7 +81,7 @@ Durable ACK (ADR-0030) is the default: HTTP **200** (`ok: true`) means the recip
 
 ### 4.3 Named groups — spaces
 
-`/groups` = policy-driven named groups (presets, discovery, invites, roster, public messaging, TreeKEM/GSS encryption). `/mls/groups` = bare MLS primitives (no policy/discovery) — prefer `/groups`.
+`/groups` = policy-driven named groups (presets, discovery, invites, roster, public messaging, TreeKEM/GSS encryption). `/mls/groups` is legacy: its encrypt/decrypt/welcome return 410. Use `/groups`.
 
 A group's `preset` decides its messaging model: `private_secure` (default, MLS-encrypted → `secure/encrypt`) or public (`public_open`, `public_request_secure`, `public_announce` → public `send`/`messages`, confidentiality `SignedPublic`).
 

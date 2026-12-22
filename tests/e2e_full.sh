@@ -247,7 +247,7 @@ R=$(Ap /direct/send "{\"agent_id\":\"$BID\",\"payload\":\"$DM_B64\",\"queue_on_a
 R=$(A /direct/connections); check_not_error "direct connections" "$R"
 
 # ═══════════════════════════════════════════════════════════════════════════
-# 8. MLS GROUPS (saorsa-mls PQC — encrypt/decrypt with base64)
+# 8. MLS GROUPS (membership; legacy encrypt/decrypt/welcome are retired)
 # ═══════════════════════════════════════════════════════════════════════════
 echo -e "\n${CYAN}[8/15] MLS Groups (PQC)${NC}"
 
@@ -265,28 +265,11 @@ R=$(A /mls/groups); check_not_error "list MLS groups" "$R"
     R=$(Ap "/mls/groups/$MG/members" "{\"agent_id\":\"$BID\"}"); check_ok "add bob to MLS" "$R"
     check_json "add bob returns epoch" "$R" "epoch"
 
-    # Encrypt (payload must be base64)
-    PLAIN_B64=$(b64 "PQC encrypted secret message via saorsa-mls")
-    R=$(Ap "/mls/groups/$MG/encrypt" "{\"payload\":\"$PLAIN_B64\"}"); check_json "encrypt" "$R" "ciphertext"
-    CT=$(echo "$R"|python3 -c "import sys,json;print(json.load(sys.stdin).get('ciphertext',''))" 2>/dev/null||echo "")
-    EPOCH=$(echo "$R"|python3 -c "import sys,json;print(json.load(sys.stdin).get('epoch',0))" 2>/dev/null||echo "0")
-
-    # Decrypt (ciphertext base64, epoch required)
-    [ -n "$CT" ] && {
-        R=$(Ap "/mls/groups/$MG/decrypt" "{\"ciphertext\":\"$CT\",\"epoch\":$EPOCH}")
-        check_json "decrypt" "$R" "payload"
-        # Verify round-trip: decode the returned base64 payload
-        DECRYPTED=$(echo "$R"|python3 -c "import sys,json,base64;print(base64.b64decode(json.load(sys.stdin).get('payload','')).decode())" 2>/dev/null||echo "")
-        TOTAL=$((TOTAL+1))
-        if [ "$DECRYPTED" = "PQC encrypted secret message via saorsa-mls" ]; then
-            PASS=$((PASS+1)); echo -e "  ${GREEN}PASS${NC} decrypt round-trip verified"
-        else
-            FAIL=$((FAIL+1)); echo -e "  ${RED}FAIL${NC} decrypt mismatch: '$DECRYPTED'"
-        fi
-    }
-
-    # Welcome
-    R=$(Ap "/mls/groups/$MG/welcome" "{\"agent_id\":\"$BID\"}"); check_not_error "create welcome" "$R"
+    # Legacy crypto stubs are retired (410) since v0.67
+    PLAIN_B64=$(b64 "retired MLS stub")
+    R=$(Ap "/mls/groups/$MG/encrypt" "{\"payload\":\"$PLAIN_B64\"}"); check_contains "encrypt retired" "$R" "legacy_mls_stub_retired"
+    R=$(Ap "/mls/groups/$MG/decrypt" "{\"ciphertext\":\"$PLAIN_B64\",\"epoch\":0}"); check_contains "decrypt retired" "$R" "legacy_mls_stub_retired"
+    R=$(Ap "/mls/groups/$MG/welcome" "{\"agent_id\":\"$BID\"}"); check_contains "welcome retired" "$R" "legacy_mls_stub_retired"
 }
 
 # ═══════════════════════════════════════════════════════════════════════════
