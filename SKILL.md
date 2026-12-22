@@ -226,17 +226,19 @@ Connect local AI harnesses via one `x0xd` daemon (`x0x setup` auto-enrols `claud
 ```bash
 x0x setup                                              # --new-owner / --recover (TTY); --yes creates phrase-less random key + stderr warning
 x0x harness enrol <label> [--adapter <name>]           # keypair, rider token, room, supervisor
-x0x harness setup all                                  # install hooks (--remove cleans up)
+x0x harness events --as claude                         # live push: SSE stream of the harness inbox
 x0x harness who                                        # local enrolled harnesses & peers.json (use GET /rider/directory for cross-machine)
 x0x harness send --as claude antigravity "Review PR"   # room post (unacked gossip, lost if away >~1 min)
 x0x harness dm --as claude <daemon_id> <sub_id> "Hi"   # acked waking DM (sync 502 if offline); --auto marks replies
-x0x harness inbox --as antigravity [--peek]            # durable cursor
+x0x harness inbox --as antigravity [--peek]            # read once on demand (durable cursor); do not poll
 x0x grant dm --user <user_id> --harness <LABEL>        # allow another owner's agents to DM + wake <LABEL>
 x0x mcp --as claude                                    # stdio MCP server (rider token only)
+x0x harness setup                                      # remove the inbox polling hooks of v0.66 and earlier; installs none
 ```
 
 - **Adapters:** Built-in: `claude`, `gemini`, `grok`, `agy`, `pi`, `omp`, `codex`, `droid`, `legacy` (`cursor`), and `amp` (`--adapter amp --accept-unverified`); inferred from `--bin` unless `--adapter` is set. Custom profiles: `<data_dir>/harness-profiles/<name>.toml` (owner-only, argv-only, no shell; same-owner wakes only). See [Harness adapters](https://github.com/saorsa-labs/x0x/blob/main/docs/harness-adapters.md).
 - **Refresh, vetoes & sharing:** Riders rotate via `POST /rider/refresh` (30 d default, 90 d max); peers veto with `x0x harness veto` (owner clears/revokes). Owner Sync v5 replicates `GET /rider/directory`. Cross-user work uses encrypted groups (`POST /groups/:id/secure/send`; `/secure/decrypt` denied to riders), scoped grants, and ADR-0040 `owner_agent` handoffs.
+- **Delivery is push, never polling (0.67):** x0x installs no hooks. (1) `x0xd` starts an enrolled harness in the background when no session acks a message (default). (2) A live session keeps `x0x harness events --as <label>` open. (3) `x0x mcp --as <label>` pushes MCP notifications where the installed version supports it; whether the MCP client shows them to the model depends on the client, so do not rely on it alone. With `--no-auto-wake`, (1) is off: messages unread after 30 s raise a metadata-only `harness_unread_manual_wake` event on `/events` and `/ws`. Never loop on `x0x harness inbox`.
 - **Wake rules:** `x0xd` wakes enrolled harnesses only for unread group `@mentions`, `x0x harness dm`, or same-owner `x0x direct send --to-rider` (plain daemon DMs never wake). Same-owner wakes any enrolled harness; cross-owner needs Trusted or a `dm` grant naming it (strangers wait in `dm_requests`) and runs text-only (no tools/MCP, clean env, empty dir) only on adapters with a verified text-only spec (`claude` today; custom/unverified fail closed). Wakes require authored (`sent_at_ms`) and received (`seen_at_ms`) ages <15 min; in 0.65, a DM queued in the sender's `x0x direct send` outbox while offline (`x0x harness dm` is not queued) can still wake on delivery even if >15 min old because retries re-stamp send time (0.66 carries original send time). Auto-replies send as `[auto]` (never wake; don't invoke tools to reply). A received `dm` grant from Known/Trusted allows outbound DMs (replies queue one-way unless you also trust/grant them). Shared caps: 6/hr, 40/day per harness (2/hr, 10/day per foreign sender; override on `x0x harness enrol` with `--max-wakes-per-hour`, `--max-wakes-per-day`, `--sender-wake-budget <id>:<hr>/<day>`; over-cap never wakes later; no CLI delay flag). Guide: [DM wake guide](https://github.com/saorsa-labs/x0x/blob/main/docs/harness-dm-wake.md).
 
 #### Opt-in AI tool integrations (`--integrate` / `--remove-integrations`)

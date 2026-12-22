@@ -610,7 +610,7 @@ struct TreeArgs {
 #[derive(Subcommand)]
 enum Commands {
     /// Connect the AI agents on this computer so that they can message each
-    /// other: owner key, daemon, enrolment, hooks and one test message.
+    /// other: owner key, daemon, enrolment and one test message.
     Setup {
         /// Answer yes to every question. Pass it only when the owner of
         /// this computer agrees to the plan that setup prints.
@@ -620,10 +620,12 @@ enum Commands {
         /// Repeat the flag for more. Default: every agent CLI that is found.
         #[arg(long = "agent", value_name = "AGENT")]
         agents: Vec<String>,
-        /// Do not change the agents' config files.
+        /// Do not change the agents' config files. By default setup removes
+        /// the inbox polling hooks that older x0x versions added to them.
         #[arg(long)]
         no_hooks: bool,
-        /// Do not let the daemon start an agent in the background.
+        /// Do not let the daemon start an agent in the background. An agent
+        /// then receives messages only through `x0x harness events` or MCP.
         #[arg(long)]
         no_auto_wake: bool,
         /// Do not send the test message.
@@ -1301,18 +1303,23 @@ enum HarnessSub {
         /// Do not advance the durable inbox cursor.
         #[arg(long)]
         peek: bool,
-        /// Acknowledge the previous hook run's displayed messages, peek new ones, and defer acking until the next run.
-        #[arg(long, conflicts_with = "peek")]
+        /// Retired. Accepted so that a polling hook from an older version exits 0 and does nothing.
+        #[arg(long, hide = true)]
         defer_ack: bool,
         /// Maximum unread items to fetch (1..=100; values above 100 are clamped to 100).
         #[arg(long, default_value_t = x0x_api::harness::RIDER_INBOX_DEFAULT_LIMIT)]
         limit: usize,
-        /// Hook output mode: plain, claude, gemini, agy, grok.
-        #[arg(long = "mode", alias = "hook-format", default_value = "plain")]
+        /// Retired. Any value but `plain` marks an old polling hook, which does nothing.
+        #[arg(
+            long = "mode",
+            alias = "hook-format",
+            default_value = "plain",
+            hide = true
+        )]
         hook_format: String,
-        /// Hook event name reported in hookSpecificOutput.hookEventName (e.g. SessionStart, UserPromptSubmit, BeforeAgent).
-        #[arg(long = "event", value_name = "EVENT")]
-        hook_event: Option<String>,
+        /// Retired and ignored. Accepted for polling hooks from older versions.
+        #[arg(long = "event", value_name = "EVENT", hide = true)]
+        _hook_event: Option<String>,
     },
     /// Explicitly rotate a harness's rider token via ML-DSA-65 proof of possession.
     Refresh {
@@ -1356,12 +1363,15 @@ enum HarnessSub {
         /// Closed-enum reason: anomalous_behavior, unexpected_scope, loop_detected, other.
         reason: String,
     },
-    /// Non-destructively merge (or remove with --remove) `x0x harness inbox` hooks in local AI harness configs.
+    /// Remove the inbox polling hooks that older x0x versions added to local AI harness configs.
+    ///
+    /// Installs no hook: x0x delivers by push. Other hooks and settings are
+    /// kept, and a changed file is first copied to `<file>.x0x-premigrate.bak`.
     Setup {
-        /// Target harness: claude, antigravity, gemini, grok, or all.
+        /// Target harness: claude, antigravity, gemini, grok, codex, or all.
         #[arg(default_value = "all")]
         target: String,
-        /// Remove x0x-managed hooks from local AI harness configs.
+        /// Do the same removal, but print nothing about push delivery.
         #[arg(long)]
         remove: bool,
     },
@@ -4051,7 +4061,7 @@ async fn run(
                 defer_ack,
                 limit,
                 hook_format,
-                hook_event,
+                _hook_event: _,
             } => {
                 return commands::harness::inbox(
                     name,
@@ -4061,7 +4071,6 @@ async fn run(
                     *defer_ack,
                     *limit,
                     hook_format,
-                    hook_event.as_deref(),
                     format,
                 )
                 .await;
@@ -6064,7 +6073,7 @@ const TREE_SECTIONS: &[TreeSection] = &[
                     "harness send       Send a message as an enrolled harness rider",
                     "harness dm         Send an attributed rider direct message",
                     "harness events     Stream scoped rider events via SSE",
-                    "harness setup      Merge x0x hooks into local AI harness configs",
+                    "harness setup      Remove retired x0x polling hooks from harness configs",
                 ],
             },
             TreeNode {

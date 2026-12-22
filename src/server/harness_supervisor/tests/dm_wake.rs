@@ -520,6 +520,8 @@ fn cross_owner_dm_wake_via_trusted_contact_sets_dm_reply_and_audits() {
                 queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
                 busy_retry_deadline: Duration::from_secs(5),
                 busy_retry_poll: Duration::from_millis(25),
+                event_tx: tokio::sync::broadcast::channel(16).0,
+                manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
             }));
             tokio::time::sleep(Duration::from_millis(40)).await;
 
@@ -663,6 +665,8 @@ fn cross_owner_dm_wake_via_share_grant_naming_harness_audits_grant_id() {
             queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
             busy_retry_deadline: Duration::from_secs(5),
             busy_retry_poll: Duration::from_millis(25),
+            event_tx: tokio::sync::broadcast::channel(16).0,
+            manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
         }));
         tokio::time::sleep(Duration::from_millis(40)).await;
 
@@ -788,6 +792,8 @@ async fn stranger_dm_queued_never_wakes_then_grant_release_wakes_if_fresh_and_sk
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(40)).await;
 
@@ -923,6 +929,8 @@ fn revoke_during_delay_drops_dm_wake_and_audits_channel_dm() {
                 queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
                 busy_retry_deadline: Duration::from_secs(5),
                 busy_retry_poll: Duration::from_millis(25),
+                event_tx: tokio::sync::broadcast::channel(16).0,
+                manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
             }));
             tokio::time::sleep(Duration::from_millis(40)).await;
 
@@ -1090,6 +1098,8 @@ async fn shared_budget_between_group_and_dm_wakes() {
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(40)).await;
 
@@ -1200,6 +1210,8 @@ async fn auto_reply_dm_ping_pong_suppressed() {
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(40)).await;
 
@@ -1287,6 +1299,8 @@ fn stale_dm_older_than_max_age_stays_inbox_only_and_audits_stale_dm() {
                 queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
                 busy_retry_deadline: Duration::from_secs(5),
                 busy_retry_poll: Duration::from_millis(25),
+                event_tx: tokio::sync::broadcast::channel(16).0,
+                manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
             }));
             tokio::time::sleep(Duration::from_millis(40)).await;
 
@@ -1558,6 +1572,8 @@ async fn same_owner_dm_wake_works_for_any_bin_and_both_envelope_types() {
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(40)).await;
 
@@ -1661,6 +1677,8 @@ async fn plain_dm_without_target_sub_agent_never_wakes() {
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(40)).await;
 
@@ -1775,6 +1793,8 @@ async fn crash_recovery_with_dm_reply_channel_and_legacy_wake_state_compat() {
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
 
     wait_for_len(&exec.recorded.wakes, &exec.recorded.wake_notify, 1).await;
@@ -1815,6 +1835,8 @@ async fn cert_race_defers_dm_row_and_wakes_on_cert_verified_signal() {
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(40)).await;
 
@@ -2250,6 +2272,8 @@ async fn group_mention_committed_after_wake_signal_still_wakes() {
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(100)).await;
     let _ = rig.state.rider_wake_tx.send(());
@@ -2312,6 +2336,8 @@ async fn dm_committed_after_wake_signal_still_wakes() {
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(100)).await;
     let _ = rig.state.rider_wake_tx.send(());
@@ -2378,6 +2404,8 @@ async fn loopback_outbound_dm_committed_after_wake_signal_still_wakes() {
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(100)).await;
     let _ = rig.state.rider_wake_tx.send(());
@@ -2770,6 +2798,8 @@ async fn cert_deferred_dm_not_suppressed_by_newer_group_wake_ack() {
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(40)).await;
 
@@ -2875,6 +2905,8 @@ async fn dm_resend_same_request_id_new_timestamp_and_msg_id_wakes_once_and_acks_
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(40)).await;
 
@@ -2975,6 +3007,8 @@ async fn dm_resend_same_request_id_across_supervisor_restart_wakes_once_and_acks
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(40)).await;
 
@@ -3037,6 +3071,8 @@ async fn dm_resend_same_request_id_across_supervisor_restart_wakes_once_and_acks
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(60)).await;
 
@@ -3107,6 +3143,8 @@ async fn grant_release_followed_by_live_retry_same_request_id_wakes_once_and_ack
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(40)).await;
 
@@ -3245,6 +3283,8 @@ async fn dm_different_logical_request_ids_with_equal_bodies_wake_separately() {
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(40)).await;
 
@@ -3354,6 +3394,8 @@ async fn legacy_wake_state_json_loads_and_seeds_dm_dedupe_across_restart() {
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(60)).await;
 
@@ -3425,6 +3467,8 @@ async fn skipped_duplicate_dm_acks_row_without_cancelling_earlier_in_flight_wake
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(40)).await;
 
@@ -3547,6 +3591,8 @@ async fn quoted_auto_marker_inside_body_wakes_while_real_auto_headers_suppress()
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(40)).await;
 
@@ -3729,6 +3775,8 @@ async fn stale_dm_remains_unread_when_newer_dm_wakes_and_acks() {
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(40)).await;
 
@@ -3851,6 +3899,8 @@ async fn cert_deferred_dm_survives_supervisor_restart_and_wakes_once_within_max_
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(40)).await;
 
@@ -3901,6 +3951,8 @@ async fn cert_deferred_dm_survives_supervisor_restart_and_wakes_once_within_max_
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(60)).await;
 
@@ -3963,6 +4015,8 @@ async fn cert_deferred_dm_expired_across_restart_does_not_wake() {
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(40)).await;
 
@@ -4023,6 +4077,8 @@ async fn cert_deferred_dm_expired_across_restart_does_not_wake() {
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(60)).await;
 
@@ -4170,6 +4226,8 @@ async fn stale_dm_remains_unread_after_group_mention_wake_until_rider_acks() {
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(40)).await;
 
@@ -4301,6 +4359,8 @@ async fn stale_duplicate_of_woken_dm_is_acked_not_held() {
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(40)).await;
 
@@ -4409,6 +4469,8 @@ async fn already_acked_stale_dm_on_live_scan_is_not_held_unread() {
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(40)).await;
 
@@ -4496,6 +4558,8 @@ async fn cert_deferred_dm_expired_across_restart_stays_unread_after_group_ack() 
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(40)).await;
 
@@ -4554,6 +4618,8 @@ async fn cert_deferred_dm_expired_across_restart_stays_unread_after_group_ack() 
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(60)).await;
 
@@ -4874,6 +4940,8 @@ async fn in_flight_dm_expired_across_restart_stays_unread_after_group_ack() {
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
     tokio::time::sleep(Duration::from_millis(200)).await;
 
@@ -5015,6 +5083,8 @@ async fn restart_catchup_stale_dm_below_tip_stays_unread_after_group_ack() {
         queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
         busy_retry_deadline: Duration::from_secs(5),
         busy_retry_poll: Duration::from_millis(25),
+        event_tx: tokio::sync::broadcast::channel(16).0,
+        manual_wake_alert_grace: MANUAL_WAKE_ALERT_GRACE,
     }));
 
     wait_for_len(&exec.recorded.wakes, &exec.recorded.wake_notify, 1).await;

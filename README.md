@@ -183,7 +183,7 @@ Setup does these steps. It skips a step that is already done, so you can run it 
 1. If you have no owner key (`~/.x0x/user.key`), interactive setup asks whether you are a new owner (creating one with a 24-word recovery phrase) or an existing owner (`--recover`); non-interactive `x0x setup --yes` creates a phrase-less random key and warns on stderr. Setup never replaces an existing key.
 2. It starts the daemon. If the daemon runs without your owner key, setup restarts it once so that it loads the key.
 3. It looks on your `PATH` for the agent CLIs that it supports: `claude` (Claude Code), `agy` (Antigravity), `gemini` (Gemini CLI) and `grok` (Grok CLI).
-4. It enrols each CLI as your agent and adds an x0x hook to that agent's config file. The hook shows the agent its messages at the start of a session and before a prompt.
+4. It enrols each CLI as your agent. If an older x0x version added inbox hooks to that agent's config file, setup removes them and keeps everything else in the file. It installs no hook: x0x delivers messages by push.
 5. It sends one test message between two agents and checks that the message arrived.
 
 Then setup prints the next steps, for example the command that sends a first message.
@@ -198,8 +198,8 @@ By default `x0xd` wakes an enrolled agent in the background after a short delay 
 |---|---|
 | `--yes` | Does not ask. With no terminal (or agent-driven setup), setup changes nothing without it; when no owner key exists, `--yes` creates a new random owner key with no recovery phrase and warns on stderr. A person who wants a recoverable owner runs `x0x user-id create --phrase` in their own terminal (or `x0x user-id create --recover` / `x0x setup --recover` on another machine). Pass `--yes` only when the owner of the computer agrees to the plan. |
 | `--agent <name>` | Connects only this agent: `claude`, `antigravity`, `gemini` or `grok`. Repeat the flag for more. Setup connects a named agent even when its CLI is not on your `PATH`. |
-| `--no-hooks` | Leaves the agents' config files alone. |
-| `--no-auto-wake` | Stops the daemon from starting an enrolled agent in the background. |
+| `--no-hooks` | Leaves the agents' config files alone. Without it, setup removes the inbox hooks that x0x v0.66 and earlier added. Such a hook does nothing in v0.67. |
+| `--no-auto-wake` | Stops the daemon from starting an enrolled agent in the background. A live session then needs `x0x harness events --as <agent>` (or `x0x mcp --as <agent>`, if the tool shows MCP notifications to the model). Messages still unread after 30 seconds raise a `harness_unread_manual_wake` event on `/events` and `/ws`. |
 | `--no-test` | Sends no test message. |
 | `--dry-run` | Prints the plan and changes nothing. |
 | `--integrate <tool,...>` | Opt-in: installs the `x0x` `SKILL.md` (where verified, e.g. `claude`) and `x0x mcp --as <label>` entry for the named AI tools (`claude`, `gemini`, `antigravity`, `codex`, `cursor`, etc.). Interactive runs ask once per tool; agent-driven installs must omit it unless asked; `--yes` alone never enables integrations. |
@@ -210,7 +210,6 @@ By default `x0xd` wakes an enrolled agent in the background after a short delay 
 Limits:
 
 - With fewer than two agent CLIs, setup connects what it finds and tells you what is missing.
-- Setup adds hooks for the default daemon only. With `--name` or `--api` it enrols the agents and sends the test message, but adds no hook.
 - Setup does not restart a daemon that you name with `--api`. It tells you to restart that daemon yourself.
 
 ---
@@ -511,7 +510,7 @@ For agent-oriented REST/CLI reference, point your agent at **[SKILL.md](./SKILL.
 
 ### Add sub-agents to your team (ADR-0039)
 
-For the agent CLIs on one computer, [`x0x setup`](#connect-the-ai-agents-on-this-computer) does the enrolment and the hooks in one command. The two modes below are the building blocks.
+For the agent CLIs on one computer, [`x0x setup`](#connect-the-ai-agents-on-this-computer) does the enrolment in one command. The two modes below are the building blocks.
 
 When you run multiple AI harnesses (coding agents, reviewers, research bots), attach them under your owner key in one of two modes:
 

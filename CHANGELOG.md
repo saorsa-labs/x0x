@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Breaking and behaviour changes
+
+- **Harness message delivery no longer polls; x0x installs no inbox hooks (0.67):**
+  - `x0x harness setup [claude|antigravity|gemini|grok|codex|all]` now removes the inbox polling hooks that v0.66 and earlier wrote, instead of installing them. `x0x setup` does the same and shows it in the plan and in `--dry-run`; `--no-hooks` still leaves the config files alone. Other hooks and settings are kept, JSON that does not parse is left untouched, file permissions and symlinks are kept, and the original is copied once to `<file>.x0x-premigrate.bak` (JSON keys come out sorted). A file that held only x0x hooks is deleted.
+  - `x0x harness inbox` with `--defer-ack` or a `--mode` other than `plain` (what the old hooks run) contacts no daemon, prints one notice on stderr and exits 0. `--defer-ack`, `--mode` and `--event` are hidden. `x0x harness inbox --as <label> [--peek]` still reads the inbox on demand.
+  - `pending-ack.json` is gone. An old hook could mark a message as read before anyone answered it, which cancelled the background wake or dropped its reply. The supervisor now trusts only real acks, and `x0xd` deletes leftover files at start.
+  - `x0x setup --json`: `agents[].hook.state` can be `none`, `removed`, `planned`, `skipped` or `unreadable`. `added` and `present` are no longer emitted.
+  - Library: `cli::commands::harness::merge_hook_json` and `format_inbox_output_for_event` are removed, and `format_inbox_output` and `inbox` lose their hook parameters.
+- **Unread alert for harnesses with auto-wake off (0.67):** when a message to a harness enrolled with `--no-auto-wake` is still unread after 30 s, `x0xd` emits a `harness_unread_manual_wake` event on `GET /events` and `/ws` with the label, unread count, sender id and same-owner flag, and no message text. `x0x harness enrol --no-auto-wake` and `x0x setup --no-auto-wake` print how a live session receives messages by push.
+
 ### Security
 
 - **Agent card imports fail closed on unsigned cards (0.66, friend-invite Phase 2):** `POST /agent/card/import` now rejects a card with no signature with 400 `agent card is unsigned; only signed cards can be imported`, and still rejects any card whose signature fails. `GET /agent/card` and `GET /onboard` return 500 instead of handing out an unsigned card if signing fails. `AgentCard::from_link` (and the CLI card-link decoder) strip all ASCII whitespace, so a card link wrapped by email imports. A regression test checks that the `GET /onboard` card link carries no store topics by default.

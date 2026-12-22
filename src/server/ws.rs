@@ -417,6 +417,9 @@ enum WsOutbound {
     /// Host sleep/wake or local/external address change triggered resume recovery.
     #[serde(rename = "system.network_resume")]
     SystemNetworkResume { data: serde_json::Value },
+    /// Messages wait unread for a harness that has auto-wake off.
+    #[serde(rename = "harness_unread_manual_wake")]
+    HarnessUnreadManualWake { data: serde_json::Value },
     /// ADR 0083: navigate an open GUI tab to a validated view.
     #[serde(rename = "gui.show")]
     GuiShow {
@@ -1522,6 +1525,9 @@ fn spawn_navigation_forwarder(
                         }
                         super::system_events::NETWORK_RESUME_EVENT => {
                             WsOutbound::SystemNetworkResume { data: event.data }
+                        }
+                        super::harness_supervisor::HARNESS_UNREAD_MANUAL_WAKE_EVENT => {
+                            WsOutbound::HarnessUnreadManualWake { data: event.data }
                         }
                         super::sse::GROUP_JOIN_REQUEST_EVENT => {
                             let gid = event
@@ -6580,7 +6586,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn direct_send_expired_and_network_resume_reach_ws_sessions() {
+    async fn daemon_notice_events_reach_ws_sessions() {
         let (state, _dir) =
             crate::server::routes::named_groups::tests::secure_endpoint_test_state()
                 .await
@@ -6629,12 +6635,27 @@ mod tests {
                 data: resume_data.clone(),
             })
             .expect("receiver subscribed");
+        let unread_data = serde_json::json!({
+            "label": "claude",
+            "unread_count": 2,
+            "sender_id": "bb".repeat(32),
+            "same_owner": false,
+        });
+        state
+            .broadcast_tx
+            .send(crate::server::sse::SseEvent {
+                event_type: super::super::harness_supervisor::HARNESS_UNREAD_MANUAL_WAKE_EVENT
+                    .to_string(),
+                data: unread_data.clone(),
+            })
+            .expect("receiver subscribed");
 
         let mut frames = Vec::new();
         tokio::time::timeout(Duration::from_secs(2), async {
-            while frames.len() < 2 {
+            while frames.len() < 3 {
                 match outbound_rx.recv().await {
                     Some(frame @ WsOutbound::DirectSendExpired { .. })
+                    | Some(frame @ WsOutbound::HarnessUnreadManualWake { .. })
                     | Some(frame @ WsOutbound::SystemNetworkResume { .. }) => {
                         frames.push(serde_json::to_value(&frame).expect("frame json"))
                     }
@@ -6658,6 +6679,13 @@ mod tests {
             serde_json::json!({
                 "type": "system.network_resume",
                 "data": resume_data,
+            })
+        );
+        assert_eq!(
+            frames[2],
+            serde_json::json!({
+                "type": "harness_unread_manual_wake",
+                "data": unread_data,
             })
         );
         armed.forwarder.abort();
