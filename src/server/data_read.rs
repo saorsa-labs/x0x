@@ -22,10 +22,10 @@ use crate::dm_inbox::{DmTypedPayload, DmTypedPayloadCompletion};
 use crate::groups::eviction::WaitingCause;
 use crate::identity::{AgentId, MachineId};
 use crate::share_grant::data_read::{
-    DataChangedKind, DataChangedNotice, DataReadEntry, DataReadKey, DataReadOp, DataReadReply,
-    DataReadRequest, DataReadStatus, DataWriteOp, DataWriteRefusal, DataWriteRequest,
-    DATA_READ_REPLY_DM_PREFIX, DATA_READ_REQUEST_DM_PREFIX, DATA_WRITE_REQUEST_DM_PREFIX,
-    MAX_DATA_READ_CONTENT_TYPE_BYTES, MAX_DATA_READ_VALUE_BYTES, MAX_DATA_WRITE_VALUE_BYTES,
+    DataChangedNotice, DataReadEntry, DataReadKey, DataReadOp, DataReadReply, DataReadRequest,
+    DataReadStatus, DataWriteOp, DataWriteRefusal, DataWriteRequest, DATA_READ_REPLY_DM_PREFIX,
+    DATA_READ_REQUEST_DM_PREFIX, DATA_WRITE_REQUEST_DM_PREFIX, MAX_DATA_READ_CONTENT_TYPE_BYTES,
+    MAX_DATA_READ_VALUE_BYTES, MAX_DATA_WRITE_VALUE_BYTES,
 };
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -75,91 +75,16 @@ pub(super) struct DataReadServeLimits {
 /// Local event name emitted on `/events`, `/ws`, scoped `/rider/events`, and webhooks.
 pub(in crate::server) const GRANT_DATA_CHANGED_EVENT: &str = "grant.data_changed";
 
-const MAX_DATA_WATCHED_STORES: usize = 256;
-const MAX_DATA_WATCHERS_PER_STORE: usize = 64;
-const MAX_GRANTS_PER_NOTICE_FANOUT: usize = 2;
-const MAX_RETAINED_DATA_CHANGES: usize = 256;
+/// Internal broadcast event: inbound notices were dropped, so every listener
+/// gets a `resync` for `grant.data_changed`.
+pub(in crate::server) const GRANT_DATA_RESYNC_EVENT: &str = "grant.data_changed.resync";
+
+pub(in crate::server) const MAX_RETAINED_DATA_CHANGES: usize = 256;
 const DATA_CHANGED_INBOUND_PER_WINDOW: u32 = 60;
 const DATA_CHANGED_INBOUND_WINDOW_MS: u64 = 10_000;
 const DATA_CHANGED_INBOUND_SENDERS_CAP: usize = 256;
-
-#[derive(Debug)]
-struct WatchedStoreEntry {
-    group: String,
-    store: String,
-    revision: u64,
-    last_touch: u64,
-    watchers: HashMap<(AgentId, MachineId), u64>,
-}
-
-/// Granted-agent side registry of opted-in active `ShareCap::Data` watchers.
-#[derive(Debug, Default)]
-pub(super) struct DataWatchRegistry {
-    next_touch: u64,
-    stores: HashMap<String, WatchedStoreEntry>,
-}
-
-impl DataWatchRegistry {
-    pub(super) fn register(
-        &mut self,
-        group: &str,
-        store: &str,
-        agent: AgentId,
-        machine: MachineId,
-    ) {
-        let (_, topic) = crate::kv::encrypted::group_store_identity(group, store);
-        self.next_touch = self.next_touch.saturating_add(1);
-        let touch = self.next_touch;
-        if !self.stores.contains_key(&topic) && self.stores.len() >= MAX_DATA_WATCHED_STORES {
-            if let Some(evict_topic) = self
-                .stores
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_touch)
-                .map(|(t, _)| t.clone())
-            {
-                self.stores.remove(&evict_topic);
-            }
-        }
-        let entry = self
-            .stores
-            .entry(topic)
-            .or_insert_with(|| WatchedStoreEntry {
-                group: group.to_string(),
-                store: store.to_string(),
-                revision: 0,
-                last_touch: touch,
-                watchers: HashMap::new(),
-            });
-        entry.last_touch = touch;
-        if !entry.watchers.contains_key(&(agent, machine))
-            && entry.watchers.len() >= MAX_DATA_WATCHERS_PER_STORE
-        {
-            if let Some(evict_peer) = entry
-                .watchers
-                .iter()
-                .min_by_key(|(_, t)| **t)
-                .map(|(peer, _)| *peer)
-            {
-                entry.watchers.remove(&evict_peer);
-            }
-        }
-        entry.watchers.insert((agent, machine), touch);
-    }
-
-    pub(in crate::server) fn is_topic_watched(&self, topic: &str) -> bool {
-        self.stores
-            .get(topic)
-            .is_some_and(|entry| !entry.watchers.is_empty())
-    }
-
-    pub(in crate::server) fn watched_topics(&self) -> Vec<String> {
-        self.stores
-            .iter()
-            .filter(|(_, entry)| !entry.watchers.is_empty())
-            .map(|(topic, _)| topic.clone())
-            .collect()
-    }
-}
+/// Inbound notices checked at once on this daemon.
+const DATA_CHANGED_INBOUND_SLOTS: usize = 16;
 
 /// Verified invalidation event broadcast locally and retained for `?backfill`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -169,6 +94,7 @@ pub(in crate::server) struct GrantDataChangedEvent {
     pub group_id: String,
     pub store_id: String,
     pub revision: u64,
+    /// Local arrival time (Unix ms), strictly increasing per daemon run.
     pub received_at: u64,
 }
 
@@ -191,28 +117,77 @@ impl GrantDataChangedEvent {
     }
 }
 
-pub(in crate::server) fn grant_data_change_key_and_rev(
-    data: &serde_json::Value,
-) -> Option<(GrantDataChangeKey, u64)> {
-    let key = GrantDataChangeKey {
-        grant_id: data.get("grant_id")?.as_str()?.to_string(),
-        agent_id: data.get("agent_id")?.as_str()?.to_string(),
-        group_id: data.get("group_id")?.as_str()?.to_string(),
-        store_id: data.get("store_id")?.as_str()?.to_string(),
-    };
-    let rev = data.get("revision")?.as_u64()?;
-    Some((key, rev))
+/// Delivers each `grant.data_changed` once to one listener whose backfill
+/// overlaps its live tap.
+#[derive(Debug, Default)]
+pub(in crate::server) struct GrantDataReplayGate {
+    replaying: bool,
+    delivered: HashMap<GrantDataChangeKey, u64>,
+}
+
+impl GrantDataReplayGate {
+    /// `replaying`: a backfill is about to run; end it with
+    /// [`Self::finish_replay`].
+    pub(in crate::server) fn new(replaying: bool) -> Self {
+        Self {
+            replaying,
+            delivered: HashMap::new(),
+        }
+    }
+
+    /// Whether to deliver `event`, from either source.
+    pub(in crate::server) fn admit(&mut self, event: &GrantDataChangedEvent) -> bool {
+        let key = event.key();
+        if self
+            .delivered
+            .get(&key)
+            .is_some_and(|stamp| *stamp >= event.received_at)
+        {
+            return false;
+        }
+        if self.replaying {
+            self.delivered.insert(key, event.received_at);
+        } else {
+            self.delivered.remove(&key);
+        }
+        true
+    }
+
+    /// [`Self::admit`] for a broadcast event's JSON.
+    pub(in crate::server) fn admit_live(&mut self, data: &serde_json::Value) -> bool {
+        <GrantDataChangedEvent as serde::Deserialize>::deserialize(data)
+            .is_ok_and(|event| self.admit(&event))
+    }
+
+    pub(in crate::server) fn finish_replay(&mut self) {
+        self.replaying = false;
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RetainedChange {
+    machine: MachineId,
+    event: GrantDataChangedEvent,
 }
 
 /// Grantee-side tracker of verified `grant.data_changed` notices.
 #[derive(Debug, Default)]
 pub(super) struct DataChangedTracker {
-    next_seq: u64,
-    entries: HashMap<GrantDataChangeKey, (u64, GrantDataChangedEvent)>,
+    last_received_at: u64,
+    entries: HashMap<GrantDataChangeKey, RetainedChange>,
     inbound_limits: DataReadServeCounts,
+    in_flight: usize,
+    resync_scheduled: bool,
 }
 
-fn now_ms() -> u64 {
+fn tracker(state: &AppState) -> std::sync::MutexGuard<'_, DataChangedTracker> {
+    state
+        .data_changed_tracker
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub(super) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
@@ -279,12 +254,7 @@ pub(super) fn handle_data_read_typed(
         if let Some(reply) = DataReadReply::decode(&typed.payload) {
             complete_waiter(state, &typed.sender, reply);
         } else if let Some(notice) = DataChangedNotice::decode(&typed.payload) {
-            let task_state = Arc::clone(state);
-            let sender = typed.sender;
-            let machine_id = typed.machine_id;
-            let _ = state.spawn_detached(async move {
-                handle_data_changed_notice(&task_state, sender, machine_id, notice).await;
-            });
+            receive_data_changed_notice(state, typed.sender, typed.machine_id, notice);
         }
     }
 }
@@ -332,24 +302,25 @@ pub(super) async fn serve_data_read(
     if !admit_sender(state, &typed.sender, !access.data.is_empty(), now_ms()) {
         return None;
     }
-    let watch_registered = if !access.allows_data_read(&request.group, &request.store) {
-        None
-    } else if request.watch == Some(true) {
-        register_data_watcher(
+    let allowed = access.allows_data_read(&request.group, &request.store);
+    // Before the read: a change that lands between the two is then notified.
+    let watch_registered = if allowed {
+        super::data_watch::apply_watch_request(
             state,
             &request.group,
             &request.store,
             typed.sender,
             typed.machine_id,
-        );
-        Some(true)
+            request.watch,
+        )
+        .await
     } else {
         None
     };
-    let reply = if !access.allows_data_read(&request.group, &request.store) {
-        DataReadReply::status(&request.request_id, DataReadStatus::Forbidden).encode()
-    } else {
+    let reply = if allowed {
         read_local_store(state, &request, watch_registered).await
+    } else {
+        DataReadReply::status(&request.request_id, DataReadStatus::Forbidden).encode()
     };
     let reply = reply.or_else(|| {
         DataReadReply {
@@ -395,6 +366,8 @@ async fn read_local_store(
             Ok(Some(entry)) if entry.value.len() > MAX_DATA_READ_VALUE_BYTES => {
                 with_watch(DataReadStatus::TooLarge).encode()
             }
+            // Within the bounds above the reply always fits (const-checked
+            // in `share_grant::data_read`); `None` would answer unavailable.
             Ok(Some(entry)) => DataReadReply {
                 entry: Some(DataReadEntry {
                     key: entry.key.clone(),
@@ -432,21 +405,21 @@ pub(super) async fn serve_data_write(
     if !admit_sender(state, &typed.sender, !access.data.is_empty(), now_ms()) {
         return None;
     }
-    let watch_registered = if access.allows_data_write(&request.group, &request.store)
-        && request.watch == Some(true)
-    {
-        register_data_watcher(
+    let allowed = access.allows_data_write(&request.group, &request.store);
+    let watch_registered = if allowed {
+        super::data_watch::apply_watch_request(
             state,
             &request.group,
             &request.store,
             typed.sender,
             typed.machine_id,
-        );
-        Some(true)
+            request.watch,
+        )
+        .await
     } else {
         None
     };
-    let mut reply = if access.allows_data_write(&request.group, &request.store) {
+    let mut reply = if allowed {
         write_local_store(state, &request).await
     } else {
         DataReadReply::status(&request.request_id, DataReadStatus::Forbidden)
@@ -539,13 +512,29 @@ fn send_payload(state: &AppState, to: AgentId, payload: Vec<u8>) {
     test_seam::record(state, to, payload.clone());
     let agent = Arc::clone(&state.agent);
     state.spawn_detached(async move {
-        let mut config = crate::server::routes::named_groups::named_group_direct_delivery_config();
-        config.require_gossip = true;
-        config.max_retries = 0;
-        if let Err(error) = agent.send_direct_with_config(&to, payload, config).await {
-            tracing::debug!(%error, "#1094: data-read DM was not delivered (best effort)");
-        }
+        send_once(&agent, to, payload).await;
     });
+}
+
+/// Send one data-read DM, one attempt. Returns whether the recipient
+/// acknowledged it.
+pub(super) async fn send_frame(state: &AppState, to: AgentId, payload: Vec<u8>) -> bool {
+    #[cfg(test)]
+    test_seam::record(state, to, payload.clone());
+    send_once(&state.agent, to, payload).await
+}
+
+async fn send_once(agent: &crate::Agent, to: AgentId, payload: Vec<u8>) -> bool {
+    let mut config = crate::server::routes::named_groups::named_group_direct_delivery_config();
+    config.require_gossip = true;
+    config.max_retries = 0;
+    match agent.send_direct_with_config(&to, payload, config).await {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::debug!(%error, "#1094: data-read DM was not delivered");
+            false
+        }
+    }
 }
 
 /// Grantee side: hand a reply to the waiter for its request id, when the
@@ -565,160 +554,16 @@ pub(super) fn complete_waiter(state: &AppState, from: &AgentId, reply: DataReadR
     }
 }
 
-fn register_data_watcher(
-    state: &AppState,
-    group: &str,
-    store: &str,
-    agent: AgentId,
-    machine: MachineId,
-) {
-    state
-        .data_watch_registry
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .register(group, store, agent, machine);
-}
-
-/// Granted-agent side: push one coalesced `DataChangedNotice` to each active,
-/// non-revoked opted-in grantee watching `topic`, pruning expired/revoked
-/// watchers immediately. Returns `true` when any watcher evaluation returned
-/// `Busy` so the coalescer can retry after `min_interval` without pruning.
-pub(in crate::server) async fn flush_watched_store_invalidation(
-    state: &AppState,
-    topic: &str,
-) -> bool {
-    let snapshot = {
-        let registry = state
-            .data_watch_registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        registry.stores.get(topic).map(|entry| {
-            (
-                entry.group.clone(),
-                entry.store.clone(),
-                entry.watchers.keys().copied().collect::<Vec<_>>(),
-            )
-        })
-    };
-    let Some((group, store, watchers)) = snapshot else {
-        return false;
-    };
-    if watchers.is_empty() {
-        return false;
-    }
-
-    let key = (group.clone(), store.clone());
-    let mut stale = Vec::new();
-    let mut any_busy = false;
-    let mut active_by_agent: HashMap<AgentId, std::collections::BTreeSet<[u8; 32]>> =
-        HashMap::new();
-    for (grantee_agent, grantee_machine) in watchers {
-        match state
-            .agent
-            .share_grant_access_nonblocking(&grantee_agent, &grantee_machine)
-            .await
-        {
-            crate::owner_trust::NonblockingEval::Busy => {
-                any_busy = true;
-            }
-            crate::owner_trust::NonblockingEval::Done(eval) => {
-                match eval.data_grant_ids.get(&key) {
-                    Some(ids) if !ids.is_empty() => {
-                        let slot = active_by_agent.entry(grantee_agent).or_default();
-                        for id in ids {
-                            if slot.len() >= MAX_GRANTS_PER_NOTICE_FANOUT {
-                                break;
-                            }
-                            slot.insert(*id);
-                        }
-                    }
-                    _ => stale.push((grantee_agent, grantee_machine)),
-                }
-            }
-        }
-    }
-
-    let revision = {
-        let mut registry = state
-            .data_watch_registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(entry) = registry.stores.get_mut(topic) else {
-            return false;
-        };
-        for peer in stale {
-            entry.watchers.remove(&peer);
-        }
-        if entry.watchers.is_empty() {
-            registry.stores.remove(topic);
-            return false;
-        }
-        if active_by_agent.is_empty() {
-            return any_busy;
-        }
-        entry.revision = entry.revision.saturating_add(1);
-        entry.revision
-    };
-
-    for (grantee_agent, grant_ids) in active_by_agent {
-        for grant_id in grant_ids {
-            let notice = DataChangedNotice {
-                kind: DataChangedKind::DataChanged,
-                grant_id: hex::encode(grant_id),
-                group_id: group.clone(),
-                store_id: store.clone(),
-                revision,
-            };
-            if let Some(payload) = notice.encode() {
-                send_payload(state, grantee_agent, payload);
-            }
-        }
-    }
-    any_busy
-}
-
-fn admit_inbound_notice(state: &AppState, sender: &AgentId, now: u64) -> bool {
-    let mut tracker = state
-        .data_changed_tracker
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    tracker
-        .inbound_limits
-        .retain(|_, (start, _)| now.saturating_sub(*start) < DATA_CHANGED_INBOUND_WINDOW_MS);
-    if !tracker.inbound_limits.contains_key(sender)
-        && tracker.inbound_limits.len() >= DATA_CHANGED_INBOUND_SENDERS_CAP
-    {
-        return false;
-    }
-    let (_, count) = tracker.inbound_limits.entry(*sender).or_insert((now, 0));
-    if *count >= DATA_CHANGED_INBOUND_PER_WINDOW {
-        return false;
-    }
-    *count += 1;
-    true
-}
-
-async fn received_grant_allows_notice(
+/// The received grant that lets `sender` announce changes to `(group_id,
+/// store_id)`, before the time, trust and revocation checks.
+fn received_data_grant(
     state: &AppState,
     grant_id: &[u8; 32],
     sender: &AgentId,
-    machine_id: Option<&MachineId>,
     group_id: &str,
     store_id: &str,
-) -> bool {
-    let Some(store) = state.agent.share_grant_store() else {
-        return false;
-    };
-    let Some(grant) = store.received_grant(grant_id) else {
-        return false;
-    };
-    let now_unix = state.agent.owner_trust().now_unix_secs();
-    if now_unix == 0 || !grant.is_active_at(now_unix) {
-        return false;
-    }
-    if !grant.agents.contains(sender) {
-        return false;
-    }
+) -> Option<crate::share_grant::ShareGrant> {
+    let grant = state.agent.share_grant_store()?.received_grant(grant_id)?;
     let covers_store = grant.caps.iter().any(|cap| {
         matches!(
             cap,
@@ -726,118 +571,215 @@ async fn received_grant_allows_notice(
                 if group == group_id && store == store_id
         )
     });
-    if !covers_store {
-        return false;
+    (covers_store && grant.agents.contains(sender)).then_some(grant)
+}
+
+/// Holds one of the [`DATA_CHANGED_INBOUND_SLOTS`].
+struct InboundNoticeSlot(Arc<AppState>);
+
+impl Drop for InboundNoticeSlot {
+    fn drop(&mut self) {
+        let mut tracker = tracker(&self.0);
+        tracker.in_flight = tracker.in_flight.saturating_sub(1);
+    }
+}
+
+fn admit_inbound_notice(
+    state: &Arc<AppState>,
+    sender: &AgentId,
+    now: u64,
+) -> Option<InboundNoticeSlot> {
+    let mut tracker = tracker(state);
+    tracker
+        .inbound_limits
+        .retain(|_, (start, _)| now.saturating_sub(*start) < DATA_CHANGED_INBOUND_WINDOW_MS);
+    if tracker.in_flight >= DATA_CHANGED_INBOUND_SLOTS
+        || (!tracker.inbound_limits.contains_key(sender)
+            && tracker.inbound_limits.len() >= DATA_CHANGED_INBOUND_SENDERS_CAP)
+    {
+        return None;
+    }
+    let (_, count) = tracker.inbound_limits.entry(*sender).or_insert((now, 0));
+    if *count >= DATA_CHANGED_INBOUND_PER_WINDOW {
+        return None;
+    }
+    *count += 1;
+    tracker.in_flight += 1;
+    Some(InboundNoticeSlot(Arc::clone(state)))
+}
+
+/// Grantee side: take one notice from the wire. Only a sender named by a
+/// received grant for the store can use a slot or the rate limit, so a
+/// stranger cannot suppress a grantor's notices. A grantor's notice that is
+/// dropped here becomes a `resync`.
+fn receive_data_changed_notice(
+    state: &Arc<AppState>,
+    sender: AgentId,
+    machine: MachineId,
+    notice: DataChangedNotice,
+) {
+    let granted = notice.grant_id_bytes().is_some_and(|id| {
+        received_data_grant(state, &id, &sender, &notice.group_id, &notice.store_id).is_some()
+    });
+    if !granted {
+        return;
+    }
+    let Some(slot) = admit_inbound_notice(state, &sender, now_ms()) else {
+        schedule_data_changed_resync(state);
+        return;
+    };
+    let task_state = Arc::clone(state);
+    state.spawn_detached(async move {
+        let _slot = slot;
+        handle_data_changed_notice(&task_state, sender, machine, notice).await;
+    });
+}
+
+/// Tell every listener to re-read its granted stores, once, at the end of
+/// the current window, so the one `resync` covers every drop before it.
+fn schedule_data_changed_resync(state: &Arc<AppState>) {
+    if std::mem::replace(&mut tracker(state).resync_scheduled, true) {
+        return;
+    }
+    let task_state = Arc::clone(state);
+    let admitted = state.spawn_detached(async move {
+        tokio::select! {
+            biased;
+            () = task_state.shutdown_started.cancelled() => return,
+            () = tokio::time::sleep(Duration::from_millis(DATA_CHANGED_INBOUND_WINDOW_MS)) => {}
+        }
+        tracker(&task_state).resync_scheduled = false;
+        let _ = task_state.broadcast_tx.send(super::sse::SseEvent {
+            event_type: GRANT_DATA_RESYNC_EVENT.to_string(),
+            data: serde_json::json!({}),
+        });
+    });
+    if !admitted {
+        tracker(state).resync_scheduled = false;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoticeStanding {
+    Allowed,
+    /// Cannot be decided now (no clock, or a revocation resync is pending).
+    Held,
+    Denied,
+}
+
+async fn notice_standing(
+    state: &AppState,
+    grant_id: &[u8; 32],
+    sender: &AgentId,
+    machine: &MachineId,
+    group_id: &str,
+    store_id: &str,
+) -> NoticeStanding {
+    let Some(grant) = received_data_grant(state, grant_id, sender, group_id, store_id) else {
+        return NoticeStanding::Denied;
+    };
+    let now_unix = state.agent.owner_trust().now_unix_secs();
+    if now_unix == 0 {
+        return NoticeStanding::Held;
+    }
+    if !grant.is_active_at(now_unix) {
+        return NoticeStanding::Denied;
     }
     {
         let contacts = state.contacts.read().await;
-        if let Some(machine) = machine_id {
-            let decision = crate::trust::TrustEvaluator::new(&contacts).evaluate(
-                &crate::trust::TrustContext {
-                    agent_id: sender,
-                    machine_id: machine,
-                },
-            );
-            if matches!(
+        let decision =
+            crate::trust::TrustEvaluator::new(&contacts).evaluate(&crate::trust::TrustContext {
+                agent_id: sender,
+                machine_id: machine,
+            });
+        if contacts.is_revoked(sender)
+            || matches!(
                 decision,
                 crate::trust::TrustDecision::RejectBlocked
                     | crate::trust::TrustDecision::RejectMachineMismatch
-            ) {
-                return false;
-            }
-        } else if contacts
-            .get(sender)
-            .is_some_and(|c| c.trust_level == crate::contacts::TrustLevel::Blocked)
+            )
         {
-            return false;
+            return NoticeStanding::Denied;
         }
     }
-    let revoked_arc = state.agent.revocation_set();
-    let revoked = revoked_arc.read().await;
-    if revoked.revocation_resync_required()
-        || revoked.is_share_grant_revoked(&grant.grant_id, &grant.owner)
+    let revocations = state.agent.revocation_set();
+    let revoked = revocations.read().await;
+    if revoked.revocation_resync_required() {
+        return NoticeStanding::Held;
+    }
+    if revoked.is_share_grant_revoked(&grant.grant_id, &grant.owner)
         || revoked.is_agent_revoked(sender)
+        || revoked.is_machine_revoked(machine)
+        || revoked.is_binding_revoked(sender, machine)
     {
-        return false;
+        return NoticeStanding::Denied;
     }
-    if let Some(machine) = machine_id {
-        if revoked.is_machine_revoked(machine) || revoked.is_binding_revoked(sender, machine) {
-            return false;
-        }
-    }
-    true
+    NoticeStanding::Allowed
 }
 
 /// Grantee side: verify that `notice` was sent by an active, non-revoked
 /// grantor bound to `notice.grant_id` covering `(group_id, store_id)`, retain
 /// the latest revision for `?backfill`, and emit `grant.data_changed`.
-pub(super) async fn handle_data_changed_notice(
-    state: &AppState,
+async fn handle_data_changed_notice(
+    state: &Arc<AppState>,
     sender: AgentId,
-    machine_id: MachineId,
+    machine: MachineId,
     notice: DataChangedNotice,
 ) {
-    let Some(grant_id_bytes) = notice.grant_id_bytes() else {
+    let Some(grant_id) = notice.grant_id_bytes() else {
         return;
     };
-    let received_at = now_ms();
-    if !admit_inbound_notice(state, &sender, received_at) {
-        return;
-    }
-    if !received_grant_allows_notice(
+    match notice_standing(
         state,
-        &grant_id_bytes,
+        &grant_id,
         &sender,
-        Some(&machine_id),
+        &machine,
         &notice.group_id,
         &notice.store_id,
     )
     .await
     {
-        return;
+        NoticeStanding::Allowed => {}
+        NoticeStanding::Held => {
+            schedule_data_changed_resync(state);
+            return;
+        }
+        NoticeStanding::Denied => return,
     }
-    let event = GrantDataChangedEvent {
+    let mut event = GrantDataChangedEvent {
         grant_id: notice.grant_id,
         agent_id: hex::encode(sender.as_bytes()),
         group_id: notice.group_id,
         store_id: notice.store_id,
         revision: notice.revision,
-        received_at,
+        received_at: 0,
     };
-    let accepted = {
-        let mut tracker = state
-            .data_changed_tracker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = event.key();
-        if tracker
-            .entries
-            .get(&key)
-            .is_some_and(|(_, prev)| prev.revision >= event.revision)
-        {
-            false
-        } else {
-            if !tracker.entries.contains_key(&key)
-                && tracker.entries.len() >= MAX_RETAINED_DATA_CHANGES
-            {
-                if let Some(evict_key) = tracker
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, (seq, _))| *seq)
-                    .map(|(k, _)| k.clone())
-                {
-                    tracker.entries.remove(&evict_key);
-                }
-            }
-            tracker.next_seq = tracker.next_seq.saturating_add(1);
-            let seq = tracker.next_seq;
-            tracker.entries.insert(key, (seq, event.clone()));
-            true
-        }
-    };
-    if !accepted {
+    let key = event.key();
+    let mut tracker = tracker(state);
+    let known = tracker.entries.get(&key);
+    if known.is_some_and(|prev| prev.event.revision >= event.revision) {
         return;
     }
+    if known.is_none() && tracker.entries.len() >= MAX_RETAINED_DATA_CHANGES {
+        let oldest = tracker
+            .entries
+            .iter()
+            .min_by_key(|(_, retained)| retained.event.received_at)
+            .map(|(key, _)| key.clone());
+        if let Some(oldest) = oldest {
+            tracker.entries.remove(&oldest);
+        }
+    }
+    tracker.last_received_at = tracker.last_received_at.saturating_add(1).max(now_ms());
+    event.received_at = tracker.last_received_at;
+    tracker.entries.insert(
+        key,
+        RetainedChange {
+            machine,
+            event: event.clone(),
+        },
+    );
+    // Sent under the lock so listeners see `received_at` in order.
     let _ = state.broadcast_tx.send(super::sse::SseEvent {
         event_type: GRANT_DATA_CHANGED_EVENT.to_string(),
         data: serde_json::to_value(&event).unwrap_or_default(),
@@ -847,53 +789,48 @@ pub(super) async fn handle_data_changed_notice(
 /// Snapshot up to `limit` active, non-revoked retained `grant.data_changed`
 /// events in oldest-to-newest arrival order for `?backfill` consumers.
 pub(in crate::server) async fn active_grant_data_changes_for_backfill(
-    state: &AppState,
+    state: &Arc<AppState>,
     limit: usize,
 ) -> Vec<GrantDataChangedEvent> {
     if limit == 0 {
         return Vec::new();
     }
-    let mut snapshot: Vec<(u64, GrantDataChangeKey, GrantDataChangedEvent)> = {
-        let tracker = state
-            .data_changed_tracker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        tracker
-            .entries
-            .iter()
-            .map(|(k, (seq, ev))| (*seq, k.clone(), ev.clone()))
-            .collect()
-    };
-    snapshot.sort_by_key(|(seq, _, _)| *seq);
+    let mut snapshot: Vec<RetainedChange> = tracker(state).entries.values().cloned().collect();
+    snapshot.sort_by_key(|retained| retained.event.received_at);
 
-    let mut stale_keys = Vec::new();
+    let mut denied = Vec::new();
+    let mut held = false;
     let mut active = Vec::new();
-    for (_, key, ev) in snapshot {
+    for RetainedChange { machine, event } in snapshot {
         let mut grant_id = [0u8; 32];
-        let Ok(sender) = parse_agent_id_hex(&ev.agent_id) else {
-            stale_keys.push(key);
-            continue;
+        let standing = match parse_agent_id_hex(&event.agent_id) {
+            Ok(sender) if hex::decode_to_slice(&event.grant_id, &mut grant_id).is_ok() => {
+                notice_standing(
+                    state,
+                    &grant_id,
+                    &sender,
+                    &machine,
+                    &event.group_id,
+                    &event.store_id,
+                )
+                .await
+            }
+            _ => NoticeStanding::Denied,
         };
-        if hex::decode_to_slice(&ev.grant_id, &mut grant_id).is_err() {
-            stale_keys.push(key);
-            continue;
-        };
-        if received_grant_allows_notice(state, &grant_id, &sender, None, &ev.group_id, &ev.store_id)
-            .await
-        {
-            active.push(ev);
-        } else {
-            stale_keys.push(key);
+        match standing {
+            NoticeStanding::Allowed => active.push(event),
+            NoticeStanding::Held => held = true,
+            NoticeStanding::Denied => denied.push(event.key()),
         }
     }
-    if !stale_keys.is_empty() {
-        let mut tracker = state
-            .data_changed_tracker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for key in stale_keys {
+    if !denied.is_empty() {
+        let mut tracker = tracker(state);
+        for key in denied {
             tracker.entries.remove(&key);
         }
+    }
+    if held {
+        schedule_data_changed_resync(state);
     }
     if active.len() > limit {
         active.drain(0..(active.len() - limit));
@@ -1081,7 +1018,14 @@ async fn call_granted_agent(
     let _guard = WaiterGuard { state, request_id };
     send_payload(state, agent, payload);
     match tokio::time::timeout(DATA_READ_REPLY_TIMEOUT, rx).await {
-        Ok(Ok(reply)) => reply_response(reply),
+        Ok(Ok(reply)) => {
+            let watch_registered = reply.watch_registered;
+            let (code, Json(mut body)) = reply_response(reply);
+            if let Some(registered) = watch_registered {
+                body["watch_registered"] = serde_json::json!(registered);
+            }
+            (code, Json(body))
+        }
         _ => api_error(
             StatusCode::GATEWAY_TIMEOUT,
             "no reply from the granted agent",
@@ -1196,6 +1140,29 @@ pub(super) mod test_seam {
                 Arc::clone(&gate),
             ));
         gate
+    }
+
+    static BUSY: Mutex<Vec<(String, AgentId)>> = Mutex::new(Vec::new());
+
+    /// Make the grant evaluation of `grantee` on `state` answer `Busy`, or
+    /// stop doing so.
+    pub(in crate::server) fn set_busy(state: &AppState, grantee: AgentId, busy: bool) {
+        let me = hex::encode(state.agent.agent_id().as_bytes());
+        let mut all = BUSY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        all.retain(|(agent, to)| *agent != me || *to != grantee);
+        if busy {
+            all.push((me, grantee));
+        }
+    }
+
+    pub(in crate::server) fn is_busy(state: &AppState, grantee: &AgentId) -> bool {
+        let me = hex::encode(state.agent.agent_id().as_bytes());
+        BUSY.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|(agent, to)| *agent == me && to == grantee)
     }
 
     /// Wait while a hold on `state` is open.

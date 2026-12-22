@@ -89,62 +89,91 @@ pub(super) fn spawn(state: Arc<AppState>) -> [tokio::task::JoinHandle<()>; 3] {
     ]
 }
 
-fn mark_watched_topic_dirty(
-    state: &AppState,
-    topic: String,
-    now: tokio::time::Instant,
-    coalesce_window: Duration,
-    min_interval: Duration,
-    dirty: &mut HashMap<String, tokio::time::Instant>,
-    last_sent: &HashMap<String, tokio::time::Instant>,
-) {
-    if dirty.contains_key(&topic) {
-        return;
-    }
-    let watched = state
-        .data_watch_registry
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_topic_watched(&topic);
-    if !watched {
-        return;
-    }
-    let earliest = now + coalesce_window;
-    let ready_at = last_sent
-        .get(&topic)
-        .map_or(earliest, |prev| (*prev + min_interval).max(earliest));
-    dirty.insert(topic, ready_at);
+/// A watched store with notices to send.
+#[derive(Debug, Clone, Copy)]
+struct Due {
+    at: tokio::time::Instant,
+    /// The store changed. Otherwise only owed notices are sent again.
+    changed: bool,
 }
 
-fn mark_all_watched_topics_dirty(
-    state: &AppState,
-    now: tokio::time::Instant,
+/// The per-store schedule of `ShareCap::Data` invalidation pushes.
+struct InvalidationSchedule {
     coalesce_window: Duration,
     min_interval: Duration,
-    dirty: &mut HashMap<String, tokio::time::Instant>,
-    last_sent: &HashMap<String, tokio::time::Instant>,
-) {
-    let watched = state
+    due: HashMap<String, Due>,
+    last_sent: HashMap<String, tokio::time::Instant>,
+}
+
+impl InvalidationSchedule {
+    fn mark(&mut self, state: &AppState, topic: String, changed: bool) {
+        if let Some(due) = self.due.get_mut(&topic) {
+            due.changed |= changed;
+            return;
+        }
+        if !watch_registry(state).is_topic_watched(&topic) {
+            return;
+        }
+        let earliest = tokio::time::Instant::now() + self.coalesce_window;
+        let at = self
+            .last_sent
+            .get(&topic)
+            .map_or(earliest, |prev| (*prev + self.min_interval).max(earliest));
+        self.due.insert(topic, Due { at, changed });
+    }
+
+    fn mark_all(&mut self, state: &AppState) {
+        let watched = watch_registry(state).watched_topics();
+        for topic in watched {
+            self.mark(state, topic, true);
+        }
+    }
+
+    fn next_deadline(&self) -> Option<tokio::time::Instant> {
+        self.due.values().map(|due| due.at).min()
+    }
+
+    /// Send for every store due by `until` (`None`: every store).
+    async fn flush(&mut self, state: &Arc<AppState>, until: Option<tokio::time::Instant>) {
+        let mut ready: Vec<(String, bool)> = self
+            .due
+            .iter()
+            .filter(|(_, due)| until.is_none_or(|until| due.at <= until))
+            .map(|(topic, due)| (topic.clone(), due.changed))
+            .collect();
+        ready.sort();
+        let now = tokio::time::Instant::now();
+        let keep = self.min_interval.saturating_mul(4);
+        self.last_sent
+            .retain(|_, at| now.saturating_duration_since(*at) < keep);
+        for (topic, changed) in ready {
+            self.due.remove(&topic);
+            self.last_sent.insert(topic.clone(), now);
+            let busy = if changed {
+                super::data_watch::flush_store_change(state, &topic).await
+            } else {
+                super::data_watch::deliver_queued(state, &topic).await
+            };
+            if busy {
+                self.mark(state, topic, false);
+            }
+        }
+    }
+}
+
+fn watch_registry(
+    state: &AppState,
+) -> std::sync::MutexGuard<'_, super::data_watch::DataWatchRegistry> {
+    state
         .data_watch_registry
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .watched_topics();
-    for topic in watched {
-        mark_watched_topic_dirty(
-            state,
-            topic,
-            now,
-            coalesce_window,
-            min_interval,
-            dirty,
-            last_sent,
-        );
-    }
 }
 
 /// Event-driven coalescer for `ShareCap::Data` invalidation pushes: merges
-/// store mutation bursts within `coalesce_window` and caps outbound pushes
-/// per store to at most one per `min_interval`.
+/// store mutation bursts within `coalesce_window`, caps outbound pushes per
+/// store to at most one per `min_interval`, and sends owed notices again when
+/// their grantee is seen.
 pub(in crate::server) async fn forward_grant_data_invalidations(
     state: Arc<AppState>,
     mut rx: broadcast::Receiver<KvStoreChanged>,
@@ -152,109 +181,45 @@ pub(in crate::server) async fn forward_grant_data_invalidations(
     min_interval: Duration,
     shutdown: tokio_util::sync::CancellationToken,
 ) {
-    let mut dirty: HashMap<String, tokio::time::Instant> = HashMap::new();
-    let mut last_sent: HashMap<String, tokio::time::Instant> = HashMap::new();
+    let mut schedule = InvalidationSchedule {
+        coalesce_window,
+        min_interval,
+        due: HashMap::new(),
+        last_sent: HashMap::new(),
+    };
+    let mut grantees = super::data_watch::GranteeSignals::subscribe(&state).await;
+    // Changes merged while this daemon was down or starting were not seen.
+    let restored = watch_registry(&state).take_restored();
+    if restored {
+        schedule.mark_all(&state);
+    }
 
     loop {
-        if dirty.is_empty() {
-            let received = tokio::select! {
-                biased;
-                () = shutdown.cancelled() => return,
-                res = rx.recv() => res,
-            };
-            let now = tokio::time::Instant::now();
-            match received {
-                Ok(change) => {
-                    mark_watched_topic_dirty(
-                        &state,
-                        change.topic,
-                        now,
-                        coalesce_window,
-                        min_interval,
-                        &mut dirty,
-                        &last_sent,
-                    );
-                }
-                Err(RecvError::Lagged(_)) => {
-                    mark_all_watched_topics_dirty(
-                        &state,
-                        now,
-                        coalesce_window,
-                        min_interval,
-                        &mut dirty,
-                        &last_sent,
-                    );
-                }
-                Err(RecvError::Closed) => return,
+        let deadline = schedule.next_deadline();
+        let flush_due = async {
+            match deadline {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
             }
-            continue;
-        }
-
-        let Some(&next_deadline) = dirty.values().min() else {
-            continue;
         };
-        let outcome = tokio::select! {
+        tokio::select! {
             biased;
             () = shutdown.cancelled() => return,
-            res = tokio::time::timeout_at(next_deadline, rx.recv()) => res,
-        };
-        match outcome {
-            Ok(Ok(change)) => {
+            () = flush_due => {
                 let now = tokio::time::Instant::now();
-                mark_watched_topic_dirty(
-                    &state,
-                    change.topic,
-                    now,
-                    coalesce_window,
-                    min_interval,
-                    &mut dirty,
-                    &last_sent,
-                );
+                schedule.flush(&state, Some(now)).await;
             }
-            Ok(Err(RecvError::Lagged(_))) => {
-                let now = tokio::time::Instant::now();
-                mark_all_watched_topics_dirty(
-                    &state,
-                    now,
-                    coalesce_window,
-                    min_interval,
-                    &mut dirty,
-                    &last_sent,
-                );
-            }
-            Ok(Err(RecvError::Closed)) => {
-                let mut topics: Vec<String> = dirty.into_keys().collect();
-                topics.sort();
-                for topic in topics {
-                    let _ =
-                        super::data_read::flush_watched_store_invalidation(&state, &topic).await;
+            received = rx.recv() => match received {
+                Ok(change) => schedule.mark(&state, change.topic, true),
+                Err(RecvError::Lagged(_)) => schedule.mark_all(&state),
+                Err(RecvError::Closed) => {
+                    schedule.flush(&state, None).await;
+                    return;
                 }
-                return;
-            }
-            Err(_elapsed) => {
-                let now = tokio::time::Instant::now();
-                let mut ready: Vec<String> = dirty
-                    .iter()
-                    .filter(|(_, deadline)| **deadline <= now)
-                    .map(|(topic, _)| topic.clone())
-                    .collect();
-                ready.sort();
-                let prune_horizon = min_interval.saturating_mul(4);
-                last_sent.retain(|_, ts| now.saturating_duration_since(*ts) < prune_horizon);
-                for topic in ready {
-                    dirty.remove(&topic);
-                    last_sent.insert(topic.clone(), now);
-                    if super::data_read::flush_watched_store_invalidation(&state, &topic).await {
-                        mark_watched_topic_dirty(
-                            &state,
-                            topic,
-                            now,
-                            coalesce_window,
-                            min_interval,
-                            &mut dirty,
-                            &last_sent,
-                        );
-                    }
+            },
+            seen = grantees.next() => {
+                for topic in super::data_watch::requeue_parked(&state, seen) {
+                    schedule.mark(&state, topic, false);
                 }
             }
         }

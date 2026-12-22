@@ -1953,9 +1953,11 @@ impl WebhookService {
             let gd_state = Arc::clone(&state);
             let gd_dedupe = Arc::clone(&dedupe);
             let gd_cancel = self.cancel.clone();
+            let gd_rx = state.broadcast_tx.subscribe();
             tasks.spawn(async move {
                 run_grant_data_changed_source(
                     gd_state,
+                    gd_rx,
                     grant_data_subscribers,
                     gd_dedupe,
                     gd_cancel,
@@ -2505,18 +2507,55 @@ async fn emit_grant_data_changed_webhook(
     }
 }
 
+/// Tell every subscriber that `grant.data_changed` events were lost and its
+/// granted stores must be read again.
+fn emit_grant_data_resync_webhook(state: &AppState, subscribers: &[TargetSubscriber]) {
+    let now = crate::dm::now_unix_ms();
+    let dedupe_key = format!(
+        "grant_data_resync:{now}:{}",
+        hex::encode(rand::random::<[u8; 8]>())
+    );
+    for sub in subscribers {
+        let queued = QueuedWebhookItem {
+            dedupe_key: dedupe_key.clone(),
+            lane: Lane::Fast,
+            enqueued_at_ms: now,
+            item: WebhookPayloadItem {
+                kind: crate::server::sse::RESYNC_EVENT.to_string(),
+                from: hex::encode(state.agent.agent_id().as_bytes()),
+                from_name: None,
+                group_id: None,
+                topic: Some(crate::server::data_read::GRANT_DATA_CHANGED_EVENT.to_string()),
+                ts: now,
+                text: None,
+                msg_id: None,
+                request_id: None,
+                grant_id: None,
+                store_id: None,
+                revision: None,
+                flags: Vec::new(),
+            },
+        };
+        try_enqueue_to_target(&sub.stats, &sub.tx, queued);
+    }
+}
+
 async fn run_grant_data_changed_source(
     state: Arc<AppState>,
+    mut rx: tokio::sync::broadcast::Receiver<crate::server::sse::SseEvent>,
     subscribers: Vec<TargetSubscriber>,
     dedupe: Arc<StdMutex<WebhookDedupeStore>>,
     cancel: CancellationToken,
 ) {
-    let mut rx = state.broadcast_tx.subscribe();
-    let mut shutdown_rx = state.shutdown_notify.subscribe();
+    use crate::server::data_read::{
+        active_grant_data_changes_for_backfill, GrantDataChangedEvent, GRANT_DATA_CHANGED_EVENT,
+        GRANT_DATA_RESYNC_EVENT, MAX_RETAINED_DATA_CHANGES,
+    };
 
+    let mut shutdown_rx = state.shutdown_notify.subscribe();
     if subscribers.iter().any(|s| s.backfill_since_ms.is_some()) {
         let retained =
-            crate::server::data_read::active_grant_data_changes_for_backfill(&state, 256).await;
+            active_grant_data_changes_for_backfill(&state, MAX_RETAINED_DATA_CHANGES).await;
         for ev in retained {
             if cancel.is_cancelled() || state.shutdown_started.is_cancelled() {
                 return;
@@ -2533,20 +2572,22 @@ async fn run_grant_data_changed_source(
             _ = shutdown_rx.changed() => break,
             res = rx.recv() => {
                 match res {
-                    Ok(sse_ev) => {
-                        if sse_ev.event_type != crate::server::data_read::GRANT_DATA_CHANGED_EVENT {
-                            continue;
-                        }
-                        let Ok(ev) = serde_json::from_value::<
-                            crate::server::data_read::GrantDataChangedEvent,
-                        >(sse_ev.data) else {
+                    Ok(sse_ev) if sse_ev.event_type == GRANT_DATA_RESYNC_EVENT => {
+                        emit_grant_data_resync_webhook(&state, &subscribers);
+                    }
+                    Ok(sse_ev) if sse_ev.event_type == GRANT_DATA_CHANGED_EVENT => {
+                        let Ok(ev) =
+                            serde_json::from_value::<GrantDataChangedEvent>(sse_ev.data)
+                        else {
                             continue;
                         };
                         emit_grant_data_changed_webhook(&state, &ev, false, &subscribers, &dedupe)
                             .await;
                     }
+                    Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                         tracing::warn!(skipped, "webhook grant.data_changed source lagged");
+                        emit_grant_data_resync_webhook(&state, &subscribers);
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
@@ -3128,4 +3169,57 @@ fn unix_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+mod grant_data_tests {
+    use super::*;
+
+    /// WHY (item 3.9b): a source that lost `grant.data_changed` events must tell
+    /// the sink to re-read, or the sink stays stale until the next change.
+    #[tokio::test]
+    async fn webhook_grant_data_source_sends_resync_when_it_lags() {
+        let (state, dir) = crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+            .await
+            .expect("state");
+        let config = ValidatedWebhook::validate(&WebhookConfig {
+            name: "grants".to_string(),
+            url: "https://example.com/hook".to_string(),
+            events: vec!["grant.data_changed".to_string()],
+            ..WebhookConfig::default()
+        })
+        .expect("valid config");
+        let (item_tx, mut item_rx) = mpsc::channel(8);
+        let subscriber = TargetSubscriber {
+            stats: Arc::new(WebhookStats::from_validated(&config)),
+            config: Arc::new(config),
+            tx: item_tx,
+            backfill_since_ms: None,
+        };
+        let dedupe = Arc::new(StdMutex::new(
+            WebhookDedupeStore::open(&dir.path().join("dedupe.db")).expect("dedupe"),
+        ));
+        let (events_tx, events_rx) = tokio::sync::broadcast::channel(1);
+        for _ in 0..3 {
+            events_tx
+                .send(crate::server::sse::SseEvent {
+                    event_type: "message".to_string(),
+                    data: serde_json::json!({}),
+                })
+                .expect("send");
+        }
+        drop(events_tx);
+        run_grant_data_changed_source(
+            state,
+            events_rx,
+            vec![subscriber],
+            dedupe,
+            CancellationToken::new(),
+        )
+        .await;
+        let queued = item_rx.recv().await.expect("a resync item");
+        assert_eq!(queued.item.kind, "resync");
+        assert_eq!(queued.item.topic.as_deref(), Some("grant.data_changed"));
+        assert!(item_rx.recv().await.is_none(), "one item for the lag");
+    }
 }

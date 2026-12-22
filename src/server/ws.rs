@@ -719,7 +719,7 @@ const WS_UPGRADE_HANDOFF: Duration = Duration::from_secs(30);
 fn detach_ws_session(
     state: Arc<AppState>,
     direct_mode: bool,
-    direct_backfill: Option<usize>,
+    backfill: Option<usize>,
     direct_include_protocol: bool,
     durable_owner: bool,
     visible_gui: bool,
@@ -739,7 +739,7 @@ fn detach_ws_session(
             socket,
             session_state,
             direct_mode,
-            direct_backfill,
+            backfill,
             direct_include_protocol,
             durable_owner,
             visible_gui,
@@ -1495,9 +1495,15 @@ fn subscribe_navigation(state: &AppState) -> broadcast::Receiver<super::sse::Sse
 /// Deduplication set for `(group_id, request_id)` join requests across WS backfill and live broadcast.
 type SeenJoinRequests = Arc<std::sync::Mutex<HashSet<(String, String)>>>;
 
-/// Deduplication map for `grant.data_changed` across WS backfill and live broadcast.
-type SeenGrantDataChanges =
-    Arc<std::sync::Mutex<HashMap<super::data_read::GrantDataChangeKey, u64>>>;
+/// Deduplication of `grant.data_changed` across WS backfill and live broadcast.
+type GrantDataGate = Arc<std::sync::Mutex<super::data_read::GrantDataReplayGate>>;
+
+fn lock_grant_data_gate(
+    gate: &GrantDataGate,
+) -> std::sync::MutexGuard<'_, super::data_read::GrantDataReplayGate> {
+    gate.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 async fn recv_optional_dm_req(
     rx: &mut Option<broadcast::Receiver<crate::dm_requests::DmRequestSummary>>,
@@ -1526,7 +1532,7 @@ fn spawn_navigation_forwarder(
     show_visible: Arc<AtomicBool>,
     durable_owner: bool,
     seen_join_requests: SeenJoinRequests,
-    seen_grant_data_changes: SeenGrantDataChanges,
+    grant_data_gate: GrantDataGate,
     pending_resync: Arc<WsPendingResync>,
 ) -> Option<tokio::task::AbortHandle> {
     let fwd_state = Arc::clone(state);
@@ -1543,7 +1549,9 @@ fn spawn_navigation_forwarder(
                                 "[6/6 x0xd] WS navigation forwarder lagged behind broadcast stream"
                             );
                             pending_resync.mark_lagged(ResyncStream::GroupJoinRequest);
-                            pending_resync.mark_lagged(ResyncStream::GrantDataChanged);
+                            if durable_owner {
+                                pending_resync.mark_lagged(ResyncStream::GrantDataChanged);
+                            }
                             if call_tx.is_closed() {
                                 break;
                             }
@@ -1599,22 +1607,18 @@ fn spawn_navigation_forwarder(
                             WsOutbound::GroupJoinRequest { data: event.data }
                         }
                         super::data_read::GRANT_DATA_CHANGED_EVENT => {
-                            if let Some((key, rev)) =
-                                super::data_read::grant_data_change_key_and_rev(&event.data)
+                            if !durable_owner
+                                || !lock_grant_data_gate(&grant_data_gate).admit_live(&event.data)
                             {
-                                if let Ok(mut guard) = seen_grant_data_changes.lock() {
-                                    if let Some(&backfilled_rev) = guard.get(&key) {
-                                        if rev <= backfilled_rev {
-                                            if rev == backfilled_rev {
-                                                guard.remove(&key);
-                                            }
-                                            continue;
-                                        }
-                                        guard.remove(&key);
-                                    }
-                                }
+                                continue;
                             }
                             WsOutbound::GrantDataChanged { data: event.data }
+                        }
+                        super::data_read::GRANT_DATA_RESYNC_EVENT => {
+                            if durable_owner {
+                                pending_resync.mark_lagged(ResyncStream::GrantDataChanged);
+                            }
+                            continue;
                         }
                         "gui.show" => {
                             // `POST /gui/show` does not use this broadcast. It
@@ -1843,7 +1847,7 @@ async fn arm_navigation_and_advertise_session(
     slow_close_counted: &Arc<AtomicBool>,
 ) -> Option<ArmedNavigation> {
     let seen_join_requests = Arc::new(std::sync::Mutex::new(HashSet::new()));
-    let seen_grant_data_changes = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let grant_data_gate = GrantDataGate::default();
     let pending_resync = Arc::new(WsPendingResync::default());
     arm_navigation_and_advertise_session_with_auth(
         state,
@@ -1854,7 +1858,7 @@ async fn arm_navigation_and_advertise_session(
         slow_close_counted,
         true,
         seen_join_requests,
-        seen_grant_data_changes,
+        grant_data_gate,
         pending_resync,
     )
     .await
@@ -1870,7 +1874,7 @@ async fn arm_navigation_and_advertise_session_with_auth(
     slow_close_counted: &Arc<AtomicBool>,
     durable_owner: bool,
     seen_join_requests: SeenJoinRequests,
-    seen_grant_data_changes: SeenGrantDataChanges,
+    grant_data_gate: GrantDataGate,
     pending_resync: Arc<WsPendingResync>,
 ) -> Option<ArmedNavigation> {
     let call_rx = subscribe_navigation(state);
@@ -1889,7 +1893,7 @@ async fn arm_navigation_and_advertise_session_with_auth(
         show_visible,
         durable_owner,
         seen_join_requests,
-        seen_grant_data_changes,
+        grant_data_gate,
         pending_resync,
     )?;
     // The route confirms this queue before it reports `navigated`. The
@@ -1919,7 +1923,7 @@ async fn handle_ws_connection(
     socket: axum::extract::ws::WebSocket,
     state: Arc<AppState>,
     direct_mode: bool,
-    direct_backfill: Option<usize>,
+    backfill: Option<usize>,
     direct_include_protocol: bool,
     durable_owner: bool,
     visible_gui: bool,
@@ -1977,7 +1981,9 @@ async fn handle_ws_connection(
         show_outbound: None,
     };
     let seen_join_requests = Arc::new(std::sync::Mutex::new(HashSet::new()));
-    let seen_grant_data_changes = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let grant_data_gate: GrantDataGate = Arc::new(std::sync::Mutex::new(
+        super::data_read::GrantDataReplayGate::new(!direct_mode && backfill.is_some()),
+    ));
     let Some(armed) = arm_navigation_and_advertise_session_with_auth(
         &state,
         session,
@@ -1987,7 +1993,7 @@ async fn handle_ws_connection(
         &slow_close_counted,
         durable_owner,
         Arc::clone(&seen_join_requests),
-        Arc::clone(&seen_grant_data_changes),
+        Arc::clone(&grant_data_gate),
         Arc::clone(&pending_resync),
     )
     .await
@@ -2022,36 +2028,30 @@ async fn handle_ws_connection(
     );
 
     if !direct_mode {
-        if let Some(limit) = direct_backfill {
-            if limit > 0 {
+        if let Some(limit) = backfill {
+            if limit > 0 && durable_owner {
                 let changes =
                     super::data_read::active_grant_data_changes_for_backfill(&state, limit).await;
                 for ev in changes {
-                    let key = ev.key();
-                    let rev = ev.revision;
-                    if let Ok(mut guard) = seen_grant_data_changes.lock() {
-                        guard.insert(key.clone(), rev);
+                    if !lock_grant_data_gate(&grant_data_gate).admit(&ev) {
+                        continue;
                     }
                     let out = WsOutbound::GrantDataChanged {
                         data: serde_json::to_value(&ev).unwrap_or_default(),
                     };
-                    let outcome = feed_request_droppable(
+                    if feed_request_droppable(
                         &outbound_tx,
                         out,
                         &stats,
                         &pending_resync,
                         ResyncStream::GrantDataChanged,
-                    );
-                    if outcome != FeedOutcome::Sent {
-                        if let Ok(mut guard) = seen_grant_data_changes.lock() {
-                            guard.remove(&key);
-                        }
-                    }
-                    if outcome == FeedOutcome::Closed {
+                    ) == FeedOutcome::Closed
+                    {
                         break;
                     }
                 }
             }
+            lock_grant_data_gate(&grant_data_gate).finish_replay();
             feed_droppable(
                 &outbound_tx,
                 WsOutbound::Live {
@@ -2104,7 +2104,7 @@ async fn handle_ws_connection(
         let mut dm_req_rx = state.dm_requests.subscribe();
         let mut dm_backfill_hashes: Option<std::collections::HashSet<[u8; 32]>> = None;
         let mut seen_dm_request_ids: HashSet<String> = HashSet::new();
-        if let Some(limit) = direct_backfill {
+        if let Some(limit) = backfill {
             if let Some(history) = state.agent.history() {
                 let store = Arc::clone(history.store());
                 let q = crate::history::HistoryQuery {
@@ -7214,7 +7214,7 @@ mod tests {
         let counted = Arc::new(AtomicBool::new(false));
         let show_visible = Arc::new(AtomicBool::new(false));
         let seen_join = Arc::new(std::sync::Mutex::new(HashSet::new()));
-        let seen_grant = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let grant_data_gate = GrantDataGate::default();
         let pending_resync = Arc::new(WsPendingResync::default());
 
         let forwarder = spawn_navigation_forwarder(
@@ -7228,7 +7228,7 @@ mod tests {
             show_visible,
             true,
             seen_join,
-            seen_grant,
+            grant_data_gate,
             Arc::clone(&pending_resync),
         )
         .expect("spawn navigation forwarder");
@@ -7565,7 +7565,7 @@ mod tests {
             show_visible,
             true,
             seen_join,
-            Arc::new(std::sync::Mutex::new(HashMap::new())),
+            GrantDataGate::default(),
             Arc::clone(&pending_resync),
         )
         .expect("spawn navigation forwarder");

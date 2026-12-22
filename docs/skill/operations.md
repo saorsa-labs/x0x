@@ -146,7 +146,7 @@ mandate_grace_days = 60               # >= 1 (0 refuses startup)
             (all relocated by `identity_dir`; `user_key_path` relocates the owner key + its sibling owner.json)
 ~/.x0x-skilltest/... named instances: ~/.x0x-<name>/
 <data_dir>/ api.port · api-token · contacts.json · history.db · mls_groups.bin · named_groups.json
-            home.json (Home marker) · owner-cert-journal.jsonl · rider-tokens.json (hashed) · peers/bootstrap_cache.json
+            home.json (Home marker) · owner-cert-journal.jsonl · rider-tokens.json (hashed) · data-watches.json · peers/bootstrap_cache.json
 Default data_dir: Linux ~/.local/share/x0x/ · macOS ~/Library/Application Support/x0x/ · named: -<name> suffix
 ```
 

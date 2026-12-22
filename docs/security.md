@@ -25,7 +25,7 @@ Every peer-to-peer connection on the wire uses QUIC (RFC 9000 / RFC 9001) and TL
 
 A device may run with an owner-signed `agent.cert` and without `user.key`. That limits exposure if an ordinary machine is lost, because that machine cannot issue certificates, enrollments, or `ShareGrant`s.
 
-Private keys, `api-token`, `dm_requests.db`, `direct_send_outbox.db`, `sticky-capabilities.json`, `capability-adverts.bin`, and local journals are written atomically (temp file, `fsync`, rename) with Unix `0600` owner-only permissions. `x0xd` does not encrypt local files at rest in the application layer; local confidentiality depends on operating-system user isolation and disk encryption.
+Private keys, `api-token`, `dm_requests.db`, `direct_send_outbox.db`, `sticky-capabilities.json`, `data-watches.json`, `capability-adverts.bin`, and local journals are written atomically (temp file, `fsync`, rename) with Unix `0600` owner-only permissions. `x0xd` does not encrypt local files at rest in the application layer; local confidentiality depends on operating-system user isolation and disk encryption.
 
 ## 3. What Is Authenticated vs. What Is Not
 

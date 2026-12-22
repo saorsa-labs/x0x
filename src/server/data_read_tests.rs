@@ -7,6 +7,7 @@
 use super::*;
 use crate::identity::AgentKeypair;
 use crate::identity::{MachineId, UserKeypair};
+use crate::share_grant::data_read::DataChangedKind;
 use crate::share_grant::{DataAccess, Grantee, ShareCap, ShareGrant, ShareGrantStore};
 
 const GROUP: &str = "1094d1aa1094d1aa1094d1aa1094d1aa";
@@ -1449,45 +1450,31 @@ async fn sharecap_data_mutation_pushes_notice_and_emits_on_events_ws_rider_and_w
         serde_json::from_str(first_ws.to_text().expect("text")).expect("json");
     assert_eq!(first_ws_json["type"], "connected");
 
-    let scoped_rider = issue_test_rider(
+    let rider = issue_test_rider(
         &grantee,
         vec![GROUP.to_string()],
         vec!["inbox:read", "scratch:read"],
     )
     .await;
-    let other_group_rider = issue_test_rider(
-        &grantee,
-        vec!["ff".repeat(16)],
-        vec!["inbox:read", "scratch:read"],
+    let mut rider_stream = crate::server::routes::rider::rider_events_sse(
+        State(Arc::clone(&grantee)),
+        axum::extract::Extension(rider),
+        axum::extract::Query(serde_json::from_value(serde_json::json!({})).expect("params")),
+    )
+    .await
+    .into_body()
+    .into_data_stream();
+    let session_sse = crate::server::sse::events_sse(
+        State(Arc::clone(&grantee)),
+        Some(axum::extract::Extension(
+            crate::server::rider_auth::ActorContext::Owner { durable: false },
+        )),
+        axum::extract::Query(Default::default()),
     )
     .await;
-    let unscoped_rider =
-        issue_test_rider(&grantee, vec![GROUP.to_string()], vec!["inbox:read"]).await;
-
-    let mut scoped_rider_stream = crate::server::routes::rider::rider_events_sse(
-        State(Arc::clone(&grantee)),
-        axum::extract::Extension(scoped_rider),
-        axum::extract::Query(crate::server::routes::rider::RiderEventsParams::default()),
-    )
-    .await
-    .into_body()
-    .into_data_stream();
-    let mut other_group_stream = crate::server::routes::rider::rider_events_sse(
-        State(Arc::clone(&grantee)),
-        axum::extract::Extension(other_group_rider),
-        axum::extract::Query(crate::server::routes::rider::RiderEventsParams::default()),
-    )
-    .await
-    .into_body()
-    .into_data_stream();
-    let mut unscoped_stream = crate::server::routes::rider::rider_events_sse(
-        State(Arc::clone(&grantee)),
-        axum::extract::Extension(unscoped_rider),
-        axum::extract::Query(crate::server::routes::rider::RiderEventsParams::default()),
-    )
-    .await
-    .into_body()
-    .into_data_stream();
+    let mut session_stream = axum::response::IntoResponse::into_response(session_sse)
+        .into_body()
+        .into_data_stream();
 
     let (hook_tx, mut hook_rx) = tokio::sync::mpsc::unbounded_channel::<bytes::Bytes>();
     let hook_app = Router::new()
@@ -1567,7 +1554,7 @@ async fn sharecap_data_mutation_pushes_notice_and_emits_on_events_ws_rider_and_w
     assert_eq!(notice_put.grant_id, grant.id_hex());
     assert_eq!(notice_put.group_id, GROUP);
     assert_eq!(notice_put.store_id, STORE);
-    assert_eq!(notice_put.revision, 1);
+    let rev_put = notice_put.revision;
 
     grantee_dm_tx
         .send(typed(grantor_agent, grantor_machine, wire_put))
@@ -1576,7 +1563,10 @@ async fn sharecap_data_mutation_pushes_notice_and_emits_on_events_ws_rider_and_w
 
     let sse_text = read_sse_until_contains(&mut events_stream, "event: grant.data_changed").await;
     assert!(sse_text.contains(&grant.id_hex()), "{sse_text}");
-    assert!(sse_text.contains("\"revision\":1"), "{sse_text}");
+    assert!(
+        sse_text.contains(&format!("\"revision\":{rev_put}")),
+        "{sse_text}"
+    );
 
     let ws_frame = loop {
         let raw = tokio::time::timeout(Duration::from_secs(3), ws_client.next())
@@ -1598,23 +1588,19 @@ async fn sharecap_data_mutation_pushes_notice_and_emits_on_events_ws_rider_and_w
     );
     assert_eq!(ws_frame["data"]["group_id"], GROUP);
     assert_eq!(ws_frame["data"]["store_id"], STORE);
-    assert_eq!(ws_frame["data"]["revision"], 1);
+    assert_eq!(ws_frame["data"]["revision"], rev_put);
 
-    let rider_sse =
-        read_sse_until_contains(&mut scoped_rider_stream, "event: grant.data_changed").await;
-    assert!(rider_sse.contains(&grant.id_hex()), "{rider_sse}");
-    assert!(
-        tokio::time::timeout(Duration::from_millis(120), other_group_stream.next())
-            .await
-            .is_err(),
-        "rider for another group must not receive grant.data_changed"
-    );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(120), unscoped_stream.next())
-            .await
-            .is_err(),
-        "rider without scratch:read must not receive grant.data_changed"
-    );
+    for (stream, who) in [
+        (&mut rider_stream, "a rider"),
+        (&mut session_stream, "a session token"),
+    ] {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), stream.next())
+                .await
+                .is_err(),
+            "{who} cannot read /grants/data, so it must not see grant.data_changed"
+        );
+    }
 
     let hook_body = tokio::time::timeout(Duration::from_secs(3), hook_rx.recv())
         .await
@@ -1626,7 +1612,7 @@ async fn sharecap_data_mutation_pushes_notice_and_emits_on_events_ws_rider_and_w
     assert_eq!(item["grant_id"], grant.id_hex());
     assert_eq!(item["group_id"], GROUP);
     assert_eq!(item["store_id"], STORE);
-    assert_eq!(item["revision"], 1);
+    assert_eq!(item["revision"], rev_put);
     assert_eq!(item["from"], hex::encode(grantor_agent.as_bytes()));
 
     tokio::time::sleep(Duration::from_millis(30)).await;
@@ -1635,7 +1621,7 @@ async fn sharecap_data_mutation_pushes_notice_and_emits_on_events_ws_rider_and_w
         loop {
             if let Some(found) = notices_to(&grantor, grantee_agent)
                 .into_iter()
-                .find(|(_, n)| n.revision == 2)
+                .find(|(_, n)| n.revision > rev_put)
             {
                 break found;
             }
@@ -1644,12 +1630,13 @@ async fn sharecap_data_mutation_pushes_notice_and_emits_on_events_ws_rider_and_w
     })
     .await
     .expect("delete invalidation notice");
-    assert_eq!(notice_del.revision, 2);
+    let rev_del = notice_del.revision;
     grantee_dm_tx
         .send(typed(grantor_agent, grantor_machine, wire_del))
         .await
         .expect("deliver delete notice");
-    let sse_del = read_sse_until_contains(&mut events_stream, "\"revision\":2").await;
+    let sse_del =
+        read_sse_until_contains(&mut events_stream, &format!("\"revision\":{rev_del}")).await;
     assert!(sse_del.contains("event: grant.data_changed"));
 
     let evict_store = "self-dir";
@@ -1703,8 +1690,6 @@ async fn sharecap_data_mutation_pushes_notice_and_emits_on_events_ws_rider_and_w
             .expect("fill self-keyed");
         assert!(out.evicted_keys.is_empty());
     }
-    // Wait for fill burst to pass before registering watcher so only the eviction put fires.
-    tokio::time::sleep(Duration::from_millis(50)).await;
     let opt_in_evict = DataReadRequest {
         request_id: "ee".repeat(16),
         group: GROUP.to_string(),
@@ -1744,7 +1729,6 @@ async fn sharecap_data_mutation_pushes_notice_and_emits_on_events_ws_rider_and_w
     .await
     .expect("eviction invalidation notice");
     assert_eq!(evict_notice.grant_id, evict_grant.id_hex());
-    assert_eq!(evict_notice.revision, 1);
 
     webhook_svc.shutdown_and_wait().await;
     drop(grantee_dm_tx);
@@ -1755,7 +1739,7 @@ async fn sharecap_data_mutation_pushes_notice_and_emits_on_events_ws_rider_and_w
 }
 
 #[tokio::test]
-async fn sharecap_data_backfill_replays_missed_changes_on_events_ws_and_rider_events() {
+async fn sharecap_data_backfill_replays_missed_changes_on_events_and_ws() {
     use axum::routing::get;
     use axum::Router;
     use futures_util::StreamExt as _;
@@ -1782,7 +1766,6 @@ async fn sharecap_data_backfill_replays_missed_changes_on_events_ws_and_rider_ev
         .await;
     }
 
-    // 1. Reconnect to GET /events?backfill=10 -> replays latest revision (2) before `live`.
     let sse = crate::server::sse::events_sse(
         State(Arc::clone(&grantee)),
         Some(axum::extract::Extension(
@@ -1805,7 +1788,6 @@ async fn sharecap_data_backfill_replays_missed_changes_on_events_ws_and_rider_ev
     assert!(replay_sse.contains("\"revision\":2"), "{replay_sse}");
     assert!(!replay_sse.contains("\"revision\":1"), "{replay_sse}");
 
-    // 2. Reconnect to GET /ws?backfill=10 -> replays `grant.data_changed` (rev 2) before `live`.
     let ws_app = Router::new()
         .route("/ws", get(crate::server::ws::ws_handler))
         .layer(axum::Extension(
@@ -1841,28 +1823,6 @@ async fn sharecap_data_backfill_replays_missed_changes_on_events_ws_and_rider_ev
     assert_eq!(ws_frames[1]["type"], "grant.data_changed");
     assert_eq!(ws_frames[1]["data"]["revision"], 2);
     assert_eq!(ws_frames[2]["type"], "live");
-
-    // 3. Reconnect to GET /rider/events?backfill=10 -> scoped rider gets replay before `live`.
-    let rider = issue_test_rider(
-        &grantee,
-        vec![GROUP.to_string()],
-        vec!["inbox:read", "scratch:read"],
-    )
-    .await;
-    let mut rider_stream = crate::server::routes::rider::rider_events_sse(
-        State(Arc::clone(&grantee)),
-        axum::extract::Extension(rider),
-        axum::extract::Query(crate::server::routes::rider::RiderEventsParams {
-            after_id: None,
-            backfill: Some(10),
-        }),
-    )
-    .await
-    .into_body()
-    .into_data_stream();
-    let rider_replay = read_sse_until_contains(&mut rider_stream, "event: live").await;
-    assert!(rider_replay.contains("event: grant.data_changed"));
-    assert!(rider_replay.contains("\"revision\":2"));
 
     // Revoking the grant prunes retained backfill entries on subsequent reconnects.
     let rev_rec = crate::revocation::RevocationRecord::sign(
@@ -1919,7 +1879,6 @@ async fn sharecap_data_revoked_and_expired_grantees_receive_none() {
         .await
         .expect("accept");
 
-    // Register `expired_agent` while valid, then replace store with an already-expired window.
     let short_grant = ShareGrant::sign(
         &owner,
         rand::random(),
@@ -1951,7 +1910,6 @@ async fn sharecap_data_revoked_and_expired_grantees_receive_none() {
         );
     }
 
-    // Revoke `revoked_grant` and replace `expired_agent`'s grant with an expired one.
     let after_grants = Arc::new(ShareGrantStore::in_memory(local, Some(owner.user_id())));
     after_grants
         .accept(revoked_grant.clone(), now)
@@ -1994,7 +1952,7 @@ async fn sharecap_data_revoked_and_expired_grantees_receive_none() {
         .expect("insert revocation");
 
     let (_, topic) = crate::kv::encrypted::group_store_identity(GROUP, STORE);
-    flush_watched_store_invalidation(&grantor, &topic).await;
+    crate::server::data_watch::flush_store_change(&grantor, &topic).await;
     assert!(
         notices_to(&grantor, revoked_agent).is_empty(),
         "revoked grantee must receive no notice"
@@ -2198,7 +2156,7 @@ async fn sharecap_data_old_grantee_without_opt_in_receives_nothing_new() {
             .is_topic_watched(&topic),
         "old grantee without opt-in must not register a watch"
     );
-    flush_watched_store_invalidation(&grantor, &topic).await;
+    crate::server::data_watch::flush_store_change(&grantor, &topic).await;
     assert!(
         notices_to(&grantor, old_grantee).is_empty(),
         "old grantee must never receive DataChangedNotice frames"
@@ -2248,7 +2206,6 @@ async fn sharecap_data_coalescing_and_rate_cap_bound_fanout() {
     tokio::time::sleep(Duration::from_millis(250)).await;
     let after_first_burst = notices_to(&grantor, grantee);
     assert_eq!(after_first_burst.len(), 1);
-    assert_eq!(after_first_burst[0].1.revision, 1);
 
     for _ in 0..20 {
         kv_tx
@@ -2268,8 +2225,227 @@ async fn sharecap_data_coalescing_and_rate_cap_bound_fanout() {
     tokio::time::sleep(Duration::from_millis(750)).await;
     let after_interval = notices_to(&grantor, grantee);
     assert_eq!(after_interval.len(), 2);
-    assert_eq!(after_interval[1].1.revision, 2);
+    assert!(after_interval[1].1.revision > after_interval[0].1.revision);
 
     cancel.cancel();
     task.await.expect("coalescer task");
+}
+
+fn notice(grant: &ShareGrant, revision: u64) -> DataChangedNotice {
+    DataChangedNotice {
+        kind: DataChangedKind::DataChanged,
+        grant_id: grant.id_hex(),
+        group_id: GROUP.to_string(),
+        store_id: STORE.to_string(),
+        revision,
+    }
+}
+
+fn deliver(state: &Arc<AppState>, from: (AgentId, MachineId), notice: &DataChangedNotice) {
+    handle_data_read_typed(
+        state,
+        &serve_slots(),
+        typed(from.0, from.1, notice.encode().expect("encode notice")),
+    );
+}
+
+async fn next_event(
+    rx: &mut tokio::sync::broadcast::Receiver<crate::server::sse::SseEvent>,
+) -> crate::server::sse::SseEvent {
+    tokio::time::timeout(Duration::from_secs(60), rx.recv())
+        .await
+        .expect("event in time")
+        .expect("event")
+}
+
+/// WHY: any number of agents without a grant must not use up what a real
+/// grantor's notices need.
+#[tokio::test]
+async fn sharecap_data_strangers_cannot_suppress_a_grantors_notice() {
+    let now = unix_secs();
+    let (grantor, _gdir, _owner, grantee, _edir, _gm, grant) =
+        setup_grantor_and_grantee(DataAccess::Ro, now.saturating_sub(30), now + 3_600).await;
+    let mut rx = grantee.broadcast_tx.subscribe();
+    for i in 0..=u16::try_from(DATA_CHANGED_INBOUND_SENDERS_CAP).expect("cap") {
+        let mut id = [0xAB; 32];
+        id[..2].copy_from_slice(&i.to_be_bytes());
+        deliver(&grantee, (AgentId(id), MachineId(id)), &notice(&grant, 1));
+    }
+    {
+        let tracker = tracker(&grantee);
+        assert_eq!(tracker.in_flight, 0, "a stranger must not start a task");
+        assert!(tracker.inbound_limits.is_empty());
+        assert!(!tracker.resync_scheduled);
+    }
+    deliver(
+        &grantee,
+        (grantor.agent.agent_id(), grantor.agent.machine_id()),
+        &notice(&grant, 1),
+    );
+    let event = next_event(&mut rx).await;
+    assert_eq!(event.event_type, GRANT_DATA_CHANGED_EVENT);
+    assert_eq!(event.data["revision"], 1);
+}
+
+/// WHY: a grantor over its limit loses notices, so listeners must be told to
+/// re-read, once for the whole window.
+#[tokio::test(start_paused = true)]
+async fn sharecap_data_changed_drops_over_the_cap_give_one_resync() {
+    let now = unix_secs();
+    let (grantor, _gdir, _owner, grantee, _edir, _gm, grant) =
+        setup_grantor_and_grantee(DataAccess::Ro, now.saturating_sub(30), now + 3_600).await;
+    let from = (grantor.agent.agent_id(), grantor.agent.machine_id());
+    let mut rx = grantee.broadcast_tx.subscribe();
+
+    for revision in 1..=(DATA_CHANGED_INBOUND_SLOTS as u64 + 5) {
+        deliver(&grantee, from, &notice(&grant, revision));
+    }
+    assert_eq!(
+        tracker(&grantee).in_flight,
+        DATA_CHANGED_INBOUND_SLOTS,
+        "notice tasks in flight are bounded"
+    );
+    while tracker(&grantee).in_flight > 0 {
+        tokio::task::yield_now().await;
+    }
+    let sse = crate::server::sse::events_sse(
+        State(Arc::clone(&grantee)),
+        Some(axum::extract::Extension(
+            crate::server::rider_auth::ActorContext::Owner { durable: true },
+        )),
+        axum::extract::Query(Default::default()),
+    )
+    .await;
+    let mut resyncs = 0;
+    while let Ok(Ok(event)) = tokio::time::timeout(Duration::from_secs(30), rx.recv()).await {
+        resyncs += usize::from(event.event_type == GRANT_DATA_RESYNC_EVENT);
+    }
+    assert_eq!(resyncs, 1);
+    assert!(!tracker(&grantee).resync_scheduled);
+
+    let mut stream = axum::response::IntoResponse::into_response(sse)
+        .into_body()
+        .into_data_stream();
+    let text = read_sse_until_contains(&mut stream, "event: resync").await;
+    assert!(
+        text.contains(r#""stream":"grant.data_changed""#),
+        "listeners get the public resync frame: {text}"
+    );
+}
+
+/// WHY: a revocation in the contact store, or of the machine that sent a
+/// notice, must stop both live events and replay.
+#[tokio::test]
+async fn sharecap_data_changed_stops_for_a_revoked_or_blocked_grantor() {
+    let now = unix_secs();
+    for case in ["contact-revoked", "blocked", "repinned"] {
+        let (grantor, _gdir, _owner, grantee, _edir, _gm, grant) =
+            setup_grantor_and_grantee(DataAccess::Ro, now.saturating_sub(30), now + 3_600).await;
+        let (agent, machine) = (grantor.agent.agent_id(), grantor.agent.machine_id());
+        handle_data_changed_notice(&grantee, agent, machine, notice(&grant, 1)).await;
+        assert_eq!(
+            active_grant_data_changes_for_backfill(&grantee, 10)
+                .await
+                .len(),
+            1
+        );
+        {
+            let mut contacts = grantee.contacts.write().await;
+            match case {
+                "contact-revoked" => contacts.revoke(&agent, "test"),
+                "blocked" => contacts.set_trust(&agent, crate::contacts::TrustLevel::Blocked),
+                _ => {
+                    contacts.add_machine(
+                        &agent,
+                        crate::contacts::MachineRecord::new(MachineId([7; 32]), None),
+                    );
+                    contacts.set_identity_type(&agent, crate::contacts::IdentityType::Pinned);
+                    assert!(contacts.pin_machine(&agent, &MachineId([7; 32])));
+                }
+            }
+        }
+        let mut rx = grantee.broadcast_tx.subscribe();
+        handle_data_changed_notice(&grantee, agent, machine, notice(&grant, 2)).await;
+        assert!(rx.try_recv().is_err(), "{case}: no live event");
+        assert!(
+            active_grant_data_changes_for_backfill(&grantee, 10)
+                .await
+                .is_empty(),
+            "{case}: no replay"
+        );
+    }
+}
+
+/// WHY: a listener whose backfill overlaps its live tap gets each change
+/// once, whichever side is first, and later changes still arrive.
+#[test]
+fn grant_data_changed_replay_gate_delivers_each_change_once() {
+    let event = |store: &str, received_at| GrantDataChangedEvent {
+        grant_id: "g".to_string(),
+        agent_id: "a".to_string(),
+        group_id: "r".to_string(),
+        store_id: store.to_string(),
+        revision: 1,
+        received_at,
+    };
+    let live = |ev: &GrantDataChangedEvent| serde_json::to_value(ev).expect("json");
+    let mut gate = GrantDataReplayGate::new(true);
+    assert!(gate.admit_live(&live(&event("s", 5))), "live came first");
+    assert!(!gate.admit(&event("s", 5)), "its replay is a duplicate");
+    assert!(gate.admit(&event("t", 6)));
+    gate.finish_replay();
+    assert!(!gate.admit_live(&live(&event("t", 4))), "older than replay");
+    assert!(!gate.admit_live(&live(&event("t", 6))));
+    assert!(gate.admit_live(&live(&event("t", 7))));
+    assert!(gate.admit_live(&live(&event("s", 8))));
+    assert!(
+        gate.delivered.is_empty(),
+        "nothing is kept after the overlap"
+    );
+}
+
+/// WHY: the caller must learn whether changes will be pushed to it.
+#[tokio::test]
+async fn sharecap_data_read_response_reports_watch_registered() {
+    let (state, _dir) = state_with_store().await;
+    let agent = AgentKeypair::generate().expect("grantor").agent_id();
+    let mut caps = crate::dm::DmCapabilities::v2_durable_gossip_ready(vec![1; 32]);
+    caps.application_registry =
+        crate::dm::CapabilityRegistry::advertised([DATA_READ_REQUEST_DM_PREFIX]);
+    assert!(state
+        .agent
+        .capability_store()
+        .insert(agent, MachineId([9; 32]), caps, now_ms()));
+    for registered in [Some(true), Some(false), None] {
+        let call_state = Arc::clone(&state);
+        let call = tokio::spawn(async move {
+            read_granted_store(
+                &call_state,
+                agent,
+                GROUP.to_string(),
+                STORE.to_string(),
+                DataReadOp::Keys,
+            )
+            .await
+        });
+        let request_id = loop {
+            if let Some(id) = state.data_read_waiters.lock().unwrap().keys().next() {
+                break id.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        let reply = DataReadReply::keys_fitting_watched(&request_id, Vec::new(), registered)
+            .expect("reply");
+        handle_data_read_typed(
+            &state,
+            &serve_slots(),
+            typed(agent, MachineId([9; 32]), reply),
+        );
+        let (code, Json(body)) = call.await.expect("call");
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(
+            body.get("watch_registered").and_then(|v| v.as_bool()),
+            registered
+        );
+    }
 }

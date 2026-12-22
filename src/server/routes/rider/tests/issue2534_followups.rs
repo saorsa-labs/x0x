@@ -998,7 +998,7 @@ async fn sse_high_water_advances_past_unverified_rows() {
     let resp = rider_events_sse(
         State(Arc::clone(&local.state)),
         axum::extract::Extension(rider.actor.clone()),
-        Query(RiderEventsParams::default()),
+        Query(RiderEventsParams { after_id: None }),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1092,7 +1092,7 @@ async fn sse_delivers_unverified_row_on_open_stream_when_verified_cert_lands() {
     let resp = rider_events_sse(
         State(Arc::clone(&local.state)),
         axum::extract::Extension(rider.actor.clone()),
-        Query(RiderEventsParams::default()),
+        Query(RiderEventsParams { after_id: None }),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1162,7 +1162,7 @@ async fn sse_high_water_holds_back_during_resync_hold() {
     let resp = rider_events_sse(
         State(Arc::clone(&local.state)),
         axum::extract::Extension(rider.actor.clone()),
-        Query(RiderEventsParams::default()),
+        Query(RiderEventsParams { after_id: None }),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1680,7 +1680,7 @@ async fn idle_rider_sse_ignores_unrelated_verified_certificates() {
     let resp = rider_events_sse(
         State(Arc::clone(&local.state)),
         axum::extract::Extension(rider.actor.clone()),
-        Query(RiderEventsParams::default()),
+        Query(RiderEventsParams { after_id: None }),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);

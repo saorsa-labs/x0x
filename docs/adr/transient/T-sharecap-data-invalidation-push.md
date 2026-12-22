@@ -30,11 +30,20 @@
 ### Wire format and capability gating
 
 1. **Grantee opt-in on data access requests:** `DataReadRequest` (`x0x-data-read-v1\0`) and `DataWriteRequest` (`x0x-data-write-v1\0`) gain an additive optional field `watch: Option<bool>` (`#[serde(default, skip_serializing_if = "Option::is_none")]`). `DataReadReply` (`x0x-data-reply-v1\0`) gains `watch_registered: Option<bool>`, omitted whenever `watch` was not requested.
-2. **Invalidation notice frame:** When an opted-in grantee is authorized for `(group, store)`, the grantor registers `(grantee_agent, grantee_machine)` in a bounded watch table (`256` watched stores max, `64` watchers per store max, LRU-evicted). On store mutation (`put`, `delete`, or self-keyed eviction, driven by `Agent::subscribe_kv_changes`), an event-driven coalescer (200 ms merge window, 1 000 ms minimum interval per store) re-evaluates `share_grant_access_nonblocking` for each watcher. Expired, revoked, or blocked watchers are pruned without sending (`Busy` retains the watcher and reschedules after the per-store minimum interval); active watchers receive a `DataChangedNotice` prefixed with `x0x-data-reply-v1\0`:
+2. **Watch:** an authorized request with `watch: true` registers the grantee for `(group, store)`, at most 64 grantees per store and 256 stores. With no room, watches whose grant ended are removed; if there is still none, the reply says `watch_registered: false`. No live watch is evicted. A later request without `watch` ends the watch, because it comes from a daemon that cannot read notices. A watch registers even when the store is not open at that moment, so the grantee hears when it changes.
+3. **Invalidation notice frame:** on a store change (`put`, `delete`, self-keyed eviction or merged record, from `Agent::subscribe_kv_changes`), a coalescer (200 ms merge window, at most one flush per store per second) evaluates each watcher and sends a `DataChangedNotice` prefixed with `x0x-data-reply-v1\0`:
    ```json
    {"kind":"data_changed","grant_id":"<64-hex>","group_id":"<group>","store_id":"<store>","revision":1}
    ```
    The frame carries no store values and no key names, and reuses `CapabilityRegistry::DATA_READ_V1` (bit 20).
+
+### No silent loss
+
+- A watch ends only when no active, unrevoked grant can cover it, or its grantee is blocked or revoked. A watcher that cannot be evaluated now (no evidence for a user grant, a revocation resync hold) is kept.
+- `Busy` evaluations are retried alone; watchers that were already told are not sent the notice again.
+- A notice that is not acknowledged is parked, and sent again when the grantee is seen: a fresh capability advert, a new binding, a connection, or presence. There is no retry timer.
+- Watches are kept in `<data_dir>/data-watches.json`. After a restart the grantor sends each watcher one notice, so a grantee that only listens learns to re-read.
+- `revision` is `max(previous + 1, Unix ms)`. The file reserves revisions one day ahead, so a restart continues above every revision sent, even if the clock went back.
 
 ### Bidirectional compatibility analysis
 
@@ -44,18 +53,24 @@
 
 ### Grantee verification and local push surfaces
 
-On receipt of a transport-verified (`typed.verified`) `DataChangedNotice`, the grantee checks per-sender inbound rate limits, verifies that `grant_id` matches a held `Received` `ShareGrant` active at `now`, verifies `grant.agents.contains(&sender)` and a matching `ShareCap::Data { group, store, .. }`, rejects blocked/mismatched contacts and revoked grants/agents/machines/bindings (or `revocation_resync_required`), and enforces strictly increasing `revision` per `(grant_id, agent_id, group_id, store_id)`. Accepted notices are retained (latest revision per key, up to 256 entries, re-checked for live grant validity at replay time) and pushed as `grant.data_changed` (`{grant_id, agent_id, group_id, store_id, revision, received_at}`) across:
+On a transport-verified (`typed.verified`) `DataChangedNotice` the grantee first looks up the received grant and checks that it names the sender and the store. Only then does the notice use the per-sender rate limit (60 per 10 s) or one of 16 slots, so strangers cannot suppress a grantor. It then checks the grant window, contact trust and revocation (grant, agent, machine and binding), and requires a higher `revision` than the last one for `(grant_id, agent_id, group_id, store_id)`. The latest notice per key is retained with its sender machine (up to 256 entries), and the same checks run again at replay.
 
-- `GET /events` (live + `?backfill=N` before `live`, with lag `resync` for `"grant.data_changed"`),
-- `GET /ws` (`WsOutbound::GrantDataChanged`, live + `?backfill=N` and group-topic `subscribe` `backfill`, with `resync` stream `"grant.data_changed"`),
-- `GET /rider/events` (live + `?backfill=N`, scoped to riders carrying `scratch:read` or `scratch:read_write` whose live granted `groups` include `group_id` for `store_id == "scratch"`),
-- `[[notify.webhook]]` (`events` selector `"grant.data_changed"` or `"grant"`, fast lane with SQLite deduplication and retained cursor backfill).
+A grantor's notice that is dropped by a limit, or that cannot be verified during a revocation resync hold, causes one `resync` for `grant.data_changed` at the end of the 10 s window.
+
+Accepted notices are pushed as `grant.data_changed` (`{grant_id, agent_id, group_id, store_id, revision, received_at}`) on:
+
+- `GET /events` and `GET /ws`, live and with `?backfill=N` before `live`, for the durable owner token only;
+- `[[notify.webhook]]` (`events` selector `"grant.data_changed"` or `"grant"`), with a `resync` item when events were lost.
+
+Riders do not get the event. `/grants/data/*` needs the durable owner token, so a rider could not re-read the store, and the event would show it the grant id and the grantor. `scratch:read` covers the local group's scratch store, not a store on another agent.
 
 ## Consequences
 
-Grantee agents and UIs re-read `/grants/data/:agent/:group/:store` reactively on `grant.data_changed` and reconcile missed invalidations on reconnect via `?backfill=N` without polling. Watch state is in-memory and re-established automatically on the grantee's first read or write after a grantor restart.
+Grantee agents and UIs re-read `/grants/data/:agent/:group/:store` on `grant.data_changed` or `resync`, and use `?backfill=N` on reconnect. They do not poll. A grantee that is told `watch_registered: false` gets no push from that agent.
 
 ## Validation
 
-- Unit tests verifying bidirectional wire compatibility between v0.66 (`LegacyDataReadRequest`, `LegacyDataWriteRequest`, `LegacyDataReadReply`) and v0.67 structs, and confirming `DataChangedNotice` classifies `Ephemeral` (`protocol/data_access`).
-- Behavioural tests covering store mutation (`put`, `delete`, self-keyed eviction) -> active grantee receives notice -> `grant.data_changed` emitted on `/events`, `/ws`, scoped `/rider/events`, and webhooks; `?backfill=N` replay and live deduplication; revoked and expired grants receiving nothing; forged notices from non-grantors or wrong stores ignored; unopted legacy grantees receiving nothing; and 200 ms burst coalescing plus 1 s per-store rate capping.
+- Wire compatibility between v0.66 structs and v0.67 structs in both directions; `DataChangedNotice` classifies as `Ephemeral`.
+- Store mutation to local event on `/events`, `/ws` and webhooks; nothing for riders and session tokens; replay on `/events?backfill=N` and `/ws?backfill=N`; one delivery when replay and live overlap.
+- Grantor restart with a live grantee; an undelivered notice sent again when the grantee is seen; `Busy` retry; a kept watch without evidence; a full store.
+- Stranger flood, limit overflow with one `resync`, and revoked, blocked, expired, re-pinned and forged senders.

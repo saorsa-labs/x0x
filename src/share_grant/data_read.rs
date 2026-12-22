@@ -304,8 +304,9 @@ pub struct DataReadReply {
     /// (at most [`MAX_DATA_WRITE_ERROR_BYTES`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// Set to `Some(true)` when the granted agent registered `grant.data_changed`
-    /// invalidation push for an opted-in grantee; omitted for legacy requests.
+    /// Answers a request with `watch`: `Some(true)` when the granted agent will
+    /// push `grant.data_changed`, `Some(false)` when it has no room for one
+    /// more watcher. Omitted for requests without `watch`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch_registered: Option<bool>,
 }
