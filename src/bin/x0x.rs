@@ -1218,13 +1218,13 @@ struct HarnessEnrolArgs {
     /// Extra rider scopes to include in the delegation.
     #[arg(long = "scope")]
     scopes: Vec<String>,
-    /// Raise per-sender foreign wake budget for one sender on this harness (`<AGENT_ID>:<PER_HOUR>/<PER_DAY>`, repeatable; soak/test use, bounded by per-harness caps and never bypasses grant/revocation gate).
+    /// Raise per-sender foreign wake budget for one sender on this harness (`<AGENT_ID>:<PER_HOUR>/<PER_DAY>`, repeatable; soak/test use, bounded by per-harness caps and never bypasses grant/revocation gate or the 4/5m burst breaker). Applies only to that one sender agent (one machine). Other machines of the same user use the default per-sender caps, counted against a per-user total that all of that user's machines share.
     #[arg(long = "sender-wake-budget", value_name = "AGENT_ID:PER_HOUR/PER_DAY")]
     sender_wake_budgets: Vec<String>,
-    /// Override per-harness hourly wake cap (default: 6; soak/test use).
+    /// Override per-harness hourly wake cap (default: 40; soak/test use).
     #[arg(long, value_name = "N")]
     max_wakes_per_hour: Option<usize>,
-    /// Override per-harness daily wake cap (default: 40; soak/test use).
+    /// Override per-harness daily wake cap (default: 200; soak/test use).
     #[arg(long, value_name = "N")]
     max_wakes_per_day: Option<usize>,
 }
