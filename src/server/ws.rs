@@ -415,6 +415,16 @@ enum WsOutbound {
     /// #2359: a queued durable direct send expired past `deliver_until_ms`.
     #[serde(rename = "direct_send.expired")]
     DirectSendExpired { data: serde_json::Value },
+    #[serde(rename = "direct_send.delivered")]
+    DirectSendDelivered { data: serde_json::Value },
+    #[serde(rename = "direct_send.failed")]
+    DirectSendFailed { data: serde_json::Value },
+    #[serde(rename = "direct_send.cancelled")]
+    DirectSendCancelled { data: serde_json::Value },
+    #[serde(rename = "direct.request.accepted")]
+    DirectRequestAccepted { data: serde_json::Value },
+    #[serde(rename = "direct.request.dropped")]
+    DirectRequestDropped { data: serde_json::Value },
     /// Host sleep/wake or local/external address change triggered resume recovery.
     #[serde(rename = "system.network_resume")]
     SystemNetworkResume { data: serde_json::Value },
@@ -923,6 +933,7 @@ const BROADCAST_RESYNC_STREAM: &str = "broadcast";
 enum ResyncStream {
     DirectRequest,
     GroupJoinRequest,
+    DirectSend,
     Broadcast,
 }
 
@@ -931,6 +942,7 @@ impl ResyncStream {
         match self {
             Self::DirectRequest => super::sse::DIRECT_REQUEST_EVENT,
             Self::GroupJoinRequest => super::sse::GROUP_JOIN_REQUEST_EVENT,
+            Self::DirectSend => "direct_send",
             Self::Broadcast => BROADCAST_RESYNC_STREAM,
         }
     }
@@ -940,9 +952,11 @@ impl ResyncStream {
 struct WsPendingResync {
     direct_request_pending: AtomicBool,
     group_join_request_pending: AtomicBool,
+    direct_send_pending: AtomicBool,
     broadcast_pending: AtomicBool,
     direct_request_drops: AtomicU64,
     group_join_request_drops: AtomicU64,
+    direct_send_drops: AtomicU64,
     broadcast_drops: AtomicU64,
     notify: tokio::sync::Notify,
 }
@@ -959,6 +973,10 @@ impl WsPendingResync {
                     .fetch_add(1, Ordering::Relaxed);
                 self.group_join_request_pending
                     .store(true, Ordering::Release);
+            }
+            ResyncStream::DirectSend => {
+                self.direct_send_drops.fetch_add(1, Ordering::Relaxed);
+                self.direct_send_pending.store(true, Ordering::Release);
             }
             ResyncStream::Broadcast => {
                 self.broadcast_drops.fetch_add(1, Ordering::Relaxed);
@@ -977,6 +995,9 @@ impl WsPendingResync {
                 self.group_join_request_pending
                     .store(true, Ordering::Release);
             }
+            ResyncStream::DirectSend => {
+                self.direct_send_pending.store(true, Ordering::Release);
+            }
             ResyncStream::Broadcast => {
                 self.broadcast_pending.store(true, Ordering::Release);
             }
@@ -985,8 +1006,10 @@ impl WsPendingResync {
     }
 
     fn mark_broadcast_lagged(&self) {
+        self.direct_request_pending.store(true, Ordering::Release);
         self.group_join_request_pending
             .store(true, Ordering::Release);
+        self.direct_send_pending.store(true, Ordering::Release);
         self.broadcast_pending.store(true, Ordering::Release);
         self.notify.notify_one();
     }
@@ -994,6 +1017,7 @@ impl WsPendingResync {
     fn has_pending(&self) -> bool {
         self.direct_request_pending.load(Ordering::Acquire)
             || self.group_join_request_pending.load(Ordering::Acquire)
+            || self.direct_send_pending.load(Ordering::Acquire)
             || self.broadcast_pending.load(Ordering::Acquire)
     }
 
@@ -1005,6 +1029,8 @@ impl WsPendingResync {
             .swap(false, Ordering::AcqRel)
         {
             Some(ResyncStream::GroupJoinRequest)
+        } else if self.direct_send_pending.swap(false, Ordering::AcqRel) {
+            Some(ResyncStream::DirectSend)
         } else if self.broadcast_pending.swap(false, Ordering::AcqRel) {
             Some(ResyncStream::Broadcast)
         } else {
@@ -1023,6 +1049,7 @@ impl WsPendingResync {
             ResyncStream::GroupJoinRequest => {
                 self.group_join_request_pending.load(Ordering::Acquire)
             }
+            ResyncStream::DirectSend => self.direct_send_pending.load(Ordering::Acquire),
             ResyncStream::Broadcast => self.broadcast_pending.load(Ordering::Acquire),
         }
     }
@@ -1032,6 +1059,7 @@ impl WsPendingResync {
         match stream {
             ResyncStream::DirectRequest => self.direct_request_drops.load(Ordering::Relaxed),
             ResyncStream::GroupJoinRequest => self.group_join_request_drops.load(Ordering::Relaxed),
+            ResyncStream::DirectSend => self.direct_send_drops.load(Ordering::Relaxed),
             ResyncStream::Broadcast => self.broadcast_drops.load(Ordering::Relaxed),
         }
     }
@@ -1776,6 +1804,21 @@ fn spawn_navigation_forwarder(
                         }
                         super::routes::direct_outbox::DIRECT_SEND_EXPIRED_EVENT => {
                             WsOutbound::DirectSendExpired { data: event.data }
+                        }
+                        super::routes::direct_outbox::DIRECT_SEND_DELIVERED_EVENT => {
+                            WsOutbound::DirectSendDelivered { data: event.data }
+                        }
+                        super::routes::direct_outbox::DIRECT_SEND_FAILED_EVENT => {
+                            WsOutbound::DirectSendFailed { data: event.data }
+                        }
+                        super::routes::direct_outbox::DIRECT_SEND_CANCELLED_EVENT => {
+                            WsOutbound::DirectSendCancelled { data: event.data }
+                        }
+                        super::routes::DIRECT_REQUEST_ACCEPTED_EVENT => {
+                            WsOutbound::DirectRequestAccepted { data: event.data }
+                        }
+                        super::routes::DIRECT_REQUEST_DROPPED_EVENT => {
+                            WsOutbound::DirectRequestDropped { data: event.data }
                         }
                         super::system_events::NETWORK_RESUME_EVENT => {
                             WsOutbound::SystemNetworkResume { data: event.data }
@@ -7398,6 +7441,385 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn outbox_receipts_and_request_outcomes_push_once_on_events_direct_events_ws_and_ws_direct(
+    ) -> anyhow::Result<()> {
+        use axum::response::IntoResponse as _;
+        use futures_util::StreamExt as _;
+
+        let (state, _dir) = isolated_ws_test_state().await;
+        state
+            .direct_send_outbox
+            .emit_events_to(state.broadcast_tx.clone());
+        state
+            .direct_send_outbox
+            .set_local_agent_id(hex::encode(state.agent.agent_id().as_bytes()));
+
+        let (addr, shutdown) = spawn_test_ws_server(Arc::clone(&state), true).await;
+        let (mut ws_general, _) =
+            tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await?;
+        assert_eq!(next_ws_json(&mut ws_general).await["type"], "connected");
+        let (mut ws_direct, _) =
+            tokio_tungstenite::connect_async(format!("ws://{addr}/ws/direct")).await?;
+        assert_eq!(next_ws_json(&mut ws_direct).await["type"], "connected");
+
+        let durable_owner = crate::server::rider_auth::ActorContext::Owner { durable: true };
+        let events_resp = super::super::sse::events_sse(
+            State(Arc::clone(&state)),
+            Some(axum::extract::Extension(durable_owner.clone())),
+            axum::extract::Query(super::super::sse::EventsParams::default()),
+        )
+        .await
+        .into_response();
+        let mut events_stream = events_resp.into_body().into_data_stream();
+
+        let direct_params: super::super::sse::DirectEventsParams =
+            serde_json::from_value(serde_json::json!({})).expect("default direct events params");
+        let direct_events_resp = super::super::sse::direct_events_sse(
+            State(Arc::clone(&state)),
+            axum::extract::Query(direct_params),
+        )
+        .await
+        .into_response();
+        let mut direct_events_stream = direct_events_resp.into_body().into_data_stream();
+
+        let peer = crate::identity::AgentId([0x5a; 32]);
+        let peer_hex = hex::encode(peer.as_bytes());
+        let peer_machine = crate::identity::MachineId([0x5b; 32]);
+        let self_id = state.agent.agent_id();
+        let now_ms = crate::dm::now_unix_ms();
+
+        let mk_ob = |lid: &str, until_ms: u64| {
+            let rid = crate::dm::DmLogicalId::parse(lid)
+                .unwrap()
+                .request_id(self_id, peer);
+            crate::server::routes::direct_outbox::DirectSendObligation {
+                recipient: peer_hex.clone(),
+                logical_id: lid.to_string(),
+                request_id: hex::encode(rid),
+                payload: format!("msg-{lid}").into_bytes(),
+                deliver_until_ms: until_ms,
+                first_seen_ms: now_ms,
+                retry_count: 0,
+                next_retry_at_ms: 0,
+                last_error: None,
+                options: Default::default(),
+            }
+        };
+        let empty_ledger = crate::server::routes::direct_outbox::LedgerReceipt {
+            status: crate::dm::DmReceiptStatus::Unknown,
+            digest: None,
+            machine: None,
+        };
+        let pinned_ledger = |_: &[u8; 16]| crate::server::routes::direct_outbox::LedgerReceipt {
+            status: crate::dm::DmReceiptStatus::Pending,
+            digest: None,
+            machine: Some(peer_machine),
+        };
+
+        struct FixedTransport(Result<(), crate::dm::DmError>);
+        impl crate::server::routes::direct_outbox::DirectSendTransport for FixedTransport {
+            fn recipient_blocked(
+                &self,
+                _recipient: crate::identity::AgentId,
+            ) -> crate::server::routes::direct_outbox::TransportFuture<'_, bool> {
+                Box::pin(async { false })
+            }
+            fn send(
+                &self,
+                _recipient: crate::identity::AgentId,
+                _payload: Vec<u8>,
+                _config: crate::dm::DmSendConfig,
+                _budget: Duration,
+            ) -> crate::server::routes::direct_outbox::TransportFuture<
+                '_,
+                Result<(), crate::dm::DmError>,
+            > {
+                let res = match &self.0 {
+                    Ok(()) => Ok(()),
+                    Err(_) => Err(crate::dm::DmError::Timeout {
+                        retries: 0,
+                        elapsed: Duration::from_secs(1),
+                        reason: crate::dm::TimeoutReason::AckTimeout,
+                        stages: None,
+                    }),
+                };
+                Box::pin(async move { res })
+            }
+        }
+
+        assert_eq!(
+            state
+                .direct_send_outbox
+                .enqueue(mk_ob("surf-deliv", now_ms + 60_000), empty_ledger)
+                .await,
+            crate::server::routes::direct_outbox::EnqueueOutcome::Queued
+        );
+        state
+            .direct_send_outbox
+            .step(
+                crate::server::routes::direct_outbox::DirectSendNow {
+                    wall_ms: now_ms,
+                    mono_ms: 0,
+                },
+                &|_| empty_ledger,
+                &FixedTransport(Ok(())),
+            )
+            .await;
+
+        let late_ob = mk_ob("surf-late", now_ms + 10_000);
+        let late_rid = late_ob.request_id_bytes().unwrap();
+        assert_eq!(
+            state
+                .direct_send_outbox
+                .enqueue(late_ob, empty_ledger)
+                .await,
+            crate::server::routes::direct_outbox::EnqueueOutcome::Queued
+        );
+        state
+            .direct_send_outbox
+            .step(
+                crate::server::routes::direct_outbox::DirectSendNow {
+                    wall_ms: now_ms,
+                    mono_ms: 0,
+                },
+                &pinned_ledger,
+                &FixedTransport(Err(crate::dm::DmError::NoRelayCandidate)),
+            )
+            .await;
+        state
+            .direct_send_outbox
+            .step(
+                crate::server::routes::direct_outbox::DirectSendNow {
+                    wall_ms: now_ms + 10_000,
+                    mono_ms: 10_000,
+                },
+                &pinned_ledger,
+                &FixedTransport(Err(crate::dm::DmError::NoRelayCandidate)),
+            )
+            .await;
+        assert!(
+            state
+                .direct_send_outbox
+                .settle_late_ack(&late_rid, &peer, &peer_machine)
+                .await
+        );
+
+        assert_eq!(
+            state
+                .direct_send_outbox
+                .enqueue(mk_ob("surf-fail", now_ms + 60_000), empty_ledger)
+                .await,
+            crate::server::routes::direct_outbox::EnqueueOutcome::Queued
+        );
+        assert_eq!(
+            state
+                .direct_send_outbox
+                .drop_recipient(
+                    &peer,
+                    crate::server::routes::direct_outbox::RECIPIENT_BLOCKED
+                )
+                .await,
+            1
+        );
+
+        let cancel_ob = mk_ob("surf-cancel", now_ms + 60_000);
+        let cancel_rid = cancel_ob.request_id_bytes().unwrap();
+        assert_eq!(
+            state
+                .direct_send_outbox
+                .enqueue(cancel_ob, empty_ledger)
+                .await,
+            crate::server::routes::direct_outbox::EnqueueOutcome::Queued
+        );
+        assert_eq!(
+            state.direct_send_outbox.cancel(&peer, &cancel_rid).await,
+            crate::server::routes::direct_outbox::CancelOutcome::Cancelled
+        );
+
+        let sender_kp = crate::identity::AgentKeypair::generate()?;
+        let machine_kp = crate::identity::MachineKeypair::generate()?;
+        let mk_dm_req = |rid_byte: u8| crate::dm_requests::NewDmRequest {
+            request_id: [rid_byte; 16],
+            sender_agent_id: hex::encode(sender_kp.agent_id().as_bytes()),
+            sender_machine_id: hex::encode(machine_kp.machine_id().as_bytes()),
+            sender_user_id: hex::encode([0x93; 32]),
+            origin_authenticated: true,
+            sender_pubkey: sender_kp.public_key().0.to_vec(),
+            payload: b"hello request".to_vec(),
+            content_type: "text/plain".to_string(),
+            received_at_ms: now_ms,
+            protocol_version: 2,
+        };
+        let crate::dm_requests::EnqueueOutcome::Inserted(req_accept_id) = state
+            .dm_requests
+            .enqueue_async(mk_dm_req(0x91), now_ms)
+            .await
+            .map_err(anyhow::Error::msg)?
+        else {
+            anyhow::bail!("expected Inserted");
+        };
+        let crate::dm_requests::EnqueueOutcome::Inserted(req_drop_id) = state
+            .dm_requests
+            .enqueue_async(mk_dm_req(0x92), now_ms + 1)
+            .await
+            .map_err(anyhow::Error::msg)?
+        else {
+            anyhow::bail!("expected Inserted");
+        };
+
+        let accept_resp = crate::server::routes::direct_requests_accept(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(durable_owner.clone()),
+            axum::extract::Path(req_accept_id.clone()),
+            axum::body::Bytes::new(),
+        )
+        .await;
+        assert_eq!(accept_resp.status(), axum::http::StatusCode::OK);
+
+        let drop_resp = crate::server::routes::direct_requests_drop(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(durable_owner),
+            axum::extract::Path(req_drop_id.clone()),
+            axum::body::Bytes::new(),
+        )
+        .await;
+        assert_eq!(drop_resp.status(), axum::http::StatusCode::OK);
+
+        let expected: Vec<(&str, Option<bool>)> = vec![
+            ("direct_send.delivered", Some(false)),
+            ("direct_send.expired", None),
+            ("direct_send.delivered", Some(true)),
+            ("direct_send.failed", None),
+            ("direct_send.cancelled", None),
+            ("direct.request.accepted", None),
+            ("direct.request.dropped", None),
+        ];
+
+        let mut ws_general_outcomes = Vec::new();
+        while ws_general_outcomes.len() < expected.len() {
+            let frame = next_ws_json(&mut ws_general).await;
+            let ty = frame["type"].as_str().unwrap_or_default().to_string();
+            if ty == "direct.request" || ty == "direct_message" {
+                continue;
+            }
+            let late = frame["data"].get("late").and_then(|v| v.as_bool());
+            ws_general_outcomes.push((ty, late, frame));
+        }
+        for (idx, (exp_ty, exp_late)) in expected.iter().enumerate() {
+            assert_eq!(ws_general_outcomes[idx].0, *exp_ty, "plain /ws frame {idx}");
+            assert_eq!(
+                ws_general_outcomes[idx].1, *exp_late,
+                "plain /ws late {idx}"
+            );
+        }
+        assert_eq!(ws_general_outcomes[5].2["data"]["id"], req_accept_id);
+        assert_eq!(ws_general_outcomes[6].2["data"]["dropped_id"], req_drop_id);
+
+        let mut ws_outcomes = Vec::new();
+        while ws_outcomes.len() < expected.len() {
+            let frame = next_ws_json(&mut ws_direct).await;
+            let ty = frame["type"].as_str().unwrap_or_default().to_string();
+            if ty == "direct.request" || ty == "direct_message" {
+                continue;
+            }
+            let late = frame["data"].get("late").and_then(|v| v.as_bool());
+            ws_outcomes.push((ty, late, frame));
+        }
+        for (idx, (exp_ty, exp_late)) in expected.iter().enumerate() {
+            assert_eq!(ws_outcomes[idx].0, *exp_ty, "ws/direct frame {idx}");
+            assert_eq!(ws_outcomes[idx].1, *exp_late, "ws/direct late {idx}");
+        }
+        assert_eq!(ws_outcomes[5].2["data"]["id"], req_accept_id);
+        assert_eq!(ws_outcomes[6].2["data"]["dropped_id"], req_drop_id);
+
+        while let Ok(Some(Ok(msg))) =
+            tokio::time::timeout(Duration::from_millis(120), ws_general.next()).await
+        {
+            if let tokio_tungstenite::tungstenite::Message::Text(text) = msg {
+                let val: serde_json::Value = serde_json::from_str(&text)?;
+                if matches!(val["type"].as_str(), Some("pong" | "direct_message")) {
+                    continue;
+                }
+                anyhow::bail!("unexpected duplicate frame on plain /ws: {val}");
+            }
+        }
+
+        while let Ok(Some(Ok(msg))) =
+            tokio::time::timeout(Duration::from_millis(120), ws_direct.next()).await
+        {
+            if let tokio_tungstenite::tungstenite::Message::Text(text) = msg {
+                let val: serde_json::Value = serde_json::from_str(&text)?;
+                if matches!(val["type"].as_str(), Some("pong" | "direct_message")) {
+                    continue;
+                }
+                anyhow::bail!("unexpected duplicate frame on /ws/direct: {val}");
+            }
+        }
+
+        async fn collect_sse_outcomes<S, E>(
+            stream: &mut S,
+            want: usize,
+        ) -> anyhow::Result<Vec<(String, Option<bool>, serde_json::Value)>>
+        where
+            S: futures_util::Stream<Item = Result<axum::body::Bytes, E>> + Unpin,
+            E: std::fmt::Display,
+        {
+            let mut buf = String::new();
+            let mut out = Vec::new();
+            while out.len() < want {
+                let chunk = tokio::time::timeout(Duration::from_secs(3), stream.next())
+                    .await
+                    .map_err(|_| anyhow::anyhow!("SSE stream timed out; got {out:?}"))?
+                    .ok_or_else(|| anyhow::anyhow!("SSE stream closed early"))?
+                    .map_err(|e| anyhow::anyhow!("SSE chunk error: {e}"))?;
+                buf.push_str(&String::from_utf8_lossy(&chunk));
+                while let Some(pos) = buf.find("\n\n") {
+                    let raw_frame = buf[..pos].to_string();
+                    buf = buf[pos + 2..].to_string();
+                    let mut ev_name: Option<String> = None;
+                    let mut data_str: Option<String> = None;
+                    for line in raw_frame.lines() {
+                        if let Some(ev) = line.strip_prefix("event:") {
+                            ev_name = Some(ev.trim().to_string());
+                        } else if let Some(d) = line.strip_prefix("data:") {
+                            data_str = Some(d.trim().to_string());
+                        }
+                    }
+                    let Some(ev) = ev_name else { continue };
+                    if matches!(ev.as_str(), "direct.request" | "direct_message") {
+                        continue;
+                    }
+                    let val: serde_json::Value =
+                        serde_json::from_str(data_str.as_deref().unwrap_or("{}"))?;
+                    let late = val["data"].get("late").and_then(|v| v.as_bool());
+                    out.push((ev, late, val));
+                }
+            }
+            Ok(out)
+        }
+
+        let events_outcomes = collect_sse_outcomes(&mut events_stream, expected.len()).await?;
+        let direct_sse_outcomes =
+            collect_sse_outcomes(&mut direct_events_stream, expected.len()).await?;
+
+        for (idx, (exp_ty, exp_late)) in expected.iter().enumerate() {
+            assert_eq!(events_outcomes[idx].0, *exp_ty, "/events frame {idx}");
+            assert_eq!(events_outcomes[idx].1, *exp_late, "/events late {idx}");
+            assert_eq!(
+                direct_sse_outcomes[idx].0, *exp_ty,
+                "/direct/events frame {idx}"
+            );
+            assert_eq!(
+                direct_sse_outcomes[idx].1, *exp_late,
+                "/direct/events late {idx}"
+            );
+        }
+
+        let _ = shutdown.send(());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn ws_direct_reconnect_backfill_recovers_missed_direct_request() -> anyhow::Result<()> {
         let (state, _dir) = isolated_ws_test_state().await;
         let (addr, shutdown) = spawn_test_ws_server(Arc::clone(&state), true).await;
@@ -8037,7 +8459,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ws_direct_lagged_broadcast_emits_group_join_request_resync() -> anyhow::Result<()> {
+    async fn ws_lagged_broadcast_emits_resync_for_every_broadcast_stream() -> anyhow::Result<()> {
         let (state, _dir) = isolated_ws_test_state().await;
         let (addr, shutdown) = spawn_test_ws_server(Arc::clone(&state), true).await;
 
@@ -8055,21 +8477,22 @@ mod tests {
             });
         }
 
-        let resync_direct = loop {
-            let val = next_ws_json(&mut ws_direct).await;
-            if val["type"] == "resync" {
-                break val;
+        for ws in [&mut ws_direct, &mut ws_general] {
+            for expected in [
+                "direct.request",
+                "group.join_request",
+                "direct_send",
+                "broadcast",
+            ] {
+                let resync = loop {
+                    let val = next_ws_json(ws).await;
+                    if val["type"] == "resync" {
+                        break val;
+                    }
+                };
+                assert_eq!(resync["stream"], expected);
             }
-        };
-        assert_eq!(resync_direct["stream"], "group.join_request");
-
-        let resync_general = loop {
-            let val = next_ws_json(&mut ws_general).await;
-            if val["type"] == "resync" {
-                break val;
-            }
-        };
-        assert_eq!(resync_general["stream"], "group.join_request");
+        }
 
         let _ = shutdown.send(());
         Ok(())
@@ -9372,7 +9795,7 @@ mod tests {
 
         for (label, ws) in [("/ws", &mut ws_general), ("/ws/direct", &mut ws_direct)] {
             let mut streams = HashSet::new();
-            while streams.len() < 2 {
+            while streams.len() < 4 {
                 let val = next_ws_json(ws).await;
                 if val["type"] == "resync" {
                     if let Some(s) = val["stream"].as_str() {

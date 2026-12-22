@@ -2084,6 +2084,340 @@ async fn rider_dm_ack_by_msg_id_keeps_earlier_unread_dm_visible() {
     assert_eq!(bodies(&after), vec!["earlier-dm".to_string()]);
 }
 
+#[tokio::test]
+async fn rider_events_sse_delivers_only_owning_rider_direct_send_events_when_dm_send_scoped() {
+    use futures::StreamExt as _;
+
+    let local = Local::new().await;
+    local
+        .state
+        .direct_send_outbox
+        .emit_events_to(local.state.broadcast_tx.clone());
+    local
+        .state
+        .direct_send_outbox
+        .set_local_agent_id(local.hex());
+
+    let make_rider = |scopes: &[&str]| {
+        let local_state = Arc::clone(&local.state);
+        let owner = clone_user(&local.owner);
+        let daemon_hex = local.hex();
+        let scopes_vec: Vec<String> = scopes.iter().map(|s| (*s).to_string()).collect();
+        async move {
+            let sub = AgentKeypair::generate().unwrap();
+            let sub_hex = hex::encode(sub.agent_id().as_bytes());
+            let now = unix_now_secs();
+            let delegation = delegation_for(&owner, &sub, &daemon_hex, &[], now);
+            let (_tok, record) = local_state
+                .rider_tokens
+                .lock()
+                .await
+                .issue(
+                    sub_hex.clone(),
+                    Vec::new(),
+                    None,
+                    600,
+                    "dd".repeat(32),
+                    None,
+                    Some(delegation),
+                    now,
+                    scopes_vec.clone(),
+                )
+                .await
+                .unwrap();
+            (
+                sub,
+                LocalRider {
+                    sub_hex: sub_hex.clone(),
+                    actor: ActorContext::Rider {
+                        sub_agent_id: sub_hex,
+                        token_id: record.token_id,
+                        token_hash: record.token_hash.clone(),
+                        groups: Vec::new(),
+                        scopes: scopes_vec,
+                    },
+                    record,
+                },
+            )
+        }
+    };
+
+    let (sub_a, rider_a) = make_rider(&["inbox:read", "dm:read", "dm:send"]).await;
+    let (sub_b, _rider_b) = make_rider(&["inbox:read", "dm:read", "dm:send"]).await;
+    let (sub_c, rider_c) = make_rider(&["inbox:read", "dm:read"]).await;
+
+    let resp_a = rider_events_sse(
+        State(Arc::clone(&local.state)),
+        axum::extract::Extension(rider_a.actor.clone()),
+        Query(RiderEventsParams { after_id: None }),
+    )
+    .await;
+    assert_eq!(resp_a.status(), StatusCode::OK);
+    let mut stream_a = resp_a.into_body().into_data_stream();
+
+    let resp_c = rider_events_sse(
+        State(Arc::clone(&local.state)),
+        axum::extract::Extension(rider_c.actor.clone()),
+        Query(RiderEventsParams { after_id: None }),
+    )
+    .await;
+    assert_eq!(resp_c.status(), StatusCode::OK);
+    let mut stream_c = resp_c.into_body().into_data_stream();
+
+    let peer = AgentId([0x7a; 32]);
+    let peer_hex = hex::encode(peer.as_bytes());
+    let target_sub = hex::encode([0x7b; 32]);
+    let now_ms = x0x::dm::now_unix_ms();
+    let self_id = local.state.agent.agent_id();
+    let empty_ledger = crate::server::routes::direct_outbox::LedgerReceipt {
+        status: x0x::dm::DmReceiptStatus::Unknown,
+        digest: None,
+        machine: None,
+    };
+
+    struct OkTransport;
+    impl crate::server::routes::direct_outbox::DirectSendTransport for OkTransport {
+        fn recipient_blocked(
+            &self,
+            _recipient: AgentId,
+        ) -> crate::server::routes::direct_outbox::TransportFuture<'_, bool> {
+            Box::pin(async { false })
+        }
+        fn send(
+            &self,
+            _recipient: AgentId,
+            _payload: Vec<u8>,
+            _config: x0x::dm::DmSendConfig,
+            _budget: Duration,
+        ) -> crate::server::routes::direct_outbox::TransportFuture<'_, Result<(), x0x::dm::DmError>>
+        {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let mk_rider_payload = |sub: &AgentKeypair, body: &str| {
+        let scope = format!("dm:{target_sub}");
+        let env = RiderDmEnvelope {
+            version: RIDER_DM_ENVELOPE_VERSION,
+            content_type: RIDER_DM_CONTENT_TYPE.to_string(),
+            target_sub_agent_id: target_sub.clone(),
+            body: body.to_string(),
+            rider_provenance: rider_provenance_for(
+                &local.owner,
+                sub,
+                &local.hex(),
+                &scope,
+                std::slice::from_ref(&scope),
+            ),
+        };
+        serde_json::to_vec(&env).unwrap()
+    };
+    let mk_ob = |lid: &str, payload: Vec<u8>, until_ms: u64| {
+        let rid = x0x::dm::DmLogicalId::parse(lid)
+            .unwrap()
+            .request_id(self_id, peer);
+        crate::server::routes::direct_outbox::DirectSendObligation {
+            recipient: peer_hex.clone(),
+            logical_id: lid.to_string(),
+            request_id: hex::encode(rid),
+            payload,
+            deliver_until_ms: until_ms,
+            first_seen_ms: now_ms,
+            retry_count: 0,
+            next_retry_at_ms: 0,
+            last_error: None,
+            options: Default::default(),
+        }
+    };
+
+    let mut forged_env: RiderDmEnvelope =
+        serde_json::from_slice(&mk_rider_payload(&sub_b, "forged")).unwrap();
+    forged_env.rider_provenance.sub_agent_id = rider_a.sub_hex.clone();
+    let forged_payload = serde_json::to_vec(&forged_env).unwrap();
+
+    for ob in [
+        mk_ob("owner-plain", b"owner-private-dm".to_vec(), now_ms + 60_000),
+        mk_ob(
+            "rider-b-send",
+            mk_rider_payload(&sub_b, "b-dm"),
+            now_ms + 60_000,
+        ),
+        mk_ob(
+            "rider-c-send",
+            mk_rider_payload(&sub_c, "c-dm"),
+            now_ms + 60_000,
+        ),
+        mk_ob("forged-a-send", forged_payload, now_ms + 60_000),
+        mk_ob(
+            "rider-a-deliv",
+            mk_rider_payload(&sub_a, "a-dm-1"),
+            now_ms + 60_000,
+        ),
+        mk_ob(
+            "rider-a-exp",
+            mk_rider_payload(&sub_a, "a-dm-2"),
+            now_ms + 5_000,
+        ),
+    ] {
+        assert_eq!(
+            local
+                .state
+                .direct_send_outbox
+                .enqueue(ob, empty_ledger)
+                .await,
+            crate::server::routes::direct_outbox::EnqueueOutcome::Queued
+        );
+    }
+
+    local
+        .state
+        .direct_send_outbox
+        .step(
+            crate::server::routes::direct_outbox::DirectSendNow {
+                wall_ms: now_ms + 5_000,
+                mono_ms: 0,
+            },
+            &|_| empty_ledger,
+            &OkTransport,
+        )
+        .await;
+
+    let mut seen_a = Vec::new();
+    let mut raw_a = String::new();
+    while seen_a.len() < 2 {
+        let chunk = tokio::time::timeout(Duration::from_secs(3), stream_a.next())
+            .await
+            .expect("rider A SSE timed out")
+            .expect("rider A stream ended")
+            .expect("rider A chunk");
+        raw_a.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(pos) = raw_a.find("\n\n") {
+            let frame = raw_a[..pos].to_string();
+            raw_a = raw_a[pos + 2..].to_string();
+            let mut ev_name = None;
+            let mut data_str = None;
+            for line in frame.lines() {
+                if let Some(ev) = line.strip_prefix("event:") {
+                    ev_name = Some(ev.trim().to_string());
+                } else if let Some(d) = line.strip_prefix("data:") {
+                    data_str = Some(d.trim().to_string());
+                }
+            }
+            if let (Some(ev), Some(d)) = (ev_name, data_str) {
+                if ev.starts_with("direct_send.") {
+                    let val: serde_json::Value = serde_json::from_str(&d).unwrap();
+                    seen_a.push((ev, val["data"]["logical_id"].as_str().unwrap().to_string()));
+                }
+            }
+        }
+    }
+    seen_a.sort();
+    assert_eq!(
+        seen_a,
+        vec![
+            (
+                "direct_send.delivered".to_string(),
+                "rider-a-deliv".to_string()
+            ),
+            ("direct_send.expired".to_string(), "rider-a-exp".to_string()),
+        ]
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), stream_a.next())
+            .await
+            .is_err(),
+        "rider A must not receive owner, other-rider, or forged direct_send events"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), stream_c.next())
+            .await
+            .is_err(),
+        "rider C without dm:send scope must not receive direct_send events"
+    );
+
+    let late_ob = mk_ob(
+        "rider-a-late",
+        mk_rider_payload(&sub_a, "a-dm-3"),
+        now_ms + 5_000,
+    );
+    let late_rid = late_ob.request_id_bytes().unwrap();
+    let late_digest = late_ob.payload_digest();
+    let peer_machine = x0x::identity::MachineId([0x7c; 32]);
+    let outbox = &local.state.direct_send_outbox;
+    assert_eq!(
+        outbox.enqueue(late_ob, empty_ledger).await,
+        crate::server::routes::direct_outbox::EnqueueOutcome::Queued
+    );
+    outbox
+        .note_attempts(vec![(
+            late_rid,
+            peer_hex.clone(),
+            late_digest,
+            peer_machine,
+        )])
+        .await
+        .unwrap();
+    let expiry = crate::server::routes::direct_outbox::DirectSendNow {
+        wall_ms: now_ms + 5_000,
+        mono_ms: 0,
+    };
+    outbox.step(expiry, &|_| empty_ledger, &OkTransport).await;
+    // Reloading replaces the in-memory ledger with the stored one.
+    outbox.load_at(expiry).await.unwrap();
+    assert!(
+        outbox
+            .settle_late_ack(&late_rid, &peer, &peer_machine)
+            .await
+    );
+    while !raw_a.contains("event: direct_send.delivered") || !raw_a.ends_with("\n\n") {
+        let chunk = tokio::time::timeout(Duration::from_secs(3), stream_a.next())
+            .await
+            .expect("rider A must receive its late delivery after a restart")
+            .expect("rider A stream ended")
+            .expect("rider A chunk");
+        raw_a.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    let late_event: serde_json::Value = raw_a
+        .split("\n\n")
+        .find(|frame| frame.contains("event: direct_send.delivered"))
+        .and_then(|frame| frame.lines().find_map(|l| l.strip_prefix("data: ")))
+        .map(|data| serde_json::from_str(data).unwrap())
+        .expect("delivered frame data");
+    assert_eq!(late_event["data"]["logical_id"], "rider-a-late");
+    assert_eq!(late_event["data"]["sub_agent_id"], rider_a.sub_hex);
+    assert_eq!(late_event["data"]["late"], true);
+    raw_a.clear();
+
+    for seq in 0..300u16 {
+        let _ = local.state.broadcast_tx.send(crate::server::sse::SseEvent {
+            event_type: "test.noise".to_string(),
+            data: serde_json::json!({ "seq": seq }),
+        });
+    }
+    let mut saw_resync_a = false;
+    while !saw_resync_a {
+        let chunk = tokio::time::timeout(Duration::from_secs(3), stream_a.next())
+            .await
+            .expect("rider A lag resync timed out")
+            .expect("rider A stream ended")
+            .expect("rider A chunk");
+        raw_a.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(pos) = raw_a.find("\n\n") {
+            let frame = raw_a[..pos].to_string();
+            raw_a = raw_a[pos + 2..].to_string();
+            if frame.contains("event: resync") && frame.contains("\"stream\":\"direct_send\"") {
+                saw_resync_a = true;
+            }
+        }
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), stream_c.next())
+            .await
+            .is_err(),
+        "rider C without dm:send scope must not receive direct_send resync notices"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rider_events_sse_streams_commits_and_auto_replies_immediately_without_poll_tick() {
     use futures::StreamExt as _;

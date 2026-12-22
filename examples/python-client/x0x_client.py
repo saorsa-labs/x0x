@@ -249,8 +249,10 @@ class SendReceipt:
     the winning ACK. When ``outcome == "queued"`` (``receipt.queued`` is
     ``True``), the daemon returned HTTP 202 and held the send in its durable
     outbox under ``logical_id`` until ``deliver_until_ms`` (24 h by default);
-    it has NOT been committed by the recipient yet — poll
-    ``GET /direct/receipts/{logical_id}`` for terminal state. With the durable
+    it has NOT been committed by the recipient yet — subscribe to
+    ``direct_send.*`` push events on ``/direct/events`` or ``/ws/direct`` (or
+    pass ``?wait=<secs>`` to ``GET /direct/receipts/{logical_id}``) for
+    terminal state. With the durable
     default (``require_durable_app_ack``, on since v0.38.0), a 200 receipt
     means the recipient daemon durably committed the message and completed
     local dispatch — at-least-once across a recipient restart, never
