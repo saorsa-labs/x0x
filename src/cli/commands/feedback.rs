@@ -11,6 +11,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
+use x0x_client::redact::{
+    redact_inline_secret_patterns, redact_line_assignments, redact_quoted, strip_pem_blocks,
+    Redactor,
+};
 
 use crate::cli::{DaemonClient, OutputFormat};
 
@@ -28,19 +32,19 @@ const MIN_MNEMONIC_RUN: usize = 12;
 const MIN_B64_BLOB_LEN: usize = 32;
 const MAX_DEFAULT_COLLISIONS: u32 = 99;
 
-/// Sanitizer combining `server::report::Redactor`, `harness_supervisor` secret
-/// scrubbers, and extra rules for recovery phrases, emails, JWTs, private-key
-/// assignments, and all-letter base64 blobs.
+/// Sanitizer combining the shared `x0x_client::redact` rules with extra rules
+/// for recovery phrases, emails, JWTs, private-key assignments, and all-letter
+/// base64 blobs.
 #[derive(Debug, Clone)]
 pub struct FeedbackSanitizer {
-    redactor: crate::server::report::Redactor,
+    redactor: Redactor,
 }
 
 impl FeedbackSanitizer {
     #[must_use]
     pub fn new(known_secrets: Vec<String>, home_dir: Option<&Path>) -> Self {
         Self {
-            redactor: crate::server::report::Redactor::new(known_secrets, None, home_dir, None),
+            redactor: Redactor::new(known_secrets, None, home_dir, None),
         }
     }
 
@@ -48,17 +52,15 @@ impl FeedbackSanitizer {
     #[must_use]
     pub fn sanitize(&self, input: &str) -> String {
         let mut text = strip_ansi_and_control(input);
-        text = crate::server::harness_supervisor::strip_pem_blocks(&text);
+        text = strip_pem_blocks(&text);
         text = redact_recovery_phrases(&text);
         text = text
             .split('\n')
             .map(|line| {
                 let line = redact_multi_word_secrets(line);
-                let inline =
-                    crate::server::harness_supervisor::redact_inline_secret_patterns(&line);
+                let inline = redact_inline_secret_patterns(&line);
                 let extra_inline = redact_extra_inline_tokens(&inline);
-                let assigned =
-                    crate::server::harness_supervisor::redact_line_assignments(&extra_inline);
+                let assigned = redact_line_assignments(&extra_inline);
                 redact_extra_assignments(&assigned)
             })
             .collect::<Vec<_>>()
@@ -76,10 +78,10 @@ impl FeedbackSanitizer {
         let reduced = if trimmed.starts_with('{') {
             match serde_json::from_str::<serde_json::Value>(trimmed) {
                 Ok(value) => summarize_json_log(&value),
-                Err(_) => crate::server::report::redact_quoted(trimmed),
+                Err(_) => redact_quoted(trimmed),
             }
         } else {
-            crate::server::report::redact_quoted(trimmed)
+            redact_quoted(trimmed)
         };
         truncate_chars(&self.sanitize(&reduced), MAX_LOG_LINE_CHARS)
     }
@@ -97,7 +99,7 @@ fn summarize_json_log(value: &serde_json::Value) -> String {
         field("timestamp"),
         field("level"),
         field("target"),
-        crate::server::report::redact_quoted(message)
+        redact_quoted(message)
     )
 }
 
@@ -948,7 +950,7 @@ pub async fn collect_feedback_snapshot(
         .unwrap_or(0);
 
     let mut snap = FeedbackSnapshot {
-        version: crate::VERSION.to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         generated_unix,
@@ -1412,16 +1414,33 @@ mod tests {
         .unwrap();
         std::fs::write(
             data.join("harnesses.json"),
-            crate::server::harness_supervisor::registry_file_json_for_test(&[serde_json::json!({
-                "label": "claude",
-                "sub_agent_id": "cd".repeat(32),
-                "group_id": "room",
-                "bin": "claude",
-                "adapter": "claude",
-                "auto_wake": true,
-                "allow_foreign_wake": true,
-                "foreign_wake_profile": "text_only",
-            })]),
+            serde_json::json!({
+                "schema_version": 3,
+                "harnesses": {
+                    "claude": {
+                        "label": "claude",
+                        "sub_agent_id": "cd".repeat(32),
+                        "group_id": "room",
+                        "bin": "claude",
+                        "adapter": "claude",
+                        "cwd": null,
+                        "auto_wake": true,
+                        "allow_foreign_wake": true,
+                        "foreign_wake_profile": "text_only",
+                        "wake_delay_secs": 5,
+                        "max_wakes_per_hour": 30,
+                        "max_wakes_per_day": 200,
+                        "max_foreign_wakes_per_sender_hour": 20,
+                        "max_foreign_wakes_per_sender_day": 100,
+                        "foreign_sender_overrides": [{
+                            "sender_agent_id": "ef".repeat(32),
+                            "max_wakes_per_hour": 40,
+                            "max_wakes_per_day": 300,
+                        }],
+                    },
+                },
+            })
+            .to_string(),
         )
         .unwrap();
 

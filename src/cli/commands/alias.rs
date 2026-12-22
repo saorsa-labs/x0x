@@ -110,6 +110,18 @@ fn validate_alias_part(full: &str, label: &str, part: &str) -> Result<()> {
     Ok(())
 }
 
+/// Flush the parent directory entry after a rename. Windows has no directory
+/// fsync, so this does nothing there.
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 impl AliasStore {
     /// Load `<data_dir>/aliases.json`. Returns an empty store if the file does not exist.
     pub fn load(data_dir: &Path) -> Result<Self> {
@@ -183,7 +195,7 @@ impl AliasStore {
             drop(file);
             std::fs::rename(&tmp, &target)
                 .with_context(|| format!("rename {} -> {}", tmp.display(), target.display()))?;
-            crate::durable_fs::sync_parent_dir(&target)
+            sync_parent_dir(&target)
                 .with_context(|| format!("fsync parent dir of {}", target.display()))?;
             Ok(())
         })();

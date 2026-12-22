@@ -38,6 +38,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use sha2::{Digest, Sha256};
+use x0x_client::redact::{redact_quoted, HEX_PREFIX_CHARS};
 
 use super::rider_auth::ActorContext;
 use super::sse::SseEvent;
@@ -84,15 +85,6 @@ const MAX_INVENTORY_SCAN: usize = 1024;
 pub(crate) const MAX_STORED_REPORTS: usize = 10;
 /// One report per data directory in this window.
 pub(crate) const REPORT_MIN_INTERVAL: Duration = Duration::from_secs(60);
-/// Hex runs at least this long are cut to a prefix.
-const HEX_RUN_MIN: usize = 16;
-/// Characters of a long hex run that stay visible.
-const HEX_PREFIX_CHARS: usize = 8;
-/// Base64-like runs at least this long are removed.
-const B64_RUN_MIN: usize = 32;
-/// Known secrets shorter than this are not used as match strings: a very
-/// short string would wreck unrelated text and protects nothing.
-const MIN_SECRET_CHARS: usize = 3;
 /// The API token file is read up to this many bytes.
 const API_TOKEN_READ_BYTES: u64 = 4096;
 /// The sent copy of a bundle never exceeds this many bytes. It is below
@@ -111,16 +103,12 @@ pub(crate) const SENT_REPORT_WITHHELD: [&str; 2] = ["data_dir", "log_tail"];
 // Redaction
 // ---------------------------------------------------------------------------
 
-/// Text scrubber for every string that goes into a bundle.
+/// Scrubber for every string that goes into a bundle: the shared
+/// [`x0x_client::redact::Redactor`] plus the bundle log-line and JSON rules.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Redactor {
-    /// Exact strings to remove (API token, contact labels), longest first.
-    secrets: Vec<String>,
-    /// Path prefixes to replace, longest first, with their placeholder.
-    paths: Vec<(String, &'static str)>,
-    /// The local user name, removed wherever it appears.
-    user_name: Option<String>,
-    /// `false` only in the red-proof test: the scrubber passes text
+    text: x0x_client::redact::Redactor,
+    /// `true` only in the red-proof test: the scrubber passes text
     /// through unchanged so the test can show it detects leaks.
     #[cfg(test)]
     disabled: bool,
@@ -134,29 +122,8 @@ impl Redactor {
         home_dir: Option<&Path>,
         user_name: Option<String>,
     ) -> Self {
-        let mut secrets: Vec<String> = secrets
-            .into_iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| s.chars().count() >= MIN_SECRET_CHARS)
-            .collect();
-        // Longest first, so a secret that contains another is removed whole.
-        secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        secrets.dedup();
-        let mut paths = Vec::new();
-        if let Some(dir) = data_dir {
-            push_path_forms(&mut paths, dir, "<x0x-data>");
-        }
-        if let Some(dir) = home_dir {
-            push_path_forms(&mut paths, dir, "~");
-        }
-        paths.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
-        let user_name = user_name
-            .map(|u| u.trim().to_string())
-            .filter(|u| u.chars().count() >= MIN_SECRET_CHARS);
         Self {
-            secrets,
-            paths,
-            user_name,
+            text: x0x_client::redact::Redactor::new(secrets, data_dir, home_dir, user_name),
             #[cfg(test)]
             disabled: false,
         }
@@ -179,30 +146,12 @@ impl Redactor {
         false
     }
 
-    /// Scrub one string: known secrets, paths, the user name, then long
-    /// hex and base64-like runs.
+    /// Scrub one string with the shared rules.
     pub(crate) fn scrub(&self, text: &str) -> String {
         if self.is_disabled() {
             return text.to_string();
         }
-        let mut out = text.to_string();
-        for secret in &self.secrets {
-            if out.contains(secret.as_str()) {
-                out = out.replace(secret.as_str(), "[redacted]");
-            }
-        }
-        for (path, placeholder) in &self.paths {
-            if out.contains(path.as_str()) {
-                out = out.replace(path.as_str(), placeholder);
-            }
-        }
-        out = scrub_user_dirs(&out);
-        if let Some(user) = &self.user_name {
-            if out.contains(user.as_str()) {
-                out = out.replace(user.as_str(), "<user>");
-            }
-        }
-        scrub_runs(&out)
+        self.text.scrub(text)
     }
 
     /// Scrub one log line: quoted values first (they carry message,
@@ -248,128 +197,6 @@ impl Redactor {
             }
         }
     }
-}
-
-/// Add a path and its canonical form (when different) with a placeholder.
-fn push_path_forms(paths: &mut Vec<(String, &'static str)>, dir: &Path, placeholder: &'static str) {
-    let mut forms = vec![dir.to_path_buf()];
-    if let Ok(canonical) = dir.canonicalize() {
-        forms.push(canonical);
-    }
-    for form in forms {
-        let text = form
-            .to_string_lossy()
-            .trim_end_matches(['/', '\\'])
-            .to_string();
-        // A root or one-character path would replace every separator.
-        if text.chars().count() >= MIN_SECRET_CHARS && !paths.iter().any(|(p, _)| *p == text) {
-            paths.push((text, placeholder));
-        }
-    }
-}
-
-/// Replace the user segment of `/Users/<name>`, `/home/<name>` and
-/// `\Users\<name>` with `<user>`, whatever the name is.
-fn scrub_user_dirs(text: &str) -> String {
-    const MARKERS: [&str; 3] = ["/Users/", "/home/", "\\Users\\"];
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    loop {
-        let next = MARKERS
-            .iter()
-            .filter_map(|m| rest.find(m).map(|at| (at, *m)))
-            .min_by_key(|(at, _)| *at);
-        let Some((at, marker)) = next else {
-            out.push_str(rest);
-            return out;
-        };
-        let after = at + marker.len();
-        out.push_str(&rest[..after]);
-        let tail = &rest[after..];
-        let end = tail
-            .find(|c: char| {
-                c == '/' || c == '\\' || c == '"' || c == '\'' || c.is_whitespace() || c == ','
-            })
-            .unwrap_or(tail.len());
-        if end > 0 {
-            out.push_str("<user>");
-        }
-        rest = &tail[end..];
-    }
-}
-
-/// Characters that make up a hex or base64-like run.
-fn is_run_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '_' || c == '-'
-}
-
-/// Cut long hex runs to a prefix and remove long base64-like runs.
-fn scrub_runs(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut run = String::new();
-    let flush = |run: &mut String, out: &mut String| {
-        if run.is_empty() {
-            return;
-        }
-        let len = run.chars().count();
-        let all_hex = run.chars().all(|c| c.is_ascii_hexdigit());
-        if all_hex && len >= HEX_RUN_MIN {
-            out.extend(run.chars().take(HEX_PREFIX_CHARS));
-            out.push('…');
-        } else if len >= B64_RUN_MIN
-            && run.chars().any(|c| c.is_ascii_digit())
-            && run.chars().any(|c| c.is_ascii_alphabetic())
-        {
-            out.push_str("[redacted]");
-        } else {
-            out.push_str(run);
-        }
-        run.clear();
-    };
-    for c in text.chars() {
-        if is_run_char(c) {
-            run.push(c);
-        } else {
-            flush(&mut run, &mut out);
-            out.push(c);
-        }
-    }
-    flush(&mut run, &mut out);
-    out
-}
-
-/// Replace the content of every double-quoted span with `[redacted]`.
-/// An unclosed quote redacts to the end of the line.
-pub(crate) fn redact_quoted(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut chars = line.chars();
-    while let Some(c) = chars.next() {
-        out.push(c);
-        if c != '"' {
-            continue;
-        }
-        let mut escaped = false;
-        let mut closed = false;
-        for inner in chars.by_ref() {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            if inner == '\\' {
-                escaped = true;
-                continue;
-            }
-            if inner == '"' {
-                closed = true;
-                break;
-            }
-        }
-        out.push_str("[redacted]");
-        if closed {
-            out.push('"');
-        }
-    }
-    out
 }
 
 /// A JSON log line reduced to `timestamp level target: message`; the
@@ -813,7 +640,7 @@ pub(crate) fn report_logical_id_for_audience(secs: u64, audience: ReportAudience
 /// The durable direct-send obligation that carries a sent copy to
 /// `recipient` (#1354 slice 3): convenience wrapper for [`ReportAudience::Owner`].
 #[cfg(test)]
-pub(in crate::server) fn report_obligation(
+pub(crate) fn report_obligation(
     sender: crate::identity::AgentId,
     recipient: crate::identity::AgentId,
     created_unix: u64,
@@ -832,7 +659,7 @@ pub(in crate::server) fn report_obligation(
 
 /// Audience-aware durable direct-send obligation for owner or opt-in
 /// maintainer report delivery (#2157).
-pub(in crate::server) fn report_obligation_for_audience(
+pub(crate) fn report_obligation_for_audience(
     sender: crate::identity::AgentId,
     recipient: crate::identity::AgentId,
     created_unix: u64,
@@ -1262,7 +1089,7 @@ pub(crate) struct QueueRefusal {
 
 /// Map an enqueue outcome to the `delivery` value or a [`QueueRefusal`].
 /// `delivery` describes the obligation as queued.
-pub(in crate::server) fn queue_outcome(
+pub(crate) fn queue_outcome(
     outcome: super::routes::direct_outbox::EnqueueOutcome,
     mut delivery: serde_json::Value,
 ) -> std::result::Result<serde_json::Value, QueueRefusal> {
@@ -2126,7 +1953,7 @@ async fn is_owner_report_sender(state: &Arc<AppState>, sender: &crate::identity:
 /// an authorized, non-blocked, non-revoked sender (within per-sender rate and
 /// quota bounds), persist it and emit [`REPORT_RECEIVED_EVENT`]. Returns `true`
 /// when recognized and stored (or already stored as a duplicate).
-pub(in crate::server) async fn handle_inbound_report_dm(
+pub(crate) async fn handle_inbound_report_dm(
     state: &Arc<AppState>,
     msg: &crate::direct::DirectMessage,
 ) -> bool {

@@ -32,7 +32,7 @@ pub mod health_verdict;
 mod instance_lock;
 mod kv_change_events;
 mod legacy_store_migration;
-pub(crate) mod report;
+mod report;
 pub(crate) mod reseat_scope;
 mod rider_auth;
 mod rider_inbox;
