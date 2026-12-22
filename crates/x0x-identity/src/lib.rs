@@ -2,6 +2,7 @@
 #![allow(clippy::expect_used)]
 #![allow(missing_docs)]
 
+pub mod card_wire;
 pub mod cert_disclosure;
 pub mod error;
 pub mod identity;

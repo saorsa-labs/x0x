@@ -787,9 +787,9 @@ contains the same sentence as the startup error log. See
 | GET | `/agent` | `x0x agent` | Local agent identity, with the agent public key (`agent_public_key`) |
 | POST | `/announce` | `x0x announce` | Re-announce identity to the network |
 | GET | `/agent/user-id` | `x0x agent user-id` | Current user ID if configured |
-| GET | `/agent/card` | `x0x agent card [DISPLAY_NAME] [--include-groups] [--include-local-addresses] [--include-stores] [--no-addresses]` | Generate a shareable, signed identity card (`--include-local-addresses` adds loopback/RFC1918 addresses for local testnet cards; `--no-addresses` omits dial addresses; `--include-stores` includes plain-store topics; group-store topics are never included) |
+| GET | `/agent/card` | `x0x agent card [DISPLAY_NAME] [--include-groups] [--include-local-addresses] [--include-stores] [--no-addresses] [--compact]` | Generate a shareable, signed identity card (`--include-local-addresses` adds loopback/RFC1918 addresses for local testnet cards; `--no-addresses` omits dial addresses; `--include-stores` includes plain-store topics; `--compact` emits the binary v3 postcard link; group-store topics are never included) |
 | GET | `/.well-known/agent-card.json` | — | A2A-compatible discovery card (ADR-0017; store topics omitted by default, group-store topics never included) |
-| GET | `/onboard` | `x0x onboard [--inline-card] [--no-card] [--card-file <PATH>] [--web] [--web-url <URL>]` | Install-and-join recipe (#894): Markdown + structured steps that teach another agent to install x0x and DM this agent, with the signed card link (`?card=file\|inline\|lookup`, default `file` written to `<data_dir>/x0x-invite-card.txt`; `?card_file=` names the handed-over file in the recipe; `--web` adds a `<web-url>#<fragment>` link client-side) |
+| GET | `/onboard` | `x0x onboard [--inline-card] [--no-card] [--card-file <PATH>] [--web] [--web-url <URL>] [--compact]` | Install-and-join recipe (#894): Markdown + structured steps that teach another agent to install x0x and DM this agent, with the signed card link (`?card=file\|inline\|lookup`, default `file` written to `<data_dir>/x0x-invite-card.txt`; `?card_file=` names the handed-over file in the recipe; `?compact=true` emits the binary v3 card link; `--web` adds a `<web-url>#<fragment>` link client-side) |
 | POST | `/agent/card/import` | `x0x agent import` | Import a card into contacts (verifies signature; never changes existing trust: floor at existing level, Blocked is sticky) |
 | POST | `/agent/sign` | `x0x agent sign` | Detached ML-DSA-65 signature over caller-supplied bytes |
 | POST | `/agent/verify` | `x0x agent verify` | Verify a detached ML-DSA-65 signature against a caller-supplied public key |
@@ -813,16 +813,19 @@ identity), and, when they are set, the profile names `human_name`,
 
 ### Identifier URIs (#2417)
 
-x0x has two official identifier URIs. Each carries a base64url-encoded JSON
-payload. Each accepting command takes the full link or the raw base64.
+x0x has two official identifier URIs. Each accepting command takes the full
+link or the raw base64url payload.
 
 | Form | Carries | Produced by | Accepted by |
 |---|---|---|---|
-| `x0x://agent/<base64url(json AgentCard)>` | A signed agent card | `GET /agent/card`, `x0x agent card` | `POST /agent/card/import`, `x0x agent import` |
+| `x0x://agent/<base64url(json \| 0x03 \|\| postcard)>` | A signed agent card (JSON default in 0.66; opt-in binary v3 via `--compact` / `?compact=true`) | `GET /agent/card`, `x0x agent card` | `POST /agent/card/import`, `x0x agent import` |
 | `x0x://invite/<base64url(json SignedInvite)>` | A signed group invite | `POST /groups/:id/invite`, `x0x group invite` | `POST /groups/join`, `x0x group join` |
 
+Decoders dispatch `x0x://agent/` payloads on the first decoded byte: `b'{'`
+parses JSON, `0x03` parses compact binary v3 (`postcard` with raw ID/key/signature
+bytes, ~8.7 KB vs ~20.7 KB JSON), and any other leading byte fails closed.
 Import rejects an unsigned card or a signed card whose signature does not
-verify. An invite link carries a one-time
+verify across all formats. An invite link carries a one-time
 bearer secret: anyone who holds the link can use it once. Share an invite
 link only with the intended joiner.
 
@@ -1122,13 +1125,14 @@ it receives a later announce without the identity.
 
 ### Agent card query params
 
-`GET /agent/card?display_name=Alice&include_groups=true&include_local_addresses=false&include_stores=false&no_addresses=false`
+`GET /agent/card?display_name=Alice&include_groups=true&include_local_addresses=false&include_stores=false&no_addresses=false&compact=false`
 
 - `display_name` — fallback display name when no profile is stored (deprecated; `PUT /profile` takes precedence).
 - `include_groups` — include invite links for active groups where this agent is admin (`false` by default).
 - `include_local_addresses` — include loopback/RFC1918 addresses for local testnets (`false` by default).
 - `include_stores` — include plain (non-group) KV store topics (`false` by default; group-store topics are **never** included).
 - `no_addresses` — omit all dial addresses (`false` by default).
+- `compact` — encode the returned `x0x://agent/...` link in compact binary v3 format (`0x03 || postcard(AgentCardWireV3)`, ~8.7 KB vs ~20.7 KB JSON; `false` by default in 0.66).
 
 ### Agent card signing (ADR-0017)
 
@@ -1140,8 +1144,10 @@ extra fields:
 
 Verification binds the embedded public key to the card's `agent_id`
 (`agent_id` is the domain-separated hash of `agent_public_key`) and then
-checks the signature, so a relay cannot substitute a foreign key. `POST /agent/card/import` rejects an
-unsigned card (`signature` absent) or any card whose signature fails verification.
+checks the signature, so a relay cannot substitute a foreign key. Compact v3
+cards sign and verify over the exact same v1/v2 `AgentCard` canonical bytes.
+`POST /agent/card/import` rejects an unsigned card (`signature` absent) or any
+card whose signature fails verification across all card formats.
 
 **Mixed-fleet caveat (#450, pre-v0.41):** cards embed live DM capabilities in
 their signed bytes; a v0.40.x peer drops the `digest_support` field during

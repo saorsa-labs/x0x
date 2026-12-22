@@ -39,6 +39,9 @@ pub(in crate::server) struct OnboardQuery {
     /// (default `x0x-invite-card.txt`). A bare name, not a path.
     #[serde(default)]
     card_file: Option<String>,
+    /// Encode the inviter's card link in compact binary v3 format (default: false).
+    #[serde(default)]
+    compact: bool,
 }
 
 /// GET /onboard — emit the install-and-join recipe for this agent.
@@ -82,7 +85,7 @@ pub(in crate::server) async fn get_onboard(
         None
     } else {
         let mut card = build_base_card(&state, None, false, false).await;
-        let link = match finish_signed_card(&state, &mut card, false).await {
+        let link = match finish_signed_card(&state, &mut card, false, query.compact).await {
             Ok(link) => link,
             Err(e) => {
                 return super::super::api_error(
