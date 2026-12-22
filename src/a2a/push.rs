@@ -1,7 +1,7 @@
 //! A2A-over-x0x push notification configuration, SSRF validation, signing, and delivery.
 
 use crate::a2a::binding::{encode_envelope, BindingEnvelope};
-use crate::dm::DmSendConfig;
+use crate::dm::{DmError, DmSendConfig};
 use crate::groups::card::AgentCard;
 use crate::identity::{AgentId, AgentKeypair};
 use crate::Agent;
@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -26,8 +26,14 @@ const A2A_PUSH_SIGNATURE_DOMAIN: &[u8] = b"x0x-a2a-push-v1\0";
 /// Default maximum clock skew accepted when verifying signed push payloads.
 pub const DEFAULT_PUSH_MAX_CLOCK_SKEW_SECS: u64 = 300;
 
-/// Maximum tracked `(sender, task_id)` entries in [`PushReplayGuard`].
-const MAX_PUSH_REPLAY_ENTRIES: usize = 2048;
+/// Maximum tasks tracked per sender in [`PushReplayGuard`].
+const MAX_PUSH_REPLAY_ENTRIES_PER_SENDER: usize = 512;
+
+/// Maximum tasks tracked across all senders in [`PushReplayGuard`].
+const MAX_PUSH_REPLAY_ENTRIES: usize = 8192;
+
+/// Receive ACK wait applied to DM pushes when the send config sets none.
+const PUSH_RAW_QUIC_ACK_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Authentication metadata attached to a [`PushNotificationConfig`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +106,24 @@ pub struct PushPolicy {
     pub allow_insecure_loopback: bool,
     /// Request timeout applied to outbound webhook deliveries.
     pub delivery_timeout: Duration,
+    /// How long an undelivered notification is retried before it is dropped.
+    pub retry_deadline: Duration,
+    /// Delay before the first retry; doubles per consecutive failure.
+    pub retry_initial_backoff: Duration,
+    /// Upper bound on the delay between retries.
+    pub retry_max_backoff: Duration,
+    /// Maximum undelivered notifications queued per task. The oldest is dropped
+    /// first, so the terminal notification is always kept.
+    pub max_pending_per_task: usize,
+}
+
+impl PushPolicy {
+    pub(crate) fn retry_delay(&self, consecutive_failures: u32) -> Duration {
+        let factor = 2u32.saturating_pow(consecutive_failures.saturating_sub(1).min(31));
+        self.retry_initial_backoff
+            .saturating_mul(factor)
+            .min(self.retry_max_backoff)
+    }
 }
 
 impl Default for PushPolicy {
@@ -107,6 +131,10 @@ impl Default for PushPolicy {
         Self {
             allow_insecure_loopback: false,
             delivery_timeout: Duration::from_secs(10),
+            retry_deadline: Duration::from_secs(24 * 60 * 60),
+            retry_initial_backoff: Duration::from_secs(1),
+            retry_max_backoff: Duration::from_secs(300),
+            max_pending_per_task: 64,
         }
     }
 }
@@ -141,9 +169,29 @@ pub enum PushConfigError {
     /// Push notification timestamp is outside the accepted freshness window.
     #[error("push notification timestamp outside freshness window")]
     StaleTimestamp,
-    /// Delivering the push notification failed.
+    /// Delivering the push notification failed; a later attempt may succeed.
     #[error("push notification delivery failed: {0}")]
     DeliveryFailed(String),
+    /// The target or the local encoder refused the notification permanently.
+    #[error("push notification rejected: {0}")]
+    Rejected(String),
+}
+
+impl PushConfigError {
+    /// Return `true` when a later delivery attempt may succeed.
+    #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        matches!(self, Self::DeliveryFailed(_))
+    }
+
+    fn from_dm(err: &DmError) -> Self {
+        match err {
+            DmError::RecipientRejected { .. }
+            | DmError::PayloadTooLarge { .. }
+            | DmError::EnvelopeConstruction(_) => Self::Rejected(err.to_string()),
+            _ => Self::DeliveryFailed(err.to_string()),
+        }
+    }
 }
 
 /// Validated push notification configuration bound to a task.
@@ -153,18 +201,31 @@ pub struct ValidatedPushConfig {
     pub raw: PushNotificationConfig,
     /// Parsed and policy-checked target.
     pub target: PushTarget,
-    /// Whether loopback webhook resolution is permitted for this config.
-    pub allow_insecure_loopback: bool,
-    webhook_client: Option<reqwest::Client>,
 }
 
-/// Signed task update payload delivered over DM, gossip topic, or webhook.
+/// One task update to sign and deliver.
+#[derive(Debug, Clone, Copy)]
+pub struct PushNotification<'a> {
+    /// Task identifier this event belongs to.
+    pub task_id: &'a str,
+    /// Incarnation of the task stream; higher for each reuse of `task_id`.
+    pub epoch: u64,
+    /// Monotonic sequence number within `epoch`.
+    pub seq: u64,
+    /// Task status or artifact update event payload.
+    pub event: &'a Value,
+}
+
+/// Signed task update payload delivered over DM or webhook.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SignedPushPayload {
     /// Task identifier this event belongs to.
     pub task_id: String,
-    /// Monotonic per-task sequence number.
+    /// Incarnation of the task stream. A server that reuses a task id signs a
+    /// higher epoch, so `seq` restarting at 0 is not mistaken for a replay.
+    pub epoch: u64,
+    /// Monotonic sequence number within `epoch`.
     pub seq: u64,
     /// Task status or artifact update event payload.
     pub event: Value,
@@ -319,7 +380,7 @@ fn parse_x0x_agent_target(url: &str) -> Result<AgentId, PushConfigError> {
         .ok_or_else(|| PushConfigError::InvalidUrl("agent card contained invalid agent_id".into()))
 }
 
-/// Validate a push notification configuration for `task_id` owned by `owner`.
+/// Validate a push notification configuration for a task owned by `owner`.
 ///
 /// Security invariants:
 /// - `x0x://agent/` targets must resolve to `owner` (no DM amplification to third parties).
@@ -328,10 +389,9 @@ fn parse_x0x_agent_target(url: &str) -> Result<AgentId, PushConfigError> {
 /// - HTTP(S) webhook targets reject embedded credentials, non-HTTPS schemes,
 ///   private/loopback/link-local/reserved IPs, and `localhost`/`*.local` hosts
 ///   unless `policy.allow_insecure_loopback` is explicitly enabled.
-/// - Webhook clients disable proxies (`.no_proxy()`) and reuse one client per
-///   validated config so DNS-time SSRF validation cannot be bypassed.
+///
+/// Hostnames are checked again at DNS time by [`WebhookClient`].
 pub fn validate_push_config(
-    _task_id: &str,
     owner: &AgentId,
     cfg: &PushNotificationConfig,
     policy: &PushPolicy,
@@ -341,12 +401,12 @@ pub fn validate_push_config(
         return Err(PushConfigError::InvalidUrl("URL is empty".to_string()));
     }
 
-    let (target, webhook_client) = if trimmed.starts_with("x0x://agent/") {
+    let target = if trimmed.starts_with("x0x://agent/") {
         let target_agent = parse_x0x_agent_target(trimmed)?;
         if target_agent != *owner {
             return Err(PushConfigError::UnauthorizedTarget);
         }
-        (PushTarget::X0xAgent(target_agent), None)
+        PushTarget::X0xAgent(target_agent)
     } else if trimmed.starts_with("x0x://topic/") {
         return Err(PushConfigError::NonHttpsUrl);
     } else {
@@ -379,15 +439,12 @@ pub fn validate_push_config(
             check_ip_allowed(ip, policy.allow_insecure_loopback)?;
         }
 
-        let client = build_webhook_client(policy.allow_insecure_loopback, policy.delivery_timeout)?;
-        (PushTarget::Webhook(url), Some(client))
+        PushTarget::Webhook(url)
     };
 
     Ok(ValidatedPushConfig {
         raw: cfg.clone(),
         target,
-        allow_insecure_loopback: policy.allow_insecure_loopback,
-        webhook_client,
     })
 }
 
@@ -426,19 +483,31 @@ impl Resolve for SsrfCheckedResolver {
     }
 }
 
-fn build_webhook_client(
-    allow_insecure_loopback: bool,
-    timeout: Duration,
-) -> Result<reqwest::Client, PushConfigError> {
-    reqwest::Client::builder()
-        .no_proxy()
-        .dns_resolver(Arc::new(SsrfCheckedResolver {
-            allow_insecure_loopback,
-        }))
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(timeout)
-        .build()
-        .map_err(|e| PushConfigError::DeliveryFailed(e.to_string()))
+/// SSRF-guarded HTTP client for webhook deliveries.
+///
+/// Disables proxies and redirects so every connection target passes the
+/// DNS-time address check. Clones share one connection pool.
+#[derive(Debug, Clone)]
+pub struct WebhookClient(reqwest::Client);
+
+impl WebhookClient {
+    /// Build a client enforcing `policy`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PushConfigError::DeliveryFailed`] if TLS setup fails.
+    pub fn new(policy: &PushPolicy) -> Result<Self, PushConfigError> {
+        reqwest::Client::builder()
+            .no_proxy()
+            .dns_resolver(Arc::new(SsrfCheckedResolver {
+                allow_insecure_loopback: policy.allow_insecure_loopback,
+            }))
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(policy.delivery_timeout)
+            .build()
+            .map(Self)
+            .map_err(|e| PushConfigError::DeliveryFailed(e.to_string()))
+    }
 }
 
 fn canonicalize_json(value: &Value) -> Value {
@@ -465,21 +534,21 @@ fn push_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 fn push_signable_bytes(
-    task_id: &str,
-    seq: u64,
+    notification: &PushNotification<'_>,
     timestamp: u64,
     token: Option<&str>,
-    event: &Value,
     sender_agent_id: &[u8],
     sender_public_key: &[u8],
 ) -> Result<Vec<u8>, PushConfigError> {
-    let canonical_event = serde_json::to_vec(&canonicalize_json(event))
+    let canonical_event = serde_json::to_vec(&canonicalize_json(notification.event))
         .map_err(|e| PushConfigError::SignFailed(format!("event serialize: {e}")))?;
     let mut buf = Vec::with_capacity(128 + canonical_event.len() + sender_public_key.len());
     buf.extend_from_slice(A2A_PUSH_SIGNATURE_DOMAIN);
-    push_len_prefixed(&mut buf, task_id.as_bytes());
-    buf.extend_from_slice(&seq.to_le_bytes());
+    push_len_prefixed(&mut buf, notification.task_id.as_bytes());
+    buf.extend_from_slice(&notification.epoch.to_le_bytes());
+    buf.extend_from_slice(&notification.seq.to_le_bytes());
     buf.extend_from_slice(&timestamp.to_le_bytes());
+    buf.push(u8::from(token.is_some()));
     push_len_prefixed(&mut buf, token.unwrap_or("").as_bytes());
     push_len_prefixed(&mut buf, &canonical_event);
     push_len_prefixed(&mut buf, sender_agent_id);
@@ -490,29 +559,26 @@ fn push_signable_bytes(
 /// Sign a task update notification using the server agent's ML-DSA-65 keypair.
 pub fn sign_push_payload(
     keypair: &AgentKeypair,
-    task_id: &str,
-    seq: u64,
-    event: &Value,
+    notification: &PushNotification<'_>,
     token: Option<String>,
     timestamp: u64,
 ) -> Result<SignedPushPayload, PushConfigError> {
     let sender_agent_id_bytes = keypair.agent_id().0;
     let sender_public_key_bytes = keypair.public_key().as_bytes();
     let signable = push_signable_bytes(
-        task_id,
-        seq,
+        notification,
         timestamp,
         token.as_deref(),
-        event,
         &sender_agent_id_bytes,
         sender_public_key_bytes,
     )?;
     let sig = sign_with_ml_dsa(keypair.secret_key(), &signable)
         .map_err(|e| PushConfigError::SignFailed(format!("ml-dsa sign: {e:?}")))?;
     Ok(SignedPushPayload {
-        task_id: task_id.to_string(),
-        seq,
-        event: event.clone(),
+        task_id: notification.task_id.to_string(),
+        epoch: notification.epoch,
+        seq: notification.seq,
+        event: notification.event.clone(),
         token,
         timestamp,
         sender_agent_id: hex::encode(sender_agent_id_bytes),
@@ -552,11 +618,14 @@ pub fn verify_push_payload(
     let sig = MlDsaSignature::from_bytes(&sig_bytes)
         .map_err(|e| PushConfigError::SignFailed(format!("bad signature: {e:?}")))?;
     let signable = push_signable_bytes(
-        &payload.task_id,
-        payload.seq,
+        &PushNotification {
+            task_id: &payload.task_id,
+            epoch: payload.epoch,
+            seq: payload.seq,
+            event: &payload.event,
+        },
         payload.timestamp,
         payload.token.as_deref(),
-        &payload.event,
         &derived_id.0,
         &pk_bytes,
     )?;
@@ -580,37 +649,98 @@ pub fn verify_push_payload_fresh(
     Ok(signer)
 }
 
-/// Bounded per-`(sender, task_id)` monotonic sequence guard rejecting replayed push payloads.
+struct PushReplayEntry {
+    position: (u64, u64),
+    latest_timestamp: u64,
+}
+
+impl PushReplayEntry {
+    fn is_expired(&self, now_unix_secs: u64) -> bool {
+        // Twice the skew window: once expired, every payload already seen for
+        // this task is refused by the freshness check.
+        self.latest_timestamp
+            .saturating_add(2 * DEFAULT_PUSH_MAX_CLOCK_SKEW_SECS)
+            < now_unix_secs
+    }
+}
+
+fn remove_oldest_replay_entry(tasks: &mut HashMap<String, PushReplayEntry>) {
+    if let Some(oldest) = tasks
+        .iter()
+        .min_by_key(|(_, entry)| entry.latest_timestamp)
+        .map(|(task_id, _)| task_id.clone())
+    {
+        tasks.remove(&oldest);
+    }
+}
+
+/// Bounded replay guard requiring `(epoch, seq)` to increase per
+/// `(sender, task_id)`.
+///
+/// Capacity pressure from one sender evicts only that sender's entries.
 pub(crate) struct PushReplayGuard {
-    seen: Mutex<HashMap<(AgentId, String), (u64, Instant)>>,
+    senders: Mutex<HashMap<AgentId, HashMap<String, PushReplayEntry>>>,
 }
 
 impl PushReplayGuard {
     pub(crate) fn new() -> Self {
         Self {
-            seen: Mutex::new(HashMap::new()),
+            senders: Mutex::new(HashMap::new()),
         }
     }
 
-    pub(crate) fn check_and_record(&self, sender: AgentId, task_id: &str, seq: u64) -> bool {
-        let Ok(mut map) = self.seen.lock() else {
+    /// Record a payload that already passed [`verify_push_payload_fresh`].
+    /// Returns `false` for a replay.
+    pub(crate) fn check_and_record(
+        &self,
+        sender: AgentId,
+        payload: &SignedPushPayload,
+        now_unix_secs: u64,
+    ) -> bool {
+        let Ok(mut senders) = self.senders.lock() else {
             return false;
         };
-        let key = (sender, task_id.to_string());
-        if let Some((last_seq, _)) = map.get(&key) {
-            if seq <= *last_seq {
+        let position = (payload.epoch, payload.seq);
+        if let Some(entry) = senders
+            .get_mut(&sender)
+            .and_then(|tasks| tasks.get_mut(&payload.task_id))
+        {
+            // A refused duplicate still extends the entry, or its later
+            // timestamp would outlive the entry and be accepted once more.
+            entry.latest_timestamp = entry.latest_timestamp.max(payload.timestamp);
+            if position <= entry.position {
                 return false;
             }
-        } else if map.len() >= MAX_PUSH_REPLAY_ENTRIES {
-            if let Some(oldest_key) = map
-                .iter()
-                .min_by_key(|(_, (_, ts))| *ts)
-                .map(|(k, _)| k.clone())
-            {
-                map.remove(&oldest_key);
+            entry.position = position;
+            return true;
+        }
+
+        let total: usize = senders.values().map(HashMap::len).sum();
+        let sender_len = senders.get(&sender).map_or(0, HashMap::len);
+        if total >= MAX_PUSH_REPLAY_ENTRIES || sender_len >= MAX_PUSH_REPLAY_ENTRIES_PER_SENDER {
+            senders.retain(|_, tasks| {
+                tasks.retain(|_, entry| !entry.is_expired(now_unix_secs));
+                !tasks.is_empty()
+            });
+        }
+        if let Some(own) = senders.get_mut(&sender) {
+            if own.len() >= MAX_PUSH_REPLAY_ENTRIES_PER_SENDER {
+                remove_oldest_replay_entry(own);
             }
         }
-        map.insert(key, (seq, Instant::now()));
+        if senders.values().map(HashMap::len).sum::<usize>() >= MAX_PUSH_REPLAY_ENTRIES {
+            match senders.values_mut().max_by_key(|tasks| tasks.len()) {
+                Some(heaviest) if heaviest.len() > 1 => remove_oldest_replay_entry(heaviest),
+                _ => return false,
+            }
+        }
+        senders.entry(sender).or_default().insert(
+            payload.task_id.clone(),
+            PushReplayEntry {
+                position,
+                latest_timestamp: payload.timestamp,
+            },
+        );
         true
     }
 }
@@ -654,54 +784,61 @@ pub(crate) fn current_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Deliver a signed task update notification to a validated target.
+/// Make one attempt to deliver a signed task update to a validated target.
+///
+/// The payload is signed per attempt, so a retry carries a current timestamp
+/// and passes the receiver's freshness window.
+///
+/// # Errors
+///
+/// [`PushConfigError::is_retryable`] separates transient failures from
+/// permanent ones.
 pub async fn deliver_push_notification(
     agent: &Agent,
     send_config: &DmSendConfig,
+    webhook_client: &WebhookClient,
     config: &ValidatedPushConfig,
-    task_id: &str,
-    seq: u64,
-    event: &Value,
-    delivery_timeout: Duration,
+    notification: &PushNotification<'_>,
 ) -> Result<(), PushConfigError> {
     let timestamp = current_unix_secs();
     let signed = sign_push_payload(
         agent.identity().agent_keypair(),
-        task_id,
-        seq,
-        event,
+        notification,
         config.raw.token.clone(),
         timestamp,
     )?;
 
     match &config.target {
         PushTarget::X0xAgent(peer) => {
-            let corr_id = format!("push-{}-{}", Uuid::new_v4(), seq);
-            let envelope = BindingEnvelope::new_push(corr_id, task_id.to_string(), seq, &signed)
-                .map_err(|e| PushConfigError::DeliveryFailed(e.to_string()))?;
-            let bytes = encode_envelope(&envelope)
-                .map_err(|e| PushConfigError::DeliveryFailed(e.to_string()))?;
+            let corr_id = format!("push-{}-{}", Uuid::new_v4(), notification.seq);
+            let envelope = BindingEnvelope::new_push(
+                corr_id,
+                notification.task_id.to_string(),
+                notification.seq,
+                &signed,
+            )
+            .map_err(|e| PushConfigError::Rejected(e.to_string()))?;
+            let bytes =
+                encode_envelope(&envelope).map_err(|e| PushConfigError::Rejected(e.to_string()))?;
+            // Success must mean the recipient has the frame; otherwise a push
+            // stored for an offline peer goes stale without being retried.
+            let mut send_config = send_config.clone();
+            send_config.require_gossip_ack = true;
+            send_config
+                .raw_quic_receive_ack_timeout
+                .get_or_insert(PUSH_RAW_QUIC_ACK_TIMEOUT);
             agent
-                .send_direct_with_config(peer, bytes, send_config.clone())
+                .send_direct_with_config(peer, bytes, send_config)
                 .await
-                .map_err(|e| PushConfigError::DeliveryFailed(e.to_string()))?;
+                .map_err(|e| PushConfigError::from_dm(&e))?;
             Ok(())
         }
         PushTarget::Webhook(url) => {
             let body = serde_json::to_vec(&signed)
-                .map_err(|e| PushConfigError::DeliveryFailed(e.to_string()))?;
-            let fallback_client;
-            let client = match config.webhook_client.as_ref() {
-                Some(existing) => existing,
-                None => {
-                    fallback_client =
-                        build_webhook_client(config.allow_insecure_loopback, delivery_timeout)?;
-                    &fallback_client
-                }
-            };
-            let mut req = client
+                .map_err(|e| PushConfigError::Rejected(e.to_string()))?;
+            let mut req = webhook_client
+                .0
                 .post(url.clone())
-                .timeout(delivery_timeout)
                 .header("Content-Type", "application/json")
                 .header("X-X0x-Agent-Id", &signed.sender_agent_id)
                 .header("X-X0x-Agent-Public-Key", &signed.sender_public_key)
@@ -736,13 +873,17 @@ pub async fn deliver_push_notification(
                 .send()
                 .await
                 .map_err(|e| PushConfigError::DeliveryFailed(e.to_string()))?;
-            if !resp.status().is_success() {
-                return Err(PushConfigError::DeliveryFailed(format!(
-                    "webhook responded with HTTP {}",
-                    resp.status()
-                )));
+            let status = resp.status();
+            if status.is_success() {
+                return Ok(());
             }
-            Ok(())
+            let reason = format!("webhook responded with HTTP {status}");
+            let transient = !status.is_client_error() || matches!(status.as_u16(), 408 | 425 | 429);
+            Err(if transient {
+                PushConfigError::DeliveryFailed(reason)
+            } else {
+                PushConfigError::Rejected(reason)
+            })
         }
     }
 }
@@ -759,6 +900,15 @@ mod tests {
 
     fn test_kp() -> AgentKeypair {
         AgentKeypair::generate().expect("keypair")
+    }
+
+    fn note<'a>(task_id: &'a str, epoch: u64, seq: u64, event: &'a Value) -> PushNotification<'a> {
+        PushNotification {
+            task_id,
+            epoch,
+            seq,
+            event,
+        }
     }
 
     fn cfg(url: &str) -> PushNotificationConfig {
@@ -793,7 +943,7 @@ mod tests {
             "https://user:pass@example.com/hook",
         ] {
             assert!(
-                validate_push_config("t-1", &owner, &cfg(url), &default_policy).is_err(),
+                validate_push_config(&owner, &cfg(url), &default_policy).is_err(),
                 "must reject {url}"
             );
         }
@@ -805,7 +955,6 @@ mod tests {
         let default_policy = PushPolicy::default();
         assert!(matches!(
             validate_push_config(
-                "t-1",
                 &owner,
                 &cfg("https://example.com/a2a-hook"),
                 &default_policy
@@ -818,25 +967,17 @@ mod tests {
         let loopback_policy = PushPolicy {
             allow_insecure_loopback: true,
             delivery_timeout: Duration::from_secs(5),
+            ..PushPolicy::default()
         };
         assert!(matches!(
-            validate_push_config(
-                "t-1",
-                &owner,
-                &cfg("http://127.0.0.1:9999/hook"),
-                &loopback_policy
-            )
-            .expect("explicit loopback allowed")
-            .target,
+            validate_push_config(&owner, &cfg("http://127.0.0.1:9999/hook"), &loopback_policy)
+                .expect("explicit loopback allowed")
+                .target,
             PushTarget::Webhook(_)
         ));
-        assert!(validate_push_config(
-            "t-1",
-            &owner,
-            &cfg("https://10.0.0.5/hook"),
-            &loopback_policy
-        )
-        .is_err());
+        assert!(
+            validate_push_config(&owner, &cfg("https://10.0.0.5/hook"), &loopback_policy).is_err()
+        );
     }
 
     #[test]
@@ -848,7 +989,7 @@ mod tests {
 
         let hex_url = format!("x0x://agent/{}", hex::encode(owner.0));
         assert_eq!(
-            validate_push_config("t-1", &owner, &cfg(&hex_url), &policy)
+            validate_push_config(&owner, &cfg(&hex_url), &policy)
                 .expect("owner hex allowed")
                 .target,
             PushTarget::X0xAgent(owner)
@@ -858,7 +999,7 @@ mod tests {
         card.sign(&owner_kp).expect("sign card");
         let card_link = card.to_link();
         assert_eq!(
-            validate_push_config("t-1", &owner, &cfg(&card_link), &policy)
+            validate_push_config(&owner, &cfg(&card_link), &policy)
                 .expect("owner card link allowed")
                 .target,
             PushTarget::X0xAgent(owner)
@@ -866,7 +1007,7 @@ mod tests {
 
         let other_url = format!("x0x://agent/{}", hex::encode(other.0));
         assert_eq!(
-            validate_push_config("t-1", &owner, &cfg(&other_url), &policy).unwrap_err(),
+            validate_push_config(&owner, &cfg(&other_url), &policy).unwrap_err(),
             PushConfigError::UnauthorizedTarget
         );
     }
@@ -882,7 +1023,7 @@ mod tests {
             "x0x://topic/x0x/presence",
         ] {
             assert_eq!(
-                validate_push_config("task-42", &owner, &cfg(url), &policy).unwrap_err(),
+                validate_push_config(&owner, &cfg(url), &policy).unwrap_err(),
                 PushConfigError::NonHttpsUrl,
                 "must reject topic target {url}"
             );
@@ -890,13 +1031,14 @@ mod tests {
     }
 
     #[test]
-    fn verify_push_payload_fresh_and_replay_guard_reject_stale_and_replayed() {
+    fn verify_push_payload_fresh_rejects_stale_and_future_timestamps() {
         let server_kp = test_kp();
         let server_id = server_kp.agent_id();
         let event = json!({"kind": "status-update", "status": {"state": "working"}});
         let now = 1_700_000_000;
 
-        let fresh = sign_push_payload(&server_kp, "t1", 0, &event, None, now - 10).expect("sign");
+        let fresh =
+            sign_push_payload(&server_kp, &note("t1", 1, 0, &event), None, now - 10).expect("sign");
         assert_eq!(
             verify_push_payload_fresh(
                 &fresh,
@@ -910,9 +1052,7 @@ mod tests {
 
         let too_old = sign_push_payload(
             &server_kp,
-            "t1",
-            1,
-            &event,
+            &note("t1", 1, 1, &event),
             None,
             now - DEFAULT_PUSH_MAX_CLOCK_SKEW_SECS - 1,
         )
@@ -930,9 +1070,7 @@ mod tests {
 
         let too_future = sign_push_payload(
             &server_kp,
-            "t1",
-            2,
-            &event,
+            &note("t1", 1, 2, &event),
             None,
             now + DEFAULT_PUSH_MAX_CLOCK_SKEW_SECS + 1,
         )
@@ -947,133 +1085,132 @@ mod tests {
             .unwrap_err(),
             PushConfigError::StaleTimestamp
         );
+    }
 
+    fn unsigned(task_id: &str, epoch: u64, seq: u64, timestamp: u64) -> SignedPushPayload {
+        SignedPushPayload {
+            task_id: task_id.to_string(),
+            epoch,
+            seq,
+            event: Value::Null,
+            token: None,
+            timestamp,
+            sender_agent_id: String::new(),
+            sender_public_key: String::new(),
+            signature: String::new(),
+        }
+    }
+
+    #[test]
+    fn replay_guard_accepts_reused_task_ids_and_refuses_replays() {
+        let sender = AgentId([1; 32]);
+        let now = 1_700_000_000;
         let guard = PushReplayGuard::new();
-        assert!(guard.check_and_record(server_id, "t1", 0));
-        assert!(guard.check_and_record(server_id, "t1", 1));
-        assert!(!guard.check_and_record(server_id, "t1", 1));
-        assert!(!guard.check_and_record(server_id, "t1", 0));
-        assert!(guard.check_and_record(server_id, "t1", 2));
-        assert!(guard.check_and_record(server_id, "t2", 0));
+        let check = |task: &str, epoch, seq| {
+            guard.check_and_record(sender, &unsigned(task, epoch, seq, now), now)
+        };
+        assert!(check("t1", 1, 0));
+        assert!(check("t1", 1, 1));
+        assert!(!check("t1", 1, 1));
+        assert!(!check("t1", 1, 0));
+        assert!(check("t2", 1, 0));
+        assert!(check("t1", 2, 0), "a reused task id restarts at seq 0");
+        assert!(!check("t1", 1, 9), "an older epoch must stay refused");
     }
 
-    struct EnvVarGuard {
-        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
-    }
+    #[test]
+    fn replay_guard_entry_outlives_every_payload_it_has_seen() {
+        let sender = AgentId([1; 32]);
+        let skew = DEFAULT_PUSH_MAX_CLOCK_SKEW_SECS;
+        let t0 = 1_700_000_000;
+        let guard = PushReplayGuard::new();
+        assert!(guard.check_and_record(sender, &unsigned("t", 1, 0, t0), t0));
+        let resent = unsigned("t", 1, 0, t0 + skew);
+        assert!(!guard.check_and_record(sender, &resent, t0 + skew));
 
-    impl EnvVarGuard {
-        fn set(vars: &[(&'static str, String)]) -> Self {
-            let mut saved = Vec::with_capacity(vars.len());
-            for (key, value) in vars {
-                saved.push((*key, std::env::var_os(key)));
-                std::env::set_var(key, value);
-            }
-            Self { saved }
+        let last_fresh = t0 + 2 * skew;
+        for i in 1..MAX_PUSH_REPLAY_ENTRIES_PER_SENDER {
+            let filler = unsigned(&format!("f{i}"), 1, 0, last_fresh);
+            assert!(guard.check_and_record(sender, &filler, last_fresh));
         }
+        assert!(!guard.check_and_record(sender, &resent, last_fresh));
+
+        let expired_at = t0 + 3 * skew + 1;
+        let newcomer = unsigned("new", 1, 0, expired_at);
+        assert!(guard.check_and_record(sender, &newcomer, expired_at));
+        let senders = guard.senders.lock().expect("lock");
+        assert!(!senders[&sender].contains_key("t"), "expired entry pruned");
+        assert!(senders[&sender].contains_key("f1"), "live entry kept");
     }
 
-    impl Drop for EnvVarGuard {
-        fn drop(&mut self) {
-            for (key, old) in self.saved.drain(..) {
-                match old {
-                    Some(v) => std::env::set_var(key, v),
-                    None => std::env::remove_var(key),
-                }
-            }
+    #[test]
+    fn one_sender_cannot_evict_another_senders_replay_state() {
+        let now = 1_700_000_000;
+        let guard = PushReplayGuard::new();
+        let victim = AgentId([1; 32]);
+        let captured = unsigned("victim-task", 1, 0, now - 1);
+        assert!(guard.check_and_record(victim, &captured, now));
+
+        let flooder = AgentId([2; 32]);
+        for i in 0..(MAX_PUSH_REPLAY_ENTRIES + 10) {
+            let push = unsigned(&format!("t{i}"), 1, 0, now);
+            assert!(guard.check_and_record(flooder, &push, now));
         }
+        assert!(!guard.check_and_record(victim, &captured, now));
+        let senders = guard.senders.lock().expect("lock");
+        assert_eq!(senders[&flooder].len(), MAX_PUSH_REPLAY_ENTRIES_PER_SENDER);
+    }
+
+    #[test]
+    fn retry_delay_doubles_up_to_the_cap() {
+        let policy = PushPolicy {
+            retry_initial_backoff: Duration::from_secs(1),
+            retry_max_backoff: Duration::from_secs(10),
+            ..PushPolicy::default()
+        };
+        let delays: Vec<u64> = (1..=5).map(|n| policy.retry_delay(n).as_secs()).collect();
+        assert_eq!(delays, [1, 2, 4, 8, 10]);
+        assert_eq!(policy.retry_delay(u32::MAX), Duration::from_secs(10));
     }
 
     #[tokio::test]
-    async fn webhook_client_ignores_http_proxy_env() {
-        static PROXY_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-        let _lock = PROXY_ENV_LOCK.lock().await;
-
-        let proxy_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind fake proxy");
-        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
-        let proxy_hits_task = Arc::clone(&proxy_hits);
-        let proxy_task = tokio::spawn(async move {
-            loop {
-                if proxy_listener.accept().await.is_ok() {
-                    proxy_hits_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                }
+    async fn ssrf_resolver_rejects_blocked_addresses_at_dns_time() {
+        let resolve = |allow_insecure_loopback| {
+            SsrfCheckedResolver {
+                allow_insecure_loopback,
             }
-        });
-
-        let (tx, rx) = oneshot::channel::<()>();
-        let tx = Arc::new(tokio::sync::Mutex::new(Some(tx)));
-        let app = Router::new().route(
-            "/hook",
-            post({
-                let tx = Arc::clone(&tx);
-                move || {
-                    let tx = Arc::clone(&tx);
-                    async move {
-                        if let Some(sender) = tx.lock().await.take() {
-                            let _ = sender.send(());
-                        }
-                        StatusCode::OK
-                    }
-                }
-            }),
-        );
-        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind target");
-        let target_addr = target_listener.local_addr().expect("target addr");
-        let target_task = tokio::spawn(async move {
-            let _ = axum::serve(target_listener, app).await;
-        });
-
-        let proxy_url = format!("http://{proxy_addr}");
-        let _env =
-            EnvVarGuard::set(&[("HTTP_PROXY", proxy_url.clone()), ("http_proxy", proxy_url)]);
-
-        let data_dir = tempfile::tempdir().expect("tempdir");
-        let agent = Agent::builder()
-            .with_identity_dir(data_dir.path())
-            .with_machine_key(data_dir.path().join("machine.key"))
-            .with_agent_key(test_kp())
-            .with_peer_cache_disabled()
-            .with_contact_store_path(data_dir.path().join("contacts.json"))
-            .build()
-            .await
-            .expect("agent");
-
-        let config = PushNotificationConfig {
-            url: format!("http://{target_addr}/hook"),
-            token: None,
-            authentication: None,
+            .resolve("localhost".parse::<Name>().expect("name"))
         };
-        let policy = PushPolicy {
-            allow_insecure_loopback: true,
-            delivery_timeout: Duration::from_secs(5),
-        };
-        let validated =
-            validate_push_config("task-proxy", &agent.agent_id(), &config, &policy).expect("valid");
-        deliver_push_notification(
-            &agent,
-            &DmSendConfig::default(),
-            &validated,
-            "task-proxy",
-            0,
-            &json!({"kind": "status-update", "status": {"state": "working"}}),
-            Duration::from_secs(5),
-        )
-        .await
-        .expect("deliver directly");
+        assert!(resolve(false).await.is_err());
+        assert!(resolve(true).await.is_ok());
+    }
 
-        rx.await.expect("target received webhook");
+    /// The proxy variables are process-wide, so the delivery runs in a child
+    /// process instead of changing the environment of concurrent tests.
+    #[test]
+    fn webhook_client_ignores_http_proxy_env() {
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake proxy");
+        proxy.set_nonblocking(true).expect("nonblocking");
+        let proxy_url = format!("http://{}", proxy.local_addr().expect("proxy addr"));
+
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "a2a::push::tests::webhook_delivery_attaches_authenticated_headers_and_verifies",
+            ])
+            .env("HTTP_PROXY", &proxy_url)
+            .env("http_proxy", &proxy_url)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .output()
+            .expect("run child test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "child delivery failed: {stdout}");
+        assert!(stdout.contains("1 passed"), "child ran no test: {stdout}");
         assert_eq!(
-            proxy_hits.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "webhook client must bypass HTTP_PROXY"
+            proxy.accept().expect_err("proxy must be bypassed").kind(),
+            std::io::ErrorKind::WouldBlock
         );
-
-        proxy_task.abort();
-        target_task.abort();
     }
 
     #[test]
@@ -1088,9 +1225,7 @@ mod tests {
         });
         let signed = sign_push_payload(
             &server_kp,
-            "task-7",
-            3,
-            &event,
+            &note("task-7", 1, 3, &event),
             Some("tok-xyz".to_string()),
             1_700_000_000,
         )
@@ -1111,6 +1246,10 @@ mod tests {
         let mut tampered_seq = round_trip.clone();
         tampered_seq.seq = 4;
         assert!(verify_push_payload(&tampered_seq, None).is_err());
+
+        let mut tampered_epoch = round_trip.clone();
+        tampered_epoch.epoch = 2;
+        assert!(verify_push_payload(&tampered_epoch, None).is_err());
 
         let mut tampered_token = round_trip;
         tampered_token.token = Some("other-tok".to_string());
@@ -1166,19 +1305,17 @@ mod tests {
         let policy = PushPolicy {
             allow_insecure_loopback: true,
             delivery_timeout: Duration::from_secs(5),
+            ..PushPolicy::default()
         };
-        let validated =
-            validate_push_config("task-99", &agent.agent_id(), &config, &policy).expect("valid");
+        let validated = validate_push_config(&agent.agent_id(), &config, &policy).expect("valid");
         let event =
             json!({"kind": "status-update", "status": {"state": "completed"}, "final": true});
         deliver_push_notification(
             &agent,
             &DmSendConfig::default(),
+            &WebhookClient::new(&policy).expect("client"),
             &validated,
-            "task-99",
-            5,
-            &event,
-            Duration::from_secs(5),
+            &note("task-99", 1, 5, &event),
         )
         .await
         .expect("deliver");
@@ -1219,6 +1356,17 @@ mod tests {
             headers.get("x-x0x-signature").and_then(|v| v.to_str().ok()),
             Some(payload.signature.as_str())
         );
+    }
+
+    #[test]
+    fn signature_separates_absent_token_from_empty_token() {
+        let server_kp = test_kp();
+        let event = json!({});
+        let mut signed =
+            sign_push_payload(&server_kp, &note("t", 1, 0, &event), None, 1).expect("sign");
+        assert!(verify_push_payload(&signed, None).is_ok());
+        signed.token = Some(String::new());
+        assert!(verify_push_payload(&signed, None).is_err());
     }
 
     #[test]

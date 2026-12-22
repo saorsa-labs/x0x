@@ -26,7 +26,7 @@ Tagline: **"A2A semantics, x0x delivery."**
 | Connection auth | TLS + OAuth2/OIDC/mTLS/API key | QUIC ML-DSA-65 handshake + `AgentCertificate` |
 | Request/response | HTTP req/resp | Request/response correlation over DM (§4) |
 | Streaming (`message/stream`) | SSE | DM stream / `RawQuicAcked` chunks (§5) |
-| Push notifications | webhook POST | x0x gossip topic the client subscribes to (§6) |
+| Push notifications | webhook POST | signed DM push or webhook POST (§6) |
 | **Data model (Task/Message/Part/Artifact)** | unchanged | **unchanged** |
 
 The A2A data model is carried inside a JSON-RPC envelope. Unary packet 1 sets
@@ -96,8 +96,11 @@ A2A streaming yields a sequence of `Task` / `statusUpdate` / `artifactUpdate`
 events. Over x0x (same `x0xBinding: "a2a/1"` version, no new capability bit):
 
 - Open with a `request` DM carrying `message/stream` (or `tasks/resubscribe`
-  with optional `afterSeq`) and optional additive `"stream": true` and
-  `"taskId": "<id>"` envelope members.
+  with optional `afterSeq`), the additive `"stream": true` envelope member, and
+  an optional `"taskId": "<id>"`.
+- The server streams only when `"stream": true` is present. A request for these
+  methods without it (a v0.65/v0.66 client) is answered as unary: by the
+  application's unary handler, or with `-32601` at once when there is none.
 - Server validates `DirectMessage.verified == true`, assigns task IDs on the
   server (ignoring client-supplied IDs on `message/stream`), and binds each
   task to the authenticated originating `AgentId`. `tasks/resubscribe` refuses
@@ -106,7 +109,13 @@ events. Over x0x (same `x0xBinding: "a2a/1"` version, no new capability bit):
   retained replay buffer.
 - Server runs stream feeders outside the unary handler semaphore under separate
   per-peer/total stream caps, retains tasks under per-owner/total caps, and
-  evicts terminal tasks after `task_retention_after_terminal`.
+  evicts terminal tasks after `task_retention_after_terminal`. At a cap, the
+  oldest terminal task is evicted to admit a new one. A task with an
+  undelivered push (§6) is kept past the retention period, and another owner's
+  new tasks never evict it.
+- A `stream-cancel` stops the frames, not the task, so the owner can
+  resubscribe. `StreamRequestContext::subscriber_gone` tells the handler; a
+  handler without detached work should return on it to release the task slot.
 - Server emits ordered `RawQuicAcked`-preferred DMs with
   `{ "x0xBinding": "a2a/1", "corrId": "...", "kind": "stream", "seq": N, "taskId": "...", "jsonrpc": { "jsonrpc": "2.0", "result": <event>, "id": "..." } }`,
   terminated by `kind: "stream-end"` at `seq: next_seq`.
@@ -126,8 +135,9 @@ events. Over x0x (same `x0xBinding: "a2a/1"` version, no new capability bit):
   `message/stream` handler returns `-32601` (or `-32004`), surfaced with
   `BindingError::should_fallback_to_tasks_get()`. Timeouts do not trigger
   fallback.
-- All stream/push envelopes classify as `protocol/a2a` (`Ephemeral`) in DM
-  history so they do not pollute chat transcripts.
+- From v0.67, stream/push envelopes classify as `protocol/a2a` (`Ephemeral`) in
+  DM history so they do not pollute chat transcripts. A v0.65/v0.66 receiver
+  still records them as chat.
 
 ## 6. Push notifications (long-running tasks, disconnected client)
 
@@ -145,7 +155,7 @@ Supported targets in `src/a2a/push.rs`:
   Teredo-embedded addresses, `localhost`/`*.localhost`/`*.local`, embedded
   credentials, and non-HTTPS schemes (loopback HTTP requires explicit
   `PushPolicy::allow_insecure_loopback = true`, default `false`). Uses a
-  no-proxy, no-redirect `reqwest::Client` (built once per validated config) with
+  no-proxy, no-redirect `reqwest::Client` (one per session) with
   DNS-time SSRF validation so proxy environment variables cannot bypass the
   resolver. Attaches `X-X0x-Agent-Id`, `X-X0x-Agent-Public-Key`,
   `X-X0x-Timestamp`, `X-X0x-Signature` (ML-DSA-65), optional
@@ -160,7 +170,37 @@ Authenticity and replay protection: `SignedPushPayload` is signed under domain
 `x0x-a2a-push-v1\0` over canonical sorted-key JSON and verified against the
 sender's ML-DSA-65 public key and `AgentId` binding. Receivers also enforce a
 freshness clock-skew window (`DEFAULT_PUSH_MAX_CLOCK_SKEW_SECS`, 300 s) and a
-bounded per-`(sender, task_id)` monotonic sequence guard (`PushReplayGuard`).
+replay guard (`PushReplayGuard`): `(epoch, seq)` must increase per
+`(sender, task_id)`. `epoch` identifies one incarnation of the task stream, so a
+server may reuse a task id. Guard entries expire after twice the skew window,
+and one sender can evict only its own entries.
+
+A receiver does not know which peers it configured. Any verified, trusted peer
+can send a push for any `task_id`, so a client **must** set a `token` and check
+it (and the sender) on every push before it acts on the event.
+
+Delivery contract:
+
+- One worker per task sends its notifications in order, one at a time. An `x0x`
+  push counts as delivered only on the recipient's receive ACK, a webhook push
+  only on HTTP 2xx.
+- A failed attempt is retried with exponential backoff (1 s to 300 s) and signed
+  again, so a client that was offline longer than the freshness window still
+  accepts it. A new connection from the owner, or any binding message from it,
+  wakes the worker at once. The client never polls. HTTP 4xx (except 408, 425
+  and 429) and a recipient rejection are permanent and are not retried.
+- Limits (`PushPolicy`): a notification is dropped with a warning after
+  `retry_deadline` (24 h). At most `max_pending_per_task` (64) wait per task; the
+  oldest is dropped first, so the terminal notification is kept. A client that
+  sees a gap in `seq` can call `tasks/resubscribe` with `afterSeq`.
+- The queue is in memory. A server restart loses undelivered notifications and
+  the tasks themselves.
+- Only emitted events are pushed. `TaskEventSink::finish` and `fail` end live
+  streams and send no push; emit a terminal event to notify a disconnected
+  client. A config set after an event was emitted does not push that event;
+  `tasks/resubscribe` replays it.
+- Delivery is at least once for webhooks. A webhook must dedupe on
+  `(taskId, epoch, seq)`.
 
 ## 7. Large artifacts — future increment
 
@@ -194,8 +234,13 @@ KvStore API. Keeps the control path small and reuses replicated storage.
 tracks outbound `stream: true` requests and bridges only matching verified
 inbound stream frames (and fresh, non-replayed verified pushes) to local SSE
 (`GET /events`) and WebSocket (`GET /ws`) clients with no polling loops. The
-served Agent Card at `GET /.well-known/agent-card.json` advertises
-`capabilities.streaming: true` and `capabilities.pushNotifications: true`.
+bridge forwards raw stream frames in arrival order: it does not reorder, dedupe
+or report gaps, so a REST/WebSocket consumer must sequence by `seq`.
+
+`x0xd` runs no `BindingSession`, so the Agent Card it serves at
+`GET /.well-known/agent-card.json` advertises `capabilities.streaming: false`
+and `capabilities.pushNotifications: false`. An application that embeds a
+session and answers these methods sets `A2aContext::capabilities` on its card.
 Large-artifact transfer (§7) remains a future increment.
 
 ## 10. Open questions

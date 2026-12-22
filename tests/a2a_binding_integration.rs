@@ -92,6 +92,7 @@ async fn create_loopback_test_agent(
 struct BindingPair {
     alice_id: x0x::identity::AgentId,
     bob_id: x0x::identity::AgentId,
+    alice: Arc<Agent>,
     bob: Arc<Agent>,
     bob_addr: std::net::SocketAddr,
     alice_session: Arc<BindingSession>,
@@ -201,6 +202,7 @@ async fn setup_pair_with_configs(
     Ok(BindingPair {
         alice_id: alice.agent_id(),
         bob_id: bob.agent_id(),
+        alice,
         bob,
         bob_addr,
         alice_session,
@@ -1257,5 +1259,175 @@ async fn resubscribe_after_buffer_eviction_returns_clear_error(
         }
         other => panic!("expected Remote eviction error, got {other:?}"),
     }
+    Ok(())
+}
+
+/// A v0.65/v0.66 client sends `message/stream` and `tasks/resubscribe` as
+/// unary requests and cannot decode stream frames.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unary_request_for_a_streaming_method_gets_a_prompt_error(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = TempDir::new().unwrap();
+    let pair = setup_pair(&temp_dir, Duration::from_secs(10)).await?;
+    pair.bob_session
+        .register_stream_handler("message/stream", |_ctx, sink| async move {
+            let _open = sink;
+            std::future::pending::<()>().await;
+        });
+    let _owned = pair
+        .bob_session
+        .create_task_stream("owned", pair.alice_id)?;
+
+    for method in ["message/stream", "tasks/resubscribe"] {
+        let err = pair
+            .alice_session
+            .call(
+                &pair.bob_id,
+                method,
+                Some(serde_json::json!({"id": "owned"})),
+            )
+            .await
+            .expect_err("unary call must not open a stream");
+        assert!(
+            matches!(err, BindingError::Remote { code, .. } if code == JSONRPC_METHOD_NOT_FOUND),
+            "{method}: {err:?}"
+        );
+    }
+    assert_eq!(pair.bob_session.active_server_streams_len(), 0);
+    assert_eq!(pair.bob_session.tasks_len(), 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_cancel_signals_the_handler_which_can_release_its_task(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = TempDir::new().unwrap();
+    let bob_cfg = BindingConfig {
+        task_retention_after_terminal: Duration::from_millis(1),
+        ..BindingConfig::default()
+    };
+    let pair = setup_pair_with_configs(&temp_dir, BindingConfig::default(), bob_cfg).await?;
+    pair.bob_session
+        .register_stream_handler("message/stream", |ctx, sink| async move {
+            let _ = sink.emit(serde_json::json!({})).await;
+            ctx.subscriber_gone().await;
+        });
+
+    let stream = pair
+        .alice_session
+        .stream_call(&pair.bob_id, "message/stream", None)
+        .await?;
+    assert_eq!(pair.bob_session.tasks_len(), 1);
+    drop(stream);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while pair.bob_session.tasks_len() > 0 {
+        assert!(Instant::now() < deadline, "cancelled task was not released");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rapid_emits_deliver_every_push_in_order() -> Result<(), Box<dyn std::error::Error>> {
+    const EVENTS: u64 = 30;
+    let temp_dir = TempDir::new().unwrap();
+    let pair = setup_pair(&temp_dir, Duration::from_secs(15)).await?;
+    let mut local_events = pair.alice_session.subscribe_events();
+    let sink = pair
+        .bob_session
+        .create_task_stream("push-order", pair.alice_id)?;
+    let push_cfg = PushNotificationConfig {
+        url: format!("x0x://agent/{}", hex::encode(pair.alice_id.0)),
+        token: None,
+        authentication: None,
+    };
+    pair.alice_session
+        .set_push_notification_config(&pair.bob_id, "push-order", &push_cfg)
+        .await?;
+
+    for i in 0..EVENTS {
+        sink.emit(serde_json::json!({"i": i})).await?;
+    }
+
+    let mut seqs = Vec::new();
+    while seqs.len() < EVENTS as usize {
+        let event = tokio::time::timeout(Duration::from_secs(15), local_events.recv()).await??;
+        if let A2aLocalEvent::Push { seq, .. } = event {
+            seqs.push(seq);
+        }
+    }
+    assert_eq!(seqs, (0..EVENTS).collect::<Vec<_>>());
+    Ok(())
+}
+
+/// The task completes while its owner is offline. The terminal push must arrive
+/// after the owner is back, without the owner asking for anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn terminal_push_reaches_an_owner_that_was_offline_at_completion(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = TempDir::new().unwrap();
+    let mut bob_cfg = BindingConfig {
+        task_retention_after_terminal: Duration::from_millis(1),
+        ..BindingConfig::default()
+    };
+    bob_cfg.push_policy.retry_initial_backoff = Duration::from_millis(500);
+    bob_cfg.push_policy.retry_max_backoff = Duration::from_secs(3600);
+    bob_cfg.send_config.max_retries = 0;
+    bob_cfg.send_config.timeout_per_attempt = Duration::from_millis(500);
+    let pair = setup_pair_with_configs(&temp_dir, BindingConfig::default(), bob_cfg).await?;
+    let sink = pair
+        .bob_session
+        .create_task_stream("offline-push", pair.alice_id)?;
+    let push_cfg = PushNotificationConfig {
+        url: format!("x0x://agent/{}", hex::encode(pair.alice_id.0)),
+        token: None,
+        authentication: None,
+    };
+    pair.alice_session
+        .set_push_notification_config(&pair.bob_id, "offline-push", &push_cfg)
+        .await?;
+
+    pair.alice.shutdown().await;
+    drop(pair.alice_session);
+    drop(pair.alice);
+    sink.emit(serde_json::json!({"status": {"state": "completed"}}))
+        .await?;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        pair.bob_session.tasks_len(),
+        1,
+        "undelivered terminal event must be retained"
+    );
+
+    let alice = Arc::new(create_loopback_test_agent(&temp_dir, "alice").await?);
+    assert_eq!(alice.agent_id(), pair.alice_id);
+    alice.join_network().await?;
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    alice
+        .insert_discovered_agent_for_testing(discovered_agent(&pair.bob, pair.bob_addr, now_secs))
+        .await;
+    alice
+        .set_contact_trusted_for_testing(pair.bob.agent_id())
+        .await;
+    let session = BindingSession::start(Arc::clone(&alice), BindingConfig::default());
+    let mut local_events = session.subscribe_events();
+    alice
+        .network()
+        .expect("alice network")
+        .connect_addr(pair.bob_addr)
+        .await?;
+
+    let event = tokio::time::timeout(Duration::from_secs(45), local_events.recv()).await??;
+    assert!(
+        matches!(
+            &event,
+            A2aLocalEvent::Push { task_id, event, .. }
+                if task_id == "offline-push" && event["status"]["state"] == "completed"
+        ),
+        "unexpected event {event:?}"
+    );
     Ok(())
 }

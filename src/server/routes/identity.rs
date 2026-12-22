@@ -1083,6 +1083,7 @@ pub(in crate::server) async fn get_a2a_agent_card(
         version: env!("CARGO_PKG_VERSION").to_string(),
         exec_enabled: state.exec_service.enabled(),
         certificate_b64,
+        capabilities: x0x::a2a::A2aCapabilities::default(),
     };
 
     // `Json` sets `content-type: application/json`.

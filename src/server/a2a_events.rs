@@ -7,8 +7,8 @@ use std::time::Instant;
 use tokio::sync::broadcast;
 
 use crate::a2a::binding::{
-    decode_envelope, probe_binding_version, KIND_PUSH, KIND_REQUEST, KIND_STREAM,
-    KIND_STREAM_CANCEL, KIND_STREAM_END, X0X_BINDING_VERSION,
+    decode_envelope, probe_binding_version, JsonRpcError, JsonRpcResponse, KIND_PUSH, KIND_REQUEST,
+    KIND_RESPONSE, KIND_STREAM, KIND_STREAM_CANCEL, KIND_STREAM_END, X0X_BINDING_VERSION,
 };
 use crate::a2a::push::{
     current_unix_secs, verify_push_payload_fresh, PushReplayGuard, SignedPushPayload,
@@ -46,7 +46,15 @@ impl A2aEventTracker {
     }
 
     /// Record or clear expected stream correlation IDs observed on outbound DMs.
-    pub(super) fn observe_outbound(&self, recipient: &AgentId, payload: &[u8]) {
+    ///
+    /// At capacity the least recently active stream is dropped, and its local
+    /// consumer gets an `a2a.stream_end` event carrying a JSON-RPC error.
+    pub(super) fn observe_outbound(
+        &self,
+        broadcast_tx: &broadcast::Sender<SseEvent>,
+        recipient: &AgentId,
+        payload: &[u8],
+    ) {
         if payload.first() != Some(&b'{') {
             return;
         }
@@ -68,6 +76,19 @@ impl A2aEventTracker {
                     .map(|(k, _)| k.clone())
                 {
                     map.remove(&oldest);
+                    let (peer, corr_id) = oldest;
+                    tracing::warn!(%corr_id, "A2A stream tracking full; ending least recently active stream");
+                    let error = JsonRpcError::internal("local stream tracking limit reached");
+                    let _ = broadcast_tx.send(SseEvent {
+                        event_type: A2A_STREAM_END_EVENT.to_string(),
+                        data: serde_json::json!({
+                            "sender": hex::encode(peer.as_bytes()),
+                            "corr_id": corr_id.clone(),
+                            "task_id": null,
+                            "seq": null,
+                            "jsonrpc": JsonRpcResponse::error(error, corr_id.into()),
+                        }),
+                    });
                 }
             }
             map.insert(key, Instant::now());
@@ -76,11 +97,17 @@ impl A2aEventTracker {
         }
     }
 
-    fn is_expected_stream(&self, sender: &AgentId, corr_id: &str) -> bool {
-        let Ok(map) = self.expected_streams.lock() else {
+    fn touch_expected_stream(&self, sender: &AgentId, corr_id: &str) -> bool {
+        let Ok(mut map) = self.expected_streams.lock() else {
             return false;
         };
-        map.contains_key(&(*sender, corr_id.to_string()))
+        match map.get_mut(&(*sender, corr_id.to_string())) {
+            Some(last_active) => {
+                *last_active = Instant::now();
+                true
+            }
+            None => false,
+        }
     }
 
     fn finish_expected_stream(&self, sender: &AgentId, corr_id: &str) -> bool {
@@ -119,7 +146,8 @@ pub(super) fn handle_inbound_a2a_dm(
     let sender = hex::encode(msg.sender.as_bytes());
     match envelope.kind.as_str() {
         KIND_STREAM => {
-            if envelope.seq.is_none() || !tracker.is_expected_stream(&msg.sender, &envelope.corr_id)
+            if envelope.seq.is_none()
+                || !tracker.touch_expected_stream(&msg.sender, &envelope.corr_id)
             {
                 return false;
             }
@@ -153,14 +181,20 @@ pub(super) fn handle_inbound_a2a_dm(
             });
             true
         }
+        KIND_RESPONSE => {
+            // A unary answer to a stream request means no stream will follow.
+            tracker.finish_expected_stream(&msg.sender, &envelope.corr_id);
+            false
+        }
         KIND_PUSH => {
             let Ok(signed) = serde_json::from_value::<SignedPushPayload>(envelope.jsonrpc) else {
                 return false;
             };
+            let now = current_unix_secs();
             if verify_push_payload_fresh(
                 &signed,
                 Some(&msg.sender),
-                current_unix_secs(),
+                now,
                 DEFAULT_PUSH_MAX_CLOCK_SKEW_SECS,
             )
             .is_err()
@@ -169,7 +203,7 @@ pub(super) fn handle_inbound_a2a_dm(
             }
             if !tracker
                 .push_replay_guard
-                .check_and_record(msg.sender, &signed.task_id, signed.seq)
+                .check_and_record(msg.sender, &signed, now)
             {
                 return false;
             }
@@ -208,8 +242,8 @@ pub(super) async fn run_a2a_event_listener(state: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::a2a::binding::{encode_envelope, BindingEnvelope, JsonRpcRequest, JsonRpcResponse};
-    use crate::a2a::push::sign_push_payload;
+    use crate::a2a::binding::{encode_envelope, BindingEnvelope, JsonRpcRequest};
+    use crate::a2a::push::{sign_push_payload, PushNotification};
     use crate::identity::{AgentKeypair, MachineId};
     use serde_json::{json, Value};
 
@@ -255,6 +289,7 @@ mod tests {
         )
         .expect("stream req");
         tracker.observe_outbound(
+            &tx,
             &sender_kp.agent_id(),
             &encode_envelope(&req_env).expect("enc"),
         );
@@ -281,9 +316,12 @@ mod tests {
         let now = current_unix_secs();
         let stale_signed = sign_push_payload(
             &sender_kp,
-            "task-1",
-            0,
-            &json!({"status": {"state": "working"}}),
+            &PushNotification {
+                task_id: "task-1",
+                epoch: 1,
+                seq: 0,
+                event: &json!({"status": {"state": "working"}}),
+            },
             Some("tok".to_string()),
             now.saturating_sub(DEFAULT_PUSH_MAX_CLOCK_SKEW_SECS + 60),
         )
@@ -308,9 +346,12 @@ mod tests {
 
         let signed = sign_push_payload(
             &sender_kp,
-            "task-1",
-            1,
-            &json!({"status": {"state": "completed"}}),
+            &PushNotification {
+                task_id: "task-1",
+                epoch: 1,
+                seq: 1,
+                event: &json!({"status": {"state": "completed"}}),
+            },
             Some("tok".to_string()),
             now,
         )
@@ -381,9 +422,14 @@ mod tests {
             &JsonRpcRequest::new("message/stream", None, Value::String("corr-c".to_string())),
         )
         .expect("stream req2");
-        tracker.observe_outbound(&sender_kp.agent_id(), &encode_envelope(&req2).expect("enc"));
+        tracker.observe_outbound(
+            &tx,
+            &sender_kp.agent_id(),
+            &encode_envelope(&req2).expect("enc"),
+        );
         let cancel = BindingEnvelope::new_stream_cancel("corr-c".to_string(), None);
         tracker.observe_outbound(
+            &tx,
             &sender_kp.agent_id(),
             &encode_envelope(&cancel).expect("enc"),
         );
@@ -404,5 +450,60 @@ mod tests {
             )
         ));
         assert!(rx.try_recv().is_err());
+    }
+
+    fn stream_request(corr_id: &str) -> Vec<u8> {
+        let request = JsonRpcRequest::new("message/stream", None, Value::String(corr_id.into()));
+        let envelope = BindingEnvelope::new_stream_request(corr_id.to_string(), None, &request)
+            .expect("stream request");
+        encode_envelope(&envelope).expect("encode")
+    }
+
+    #[test]
+    fn unary_response_clears_expected_stream() {
+        let peer_kp = AgentKeypair::generate().expect("peer");
+        let (tx, mut rx) = broadcast::channel(4);
+        let tracker = A2aEventTracker::new();
+        tracker.observe_outbound(&tx, &peer_kp.agent_id(), &stream_request("c1"));
+        assert!(tracker.touch_expected_stream(&peer_kp.agent_id(), "c1"));
+
+        let refusal = BindingEnvelope::new(
+            KIND_RESPONSE,
+            "c1".to_string(),
+            &JsonRpcResponse::error(
+                JsonRpcError::method_not_found("message/stream"),
+                Value::String("c1".to_string()),
+            ),
+        )
+        .expect("response");
+        let payload = encode_envelope(&refusal).expect("encode");
+        assert!(!handle_inbound_a2a_dm(
+            &tx,
+            &tracker,
+            &dm_from(&peer_kp, payload, true)
+        ));
+        assert!(!tracker.touch_expected_stream(&peer_kp.agent_id(), "c1"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn capacity_ends_the_least_recently_active_stream_with_an_event() {
+        let peer = AgentKeypair::generate().expect("peer").agent_id();
+        let (tx, mut rx) = broadcast::channel(4);
+        let tracker = A2aEventTracker::new();
+        for i in 0..MAX_EXPECTED_STREAMS {
+            tracker.observe_outbound(&tx, &peer, &stream_request(&format!("c{i}")));
+        }
+        assert!(tracker.touch_expected_stream(&peer, "c0"));
+        assert!(rx.try_recv().is_err());
+
+        tracker.observe_outbound(&tx, &peer, &stream_request("extra"));
+        let ended = rx.try_recv().expect("eviction event");
+        assert_eq!(ended.event_type, A2A_STREAM_END_EVENT);
+        assert_eq!(ended.data["corr_id"], "c1");
+        assert!(ended.data["jsonrpc"]["error"]["message"].is_string());
+        assert!(tracker.touch_expected_stream(&peer, "c0"));
+        assert!(!tracker.touch_expected_stream(&peer, "c1"));
+        assert!(tracker.touch_expected_stream(&peer, "extra"));
     }
 }

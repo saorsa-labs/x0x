@@ -172,15 +172,15 @@ async fn public_a2a_card_omits_all_stores_including_plain_and_group_stores() {
 }
 
 #[tokio::test]
-async fn public_a2a_card_advertises_streaming_and_push_capabilities() {
+async fn public_a2a_card_does_not_advertise_methods_the_daemon_does_not_serve() {
     let (state, _dir, _plain, _group) = card_test_state().await;
     let app = card_router(Arc::clone(&state));
 
     let (status, body) = get_json(&app, "/.well-known/agent-card.json").await;
     assert_eq!(status, StatusCode::OK);
     let a2a: x0x::a2a::A2aAgentCard = serde_json::from_value(body).expect("A2aAgentCard");
-    assert!(a2a.capabilities.streaming);
-    assert!(a2a.capabilities.push_notifications);
+    assert!(!a2a.capabilities.streaming);
+    assert!(!a2a.capabilities.push_notifications);
 }
 
 #[tokio::test]

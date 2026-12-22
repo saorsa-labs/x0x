@@ -9,8 +9,8 @@
 //! A2A-over-x0x message binding — lives in the `binding` submodule (issue #112):
 //! unary request/response correlation, streaming (`message/stream`,
 //! `tasks/resubscribe`), and signed push notification config CRUD live in
-//! `binding` and `push`, so `capabilities.streaming` and
-//! `capabilities.pushNotifications` are advertised as `true`.
+//! `binding` and `push`. `capabilities` advertises streaming and push only when
+//! the serving application says it answers them ([`A2aContext::capabilities`]).
 
 /// A2A-over-x0x transport binding (issue #112): envelope codec, unary RPC,
 /// streaming, and push notification config handling over the DM channel.
@@ -38,6 +38,10 @@ pub struct A2aContext {
     pub exec_enabled: bool,
     /// Base64 `AgentCertificate` if the agent has a user identity.
     pub certificate_b64: Option<String>,
+    /// Methods this agent actually answers. Set a flag only while a
+    /// [`BindingSession`](binding::BindingSession) serves them; `x0xd` runs
+    /// none and leaves the default.
+    pub capabilities: A2aCapabilities,
 }
 
 /// An A2A-compatible Agent Card derived from an x0x [`AgentCard`].
@@ -130,8 +134,8 @@ pub struct A2aSkill {
     pub tags: Vec<String>,
 }
 
-/// Coarse capability flags.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// Coarse capability flags; the default advertises none.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct A2aCapabilities {
     /// Whether streaming responses are supported.
@@ -231,10 +235,7 @@ pub fn a2a_card_from(card: &AgentCard, ctx: &A2aContext) -> A2aAgentCard {
         }),
         skills,
         security_schemes,
-        capabilities: A2aCapabilities {
-            streaming: true,
-            push_notifications: true,
-        },
+        capabilities: ctx.capabilities.clone(),
         default_input_modes: default_modes(),
         default_output_modes: default_modes(),
         x0x_agent_id: card.agent_id.clone(),
@@ -257,6 +258,7 @@ mod tests {
             version: "9.9.9".to_string(),
             exec_enabled: exec,
             certificate_b64: None,
+            capabilities: A2aCapabilities::default(),
         }
     }
 
@@ -317,12 +319,20 @@ mod tests {
     }
 
     #[test]
-    fn capability_flags_advertise_streaming_and_push() {
+    fn capability_flags_follow_the_serving_context() {
         let kp = AgentKeypair::generate().expect("kp");
         let card = signed_card(&kp);
-        let a2a = a2a_card_from(&card, &ctx(false));
-        assert!(a2a.capabilities.streaming);
-        assert!(a2a.capabilities.push_notifications);
+        let default = a2a_card_from(&card, &ctx(false));
+        assert!(!default.capabilities.streaming);
+        assert!(!default.capabilities.push_notifications);
+
+        let served = A2aCapabilities {
+            streaming: true,
+            push_notifications: false,
+        };
+        let mut serving_ctx = ctx(false);
+        serving_ctx.capabilities = served.clone();
+        assert_eq!(a2a_card_from(&card, &serving_ctx).capabilities, served);
     }
 
     #[test]

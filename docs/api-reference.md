@@ -1178,8 +1178,11 @@ is carried under `x0x`-prefixed extension members (`x0xAgentId`,
 `x0xAgentPublicKey`, `x0xSignature`, `x0xCertificate`, …); store topics are
 omitted by default (group-store topics are never included); the `exec` skill is
 advertised only when remote-exec is enabled. This is the discovery half of A2A
-interop — see `docs/design/a2a-agent-card-adapter.md`. The A2A-over-x0x message
-binding (`docs/design/a2a-over-x0x-binding.md`) is a tracked follow-up.
+interop — see `docs/design/a2a-agent-card-adapter.md`. `capabilities.streaming`
+and `capabilities.pushNotifications` are `false`: `x0xd` does not answer the
+A2A-over-x0x streaming and push methods itself
+(`docs/design/a2a-over-x0x-binding.md`). It bridges inbound frames to local
+clients as [`a2a.*` events](#events-sse-message-shape).
 
 ### Sign request body
 
@@ -2089,6 +2092,13 @@ Each gossip message arrives as an envelope with the fields nested under
 - `event: group.join_request` — `{"type":"group.join_request","data":{"request_id", "group_id", "group_name", "requester_agent_id", "requester_user_id", "requested_role", "message", "created_at", "status"}}` for groups this daemon administers. Home and `OwnerCertified` group join requests require the **durable owner token** and are hidden from browser session tokens.
 - `?backfill=N` replays up to `N` oldest-first pending `direct.request` and `group.join_request` events, deduplicating against live taps, and then emits `event: live` (`{"type":"live","data":{}}`) before switching to live events.
 - `event: resync` — `{"type":"resync","stream":"direct.request"}` when the `dm_requests` broadcast receiver lags (reconcile via `GET /direct/requests`), and `{"type":"resync","stream":"group.join_request"}` when the daemon broadcast receiver lags (reconcile via `GET /groups/:id/requests` or `?backfill=N`).
+
+`/events` and `/ws` also carry A2A-over-x0x frames from verified, trusted peers.
+On `/ws` the frame is `{"type":"<event>","data":{...}}` with the same `data`:
+
+- `event: a2a.stream` — `{"sender", "corr_id", "task_id", "seq", "jsonrpc"}`, only for a stream that this daemon requested through `POST /direct/send` or the `/ws` `send_direct` command (`"stream": true` envelope). Frames arrive in network order: sequence and dedupe by `seq`.
+- `event: a2a.stream_end` — same fields; ends the stream. The daemon tracks at most 1,024 streams. Beyond that it ends the least recently active one with a local `a2a.stream_end` whose `seq` is `null` and whose `jsonrpc` holds an `error`.
+- `event: a2a.push` — `{"sender", "corr_id", "task_id", "seq", "event", "token", "timestamp"}`, signature, freshness and replay already checked. The peer need not have been configured: check `sender` and `token` before acting on it.
 
 ### `local:` topics (same-daemon IPC)
 
@@ -5198,6 +5208,9 @@ Server → client (complete outbound frame set):
 {"type":"mention","topic":"…","group_id":"…","msg_id":"…","author_agent_id":"hex64...","reason":"mention","mentions":["hex64..."],"timestamp":1788091402064}
 {"type":"system.health_verdict","data":{...}}
 {"type":"system.upgrade_state","data":{...}}
+{"type":"a2a.stream","data":{...}}
+{"type":"a2a.stream_end","data":{...}}
+{"type":"a2a.push","data":{...}}
 {"type":"direct.request","data":{...}}
 {"type":"group.join_request","data":{...}}
 {"type":"resync","stream":"direct.request"}

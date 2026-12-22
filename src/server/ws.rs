@@ -2963,7 +2963,9 @@ async fn handle_ws_command_with_dedupe(
             // #2384: a message makes its recipient a contact, as on REST
             // `/direct/send`. An exec frame is not a message.
             let makes_contact = !bytes.starts_with(crate::exec::EXEC_DM_PREFIX);
-            state.a2a_tracker.observe_outbound(&aid, &bytes);
+            state
+                .a2a_tracker
+                .observe_outbound(&state.broadcast_tx, &aid, &bytes);
             match state
                 .agent
                 .send_direct_with_config(&aid, bytes, direct_message_send_config())

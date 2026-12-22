@@ -39,25 +39,27 @@
 
 use crate::a2a::push::{
     current_unix_secs, deliver_push_notification, validate_push_config, verify_push_payload_fresh,
-    PushConfigError, PushNotificationConfig, PushPolicy, PushReplayGuard, SignedPushPayload,
-    ValidatedPushConfig, DEFAULT_PUSH_MAX_CLOCK_SKEW_SECS,
+    PushConfigError, PushNotification, PushNotificationConfig, PushPolicy, PushReplayGuard,
+    PushTarget, SignedPushPayload, ValidatedPushConfig, WebhookClient,
+    DEFAULT_PUSH_MAX_CLOCK_SKEW_SECS,
 };
 use crate::dm::{DmError, DmSendConfig};
 use crate::identity::AgentId;
+use crate::network::NetworkEvent;
 use crate::Agent;
-use dashmap::mapref::entry::Entry as DashEntry;
+use dashmap::mapref::entry::{Entry as DashEntry, OccupiedEntry};
 use dashmap::DashMap;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use tokio::runtime::Handle;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{broadcast, mpsc, oneshot, Semaphore};
-use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, trace, warn};
 use uuid::Uuid;
@@ -115,6 +117,9 @@ const STREAM_CHANNEL_CAPACITY: usize = 128;
 
 /// Broadcast buffer size for local A2A stream/push events.
 const LOCAL_EVENT_BROADCAST_CAPACITY: usize = 256;
+
+/// Buffer of peer-activity wakes for push workers; an overrun also wakes.
+const PEER_ACTIVITY_CAPACITY: usize = 64;
 
 /// Maximum concurrent tasks spawned solely to reply "server busy".
 const MAX_CONCURRENT_BUSY_REPLIES: usize = 16;
@@ -598,6 +603,25 @@ pub struct StreamRequestContext {
     pub task_id: String,
     /// JSON-RPC request params, if any.
     pub params: Option<Value>,
+    subscriber_gone: CancellationToken,
+}
+
+impl StreamRequestContext {
+    /// Resolve once the stream that opened this task has no subscriber: the
+    /// peer cancelled, became unreachable, or received `stream-end`.
+    ///
+    /// The task itself stays open so its owner can use `tasks/resubscribe`. A
+    /// handler that does not support detached work should `select!` on this
+    /// and return, which releases the task's slot under the task caps.
+    pub async fn subscriber_gone(&self) {
+        self.subscriber_gone.cancelled().await;
+    }
+
+    /// Return `true` once [`Self::subscriber_gone`] would resolve.
+    #[must_use]
+    pub fn is_subscriber_gone(&self) -> bool {
+        self.subscriber_gone.is_cancelled()
+    }
 }
 
 /// Application handler for one A2A method: params in, JSON-RPC result or
@@ -629,7 +653,8 @@ pub struct BindingConfig {
     pub stream_idle_timeout: Option<Duration>,
     /// Grace period to retain terminal tasks for `tasks/resubscribe` before eviction.
     pub task_retention_after_terminal: Duration,
-    /// Maximum number of retained tasks per authenticated owner.
+    /// Maximum number of retained tasks per authenticated owner. At the cap,
+    /// the owner's oldest terminal task is evicted to admit a new one.
     pub max_tasks_per_owner: usize,
     /// Maximum number of retained tasks across the whole session.
     pub max_total_tasks: usize,
@@ -672,6 +697,12 @@ enum TaskSignal {
     End(u64, Option<JsonRpcError>),
 }
 
+struct PendingPush {
+    seq: u64,
+    event: Arc<Value>,
+    deadline: Instant,
+}
+
 struct TaskStreamData {
     events: VecDeque<(u64, Value)>,
     next_seq: u64,
@@ -679,125 +710,66 @@ struct TaskStreamData {
     terminal_at: Option<Instant>,
     terminal_error: Option<JsonRpcError>,
     push_config: Option<ValidatedPushConfig>,
+    pending_pushes: VecDeque<PendingPush>,
+    push_worker_running: bool,
 }
 
 struct TaskStreamState {
     task_id: String,
     owner: AgentId,
+    epoch: u64,
     inner: Mutex<TaskStreamData>,
     notify: broadcast::Sender<TaskSignal>,
+    evicted: CancellationToken,
+}
+
+impl TaskStreamState {
+    /// Oldest undelivered push and the current target. Clears the worker flag
+    /// when there is none, under the lock that `emit` uses to set it.
+    fn next_push(&self) -> Option<(u64, Arc<Value>, Instant, ValidatedPushConfig)> {
+        let mut data = self.inner.lock().ok()?;
+        let config = data.push_config.clone();
+        if config.is_none() || self.evicted.is_cancelled() {
+            data.pending_pushes.clear();
+        }
+        let next = data
+            .pending_pushes
+            .front()
+            .map(|push| (push.seq, Arc::clone(&push.event), push.deadline))
+            .zip(config)
+            .map(|((seq, event, deadline), config)| (seq, event, deadline, config));
+        data.push_worker_running = next.is_some();
+        next
+    }
+
+    fn finish_push(&self, seq: u64) {
+        if let Ok(mut data) = self.inner.lock() {
+            // The queue cap may already have dropped this entry.
+            if data.pending_pushes.front().is_some_and(|p| p.seq == seq) {
+                data.pending_pushes.pop_front();
+            }
+        }
+    }
 }
 
 /// Server-side handle for emitting ordered task updates to subscribers and push targets.
 #[derive(Clone)]
 pub struct TaskEventSink {
-    session: Arc<SessionInner>,
-    task: Arc<TaskStreamState>,
-    finished: Arc<AtomicBool>,
+    shared: Arc<SinkShared>,
 }
 
-impl TaskEventSink {
-    /// Identifier of the task this sink writes to.
-    #[must_use]
-    pub fn task_id(&self) -> &str {
-        &self.task.task_id
-    }
+/// State shared by all clones of one [`TaskEventSink`].
+///
+/// `Arc` runs this `Drop` exactly once, after the last clone is gone, even
+/// when clones are dropped concurrently.
+struct SinkShared {
+    session: Arc<SessionInner>,
+    task: Arc<TaskStreamState>,
+}
 
-    /// Authenticated agent that originated this task.
-    #[must_use]
-    pub fn owner(&self) -> AgentId {
-        self.task.owner
-    }
-
-    /// Append one task update event, fan it out to live subscribers, and
-    /// dispatch an authenticated push notification when configured.
-    ///
-    /// A terminal event (see [`event_is_terminal`]) automatically closes the
-    /// stream with a `stream-end` envelope after the event.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BindingError::Closed`] if the task has already terminated or
-    /// its internal state lock is poisoned.
-    pub async fn emit(&self, event: Value) -> Result<u64, BindingError> {
-        let is_term = event_is_terminal(&event);
-        let (seq, became_terminal, push_config) = {
-            let mut data = self.task.inner.lock().map_err(|_| BindingError::Closed)?;
-            if data.terminal {
-                return Err(BindingError::Closed);
-            }
-            let seq = data.next_seq;
-            data.next_seq = data.next_seq.saturating_add(1);
-            data.events.push_back((seq, event.clone()));
-            while data.events.len() > self.session.config.stream_event_buffer.max(1) {
-                data.events.pop_front();
-            }
-            // Broadcast while holding the state mutex so concurrent clones cannot reorder seqs.
-            let _ = self.task.notify.send(TaskSignal::Event(seq, event.clone()));
-            let became_terminal = if is_term {
-                data.terminal = true;
-                data.terminal_at = Some(Instant::now());
-                self.finished.store(true, Ordering::Release);
-                let _ = self.task.notify.send(TaskSignal::End(data.next_seq, None));
-                true
-            } else {
-                false
-            };
-            (seq, became_terminal, data.push_config.clone())
-        };
-
-        if became_terminal {
-            self.session
-                .schedule_task_eviction(self.task.task_id.clone());
-        }
-
-        if let Some(cfg) = push_config {
-            let agent = Arc::clone(&self.session.agent);
-            let send_config = self.session.config.send_config.clone();
-            let task_id = self.task.task_id.clone();
-            let timeout = self.session.config.push_policy.delivery_timeout;
-            self.session.spawn_session_task(async move {
-                if let Err(err) = deliver_push_notification(
-                    &agent,
-                    &send_config,
-                    &cfg,
-                    &task_id,
-                    seq,
-                    &event,
-                    timeout,
-                )
-                .await
-                {
-                    warn!(%task_id, seq, %err, "failed to deliver A2A push notification");
-                }
-            });
-        }
-
-        Ok(seq)
-    }
-
-    /// Close the task stream cleanly without emitting another event.
-    ///
-    /// # Errors
-    ///
-    /// Currently always returns `Ok(())`.
-    pub async fn finish(&self) -> Result<(), BindingError> {
-        self.terminate(None);
-        Ok(())
-    }
-
-    /// Close the task stream with a JSON-RPC error reported in `stream-end`.
-    ///
-    /// # Errors
-    ///
-    /// Currently always returns `Ok(())`.
-    pub async fn fail(&self, error: JsonRpcError) -> Result<(), BindingError> {
-        self.terminate(Some(error));
-        Ok(())
-    }
-
+impl SinkShared {
     fn terminate(&self, error: Option<JsonRpcError>) {
-        let became_terminal = {
+        {
             let Ok(mut data) = self.task.inner.lock() else {
                 return;
             };
@@ -807,22 +779,129 @@ impl TaskEventSink {
             data.terminal = true;
             data.terminal_at = Some(Instant::now());
             data.terminal_error = error.clone();
-            self.finished.store(true, Ordering::Release);
             let _ = self.task.notify.send(TaskSignal::End(data.next_seq, error));
-            true
-        };
-        if became_terminal {
-            self.session
-                .schedule_task_eviction(self.task.task_id.clone());
         }
+        self.session
+            .schedule_task_eviction(self.task.task_id.clone());
     }
 }
 
-impl Drop for TaskEventSink {
+impl Drop for SinkShared {
     fn drop(&mut self) {
-        if Arc::strong_count(&self.finished) == 1 && !self.finished.load(Ordering::Acquire) {
-            self.terminate(None);
+        self.terminate(None);
+    }
+}
+
+impl TaskEventSink {
+    fn new(session: Arc<SessionInner>, task: Arc<TaskStreamState>) -> Self {
+        Self {
+            shared: Arc::new(SinkShared { session, task }),
         }
+    }
+
+    /// Identifier of the task this sink writes to.
+    #[must_use]
+    pub fn task_id(&self) -> &str {
+        &self.shared.task.task_id
+    }
+
+    /// Authenticated agent that originated this task.
+    #[must_use]
+    pub fn owner(&self) -> AgentId {
+        self.shared.task.owner
+    }
+
+    /// Append one task update event, fan it out to live subscribers, and
+    /// queue an authenticated push notification when configured.
+    ///
+    /// Notifications for one task are delivered in order, one at a time, and
+    /// retried per [`PushPolicy`].
+    ///
+    /// A terminal event (see [`event_is_terminal`]) automatically closes the
+    /// stream with a `stream-end` envelope after the event.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BindingError::Closed`] if the task has already terminated or
+    /// its internal state lock is poisoned.
+    pub async fn emit(&self, event: Value) -> Result<u64, BindingError> {
+        let SinkShared { session, task } = &*self.shared;
+        let is_term = event_is_terminal(&event);
+        let (seq, start_push_worker) = {
+            let mut data = task.inner.lock().map_err(|_| BindingError::Closed)?;
+            if data.terminal {
+                return Err(BindingError::Closed);
+            }
+            let seq = data.next_seq;
+            data.next_seq = data.next_seq.saturating_add(1);
+            data.events.push_back((seq, event.clone()));
+            while data.events.len() > session.config.stream_event_buffer.max(1) {
+                data.events.pop_front();
+            }
+            // Broadcast while holding the state mutex so concurrent clones cannot reorder seqs.
+            let _ = task.notify.send(TaskSignal::Event(seq, event.clone()));
+            if is_term {
+                data.terminal = true;
+                data.terminal_at = Some(Instant::now());
+                let _ = task.notify.send(TaskSignal::End(data.next_seq, None));
+            }
+            let start_push_worker = data.push_config.is_some()
+                && {
+                    let policy = &session.config.push_policy;
+                    data.pending_pushes.push_back(PendingPush {
+                        seq,
+                        event: Arc::new(event),
+                        deadline: Instant::now() + policy.retry_deadline,
+                    });
+                    while data.pending_pushes.len() > policy.max_pending_per_task.max(1) {
+                        if let Some(dropped) = data.pending_pushes.pop_front() {
+                            warn!(task_id = %task.task_id, seq = dropped.seq, "A2A push queue full; dropping oldest notification");
+                        }
+                    }
+                    !std::mem::replace(&mut data.push_worker_running, true)
+                };
+            (seq, start_push_worker)
+        };
+
+        if is_term {
+            session.schedule_task_eviction(task.task_id.clone());
+        }
+        if start_push_worker {
+            let worker = Arc::clone(session).run_push_worker(Arc::clone(task));
+            if !session.spawn_session_task(worker) {
+                if let Ok(mut data) = task.inner.lock() {
+                    data.push_worker_running = false;
+                }
+            }
+        }
+
+        Ok(seq)
+    }
+
+    /// Close the task stream cleanly without emitting another event.
+    ///
+    /// Sends no push notification: emit a terminal event to notify a
+    /// disconnected owner.
+    ///
+    /// # Errors
+    ///
+    /// Currently always returns `Ok(())`.
+    pub async fn finish(&self) -> Result<(), BindingError> {
+        self.shared.terminate(None);
+        Ok(())
+    }
+
+    /// Close the task stream with a JSON-RPC error reported in `stream-end`.
+    ///
+    /// Sends no push notification: emit a terminal event to notify a
+    /// disconnected owner.
+    ///
+    /// # Errors
+    ///
+    /// Currently always returns `Ok(())`.
+    pub async fn fail(&self, error: JsonRpcError) -> Result<(), BindingError> {
+        self.shared.terminate(Some(error));
+        Ok(())
     }
 }
 
@@ -852,10 +931,16 @@ struct SessionInner {
     push_replay_guard: PushReplayGuard,
     /// Monotonic per-session source of call/stream tokens.
     call_tokens: AtomicU64,
-    /// Set on `BindingSession::drop` so background helpers stop spawning into the session.
-    closed: AtomicBool,
-    /// Spawned per-request handler, stream feeder, push, and eviction tasks; aborted on drop.
-    handler_tasks: Mutex<JoinSet<()>>,
+    /// Newest task epoch handed out; see [`SignedPushPayload::epoch`].
+    last_task_epoch: AtomicU64,
+    /// Built on the first webhook config.
+    webhook_client: OnceLock<WebhookClient>,
+    /// Verified senders of inbound binding traffic; wakes waiting push workers.
+    peer_activity: broadcast::Sender<AgentId>,
+    /// Runtime the session was started on.
+    runtime: Handle,
+    /// Cancelled on `BindingSession::drop`; stops every task spawned by the session.
+    shutdown: CancellationToken,
     /// Broadcast channel exposing verified stream/push events locally.
     local_events_tx: broadcast::Sender<A2aLocalEvent>,
     config: BindingConfig,
@@ -866,19 +951,108 @@ impl SessionInner {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        if self.closed.load(Ordering::Acquire) {
+        if self.shutdown.is_cancelled() {
             return false;
         }
-        let Ok(mut tasks) = self.handler_tasks.lock() else {
-            warn!("handler task set poisoned; dropping task");
-            return false;
-        };
-        if self.closed.load(Ordering::Acquire) {
-            return false;
-        }
-        while tasks.try_join_next().is_some() {}
-        tasks.spawn(fut);
+        // Reached from `Drop` impls, which may run on a thread with no runtime.
+        let handle = Handle::try_current().unwrap_or_else(|_| self.runtime.clone());
+        let shutdown = self.shutdown.clone();
+        handle.spawn(async move {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => {}
+                () = fut => {}
+            }
+        });
         true
+    }
+
+    fn next_task_epoch(&self) -> u64 {
+        // Wall-clock based so epochs also increase across restarts.
+        let now_ms = current_unix_secs().saturating_mul(1000);
+        let next = |last: u64| now_ms.max(last.saturating_add(1));
+        self.last_task_epoch
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+                Some(next(last))
+            })
+            .map_or(now_ms, next)
+    }
+
+    fn webhook_client(&self) -> Result<WebhookClient, PushConfigError> {
+        if let Some(client) = self.webhook_client.get() {
+            return Ok(client.clone());
+        }
+        let client = WebhookClient::new(&self.config.push_policy)?;
+        Ok(self.webhook_client.get_or_init(|| client).clone())
+    }
+
+    /// Deliver one task's queued pushes in order, retrying each until it is
+    /// accepted, refused permanently, or past its deadline.
+    async fn run_push_worker(self: Arc<Self>, task: Arc<TaskStreamState>) {
+        let task_id = &task.task_id;
+        let policy = &self.config.push_policy;
+        let mut failures: u32 = 0;
+        while let Some((seq, event, deadline, config)) = task.next_push() {
+            if Instant::now() >= deadline {
+                warn!(%task_id, seq, "dropping A2A push notification: retry deadline passed");
+                task.finish_push(seq);
+                failures = 0;
+                continue;
+            }
+            // Subscribed before the attempt so a reconnect during it is not missed.
+            let mut reachable = PeerReachable::subscribe(&self, task.owner);
+            let notification = PushNotification {
+                task_id,
+                epoch: task.epoch,
+                seq,
+                event: &event,
+            };
+            let attempt = async {
+                let client = self.webhook_client()?;
+                deliver_push_notification(
+                    &self.agent,
+                    &self.config.send_config,
+                    &client,
+                    &config,
+                    &notification,
+                )
+                .await
+            };
+            let outcome = tokio::select! {
+                biased;
+                () = task.evicted.cancelled() => continue,
+                outcome = attempt => outcome,
+            };
+            let err = match outcome {
+                Ok(()) => {
+                    task.finish_push(seq);
+                    failures = 0;
+                    continue;
+                }
+                Err(err) => err,
+            };
+            if !err.is_retryable() {
+                warn!(%task_id, seq, %err, "dropping undeliverable A2A push notification");
+                task.finish_push(seq);
+                failures = 0;
+                continue;
+            }
+            failures = failures.saturating_add(1);
+            debug!(%task_id, seq, failures, %err, "A2A push delivery failed; will retry");
+            let failed_at = Instant::now();
+            let retry_at = (failed_at + policy.retry_delay(failures)).min(deadline);
+            let earliest_retry = (failed_at + policy.retry_initial_backoff).min(retry_at);
+            tokio::select! {
+                () = task.evicted.cancelled() => {}
+                () = tokio::time::sleep_until(retry_at.into()) => {}
+                () = async {
+                    reachable.wait().await;
+                    tokio::time::sleep_until(earliest_retry.into()).await;
+                } => {}
+            }
+        }
+        self.tasks
+            .remove_if(task_id, |_, state| self.is_task_expired(state));
     }
 
     fn is_task_expired(&self, state: &TaskStreamState) -> bool {
@@ -886,6 +1060,7 @@ impl SessionInner {
             return false;
         };
         data.terminal
+            && data.pending_pushes.is_empty()
             && data
                 .terminal_at
                 .is_some_and(|at| at.elapsed() >= self.config.task_retention_after_terminal)
@@ -922,6 +1097,29 @@ impl SessionInner {
         });
     }
 
+    /// Evict the oldest terminal task among those `eligible`, preferring tasks
+    /// with no undelivered push.
+    fn evict_oldest_terminal(&self, eligible: impl Fn(&TaskStreamState, bool) -> bool) -> bool {
+        let oldest = self
+            .tasks
+            .iter()
+            .filter_map(|entry| {
+                let data = entry.value().inner.lock().ok()?;
+                let has_pending = !data.pending_pushes.is_empty();
+                let terminal_at = data.terminal_at?;
+                eligible(entry.value(), has_pending)
+                    .then(|| (has_pending, terminal_at, entry.key().clone()))
+            })
+            .min();
+        let Some((_, _, task_id)) = oldest else {
+            return false;
+        };
+        if let Some((_, task)) = self.tasks.remove(&task_id) {
+            task.evicted.cancel();
+        }
+        true
+    }
+
     fn try_insert_task(
         &self,
         task_id: String,
@@ -938,15 +1136,20 @@ impl SessionInner {
                 same_owner: existing.owner == owner,
             });
         }
-        if self.tasks.len() >= self.config.max_total_tasks.max(1) {
-            return Err(TaskInsertError::LimitReached);
-        }
         let owner_count = self
             .tasks
             .iter()
             .filter(|entry| entry.value().owner == owner)
             .count();
-        if owner_count >= self.config.max_tasks_per_owner.max(1) {
+        if owner_count >= self.config.max_tasks_per_owner.max(1)
+            && !self.evict_oldest_terminal(|task, _| task.owner == owner)
+        {
+            return Err(TaskInsertError::LimitReached);
+        }
+        // Another owner's undelivered notifications must survive this owner's load.
+        if self.tasks.len() >= self.config.max_total_tasks.max(1)
+            && !self.evict_oldest_terminal(|task, has_pending| task.owner == owner || !has_pending)
+        {
             return Err(TaskInsertError::LimitReached);
         }
 
@@ -955,6 +1158,7 @@ impl SessionInner {
         let state = Arc::new(TaskStreamState {
             task_id: task_id.clone(),
             owner,
+            epoch: self.next_task_epoch(),
             inner: Mutex::new(TaskStreamData {
                 events: VecDeque::new(),
                 next_seq: 0,
@@ -962,8 +1166,11 @@ impl SessionInner {
                 terminal_at: None,
                 terminal_error: None,
                 push_config: None,
+                pending_pushes: VecDeque::new(),
+                push_worker_running: false,
             }),
             notify,
+            evicted: CancellationToken::new(),
         });
         match self.tasks.entry(task_id) {
             DashEntry::Occupied(existing) => Err(TaskInsertError::AlreadyExists {
@@ -1018,14 +1225,62 @@ enum TaskInsertError {
     LimitReached,
 }
 
+/// Wakes a push worker when its target may have come back.
+struct PeerReachable {
+    session: Arc<SessionInner>,
+    owner: AgentId,
+    activity: broadcast::Receiver<AgentId>,
+    network: Option<broadcast::Receiver<NetworkEvent>>,
+}
+
+impl PeerReachable {
+    fn subscribe(session: &Arc<SessionInner>, owner: AgentId) -> Self {
+        Self {
+            session: Arc::clone(session),
+            owner,
+            activity: session.peer_activity.subscribe(),
+            network: session.agent.network().map(|network| network.subscribe()),
+        }
+    }
+
+    async fn wait(&mut self) {
+        loop {
+            let network_event = async {
+                match self.network.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                activity = self.activity.recv() => match activity {
+                    Ok(peer) if peer != self.owner => {}
+                    _ => return,
+                },
+                event = network_event => match event {
+                    Ok(NetworkEvent::PeerConnected { .. }) => {
+                        if self.session.agent.is_agent_connected(&self.owner).await {
+                            return;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => return,
+                    Err(broadcast::error::RecvError::Closed) => self.network = None,
+                },
+            }
+        }
+    }
+}
+
 struct ActiveStreamGuard {
     inner: Arc<SessionInner>,
     corr_id: String,
+    subscriber_gone: CancellationToken,
 }
 
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
         self.inner.active_server_streams.remove(&self.corr_id);
+        self.subscriber_gone.cancel();
     }
 }
 
@@ -1158,6 +1413,10 @@ impl Drop for A2aEventStream {
 
 impl BindingSession {
     /// Start a session on `agent`, spawning the DM receive loop.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called outside a Tokio runtime.
     #[must_use]
     pub fn start(agent: Arc<Agent>, config: BindingConfig) -> Self {
         let cap = config.max_concurrent_handlers.max(1);
@@ -1176,8 +1435,11 @@ impl BindingSession {
             busy_reply_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_BUSY_REPLIES)),
             push_replay_guard: PushReplayGuard::new(),
             call_tokens: AtomicU64::new(1),
-            closed: AtomicBool::new(false),
-            handler_tasks: Mutex::new(JoinSet::new()),
+            last_task_epoch: AtomicU64::new(0),
+            webhook_client: OnceLock::new(),
+            peer_activity: broadcast::channel(PEER_ACTIVITY_CAPACITY).0,
+            runtime: Handle::current(),
+            shutdown: CancellationToken::new(),
             local_events_tx,
             config,
         });
@@ -1214,8 +1476,10 @@ impl BindingSession {
 
     /// Register `handler` for a streaming A2A method (e.g. `message/stream`).
     ///
-    /// Registered streaming handlers take precedence over unary handlers and
-    /// built-in methods of the same name.
+    /// Serves only requests marked `"stream": true`, for which it takes
+    /// precedence over unary handlers and built-in methods of the same name. A
+    /// unary request for `method` goes to the unary handler, or gets `-32601`
+    /// when there is none.
     ///
     /// The stream stays open while any clone of the [`TaskEventSink`] is alive.
     /// Dropping the last clone ends it cleanly, even before the first event, so
@@ -1257,11 +1521,7 @@ impl BindingSession {
                 ));
             }
         };
-        Ok(TaskEventSink {
-            session: Arc::clone(&self.inner),
-            task: state,
-            finished: Arc::new(AtomicBool::new(false)),
-        })
+        Ok(TaskEventSink::new(Arc::clone(&self.inner), state))
     }
 
     /// Number of unary `call`s currently awaiting a correlated response.
@@ -1307,6 +1567,7 @@ impl BindingSession {
         let envelope = BindingEnvelope::new(KIND_REQUEST, corr_id.clone(), &request)?;
         let bytes = encode_envelope(&envelope)?;
 
+        // Registered before the send so a fast response always finds its waiter.
         let (tx, rx) = oneshot::channel();
         match self.inner.in_flight.entry(corr_id.clone()) {
             DashEntry::Occupied(_) => {
@@ -1560,12 +1821,9 @@ impl BindingSession {
 
 impl Drop for BindingSession {
     fn drop(&mut self) {
-        self.inner.closed.store(true, Ordering::Release);
+        self.inner.shutdown.cancel();
         if let Ok(Some(task)) = self.receive_task.lock().map(|mut slot| slot.take()) {
             task.abort();
-        }
-        if let Ok(mut tasks) = self.inner.handler_tasks.lock() {
-            tasks.abort_all();
         }
     }
 }
@@ -1687,6 +1945,9 @@ async fn receive_loop(inner: Arc<SessionInner>, mut rx: crate::direct::DirectMes
                 continue;
             }
         };
+        if msg.verified {
+            let _ = inner.peer_activity.send(msg.sender);
+        }
         match envelope.kind.as_str() {
             KIND_REQUEST => {
                 let Ok(permit) = Arc::clone(&inner.handler_semaphore).try_acquire_owned() else {
@@ -1791,20 +2052,20 @@ async fn receive_loop(inner: Arc<SessionInner>, mut rx: crate::direct::DirectMes
                     warn!(corr_id = %envelope.corr_id, "dropping malformed A2A push payload");
                     continue;
                 };
+                let now = current_unix_secs();
                 if let Err(err) = verify_push_payload_fresh(
                     &signed,
                     Some(&msg.sender),
-                    current_unix_secs(),
+                    now,
                     DEFAULT_PUSH_MAX_CLOCK_SKEW_SECS,
                 ) {
                     warn!(corr_id = %envelope.corr_id, %err, "dropping unverified or stale A2A push payload");
                     continue;
                 }
-                if !inner.push_replay_guard.check_and_record(
-                    msg.sender,
-                    &signed.task_id,
-                    signed.seq,
-                ) {
+                if !inner
+                    .push_replay_guard
+                    .check_and_record(msg.sender, &signed, now)
+                {
                     warn!(corr_id = %envelope.corr_id, task_id = %signed.task_id, seq = signed.seq, "dropping replayed A2A push payload");
                     continue;
                 }
@@ -1947,9 +2208,13 @@ impl SessionInner {
             }
         };
 
+        // A v0.65/v0.66 caller cannot decode stream frames and would wait out
+        // its timeout, so a request without the marker is answered as unary.
+        let wants_stream = envelope.stream == Some(true);
         if let Some(stream_handler) = self
             .stream_handlers
             .get(&request.method)
+            .filter(|_| wants_stream)
             .map(|entry| Arc::clone(entry.value()))
         {
             self.handle_stream_request(peer, verified, envelope.corr_id, request, stream_handler)
@@ -1972,7 +2237,7 @@ impl SessionInner {
         }
 
         match request.method.as_str() {
-            "tasks/resubscribe" => {
+            "tasks/resubscribe" if wants_stream => {
                 self.handle_resubscribe(
                     peer,
                     verified,
@@ -2030,10 +2295,11 @@ impl SessionInner {
             self.send_response(&peer, corr_id, &resp).await;
             return;
         };
-        let mut stream_guard = Some(ActiveStreamGuard {
+        let guard = ActiveStreamGuard {
             inner: Arc::clone(&self),
             corr_id: corr_id.clone(),
-        });
+            subscriber_gone: cancel.clone(),
+        };
 
         let task_id = format!("task-{}", Uuid::new_v4());
         let task_state = match self.try_insert_task(task_id.clone(), peer) {
@@ -2061,16 +2327,13 @@ impl SessionInner {
         // Subscribe before spawning handler so no emitted event can race the live tap.
         let sig_rx = task_state.notify.subscribe();
 
-        let sink = TaskEventSink {
-            session: Arc::clone(&self),
-            task: Arc::clone(&task_state),
-            finished: Arc::new(AtomicBool::new(false)),
-        };
+        let sink = TaskEventSink::new(Arc::clone(&self), Arc::clone(&task_state));
         let ctx = StreamRequestContext {
             peer,
             corr_id: corr_id.clone(),
             task_id: task_id.clone(),
             params: request.params,
+            subscriber_gone: cancel.clone(),
         };
         if !self.spawn_session_task(async move {
             handler(ctx, sink).await;
@@ -2078,9 +2341,6 @@ impl SessionInner {
             return;
         }
 
-        let Some(guard) = stream_guard.take() else {
-            return;
-        };
         let feeder_inner = Arc::clone(&self);
         self.spawn_session_task(async move {
             let _guard = guard;
@@ -2201,6 +2461,7 @@ impl SessionInner {
         let guard = ActiveStreamGuard {
             inner: Arc::clone(&self),
             corr_id: corr_id.clone(),
+            subscriber_gone: cancel.clone(),
         };
         let feeder_inner = Arc::clone(&self);
         self.spawn_session_task(async move {
@@ -2365,22 +2626,29 @@ impl SessionInner {
                 );
             }
         };
-        let validated =
-            match validate_push_config(&task.task_id, &peer, &cfg, &self.config.push_policy) {
-                Ok(v) => v,
-                Err(PushConfigError::UnauthorizedTarget) => {
-                    return JsonRpcResponse::error(
-                        JsonRpcError::unauthorized(PushConfigError::UnauthorizedTarget.to_string()),
-                        request.id.clone(),
-                    );
-                }
-                Err(err) => {
-                    return JsonRpcResponse::error(
-                        JsonRpcError::invalid_params(err.to_string()),
-                        request.id.clone(),
-                    );
-                }
-            };
+        let validated = match validate_push_config(&peer, &cfg, &self.config.push_policy) {
+            Ok(v) => v,
+            Err(PushConfigError::UnauthorizedTarget) => {
+                return JsonRpcResponse::error(
+                    JsonRpcError::unauthorized(PushConfigError::UnauthorizedTarget.to_string()),
+                    request.id.clone(),
+                );
+            }
+            Err(err) => {
+                return JsonRpcResponse::error(
+                    JsonRpcError::invalid_params(err.to_string()),
+                    request.id.clone(),
+                );
+            }
+        };
+        if matches!(validated.target, PushTarget::Webhook(_)) {
+            if let Err(err) = self.webhook_client() {
+                return JsonRpcResponse::error(
+                    JsonRpcError::internal(err.to_string()),
+                    request.id.clone(),
+                );
+            }
+        }
         {
             let Ok(mut data) = task.inner.lock() else {
                 return JsonRpcResponse::error(
@@ -2578,14 +2846,10 @@ fn drain_ordered_stream_items(
 }
 
 fn insert_sequenced_item(
-    streams: &DashMap<String, InFlightStream>,
-    corr_id: &str,
+    mut entry: OccupiedEntry<'_, String, InFlightStream>,
     seq: u64,
     item: StreamDeliveryItem,
 ) -> Option<StreamDeliveryOutcome> {
-    let DashEntry::Occupied(mut entry) = streams.entry(corr_id.to_string()) else {
-        return None;
-    };
     let mut delivered = Vec::new();
     let (should_remove, needs_cancel) = {
         let stream = entry.get_mut();
@@ -2640,22 +2904,16 @@ fn deliver_stream_frame(
     envelope: &BindingEnvelope,
 ) -> Option<StreamDeliveryOutcome> {
     let seq = envelope.seq?;
-    let event = {
-        let entry = streams.get(&envelope.corr_id)?;
-        let resp = admit_stream_envelope(entry.value(), sender, verified, envelope)?;
-        let data = resp.result?;
-        StreamEvent {
-            seq,
-            task_id: envelope.task_id.clone(),
-            data,
-        }
+    let DashEntry::Occupied(entry) = streams.entry(envelope.corr_id.clone()) else {
+        return None;
     };
-    insert_sequenced_item(
-        streams,
-        &envelope.corr_id,
+    let data = admit_stream_envelope(entry.get(), sender, verified, envelope)?.result?;
+    let event = StreamEvent {
         seq,
-        StreamDeliveryItem::Event(event),
-    )
+        task_id: envelope.task_id.clone(),
+        data,
+    };
+    insert_sequenced_item(entry, seq, StreamDeliveryItem::Event(event))
 }
 
 fn deliver_stream_end(
@@ -2665,17 +2923,11 @@ fn deliver_stream_end(
     envelope: &BindingEnvelope,
 ) -> Option<StreamDeliveryOutcome> {
     let seq = envelope.seq?;
-    let err = {
-        let entry = streams.get(&envelope.corr_id)?;
-        let resp = admit_stream_envelope(entry.value(), sender, verified, envelope)?;
-        resp.error
+    let DashEntry::Occupied(entry) = streams.entry(envelope.corr_id.clone()) else {
+        return None;
     };
-    insert_sequenced_item(
-        streams,
-        &envelope.corr_id,
-        seq,
-        StreamDeliveryItem::End(seq, err),
-    )
+    let error = admit_stream_envelope(entry.get(), sender, verified, envelope)?.error;
+    insert_sequenced_item(entry, seq, StreamDeliveryItem::End(seq, error))
 }
 
 fn deliver_stream_error_response(
@@ -3598,5 +3850,360 @@ mod tests {
         assert!(event_is_terminal(&json!({"status": {"state": "canceled"}})));
         assert!(event_is_terminal(&json!({"status": {"state": "rejected"}})));
         assert!(event_is_terminal(&json!({"final": true})));
+    }
+
+    async fn offline_agent(dir: &tempfile::TempDir) -> Arc<Agent> {
+        let agent = Agent::builder()
+            .with_identity_dir(dir.path())
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key(crate::identity::AgentKeypair::generate().expect("keypair"))
+            .with_peer_cache_disabled()
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .build()
+            .await
+            .expect("agent");
+        Arc::new(agent)
+    }
+
+    fn fast_retry_config() -> BindingConfig {
+        BindingConfig {
+            task_retention_after_terminal: Duration::from_millis(1),
+            push_policy: PushPolicy {
+                allow_insecure_loopback: true,
+                delivery_timeout: Duration::from_secs(5),
+                retry_initial_backoff: Duration::from_millis(20),
+                retry_max_backoff: Duration::from_millis(50),
+                ..PushPolicy::default()
+            },
+            ..BindingConfig::default()
+        }
+    }
+
+    fn set_push_target(session: &BindingSession, task_id: &str, owner: AgentId, url: String) {
+        let request = JsonRpcRequest::new(
+            "tasks/pushNotificationConfig/set",
+            Some(json!({"id": task_id, "pushNotificationConfig": {"url": url}})),
+            Value::Null,
+        );
+        let response = session
+            .inner
+            .handle_push_config_set(owner, true, None, &request);
+        assert!(response.error.is_none(), "set refused: {response:?}");
+    }
+
+    fn agent_url(agent: AgentId) -> String {
+        format!("x0x://agent/{}", hex::encode(agent.0))
+    }
+
+    fn completed() -> Value {
+        json!({"status": {"state": "completed"}})
+    }
+
+    async fn wait_until(what: &str, condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !condition() {
+            assert!(Instant::now() < deadline, "timed out: {what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Webhook answering each request with the next status from `script`, then 200.
+    async fn scripted_webhook(
+        script: Vec<u16>,
+    ) -> (String, mpsc::UnboundedReceiver<(u16, SignedPushPayload)>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let script = Arc::new(Mutex::new(VecDeque::from(script)));
+        let app = axum::Router::new().route(
+            "/hook",
+            axum::routing::post(move |axum::Json(push): axum::Json<SignedPushPayload>| {
+                let status = script.lock().expect("lock").pop_front().unwrap_or(200);
+                let _ = tx.send((status, push));
+                async move { axum::http::StatusCode::from_u16(status).expect("status") }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}/hook", listener.local_addr().expect("addr"));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (url, rx)
+    }
+
+    #[tokio::test]
+    async fn concurrent_last_clone_drops_always_terminate_the_task() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = BindingSession::start(offline_agent(&dir).await, BindingConfig::default());
+        for i in 0..300 {
+            let sink = session
+                .create_task_stream(format!("race-{i}"), AgentId([1; 32]))
+                .expect("task");
+            let task = Arc::clone(&sink.shared.task);
+            let mut signals = task.notify.subscribe();
+            let barrier = Arc::new(std::sync::Barrier::new(4));
+            let threads: Vec<_> = (0..4)
+                .map(|_| {
+                    let (sink, barrier) = (sink.clone(), Arc::clone(&barrier));
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        drop(sink);
+                    })
+                })
+                .collect();
+            drop(sink);
+            for thread in threads {
+                thread.join().expect("drop must not panic");
+            }
+            assert!(task.inner.lock().expect("lock").terminal, "race {i}");
+            assert!(matches!(signals.try_recv(), Ok(TaskSignal::End(0, None))));
+            assert!(signals.try_recv().is_err(), "exactly one End");
+        }
+    }
+
+    #[test]
+    fn drops_outside_or_after_the_runtime_do_not_panic() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let (session, sinks, streams) = runtime.block_on(async {
+            let session =
+                BindingSession::start(offline_agent(&dir).await, BindingConfig::default());
+            let sinks = ["a", "b"].map(|id| {
+                session
+                    .create_task_stream(id, AgentId([1; 32]))
+                    .expect("task")
+            });
+            let streams = ["s1", "s2"].map(|corr_id| {
+                let (_tx, rx) = mpsc::channel(1);
+                A2aEventStream {
+                    rx,
+                    terminal_error: Arc::new(Mutex::new(None)),
+                    buffered_first: None,
+                    idle_timeout: None,
+                    ended: false,
+                    received_stream_end: false,
+                    cancel_sent: false,
+                    inner: Arc::clone(&session.inner),
+                    peer: AgentId([2; 32]),
+                    corr_id: corr_id.to_string(),
+                    task_id: None,
+                    call_token: 1,
+                }
+            });
+            (session, sinks, streams)
+        });
+        let [sink_live, sink_after] = sinks;
+        let [stream_live, stream_after] = streams;
+        assert!(Handle::try_current().is_err());
+        drop(sink_live);
+        drop(stream_live);
+        drop(runtime);
+        drop(sink_after);
+        drop(stream_after);
+        assert!(session
+            .inner
+            .tasks
+            .iter()
+            .all(|task| task.inner.lock().expect("lock").terminal));
+    }
+
+    #[tokio::test]
+    async fn pushes_arrive_in_order_across_transient_failures() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = BindingSession::start(offline_agent(&dir).await, fast_retry_config());
+        let owner = AgentId([1; 32]);
+        let (url, mut received) = scripted_webhook(vec![503, 429, 200, 500]).await;
+        let sink = session.create_task_stream("t", owner).expect("task");
+        set_push_target(&session, "t", owner, url);
+
+        for i in 0..20 {
+            sink.emit(json!({"i": i})).await.expect("emit");
+        }
+        sink.emit(completed()).await.expect("emit terminal");
+
+        let guard = PushReplayGuard::new();
+        let mut accepted = Vec::new();
+        while accepted.len() < 21 {
+            let (status, push) = tokio::time::timeout(Duration::from_secs(10), received.recv())
+                .await
+                .expect("push delivered")
+                .expect("webhook open");
+            if status == 200 {
+                assert!(guard.check_and_record(AgentId([9; 32]), &push, push.timestamp));
+                accepted.push(push.seq);
+            }
+        }
+        assert_eq!(accepted, (0..21).collect::<Vec<u64>>());
+        wait_until("delivered task evicted", || session.tasks_len() == 0).await;
+    }
+
+    #[tokio::test]
+    async fn permanently_refused_push_does_not_block_the_next_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = BindingSession::start(offline_agent(&dir).await, fast_retry_config());
+        let owner = AgentId([1; 32]);
+        let (url, mut received) = scripted_webhook(vec![410]).await;
+        let sink = session.create_task_stream("t", owner).expect("task");
+        set_push_target(&session, "t", owner, url);
+        sink.emit(json!({})).await.expect("emit");
+        sink.emit(completed()).await.expect("emit terminal");
+
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let (status, push) = received.recv().await.expect("request");
+            seen.push((status, push.seq));
+        }
+        assert_eq!(seen, [(410, 0), (200, 1)]);
+    }
+
+    #[tokio::test]
+    async fn undelivered_terminal_push_keeps_the_task_until_its_deadline() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = fast_retry_config();
+        config.push_policy.retry_deadline = Duration::from_millis(800);
+        let session = BindingSession::start(offline_agent(&dir).await, config);
+        let owner = AgentId([1; 32]);
+        let sink = session.create_task_stream("t", owner).expect("task");
+        set_push_target(&session, "t", owner, agent_url(owner));
+        sink.emit(completed()).await.expect("emit");
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        session.inner.evict_expired_tasks();
+        assert_eq!(
+            session.tasks_len(),
+            1,
+            "retention must not drop an undelivered terminal event"
+        );
+        wait_until("deadline drops the push", || session.tasks_len() == 0).await;
+    }
+
+    #[tokio::test]
+    async fn owner_activity_wakes_a_waiting_push_worker() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = fast_retry_config();
+        config.push_policy.retry_max_backoff = Duration::from_secs(3600);
+        config.push_policy.retry_initial_backoff = Duration::from_secs(1);
+        let session = BindingSession::start(offline_agent(&dir).await, config);
+        let owner = AgentId([1; 32]);
+        let mut reachable = PeerReachable::subscribe(&session.inner, owner);
+        let _ = session.inner.peer_activity.send(AgentId([2; 32]));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), reachable.wait())
+                .await
+                .is_err(),
+            "another peer must not wake the worker"
+        );
+        let _ = session.inner.peer_activity.send(owner);
+        tokio::time::timeout(Duration::from_secs(5), reachable.wait())
+            .await
+            .expect("owner activity wakes the worker");
+    }
+
+    #[tokio::test]
+    async fn push_queue_is_bounded_and_keeps_the_terminal_event() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = fast_retry_config();
+        config.push_policy.max_pending_per_task = 3;
+        config.push_policy.retry_initial_backoff = Duration::from_secs(3600);
+        config.push_policy.retry_max_backoff = Duration::from_secs(3600);
+        let session = BindingSession::start(offline_agent(&dir).await, config);
+        let owner = AgentId([1; 32]);
+        let sink = session.create_task_stream("t", owner).expect("task");
+        set_push_target(&session, "t", owner, agent_url(owner));
+        for _ in 0..9 {
+            sink.emit(json!({})).await.expect("emit");
+        }
+        sink.emit(completed()).await.expect("emit");
+        let data = sink.shared.task.inner.lock().expect("lock");
+        let pending: Vec<u64> = data.pending_pushes.iter().map(|p| p.seq).collect();
+        assert_eq!(pending, [7, 8, 9]);
+    }
+
+    #[tokio::test]
+    async fn caps_evict_terminal_tasks_but_not_another_owners_undelivered_push() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = fast_retry_config();
+        config.task_retention_after_terminal = Duration::from_secs(300);
+        config.max_tasks_per_owner = 2;
+        config.max_total_tasks = 3;
+        let session = BindingSession::start(offline_agent(&dir).await, config);
+        let (alice, bob) = (AgentId([1; 32]), AgentId([2; 32]));
+
+        let undelivered = session.create_task_stream("bob-1", bob).expect("bob-1");
+        set_push_target(&session, "bob-1", bob, agent_url(bob));
+        undelivered.emit(completed()).await.expect("emit");
+
+        let first = session.create_task_stream("alice-1", alice).expect("a1");
+        let _live = session.create_task_stream("alice-2", alice).expect("a2");
+        first.finish().await.expect("finish");
+        let third = session.create_task_stream("alice-3", alice).expect("a3");
+        assert!(!session.inner.tasks.contains_key("alice-1"));
+        assert!(session.create_task_stream("alice-4", alice).is_err());
+
+        let carol = AgentId([3; 32]);
+        assert!(
+            session.create_task_stream("carol-1", carol).is_err(),
+            "bob's undelivered push must not be evicted for another owner"
+        );
+        third.finish().await.expect("finish");
+        assert!(session.create_task_stream("carol-1", carol).is_ok());
+        assert!(session.inner.tasks.contains_key("bob-1"));
+        assert!(session.inner.tasks.contains_key("alice-2"));
+    }
+
+    #[tokio::test]
+    async fn reused_task_id_gets_a_higher_epoch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = fast_retry_config();
+        config.task_retention_after_terminal = Duration::ZERO;
+        let session = BindingSession::start(offline_agent(&dir).await, config);
+        let mut last = 0;
+        for _ in 0..5 {
+            let sink = session
+                .create_task_stream("reused", AgentId([1; 32]))
+                .expect("task");
+            assert!(sink.shared.task.epoch > last);
+            last = sink.shared.task.epoch;
+            sink.finish().await.expect("finish");
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_requires_a_verified_sender_and_the_stream_marker() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = BindingSession::start(offline_agent(&dir).await, BindingConfig::default());
+        let started = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&started);
+        session.register_stream_handler("message/stream", move |_ctx, sink| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let _open = sink;
+                std::future::pending::<()>().await;
+            }
+        });
+        let peer = AgentId([1; 32]);
+        let request = JsonRpcRequest::new("message/stream", None, json!("c"));
+        let streaming =
+            BindingEnvelope::new_stream_request("c".to_string(), None, &request).expect("envelope");
+        let mut unary = streaming.clone();
+        unary.stream = None;
+        let mut explicit_false = streaming.clone();
+        explicit_false.stream = Some(false);
+
+        for (verified, envelope) in [
+            (false, streaming.clone()),
+            (true, unary),
+            (true, explicit_false),
+        ] {
+            Arc::clone(&session.inner)
+                .handle_request(peer, verified, envelope)
+                .await;
+            assert_eq!(session.tasks_len(), 0);
+            assert_eq!(session.active_server_streams_len(), 0);
+        }
+
+        Arc::clone(&session.inner)
+            .handle_request(peer, true, streaming)
+            .await;
+        assert_eq!(session.tasks_len(), 1);
+        wait_until("handler started", || started.load(Ordering::SeqCst) == 1).await;
     }
 }
