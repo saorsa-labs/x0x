@@ -48,7 +48,7 @@ pub const GROUP_PREDECESSOR_RELAY_DM_PREFIX: &[u8] = b"X0X-GROUP-PREDECESSOR-REL
 ///
 /// `PUBLIC_GROUP_BOOTSTRAP_DM_PREFIX` is defined in the server layer; its
 /// literal is repeated here and pinned equal by a server-side test.
-pub(crate) const PRODUCTION_TYPED_DM_PREFIXES: [&[u8]; 20] = [
+pub(crate) const PRODUCTION_TYPED_DM_PREFIXES: [&[u8]; 21] = [
     crate::exec::EXEC_DM_PREFIX,
     GROUP_PREDECESSOR_RELAY_DM_PREFIX,
     crate::share_grant::SHARE_GRANT_DM_PREFIX,
@@ -69,6 +69,7 @@ pub(crate) const PRODUCTION_TYPED_DM_PREFIXES: [&[u8]; 20] = [
     crate::negentropy_carrier::NEGENTROPY_SYNC_PREFIX,
     crate::leaf_protocol::LEAF_FILTER_PREFIX,
     crate::leaf_protocol::LEAF_LIGHTPUSH_PREFIX,
+    x0x_identity::cert_disclosure::CERT_DISCLOSURE_V1_PREFIX,
 ];
 
 /// Whether these bytes claim one of the production typed-DM protocols
@@ -4216,6 +4217,18 @@ impl InboxPipeline {
             .filter(|_| !needs_durable_binding_check)
         {
             if matches!(envelope.body, DmBody::Payload(_)) {
+                // Only record cached-completion duplicates after verifying the
+                // outer signature and matching pubsub sender.
+                if matches!(cached.outcome, DmAckOutcome::Accepted)
+                    && envelope.sender_agent_id == *pubsub_sender.as_bytes()
+                    && verify_envelope_signature(&envelope, &sender_pubkey)
+                {
+                    self.note_legacy_bus_lane_payload(
+                        dedupe,
+                        ack_legacy_bus,
+                        envelope.protocol_version,
+                    );
+                }
                 // ADR 0030 §2: re-ACK under the semantics the completion was
                 // actually made with. A v1 completion answers a v2 request
                 // with a refusal, never with a durable-looking receipt.
@@ -4899,6 +4912,36 @@ impl InboxPipeline {
         }
     }
 
+    /// #2467 (measure only): note a verified, post-gate payload copy on this lane.
+    fn note_legacy_bus_lane_payload(
+        &self,
+        key: crate::dm::DedupeKey,
+        ack_legacy_bus: bool,
+        protocol_version: u16,
+    ) {
+        self.dm.observe_legacy_bus_lane_payload(
+            key,
+            if ack_legacy_bus {
+                crate::dm_legacy_bus_delivery::DmArrivalLane::Bus
+            } else {
+                crate::dm_legacy_bus_delivery::DmArrivalLane::Inbox
+            },
+            protocol_version,
+        );
+    }
+
+    /// #2467 (measure only): note that the copy on this lane completed the DM.
+    fn note_legacy_bus_lane_completion(&self, key: crate::dm::DedupeKey, ack_legacy_bus: bool) {
+        self.dm.record_legacy_bus_lane_completion(
+            key,
+            if ack_legacy_bus {
+                crate::dm_legacy_bus_delivery::DmArrivalLane::Bus
+            } else {
+                crate::dm_legacy_bus_delivery::DmArrivalLane::Inbox
+            },
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn handle_payload_with_wire_len(
         &self,
@@ -5114,7 +5157,9 @@ impl InboxPipeline {
             )
             .await;
 
-            let _decision = self
+            let durable_dedupe = envelope.dedupe_key();
+            let durable_protocol_version = envelope.protocol_version;
+            let durable_decision = self
                 .handle_payload_durable_with_busy(
                     envelope,
                     plaintext.payload,
@@ -5126,6 +5171,20 @@ impl InboxPipeline {
                     ack_legacy_bus,
                 )
                 .await;
+            // #2467 (measure only): an accepted durable receipt means this
+            // lane's copy completed (or durably re-acknowledged) the DM.
+            // Only the first completion per logical DM is counted.
+            if matches!(
+                durable_decision,
+                DurableAckDecision::Acked { accepted: true, .. }
+            ) {
+                self.note_legacy_bus_lane_payload(
+                    durable_dedupe,
+                    ack_legacy_bus,
+                    durable_protocol_version,
+                );
+                self.note_legacy_bus_lane_completion(durable_dedupe, ack_legacy_bus);
+            }
             return;
         }
 
@@ -5251,6 +5310,11 @@ impl InboxPipeline {
         // application; the loser re-ACKs the accepted outcome and returns.
         // The claim happens only after a successful decrypt, so a decrypt
         // failure above still leaves the slot unclaimed for a genuine retry.
+        self.note_legacy_bus_lane_payload(
+            envelope.dedupe_key(),
+            ack_legacy_bus,
+            envelope.protocol_version,
+        );
         if !self
             .cache
             .insert(envelope.dedupe_key(), DmAckOutcome::Accepted)
@@ -5266,6 +5330,9 @@ impl InboxPipeline {
                 .await;
             return;
         }
+        // #2467 (measure only): this task won the dedupe claim and delivers
+        // the DM, so the copy on this lane completed it.
+        self.note_legacy_bus_lane_completion(envelope.dedupe_key(), ack_legacy_bus);
 
         let is_typed_payload = typed_permit.is_some();
         if let Some(permit) = typed_permit {
@@ -17586,5 +17653,142 @@ pub(crate) mod tests {
                 .load(std::sync::atomic::Ordering::Relaxed),
             0
         );
+    }
+
+    /// #2467: the receive pipeline records which lane carried each payload
+    /// copy and which lane completed the DM (measure only).
+    #[tokio::test]
+    async fn issue2467_legacy_bus_delivery_lanes_recorded_by_pipeline() {
+        let sender = test_keypair();
+        let mut harness = make_inbox_harness(&sender, None, None).await;
+        let machine = MachineId([0xC1; 32]);
+
+        // DM 1: inbox copy first, then the same DM on the legacy bus.
+        let inbox_first = payload_message(&harness, &sender, machine, 0xA1);
+        harness
+            .pipeline
+            .handle_incoming(
+                inbox_first.clone(),
+                false,
+                crate::dm::DmAckIngress::Subscription,
+            )
+            .await;
+        harness
+            .pipeline
+            .handle_incoming(inbox_first, true, crate::dm::DmAckIngress::Subscription)
+            .await;
+
+        // DM 2: legacy bus copy only.
+        let bus_only = payload_message(&harness, &sender, machine, 0xA2);
+        harness
+            .pipeline
+            .handle_incoming(bus_only, true, crate::dm::DmAckIngress::Subscription)
+            .await;
+
+        let delivered_first = tokio::time::timeout(Duration::from_secs(2), harness.receiver.recv())
+            .await
+            .expect("DM 1 delivered")
+            .expect("delivery stream closed");
+        let delivered_second =
+            tokio::time::timeout(Duration::from_secs(2), harness.receiver.recv())
+                .await
+                .expect("DM 2 delivered")
+                .expect("delivery stream closed");
+        assert_ne!(delivered_first.payload, Vec::<u8>::new());
+        assert_ne!(delivered_second.payload, Vec::<u8>::new());
+
+        let tracker = harness.pipeline.dm.legacy_bus_delivery_tracker();
+        tracker.set_settle_window_for_test(Duration::from_millis(0));
+        let s = harness.pipeline.dm.legacy_bus_delivery_snapshot();
+        assert_eq!(s.payload_copies_inbox, 1, "{s:?}");
+        assert_eq!(s.payload_copies_bus, 2, "{s:?}");
+        assert_eq!(s.completed_on_inbox, 1, "{s:?}");
+        assert_eq!(s.completed_on_bus, 1, "{s:?}");
+        // DM 1 completed on the inbox and a bus copy also arrived.
+        assert_eq!(s.bus_and_inbox, 1, "{s:?}");
+        // DM 2 completed on the bus; the sender was seen on the inbox lane,
+        // and the zero settle window settles it at once.
+        assert_eq!(s.bus_only_settled, 1, "{s:?}");
+        assert_eq!(s.bus_only_sender_inbox_observed, 1, "{s:?}");
+        assert_eq!(s.per_peer.len(), 1, "{s:?}");
+        assert_eq!(
+            s.per_peer[0].sender,
+            hex::encode(sender.agent_id().as_bytes())
+        );
+    }
+
+    #[tokio::test]
+    async fn issue2467_unverified_and_stranger_frames_do_not_poison_legacy_bus_tracker() {
+        let trusted = test_keypair();
+        let stranger = test_keypair();
+        let mut harness = make_inbox_harness(&trusted, None, None).await;
+        let machine = MachineId([0xC2; 32]);
+
+        // Unsigned payload envelope from the trusted sender.
+        let unsigned_env = craft_unsigned_payload_envelope(&harness, &trusted, machine, 0xB0);
+        let unsigned_msg = wrap_in_pubsub(&harness, &trusted, &unsigned_env);
+        harness
+            .pipeline
+            .handle_incoming(unsigned_msg, true, crate::dm::DmAckIngress::Subscription)
+            .await;
+
+        // Signed envelope whose sender_agent_id disagrees with pubsub_sender.
+        let mut spoofed_env = craft_unsigned_payload_envelope(&harness, &trusted, machine, 0xB2);
+        spoofed_env.sender_agent_id = [0xEE; 32];
+        sign_envelope_with_agent(&mut spoofed_env, &trusted);
+        let spoofed_msg = wrap_in_pubsub(&harness, &trusted, &spoofed_env);
+        harness
+            .pipeline
+            .handle_incoming(spoofed_msg, true, crate::dm::DmAckIngress::Subscription)
+            .await;
+
+        // Properly signed payload from an untrusted stranger on both lanes.
+        let stranger_msg = payload_message(&harness, &stranger, machine, 0xB3);
+        harness
+            .pipeline
+            .handle_incoming(
+                stranger_msg.clone(),
+                false,
+                crate::dm::DmAckIngress::Subscription,
+            )
+            .await;
+        harness
+            .pipeline
+            .handle_incoming(stranger_msg, true, crate::dm::DmAckIngress::Subscription)
+            .await;
+
+        let s = harness.pipeline.dm.legacy_bus_delivery_snapshot();
+        assert_eq!(s.payload_copies_inbox, 0, "{s:?}");
+        assert_eq!(s.payload_copies_bus, 0, "{s:?}");
+        assert_eq!(s.completed_on_inbox, 0, "{s:?}");
+        assert_eq!(s.completed_on_bus, 0, "{s:?}");
+        assert_eq!(s.tracked_dms, 0, "{s:?}");
+        assert_eq!(s.tracked_senders, 0, "{s:?}");
+        assert!(s.per_peer.is_empty(), "{s:?}");
+
+        // Valid DM completes on the inbox; an unsigned duplicate on the legacy
+        // bus must not increment payload_copies_bus or bus_and_inbox.
+        let mut valid_env = craft_unsigned_payload_envelope(&harness, &trusted, machine, 0xB1);
+        let forged_dup = wrap_in_pubsub(&harness, &trusted, &valid_env);
+        sign_envelope_with_agent(&mut valid_env, &trusted);
+        let valid_msg = wrap_in_pubsub(&harness, &trusted, &valid_env);
+        harness
+            .pipeline
+            .handle_incoming(valid_msg, false, crate::dm::DmAckIngress::Subscription)
+            .await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), harness.receiver.recv())
+            .await
+            .expect("valid DM delivered")
+            .expect("delivery stream open");
+        harness
+            .pipeline
+            .handle_incoming(forged_dup, true, crate::dm::DmAckIngress::Subscription)
+            .await;
+
+        let after = harness.pipeline.dm.legacy_bus_delivery_snapshot();
+        assert_eq!(after.payload_copies_inbox, 1, "{after:?}");
+        assert_eq!(after.payload_copies_bus, 0, "{after:?}");
+        assert_eq!(after.completed_on_inbox, 1, "{after:?}");
+        assert_eq!(after.bus_and_inbox, 0, "{after:?}");
     }
 }
