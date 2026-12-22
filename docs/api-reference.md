@@ -2114,9 +2114,10 @@ Each gossip message arrives as an envelope with the fields nested under
 #### Group lifecycle events
 
 `/events` pushes six `group.*` lifecycle events, each as
-`{"type":"<event>","data":{...}}`. They are not sent on `/rider/events` or
-`/ws`, and `?backfill=N` does not replay them. `group_id` is the stable group
-id; on raw MLS events (`secure_plane: "mls"`) it is the MLS group id.
+`{"type":"<event>","data":{...}}`. `/ws` and `/ws/direct` send the same events
+in the same shape. They are not sent on `/rider/events`, and `?backfill=N` does
+not replay them. `group_id` is the stable group id; on raw MLS events
+(`secure_plane: "mls"`) it is the MLS group id.
 
 | `event:` name | `data` fields | Sent when |
 |---|---|---|
@@ -2127,13 +2128,13 @@ id; on raw MLS events (`secure_plane: "mls"`) it is the MLS group id.
 | `group.member_changed` | `group_id`, `action` (`added`, `removed`, `banned`, `unbanned`, `role_changed` or `reseated`), `agent_id`, `state_revision`, `roster_revision`, `role?`, `old_role?`, `origin?`, `invite_id?`, `inviter?` | A member's seat or role changes. `origin: "invite"`, `invite_id` (a BLAKE3 hash, never the invite secret) and `inviter` are present when an invite caused the add |
 | `group.updated` | `group_id`, `kind`, `state_revision`, and by `kind`: `metadata` has `name`, `description`; `policy` has `policy`, `policy_revision`; `withdrawn` has `withdrawn`; `quarantined` and `quarantine_cleared` have `fork_quarantined` | Group metadata, policy, withdrawal or fork quarantine changes |
 
-The durable owner token receives every event. For a browser session token the
-stream applies the read rules of the matching `GET /groups/*` routes: events it
-may not read are dropped, except `group.join_status` and `group.member_changed`
-for this daemon's own seat. Outcomes of join requests to Home and
-`OwnerCertified` groups are dropped, and `origin`, `invite_id` and `inviter` are removed
-for Home and `OwnerCertified` groups. Raw MLS events are not sent to session
-tokens.
+The durable owner token receives every event. For a browser session token
+`/events`, `/ws` and `/ws/direct` apply the read rules of the matching `GET
+/groups/*` routes: events it may not read are dropped, except
+`group.join_status` and `group.member_changed` for this daemon's own seat.
+Outcomes of join requests to Home and `OwnerCertified` groups are dropped, and
+`origin`, `invite_id` and `inviter` are removed for Home and `OwnerCertified`
+groups. Raw MLS events are not sent to session tokens.
 
 ### `local:` topics (same-daemon IPC)
 
@@ -5309,6 +5310,7 @@ command is needed.
 | `status` | Delivered |
 | `file:offer`, `file:request`, `file:complete`, `file:progress` | Delivered |
 | `kv:changed`, `kv:evicted`, `task:changed` | Delivered only when every identifier passes the check below |
+| `group.join_status`, `group.keys_ready`, `group.epoch_changed`, `group.join_request_outcome`, `group.member_changed`, `group.updated` | Filtered and redacted as on `GET /events`; see [Group lifecycle events](#group-lifecycle-events) |
 | `rider:refreshed`, `rider:refresh_vetoed`, `rider:token_reuse_revoked` | Withheld |
 
 The durable API token receives all of them. `file:progress` is reserved: this
@@ -5328,7 +5330,9 @@ A session token is refused by default:
   withheld. The dedicated `system.health_verdict`, `system.upgrade_state`,
   `system.report_received` and `system.network_resume` frames are still
   delivered.
-- `group.*` events need a non-empty `group_id` of a group this daemon knows.
+- The six group lifecycle events follow the
+  [`GET /events` rules](#group-lifecycle-events).
+- Other `group.*` events need a non-empty `group_id` of a group this daemon knows.
   Events for Home and `OwnerCertified` groups are withheld.
 - `kv:*` and `task:*` events need at least one identifier among `store_id`,
   `list_id`, `topic` and `group_id`. Each one present must be a non-empty
@@ -5345,7 +5349,7 @@ A withheld event produces no frame and no `resync`.
 |---|---|---|
 | `direct.request` | The DM-request receiver lagged, or a `direct.request` frame was dropped | `GET /direct/requests`, or reconnect to `/ws/direct?backfill=N` |
 | `group.join_request` | The broadcast receiver lagged, or a `group.join_request` or `group.join_request.*` frame was dropped | `GET /groups/:id/requests` for each group you administer |
-| `broadcast` | The broadcast receiver lagged, or a `file:request` frame was dropped | Everything you show that is fed by broadcast events: `GET /files/requests`, `GET /files/transfers`, `GET /stores/:id/keys` for each open store, `GET /task-lists/:id/tasks` for each open list, `GET /groups/:id`, `GET /calls`, `GET /status` and `GET /health`. With the durable API token, also `GET /owner/riders` |
+| `broadcast` | The broadcast receiver lagged, or a `file:request` frame was dropped | Everything you show that is fed by broadcast events: `GET /files/requests`, `GET /files/transfers`, `GET /stores/:id/keys` for each open store, `GET /task-lists/:id/tasks` for each open list, `GET /groups/:id`, `GET /groups/:id/members`, `GET /groups/:id/join-status`, `GET /calls`, `GET /status` and `GET /health`. With the durable API token, also `GET /owner/riders` |
 
 A `resync` does not say which event was lost. Broadcast lag sends both
 `group.join_request` and `broadcast`. A lost `gui.show` is not replayed.

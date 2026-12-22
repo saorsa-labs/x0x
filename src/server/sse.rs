@@ -102,7 +102,21 @@ pub(in crate::server) async fn group_join_request_visible_to_actor(
     !super::group_access::is_home_or_owner_certified(info)
 }
 
-async fn filter_group_lifecycle_event_for_actor(
+pub(in crate::server) fn is_group_lifecycle_event(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        GROUP_JOIN_STATUS_EVENT
+            | GROUP_KEYS_READY_EVENT
+            | GROUP_EPOCH_CHANGED_EVENT
+            | GROUP_JOIN_REQUEST_OUTCOME_EVENT
+            | GROUP_MEMBER_CHANGED_EVENT
+            | GROUP_UPDATED_EVENT
+    )
+}
+
+/// Visibility and redaction of group lifecycle events, shared by `/events`,
+/// `/ws` and `/ws/direct`. Other event types pass through unchanged.
+pub(in crate::server) async fn filter_group_lifecycle_event_for_actor(
     state: &AppState,
     mut event: SseEvent,
     durable_owner: bool,
@@ -995,7 +1009,10 @@ pub(super) mod tests {
         );
     }
 
-    async fn read_sse_until(stream: &mut axum::body::BodyDataStream, needle: &str) -> String {
+    pub(in crate::server) async fn read_sse_until(
+        stream: &mut axum::body::BodyDataStream,
+        needle: &str,
+    ) -> String {
         use futures::StreamExt as _;
         let mut buf = String::new();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
