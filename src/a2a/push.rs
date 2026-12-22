@@ -1,6 +1,6 @@
 //! A2A-over-x0x push notification configuration, SSRF validation, signing, and delivery.
 
-use crate::a2a::binding::{encode_envelope, BindingEnvelope};
+use crate::a2a::binding::{encode_envelope, BindingEnvelope, KIND_PUSH_RECEIPT};
 use crate::dm::{DmError, DmSendConfig};
 use crate::groups::card::AgentCard;
 use crate::identity::{AgentId, AgentKeypair};
@@ -24,6 +24,12 @@ use zeroize::Zeroizing;
 
 /// Domain-separation prefix for ML-DSA-65 signatures over A2A push payloads.
 const A2A_PUSH_SIGNATURE_DOMAIN: &[u8] = b"x0x-a2a-push-v1\0";
+
+/// Domain-separation prefix for ML-DSA-65 signatures over push receipts.
+const A2A_PUSH_RECEIPT_SIGNATURE_DOMAIN: &[u8] = b"x0x-a2a-push-receipt-v1\0";
+
+/// Longest receipt `reason` copied into local errors and logs.
+const MAX_RECEIPT_REASON_CHARS: usize = 128;
 
 /// Default maximum clock skew accepted when verifying signed push payloads.
 pub const DEFAULT_PUSH_MAX_CLOCK_SKEW_SECS: u64 = 300;
@@ -128,6 +134,9 @@ pub struct PushPolicy {
     /// Maximum undelivered notifications queued per task. The oldest is dropped
     /// first, so the terminal notification is always kept.
     pub max_pending_per_task: usize,
+    /// How long to wait for a [`SignedPushReceipt`] after the transport ACK of
+    /// a DM push. A peer that sends none in this time counts as notified.
+    pub receipt_timeout: Duration,
 }
 
 impl PushPolicy {
@@ -148,6 +157,7 @@ impl Default for PushPolicy {
             retry_initial_backoff: Duration::from_secs(1),
             retry_max_backoff: Duration::from_secs(300),
             max_pending_per_task: 64,
+            receipt_timeout: Duration::from_secs(10),
         }
     }
 }
@@ -188,6 +198,14 @@ pub enum PushConfigError {
     /// Delivering the push notification failed; a later attempt may succeed.
     #[error("push notification delivery failed: {0}")]
     DeliveryFailed(String),
+    /// The recipient got the notification but cannot accept it yet.
+    #[error("push notification deferred by the recipient: {reason}")]
+    Deferred {
+        /// Reason given in the recipient's receipt.
+        reason: String,
+        /// Shortest useful wait before the next attempt, when known.
+        retry_after_secs: Option<u64>,
+    },
     /// The target or the local encoder refused the notification permanently.
     #[error("push notification rejected: {0}")]
     Rejected(String),
@@ -197,17 +215,26 @@ impl PushConfigError {
     /// Return `true` when a later delivery attempt may succeed.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
-        matches!(self, Self::DeliveryFailed(_))
+        matches!(self, Self::DeliveryFailed(_) | Self::Deferred { .. })
     }
 
     fn from_dm(err: &DmError) -> Self {
-        match err {
-            DmError::RecipientRejected { .. }
-            | DmError::PayloadTooLarge { .. }
-            | DmError::EnvelopeConstruction(_) => Self::Rejected(err.to_string()),
-            _ => Self::DeliveryFailed(err.to_string()),
+        if dm_error_is_permanent(err) {
+            Self::Rejected(err.to_string())
+        } else {
+            Self::DeliveryFailed(err.to_string())
         }
     }
+}
+
+/// `true` when sending the same DM again cannot succeed.
+pub(crate) fn dm_error_is_permanent(err: &DmError) -> bool {
+    matches!(
+        err,
+        DmError::RecipientRejected { .. }
+            | DmError::PayloadTooLarge { .. }
+            | DmError::EnvelopeConstruction(_)
+    )
 }
 
 /// Validated push notification configuration bound to a task.
@@ -633,42 +660,57 @@ pub fn verify_push_payload(
     payload: &SignedPushPayload,
     expected_sender: Option<&AgentId>,
 ) -> Result<AgentId, PushConfigError> {
-    let pk_bytes = hex::decode(&payload.sender_public_key)
-        .map_err(|e| PushConfigError::SignFailed(format!("bad sender_public_key hex: {e}")))?;
+    verify_signer(
+        &payload.sender_agent_id,
+        &payload.sender_public_key,
+        &payload.signature,
+        expected_sender,
+        |signer, public_key| {
+            push_signable_bytes(
+                &PushNotification {
+                    task_id: &payload.task_id,
+                    epoch: payload.epoch,
+                    seq: payload.seq,
+                    event: &payload.event,
+                },
+                payload.timestamp,
+                payload.token.as_deref(),
+                &signer.0,
+                public_key,
+            )
+        },
+    )
+}
+
+fn verify_signer(
+    agent_id_hex: &str,
+    public_key_hex: &str,
+    signature_hex: &str,
+    expected: Option<&AgentId>,
+    signable: impl FnOnce(&AgentId, &[u8]) -> Result<Vec<u8>, PushConfigError>,
+) -> Result<AgentId, PushConfigError> {
+    let pk_bytes = hex::decode(public_key_hex)
+        .map_err(|e| PushConfigError::SignFailed(format!("bad public key hex: {e}")))?;
     let pubkey = MlDsaPublicKey::from_bytes(&pk_bytes)
-        .map_err(|e| PushConfigError::SignFailed(format!("bad sender_public_key: {e:?}")))?;
+        .map_err(|e| PushConfigError::SignFailed(format!("bad public key: {e:?}")))?;
     let derived_id = AgentId::from_public_key(&pubkey);
-    let claimed_id = parse_agent_id_hex(&payload.sender_agent_id)
-        .ok_or_else(|| PushConfigError::SignFailed("bad sender_agent_id hex".to_string()))?;
+    let claimed_id = parse_agent_id_hex(agent_id_hex)
+        .ok_or_else(|| PushConfigError::SignFailed("bad agent id hex".to_string()))?;
     if derived_id != claimed_id {
         return Err(PushConfigError::SignFailed(
-            "sender_agent_id does not match SHA-256 of sender_public_key".to_string(),
+            "agent id does not match SHA-256 of the public key".to_string(),
         ));
     }
-    if let Some(expected) = expected_sender {
-        if derived_id != *expected {
-            return Err(PushConfigError::SignFailed(
-                "signed push sender does not match expected peer".to_string(),
-            ));
-        }
+    if expected.is_some_and(|expected| derived_id != *expected) {
+        return Err(PushConfigError::SignFailed(
+            "signer does not match expected peer".to_string(),
+        ));
     }
-    let sig_bytes = hex::decode(&payload.signature)
+    let sig_bytes = hex::decode(signature_hex)
         .map_err(|e| PushConfigError::SignFailed(format!("bad signature hex: {e}")))?;
     let sig = MlDsaSignature::from_bytes(&sig_bytes)
         .map_err(|e| PushConfigError::SignFailed(format!("bad signature: {e:?}")))?;
-    let signable = push_signable_bytes(
-        &PushNotification {
-            task_id: &payload.task_id,
-            epoch: payload.epoch,
-            seq: payload.seq,
-            event: &payload.event,
-        },
-        payload.timestamp,
-        payload.token.as_deref(),
-        &derived_id.0,
-        &pk_bytes,
-    )?;
-    verify_with_ml_dsa(&pubkey, &signable, &sig).map_err(|e| {
+    verify_with_ml_dsa(&pubkey, &signable(&derived_id, &pk_bytes)?, &sig).map_err(|e| {
         PushConfigError::SignFailed(format!("signature verification failed: {e:?}"))
     })?;
     Ok(derived_id)
@@ -688,6 +730,62 @@ pub fn verify_push_payload_fresh(
     Ok(signer)
 }
 
+/// Why a verified push was not accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PushRefusal {
+    /// The timestamp is outside the freshness window: the clocks disagree, or
+    /// delivery was slow.
+    StaleTimestamp,
+    /// A push with a higher epoch was seen for this task, as after a server
+    /// restart that moved its clock back.
+    LowerEpoch { retry_after_secs: u64 },
+    /// The replay guard has no room for a new sender.
+    GuardFull,
+    /// Local state is unavailable.
+    Unavailable,
+}
+
+impl PushRefusal {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::StaleTimestamp => "stale-timestamp",
+            Self::LowerEpoch { .. } => "lower-epoch",
+            Self::GuardFull => "guard-full",
+            Self::Unavailable => "unavailable",
+        }
+    }
+
+    fn retry_after_secs(self) -> Option<u64> {
+        match self {
+            Self::LowerEpoch { retry_after_secs } => Some(retry_after_secs),
+            _ => None,
+        }
+    }
+}
+
+/// What a receiver did with one verified push.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PushAdmission {
+    /// Kept and handed to local consumers.
+    Accepted,
+    /// This push, or a later one of the same epoch, was accepted before.
+    Duplicate,
+    /// Not kept; the sender should try again.
+    Refused(PushRefusal),
+}
+
+/// Seconds until every payload already seen for a task, the newest signed at
+/// `latest_timestamp`, is refused by the freshness check. `None` once that
+/// holds.
+fn replay_window_remaining(latest_timestamp: u64, now_unix_secs: u64) -> Option<u64> {
+    // Twice the skew window: a payload may be signed up to one window ahead of
+    // the receiver's clock and stays fresh for one window after that.
+    let expires_at = latest_timestamp.saturating_add(2 * DEFAULT_PUSH_MAX_CLOCK_SKEW_SECS + 1);
+    expires_at
+        .checked_sub(now_unix_secs)
+        .filter(|left| *left > 0)
+}
+
 struct PushReplayEntry {
     position: (u64, u64),
     latest_timestamp: u64,
@@ -695,11 +793,7 @@ struct PushReplayEntry {
 
 impl PushReplayEntry {
     fn is_expired(&self, now_unix_secs: u64) -> bool {
-        // Twice the skew window: once expired, every payload already seen for
-        // this task is refused by the freshness check.
-        self.latest_timestamp
-            .saturating_add(2 * DEFAULT_PUSH_MAX_CLOCK_SKEW_SECS)
-            < now_unix_secs
+        replay_window_remaining(self.latest_timestamp, now_unix_secs).is_none()
     }
 }
 
@@ -714,7 +808,7 @@ fn remove_oldest_replay_entry(tasks: &mut HashMap<String, PushReplayEntry>) {
 }
 
 /// Bounded replay guard requiring `(epoch, seq)` to increase per
-/// `(sender, task_id)`.
+/// `(sender, task_id)` until the entry expires.
 ///
 /// An unexpired entry is evicted only by a new task from the same sender, when
 /// that sender is at its own cap or the guard is full. No sender can evict
@@ -734,30 +828,41 @@ impl PushReplayGuard {
     /// Pass a payload that already passed [`verify_push_payload_fresh`] to
     /// `hand_off`, and record it only if `hand_off` accepts it.
     ///
-    /// Returns `false` for a replay, a full guard, or a refused hand-off.
+    /// Returns the result of `hand_off`, or why it was not called.
     pub(crate) fn check_and_record(
         &self,
         sender: AgentId,
         payload: &SignedPushPayload,
         now_unix_secs: u64,
-        hand_off: impl FnOnce() -> bool,
-    ) -> bool {
+        hand_off: impl FnOnce() -> PushAdmission,
+    ) -> PushAdmission {
         let Ok(mut senders) = self.senders.lock() else {
-            return false;
+            return PushAdmission::Refused(PushRefusal::Unavailable);
         };
         let position = (payload.epoch, payload.seq);
-        if let Some(entry) = senders
+        let known = senders
             .get_mut(&sender)
-            .and_then(|tasks| tasks.get_mut(&payload.task_id))
-        {
-            // A refused duplicate still extends the entry, or its later
-            // timestamp would outlive the entry and be accepted once more.
-            entry.latest_timestamp = entry.latest_timestamp.max(payload.timestamp);
-            if position <= entry.position || !hand_off() {
-                return false;
+            .and_then(|tasks| tasks.get_mut(&payload.task_id));
+        if let Some((entry, retry_after_secs)) = known.and_then(|entry| {
+            let left = replay_window_remaining(entry.latest_timestamp, now_unix_secs)?;
+            Some((entry, left))
+        }) {
+            // Must not extend the entry, or a server whose epoch went back
+            // would keep itself refused by retrying.
+            if payload.epoch < entry.position.0 {
+                return PushAdmission::Refused(PushRefusal::LowerEpoch { retry_after_secs });
             }
-            entry.position = position;
-            return true;
+            // A refused duplicate does extend it, or its later timestamp would
+            // outlive the entry and be accepted once more.
+            entry.latest_timestamp = entry.latest_timestamp.max(payload.timestamp);
+            if position <= entry.position {
+                return PushAdmission::Duplicate;
+            }
+            let admission = hand_off();
+            if admission == PushAdmission::Accepted {
+                entry.position = position;
+            }
+            return admission;
         }
 
         let total: usize = senders.values().map(HashMap::len).sum();
@@ -775,10 +880,11 @@ impl PushReplayGuard {
                 sender = %hex::encode(sender.0),
                 "A2A push replay guard is full; refusing a push from a new sender"
             );
-            return false;
+            return PushAdmission::Refused(PushRefusal::GuardFull);
         }
-        if !hand_off() {
-            return false;
+        let admission = hand_off();
+        if admission != PushAdmission::Accepted {
+            return admission;
         }
         if full || own_len >= MAX_PUSH_REPLAY_ENTRIES_PER_SENDER {
             if let Some(own) = senders.get_mut(&sender) {
@@ -792,13 +898,14 @@ impl PushReplayGuard {
                 latest_timestamp: payload.timestamp,
             },
         );
-        true
+        admission
     }
 }
 
 struct RetainedPush<T> {
     id: u64,
     position: (u64, u64),
+    timestamp: u64,
     bytes: usize,
     value: T,
 }
@@ -850,7 +957,7 @@ impl<T> RetainedPushMap<T> {
 
 /// Bounded store of the last verified push per `(sender, task_id)`.
 ///
-/// The sender's retry ends at the transport ACK, so a push that no local
+/// The sender's retry ends once the push is accepted, so a push that no local
 /// consumer was attached for exists only here.
 pub(crate) struct RetainedPushes<T>(Mutex<RetainedPushMap<T>>);
 
@@ -864,24 +971,37 @@ impl<T: Clone> RetainedPushes<T> {
 
     /// Retain the value `build` makes from the new entry's id, and return it.
     ///
-    /// Ids increase with each call. Returns `None` when a push at the same or a
-    /// later `(epoch, seq)` is already held for this task.
+    /// Ids increase with each call. Refuses a push when one at the same or a
+    /// later `(epoch, seq)` is already held for this task. A lower epoch is
+    /// allowed again once the held push has left the replay window.
     pub(crate) fn retain(
         &self,
         sender: AgentId,
         payload: &SignedPushPayload,
+        now_unix_secs: u64,
         bytes: usize,
         build: impl FnOnce(u64) -> T,
-    ) -> Option<T> {
-        let mut map = self.0.lock().ok()?;
+    ) -> Result<T, PushAdmission> {
+        let Ok(mut map) = self.0.lock() else {
+            return Err(PushAdmission::Refused(PushRefusal::Unavailable));
+        };
         let position = (payload.epoch, payload.seq);
-        if map
+        if let Some(held) = map
             .senders
             .get(&sender)
             .and_then(|tasks| tasks.get(&payload.task_id))
-            .is_some_and(|held| position <= held.position)
         {
-            return None;
+            if payload.epoch < held.position.0 {
+                if let Some(retry_after_secs) =
+                    replay_window_remaining(held.timestamp, now_unix_secs)
+                {
+                    return Err(PushAdmission::Refused(PushRefusal::LowerEpoch {
+                        retry_after_secs,
+                    }));
+                }
+            } else if position <= held.position {
+                return Err(PushAdmission::Duplicate);
+            }
         }
         map.last_id += 1;
         let id = map.last_id;
@@ -891,12 +1011,13 @@ impl<T: Clone> RetainedPushes<T> {
             RetainedPush {
                 id,
                 position,
+                timestamp: payload.timestamp,
                 bytes,
                 value: value.clone(),
             },
         );
         map.enforce_bounds(id);
-        Some(value)
+        Ok(value)
     }
 
     /// Held pushes with their ids, oldest first.
@@ -912,6 +1033,224 @@ impl<T: Clone> RetainedPushes<T> {
             .collect();
         held.sort_by_key(|(id, _)| *id);
         held
+    }
+}
+
+/// Verify a push from `sender`, retain it, and pass it to `publish`.
+///
+/// Every push that is not accepted is logged.
+///
+/// # Errors
+///
+/// Returns an error when the signature does not verify for `sender`. Such a
+/// push gets no receipt.
+pub(crate) fn admit_push<T: Clone>(
+    guard: &PushReplayGuard,
+    retained: &RetainedPushes<T>,
+    sender: AgentId,
+    payload: &SignedPushPayload,
+    bytes: usize,
+    build: impl FnOnce(u64) -> T,
+    publish: impl FnOnce(T),
+) -> Result<PushAdmission, PushConfigError> {
+    let now = current_unix_secs();
+    let admission = match verify_push_payload_fresh(
+        payload,
+        Some(&sender),
+        now,
+        DEFAULT_PUSH_MAX_CLOCK_SKEW_SECS,
+    ) {
+        Ok(_) => guard.check_and_record(sender, payload, now, || {
+            match retained.retain(sender, payload, now, bytes, build) {
+                Ok(value) => {
+                    publish(value);
+                    PushAdmission::Accepted
+                }
+                Err(admission) => admission,
+            }
+        }),
+        Err(PushConfigError::StaleTimestamp) => PushAdmission::Refused(PushRefusal::StaleTimestamp),
+        Err(err) => {
+            tracing::warn!(sender = %hex::encode(sender.0), %err, "dropping A2A push that failed verification");
+            return Err(err);
+        }
+    };
+    let (task_id, epoch, seq) = (&payload.task_id, payload.epoch, payload.seq);
+    match admission {
+        PushAdmission::Accepted => {}
+        PushAdmission::Duplicate => {
+            tracing::debug!(%task_id, epoch, seq, "dropping A2A push that was already accepted");
+        }
+        PushAdmission::Refused(refusal) => {
+            tracing::warn!(
+                sender = %hex::encode(sender.0),
+                %task_id,
+                epoch,
+                seq,
+                reason = refusal.reason(),
+                signed_at = payload.timestamp,
+                received_at = now,
+                "refusing A2A push"
+            );
+        }
+    }
+    Ok(admission)
+}
+
+/// Signed answer to one DM push, carried by [`KIND_PUSH_RECEIPT`].
+///
+/// The transport ACK shows only that the push arrived. This shows whether the
+/// receiver kept it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignedPushReceipt {
+    /// Correlation id of the push envelope this answers.
+    pub corr_id: String,
+    /// Task identifier of the push.
+    pub task_id: String,
+    /// Epoch of the push.
+    pub epoch: u64,
+    /// Sequence number of the push.
+    pub seq: u64,
+    /// `true` when this push, or a later one of the same epoch, was kept.
+    pub accepted: bool,
+    /// Why the push was not kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// `true` when a later attempt may be accepted.
+    #[serde(default)]
+    pub retryable: bool,
+    /// Shortest useful wait before the next attempt, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_secs: Option<u64>,
+    /// Hex-encoded `AgentId` of the receiver.
+    pub receiver_agent_id: String,
+    /// Hex-encoded ML-DSA-65 public key of the receiver.
+    pub receiver_public_key: String,
+    /// Hex-encoded detached ML-DSA-65 signature over the fields above.
+    pub signature: String,
+}
+
+impl SignedPushReceipt {
+    fn signable_bytes(&self, receiver: &AgentId, public_key: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(256 + public_key.len());
+        buf.extend_from_slice(A2A_PUSH_RECEIPT_SIGNATURE_DOMAIN);
+        push_len_prefixed(&mut buf, self.corr_id.as_bytes());
+        push_len_prefixed(&mut buf, self.task_id.as_bytes());
+        buf.extend_from_slice(&self.epoch.to_le_bytes());
+        buf.extend_from_slice(&self.seq.to_le_bytes());
+        buf.push(u8::from(self.accepted));
+        buf.push(u8::from(self.reason.is_some()));
+        push_len_prefixed(&mut buf, self.reason.as_deref().unwrap_or("").as_bytes());
+        buf.push(u8::from(self.retryable));
+        buf.push(u8::from(self.retry_after_secs.is_some()));
+        buf.extend_from_slice(&self.retry_after_secs.unwrap_or(0).to_le_bytes());
+        push_len_prefixed(&mut buf, &receiver.0);
+        push_len_prefixed(&mut buf, public_key);
+        buf
+    }
+
+    pub(crate) fn sign(
+        keypair: &AgentKeypair,
+        corr_id: String,
+        payload: &SignedPushPayload,
+        admission: PushAdmission,
+    ) -> Result<Self, PushConfigError> {
+        let refusal = match admission {
+            PushAdmission::Accepted | PushAdmission::Duplicate => None,
+            PushAdmission::Refused(refusal) => Some(refusal),
+        };
+        let receiver = keypair.agent_id();
+        let public_key = keypair.public_key().as_bytes();
+        let mut receipt = Self {
+            corr_id,
+            task_id: payload.task_id.clone(),
+            epoch: payload.epoch,
+            seq: payload.seq,
+            accepted: refusal.is_none(),
+            reason: refusal.map(|r| r.reason().to_string()),
+            retryable: refusal.is_some(),
+            retry_after_secs: refusal.and_then(PushRefusal::retry_after_secs),
+            receiver_agent_id: hex::encode(receiver.0),
+            receiver_public_key: hex::encode(public_key),
+            signature: String::new(),
+        };
+        let signature = sign_with_ml_dsa(
+            keypair.secret_key(),
+            &receipt.signable_bytes(&receiver, public_key),
+        )
+        .map_err(|e| PushConfigError::SignFailed(format!("ml-dsa sign: {e:?}")))?;
+        receipt.signature = hex::encode(signature.as_bytes());
+        Ok(receipt)
+    }
+
+    /// Verify that `receiver` signed this receipt.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PushConfigError::SignFailed`] when it did not.
+    pub fn verify(&self, receiver: &AgentId) -> Result<(), PushConfigError> {
+        verify_signer(
+            &self.receiver_agent_id,
+            &self.receiver_public_key,
+            &self.signature,
+            Some(receiver),
+            |signer, public_key| Ok(self.signable_bytes(signer, public_key)),
+        )
+        .map(|_| ())
+    }
+
+    pub(crate) fn into_result(self) -> Result<(), PushConfigError> {
+        if self.accepted {
+            return Ok(());
+        }
+        let reason: String = self
+            .reason
+            .unwrap_or_default()
+            .chars()
+            .take(MAX_RECEIPT_REASON_CHARS)
+            .flat_map(char::escape_default)
+            .collect();
+        Err(if self.retryable {
+            PushConfigError::Deferred {
+                reason,
+                retry_after_secs: self.retry_after_secs,
+            }
+        } else {
+            PushConfigError::Rejected(reason)
+        })
+    }
+}
+
+/// Tell `peer` what became of its push. A failure is logged.
+pub(crate) async fn send_push_receipt(
+    agent: &Agent,
+    send_config: DmSendConfig,
+    peer: AgentId,
+    corr_id: String,
+    payload: &SignedPushPayload,
+    admission: PushAdmission,
+) {
+    let encoded = SignedPushReceipt::sign(
+        agent.identity().agent_keypair(),
+        corr_id.clone(),
+        payload,
+        admission,
+    )
+    .and_then(|receipt| {
+        BindingEnvelope::new(KIND_PUSH_RECEIPT, corr_id, &receipt)
+            .and_then(|envelope| encode_envelope(&envelope))
+            .map_err(|e| PushConfigError::Rejected(e.to_string()))
+    });
+    let result = match encoded {
+        Ok(bytes) => agent
+            .send_direct_with_config(&peer, bytes, send_config)
+            .await
+            .map_err(|e| PushConfigError::from_dm(&e)),
+        Err(err) => Err(err),
+    };
+    if let Err(err) = result {
+        tracing::warn!(peer = %hex::encode(peer.0), %err, ?admission, "failed to send A2A push receipt");
     }
 }
 
@@ -969,13 +1308,38 @@ pub(crate) fn current_unix_millis() -> u64 {
 /// # Errors
 ///
 /// [`PushConfigError::is_retryable`] separates transient failures from
-/// permanent ones.
+/// permanent ones. For a DM target, `Ok` means the transport ACK; it does not
+/// wait for the [`SignedPushReceipt`].
 pub async fn deliver_push_notification(
     agent: &Agent,
     send_config: &DmSendConfig,
     webhook_client: &WebhookClient,
     config: &ValidatedPushConfig,
     notification: &PushNotification<'_>,
+) -> Result<(), PushConfigError> {
+    let corr_id = new_push_corr_id(notification.seq);
+    deliver_push(
+        agent,
+        send_config,
+        webhook_client,
+        config,
+        notification,
+        corr_id,
+    )
+    .await
+}
+
+pub(crate) fn new_push_corr_id(seq: u64) -> String {
+    format!("push-{}-{seq}", Uuid::new_v4())
+}
+
+pub(crate) async fn deliver_push(
+    agent: &Agent,
+    send_config: &DmSendConfig,
+    webhook_client: &WebhookClient,
+    config: &ValidatedPushConfig,
+    notification: &PushNotification<'_>,
+    corr_id: String,
 ) -> Result<(), PushConfigError> {
     let timestamp = current_unix_secs();
     let signed = sign_push_payload(
@@ -987,7 +1351,6 @@ pub async fn deliver_push_notification(
 
     match &config.target {
         PushTarget::X0xAgent(peer) => {
-            let corr_id = format!("push-{}-{}", Uuid::new_v4(), notification.seq);
             let envelope = BindingEnvelope::new_push(
                 corr_id,
                 notification.task_id.to_string(),
@@ -1260,6 +1623,21 @@ mod tests {
         );
     }
 
+    fn admit(
+        guard: &PushReplayGuard,
+        sender: AgentId,
+        push: &SignedPushPayload,
+        now: u64,
+        hand_off_accepts: bool,
+    ) -> bool {
+        let handed_off = if hand_off_accepts {
+            PushAdmission::Accepted
+        } else {
+            PushAdmission::Refused(PushRefusal::Unavailable)
+        };
+        guard.check_and_record(sender, push, now, || handed_off) == PushAdmission::Accepted
+    }
+
     fn unsigned(task_id: &str, epoch: u64, seq: u64, timestamp: u64) -> SignedPushPayload {
         SignedPushPayload {
             task_id: task_id.to_string(),
@@ -1280,7 +1658,7 @@ mod tests {
         let now = 1_700_000_000;
         let guard = PushReplayGuard::new();
         let check = |task: &str, epoch, seq| {
-            guard.check_and_record(sender, &unsigned(task, epoch, seq, now), now, || true)
+            admit(&guard, sender, &unsigned(task, epoch, seq, now), now, true)
         };
         assert!(check("t1", 1, 0));
         assert!(check("t1", 1, 1));
@@ -1297,23 +1675,99 @@ mod tests {
         let skew = DEFAULT_PUSH_MAX_CLOCK_SKEW_SECS;
         let t0 = 1_700_000_000;
         let guard = PushReplayGuard::new();
-        assert!(guard.check_and_record(sender, &unsigned("t", 1, 0, t0), t0, || true));
+        assert!(admit(&guard, sender, &unsigned("t", 1, 0, t0), t0, true));
         let resent = unsigned("t", 1, 0, t0 + skew);
-        assert!(!guard.check_and_record(sender, &resent, t0 + skew, || true));
+        assert!(!admit(&guard, sender, &resent, t0 + skew, true));
 
         let last_fresh = t0 + 2 * skew;
         for i in 1..MAX_PUSH_REPLAY_ENTRIES_PER_SENDER {
             let filler = unsigned(&format!("f{i}"), 1, 0, last_fresh);
-            assert!(guard.check_and_record(sender, &filler, last_fresh, || true));
+            assert!(admit(&guard, sender, &filler, last_fresh, true));
         }
-        assert!(!guard.check_and_record(sender, &resent, last_fresh, || true));
+        assert!(!admit(&guard, sender, &resent, last_fresh, true));
 
         let expired_at = t0 + 3 * skew + 1;
         let newcomer = unsigned("new", 1, 0, expired_at);
-        assert!(guard.check_and_record(sender, &newcomer, expired_at, || true));
+        assert!(admit(&guard, sender, &newcomer, expired_at, true));
         let senders = guard.senders.lock().expect("lock");
         assert!(!senders[&sender].contains_key("t"), "expired entry pruned");
         assert!(senders[&sender].contains_key("f1"), "live entry kept");
+    }
+
+    #[test]
+    fn lower_epoch_is_accepted_once_the_replay_window_has_passed() {
+        let sender = AgentId([1; 32]);
+        let t0 = 1_700_000_000;
+        let window = 2 * DEFAULT_PUSH_MAX_CLOCK_SKEW_SECS;
+        let guard = PushReplayGuard::new();
+        let store = RetainedPushes::new();
+        let offer = |epoch, seq, now| {
+            let push = unsigned("t", epoch, seq, now);
+            guard.check_and_record(sender, &push, now, || {
+                match store.retain(sender, &push, now, 10, |_| (epoch, seq)) {
+                    Ok(_) => PushAdmission::Accepted,
+                    Err(admission) => admission,
+                }
+            })
+        };
+        let lower_epoch =
+            |retry_after_secs| PushAdmission::Refused(PushRefusal::LowerEpoch { retry_after_secs });
+        assert_eq!(offer(9, 4, t0), PushAdmission::Accepted);
+        assert_eq!(offer(3, 0, t0 + 10), lower_epoch(window - 9));
+        assert_eq!(
+            offer(3, 0, t0 + window),
+            lower_epoch(1),
+            "a refused retry must not extend the entry"
+        );
+        assert_eq!(offer(3, 0, t0 + window + 1), PushAdmission::Accepted);
+        assert_eq!(offer(3, 1, t0 + window + 2), PushAdmission::Accepted);
+        assert_eq!(offer(3, 1, t0 + window + 3), PushAdmission::Duplicate);
+        assert_eq!(store.snapshot().pop().map(|(_, v)| v), Some((3, 1)));
+
+        let later = t0 + 10 * window;
+        assert_eq!(
+            offer(3, 1, later),
+            PushAdmission::Duplicate,
+            "a held push is not delivered twice after its guard entry expired"
+        );
+    }
+
+    #[test]
+    fn receipt_signature_covers_the_verdict_and_the_receiver() {
+        let kp = test_kp();
+        let push = unsigned("t", 7, 3, 0);
+        let refused = PushAdmission::Refused(PushRefusal::LowerEpoch {
+            retry_after_secs: 42,
+        });
+        let receipt = SignedPushReceipt::sign(&kp, "c".to_string(), &push, refused).expect("sign");
+        let wire = serde_json::to_vec(&receipt).expect("encode");
+        let receipt: SignedPushReceipt = serde_json::from_slice(&wire).expect("decode");
+        receipt.verify(&kp.agent_id()).expect("authentic");
+        assert!(receipt.verify(&test_kp().agent_id()).is_err());
+
+        for tamper in [
+            |r: &mut SignedPushReceipt| r.accepted = true,
+            |r: &mut SignedPushReceipt| r.retryable = false,
+            |r: &mut SignedPushReceipt| r.retry_after_secs = None,
+            |r: &mut SignedPushReceipt| r.reason = None,
+            |r: &mut SignedPushReceipt| r.corr_id.push('x'),
+            |r: &mut SignedPushReceipt| r.seq += 1,
+        ] {
+            let mut forged = receipt.clone();
+            tamper(&mut forged);
+            assert!(forged.verify(&kp.agent_id()).is_err());
+        }
+        assert_eq!(
+            receipt.into_result(),
+            Err(PushConfigError::Deferred {
+                reason: "lower-epoch".to_string(),
+                retry_after_secs: Some(42),
+            })
+        );
+        let duplicate =
+            SignedPushReceipt::sign(&kp, "c".to_string(), &push, PushAdmission::Duplicate)
+                .expect("sign");
+        assert_eq!(duplicate.into_result(), Ok(()));
     }
 
     #[test]
@@ -1322,14 +1776,14 @@ mod tests {
         let guard = PushReplayGuard::new();
         let victim = AgentId([1; 32]);
         let captured = unsigned("victim-task", 1, 0, now - 1);
-        assert!(guard.check_and_record(victim, &captured, now, || true));
+        assert!(admit(&guard, victim, &captured, now, true));
 
         let flooder = AgentId([2; 32]);
         for i in 0..(MAX_PUSH_REPLAY_ENTRIES + 10) {
             let push = unsigned(&format!("t{i}"), 1, 0, now);
-            assert!(guard.check_and_record(flooder, &push, now, || true));
+            assert!(admit(&guard, flooder, &push, now, true));
         }
-        assert!(!guard.check_and_record(victim, &captured, now, || true));
+        assert!(!admit(&guard, victim, &captured, now, true));
         let senders = guard.senders.lock().expect("lock");
         assert_eq!(senders[&flooder].len(), MAX_PUSH_REPLAY_ENTRIES_PER_SENDER);
     }
@@ -1339,7 +1793,7 @@ mod tests {
         let now = 1_700_000_000;
         let guard = PushReplayGuard::new();
         let accept = |sender: u8, push: &SignedPushPayload, now| {
-            guard.check_and_record(AgentId([sender; 32]), push, now, || true)
+            admit(&guard, AgentId([sender; 32]), push, now, true)
         };
         let senders = u8::try_from(MAX_PUSH_REPLAY_ENTRIES / MAX_PUSH_REPLAY_ENTRIES_PER_SENDER)
             .expect("sender count");
@@ -1374,9 +1828,9 @@ mod tests {
         let now = 1_700_000_000;
         let guard = PushReplayGuard::new();
         for push in [unsigned("t", 1, 0, now), unsigned("t", 1, 1, now)] {
-            assert!(!guard.check_and_record(sender, &push, now, || false));
-            assert!(guard.check_and_record(sender, &push, now, || true));
-            assert!(!guard.check_and_record(sender, &push, now, || true));
+            assert!(!admit(&guard, sender, &push, now, false));
+            assert!(admit(&guard, sender, &push, now, true));
+            assert!(!admit(&guard, sender, &push, now, true));
         }
     }
 
@@ -1385,19 +1839,19 @@ mod tests {
         let store = RetainedPushes::new();
         let retain = |sender: u8, task: &str, seq, bytes| {
             let push = unsigned(task, 1, seq, 0);
-            store.retain(AgentId([sender; 32]), &push, bytes, |_| {
+            store.retain(AgentId([sender; 32]), &push, 0, bytes, |_| {
                 (sender, task.to_string(), seq)
             })
         };
-        assert!(retain(1, "quiet", 0, 10).is_some());
-        assert!(retain(1, "quiet", 2, 10).is_some());
+        assert!(retain(1, "quiet", 0, 10).is_ok());
+        assert!(retain(1, "quiet", 2, 10).is_ok());
         assert!(
-            retain(1, "quiet", 1, 10).is_none(),
+            retain(1, "quiet", 1, 10).is_err(),
             "older than the held one"
         );
 
         for i in 0..(MAX_RETAINED_PUSHES + 5) {
-            assert!(retain(2, &format!("t{i}"), 0, 10).is_some());
+            assert!(retain(2, &format!("t{i}"), 0, 10).is_ok());
         }
         let held = store.snapshot();
         assert_eq!(held.len(), MAX_RETAINED_PUSHES);
@@ -1405,7 +1859,7 @@ mod tests {
         assert_eq!(held[1].1 .1, "t6");
         assert!(held.windows(2).all(|pair| pair[0].0 < pair[1].0));
 
-        assert!(retain(2, "huge", 0, MAX_RETAINED_PUSH_BYTES - 10).is_some());
+        assert!(retain(2, "huge", 0, MAX_RETAINED_PUSH_BYTES - 10).is_ok());
         let held: Vec<_> = store.snapshot().into_iter().map(|(_, v)| v.1).collect();
         assert_eq!(held, ["quiet", "huge"]);
     }

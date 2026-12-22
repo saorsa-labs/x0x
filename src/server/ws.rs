@@ -899,7 +899,6 @@ fn slow_consumer_close_message() -> axum::extract::ws::Message {
 enum ResyncStream {
     DirectRequest,
     GroupJoinRequest,
-    A2a,
 }
 
 impl ResyncStream {
@@ -907,7 +906,6 @@ impl ResyncStream {
         match self {
             Self::DirectRequest => super::sse::DIRECT_REQUEST_EVENT,
             Self::GroupJoinRequest => super::sse::GROUP_JOIN_REQUEST_EVENT,
-            Self::A2a => super::a2a_events::A2A_RESYNC_STREAM,
         }
     }
 }
@@ -916,7 +914,6 @@ impl ResyncStream {
 struct WsPendingResync {
     direct_request_pending: AtomicBool,
     group_join_request_pending: AtomicBool,
-    a2a_pending: AtomicBool,
     direct_request_drops: AtomicU64,
     group_join_request_drops: AtomicU64,
     notify: tokio::sync::Notify,
@@ -935,7 +932,6 @@ impl WsPendingResync {
                 self.group_join_request_pending
                     .store(true, Ordering::Release);
             }
-            ResyncStream::A2a => self.a2a_pending.store(true, Ordering::Release),
         }
         self.notify.notify_one();
     }
@@ -949,7 +945,6 @@ impl WsPendingResync {
                 self.group_join_request_pending
                     .store(true, Ordering::Release);
             }
-            ResyncStream::A2a => self.a2a_pending.store(true, Ordering::Release),
         }
         self.notify.notify_one();
     }
@@ -957,7 +952,6 @@ impl WsPendingResync {
     fn has_pending(&self) -> bool {
         self.direct_request_pending.load(Ordering::Acquire)
             || self.group_join_request_pending.load(Ordering::Acquire)
-            || self.a2a_pending.load(Ordering::Acquire)
     }
 
     fn take_next(&self) -> Option<ResyncStream> {
@@ -968,8 +962,6 @@ impl WsPendingResync {
             .swap(false, Ordering::AcqRel)
         {
             Some(ResyncStream::GroupJoinRequest)
-        } else if self.a2a_pending.swap(false, Ordering::AcqRel) {
-            Some(ResyncStream::A2a)
         } else {
             None
         }
@@ -986,7 +978,6 @@ impl WsPendingResync {
             ResyncStream::GroupJoinRequest => {
                 self.group_join_request_pending.load(Ordering::Acquire)
             }
-            ResyncStream::A2a => self.a2a_pending.load(Ordering::Acquire),
         }
     }
 
@@ -995,7 +986,6 @@ impl WsPendingResync {
         match stream {
             ResyncStream::DirectRequest => self.direct_request_drops.load(Ordering::Relaxed),
             ResyncStream::GroupJoinRequest => self.group_join_request_drops.load(Ordering::Relaxed),
-            ResyncStream::A2a => 0,
         }
     }
 }
@@ -1483,26 +1473,41 @@ async fn recv_optional_dm_req(
     }
 }
 
-/// Queue the retained A2A pushes this session has not been given.
+/// Queue the retained A2A pushes this session has not been given, after a
+/// `resync` frame when it `lagged`.
+///
+/// The `resync` goes through the queue, not [`WsPendingResync`], because the
+/// client must read it before the pushes that follow it.
 ///
 /// Waits for queue space instead of closing the session: a replay that closed
 /// a slow session would run again on every reconnect. Returns `false` when the
-/// session is gone.
+/// session is gone or closing.
 async fn feed_missed_a2a_pushes(
     state: &AppState,
     cursor: &mut super::a2a_events::A2aPushCursor,
     tx: &mpsc::Sender<WsOutbound>,
+    slow_close: &tokio_util::sync::CancellationToken,
+    lagged: bool,
 ) -> bool {
-    for event in cursor.catch_up(state, None).await {
-        if tx
-            .send(WsOutbound::A2aPush { data: event.data })
-            .await
-            .is_err()
-        {
-            return false;
+    let feed = async {
+        if lagged {
+            let resync = WsOutbound::Resync {
+                stream: super::a2a_events::A2A_RESYNC_STREAM.to_string(),
+            };
+            tx.send(resync).await.ok()?;
         }
+        for event in cursor.catch_up(state, None).await {
+            tx.send(WsOutbound::A2aPush { data: event.data })
+                .await
+                .ok()?;
+        }
+        Some(())
+    };
+    tokio::select! {
+        biased;
+        () = slow_close.cancelled() => false,
+        fed = feed => fed.is_some(),
     }
-    true
 }
 
 /// ADR-0073: forward `call.*`, `gui.show`, (#1351) `system.*`, and pending
@@ -1529,7 +1534,15 @@ fn spawn_navigation_forwarder(
     spawn_ws_task(state, async move {
         let mut dm_req_open = dm_req_rx.is_some();
         let mut a2a_pushes = super::a2a_events::A2aPushCursor::default();
-        if !feed_missed_a2a_pushes(&fwd_state, &mut a2a_pushes, &call_tx).await {
+        if !feed_missed_a2a_pushes(
+            &fwd_state,
+            &mut a2a_pushes,
+            &call_tx,
+            &call_slow_close,
+            false,
+        )
+        .await
+        {
             return;
         }
         loop {
@@ -1543,10 +1556,14 @@ fn spawn_navigation_forwarder(
                                 "[6/6 x0xd] WS navigation forwarder lagged behind broadcast stream"
                             );
                             pending_resync.mark_lagged(ResyncStream::GroupJoinRequest);
-                            pending_resync.mark_lagged(ResyncStream::A2a);
-                            if call_tx.is_closed()
-                                || !feed_missed_a2a_pushes(&fwd_state, &mut a2a_pushes, &call_tx)
-                                    .await
+                            if !feed_missed_a2a_pushes(
+                                &fwd_state,
+                                &mut a2a_pushes,
+                                &call_tx,
+                                &call_slow_close,
+                                true,
+                            )
+                            .await
                             {
                                 break;
                             }
@@ -7153,9 +7170,67 @@ mod tests {
         };
         push("detached");
 
+        let gate = Arc::new(std::sync::Mutex::new(GateState {
+            blocked: true,
+            waker: None,
+        }));
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut sink = GatedTestSink {
+            gate: Arc::clone(&gate),
+            sent: Arc::clone(&sent),
+        };
+        let set_blocked = |blocked: bool| {
+            let mut gate = gate.lock().unwrap();
+            gate.blocked = blocked;
+            if let Some(waker) = gate.waker.take() {
+                waker.wake();
+            }
+        };
+        let frames = || -> Vec<String> {
+            sent.lock()
+                .unwrap()
+                .iter()
+                .filter_map(|frame| match frame {
+                    axum::extract::ws::Message::Text(text) => {
+                        serde_json::from_str::<serde_json::Value>(text).ok()
+                    }
+                    _ => None,
+                })
+                .filter_map(|frame| match frame["type"].as_str()? {
+                    "a2a.push" => Some(frame["data"]["task_id"].as_str()?.to_string()),
+                    "resync" if frame["stream"] == "a2a" => Some("resync".to_string()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let wait_for_frames = |count: usize| async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while frames().len() < count {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out; frames {:?}",
+                    frames()
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            frames()
+        };
+
         let (tx, mut rx) = mpsc::channel(8);
         let slow_close = tokio_util::sync::CancellationToken::new();
         let pending_resync = Arc::new(WsPendingResync::default());
+        let writer_slow_close = slow_close.clone();
+        let writer_pending_resync = Arc::clone(&pending_resync);
+        let writer = tokio::spawn(async move {
+            run_ws_writer(
+                &mut rx,
+                &mut sink,
+                &writer_slow_close,
+                WS_SLOW_CLOSE_FLUSH_BUDGET,
+                &writer_pending_resync,
+            )
+            .await;
+        });
         let forwarder = spawn_navigation_forwarder(
             &state,
             state.broadcast_tx.subscribe(),
@@ -7167,30 +7242,96 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             true,
             Arc::new(std::sync::Mutex::new(HashSet::new())),
-            Arc::clone(&pending_resync),
+            pending_resync,
         )
         .expect("spawn navigation forwarder");
-        let next_task = |out: Option<WsOutbound>| match out {
-            Some(WsOutbound::A2aPush { data }) => data["task_id"].clone(),
-            other => panic!("expected an A2A push, got {other:?}"),
-        };
-        assert_eq!(next_task(rx.recv().await), "detached");
-        assert!(!pending_resync.is_pending(ResyncStream::A2a));
+        set_blocked(false);
+        assert_eq!(wait_for_frames(1).await, ["detached"]);
 
-        push("lagged");
+        set_blocked(true);
+        push("lagged-1");
+        push("lagged-2");
         for i in 0..270u16 {
             let _ = state.broadcast_tx.send(super::super::sse::SseEvent {
                 event_type: "test.noise".to_string(),
                 data: serde_json::json!({ "seq": i }),
             });
         }
-        assert_eq!(next_task(rx.recv().await), "lagged");
-        assert!(pending_resync.is_pending(ResyncStream::A2a));
-
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        set_blocked(false);
+        wait_for_frames(4).await;
         push("live");
-        assert_eq!(next_task(rx.recv().await), "live");
+        assert_eq!(
+            wait_for_frames(5).await,
+            ["detached", "resync", "lagged-1", "lagged-2", "live"]
+        );
         assert!(!slow_close.is_cancelled());
         forwarder.abort();
+        writer.abort();
+    }
+
+    #[tokio::test]
+    async fn a2a_push_backfill_limit_counts_only_deliverable_pushes() {
+        let (state, _dir) = isolated_ws_test_state().await;
+        let allowed = crate::identity::AgentKeypair::generate().expect("allowed");
+        let blocked = crate::identity::AgentKeypair::generate().expect("blocked");
+        let pushes = [
+            (&allowed, "a1"),
+            (&allowed, "a2"),
+            (&allowed, "a3"),
+            (&blocked, "b1"),
+            (&blocked, "b2"),
+        ];
+        for (sender, task) in pushes {
+            crate::server::a2a_events::tests::push_from(
+                &state.broadcast_tx,
+                &state.a2a_tracker,
+                sender,
+                task,
+                0,
+            );
+        }
+        state
+            .contacts
+            .write()
+            .await
+            .set_trust(&blocked.agent_id(), crate::contacts::TrustLevel::Blocked);
+        let mut cursor = crate::server::a2a_events::A2aPushCursor::default();
+        let tasks: Vec<_> = cursor
+            .catch_up(&state, Some(2))
+            .await
+            .into_iter()
+            .map(|event| event.data["task_id"].clone())
+            .collect();
+        assert_eq!(tasks, ["a2", "a3"]);
+    }
+
+    #[tokio::test]
+    async fn slow_close_interrupts_a_blocked_a2a_push_replay() {
+        let (state, _dir) = isolated_ws_test_state().await;
+        let peer = crate::identity::AgentKeypair::generate().expect("peer");
+        crate::server::a2a_events::tests::push_from(
+            &state.broadcast_tx,
+            &state.a2a_tracker,
+            &peer,
+            "t",
+            0,
+        );
+        let (tx, _rx) = mpsc::channel(1);
+        tx.try_send(WsOutbound::Pong).expect("fill the queue");
+        let slow_close = tokio_util::sync::CancellationToken::new();
+        let mut cursor = crate::server::a2a_events::A2aPushCursor::default();
+        let replay = feed_missed_a2a_pushes(&state, &mut cursor, &tx, &slow_close, true);
+        let close = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            slow_close.cancel();
+        };
+        let (fed, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(replay, close)
+        })
+        .await
+        .expect("slow close must end the replay");
+        assert!(!fed);
     }
 
     #[tokio::test]
@@ -7811,7 +7952,7 @@ mod tests {
 
         let resync_direct = loop {
             let val = next_ws_json(&mut ws_direct).await;
-            if val["type"] == "resync" {
+            if val["type"] == "resync" && val["stream"] != "a2a" {
                 break val;
             }
         };
@@ -7819,7 +7960,7 @@ mod tests {
 
         let resync_general = loop {
             let val = next_ws_json(&mut ws_general).await;
-            if val["type"] == "resync" {
+            if val["type"] == "resync" && val["stream"] != "a2a" {
                 break val;
             }
         };

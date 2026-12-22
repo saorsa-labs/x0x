@@ -4,15 +4,16 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
 
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Semaphore};
 
 use crate::a2a::binding::{
-    decode_envelope, probe_binding_version, JsonRpcError, JsonRpcResponse, KIND_PUSH, KIND_REQUEST,
-    KIND_RESPONSE, KIND_STREAM, KIND_STREAM_CANCEL, KIND_STREAM_END, X0X_BINDING_VERSION,
+    decode_envelope, probe_binding_version, BindingConfig, JsonRpcError, JsonRpcResponse,
+    KIND_PUSH, KIND_REQUEST, KIND_RESPONSE, KIND_STREAM, KIND_STREAM_CANCEL, KIND_STREAM_END,
+    MAX_CONCURRENT_PUSH_RECEIPTS, X0X_BINDING_VERSION,
 };
 use crate::a2a::push::{
-    current_unix_secs, verify_push_payload_fresh, PushReplayGuard, RetainedPushes,
-    SignedPushPayload, DEFAULT_PUSH_MAX_CLOCK_SKEW_SECS,
+    admit_push, send_push_receipt, PushAdmission, PushReplayGuard, RetainedPushes,
+    SignedPushPayload,
 };
 use crate::direct::DirectMessage;
 use crate::identity::AgentId;
@@ -213,7 +214,7 @@ pub(super) struct A2aPushCursor {
 
 impl A2aPushCursor {
     /// Retained pushes this client has not been given, oldest first, keeping
-    /// the newest `limit`. Pushes cut by `limit` are not offered again.
+    /// the newest `limit` of those the delivery gate allows. Pushes cut by `limit` are not offered again.
     ///
     /// Subscribe to the broadcast before the first call.
     pub(super) async fn catch_up(
@@ -221,17 +222,18 @@ impl A2aPushCursor {
         state: &AppState,
         limit: Option<usize>,
     ) -> Vec<SseEvent> {
-        let mut missed = self.take_missed(&state.a2a_tracker);
-        if let Some(limit) = limit {
-            missed.drain(..missed.len().saturating_sub(limit));
-        }
-        let mut allowed = Vec::with_capacity(missed.len());
-        for event in missed {
+        let missed = self.take_missed(&state.a2a_tracker);
+        let mut allowed = Vec::new();
+        for event in missed.into_iter().rev() {
+            if limit.is_some_and(|limit| allowed.len() >= limit) {
+                break;
+            }
             let sender = event.data["sender"].as_str().unwrap_or_default();
             if !super::delivery_gate::stored_sender_delivery_refused(state, sender).await {
                 allowed.push(event);
             }
         }
+        allowed.reverse();
         allowed
     }
 
@@ -264,31 +266,39 @@ impl A2aPushCursor {
     }
 }
 
+/// Answer owed to a peer for one push.
+pub(super) struct PushReceiptDue {
+    corr_id: String,
+    payload: SignedPushPayload,
+    admission: PushAdmission,
+}
+
 /// Inspect an inbound direct message and broadcast verified A2A stream/push events.
 ///
 /// The last push of each task is also retained for clients that attach later.
 /// Unverified senders, rejected trust decisions, unrequested stream frames,
 /// stale or replayed pushes, and push payloads whose ML-DSA-65 signature fails
-/// verification against `msg.sender` are dropped.
+/// verification against `msg.sender` are dropped. A push with a valid signature
+/// gets a receipt even when it is refused.
 pub(super) fn handle_inbound_a2a_dm(
     broadcast_tx: &broadcast::Sender<SseEvent>,
     tracker: &A2aEventTracker,
     msg: &DirectMessage,
-) -> bool {
+) -> Option<PushReceiptDue> {
     if msg
         .trust_decision
         .is_some_and(|d| d != TrustDecision::Accept)
     {
-        return false;
+        return None;
     }
     if !msg.verified {
-        return false;
+        return None;
     }
     if probe_binding_version(&msg.payload).as_deref() != Some(X0X_BINDING_VERSION) {
-        return false;
+        return None;
     }
     let Ok(envelope) = decode_envelope(&msg.payload) else {
-        return false;
+        return None;
     };
     let sender = hex::encode(msg.sender.as_bytes());
     match envelope.kind.as_str() {
@@ -296,7 +306,7 @@ pub(super) fn handle_inbound_a2a_dm(
             if envelope.seq.is_none()
                 || !tracker.touch_expected_stream(&msg.sender, &envelope.corr_id)
             {
-                return false;
+                return None;
             }
             let _ = broadcast_tx.send(SseEvent {
                 event_type: A2A_STREAM_EVENT.to_string(),
@@ -308,13 +318,13 @@ pub(super) fn handle_inbound_a2a_dm(
                     "jsonrpc": envelope.jsonrpc,
                 }),
             });
-            true
+            None
         }
         KIND_STREAM_END => {
             if envelope.seq.is_none()
                 || !tracker.finish_expected_stream(&msg.sender, &envelope.corr_id)
             {
-                return false;
+                return None;
             }
             let _ = broadcast_tx.send(SseEvent {
                 event_type: A2A_STREAM_END_EVENT.to_string(),
@@ -326,65 +336,83 @@ pub(super) fn handle_inbound_a2a_dm(
                     "jsonrpc": envelope.jsonrpc,
                 }),
             });
-            true
+            None
         }
         KIND_RESPONSE => {
             // A unary answer to a stream request means no stream will follow.
             tracker.finish_expected_stream(&msg.sender, &envelope.corr_id);
-            false
+            None
         }
         KIND_PUSH => {
-            let Ok(signed) = serde_json::from_value::<SignedPushPayload>(envelope.jsonrpc) else {
-                return false;
+            let signed = match serde_json::from_value::<SignedPushPayload>(envelope.jsonrpc) {
+                Ok(signed) => signed,
+                Err(err) => {
+                    tracing::warn!(%sender, %err, "dropping malformed A2A push payload");
+                    return None;
+                }
             };
-            let now = current_unix_secs();
-            if verify_push_payload_fresh(
+            let admission = admit_push(
+                &tracker.push_replay_guard,
+                &tracker.retained_pushes,
+                msg.sender,
                 &signed,
-                Some(&msg.sender),
-                now,
-                DEFAULT_PUSH_MAX_CLOCK_SKEW_SECS,
+                msg.payload.len(),
+                |delivery_id| SseEvent {
+                    event_type: A2A_PUSH_EVENT.to_string(),
+                    data: serde_json::json!({
+                        "sender": sender,
+                        "corr_id": envelope.corr_id,
+                        "task_id": signed.task_id,
+                        "epoch": signed.epoch,
+                        "seq": signed.seq,
+                        "event": signed.event,
+                        "token": signed.token,
+                        "timestamp": signed.timestamp,
+                        "delivery_id": delivery_id,
+                    }),
+                },
+                |event| {
+                    let _ = broadcast_tx.send(event);
+                },
             )
-            .is_err()
-            {
-                return false;
-            }
-            let hand_off = || {
-                let event = tracker.retained_pushes.retain(
-                    msg.sender,
-                    &signed,
-                    msg.payload.len(),
-                    |delivery_id| SseEvent {
-                        event_type: A2A_PUSH_EVENT.to_string(),
-                        data: serde_json::json!({
-                            "sender": sender,
-                            "corr_id": envelope.corr_id,
-                            "task_id": signed.task_id,
-                            "epoch": signed.epoch,
-                            "seq": signed.seq,
-                            "event": signed.event,
-                            "token": signed.token,
-                            "timestamp": signed.timestamp,
-                            "delivery_id": delivery_id,
-                        }),
-                    },
-                );
-                let Some(event) = event else {
-                    return false;
-                };
-                let _ = broadcast_tx.send(event);
-                true
-            };
-            tracker
-                .push_replay_guard
-                .check_and_record(msg.sender, &signed, now, hand_off)
+            .ok()?;
+            Some(PushReceiptDue {
+                corr_id: envelope.corr_id,
+                payload: signed,
+                admission,
+            })
         }
-        _ => false,
+        _ => None,
     }
+}
+
+fn spawn_push_receipt(
+    state: &Arc<AppState>,
+    slots: &Arc<Semaphore>,
+    peer: AgentId,
+    due: PushReceiptDue,
+) {
+    let PushReceiptDue {
+        corr_id,
+        payload,
+        admission,
+    } = due;
+    let Ok(slot) = Arc::clone(slots).try_acquire_owned() else {
+        tracing::warn!(%corr_id, ?admission, "push receipt limit reached; dropping a receipt");
+        return;
+    };
+    let agent = Arc::clone(&state.agent);
+    let _ = state.spawn_detached_with_abort(async move {
+        let _slot = slot;
+        let send_config = BindingConfig::default().send_config;
+        send_push_receipt(&agent, send_config, peer, corr_id, &payload, admission).await;
+    });
 }
 
 /// Background listener forwarding verified A2A stream/push DMs to `state.broadcast_tx`.
 pub(super) async fn run_a2a_event_listener(state: Arc<AppState>) {
     let mut rx = state.agent.subscribe_direct();
+    let receipt_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_PUSH_RECEIPTS));
     loop {
         let msg = tokio::select! {
             biased;
@@ -392,7 +420,10 @@ pub(super) async fn run_a2a_event_listener(state: Arc<AppState>) {
             msg = rx.recv() => msg,
         };
         let Some(msg) = msg else { break };
-        let _ = handle_inbound_a2a_dm(&state.broadcast_tx, &state.a2a_tracker, &msg);
+        let due = handle_inbound_a2a_dm(&state.broadcast_tx, &state.a2a_tracker, &msg);
+        if let Some(due) = due {
+            spawn_push_receipt(&state, &receipt_slots, msg.sender, due);
+        }
     }
 }
 
@@ -400,7 +431,10 @@ pub(super) async fn run_a2a_event_listener(state: Arc<AppState>) {
 pub(super) mod tests {
     use super::*;
     use crate::a2a::binding::{encode_envelope, BindingEnvelope, JsonRpcRequest};
-    use crate::a2a::push::{sign_push_payload, PushNotification};
+    use crate::a2a::push::{
+        current_unix_secs, sign_push_payload, PushNotification, PushRefusal,
+        DEFAULT_PUSH_MAX_CLOCK_SKEW_SECS,
+    };
     use crate::identity::{AgentKeypair, MachineId};
     use serde_json::{json, Value};
 
@@ -409,6 +443,16 @@ pub(super) mod tests {
         msg.verified = verified;
         msg.trust_decision = Some(TrustDecision::Accept);
         msg
+    }
+
+    fn forwards(
+        broadcast_tx: &broadcast::Sender<SseEvent>,
+        tracker: &A2aEventTracker,
+        msg: &DirectMessage,
+    ) -> bool {
+        let forwarded = broadcast_tx.subscribe();
+        let _ = handle_inbound_a2a_dm(broadcast_tx, tracker, msg);
+        !forwarded.is_empty()
     }
 
     #[test]
@@ -430,7 +474,7 @@ pub(super) mod tests {
         .expect("stream env");
         let stream_bytes = encode_envelope(&stream_env).expect("encode");
 
-        assert!(!handle_inbound_a2a_dm(
+        assert!(!forwards(
             &tx,
             &tracker,
             &dm_from(&sender_kp, stream_bytes.clone(), true)
@@ -450,14 +494,14 @@ pub(super) mod tests {
             )
             .confirm(&tx);
 
-        assert!(!handle_inbound_a2a_dm(
+        assert!(!forwards(
             &tx,
             &tracker,
             &dm_from(&sender_kp, stream_bytes.clone(), false)
         ));
         assert!(rx.try_recv().is_err());
 
-        assert!(handle_inbound_a2a_dm(
+        assert!(forwards(
             &tx,
             &tracker,
             &dm_from(&sender_kp, stream_bytes.clone(), true)
@@ -487,7 +531,7 @@ pub(super) mod tests {
             &stale_signed,
         )
         .expect("stale push env");
-        assert!(!handle_inbound_a2a_dm(
+        assert!(!forwards(
             &tx,
             &tracker,
             &dm_from(
@@ -516,7 +560,7 @@ pub(super) mod tests {
         let push_bytes = encode_envelope(&push_env).expect("encode");
 
         // Verified transport from an imposter must fail ML-DSA signer binding.
-        assert!(!handle_inbound_a2a_dm(
+        assert!(!forwards(
             &tx,
             &tracker,
             &dm_from(&imposter_kp, push_bytes.clone(), true)
@@ -525,10 +569,10 @@ pub(super) mod tests {
 
         let mut rejected = dm_from(&sender_kp, push_bytes.clone(), true);
         rejected.trust_decision = Some(TrustDecision::RejectBlocked);
-        assert!(!handle_inbound_a2a_dm(&tx, &tracker, &rejected));
+        assert!(!forwards(&tx, &tracker, &rejected));
         assert!(rx.try_recv().is_err());
 
-        assert!(handle_inbound_a2a_dm(
+        assert!(forwards(
             &tx,
             &tracker,
             &dm_from(&sender_kp, push_bytes.clone(), true)
@@ -538,7 +582,7 @@ pub(super) mod tests {
         assert_eq!(ev.data["task_id"], "task-1");
         assert_eq!(ev.data["token"], "tok");
 
-        assert!(!handle_inbound_a2a_dm(
+        assert!(!forwards(
             &tx,
             &tracker,
             &dm_from(&sender_kp, push_bytes, true)
@@ -552,7 +596,7 @@ pub(super) mod tests {
             &JsonRpcResponse::result(json!({"end": true}), Value::String("corr-s".to_string())),
         )
         .expect("end env");
-        assert!(handle_inbound_a2a_dm(
+        assert!(forwards(
             &tx,
             &tracker,
             &dm_from(&sender_kp, encode_envelope(&end_env).expect("encode"), true)
@@ -560,7 +604,7 @@ pub(super) mod tests {
         let ev = rx.try_recv().expect("end event");
         assert_eq!(ev.event_type, A2A_STREAM_END_EVENT);
 
-        assert!(!handle_inbound_a2a_dm(
+        assert!(!forwards(
             &tx,
             &tracker,
             &dm_from(&sender_kp, stream_bytes, true)
@@ -590,7 +634,7 @@ pub(super) mod tests {
             &JsonRpcResponse::result(json!({}), Value::String("corr-c".to_string())),
         )
         .expect("after cancel");
-        assert!(!handle_inbound_a2a_dm(
+        assert!(!forwards(
             &tx,
             &tracker,
             &dm_from(
@@ -600,6 +644,52 @@ pub(super) mod tests {
             )
         ));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn every_verified_push_gets_a_receipt_with_its_verdict() {
+        let sender = AgentKeypair::generate().expect("sender");
+        let (tx, _rx) = broadcast::channel(4);
+        let tracker = A2aEventTracker::new();
+        let now = current_unix_secs();
+        let verdict = |signer: &AgentKeypair, epoch, timestamp| {
+            let note = PushNotification {
+                task_id: "t",
+                epoch,
+                seq: 0,
+                event: &json!({}),
+            };
+            let signed = sign_push_payload(signer, &note, None, timestamp).expect("sign");
+            let envelope = BindingEnvelope::new_push("c".to_string(), "t".to_string(), 0, &signed)
+                .expect("envelope");
+            let msg = dm_from(&sender, encode_envelope(&envelope).expect("encode"), true);
+            let forwarded = tx.subscribe();
+            let due = handle_inbound_a2a_dm(&tx, &tracker, &msg);
+            let admission = due.map(|due| {
+                assert_eq!(due.corr_id, "c");
+                due.admission
+            });
+            assert_eq!(
+                !forwarded.is_empty(),
+                admission == Some(PushAdmission::Accepted)
+            );
+            admission
+        };
+        let skewed = now - DEFAULT_PUSH_MAX_CLOCK_SKEW_SECS - 60;
+        assert_eq!(
+            verdict(&sender, 5, skewed),
+            Some(PushAdmission::Refused(PushRefusal::StaleTimestamp))
+        );
+        assert_eq!(verdict(&sender, 5, now), Some(PushAdmission::Accepted));
+        assert_eq!(verdict(&sender, 5, now), Some(PushAdmission::Duplicate));
+        assert!(matches!(
+            verdict(&sender, 4, now),
+            Some(PushAdmission::Refused(PushRefusal::LowerEpoch {
+                retry_after_secs: 1..
+            }))
+        ));
+        let imposter = AgentKeypair::generate().expect("imposter");
+        assert_eq!(verdict(&imposter, 6, now), None);
     }
 
     fn stream_request(corr_id: &str) -> Vec<u8> {
@@ -629,11 +719,7 @@ pub(super) mod tests {
         )
         .expect("response");
         let payload = encode_envelope(&refusal).expect("encode");
-        assert!(!handle_inbound_a2a_dm(
-            &tx,
-            &tracker,
-            &dm_from(&peer_kp, payload, true)
-        ));
+        assert!(!forwards(&tx, &tracker, &dm_from(&peer_kp, payload, true)));
         assert!(!tracker.touch_expected_stream(&peer_kp.agent_id(), "c1"));
         assert!(rx.try_recv().is_err());
     }
@@ -730,7 +816,7 @@ pub(super) mod tests {
             &signed,
         )
         .expect("push envelope");
-        assert!(handle_inbound_a2a_dm(
+        assert!(forwards(
             broadcast_tx,
             tracker,
             &dm_from(sender, encode_envelope(&envelope).expect("encode"), true)

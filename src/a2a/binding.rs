@@ -26,8 +26,8 @@
 //!
 //! - Receivers skip envelopes whose `x0xBinding` version they do not speak.
 //! - Receivers skip unknown `kind` values, so streaming/push kinds
-//!   (`stream`, `stream-end`, `stream-cancel`, `push`) are safely skipped by
-//!   v0.65/v0.66 peers. `kind` is therefore a plain string on the wire, not a
+//!   (`stream`, `stream-end`, `stream-cancel`, `push`, `push-receipt`) are
+//!   safely skipped by v0.65/v0.66 peers. `kind` is therefore a plain string on the wire, not a
 //!   closed enum.
 //! - New envelope members (`seq`, `stream`, `taskId`) are optional and omitted
 //!   on unary frames so v0.65/v0.66 unary serialization is unchanged.
@@ -38,10 +38,10 @@
 //! policy when no live raw connection exists.
 
 use crate::a2a::push::{
-    current_unix_millis, current_unix_secs, deliver_push_notification, validate_push_config,
-    verify_push_payload_fresh, PushConfigError, PushNotification, PushNotificationConfig,
-    PushPolicy, PushReplayGuard, PushTarget, RetainedPushes, SignedPushPayload,
-    ValidatedPushConfig, WebhookClient, DEFAULT_PUSH_MAX_CLOCK_SKEW_SECS,
+    admit_push, current_unix_millis, deliver_push, dm_error_is_permanent, new_push_corr_id,
+    send_push_receipt, validate_push_config, PushAdmission, PushConfigError, PushNotification,
+    PushNotificationConfig, PushPolicy, PushReplayGuard, PushTarget, RetainedPushes,
+    SignedPushPayload, SignedPushReceipt, ValidatedPushConfig, WebhookClient,
 };
 use crate::dm::{DmError, DmSendConfig};
 use crate::identity::AgentId;
@@ -83,6 +83,8 @@ pub const KIND_STREAM_END: &str = "stream-end";
 pub const KIND_STREAM_CANCEL: &str = "stream-cancel";
 /// Envelope `kind` carrying a signed task push notification.
 pub const KIND_PUSH: &str = "push";
+/// Envelope `kind` carrying a [`SignedPushReceipt`] for one DM push.
+pub const KIND_PUSH_RECEIPT: &str = "push-receipt";
 
 /// JSON-RPC version member (always `"2.0"`).
 const JSONRPC_2_0: &str = "2.0";
@@ -121,6 +123,9 @@ const LOCAL_EVENT_BROADCAST_CAPACITY: usize = 256;
 /// Buffer of peer-activity wakes for push workers; an overrun also wakes.
 const PEER_ACTIVITY_CAPACITY: usize = 64;
 
+/// Maximum push receipts being sent at one time.
+pub(crate) const MAX_CONCURRENT_PUSH_RECEIPTS: usize = 64;
+
 /// Maximum concurrent tasks spawned solely to reply "server busy".
 const MAX_CONCURRENT_BUSY_REPLIES: usize = 16;
 
@@ -141,7 +146,7 @@ pub struct BindingEnvelope {
     #[serde(rename = "corrId")]
     pub corr_id: String,
     /// Envelope kind — `request` / `response` / `stream` / `stream-end` /
-    /// `stream-cancel` / `push`; unknown kinds decode and are skipped.
+    /// `stream-cancel` / `push` / `push-receipt`; unknown kinds decode and are skipped.
     pub kind: String,
     /// Monotonic sequence number for ordered stream/push frames.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -310,17 +315,29 @@ pub fn is_terminal_task_state(state: &str) -> bool {
     matches!(state, "completed" | "failed" | "canceled" | "rejected")
 }
 
-/// Return `true` if a task update JSON object represents a terminal event.
+/// Return `true` if a task update JSON object ends its task.
+///
+/// `"final": true` on an `input-required` or `auth-required` status ends only
+/// the current stream: the task continues once the client has answered.
 #[must_use]
 pub fn event_is_terminal(event: &Value) -> bool {
-    if event.get("final").and_then(Value::as_bool) == Some(true) {
-        return true;
+    match event_state(event) {
+        Some(state) if is_terminal_task_state(state) => true,
+        Some("input-required" | "auth-required") => false,
+        _ => event_is_final(event),
     }
-    event
-        .get("status")
-        .and_then(|s| s.get("state"))
-        .and_then(Value::as_str)
-        .is_some_and(is_terminal_task_state)
+}
+
+fn event_state(event: &Value) -> Option<&str> {
+    event.get("status")?.get("state")?.as_str()
+}
+
+fn event_is_final(event: &Value) -> bool {
+    event.get("final").and_then(Value::as_bool) == Some(true)
+}
+
+fn event_ends_stream(event: &Value) -> bool {
+    event_is_final(event) || event_is_terminal(event)
 }
 
 // ─── JSON-RPC 2.0 ─────────────────────────────────────────────────────────
@@ -610,7 +627,8 @@ pub struct StreamRequestContext {
 
 impl StreamRequestContext {
     /// Resolve once the stream that opened this task has no subscriber: the
-    /// peer cancelled, became unreachable, or received `stream-end`.
+    /// peer cancelled, received `stream-end`, or stayed unreachable for
+    /// [`PushPolicy::retry_deadline`].
     ///
     /// The task itself stays open so its owner can use `tasks/resubscribe`. A
     /// handler that does not support detached work should `select!` on this
@@ -819,8 +837,10 @@ impl TaskEventSink {
     /// Notifications for one task are delivered in order, one at a time, and
     /// retried per [`PushPolicy`].
     ///
-    /// A terminal event (see [`event_is_terminal`]) automatically closes the
-    /// stream with a `stream-end` envelope after the event.
+    /// A terminal event (see [`event_is_terminal`]) ends the task and closes
+    /// its streams with a `stream-end` envelope after the event. An event with
+    /// `"final": true` and state `input-required` or `auth-required` closes the
+    /// open streams only; later events reach streams opened after it.
     ///
     /// # Errors
     ///
@@ -829,6 +849,7 @@ impl TaskEventSink {
     pub async fn emit(&self, event: Value) -> Result<u64, BindingError> {
         let SinkShared { session, task } = &*self.shared;
         let is_term = event_is_terminal(&event);
+        let ends_stream = event_ends_stream(&event);
         let (seq, start_push_worker) = {
             let mut data = task.inner.lock().map_err(|_| BindingError::Closed)?;
             if data.terminal {
@@ -845,6 +866,8 @@ impl TaskEventSink {
             if is_term {
                 data.terminal = true;
                 data.terminal_at = Some(Instant::now());
+            }
+            if ends_stream {
                 let _ = task.notify.send(TaskSignal::End(data.next_seq, None));
             }
             let start_push_worker = data.push_config.is_some()
@@ -921,14 +944,18 @@ struct SessionInner {
     tasks: DashMap<String, Arc<TaskStreamState>>,
     /// Serializes task eviction + per-owner/total cap checks during insertion.
     task_insert_lock: Mutex<()>,
-    /// (subscriber, corrId) → cancellation token for active server streams.
-    active_server_streams: DashMap<(AgentId, String), CancellationToken>,
+    /// (subscriber, corrId) → the server stream that currently holds that key.
+    active_server_streams: DashMap<(AgentId, String), ActiveServerStream>,
     /// Serializes per-peer/total stream cap checks during stream reservation.
     stream_insert_lock: Mutex<()>,
     /// Backpressure cap on concurrently running inbound unary/setup handlers.
     handler_semaphore: Arc<Semaphore>,
     /// Bounds spawned tasks sending "server busy" rejections.
     busy_reply_semaphore: Arc<Semaphore>,
+    /// Bounds spawned tasks sending push receipts.
+    receipt_semaphore: Arc<Semaphore>,
+    /// corrId → the push attempt waiting for its receipt.
+    pending_receipts: DashMap<String, PendingReceipt>,
     /// Replay/sequence guard for inbound signed push payloads.
     push_replay_guard: PushReplayGuard,
     /// Last verified push per task, for subscribers that attach late or lag.
@@ -948,6 +975,9 @@ struct SessionInner {
     /// Broadcast channel exposing verified stream/push events locally.
     local_events_tx: broadcast::Sender<A2aLocalEvent>,
     config: BindingConfig,
+    /// Number of upcoming [`Self::send_frame`] calls that must fail.
+    #[cfg(test)]
+    failing_frames: std::sync::atomic::AtomicU32,
 }
 
 impl SessionInner {
@@ -1004,28 +1034,17 @@ impl SessionInner {
                 continue;
             }
             // Subscribed before the attempt so a reconnect during it is not missed.
-            let mut reachable = PeerReachable::subscribe(&self, task.owner);
+            let reachable = PeerReachable::subscribe(&self, task.owner);
             let notification = PushNotification {
                 task_id,
                 epoch: task.epoch,
                 seq,
                 event: &event,
             };
-            let attempt = async {
-                let client = self.webhook_client()?;
-                deliver_push_notification(
-                    &self.agent,
-                    &self.config.send_config,
-                    &client,
-                    &config,
-                    &notification,
-                )
-                .await
-            };
             let outcome = tokio::select! {
                 biased;
                 () = task.evicted.cancelled() => continue,
-                outcome = attempt => outcome,
+                outcome = self.attempt_push(&config, &notification) => outcome,
             };
             let err = match outcome {
                 Ok(()) => {
@@ -1043,20 +1062,141 @@ impl SessionInner {
             }
             failures = failures.saturating_add(1);
             debug!(%task_id, seq, failures, %err, "A2A push delivery failed; will retry");
-            let failed_at = Instant::now();
-            let retry_at = (failed_at + policy.retry_delay(failures)).min(deadline);
-            let earliest_retry = (failed_at + policy.retry_initial_backoff).min(retry_at);
+            let wait = async {
+                let PushConfigError::Deferred {
+                    retry_after_secs, ..
+                } = err
+                else {
+                    return self.wait_before_retry(reachable, failures, deadline).await;
+                };
+                // The owner is reachable, so its traffic is no reason to retry early.
+                let delay = Duration::from_secs(retry_after_secs.unwrap_or(0))
+                    .max(policy.retry_delay(failures))
+                    .min(deadline.saturating_duration_since(Instant::now()));
+                tokio::time::sleep(delay).await;
+            };
             tokio::select! {
                 () = task.evicted.cancelled() => {}
-                () = tokio::time::sleep_until(retry_at.into()) => {}
-                () = async {
-                    reachable.wait().await;
-                    tokio::time::sleep_until(earliest_retry.into()).await;
-                } => {}
+                () = wait => {}
             }
         }
         self.tasks
             .remove_if(task_id, |_, state| self.is_task_expired(state));
+    }
+
+    /// Wait out the backoff after `failures` failed sends to a peer, or less
+    /// when the peer shows signs of being back. Ends by `deadline`.
+    async fn wait_before_retry(
+        &self,
+        mut reachable: PeerReachable,
+        failures: u32,
+        deadline: Instant,
+    ) {
+        let policy = &self.config.push_policy;
+        let failed_at = Instant::now();
+        let retry_at = (failed_at + policy.retry_delay(failures)).min(deadline);
+        let earliest_retry = (failed_at + policy.retry_initial_backoff).min(retry_at);
+        tokio::select! {
+            () = tokio::time::sleep_until(retry_at.into()) => {}
+            () = async {
+                reachable.wait().await;
+                tokio::time::sleep_until(earliest_retry.into()).await;
+            } => {}
+        }
+    }
+
+    /// Make one attempt to deliver a push. For a DM target, `Ok` means the
+    /// owner's receipt accepted it, or that no receipt came in time.
+    async fn attempt_push(
+        &self,
+        config: &ValidatedPushConfig,
+        notification: &PushNotification<'_>,
+    ) -> Result<(), PushConfigError> {
+        let client = self.webhook_client()?;
+        let corr_id = new_push_corr_id(notification.seq);
+        let receipt = match &config.target {
+            PushTarget::X0xAgent(peer) => {
+                Some(ReceiptWait::register(self, &corr_id, *peer, notification))
+            }
+            PushTarget::Webhook(_) => None,
+        };
+        deliver_push(
+            &self.agent,
+            &self.config.send_config,
+            &client,
+            config,
+            notification,
+            corr_id,
+        )
+        .await?;
+        let Some(mut receipt) = receipt else {
+            return Ok(());
+        };
+        let timeout = self.config.push_policy.receipt_timeout;
+        match tokio::time::timeout(timeout, &mut receipt.rx).await {
+            Ok(Ok(receipt)) => receipt.into_result(),
+            _ => {
+                warn!(
+                    task_id = notification.task_id,
+                    seq = notification.seq,
+                    "no receipt for an A2A push the owner's transport acknowledged; not retrying"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    fn accept_push_receipt(&self, sender: AgentId, envelope: BindingEnvelope) {
+        let corr_id = envelope.corr_id;
+        if !self
+            .pending_receipts
+            .get(&corr_id)
+            .is_some_and(|pending| pending.peer == sender)
+        {
+            debug!(%corr_id, "ignoring A2A push receipt that no attempt waits for");
+            return;
+        }
+        let receipt = match serde_json::from_value::<SignedPushReceipt>(envelope.jsonrpc) {
+            Ok(receipt) => receipt,
+            Err(err) => {
+                warn!(%corr_id, %err, "dropping malformed A2A push receipt");
+                return;
+            }
+        };
+        if let Err(err) = receipt.verify(&sender) {
+            warn!(%corr_id, %err, "dropping A2A push receipt that failed verification");
+            return;
+        }
+        let matched = self.pending_receipts.remove_if(&corr_id, |_, pending| {
+            receipt.corr_id == corr_id
+                && receipt.task_id == pending.task_id
+                && (receipt.epoch, receipt.seq) == pending.position
+        });
+        match matched {
+            Some((_, pending)) => {
+                let _ = pending.tx.send(receipt);
+            }
+            None => warn!(%corr_id, "dropping A2A push receipt for a different push"),
+        }
+    }
+
+    fn spawn_push_receipt(
+        &self,
+        peer: AgentId,
+        corr_id: String,
+        payload: SignedPushPayload,
+        admission: PushAdmission,
+    ) {
+        let Ok(permit) = Arc::clone(&self.receipt_semaphore).try_acquire_owned() else {
+            warn!(%corr_id, ?admission, "push receipt limit reached; dropping a receipt");
+            return;
+        };
+        let agent = Arc::clone(&self.agent);
+        let send_config = self.config.send_config.clone();
+        self.spawn_session_task(async move {
+            let _permit = permit;
+            send_push_receipt(&agent, send_config, peer, corr_id, &payload, admission).await;
+        });
     }
 
     fn is_task_expired(&self, state: &TaskStreamState) -> bool {
@@ -1187,7 +1327,11 @@ impl SessionInner {
         }
     }
 
-    fn try_reserve_stream(&self, peer: AgentId, corr_id: String) -> Option<CancellationToken> {
+    fn try_reserve_stream(
+        self: &Arc<Self>,
+        peer: AgentId,
+        corr_id: String,
+    ) -> Option<ActiveStreamGuard> {
         let _guard = self.stream_insert_lock.lock().ok()?;
         if self.active_server_streams.len() >= self.config.max_total_streams.max(1) {
             return None;
@@ -1200,13 +1344,29 @@ impl SessionInner {
         if peer_count >= self.config.max_streams_per_peer.max(1) {
             return None;
         }
+        let stream_token = next_call_token(&self.call_tokens).ok()?;
         let cancel = CancellationToken::new();
-        match self.active_server_streams.entry((peer, corr_id)) {
+        let key = (peer, corr_id);
+        match self.active_server_streams.entry(key.clone()) {
             DashEntry::Occupied(_) => None,
             DashEntry::Vacant(slot) => {
-                slot.insert(cancel.clone());
-                Some(cancel)
+                slot.insert(ActiveServerStream {
+                    stream_token,
+                    cancel: cancel.clone(),
+                });
+                Some(ActiveStreamGuard {
+                    session: Arc::clone(self),
+                    key,
+                    stream_token,
+                    cancel,
+                })
             }
+        }
+    }
+
+    fn cancel_server_stream(&self, peer: AgentId, corr_id: String) {
+        if let Some((_, stream)) = self.active_server_streams.remove(&(peer, corr_id)) {
+            stream.cancel.cancel();
         }
     }
 
@@ -1229,7 +1389,7 @@ enum TaskInsertError {
     LimitReached,
 }
 
-/// Wakes a push worker when its target may have come back.
+/// Wakes a waiting sender when its peer may have come back.
 struct PeerReachable {
     session: Arc<SessionInner>,
     owner: AgentId,
@@ -1275,16 +1435,195 @@ impl PeerReachable {
     }
 }
 
+struct PendingReceipt {
+    peer: AgentId,
+    task_id: String,
+    position: (u64, u64),
+    tx: oneshot::Sender<SignedPushReceipt>,
+}
+
+struct ReceiptWait<'a> {
+    pending: &'a DashMap<String, PendingReceipt>,
+    corr_id: String,
+    rx: oneshot::Receiver<SignedPushReceipt>,
+}
+
+impl<'a> ReceiptWait<'a> {
+    fn register(
+        session: &'a SessionInner,
+        corr_id: &str,
+        peer: AgentId,
+        notification: &PushNotification<'_>,
+    ) -> Self {
+        let (tx, rx) = oneshot::channel();
+        session.pending_receipts.insert(
+            corr_id.to_string(),
+            PendingReceipt {
+                peer,
+                task_id: notification.task_id.to_string(),
+                position: (notification.epoch, notification.seq),
+                tx,
+            },
+        );
+        Self {
+            pending: &session.pending_receipts,
+            corr_id: corr_id.to_string(),
+            rx,
+        }
+    }
+}
+
+impl Drop for ReceiptWait<'_> {
+    fn drop(&mut self) {
+        self.pending.remove(&self.corr_id);
+    }
+}
+
+struct ActiveServerStream {
+    stream_token: u64,
+    cancel: CancellationToken,
+}
+
 struct ActiveStreamGuard {
-    inner: Arc<SessionInner>,
+    session: Arc<SessionInner>,
     key: (AgentId, String),
-    subscriber_gone: CancellationToken,
+    stream_token: u64,
+    cancel: CancellationToken,
 }
 
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
-        self.inner.active_server_streams.remove(&self.key);
-        self.subscriber_gone.cancel();
+        // After a cancel, the peer may already have opened a new stream with this key.
+        self.session
+            .active_server_streams
+            .remove_if(&self.key, |_, stream| {
+                stream.stream_token == self.stream_token
+            });
+        self.cancel.cancel();
+    }
+}
+
+enum FrameFailure {
+    Cancelled,
+    Unreachable,
+    Permanent(BindingError),
+}
+
+/// Sends one task's events to one subscriber.
+struct StreamFeeder {
+    guard: ActiveStreamGuard,
+    task_id: String,
+    jsonrpc_id: Value,
+}
+
+impl StreamFeeder {
+    /// Send one frame, retrying while the subscriber is unreachable.
+    ///
+    /// The subscriber has no other sign that a frame is missing. It drops a
+    /// repeated `seq`, so a retry after a lost ACK is harmless.
+    async fn send(
+        &self,
+        envelope: Result<BindingEnvelope, BindingError>,
+    ) -> Result<(), FrameFailure> {
+        let session = &self.guard.session;
+        let (peer, corr_id) = &self.guard.key;
+        let bytes = envelope
+            .and_then(|envelope| encode_envelope(&envelope))
+            .map_err(FrameFailure::Permanent)?;
+        let mut failures: u32 = 0;
+        let mut deadline = None;
+        loop {
+            // Subscribed before the attempt so a reconnect during it is not missed.
+            let reachable = PeerReachable::subscribe(session, *peer);
+            let sent = tokio::select! {
+                biased;
+                () = self.guard.cancel.cancelled() => return Err(FrameFailure::Cancelled),
+                sent = session.send_frame(peer, bytes.clone()) => sent,
+            };
+            let Err(err) = sent else {
+                return Ok(());
+            };
+            if dm_error_is_permanent(&err) {
+                return Err(FrameFailure::Permanent(BindingError::Send(err)));
+            }
+            failures = failures.saturating_add(1);
+            let deadline = *deadline
+                .get_or_insert_with(|| Instant::now() + session.config.push_policy.retry_deadline);
+            if Instant::now() >= deadline {
+                warn!(%corr_id, task_id = %self.task_id, %err, "A2A subscriber stayed unreachable; ending its stream");
+                return Err(FrameFailure::Unreachable);
+            }
+            debug!(%corr_id, task_id = %self.task_id, failures, %err, "A2A stream frame failed; will retry");
+            tokio::select! {
+                () = self.guard.cancel.cancelled() => return Err(FrameFailure::Cancelled),
+                () = session.wait_before_retry(reachable, failures, deadline) => {}
+            }
+        }
+    }
+
+    /// Send one event. Returns `false` when the stream is over.
+    async fn send_event(&self, seq: u64, event: Value) -> bool {
+        let envelope = BindingEnvelope::new_stream_event(
+            self.guard.key.1.clone(),
+            Some(self.task_id.clone()),
+            seq,
+            &JsonRpcResponse::result(event, self.jsonrpc_id.clone()),
+        );
+        match self.send(envelope).await {
+            Ok(()) => true,
+            Err(FrameFailure::Permanent(err)) => {
+                warn!(corr_id = %self.guard.key.1, task_id = %self.task_id, seq, %err, "cannot send A2A stream event");
+                let error = JsonRpcError::internal(format!("event {seq} cannot be sent: {err}"));
+                self.send_end(seq, Some(error)).await;
+                false
+            }
+            Err(FrameFailure::Cancelled | FrameFailure::Unreachable) => false,
+        }
+    }
+
+    async fn send_end(&self, seq: u64, error: Option<JsonRpcError>) {
+        let response = match error {
+            Some(err) => JsonRpcResponse::error(err, self.jsonrpc_id.clone()),
+            None => JsonRpcResponse::result(json!({"end": true}), self.jsonrpc_id.clone()),
+        };
+        let envelope = BindingEnvelope::new_stream_end(
+            self.guard.key.1.clone(),
+            Some(self.task_id.clone()),
+            seq,
+            &response,
+        );
+        if let Err(FrameFailure::Permanent(err)) = self.send(envelope).await {
+            warn!(corr_id = %self.guard.key.1, task_id = %self.task_id, %err, "failed to send A2A stream-end");
+        }
+    }
+
+    /// Send live events from `expected_next` on, until the stream ends.
+    async fn run(self, mut live: broadcast::Receiver<TaskSignal>, mut expected_next: u64) {
+        loop {
+            let signal = tokio::select! {
+                biased;
+                () = self.guard.cancel.cancelled() => return,
+                signal = live.recv() => signal,
+            };
+            match signal {
+                Ok(TaskSignal::Event(seq, _)) if seq < expected_next => {}
+                Ok(TaskSignal::Event(seq, event)) => {
+                    if !self.send_event(seq, event).await {
+                        return;
+                    }
+                    expected_next = seq.saturating_add(1);
+                }
+                Ok(TaskSignal::End(seq, error)) => return self.send_end(seq, error).await,
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    let error =
+                        JsonRpcError::internal(format!("stream lagged by {skipped} events"));
+                    return self.send_end(expected_next, Some(error)).await;
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    return self.send_end(expected_next, None).await;
+                }
+            }
+        }
     }
 }
 
@@ -1437,6 +1776,8 @@ impl BindingSession {
             stream_insert_lock: Mutex::new(()),
             handler_semaphore: Arc::new(Semaphore::new(cap)),
             busy_reply_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_BUSY_REPLIES)),
+            receipt_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_PUSH_RECEIPTS)),
+            pending_receipts: DashMap::new(),
             push_replay_guard: PushReplayGuard::new(),
             retained_pushes: RetainedPushes::new(),
             call_tokens: AtomicU64::new(1),
@@ -1447,6 +1788,8 @@ impl BindingSession {
             shutdown: CancellationToken::new(),
             local_events_tx,
             config,
+            #[cfg(test)]
+            failing_frames: std::sync::atomic::AtomicU32::new(0),
         });
         let rx = inner.agent.subscribe_direct();
         let loop_inner = Arc::clone(&inner);
@@ -2058,12 +2401,7 @@ async fn receive_loop(inner: Arc<SessionInner>, mut rx: crate::direct::DirectMes
             }
             KIND_STREAM_CANCEL => {
                 if msg.verified {
-                    if let Some((_, token)) = inner
-                        .active_server_streams
-                        .remove(&(msg.sender, envelope.corr_id))
-                    {
-                        token.cancel();
-                    }
+                    inner.cancel_server_stream(msg.sender, envelope.corr_id);
                 }
             }
             KIND_PUSH => {
@@ -2075,41 +2413,31 @@ async fn receive_loop(inner: Arc<SessionInner>, mut rx: crate::direct::DirectMes
                     warn!(corr_id = %envelope.corr_id, "dropping malformed A2A push payload");
                     continue;
                 };
-                let now = current_unix_secs();
-                if let Err(err) = verify_push_payload_fresh(
+                let admission = admit_push(
+                    &inner.push_replay_guard,
+                    &inner.retained_pushes,
+                    msg.sender,
                     &signed,
-                    Some(&msg.sender),
-                    now,
-                    DEFAULT_PUSH_MAX_CLOCK_SKEW_SECS,
-                ) {
-                    warn!(corr_id = %envelope.corr_id, %err, "dropping unverified or stale A2A push payload");
-                    continue;
+                    msg.payload.len(),
+                    |_| A2aLocalEvent::Push {
+                        peer: msg.sender,
+                        task_id: signed.task_id.clone(),
+                        epoch: signed.epoch,
+                        seq: signed.seq,
+                        event: signed.event.clone(),
+                        token: signed.token.clone(),
+                    },
+                    |event| {
+                        let _ = inner.local_events_tx.send(event);
+                    },
+                );
+                if let Ok(admission) = admission {
+                    inner.spawn_push_receipt(msg.sender, envelope.corr_id, signed, admission);
                 }
-                let hand_off = || {
-                    let event = inner.retained_pushes.retain(
-                        msg.sender,
-                        &signed,
-                        msg.payload.len(),
-                        |_| A2aLocalEvent::Push {
-                            peer: msg.sender,
-                            task_id: signed.task_id.clone(),
-                            epoch: signed.epoch,
-                            seq: signed.seq,
-                            event: signed.event.clone(),
-                            token: signed.token.clone(),
-                        },
-                    );
-                    let Some(event) = event else {
-                        return false;
-                    };
-                    let _ = inner.local_events_tx.send(event);
-                    true
-                };
-                if !inner
-                    .push_replay_guard
-                    .check_and_record(msg.sender, &signed, now, hand_off)
-                {
-                    warn!(corr_id = %envelope.corr_id, task_id = %signed.task_id, seq = signed.seq, "dropping replayed or refused A2A push payload");
+            }
+            KIND_PUSH_RECEIPT => {
+                if msg.verified {
+                    inner.accept_push_receipt(msg.sender, envelope);
                 }
             }
             other => {
@@ -2169,59 +2497,23 @@ impl SessionInner {
         }
     }
 
-    async fn send_stream_event(
-        &self,
-        peer: &AgentId,
-        corr_id: &str,
-        task_id: &str,
-        seq: u64,
-        jsonrpc_id: &Value,
-        event: Value,
-    ) -> Result<(), BindingError> {
-        let resp = JsonRpcResponse::result(event, jsonrpc_id.clone());
-        let env = BindingEnvelope::new_stream_event(
-            corr_id.to_string(),
-            Some(task_id.to_string()),
-            seq,
-            &resp,
-        )?;
-        let bytes = encode_envelope(&env)?;
+    async fn send_frame(&self, peer: &AgentId, bytes: Vec<u8>) -> Result<(), DmError> {
+        #[cfg(test)]
+        if self
+            .failing_frames
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Err(DmError::PeerDisconnected {
+                reason: "injected".to_string(),
+            });
+        }
         self.agent
             .send_direct_with_config(peer, bytes, self.config.send_config.clone())
-            .await?;
-        Ok(())
-    }
-
-    async fn send_stream_end(
-        &self,
-        peer: &AgentId,
-        corr_id: &str,
-        task_id: &str,
-        seq: u64,
-        jsonrpc_id: &Value,
-        error: Option<JsonRpcError>,
-    ) {
-        let resp = match error {
-            Some(err) => JsonRpcResponse::error(err, jsonrpc_id.clone()),
-            None => JsonRpcResponse::result(json!({"end": true}), jsonrpc_id.clone()),
-        };
-        let result = BindingEnvelope::new_stream_end(
-            corr_id.to_string(),
-            Some(task_id.to_string()),
-            seq,
-            &resp,
-        )
-        .and_then(|env| encode_envelope(&env));
-        let Ok(bytes) = result else {
-            return;
-        };
-        if let Err(err) = self
-            .agent
-            .send_direct_with_config(peer, bytes, self.config.send_config.clone())
             .await
-        {
-            warn!(%err, corr_id, task_id, "failed to send A2A stream-end");
-        }
+            .map(|_receipt| ())
     }
 
     async fn handle_request(
@@ -2324,16 +2616,11 @@ impl SessionInner {
             return;
         }
 
-        let Some(cancel) = self.try_reserve_stream(peer, corr_id.clone()) else {
+        let Some(guard) = self.try_reserve_stream(peer, corr_id.clone()) else {
             let resp =
                 JsonRpcResponse::error(JsonRpcError::internal("stream limit reached"), request.id);
             self.send_response(&peer, corr_id, &resp).await;
             return;
-        };
-        let guard = ActiveStreamGuard {
-            inner: Arc::clone(&self),
-            key: (peer, corr_id.clone()),
-            subscriber_gone: cancel.clone(),
         };
 
         let task_id = format!("task-{}", Uuid::new_v4());
@@ -2365,10 +2652,10 @@ impl SessionInner {
         let sink = TaskEventSink::new(Arc::clone(&self), Arc::clone(&task_state));
         let ctx = StreamRequestContext {
             peer,
-            corr_id: corr_id.clone(),
+            corr_id,
             task_id: task_id.clone(),
             params: request.params,
-            subscriber_gone: cancel.clone(),
+            subscriber_gone: guard.cancel.clone(),
         };
         if !self.spawn_session_task(async move {
             handler(ctx, sink).await;
@@ -2376,13 +2663,12 @@ impl SessionInner {
             return;
         }
 
-        let feeder_inner = Arc::clone(&self);
-        self.spawn_session_task(async move {
-            let _guard = guard;
-            feeder_inner
-                .run_stream_feeder(peer, corr_id, task_id, request.id, sig_rx, 0, cancel)
-                .await;
-        });
+        let feeder = StreamFeeder {
+            guard,
+            task_id,
+            jsonrpc_id: request.id,
+        };
+        self.spawn_session_task(feeder.run(sig_rx, 0));
     }
 
     async fn handle_resubscribe(
@@ -2436,8 +2722,6 @@ impl SessionInner {
             return;
         }
 
-        // Subscribe before snapshotting buffered events so no live event falls in between.
-        let sig_rx = task_state.notify.subscribe();
         let start_seq = after_seq.map_or(0, |s| s.saturating_add(1));
         let snapshot = match task_state.inner.lock() {
             Ok(data) => {
@@ -2461,6 +2745,13 @@ impl SessionInner {
                     });
                 if let Some(err) = evicted_err {
                     Err(err)
+                } else if start_seq > data.next_seq {
+                    let mut err = JsonRpcError::invalid_params(format!(
+                        "afterSeq is ahead of this task; the next sequence is {}",
+                        data.next_seq
+                    ));
+                    err.data = Some(json!({ "nextSeq": data.next_seq }));
+                    Err(err)
                 } else {
                     let replay: Vec<(u64, Value)> = data
                         .events
@@ -2468,17 +2759,19 @@ impl SessionInner {
                         .filter(|(seq, _)| *seq >= start_seq)
                         .cloned()
                         .collect();
-                    Ok((
-                        replay,
-                        data.terminal,
-                        data.terminal_error.clone(),
-                        data.next_seq,
-                    ))
+                    let ended = data.terminal
+                        || replay
+                            .last()
+                            .is_some_and(|(_, event)| event_ends_stream(event));
+                    let end = ended.then(|| (data.next_seq, data.terminal_error.clone()));
+                    // Subscribed under the lock that `emit` holds, so the replay and
+                    // the live events neither overlap nor leave a gap.
+                    Ok((replay, end, task_state.notify.subscribe()))
                 }
             }
             Err(_) => Err(JsonRpcError::internal("task state poisoned")),
         };
-        let (replay, terminal, terminal_error, next_seq) = match snapshot {
+        let (replay, end, live) = match snapshot {
             Ok(snap) => snap,
             Err(err) => {
                 let resp = JsonRpcResponse::error(err, request.id);
@@ -2487,114 +2780,30 @@ impl SessionInner {
             }
         };
 
-        let Some(cancel) = self.try_reserve_stream(peer, corr_id.clone()) else {
+        let Some(guard) = self.try_reserve_stream(peer, corr_id.clone()) else {
             let resp =
                 JsonRpcResponse::error(JsonRpcError::internal("stream limit reached"), request.id);
             self.send_response(&peer, corr_id, &resp).await;
             return;
         };
-        let guard = ActiveStreamGuard {
-            inner: Arc::clone(&self),
-            key: (peer, corr_id.clone()),
-            subscriber_gone: cancel.clone(),
+        let feeder = StreamFeeder {
+            guard,
+            task_id,
+            jsonrpc_id: request.id,
         };
-        let feeder_inner = Arc::clone(&self);
         self.spawn_session_task(async move {
-            let _guard = guard;
             let mut expected_next = start_seq;
-            for (seq, ev) in replay {
-                if cancel.is_cancelled() {
-                    return;
-                }
-                if feeder_inner
-                    .send_stream_event(&peer, &corr_id, &task_id, seq, &request.id, ev)
-                    .await
-                    .is_err()
-                {
+            for (seq, event) in replay {
+                if !feeder.send_event(seq, event).await {
                     return;
                 }
                 expected_next = seq.saturating_add(1);
             }
-
-            if terminal {
-                feeder_inner
-                    .send_stream_end(
-                        &peer,
-                        &corr_id,
-                        &task_id,
-                        next_seq,
-                        &request.id,
-                        terminal_error,
-                    )
-                    .await;
-                return;
+            match end {
+                Some((seq, error)) => feeder.send_end(seq, error).await,
+                None => feeder.run(live, expected_next).await,
             }
-
-            feeder_inner
-                .run_stream_feeder(
-                    peer,
-                    corr_id,
-                    task_id,
-                    request.id,
-                    sig_rx,
-                    expected_next,
-                    cancel,
-                )
-                .await;
         });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn run_stream_feeder(
-        &self,
-        peer: AgentId,
-        corr_id: String,
-        task_id: String,
-        jsonrpc_id: Value,
-        mut sig_rx: broadcast::Receiver<TaskSignal>,
-        mut expected_next: u64,
-        cancel: CancellationToken,
-    ) {
-        loop {
-            let signal = tokio::select! {
-                biased;
-                () = cancel.cancelled() => {
-                    break;
-                }
-                res = sig_rx.recv() => match res {
-                    Ok(sig) => sig,
-                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        let err = JsonRpcError::internal(format!("stream lagged by {skipped} events"));
-                        self.send_stream_end(&peer, &corr_id, &task_id, expected_next, &jsonrpc_id, Some(err)).await;
-                        break;
-                    }
-                    Err(broadcast::error::RecvError::Closed) => {
-                        self.send_stream_end(&peer, &corr_id, &task_id, expected_next, &jsonrpc_id, None).await;
-                        break;
-                    }
-                }
-            };
-            match signal {
-                TaskSignal::Event(seq, event) => {
-                    if seq < expected_next {
-                        continue;
-                    }
-                    if self
-                        .send_stream_event(&peer, &corr_id, &task_id, seq, &jsonrpc_id, event)
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                    expected_next = seq.saturating_add(1);
-                }
-                TaskSignal::End(end_seq, error) => {
-                    self.send_stream_end(&peer, &corr_id, &task_id, end_seq, &jsonrpc_id, error)
-                        .await;
-                    break;
-                }
-            }
-        }
     }
 
     fn resolve_owned_task(
@@ -3063,6 +3272,7 @@ fn admit_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::a2a::push::current_unix_secs;
     use serde_json::json;
 
     fn sample_request() -> JsonRpcRequest {
@@ -3885,6 +4095,12 @@ mod tests {
         assert!(event_is_terminal(&json!({"status": {"state": "canceled"}})));
         assert!(event_is_terminal(&json!({"status": {"state": "rejected"}})));
         assert!(event_is_terminal(&json!({"final": true})));
+        for state in ["input-required", "auth-required"] {
+            let event = json!({"final": true, "status": {"state": state}});
+            assert!(!event_is_terminal(&event));
+            assert!(event_ends_stream(&event));
+            assert!(!event_ends_stream(&json!({"status": {"state": state}})));
+        }
     }
 
     async fn offline_agent(dir: &tempfile::TempDir) -> Arc<Agent> {
@@ -4062,7 +4278,12 @@ mod tests {
                 .expect("push delivered")
                 .expect("webhook open");
             if status == 200 {
-                assert!(guard.check_and_record(AgentId([9; 32]), &push, push.timestamp, || true));
+                assert_eq!(
+                    guard.check_and_record(AgentId([9; 32]), &push, push.timestamp, || {
+                        PushAdmission::Accepted
+                    }),
+                    PushAdmission::Accepted
+                );
                 accepted.push(push.seq);
             }
         }
@@ -4100,10 +4321,290 @@ mod tests {
                 .inner
                 .try_reserve_stream(AgentId([peer; 32]), "same".to_string())
         };
-        assert!(reserve(1).is_some());
-        assert!(reserve(2).is_some());
+        let first = reserve(1);
+        let second = reserve(2);
+        assert!(first.is_some() && second.is_some());
         assert!(reserve(1).is_none());
         assert_eq!(session.active_server_streams_len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_stream_does_not_remove_its_successor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = BindingConfig {
+            max_streams_per_peer: 1,
+            ..BindingConfig::default()
+        };
+        let session = BindingSession::start(offline_agent(&dir).await, config);
+        let peer = AgentId([1; 32]);
+        let reserve = |corr_id: &str| session.inner.try_reserve_stream(peer, corr_id.to_string());
+
+        let old = reserve("same").expect("first stream");
+        session.inner.cancel_server_stream(peer, "same".to_string());
+        assert!(old.cancel.is_cancelled());
+        let new = reserve("same").expect("reopened stream");
+        drop(old);
+
+        assert_eq!(session.active_server_streams_len(), 1);
+        assert!(reserve("other").is_none(), "the new stream still counts");
+        assert!(!new.cancel.is_cancelled());
+        session.inner.cancel_server_stream(peer, "same".to_string());
+        assert!(new.cancel.is_cancelled(), "the new stream can be cancelled");
+        assert_eq!(session.active_server_streams_len(), 0);
+    }
+
+    async fn next_event(stream: &mut A2aEventStream) -> Option<Result<StreamEvent, BindingError>> {
+        tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("stream makes progress")
+    }
+
+    #[tokio::test]
+    async fn stream_frames_and_stream_end_survive_failed_sends() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent = offline_agent(&dir).await;
+        let session = BindingSession::start(Arc::clone(&agent), fast_retry_config());
+        session.register_stream_handler("message/stream", |ctx, sink| async move {
+            for step in 0..3 {
+                let _ = sink.emit(json!({ "step": step })).await;
+            }
+            ctx.subscriber_gone().await;
+        });
+
+        session.inner.failing_frames.store(3, Ordering::SeqCst);
+        let mut stream = session
+            .stream_call(&agent.agent_id(), "message/stream", None)
+            .await
+            .expect("open");
+        for step in 0..3 {
+            let event = next_event(&mut stream).await.expect("open").expect("event");
+            assert_eq!((event.seq, &event.data["step"]), (step, &json!(step)));
+        }
+        assert_eq!(session.inner.failing_frames.load(Ordering::SeqCst), 0);
+
+        let task_id = stream.task_id().expect("task id").to_string();
+        let task = Arc::clone(session.inner.tasks.get(&task_id).expect("task").value());
+        session.inner.failing_frames.store(2, Ordering::SeqCst);
+        SinkShared {
+            session: Arc::clone(&session.inner),
+            task,
+        }
+        .terminate(None);
+        assert!(next_event(&mut stream).await.is_none());
+        assert!(stream.received_stream_end);
+        assert_eq!(session.inner.failing_frames.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn feeder_gives_up_on_an_unreachable_subscriber_at_the_deadline() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = fast_retry_config();
+        config.push_policy.retry_deadline = Duration::from_millis(200);
+        let session = BindingSession::start(offline_agent(&dir).await, config);
+        let gone = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&gone);
+        session.register_stream_handler("message/stream", move |ctx, sink| {
+            let counter = Arc::clone(&counter);
+            async move {
+                let _ = sink.emit(json!({})).await;
+                ctx.subscriber_gone().await;
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        session
+            .inner
+            .failing_frames
+            .store(u32::MAX, Ordering::SeqCst);
+        let request = JsonRpcRequest::new("message/stream", None, json!("c"));
+        let envelope =
+            BindingEnvelope::new_stream_request("c".to_string(), None, &request).expect("envelope");
+        Arc::clone(&session.inner)
+            .handle_request(AgentId([1; 32]), true, envelope)
+            .await;
+        assert_eq!(session.active_server_streams_len(), 1);
+        wait_until("stream released", || {
+            gone.load(Ordering::SeqCst) == 1 && session.active_server_streams_len() == 0
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_event_too_large_to_send_ends_the_stream_with_an_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent = offline_agent(&dir).await;
+        let session = BindingSession::start(Arc::clone(&agent), fast_retry_config());
+        session.register_stream_handler("message/stream", |ctx, sink| async move {
+            let _ = sink.emit(json!({})).await;
+            let blob = "x".repeat(crate::direct::MAX_DIRECT_PAYLOAD_SIZE);
+            let _ = sink.emit(json!({ "blob": blob })).await;
+            ctx.subscriber_gone().await;
+        });
+        let mut stream = session
+            .stream_call(&agent.agent_id(), "message/stream", None)
+            .await
+            .expect("open");
+        assert!(matches!(next_event(&mut stream).await, Some(Ok(_))));
+        assert!(matches!(
+            next_event(&mut stream).await,
+            Some(Err(BindingError::Remote {
+                code: JSONRPC_INTERNAL_ERROR,
+                ..
+            }))
+        ));
+    }
+
+    #[tokio::test]
+    async fn final_on_input_required_ends_the_stream_but_not_the_task() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent = offline_agent(&dir).await;
+        let me = agent.agent_id();
+        let session = BindingSession::start(Arc::clone(&agent), BindingConfig::default());
+        let sink = session.create_task_stream("t", me).expect("task");
+        sink.emit(json!({"status": {"state": "working"}}))
+            .await
+            .expect("emit");
+        let mut live = session.resubscribe(&me, "t", None).await.expect("open");
+        assert!(matches!(next_event(&mut live).await, Some(Ok(_))));
+
+        let question = json!({"final": true, "status": {"state": "input-required"}});
+        sink.emit(question.clone()).await.expect("emit question");
+        let asked = next_event(&mut live).await.expect("open").expect("event");
+        assert_eq!((asked.seq, &asked.data), (1, &question));
+        assert!(next_event(&mut live).await.is_none());
+
+        let mut replayed = session.resubscribe(&me, "t", Some(0)).await.expect("open");
+        let again = next_event(&mut replayed)
+            .await
+            .expect("open")
+            .expect("event");
+        assert_eq!(again, asked);
+        assert!(next_event(&mut replayed).await.is_none());
+
+        let (resumed, emitted) = tokio::join!(session.resubscribe(&me, "t", Some(1)), async {
+            wait_until("resubscribed", || session.active_server_streams_len() == 1).await;
+            sink.emit(completed()).await
+        });
+        assert_eq!(emitted.expect("the task is still open"), 2);
+        let mut resumed = resumed.expect("open");
+        let done = next_event(&mut resumed)
+            .await
+            .expect("open")
+            .expect("event");
+        assert_eq!((done.seq, done.data), (2, completed()));
+        assert!(next_event(&mut resumed).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn resubscribe_ahead_of_the_task_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent = offline_agent(&dir).await;
+        let me = agent.agent_id();
+        let session = BindingSession::start(Arc::clone(&agent), BindingConfig::default());
+        let sink = session.create_task_stream("t", me).expect("task");
+        for after_seq in [0, 1, u64::MAX] {
+            let refused = session.resubscribe(&me, "t", Some(after_seq)).await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(BindingError::Remote {
+                        code: JSONRPC_INVALID_PARAMS,
+                        ..
+                    })
+                ),
+                "afterSeq {after_seq}"
+            );
+        }
+        sink.emit(completed()).await.expect("emit");
+        let mut stream = session.resubscribe(&me, "t", Some(0)).await.expect("open");
+        assert!(next_event(&mut stream).await.is_none());
+        assert!(session.resubscribe(&me, "t", Some(1)).await.is_err());
+    }
+
+    /// The owner has seen a higher epoch for this task, as after a server
+    /// restart that moved its clock back.
+    #[tokio::test]
+    async fn push_refused_by_the_owner_is_delivered_once_it_can_be_accepted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent = offline_agent(&dir).await;
+        let me = agent.agent_id();
+        let session = BindingSession::start(Arc::clone(&agent), fast_retry_config());
+        let mut events = session.subscribe_events();
+        let seen_at =
+            current_unix_secs() - 2 * crate::a2a::push::DEFAULT_PUSH_MAX_CLOCK_SKEW_SECS + 2;
+        let previous = crate::a2a::push::sign_push_payload(
+            agent.identity().agent_keypair(),
+            &PushNotification {
+                task_id: "t",
+                epoch: u64::MAX,
+                seq: 0,
+                event: &json!({}),
+            },
+            None,
+            seen_at,
+        )
+        .expect("sign");
+        let recorded =
+            session
+                .inner
+                .push_replay_guard
+                .check_and_record(me, &previous, seen_at, || PushAdmission::Accepted);
+        assert_eq!(recorded, PushAdmission::Accepted);
+
+        let sink = session.create_task_stream("t", me).expect("task");
+        set_push_target(&session, "t", me, agent_url(me));
+        sink.emit(completed()).await.expect("emit");
+
+        let event = tokio::time::timeout(Duration::from_secs(20), events.recv())
+            .await
+            .expect("push delivered after the refusal")
+            .expect("event");
+        assert!(matches!(event, A2aLocalEvent::Push { seq: 0, .. }));
+        assert!(
+            current_unix_secs() > seen_at + 2 * crate::a2a::push::DEFAULT_PUSH_MAX_CLOCK_SKEW_SECS,
+            "accepted before the replay window passed"
+        );
+        wait_until("accepted push leaves the queue", || {
+            session.tasks_len() == 0
+        })
+        .await;
+        assert!(session.inner.pending_receipts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn receipts_settle_only_the_push_they_answer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent = offline_agent(&dir).await;
+        let me = agent.agent_id();
+        let session = BindingSession::start(Arc::clone(&agent), fast_retry_config());
+        let keypair = agent.identity().agent_keypair();
+        let event = json!({});
+        let note = |seq| PushNotification {
+            task_id: "t",
+            epoch: 1,
+            seq,
+            event: &event,
+        };
+        let receipt_for = |seq| {
+            let push =
+                crate::a2a::push::sign_push_payload(keypair, &note(seq), None, 0).expect("sign");
+            let receipt =
+                SignedPushReceipt::sign(keypair, "c".to_string(), &push, PushAdmission::Accepted)
+                    .expect("sign");
+            BindingEnvelope::new(KIND_PUSH_RECEIPT, "c".to_string(), &receipt).expect("envelope")
+        };
+        let mut wait = ReceiptWait::register(&session.inner, "c", me, &note(1));
+
+        session
+            .inner
+            .accept_push_receipt(AgentId([9; 32]), receipt_for(1));
+        session.inner.accept_push_receipt(me, receipt_for(2));
+        let mut forged = receipt_for(1);
+        forged.jsonrpc["accepted"] = json!(false);
+        session.inner.accept_push_receipt(me, forged);
+        assert!(wait.rx.try_recv().is_err());
+
+        session.inner.accept_push_receipt(me, receipt_for(1));
+        assert!(wait.rx.try_recv().expect("receipt").accepted);
     }
 
     #[tokio::test]

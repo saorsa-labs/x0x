@@ -330,6 +330,7 @@ fn classify_dm_detailed(payload: &[u8]) -> (DmContentClassification, DmPayloadCl
                     | crate::a2a::binding::KIND_STREAM_END
                     | crate::a2a::binding::KIND_STREAM_CANCEL
                     | crate::a2a::binding::KIND_PUSH
+                    | crate::a2a::binding::KIND_PUSH_RECEIPT
             ) {
                 return (
                     DmContentClassification::protocol("protocol/a2a"),
@@ -896,6 +897,7 @@ mod tests {
             br#"{"x0xBinding":"a2a/1","corrId":"c1","kind":"stream-end","seq":1,"taskId":"t1","jsonrpc":{"jsonrpc":"2.0","result":{"end":true},"id":"c1"}}"#.as_slice(),
             br#"{"x0xBinding":"a2a/1","corrId":"c1","kind":"stream-cancel","taskId":"t1","jsonrpc":{}}"#.as_slice(),
             br#"{"x0xBinding":"a2a/1","corrId":"p1","kind":"push","seq":1,"taskId":"t1","jsonrpc":{}}"#.as_slice(),
+            br#"{"x0xBinding":"a2a/1","corrId":"p1","kind":"push-receipt","jsonrpc":{}}"#.as_slice(),
         ] {
             assert_eq!(
                 classify_dm_content(payload),

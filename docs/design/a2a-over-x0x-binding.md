@@ -106,7 +106,8 @@ events. Over x0x (same `x0xBinding: "a2a/1"` version, no new capability bit):
   task to the authenticated originating `AgentId`. `tasks/resubscribe` refuses
   any peer other than the task owner with JSON-RPC `-32005`, and returns a
   clear `-32602` error (`data.evicted = true`) when `afterSeq` predates the
-  retained replay buffer.
+  retained replay buffer. An `afterSeq` at or above the next sequence is also
+  refused with `-32602` (`data.nextSeq` gives that sequence).
 - Server runs stream feeders outside the unary handler semaphore under separate
   per-peer/total stream caps, retains tasks under per-owner/total caps, and
   evicts terminal tasks after `task_retention_after_terminal`. At a cap, the
@@ -119,6 +120,16 @@ events. Over x0x (same `x0xBinding: "a2a/1"` version, no new capability bit):
 - Server emits ordered `RawQuicAcked`-preferred DMs with
   `{ "x0xBinding": "a2a/1", "corrId": "...", "kind": "stream", "seq": N, "taskId": "...", "jsonrpc": { "jsonrpc": "2.0", "result": <event>, "id": "..." } }`,
   terminated by `kind: "stream-end"` at `seq: next_seq`.
+- An event with `"final": true` and state `input-required` or `auth-required`
+  ends the open streams, not the task. The client resubscribes with the `seq` of
+  that event to get the events that follow its answer.
+- When a frame or a `stream-end` fails to send, the server keeps it and tries
+  again: when the peer reconnects or sends any binding message, or after a
+  backoff of 1 s to 300 s. The client drops a repeated `seq`. The server stops
+  after `PushPolicy::retry_deadline` (24 h) without a successful send. The stream
+  counts against the stream caps until then. If the subscriber falls behind the
+  live event buffer in that time, or an event cannot be sent at all (for example
+  above the DM cap), it gets a `stream-end` with an error and can resubscribe.
 - `stream_idle_timeout` defaults to `None` so long-running push/wake streams do
   not degrade into resubscribe polling. Dropping or timing out a client stream
   sends a best-effort `kind: "stream-cancel"` DM unless `stream-end` was
@@ -173,7 +184,9 @@ sender's ML-DSA-65 public key and `AgentId` binding. Receivers also enforce a
 freshness clock-skew window (`DEFAULT_PUSH_MAX_CLOCK_SKEW_SECS`, 300 s) and a
 replay guard (`PushReplayGuard`): `(epoch, seq)` must increase per
 `(sender, task_id)`. `epoch` identifies one incarnation of the task stream, so a
-server may reuse a task id. Guard entries expire after twice the skew window.
+server may reuse a task id. A guard entry expires when twice the skew window has
+passed since the newest push seen for that task, and an expired entry refuses
+nothing.
 The guard holds 512 tasks per sender and 8,192 in total:
 
 - An unexpired entry is evicted only by a new task from the same sender, when
@@ -181,7 +194,7 @@ The guard holds 512 tasks per sender and 8,192 in total:
   then be replayed until its timestamp leaves the skew window. No sender can
   evict another sender's unexpired entry.
 - When the guard is full, a push from a sender with no entries is refused, with
-  a warning, until entries expire (at most 15 minutes after the last push that
+  a warning and a `guard-full` receipt, until entries expire (at most 15 minutes after the last push that
   filled it). 16 trusted senders at their cap can cause this.
 
 The signed JSON is serialised again by the receiver, so both ends must parse and
@@ -189,7 +202,33 @@ print numbers the same way. x0x enables `float_roundtrip` in `serde_json` for
 this. A webhook that verifies `X-X0x-Signature` in another language must keep
 the number text of the body and sort object keys.
 
-Local hand-off: the sender stops retrying at the transport ACK, so a receiver
+Receipts: the transport ACK shows only that a push arrived. The receiver (`x0xd`
+or an embedded session) answers each DM push whose signature is valid with a
+`kind: "push-receipt"` envelope on the same `corrId`. It carries a
+`SignedPushReceipt`, signed with ML-DSA-65 under domain
+`x0x-a2a-push-receipt-v1\0`: `taskId`, `epoch`, `seq`, `accepted`, `reason`,
+`retryable` and `retryAfterSecs`. A duplicate counts as accepted. Each refusal is
+logged by both sides.
+
+| `reason` | Cause | What the sender does |
+|---|---|---|
+| `stale-timestamp` | The clocks differ by more than 300 s, or delivery was slow | Signs again and retries with backoff |
+| `lower-epoch` | The server's clock went back across a restart and it reused a task id | Retries after `retryAfterSecs`, when the guard entry has expired (at most 15 minutes) |
+| `guard-full` | The replay guard has no room for a new sender | Retries with backoff |
+| `unavailable` | Internal receiver error | Retries with backoff |
+
+- **Clock skew.** While two clocks differ by more than 300 s, no push between
+  the agents is accepted. Both sides log a warning. Delivery starts at a retry
+  after the clocks are corrected, if that is within `retry_deadline`.
+- A receiver that does not trust the sender, or that drops a push as malformed or
+  wrongly signed, sends no receipt.
+- A sender waits `PushPolicy::receipt_timeout` (10 s) for the receipt. If none
+  comes, it logs a warning and counts the transport ACK as delivery. A refusal
+  whose receipt is lost is therefore not retried.
+- v0.65/v0.66 peers skip the new kind, and never get one because they send no
+  pushes.
+
+Local hand-off: the sender stops retrying once a push is accepted, so a receiver
 keeps the last verified push of each `(sender, task_id)` in memory (512 tasks,
 32 MiB; when full, the sender that uses the most loses its oldest). A push enters
 the replay guard only after it is kept.
@@ -211,12 +250,13 @@ it (and the sender) on every push before it acts on the event.
 Delivery contract:
 
 - One worker per task sends its notifications in order, one at a time. An `x0x`
-  push counts as delivered only on the recipient's receive ACK, a webhook push
-  only on HTTP 2xx.
+  push counts as delivered only on the recipient's receive ACK and accepting
+  receipt (see above), a webhook push only on HTTP 2xx.
 - A failed attempt is retried with exponential backoff (1 s to 300 s) and signed
   again, so a client that was offline longer than the freshness window still
   accepts it. A new connection from the owner, or any binding message from it,
-  wakes the worker at once. The client never polls. HTTP 3xx (redirects are not
+  wakes the worker at once, except after a refusal receipt: the owner is then
+  reachable, and only the wait it asked for or the backoff applies. The client never polls. HTTP 3xx (redirects are not
   followed), HTTP 4xx (except 408, 425 and 429) and a recipient rejection are
   permanent and are not retried.
 - Limits (`PushPolicy`): a notification is dropped with a warning after
