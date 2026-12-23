@@ -90,7 +90,7 @@ If you need an in-process library surface, the current documented library entry 
 
 ```toml
 [dependencies]
-x0x = { git = "https://github.com/saorsa-labs/x0x", tag = "v0.65.0" }
+x0x = { git = "https://github.com/saorsa-labs/x0x", tag = "v0.67.0" }
 ```
 
 ```rust

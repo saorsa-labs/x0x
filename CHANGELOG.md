@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.67.0] - 2026-12-23
+
 ### Added
 
 - **macOS desktop notifications for direct requests and completed file transfers:** `x0xd` now shows macOS desktop notifications for newly inserted pending direct message requests (`<sender> wants to connect: '<safe preview>'`, or `<sender> wants to connect` when no safe preview can be formed) and completed file transfers (`<sender> sent you <filename> (<size>)` on inbound save and `<peer> received <filename>` on outbound completion, sanitizing filenames and firing at most once per transfer). Both reuse the `X0X_WAKE_NOTIFICATIONS` / `[notify] wake_notifications` / macOS GUI-session gate. Local-only; no wire, grant, or API changes.
