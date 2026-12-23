@@ -151,6 +151,8 @@ Runs a command on ANOTHER agent's machine. Disabled by default and fully gated o
 
 ```bash
 x0x exec <agent_id> -- echo hi           # POST /exec/run {"agent_id","argv":[...],"stdin_b64"?,"timeout_ms"?}
+x0x exec <agent_id> --async -- echo hi   # 202 + request_id; wait for `exec.completed` on /events
+x0x exec result <request_id>             # GET /exec/run/<request_id>
 x0x exec sessions                        # GET /exec/sessions — local pending + remote active sessions
 x0x exec cancel <request_id>             # POST /exec/cancel
 ```

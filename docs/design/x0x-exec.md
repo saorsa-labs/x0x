@@ -402,7 +402,8 @@ Agent identifier accepts: full hex `agent_id`, contact short-name (existing cont
 
 | Method | Path | CLI | Notes |
 |---|---|---|---|
-| POST | `/exec/run` | `x0x exec` | Body: `{ agent_id, argv, stdin_b64?, timeout_ms?, cwd? }`. Current implementation blocks and returns the aggregated result `{ code, signal, stdout_b64, stderr_b64, duration_ms, denial_reason, ... }`; SSE streaming can be added later without changing the wire frames. |
+| POST | `/exec/run` | `x0x exec` | Body: `{ agent_id, argv, stdin_b64?, timeout_ms?, cwd?, async? }`. Blocks and returns the aggregated result `{ code, signal, stdout_b64, stderr_b64, duration_ms, denial_reason, ... }`; SSE streaming can be added later without changing the wire frames. |
+| GET | `/exec/run/:request_id` | `x0x exec result` | State or result of a run started with `async: true`. |
 | POST | `/exec/cancel` | `x0x exec --cancel` | Body: `{ request_id }`. |
 | GET | `/exec/sessions` | `x0x exec sessions` | List sessions originated by this local daemon. |
 | GET | `/diagnostics/exec` | `x0x diagnostics exec` | Server-side diagnostics. |

@@ -148,6 +148,10 @@ x0x exec <agent_id> --timeout 30 -- journalctl -u x0xd -n 100
 # Send stdin from a local file.
 x0x exec <agent_id> --stdin-file payload.bin -- some-tool --consume-stdin
 
+# Start a run and return its request_id at once; read the result later.
+x0x exec <agent_id> --async -- journalctl -u x0xd -n 100
+x0x exec result <request_id>
+
 # Cancel a local in-flight request (flag form, or the `cancel` subcommand).
 x0x exec <agent_id> --cancel <request_id>
 x0x exec cancel <request_id>
@@ -159,9 +163,9 @@ x0x exec sessions
 x0x diagnostics exec
 ```
 
-`sessions` and `cancel` are real `exec` subcommands (see `x0x exec --help`),
+`sessions`, `cancel` and `result` are real `exec` subcommands (see `x0x exec --help`),
 not positional sentinels. They never shadow a real target: agent IDs are
-64-char hex strings, so the bare words `sessions`/`cancel` can never be a valid
+64-char hex strings, so the bare words `sessions`/`cancel`/`result` can never be a valid
 `<agent_id>`.
 
 For binary output, use `--json` and decode `stdout_b64` / `stderr_b64`.
@@ -203,6 +207,12 @@ Response:
 ```
 
 Denials are returned as a normal terminal result with `denial_reason` set, for example `"argv_not_allowed"`.
+
+Set `"async": true` to get `202` with a `request_id` at once. The run continues when the client disconnects, and the daemon pushes `exec.completed` when it ends. Limits and event fields: [Async runs](api-reference.md#async-runs).
+
+### `GET /exec/run/:request_id`
+
+Reads the state or result of an async run. Needs the durable API token.
 
 ### `POST /exec/cancel`
 

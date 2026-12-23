@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Async exec runs:** `POST /exec/run` with `"async": true` (`x0x exec <agent_id> --async -- <argv>`) returns `202` with a `request_id`; the run continues when the client disconnects. `exec.completed` (ids, exit status and duration; never argv or output) is pushed on `/events`, `/ws` and `/ws/direct`, and `GET /exec/run/:request_id` (`x0x exec result`) reads the result. Durable API token only. Synchronous runs do not change.
+- **`x0x_client::EventStream`:** a typed push stream for Rust apps over `/events`, `/direct/events`, `/presence/events`, `/peers/events` and `/rider/events`. It reconnects with backoff and yields an explicit `Resync` item when events may be missing.
+
+### Changed
+
+- **The embedded GUI and the example apps use push, not polling:** the GUI's timed re-reads after a DM send are gone, and `x0x-drop`, `x0x-board`, `x0x-network` and `x0x-swarm` read state on connect, on a push event and on `resync`.
+
 ## [0.67.1] - 2026-12-23
 
 ### Fixed

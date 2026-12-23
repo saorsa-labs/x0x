@@ -286,7 +286,7 @@ On HTTP **200**, `ok: true` means the recipient daemon durably committed the DM;
 
 ### Join a group
 
-Create the group, mint an invite, then join on the other agent. Poll members until your `agent_id` is `active` before you post (else 403 members-only). On a TreeKEM (private) group, also wait until `GET /groups/<gid>/join-status` shows `keys_state` `ready`: `awaiting_keys` means you hold a seat but not the group keys yet, so stores and secure sends answer 409.
+Create the group, mint an invite, then join on the other agent. Do not poll: `x0x group join <invite> --wait` returns when you can post (earlier posts get 403 members-only). Over HTTP, open `/events` first and wait until `group.join_status` `membership_state` is `active`; on a TreeKEM (private) group also wait for `group.keys_ready`. Until then stores and secure sends answer 409.
 
 ```bash
 x0x group create my-group                        # POST /groups {"name":"my-group"}
