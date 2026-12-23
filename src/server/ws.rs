@@ -10454,6 +10454,7 @@ mod tests {
                 "system.revocation_status",
                 serde_json::json!({ "revocation_resync_required": true }),
             ),
+            frame("system.unknown", serde_json::json!({})),
             frame(
                 "group.discovered",
                 serde_json::json!({ "group_id": home_gid }),
@@ -10491,6 +10492,22 @@ mod tests {
             ),
             frame("direct.request.accepted", serde_json::json!({ "id": "r1" })),
             frame("call.state", serde_json::json!({ "call_id": "c1" })),
+            frame(
+                "system.health_verdict",
+                serde_json::json!({ "verdict": "degraded" }),
+            ),
+            frame(
+                "system.upgrade_state",
+                serde_json::json!({ "state": "degraded" }),
+            ),
+            frame(
+                "system.report_received",
+                serde_json::json!({ "report_id": "r1" }),
+            ),
+            frame(
+                "system.network_resume",
+                serde_json::json!({ "reason": "sleep_wake" }),
+            ),
         ];
         let sent: Vec<_> = withheld.iter().chain(&visible).cloned().collect();
 

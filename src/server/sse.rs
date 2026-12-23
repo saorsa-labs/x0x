@@ -231,8 +231,8 @@ pub(in crate::server) async fn filter_group_lifecycle_event_for_actor(
 }
 
 /// Session tokens get the types named here plus whatever the `/ws` passthrough
-/// rule allows. `system.*` is withheld on purpose, although `/ws` sends some of
-/// it to sessions.
+/// rule allows. `/ws` also sends sessions the four `system.*` types named here;
+/// any other `system.*` type is for the durable owner only.
 async fn events_broadcast_visible_to_actor(
     state: &AppState,
     event: &SseEvent,
@@ -243,6 +243,10 @@ async fn events_broadcast_visible_to_actor(
         | "call.incoming"
         | "call.state"
         | "gui.show"
+        | super::system_events::HEALTH_VERDICT_EVENT
+        | super::system_events::UPGRADE_STATE_EVENT
+        | super::system_events::NETWORK_RESUME_EVENT
+        | super::report::REPORT_RECEIVED_EVENT
         | super::harness_supervisor::HARNESS_UNREAD_MANUAL_WAKE_EVENT
         | super::harness_supervisor::FOREIGN_WAKE_BLOCKED_EVENT
         | super::harness_supervisor::FOREIGN_WAKE_UNBLOCKED_EVENT => true,
@@ -1963,7 +1967,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn events_sse_session_token_gets_messages_but_no_system_events() {
+    fn events_sse_session_token_gets_only_the_session_visible_system_events() {
         run_with_large_stack(async {
             let (state, _dir) = isolated_test_state().await;
             let mut session = axum::response::IntoResponse::into_response(
@@ -1980,13 +1984,21 @@ pub(super) mod tests {
             .into_data_stream();
             let mut durable = open_events(&state, EventsParams::default()).await;
 
-            let system_events = [
+            let session_visible = [
                 crate::server::system_events::HEALTH_VERDICT_EVENT,
                 crate::server::system_events::UPGRADE_STATE_EVENT,
                 crate::server::system_events::NETWORK_RESUME_EVENT,
                 crate::server::report::REPORT_RECEIVED_EVENT,
             ];
-            for event_type in system_events.into_iter().chain(["message"]) {
+            let durable_only = [
+                crate::server::push_bridges::SYSTEM_REVOCATION_STATUS_EVENT,
+                "system.unknown",
+            ];
+            for event_type in durable_only
+                .into_iter()
+                .chain(session_visible)
+                .chain(["message"])
+            {
                 let _ = state.broadcast_tx.send(SseEvent {
                     event_type: event_type.to_string(),
                     data: serde_json::json!({}),
@@ -1994,13 +2006,16 @@ pub(super) mod tests {
             }
 
             let session_text = read_sse_until(&mut session, "event: message").await;
-            assert!(!session_text.contains("system."), "{session_text}");
             let durable_text = read_sse_until(&mut durable, "event: message").await;
-            for event_type in system_events {
-                assert!(
-                    durable_text.contains(&format!("event: {event_type}")),
-                    "{durable_text}"
-                );
+            for event_type in session_visible {
+                let line = format!("event: {event_type}\n");
+                assert!(session_text.contains(&line), "{session_text}");
+                assert!(durable_text.contains(&line), "{durable_text}");
+            }
+            for event_type in durable_only {
+                let line = format!("event: {event_type}\n");
+                assert!(!session_text.contains(&line), "{session_text}");
+                assert!(durable_text.contains(&line), "{durable_text}");
             }
         });
     }
