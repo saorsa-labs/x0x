@@ -690,7 +690,10 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "harness events",
         description: "Scoped per-rider SSE event stream with live revocation termination (inbox:read)",
         category: "identity",
-        request: RequestSpec::Fields(&[RequestField::query("after_id", false)]),
+        request: RequestSpec::Fields(&[
+            RequestField::query("after_id", false),
+            RequestField::query_api_only("cursor"),
+        ]),
     },
     EndpointDef {
         method: Method::Post,

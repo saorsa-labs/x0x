@@ -1247,6 +1247,7 @@ const API_ONLY_FIELDS: &[(&str, &str, &str)] = &[
     ("GET", "/rider/inbox", "after_id"),
     ("GET", "/rider/inbox", "scope"),
     ("GET", "/rider/inbox", "include_acked"),
+    ("GET", "/rider/events", "cursor"),
 ];
 
 fn server_sources() -> Vec<(String, String)> {
