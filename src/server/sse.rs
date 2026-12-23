@@ -230,6 +230,27 @@ pub(in crate::server) async fn filter_group_lifecycle_event_for_actor(
     }
 }
 
+/// Session tokens get the types named here plus whatever the `/ws` passthrough
+/// rule allows. `system.*` is withheld on purpose, although `/ws` sends some of
+/// it to sessions.
+async fn events_broadcast_visible_to_actor(
+    state: &AppState,
+    event: &SseEvent,
+    durable_owner: bool,
+) -> bool {
+    match event.event_type.as_str() {
+        "message"
+        | "call.incoming"
+        | "call.state"
+        | "gui.show"
+        | super::harness_supervisor::HARNESS_UNREAD_MANUAL_WAKE_EVENT
+        | super::harness_supervisor::FOREIGN_WAKE_BLOCKED_EVENT
+        | super::harness_supervisor::FOREIGN_WAKE_UNBLOCKED_EVENT => true,
+        event_type if is_group_lifecycle_event(event_type) => true,
+        _ => super::ws::passthrough_broadcast_visible_to_actor(state, event, durable_owner).await,
+    }
+}
+
 pub(in crate::server) async fn pending_group_join_requests_for_actor(
     state: &AppState,
     durable_owner: bool,
@@ -385,7 +406,7 @@ pub(super) async fn events_sse(
             yield Ok(Event::default().event("live").data(data));
         }
         let mut last_revocation_status = initial_revocation_status;
-        if initial_revocation_hold {
+        if durable_owner && initial_revocation_hold {
             let ev = super::push_bridges::revocation_status_event(last_revocation_status.clone());
             let data = serde_json::to_string(&ev).unwrap_or_default();
             yield Ok(Event::default()
@@ -443,6 +464,11 @@ pub(super) async fn events_sse(
                                 }
                                 continue;
                             }
+                            if !events_broadcast_visible_to_actor(&state, &event, durable_owner)
+                                .await
+                            {
+                                continue;
+                            }
                             let Some(event) = filter_group_lifecycle_event_for_actor(
                                 &state,
                                 event,
@@ -472,7 +498,7 @@ pub(super) async fn events_sse(
                             yield Ok(resync_sse_event(GROUP_LIFECYCLE_STREAM));
                             let (_, status) =
                                 super::push_bridges::current_revocation_status(&state).await;
-                            if status != last_revocation_status {
+                            if durable_owner && status != last_revocation_status {
                                 last_revocation_status = status.clone();
                                 let ev = super::push_bridges::revocation_status_event(status);
                                 let data = serde_json::to_string(&ev).unwrap_or_default();
@@ -1933,6 +1959,49 @@ pub(super) mod tests {
                 !durable_text.contains("t-blocked"),
                 "delivery_gate must block refused peer's live a2a.stream: {durable_text}"
             );
+        });
+    }
+
+    #[test]
+    fn events_sse_session_token_gets_messages_but_no_system_events() {
+        run_with_large_stack(async {
+            let (state, _dir) = isolated_test_state().await;
+            let mut session = axum::response::IntoResponse::into_response(
+                events_sse(
+                    State(Arc::clone(&state)),
+                    Some(axum::extract::Extension(
+                        crate::server::rider_auth::ActorContext::Owner { durable: false },
+                    )),
+                    axum::extract::Query(EventsParams::default()),
+                )
+                .await,
+            )
+            .into_body()
+            .into_data_stream();
+            let mut durable = open_events(&state, EventsParams::default()).await;
+
+            let system_events = [
+                crate::server::system_events::HEALTH_VERDICT_EVENT,
+                crate::server::system_events::UPGRADE_STATE_EVENT,
+                crate::server::system_events::NETWORK_RESUME_EVENT,
+                crate::server::report::REPORT_RECEIVED_EVENT,
+            ];
+            for event_type in system_events.into_iter().chain(["message"]) {
+                let _ = state.broadcast_tx.send(SseEvent {
+                    event_type: event_type.to_string(),
+                    data: serde_json::json!({}),
+                });
+            }
+
+            let session_text = read_sse_until(&mut session, "event: message").await;
+            assert!(!session_text.contains("system."), "{session_text}");
+            let durable_text = read_sse_until(&mut durable, "event: message").await;
+            for event_type in system_events {
+                assert!(
+                    durable_text.contains(&format!("event: {event_type}")),
+                    "{durable_text}"
+                );
+            }
         });
     }
 

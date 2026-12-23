@@ -2134,6 +2134,12 @@ On `/ws` the frame is `{"type":"<event>","data":{...}}` with the same `data`:
 - `event: a2a.push` — `{"sender", "corr_id", "task_id", "epoch", "seq", "event", "token", "timestamp", "delivery_id"}`, signature, freshness and replay already checked. The peer need not have been configured: check `sender` and `token` before acting on it.
   The daemon keeps the last push of each `(sender, task_id)` in memory (at most 512 tasks and 32 MiB) and replays it to every durable-owner client that attaches to `/events`, `/ws` or `/ws/direct` (on `/ws/direct`, only with `?include_protocol=true`). On `/events`, `?backfill=N` limits this to the newest `N` (`0` for none). On `/ws` and `/ws/direct`, `?backfill=N` does not limit it, and these frames can arrive before or after `live`. Dedupe on `(sender, task_id, epoch, seq)`. `delivery_id` is a local counter that restarts with the daemon.
 
+For a browser session token, `/events` applies the `/ws`
+[session-token rules](#forwarded-broadcast-events) to live events: `rider:*`,
+`owner.*`, `identity.*` and `grant.*` are withheld, and `kv:*`, `task:*` and
+`group.*` events are checked by group. `/events` also withholds every `system.*`
+event, including the `system.revocation_status` sent on connect and after a lag.
+
 #### Group lifecycle events
 
 `/events` pushes six `group.*` lifecycle events, each as
