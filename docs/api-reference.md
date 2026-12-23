@@ -5844,7 +5844,16 @@ upgrade helper auto-respawns the previous binary on a failed health check.
 |---|---|---|---|
 | GET | `/ws` | — | General-purpose WebSocket session |
 | GET | `/ws/direct` | — | WebSocket session that auto-receives direct messages |
+| GET | `/ws/webrtc?peer=<agent_id>&type=data` | — | WebRtcV1 binary frames (requires `--features voice`, otherwise HTTP 501) |
 | GET | `/ws/sessions` | `x0x ws sessions` | Inspect active WebSocket sessions |
+
+For `/ws/webrtc`, send the durable owner token as a Bearer header. Open both
+ends with the other agent's 64-digit hex ID and the same type (`data` by
+default, or `audio`, `video`, `screen`, `rtcp`). Each binary message carries one
+payload of 1 byte to 1 MiB. No JSON, Base64 or channel header is needed.
+The existing reliable WebRtcV1 lanes open on first send. A successful upgrade
+reserves the local receiver only. A concurrent session returns 409.
+Stream replacement can replay frames, so handle duplicates in the application.
 
 `/ws` and `/ws/direct` accept the durable API token or a session token. A
 rider bearer token gets `403` before the upgrade, with

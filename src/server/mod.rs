@@ -68,6 +68,7 @@ pub(crate) use w3h::counted_spawn_blocking;
 mod webhook;
 use webhook::webhooks_diagnostics;
 pub use webhook::{NotifyConfig, WebhookBodyMode, WebhookConfig};
+mod webrtc;
 mod ws;
 
 #[cfg(test)]
@@ -5442,6 +5443,7 @@ fn build_api_router(state: &Arc<AppState>) -> Router {
         .route("/peers/events", get(peer_events_handler))
         .route("/ws", get(ws_handler))
         .route("/ws/direct", get(ws_direct_handler))
+        .route("/ws/webrtc", get(webrtc::upgrade))
         .route("/ws/sessions", get(ws_sessions))
         .route("/shutdown", post(shutdown_handler))
         .route("/report", post(report::create_report))

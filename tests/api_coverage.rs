@@ -1490,6 +1490,8 @@ fn route_set_matches_registry() {
     // inference gateway, whose shapes follow external client APIs.
     let known_extras: HashSet<(String, String)> = [
         (String::from("GET"), String::from("/gui/")),
+        // Transport upgrade for native clients, with no CLI command.
+        (String::from("GET"), String::from("/ws/webrtc")),
         (
             String::from("GET"),
             String::from("/.well-known/agent-card.json"),

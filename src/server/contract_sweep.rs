@@ -532,7 +532,8 @@ const AUTH_TABLE: &[RouteContract] = &[
     dur_mw(ApiMethod::Post, "/names/accept"),
     dur_mw(ApiMethod::Delete, "/names/suggestions/:label"),
 
-    // ── Non-registry routes (6) ─────────────────────────────────────────
+    // ── Non-registry routes (7) ─────────────────────────────────────────
+    nr(ApiMethod::Get, "/ws/webrtc", OwnerAuth::DurableMiddleware, RiderAuth::Denied, QueryTokenRule::Forbidden, ResponseKind::WebSocket),
     nr(ApiMethod::Get, "/gui/", OwnerAuth::GuiShell, RiderAuth::Denied, QueryTokenRule::SessionAllowed, ResponseKind::Html),
     nr(ApiMethod::Get, "/.well-known/agent-card.json", OwnerAuth::SessionOrDurable, RiderAuth::Denied, QueryTokenRule::Forbidden, ResponseKind::Json),
     nr(ApiMethod::Get, "/v1/models", OwnerAuth::SessionOrDurable, RiderAuth::Scope(INFER_USE_SCOPE), QueryTokenRule::Forbidden, ResponseKind::Json),
@@ -1069,6 +1070,7 @@ fn auth_table_covers_registry_and_non_registry_routes_and_matches_middleware_pre
 
     let mut non_registry_keys: HashSet<(String, String)> = [
         ("GET".to_string(), "/gui/".to_string()),
+        ("GET".to_string(), "/ws/webrtc".to_string()),
         (
             "GET".to_string(),
             "/.well-known/agent-card.json".to_string(),
@@ -1079,7 +1081,7 @@ fn auth_table_covers_registry_and_non_registry_routes_and_matches_middleware_pre
     for (method, path) in V1_ROUTES {
         non_registry_keys.insert(((*method).to_string(), (*path).to_string()));
     }
-    assert_eq!(non_registry_keys.len(), 6, "expected 6 non-registry routes");
+    assert_eq!(non_registry_keys.len(), 7, "expected 7 non-registry routes");
 
     for key in &non_registry_keys {
         let entry = table_map.get(key).unwrap_or_else(|| {
