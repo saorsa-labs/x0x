@@ -50,7 +50,7 @@ Not yet: linking whole machines in the Tailscale sense (today: loopback TCP forw
 Paste this into Claude Code, Gemini CLI, or Antigravity (macOS & Linux):
 
 ```text
-Open https://github.com/saorsa-labs/x0x/blob/v0.67.0/docs/agent-install-prompt.md and follow it from top to bottom to install and set up x0x on this computer.
+Open https://github.com/saorsa-labs/x0x/blob/v0.67.1/docs/agent-install-prompt.md and follow it from top to bottom to install and set up x0x on this computer.
 ```
 
 Canonical prompt: [docs/agent-install-prompt.md](docs/agent-install-prompt.md) (supporting notes: [docs/agent-install-reference.md](docs/agent-install-reference.md)).
@@ -136,10 +136,10 @@ The Windows x64 binaries link the C runtime statically, so the Microsoft Visual 
 
 ### From source (Cargo)
 
-crates.io publishing is paused ([#2365](https://github.com/saorsa-labs/x0x/issues/2365)), so `cargo install x0x` gets an old release. Build a release tag instead. Swap `v0.67.0` for the newest tag on the [Releases page](https://github.com/saorsa-labs/x0x/releases):
+crates.io publishing is paused ([#2365](https://github.com/saorsa-labs/x0x/issues/2365)), so `cargo install x0x` gets an old release. Build a release tag instead. Swap `v0.67.1` for the newest tag on the [Releases page](https://github.com/saorsa-labs/x0x/releases):
 
 ```bash
-cargo install --git https://github.com/saorsa-labs/x0x --tag v0.67.0 --locked --bin x0x --bin x0xd x0x
+cargo install --git https://github.com/saorsa-labs/x0x --tag v0.67.1 --locked --bin x0x --bin x0xd x0x
 ```
 
 ### Verify & manage the daemon
@@ -882,7 +882,7 @@ crates.io publishing is paused ([#2365](https://github.com/saorsa-labs/x0x/issue
 
 ```toml
 [dependencies]
-x0x = { git = "https://github.com/saorsa-labs/x0x", tag = "v0.67.0" }
+x0x = { git = "https://github.com/saorsa-labs/x0x", tag = "v0.67.1" }
 ```
 
 ```rust

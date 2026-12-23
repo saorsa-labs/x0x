@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.67.1] - 2026-12-23
+
+### Fixed
+
+- **crates.io publishing:** release-only patch so CI publishes all six crates (`x0x` and the split crates `x0x-api`, `x0x-identity`, `x0x-release`, `x0x-client`, `x0x-gui`) to crates.io in dependency order, using the publish workflow fix from #2851. No code, wire, or API changes since 0.67.0.
+
 ## [0.67.0] - 2026-12-23
 
 ### Added
