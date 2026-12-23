@@ -168,10 +168,13 @@ is built; delete the tag/release afterward. (A prerelease-shaped tag such as
   is kept away from the environment's secrets, and its checkout does not
   persist the token.
 - **crates.io guard**: `publish-crates` runs only when the repository
-  variable `PUBLISH_CRATES_IO` is `true`. Leave it unset for every 0.63.x
-  tag: the split crates are exact-pinned to the release version and not
-  published to crates.io yet, so `cargo publish -p x0x` fails until PR8 and
-  PR9 land. Turning it on belongs on the 0.64 post-split publish checklist.
+  variable `PUBLISH_CRATES_IO` is `true`. It is unset while crates.io
+  publishing is paused (#2365). When on, `.github/scripts/publish_crates.py`
+  publishes the split crates before `x0x`, in the order it derives from
+  `cargo metadata`. It skips versions already on crates.io, so a failed job
+  can be rerun. `CARGO_REGISTRY_TOKEN` must have the `publish-new` and
+  `publish-update` scopes; `publish-new` covers the first upload of each
+  split crate.
   Set it as a repository variable, not an environment variable, because a
   job-level `if` is evaluated before the environment is applied. A skipped
   job does not ask for `release` approval and shows as skipped, not failed.
