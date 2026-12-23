@@ -28,7 +28,9 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufRea
 use crate::cli::commands::harness::{
     is_inbound_unacked_inbox_item, send_as, RiderClient, SseFrameParser,
 };
-use crate::cli::commands::mcp_events::EventStreams;
+use crate::cli::commands::mcp_events::{
+    self, DirectSendFrame, EventStreams, SeenKeySet, TaskChangedFrame,
+};
 use crate::cli::commands::mcp_protocol::{self, ProtocolVersion};
 
 const SSE_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
@@ -652,7 +654,20 @@ impl McpSession {
             Err(reply) => return Some(reply),
         };
         let mut reply = if version.is_modern() && method.starts_with("events/") {
-            self.events.handle_request(req, || rider.open_separate())?
+            let scopes: Vec<String> = if method == "events/list" {
+                rider
+                    .try_open_silent()
+                    .map(|rc| {
+                        x0x_client::rider::load_local_state(rc.data_dir(), rc.label())
+                            .map(|s| s.scopes)
+                            .unwrap_or_else(|_| rc.state.scopes.clone())
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            self.events
+                .handle_request(req, &scopes, || rider.open_separate())?
         } else {
             match classify_request(req, &mut self.state) {
                 RpcAction::Respond(reply) => reply?,
@@ -833,6 +848,77 @@ fn slot_limit_warning_notification(label: &str, retry_in_ms: u64) -> Value {
     })
 }
 
+fn direct_send_logging_notification(label: &str, frame: &DirectSendFrame) -> Value {
+    let level = if frame.outcome == "delivered" {
+        "info"
+    } else {
+        "warning"
+    };
+    let req_id = sanitize_metadata_token(&frame.request_id, 96);
+    let agent = sanitize_metadata_token(&frame.agent_id, 80);
+    let short_agent = &agent[..agent.len().min(16)];
+    let summary = format!(
+        "direct_send {} for agent {} (request_id={})",
+        frame.outcome, short_agent, req_id
+    );
+    let mut data = frame.payload.clone();
+    if let Some(obj) = data.as_object_mut() {
+        obj.insert("uri".to_string(), json!(inbox_resource_uri(label)));
+        obj.insert("kind".to_string(), json!(frame.event_type));
+        obj.insert("summary".to_string(), json!(summary));
+    }
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/message",
+        "params": {
+            "level": level,
+            "logger": "x0x-mcp",
+            "data": data,
+        }
+    })
+}
+
+fn task_changed_logging_notification(label: &str, list_id: &str, origins: &[String]) -> Value {
+    let safe_list_id = sanitize_metadata_token(list_id, 128);
+    let summary = format!("task list {safe_list_id} changed");
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/message",
+        "params": {
+            "level": "info",
+            "logger": "x0x-mcp",
+            "data": {
+                "uri": inbox_resource_uri(label),
+                "kind": "task_changed",
+                "list_id": list_id,
+                "origins": origins,
+                "summary": summary,
+            }
+        }
+    })
+}
+
+fn resync_warning_notification(label: &str, stream: &str) -> Value {
+    let safe_stream = sanitize_metadata_token(stream, 64);
+    let summary = format!(
+        "GET /rider/events signaled resync for stream {safe_stream}; re-read state to avoid missed updates"
+    );
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/message",
+        "params": {
+            "level": "warning",
+            "logger": "x0x-mcp",
+            "data": {
+                "uri": inbox_resource_uri(label),
+                "kind": "resync",
+                "stream": safe_stream,
+                "summary": summary,
+            }
+        }
+    })
+}
+
 #[derive(Default)]
 struct SeenRowSet {
     order: VecDeque<String>,
@@ -860,8 +946,18 @@ impl SeenRowSet {
 
 enum McpSseSignal {
     InboundRow(Value),
+    DirectSend(DirectSendFrame),
+    TaskChanged {
+        list_id: String,
+        origins: Vec<String>,
+    },
+    Resync {
+        stream: String,
+    },
     Reconnected,
-    SlotLimitReached { retry_in_ms: u64 },
+    SlotLimitReached {
+        retry_in_ms: u64,
+    },
 }
 
 fn spawn_rider_events_task(
@@ -878,6 +974,7 @@ fn spawn_rider_events_task(
         let mut reported_slot_limit = false;
         let mut backoff = initial_backoff;
         let mut seen = SeenRowSet::default();
+        let mut seen_outcomes = SeenKeySet::default();
 
         loop {
             if tx.is_closed() {
@@ -901,17 +998,55 @@ fn spawn_rider_events_task(
                             break;
                         };
                         for frame in frames {
-                            if frame.event != "inbox" {
-                                continue;
-                            }
-                            let Ok(row) = serde_json::from_str::<Value>(&frame.data) else {
-                                continue;
-                            };
-                            if is_inbound_unacked_inbox_item(&row)
-                                && seen.insert(&row)
-                                && tx.send(McpSseSignal::InboundRow(row)).await.is_err()
-                            {
-                                return;
+                            match frame.event.as_str() {
+                                "inbox" => {
+                                    let Ok(row) = serde_json::from_str::<Value>(&frame.data) else {
+                                        continue;
+                                    };
+                                    if is_inbound_unacked_inbox_item(&row)
+                                        && seen.insert(&row)
+                                        && tx.send(McpSseSignal::InboundRow(row)).await.is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                ev_name if ev_name.starts_with("direct_send.") => {
+                                    let Some(ds) =
+                                        mcp_events::parse_direct_send_frame(ev_name, &frame.data)
+                                    else {
+                                        continue;
+                                    };
+                                    if seen_outcomes.insert(ds.dedupe_key.clone())
+                                        && tx.send(McpSseSignal::DirectSend(ds)).await.is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                "task:changed" => {
+                                    let Some(parsed) =
+                                        mcp_events::parse_task_changed_frame(&frame.data)
+                                    else {
+                                        continue;
+                                    };
+                                    let sig = match parsed {
+                                        TaskChangedFrame::Changed { list_id, origins } => {
+                                            McpSseSignal::TaskChanged { list_id, origins }
+                                        }
+                                        TaskChangedFrame::Lagged => McpSseSignal::Resync {
+                                            stream: "tasks".to_string(),
+                                        },
+                                    };
+                                    if tx.send(sig).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                "resync" => {
+                                    let stream = mcp_events::parse_resync_stream(&frame.data);
+                                    if tx.send(McpSseSignal::Resync { stream }).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -1078,6 +1213,39 @@ where
                         if LogLevel::Info >= session.state.min_log_level {
                             let log_notif = logging_message_notification(&session.state.label, &row);
                             write_json_line(&mut writer, &log_notif).await?;
+                        }
+                    }
+                    McpSseSignal::DirectSend(ds) => {
+                        let level = if ds.outcome == "delivered" {
+                            LogLevel::Info
+                        } else {
+                            LogLevel::Warning
+                        };
+                        if level >= session.state.min_log_level {
+                            let log_notif =
+                                direct_send_logging_notification(&session.state.label, &ds);
+                            write_json_line(&mut writer, &log_notif).await?;
+                        }
+                    }
+                    McpSseSignal::TaskChanged { list_id, origins } => {
+                        if LogLevel::Info >= session.state.min_log_level {
+                            let log_notif = task_changed_logging_notification(
+                                &session.state.label,
+                                &list_id,
+                                &origins,
+                            );
+                            write_json_line(&mut writer, &log_notif).await?;
+                        }
+                    }
+                    McpSseSignal::Resync { stream } => {
+                        if stream == "inbox" && session.state.inbox_subscribed {
+                            let notif = resources_updated_notification(&session.state.label);
+                            write_json_line(&mut writer, &notif).await?;
+                        }
+                        if LogLevel::Warning >= session.state.min_log_level {
+                            let warn_notif =
+                                resync_warning_notification(&session.state.label, &stream);
+                            write_json_line(&mut writer, &warn_notif).await?;
                         }
                     }
                     McpSseSignal::Reconnected => {
@@ -2818,5 +2986,256 @@ mod tests {
             .unwrap()
             .unwrap();
         daemon.wait_for_open_streams(0).await;
+    }
+
+    #[tokio::test]
+    async fn legacy_mcp_forwards_direct_send_resync_and_task_changed_with_replay_dedupe() {
+        use std::convert::Infallible;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let connects = Arc::new(AtomicUsize::new(0));
+        let connects_route = Arc::clone(&connects);
+        let delivered_ev = json!({
+            "type": "direct_send.delivered",
+            "data": {
+                "logical_id": "lid-legacy-1",
+                "request_id": "req-legacy-1",
+                "agent_id": "cc".repeat(32),
+                "sub_agent_id": "aa".repeat(32),
+                "status": "delivered",
+                "late": false,
+                "payload_digest": "dd".repeat(32),
+                "delivered_at_ms": 1_771_515_000_250_u64,
+                "replay": true,
+                "body": "SECRET_DIRECT_SEND_BODY",
+            }
+        });
+        let failed_ev = json!({
+            "type": "direct_send.failed",
+            "data": {
+                "logical_id": "lid-legacy-2",
+                "request_id": "req-legacy-2",
+                "agent_id": "cc".repeat(32),
+                "error": "peer_unreachable",
+                "reason": "timeout",
+                "retry_count": 3,
+                "failed_at_ms": 1_771_515_000_500_u64,
+                "replay": false,
+            }
+        });
+
+        let app = axum::Router::new().route(
+            "/rider/events",
+            axum::routing::get(move || {
+                let n = connects_route.fetch_add(1, Ordering::SeqCst) + 1;
+                let delivered = delivered_ev.clone();
+                let failed = failed_ev.clone();
+                async move {
+                    let stream = async_stream::stream! {
+                        if n == 1 {
+                            yield Ok::<axum::body::Bytes, Infallible>(axum::body::Bytes::from(format!(
+                                "id: r1:1:1\nevent: direct_send.delivered\ndata: {delivered}\n\n"
+                            )));
+                            yield Ok::<axum::body::Bytes, Infallible>(axum::body::Bytes::from(
+                                "id: r1:1:2\nevent: resync\ndata: {\"type\":\"resync\",\"stream\":\"direct_send\"}\n\n"
+                            ));
+                            yield Ok::<axum::body::Bytes, Infallible>(axum::body::Bytes::from(
+                                "id: r1:1:3\nevent: task:changed\ndata: {\"list_id\":\"x0x.group.g1.symphony.board\",\"origins\":[\"remote\"]}\n\n"
+                            ));
+                        } else {
+                            // Reconnect replays delivered (must be deduped!), then sends failed + CRDT lag.
+                            yield Ok::<axum::body::Bytes, Infallible>(axum::body::Bytes::from(format!(
+                                "id: r1:1:1\nevent: direct_send.delivered\ndata: {delivered}\n\n"
+                            )));
+                            yield Ok::<axum::body::Bytes, Infallible>(axum::body::Bytes::from(format!(
+                                "id: r1:1:2\nevent: direct_send.failed\ndata: {failed}\n\n"
+                            )));
+                            yield Ok::<axum::body::Bytes, Infallible>(axum::body::Bytes::from(
+                                "id: r1:1:3\nevent: task:changed\ndata: {\"list_id\":null,\"lagged\":true}\n\n"
+                            ));
+                            std::future::pending::<()>().await;
+                        }
+                    };
+                    axum::response::Response::builder()
+                        .status(200)
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from_stream(stream))
+                        .unwrap()
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+        });
+
+        let base_url = format!("http://{addr}");
+        let (_dir, rc) = enrolled_test_rider_dir(&base_url, "claude");
+        let data_dir = rc.data_dir().to_path_buf();
+        drop(rc);
+
+        let (mut client_in, server_in) = tokio::io::duplex(16 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(16 * 1024);
+        let mut out_lines = BufReader::new(client_out).lines();
+
+        let server_handle = tokio::spawn(async move {
+            let mut rider = DeferredRider::new("claude", move || {
+                RiderClient::open_in(data_dir.clone(), base_url.clone(), "claude")
+            });
+            run_loop_with_backoff(
+                BufReader::new(server_in),
+                server_out,
+                &mut rider,
+                Duration::from_millis(20),
+                Duration::from_millis(80),
+            )
+            .await
+        });
+
+        let mut init_payload =
+            serde_json::to_string(&rpc_request(1, "initialize", json!({}))).unwrap();
+        init_payload.push('\n');
+        init_payload.push_str(
+            &serde_json::to_string(&json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }))
+            .unwrap(),
+        );
+        init_payload.push('\n');
+        client_in.write_all(init_payload.as_bytes()).await.unwrap();
+        client_in.flush().await.unwrap();
+
+        let mut received: Vec<Value> = Vec::new();
+        while !received.iter().any(|v| {
+            v["method"] == "notifications/message"
+                && v["params"]["data"]["kind"] == "resync"
+                && v["params"]["data"]["stream"] == "tasks"
+        }) {
+            let line = tokio::time::timeout(Duration::from_secs(3), out_lines.next_line())
+                .await
+                .expect("timed out waiting for legacy direct_send/resync/task notifications")
+                .unwrap()
+                .unwrap();
+            assert!(
+                !line.contains("SECRET_DIRECT_SEND_BODY"),
+                "legacy notification leaked secret body: {line}"
+            );
+            received.push(serde_json::from_str(&line).unwrap());
+        }
+
+        let delivered_notifs: Vec<&Value> = received
+            .iter()
+            .filter(|v| {
+                v["method"] == "notifications/message"
+                    && v["params"]["data"]["kind"] == "direct_send.delivered"
+            })
+            .collect();
+        assert_eq!(
+            delivered_notifs.len(),
+            1,
+            "replayed direct_send.delivered across reconnect must be deduped: {received:?}"
+        );
+        assert_eq!(delivered_notifs[0]["params"]["level"], "info");
+        assert_eq!(
+            delivered_notifs[0]["params"]["data"]["request_id"],
+            "req-legacy-1"
+        );
+
+        let failed_notifs: Vec<&Value> = received
+            .iter()
+            .filter(|v| {
+                v["method"] == "notifications/message"
+                    && v["params"]["data"]["kind"] == "direct_send.failed"
+            })
+            .collect();
+        assert_eq!(failed_notifs.len(), 1);
+        assert_eq!(failed_notifs[0]["params"]["level"], "warning");
+        assert_eq!(
+            failed_notifs[0]["params"]["data"]["request_id"],
+            "req-legacy-2"
+        );
+
+        let resync_streams: Vec<&str> = received
+            .iter()
+            .filter(|v| {
+                v["method"] == "notifications/message" && v["params"]["data"]["kind"] == "resync"
+            })
+            .filter_map(|v| v["params"]["data"]["stream"].as_str())
+            .collect();
+        assert_eq!(resync_streams, vec!["direct_send", "tasks"]);
+
+        let task_notifs: Vec<&Value> = received
+            .iter()
+            .filter(|v| {
+                v["method"] == "notifications/message"
+                    && v["params"]["data"]["kind"] == "task_changed"
+            })
+            .collect();
+        assert_eq!(task_notifs.len(), 1);
+        assert_eq!(
+            task_notifs[0]["params"]["data"]["list_id"],
+            "x0x.group.g1.symphony.board"
+        );
+
+        drop(client_in);
+        server_handle.await.unwrap().unwrap();
+        let _ = shutdown_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn events_list_over_stdio_exposes_direct_send_and_task_changed_only_with_scopes() {
+        let daemon_basic =
+            std::sync::Arc::new(TestDaemon::start_with_scopes(0, &["inbox:read"]).await);
+        let mut client_basic = StdioClient::start(daemon_basic);
+        let list_basic = client_basic
+            .call(modern_request(1, "events/list", json!({})))
+            .await;
+        let basic_names: Vec<&str> = list_basic["result"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["name"].as_str())
+            .collect();
+        assert_eq!(
+            basic_names,
+            vec!["x0x.rider_dm", "x0x.owner_dm", "x0x.group_message"]
+        );
+        client_basic.stdin.take();
+        client_basic.server.await.unwrap().unwrap();
+
+        let daemon_full = std::sync::Arc::new(
+            TestDaemon::start_with_scopes(0, &["inbox:read", "dm:send", "tasks:read"]).await,
+        );
+        let mut client_full = StdioClient::start(daemon_full);
+        let list_full = client_full
+            .call(modern_request(1, "events/list", json!({})))
+            .await;
+        let full_names: Vec<&str> = list_full["result"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["name"].as_str())
+            .collect();
+        assert_eq!(
+            full_names,
+            vec![
+                "x0x.rider_dm",
+                "x0x.owner_dm",
+                "x0x.group_message",
+                "x0x.direct_send",
+                "x0x.task_changed",
+            ]
+        );
+        client_full.stdin.take();
+        client_full.server.await.unwrap().unwrap();
     }
 }
