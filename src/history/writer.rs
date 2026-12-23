@@ -33,6 +33,7 @@ enum WriteCommand {
         only: Option<[u8; 32]>,
         state: DmDeliveryState,
     },
+    Barrier(tokio::sync::oneshot::Sender<()>),
     RemoveOutboundDm([u8; 32]),
 }
 
@@ -235,6 +236,17 @@ impl WriterHandle {
             return;
         }
         self.enqueue(WriteCommand::RemoveOutboundDm(msg_id));
+    }
+
+    /// Wait until every write queued before this call was attempted.
+    pub(crate) async fn settle(&self) {
+        if self.inline_store.is_some() {
+            return;
+        }
+        let (reply, settled) = tokio::sync::oneshot::channel();
+        if self.tx.try_send(WriteCommand::Barrier(reply)).is_ok() {
+            let _ = settled.await;
+        }
     }
 
     fn enqueue(&self, command: WriteCommand) {
@@ -605,6 +617,10 @@ fn process_command(
         WriteCommand::RemoveOutboundDm(msg_id) => {
             flush(store, batch, counters);
             apply_remove_outbound_dm(store, counters, msg_id);
+        }
+        WriteCommand::Barrier(reply) => {
+            flush(store, batch, counters);
+            let _ = reply.send(());
         }
     }
 }

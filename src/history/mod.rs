@@ -302,6 +302,11 @@ impl HistoryHandle {
         self.writer.record_committed(record).await
     }
 
+    /// Wait until every row queued before this call is readable or was lost.
+    pub(crate) async fn settle(&self) {
+        self.writer.settle().await;
+    }
+
     /// Enqueue a locally-sent DM row at send time under the wire
     /// `request_id` (#2454); `write` decides its state. The policy check of
     /// [`Self::record`] applies: a suppressed DM writes no row and so never

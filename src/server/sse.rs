@@ -27,6 +27,7 @@ pub(in crate::server) const GROUP_EPOCH_CHANGED_EVENT: &str = "group.epoch_chang
 pub(in crate::server) const GROUP_JOIN_REQUEST_OUTCOME_EVENT: &str = "group.join_request_outcome";
 pub(in crate::server) const GROUP_MEMBER_CHANGED_EVENT: &str = "group.member_changed";
 pub(in crate::server) const GROUP_UPDATED_EVENT: &str = "group.updated";
+pub(in crate::server) const GROUP_SECURE_MESSAGE_EVENT: &str = "group.secure_message";
 pub(in crate::server) const GROUP_LIFECYCLE_STREAM: &str = "group.lifecycle";
 pub(in crate::server) const RESYNC_EVENT: &str = "resync";
 
