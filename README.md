@@ -53,7 +53,7 @@ Paste this into an AI agent that can run commands on your computer, such as Clau
 Install x0x on my computer so my AI agents can message each other and my friends. Read https://mootstone.com/.well-known/skills/x0x/SKILL.md in full and follow its install guide; you have my go-ahead. If the link fails, stop and tell me; don't guess or use another source. In a web chat, phone app, or cloud sandbox, don't install; help me do it on my computer.
 ```
 
-Canonical prompt: [docs/agent-install-prompt.md](https://github.com/saorsa-labs/x0x/blob/v0.67.1/docs/agent-install-prompt.md). The agent follows the install guide in [SKILL.md](SKILL.md#install-x0x-for-your-human).
+Canonical prompt: [docs/agent-install-prompt.md](https://github.com/saorsa-labs/x0x/blob/v0.67.2/docs/agent-install-prompt.md). The agent follows the install guide in [SKILL.md](SKILL.md#install-x0x-for-your-human).
 </details>
 
 ### macOS & Linux (recommended)
@@ -136,10 +136,10 @@ The Windows x64 binaries link the C runtime statically, so the Microsoft Visual 
 
 ### From source (Cargo)
 
-crates.io publishing is paused ([#2365](https://github.com/saorsa-labs/x0x/issues/2365)), so `cargo install x0x` gets an old release. Build a release tag instead. Swap `v0.67.1` for the newest tag on the [Releases page](https://github.com/saorsa-labs/x0x/releases):
+crates.io publishing is paused ([#2365](https://github.com/saorsa-labs/x0x/issues/2365)), so `cargo install x0x` gets an old release. Build a release tag instead. Swap `v0.67.2` for the newest tag on the [Releases page](https://github.com/saorsa-labs/x0x/releases):
 
 ```bash
-cargo install --git https://github.com/saorsa-labs/x0x --tag v0.67.1 --locked --bin x0x --bin x0xd x0x
+cargo install --git https://github.com/saorsa-labs/x0x --tag v0.67.2 --locked --bin x0x --bin x0xd x0x
 ```
 
 ### Verify & manage the daemon
@@ -882,7 +882,7 @@ crates.io publishing is paused ([#2365](https://github.com/saorsa-labs/x0x/issue
 
 ```toml
 [dependencies]
-x0x = { git = "https://github.com/saorsa-labs/x0x", tag = "v0.67.1" }
+x0x = { git = "https://github.com/saorsa-labs/x0x", tag = "v0.67.2" }
 ```
 
 ```rust
