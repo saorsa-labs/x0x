@@ -905,8 +905,10 @@ enum Commands {
     /// Run a command:   `x0x exec <agent_id> -- <argv...>`
     /// List sessions:   `x0x exec sessions`
     /// Cancel a request: `x0x exec cancel <request_id>` (or `--cancel <id>`)
+    /// Run detached:    `x0x exec <agent_id> --async -- <argv...>`
+    /// Read its result: `x0x exec result <request_id>`
     ///
-    /// Note: `sessions` and `cancel` are reserved sub-actions. They never
+    /// Note: `sessions`, `cancel` and `result` are reserved sub-actions. They never
     /// collide with a real target because agent IDs are 64-char hex strings.
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Exec {
@@ -926,10 +928,14 @@ enum Commands {
         /// Cancel an in-flight request id.
         #[arg(long)]
         cancel: Option<String>,
+        /// Return a request id at once and run detached. The daemon pushes
+        /// `exec.completed` on `x0x events` when it ends.
+        #[arg(long = "async")]
+        detached: bool,
         /// Command argv. Use `--` before argv to preserve flags.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         argv: Vec<String>,
-        /// `sessions` / `cancel` sub-actions.
+        /// `sessions` / `cancel` / `result` sub-actions.
         #[command(subcommand)]
         sub: Option<ExecSub>,
     },
@@ -2451,7 +2457,7 @@ enum CallSub {
     },
 }
 
-/// Remote exec sub-actions (`x0x exec sessions`, `x0x exec cancel <id>`).
+/// Remote exec sub-actions (`x0x exec sessions`, `x0x exec cancel <id>`, `x0x exec result <id>`).
 #[derive(Subcommand)]
 enum ExecSub {
     /// List exec sessions originated by this local daemon.
@@ -2463,6 +2469,11 @@ enum ExecSub {
         /// Optional target agent id the request was sent to.
         #[arg(long)]
         agent_id: Option<String>,
+    },
+    /// Read the state and result of a request started with `--async`.
+    Result {
+        /// Request id returned by `x0x exec --async`.
+        request_id: String,
     },
 }
 
@@ -4872,6 +4883,7 @@ async fn run(
             stdin_file,
             cwd,
             cancel,
+            detached,
             argv,
             sub,
         } => match sub {
@@ -4880,6 +4892,9 @@ async fn run(
                 request_id,
                 agent_id,
             }) => commands::exec::cancel(&client, &request_id, agent_id.as_deref()).await,
+            Some(ExecSub::Result { request_id }) => {
+                commands::exec::result(&client, &request_id).await
+            }
             None => {
                 if let Some(request_id) = cancel {
                     commands::exec::cancel(&client, &request_id, agent_id.as_deref()).await
@@ -4889,6 +4904,17 @@ async fn run(
                             "usage: x0x exec <agent_id> [--timeout <secs>] [--stdin-file <path>] -- <argv...>"
                         );
                     };
+                    if detached {
+                        return commands::exec::start(
+                            &client,
+                            &agent_id,
+                            &argv,
+                            timeout,
+                            stdin_file.as_deref(),
+                            cwd.as_deref(),
+                        )
+                        .await;
+                    }
                     commands::exec::run(
                         &client,
                         &agent_id,

@@ -426,6 +426,11 @@ const COVERED: &[CoveredEndpoint] = &[
     ),
     // ── Exec ───────────────────────────────────────────────────────────
     covered!(Post, "/exec/run", daemon_api_exec_run_bad_agent_id),
+    covered!(
+        Get,
+        "/exec/run/:request_id",
+        daemon_api_exec_result_unknown_id_is_404
+    ),
     covered!(Post, "/exec/cancel", daemon_api_exec_cancel_bad_request_id),
     covered!(Get, "/exec/sessions", daemon_api_exec_sessions),
     // ── Calls (ADR-0073 slice 1) ────────────────────────────────────────

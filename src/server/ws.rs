@@ -1745,6 +1745,7 @@ const WS_PASSTHROUGH_EVENT_PREFIXES: &[&str] = &[
     "presence.",
     "identity.",
     "system.",
+    "exec.",
 ];
 
 fn is_ws_passthrough_broadcast_type(event_type: &str) -> bool {

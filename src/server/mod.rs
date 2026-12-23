@@ -103,8 +103,8 @@ use routes::{
     direct_requests_accept, direct_requests_drop, direct_requests_list, direct_send,
     discover_groups, discover_groups_nearby, discovered_agent, discovered_agents,
     discovered_machine, discovered_machines, dispatch_welcome_blob_message, dm_diagnostics,
-    enroll_device, evaluate_trust, exec_cancel, exec_diagnostics, exec_run, exec_sessions,
-    file_accept_handler, file_reject_handler, file_request_accept_handler,
+    enroll_device, evaluate_trust, exec_cancel, exec_diagnostics, exec_result, exec_run,
+    exec_sessions, file_accept_handler, file_reject_handler, file_request_accept_handler,
     file_request_decline_handler, file_requests_handler, file_send_handler,
     file_transfer_status_handler, file_transfers_handler, find_agent, forward_add, forward_list,
     forward_remove, get_a2a_agent_card, get_agent_card, get_constitution, get_constitution_json,
@@ -4985,6 +4985,7 @@ fn build_api_router(state: &Arc<AppState>) -> Router {
         )
         .route("/diagnostics/webhooks", get(webhooks_diagnostics))
         .route("/exec/run", post(exec_run))
+        .route("/exec/run/:request_id", get(exec_result))
         .route("/exec/cancel", post(exec_cancel))
         .route("/exec/sessions", get(exec_sessions))
         .route(

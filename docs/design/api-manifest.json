@@ -1,5 +1,5 @@
 {
-  "endpoint_count": 256,
+  "endpoint_count": 257,
   "endpoints": [
     {
       "category": "status",
@@ -2528,9 +2528,25 @@
             "in": "body",
             "name": "cwd",
             "required": false
+          },
+          {
+            "cli": "--async",
+            "in": "body",
+            "name": "async",
+            "required": false
           }
         ],
         "kind": "fields"
+      }
+    },
+    {
+      "category": "exec",
+      "cli_name": "exec result",
+      "description": "Read the state and result of an exec request started with async",
+      "method": "GET",
+      "path": "/exec/run/:request_id",
+      "request": {
+        "kind": "none"
       }
     },
     {

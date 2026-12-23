@@ -717,9 +717,17 @@ pub(super) fn requires_durable_owner(method: &Method, path: &str) -> bool {
         // ADR 0116 §3: the local history policy, with its counters and the
         // fork-quarantine pins, is an owner-only read.
         // Outbound webhook diagnostics are also durable-owner only.
-        Method::GET => matches!(path, "/history/policy" | "/diagnostics/webhooks"),
+        // The result of a detached exec request carries remote output.
+        Method::GET => {
+            matches!(path, "/history/policy" | "/diagnostics/webhooks") || is_exec_result_path(path)
+        }
         _ => false,
     }
+}
+
+fn is_exec_result_path(path: &str) -> bool {
+    path.strip_prefix("/exec/run/")
+        .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
 }
 
 fn is_direct_request_path(path: &str) -> bool {
@@ -1513,6 +1521,7 @@ mod tests {
         for (method, path) in [
             (Method::POST, "/agent/sign"),
             (Method::POST, "/exec/run"),
+            (Method::GET, "/exec/run/00112233445566778899aabbccddeeff"),
             (Method::POST, "/exec/cancel"),
             (Method::POST, "/shutdown"),
             (Method::POST, "/sync/devices/enroll"),
@@ -1559,6 +1568,8 @@ mod tests {
             (Method::POST, "/groups/delegate"),
             (Method::DELETE, "/sync/devices/with/extra"),
             (Method::GET, "/exec/sessions"),
+            (Method::GET, "/exec/run/"),
+            (Method::GET, "/exec/run/id/extra"),
             (Method::GET, "/sync/devices"),
             (Method::PATCH, "/groups/some-group"),
             (Method::PATCH, "/groups/some-group/policy"),
