@@ -2534,6 +2534,10 @@ fn gui_push_events_replace_setinterval_polling() {
         !html.contains("nagDiscover.pollTimer"),
         "nagDiscover.pollTimer must be removed"
     );
+    assert!(
+        !html.contains("DM_FOLLOW_UP") && !html.contains("group.public_message"),
+        "the DM re-read chain and the group.public_message listener must stay removed"
+    );
 
     let daemon_events = daemon_broadcast_event_types();
     for expected in [
@@ -2713,7 +2717,7 @@ fn gui_push_events_replace_setinterval_polling() {
     calls.pollNetworkView=0;calls.refreshUpgradeBanner=0;calls.pollContacts=0;
     calls.pollDiscovered=0;calls.pollGroups=0;calls.checkNewMachines=0;calls.nagFetchDiscover=0;
     calls.pollPresence=0;calls.signedPublicPoll=[];calls.addChatMsg=[];calls.toasts=[];
-    vm.runInContext('clearPushRefreshTimers(true);stopDmFollowUp();for(const o of [pushRefreshInFlight,pushRefreshLastAt])for(const k of Object.keys(o))delete o[k];signedPublicBackfillTimer=null;signedPublicBackfillLastAt=0;',ctx);
+    vm.runInContext('clearPushRefreshTimers(true);for(const o of [pushRefreshInFlight,pushRefreshLastAt])for(const k of Object.keys(o))delete o[k];signedPublicBackfillTimer=null;signedPublicBackfillLastAt=0;',ctx);
     timers.clear();
   };
 
@@ -2724,10 +2728,10 @@ fn gui_push_events_replace_setinterval_polling() {
 
   // 1. direct_send.* refreshes open DM view only for matching recipient (or unspecified recipient).
   S.set('view','dm');S.set('dmTarget',ALICE);
-  ctx.handleWsMsg({type:'direct_send.delivered',data:{recipient:BOB}});
+  ctx.handleWsMsg({type:'direct_send.delivered',data:{agent_id:BOB}});
   flushTimers();
   assert.deepEqual(calls.hydrateDm,[],'mismatched recipient must not refresh active DM');
-  ctx.handleWsMsg({type:'direct_send.delivered',data:{recipient:ALICE}});
+  ctx.handleWsMsg({type:'direct_send.delivered',data:{agent_id:ALICE}});
   ctx.handleWsMsg({type:'direct_send.expired',data:{agent_id:ALICE}});
   ctx.handleWsMsg({type:'direct_send.failed',data:{}});
   assert.equal(timers.size,1,'burst direct_send.* events coalesce into one timer');
@@ -2997,7 +3001,7 @@ fn gui_push_events_replace_setinterval_polling() {
   assert.equal(extraUnsubs.length,0,'must not send unsubscribe when SIGNED_PUBLIC_GLOBAL_TOPIC is not subscribed');
   ctx.renderView=origRenderView;ctx.updateSidebarActive=origUpdateSidebarActive;ctx.hideDetail=origHideDetail;ctx.syncHash=origSyncHash;
 
-  // 13. Non-blocking #3: dispatch assertions for direct.request*, grant.*, identity.*, status, rider:*, resync, group.public_message.
+  // 13. Non-blocking #3: dispatch assertions for direct.request*, grant.*, identity.*, status, rider:*, resync.
   reset();
   S.set('view','dm');S.set('dmTarget',ALICE);
   ctx.handleWsMsg({type:'direct.request',data:{}});
@@ -3064,19 +3068,6 @@ fn gui_push_events_replace_setinterval_polling() {
     await flushMicrotasks();
     assert.equal(calls.pollTransfers,1,'resync triggers pollTransfers on space/files: '+JSON.stringify(resyncFrame));
   }
-
-  reset();
-  S.set('view','space');S.set('spaceId','g1');S.set('spaceApp','chat');
-  vm.runInContext("currentSpaceConfidentiality='signed_public';signedPublicTopic='x0x.groups.public.g1';signedPublicSpaceId='g1';signedPublicGroupId='g1';",ctx);
-  ctx.handleWsMsg({type:'group.public_message',data:{group_id:'g1'}});
-  flushTimers();
-  assert.equal(calls.pollGroups,0,'group.public_message must not refetch /groups');
-  assert.deepEqual(calls.signedPublicPoll,[['g1',true]],'group.public_message for open group schedules backfill');
-  reset();
-  ctx.handleWsMsg({type:'group.public_message',data:{group_id:'other'}});
-  flushTimers();
-  assert.equal(calls.pollGroups,0,'group.public_message for other group must not refetch /groups');
-  assert.deepEqual(calls.signedPublicPoll,[],'group.public_message for other group skips backfill');
 
   // 14. Non-blocking #4: GUI-sent signed-public message + own loopback frame renders exactly once.
   const origApi=ctx.api,origResolveMentions=ctx.resolveSpaceMentions,origClearQuote=ctx.clearQuote,origIsMentioned=ctx.isMentioned,origUpdateLoadOlder=ctx.updateLoadOlderBar;
@@ -3380,7 +3371,7 @@ fn gui_push_events_replace_setinterval_polling() {
   // Flattened (non-nested data) event payloads.
   reset();
   S.set('view','dm');S.set('dmTarget',ALICE);
-  ctx.handleWsMsg({type:'direct_send.delivered',recipient:ALICE});
+  ctx.handleWsMsg({type:'direct_send.delivered',agent_id:ALICE});
   flushTimers();
   assert.deepEqual(calls.hydrateDm,[ALICE],'flattened direct_send.delivered matches recipient');
 
@@ -3390,14 +3381,6 @@ fn gui_push_events_replace_setinterval_polling() {
   flushTimers();
   await flushMicrotasks();
   assert.equal(calls.checkNewMachines,1,'flattened owner.synced(devices) triggers checkNewMachines');
-
-  reset();
-  S.set('view','space');S.set('spaceId','g1');S.set('spaceApp','chat');
-  vm.runInContext("currentSpaceConfidentiality='signed_public';signedPublicTopic='x0x.groups.public.g1';signedPublicSpaceId='g1';signedPublicGroupId='g1';",ctx);
-  ctx.handleWsMsg({type:'group.public_message',group_id:'g1'});
-  flushTimers();
-  assert.equal(calls.pollGroups,0,'flattened group.public_message skips pollGroups');
-  assert.deepEqual(calls.signedPublicPoll,[['g1',true]],'flattened group.public_message schedules backfill');
 
   // 23. /peers/events has no replay: every open and reopen refreshes the view.
   ctx.renderView=()=>{};ctx.updateSidebarActive=()=>{};ctx.hideDetail=()=>{};ctx.syncHash=()=>{};
@@ -3442,11 +3425,12 @@ fn gui_push_events_replace_setinterval_polling() {
   vm.runInContext("navigate('people');",ctx);
   ctx.renderView=origRenderView;ctx.updateSidebarActive=origUpdateSidebarActive;ctx.hideDetail=origHideDetail;ctx.syncHash=origSyncHash;
 
-  // 24. direct_send.*: agent_id names the recipient on `expired` only.
+  // 24. direct_send.*: agent_id names the recipient.
   for(const [msg,want,why] of [
     [{type:'direct_send.expired',data:{agent_id:BOB}},[],'expired for another recipient is ignored'],
     [{type:'direct_send.expired',data:{agent_id:ALICE}},[ALICE],'expired for the open DM refreshes'],
-    [{type:'direct_send.delivered',data:{agent_id:ME}},[ALICE],'a sender agent_id must not suppress the refresh'],
+    [{type:'direct_send.delivered',data:{agent_id:BOB}},[],'delivered for another recipient is ignored'],
+    [{type:'direct_send.delivered',data:{agent_id:ALICE}},[ALICE],'delivered for the open DM refreshes'],
   ]){
     reset();
     S.set('view','dm');S.set('dmTarget',ALICE);
@@ -3510,9 +3494,6 @@ fn gui_push_events_replace_setinterval_polling() {
   const opaqueStart=now;
   for(let t=0;t<=60000;t+=200){advanceTo(opaqueStart+t);ctx.handleWsMsg(opaque);}
   assert.equal(calls.signedPublicPoll.length,2,'60 s of opaque traffic gives 2 backfills');
-  ctx.handleWsMsg({type:'group.public_message',data:{group_id:'g1'}});
-  advanceTo(now+250);
-  assert.equal(calls.signedPublicPoll.length,3,'an identified frame is not held behind the opaque gap');
 
   // 29. Catch-up subscribes when the state fetch failed at mount, unless the user left.
   const origApiSub=ctx.api;
@@ -3537,7 +3518,8 @@ fn gui_push_events_replace_setinterval_polling() {
   // No GUI view shows harness inboxes, so harness_unread_manual_wake refreshes nothing.
   // a2a.* frames are for the local agent or app that runs the A2A task. The GUI
   // has no A2A view, and its DM view omits stream and push DMs (`protocol/a2a`).
-  const NOT_REFRESHES=new Set(['message','gui.show','live','resync','harness_unread_manual_wake','a2a.stream','a2a.stream_end','a2a.push']);
+  // exec.completed is for the durable token only; the GUI holds a session token.
+  const NOT_REFRESHES=new Set(['message','gui.show','live','resync','harness_unread_manual_wake','a2a.stream','a2a.stream_end','a2a.push','exec.completed']);
   const VIEWS=[['home',''],['network',''],['people',''],['dm',''],['discover',''],['presence',''],['space','board'],['space','files']];
   const unhandled=DAEMON_EVENTS.filter(type=>{
     if(NOT_REFRESHES.has(type)||type.startsWith('call.'))return false;
@@ -3617,7 +3599,6 @@ fn gui_push_events_replace_setinterval_polling() {
     assert(release,'mount of B waits on '+held);
     assert.notEqual(confidentiality(),'signed_public','B is not signed_public while it waits on '+held);
     assert.deepEqual(publicSubs(),[],'A subscriptions are dropped before B waits on '+held);
-    ctx.handleWsMsg({type:'group.public_message',data:{}});
     ctx.handleWsMsg({type:'mention',group_id:'gB',topic:'t',author_agent_id:ALICE});
     ctx.handleWsMsg({type:'resync'});
     flushTimers();
@@ -3661,7 +3642,7 @@ fn gui_push_events_replace_setinterval_polling() {
   ctx.api=origApiDm;
   ctx.hydrateDm=async t=>{calls.hydrateDm.push(t);};
 
-  // 34. The daemon has no "delivered" event, so frames that show the recipient
+  // 34. Besides the outcome event, frames that show the recipient
   // is reachable refresh an open DM with an unsettled send.
   const cues=[
     {type:'direct_message',sender:ALICE,payload:b64({text:'ok',ts:5})},
@@ -3780,31 +3761,21 @@ fn gui_push_events_replace_setinterval_polling() {
   ctx.checkNewMachines=async()=>{calls.checkNewMachines++;};
   reset();
 
-  // 39. A DM still unsettled after a cue or catch-up is read again on a
-  // bounded backoff, so a later delivery shows without navigation.
-  const origApiChain=ctx.api;
+  // 39. An unsettled DM is read again when its outcome event arrives, and
+  // never on a timer.
+  const origApiOutcome=ctx.api;
   ctx.hydrateDm=origHydrateDm;
-  let history=()=>'pending';
-  let reads=[];
-  ctx.api=async path=>{
-    if(!path.startsWith('/history?'))return {ok:false};
-    reads.push(now);
-    const state=history();
-    return state===null?{ok:false}:{records:[{msg_id:'m-chain',direction:'Outbound',delivery_state:state}]};
-  };
+  let delivery='pending';
+  let reads=0;
   const runTo=async target=>{
     await flushMicrotasks(20);
     while(now<target){advanceTo(Math.min(now+250,target));await flushMicrotasks(20);}
   };
-  const openDmWith=state=>{
-    reset();
-    reads=[];
-    S.set('view','dm');S.set('dmTarget',ALICE);
-    const row={text:'w',own:true,state,msg_id:'m-chain',timestamp:1};
-    setDm([row]);
-    return row;
+  ctx.api=async path=>{
+    if(!path.startsWith('/history?'))return {ok:false};
+    reads++;
+    return {records:[{msg_id:'m-out',direction:'Outbound',delivery_state:delivery}]};
   };
-  const gaps=()=>reads.slice(1).map((t,i)=>t-reads[i]);
   const triggers={
     presence:()=>ctx.handleWsMsg({type:'presence.online',data:{agent_id:ALICE}}),
     resync:()=>ctx.handleWsMsg({type:'resync'}),
@@ -3813,103 +3784,70 @@ fn gui_push_events_replace_setinterval_polling() {
   };
   for(const [name,trigger] of Object.entries(triggers)){
     for(const [state,raw] of [['queued','pending'],['pending_approval','pending_approval'],['ack_unknown','ack_unknown']]){
-      const row=openDmWith(state);
-      const deliveredAt=now+5000;
-      history=()=>now>=deliveredAt?'delivered':raw;
+      reset();
+      reads=0;delivery=raw;
+      S.set('view','dm');S.set('dmTarget',ALICE);
+      const row={text:'w',own:true,state,msg_id:'m-out',timestamp:1};
+      setDm([row]);
       trigger();
-      await runTo(now+1500);
-      assert.equal(row.state,state,name+': still '+state+' at the first read');
-      assert.equal(reads.length,1,name+': one read so far');
-      await runTo(now+10000);
-      assert.equal(row.state,'delivered',name+': '+state+' converges to delivered');
-      const settledReads=reads.length;
       await runTo(now+120000);
-      assert.equal(reads.length,settledReads,name+': no read after the send settled');
+      assert.equal(row.state,state,name+': still '+state);
+      assert.equal(reads,1,name+': one read, no timed re-read');
       assert.equal(timers.size,0,name+': no timer left');
+      delivery='delivered';
+      ctx.handleWsMsg({type:'direct_send.delivered',data:{agent_id:BOB}});
+      await runTo(now+1000);
+      assert.equal(reads,1,name+': the outcome of another DM reads nothing');
+      ctx.handleWsMsg({type:'direct_send.delivered',data:{agent_id:ALICE}});
+      await runTo(now+1000);
+      assert.equal(row.state,'delivered',name+': '+state+' settles on the outcome event');
+      assert.equal(reads,2);
     }
   }
 
-  // 40. The chain ends when the send never settles, also when every read fails.
-  for(const state of ['pending',null]){
-    openDmWith('queued');
-    history=()=>state;
-    ctx.mountDm();
-    await runTo(now+300000);
-    assert.deepEqual(gaps(),[2000,4000,8000,15000,30000],'backoff, then stop');
-    assert.equal(timers.size,0,'no timer after the last step');
-  }
-
-  const chainTimer=()=>vm.runInContext('dmFollowUpTimer',ctx);
-  // 41. The chain ends when the user leaves the DM or the session ends.
-  history=()=>'pending';
-  ctx.renderView=()=>{};ctx.updateSidebarActive=()=>{};ctx.hideDetail=()=>{};ctx.syncHash=()=>{};
-  for(const [why,leave] of [
-    ['navigation',"navigate('people');"],
-    ['another DM',"navigate('dm',{dmTarget:'"+BOB+"'});"],
-    ['session end',"endSession('done',false);"],
-  ]){
-    openDmWith('queued');
-    ctx.mountDm();
-    await runTo(now+2500);
-    assert.equal(reads.length,2,why+': the chain is running');
-    assert(timers.size>0,why+': the next step is armed');
-    vm.runInContext(leave,ctx);
-    assert.equal(chainTimer(),null,why+' cancels the next step');
-    await runTo(now+120000);
-    assert.equal(reads.length,2,why+': no further read');
-    vm.runInContext("sessionExpired=false;SESSION_TOKEN='test-token';",ctx);
-  }
-  // Leaving while a step is in flight must not arm the next one.
-  openDmWith('queued');
-  ctx.mountDm();
-  await runTo(now+1900);
-  let releaseHistory=null;
-  const chainApi=ctx.api;
-  ctx.api=()=>new Promise(res=>{releaseHistory=res;});
-  await runTo(now+200);
-  assert(releaseHistory,'a chain step is in flight');
-  vm.runInContext("navigate('people');",ctx);
-  releaseHistory({records:[]});
-  await flushMicrotasks(20);
-  assert.equal(timers.size,0,'a late result does not restart the chain');
-  ctx.api=chainApi;
-  ctx.renderView=origRenderView;ctx.updateSidebarActive=origUpdateSidebarActive;ctx.hideDetail=origHideDetail;ctx.syncHash=origSyncHash;
-
-  // 42. Sending starts the chain only when the send stays unsettled.
+  // 40. An unsettled send reads /history once after its response: the outcome
+  // event may have arrived first. After that only an event reads it.
   const dmIn=getEl('dm-in');
-  for(const [resp,state,settles] of [
+  for(const [resp,state,unsettled] of [
     [{ok:true,outcome:'queued'},'queued',true],
     [{ok:false,reason:'queued_pending_approval',error:'held'},'pending_approval',true],
     [{ok:false,outcome:'ack_unknown',error:'timeout'},'ack_unknown',true],
     [{ok:true,outcome:'delivered'},'delivered',false],
   ]){
-    reset();
-    reads=[];
-    S.set('view','dm');S.set('dmTarget',ALICE);
-    setDm([]);
-    let payload='';
-    const deliveredAt=now+5000;
-    ctx.api=async(path,opt)=>{
-      if(path==='/direct/send'){payload=JSON.parse(opt.body).payload;return resp;}
-      if(!path.startsWith('/history?'))return {ok:false};
-      reads.push(now);
-      const raw=state==='queued'?'pending':state;
-      return {records:[{msg_id:'m-sent',direction:'Outbound',author_agent:ME,sent_at_ms:now,payload,delivery_state:now>=deliveredAt?'delivered':raw}]};
-    };
-    dmIn.value='hello '+state;
-    await ctx.sendDm();
-    const sent=vm.runInContext("dmHistory['"+ALICE+"'][0]",ctx);
-    assert.equal(sent.state,state);
-    await runTo(now+120000);
-    assert.equal(sent.state,'delivered',state+' send ends as delivered');
-    assert.equal(reads.length,settles?2:0,state+' send: reads of /history');
-    assert.equal(timers.size,0);
+    for(const deliveredBeforeResponse of [false,true]){
+      if(deliveredBeforeResponse&&!unsettled)continue;
+      reset();
+      reads=0;
+      delivery=deliveredBeforeResponse?'delivered':(state==='queued'?'pending':state);
+      S.set('view','dm');S.set('dmTarget',ALICE);
+      setDm([]);
+      let payload='';
+      ctx.api=async(path,opt)=>{
+        if(path==='/direct/send'){payload=JSON.parse(opt.body).payload;return resp;}
+        if(!path.startsWith('/history?'))return {ok:false};
+        reads++;
+        return {records:[{msg_id:'m-sent',direction:'Outbound',author_agent:ME,sent_at_ms:now,payload,delivery_state:delivery}]};
+      };
+      dmIn.value='hello '+state;
+      await ctx.sendDm();
+      const sent=vm.runInContext("dmHistory['"+ALICE+"'][0]",ctx);
+      await runTo(now+120000);
+      assert.equal(reads,unsettled?1:0,state+' send: reads of /history');
+      assert.equal(sent.state,deliveredBeforeResponse?'delivered':state);
+      assert.equal(timers.size,0);
+      if(unsettled&&!deliveredBeforeResponse){
+        delivery='delivered';
+        ctx.handleWsMsg({type:'direct_send.delivered',data:{agent_id:ALICE}});
+        await runTo(now+1000);
+        assert.equal(sent.state,'delivered',state+' send settles on the event');
+      }
+    }
   }
-  ctx.api=origApiChain;
+  ctx.api=origApiOutcome;
   ctx.hydrateDm=async t=>{calls.hydrateDm.push(t);};
   setDm([]);
 
-  // 43. Catch-up of the board and files views: one retry, one request at a time.
+  // 41. Catch-up of the board and files views: one retry, one request at a time.
   const catchUps={
     'ws open':()=>ctx.catchUpAfterWsOpen(),
     resync:()=>{ctx.handleWsMsg({type:'resync'});flushTimers();},
@@ -3959,9 +3897,9 @@ fn gui_push_events_replace_setinterval_polling() {
   transferReplies[0]({transfers:[{filename:'old.bin'}]});
   await older;
   assert(getEl('file-transfers').innerHTML.includes('new.bin'),'the newer transfers response stays');
-  ctx.api=origApiChain;
+  ctx.api=origApiOutcome;
 
-  // 44. Churn does not delay a refresh that is already queued.
+  // 42. Churn does not delay a refresh that is already queued.
   reset();
   S.set('view','home');
   ctx.handleWsMsg({type:'status',data:{}});
@@ -3977,7 +3915,7 @@ fn gui_push_events_replace_setinterval_polling() {
   advanceTo(now+100);
   assert.equal(calls.pollDash,2,'also when the churn gap is running');
 
-  // 45. Joined-group events refresh the network view, only while it is open.
+  // 43. Joined-group events refresh the network view, only while it is open.
   reset();
   S.set('view','network');
   ctx.handleWsMsg({type:'group.member_changed',data:{group_id:'g1'}});
@@ -3989,7 +3927,7 @@ fn gui_push_events_replace_setinterval_polling() {
   flushTimers();
   assert.equal(calls.pollNetworkView,0,'group.* leaves a closed network view alone');
 
-  // 46. endSession clears timers that /peers/events asked for.
+  // 44. endSession clears timers that /peers/events asked for.
   reset();
   S.set('view','network');
   ctx.schedulePeerEventsRefresh();
@@ -3998,7 +3936,7 @@ fn gui_push_events_replace_setinterval_polling() {
   assert.equal(vm.runInContext('Object.keys(pushRefreshTimers).length',ctx),0,'no refresh timer after the session ended');
   vm.runInContext("sessionExpired=false;SESSION_TOKEN='test-token';",ctx);
 
-  // 47. People joins the contacts request that startup has in flight.
+  // 45. People joins the contacts request that startup has in flight.
   reset();
   S.set('view','people');
   let releaseContacts=null;
