@@ -2793,6 +2793,11 @@ fn gui_push_events_replace_setinterval_polling() {
   ctx.handleWsMsg({type:'harness.foreign_wake_unblocked',data:{}});
   flushTimers();
   assert.equal(calls.pollDash,1,'harness.foreign_wake_unblocked refreshes home dashboard');
+  reset();
+  S.set('view','home');
+  ctx.handleWsMsg({type:'harness_unread_manual_wake',data:{}});
+  flushTimers();
+  assert.equal(calls.pollDash,1,'harness_unread_manual_wake refreshes home dashboard');
 
   // 5. presence.* events refresh contacts, machines, and active home/network/presence views.
   reset();

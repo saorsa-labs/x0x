@@ -75,6 +75,7 @@ pub(super) use files::{
     file_request_decline_handler, file_requests_handler, file_send_handler,
     file_transfer_status_handler, file_transfers_handler, handle_file_message, FileChunkAckSlot,
     PendingChunkAckQueue, FILE_ACK_MAX_IN_FLIGHT, FILE_CONTROL_ACK_MAX_IN_FLIGHT,
+    FILE_PROGRESS_EVENT,
 };
 pub(super) use grants::{
     emit_grant_received, emit_grant_revoked, grants_issue, grants_list, grants_received,

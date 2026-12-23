@@ -972,8 +972,6 @@ fn slow_consumer_close_message() -> axum::extract::ws::Message {
     }))
 }
 
-const BROADCAST_RESYNC_STREAM: &str = "broadcast";
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResyncStream {
     DirectRequest,
@@ -990,7 +988,7 @@ impl ResyncStream {
             Self::GroupJoinRequest => super::sse::GROUP_JOIN_REQUEST_EVENT,
             Self::GrantDataChanged => super::data_read::GRANT_DATA_CHANGED_EVENT,
             Self::DirectSend => "direct_send",
-            Self::Broadcast => BROADCAST_RESYNC_STREAM,
+            Self::Broadcast => super::sse::BROADCAST_RESYNC_STREAM,
         }
     }
 }
@@ -1745,6 +1743,10 @@ const WS_PASSTHROUGH_EVENT_PREFIXES: &[&str] = &[
     "presence.",
     "identity.",
     "system.",
+    "harness.",
+    super::harness_supervisor::HARNESS_UNREAD_MANUAL_WAKE_EVENT,
+    "names.",
+    "key_move.",
 ];
 
 fn is_ws_passthrough_broadcast_type(event_type: &str) -> bool {
@@ -1875,6 +1877,43 @@ async fn kv_or_task_event_visible_to_session(state: &AppState, data: &serde_json
     has_identifier != has_lag_null
 }
 
+/// Owner-sync registers whose content a browser session token can read
+/// (`GET /home`, `GET /sync/devices`).
+const SESSION_READABLE_OWNER_REGISTERS: &[&str] = &["devices", "home"];
+
+fn is_session_readable_register(register: &serde_json::Value) -> bool {
+    register
+        .as_str()
+        .is_some_and(|name| SESSION_READABLE_OWNER_REGISTERS.contains(&name))
+}
+
+/// Remove from an `owner.synced` event the register names that a session token
+/// must not learn about. Other events pass through unchanged.
+pub(in crate::server) fn redact_passthrough_for_actor(
+    mut event: super::sse::SseEvent,
+    durable_owner: bool,
+) -> super::sse::SseEvent {
+    if !durable_owner && event.event_type == super::push_bridges::OWNER_SYNCED_EVENT {
+        if let Some(registers) = event
+            .data
+            .get_mut("registers")
+            .and_then(|r| r.as_array_mut())
+        {
+            registers.retain(is_session_readable_register);
+        }
+    }
+    event
+}
+
+/// An unjoined group has no local policy to check, and its card is public
+/// directory data. A group this install holds keeps the Home / OwnerCertified
+/// fence.
+async fn discovered_group_visible_to_session(state: &AppState, group_id: &str) -> bool {
+    let groups = state.named_groups.read().await;
+    super::resolve_group_entry_locked(&groups, group_id)
+        .is_none_or(|(_, info)| !super::group_access::is_home_or_owner_certified(info))
+}
+
 pub(in crate::server) async fn passthrough_broadcast_visible_to_actor(
     state: &AppState,
     event: &super::sse::SseEvent,
@@ -1887,7 +1926,12 @@ pub(in crate::server) async fn passthrough_broadcast_visible_to_actor(
     // session-readable or public namespaces, and apply the Home /
     // OwnerCertified group fence to group-scoped events.
     match event.event_type.as_str() {
-        "status" => true,
+        "status" | super::push_bridges::IDENTITY_REVOKED_EVENT => true,
+        super::push_bridges::OWNER_SYNCED_EVENT => event
+            .data
+            .get("registers")
+            .and_then(|r| r.as_array())
+            .is_some_and(|registers| registers.iter().any(is_session_readable_register)),
         t if t.starts_with("file:")
             || t.starts_with("presence.")
             || t.starts_with("direct_send.")
@@ -1904,6 +1948,9 @@ pub(in crate::server) async fn passthrough_broadcast_visible_to_actor(
             else {
                 return false;
             };
+            if t == super::push_bridges::GROUP_DISCOVERED_EVENT {
+                return discovered_group_visible_to_session(state, gid).await;
+            }
             super::sse::group_join_request_visible_to_actor(state, gid, false).await
         }
         t if t.starts_with("kv:") || t.starts_with("task:") => {
@@ -2090,6 +2137,9 @@ fn spawn_navigation_forwarder(
                             }
                             continue;
                         }
+                        super::push_bridges::IDENTITY_REVOKED_RESYNC_EVENT => WsOutbound::Resync {
+                            stream: super::push_bridges::IDENTITY_REVOKED_EVENT.to_string(),
+                        },
                         "gui.show" => {
                             // `POST /gui/show` does not use this broadcast. It
                             // confirms a slot on the session queue first. A full
@@ -2164,7 +2214,10 @@ fn spawn_navigation_forwarder(
                             {
                                 continue;
                             }
-                            WsOutbound::Broadcast(event)
+                            WsOutbound::Broadcast(redact_passthrough_for_actor(
+                                event,
+                                durable_owner,
+                            ))
                         }
                         _ => continue,
                     };
@@ -2207,7 +2260,10 @@ fn spawn_navigation_forwarder(
                                 ResyncStream::GroupJoinRequest,
                             ) != FeedOutcome::Closed
                         }
-                        WsOutbound::Broadcast(ev) if ev.event_type == "file:request" => {
+                        WsOutbound::Broadcast(ev)
+                            if ev.event_type == "file:request"
+                                || ev.event_type == super::sse::GROUP_SECURE_MESSAGE_EVENT =>
+                        {
                             feed_request_droppable(
                                 &call_tx,
                                 out,
@@ -2717,6 +2773,16 @@ async fn handle_ws_connection(
                         let Some(msg) = maybe_msg else {
                             break;
                         };
+                        let evicted = direct_rx.take_evicted();
+                        if evicted > 0 {
+                            tracing::warn!(evicted, session_id = %sid, "[6/6 x0xd] direct WS session lost queued direct messages");
+                            let resync = WsOutbound::Resync {
+                                stream: super::sse::DIRECT_MESSAGE_RESYNC_STREAM.to_string(),
+                            };
+                            if !feed_critical(&tx, resync, &dm_stats, &dm_slow_close, &dm_counted) {
+                                break;
+                            }
+                        }
                         if msg
                             .trust_decision
                             .is_some_and(|d| d != crate::trust::TrustDecision::Accept)
@@ -9621,6 +9687,38 @@ mod tests {
     }
 
     #[test]
+    fn owner_synced_names_only_session_readable_registers_to_a_session() {
+        let event = || super::super::sse::SseEvent {
+            event_type: "owner.synced".to_string(),
+            data: serde_json::json!({ "registers": ["devices", "home", "names", "policies"] }),
+        };
+        assert_eq!(
+            redact_passthrough_for_actor(event(), false).data["registers"],
+            serde_json::json!(["devices", "home"])
+        );
+        assert_eq!(
+            redact_passthrough_for_actor(event(), true).data,
+            event().data
+        );
+    }
+
+    #[test]
+    fn harness_names_and_key_move_events_are_forwarded_on_ws() {
+        for event_type in [
+            "harness.any",
+            "harness_unread_manual_wake",
+            "names.suggestion_received",
+            "names.changed",
+            "key_move.activated",
+            "grant.received",
+            "group.secure_message",
+            "file:progress",
+        ] {
+            assert!(is_ws_passthrough_broadcast_type(event_type), "{event_type}");
+        }
+    }
+
+    #[test]
     fn ws_passthrough_predicate_excludes_dedicated_outbound_types() {
         assert!(!is_ws_passthrough_broadcast_type(
             super::super::sse::GROUP_JOIN_REQUEST_EVENT
@@ -9719,13 +9817,28 @@ mod tests {
                         ),
                         (
                             "owner.synced",
-                            serde_json::json!({ "registers": ["devices", "names"] }),
+                            serde_json::json!({ "registers": ["names", "policies"] }),
+                        ),
+                        ("owner.synced", serde_json::json!({})),
+                        (
+                            "grant.issued",
+                            serde_json::json!({ "grant_id": "ab".repeat(32) }),
+                        ),
+                        ("names.changed", serde_json::json!({ "kinds": ["pins"] })),
+                        (
+                            "names.suggestion_received",
+                            serde_json::json!({ "label": "bob" }),
                         ),
                         (
-                            "identity.revoked",
+                            "key_move.activated",
+                            serde_json::json!({ "agent_id": "66".repeat(32) }),
+                        ),
+                        ("harness.other", serde_json::json!({})),
+                        (
+                            "group.secure_message",
                             serde_json::json!({
-                                "subject_kind": "agent",
-                                "subject": "99".repeat(32),
+                                "group_id": "ff".repeat(32),
+                                "msg_id": "11".repeat(32),
                             }),
                         ),
                         (
@@ -9847,6 +9960,28 @@ mod tests {
                     }
 
                     let visible: Vec<(&str, serde_json::Value)> = vec![
+                        (
+                            "identity.revoked",
+                            serde_json::json!({
+                                "kind": "agent",
+                                "agent_id": "99".repeat(32),
+                            }),
+                        ),
+                        (
+                            "owner.synced",
+                            serde_json::json!({ "registers": ["devices", "home"] }),
+                        ),
+                        (
+                            "group.discovered",
+                            serde_json::json!({ "group_id": "ee".repeat(32) }),
+                        ),
+                        (
+                            "group.secure_message",
+                            serde_json::json!({
+                                "group_id": pub_gid,
+                                "msg_id": "12".repeat(32),
+                            }),
+                        ),
                         (
                             "kv:changed",
                             serde_json::json!({ "store_id": null, "lagged": true }),
@@ -10059,13 +10194,6 @@ mod tests {
                             serde_json::json!({ "registers": ["names"] }),
                         ),
                         (
-                            "identity.revoked",
-                            serde_json::json!({
-                                "subject_kind": "agent",
-                                "subject": "aa".repeat(32),
-                            }),
-                        ),
-                        (
                             "kv:changed",
                             serde_json::json!({
                                 "store_id": format!("x0x/group/{home_gid}/kv/s1"),
@@ -10092,6 +10220,10 @@ mod tests {
                     }
 
                     let visible: Vec<(&str, serde_json::Value)> = vec![
+                        (
+                            "identity.revoked",
+                            serde_json::json!({ "kind": "agent", "agent_id": "aa".repeat(32) }),
+                        ),
                         (
                             "direct.request.accepted",
                             serde_json::json!({ "id": dm_id }),
@@ -10442,13 +10574,11 @@ mod tests {
                 serde_json::json!({ "family_id": 1 }),
             ),
             frame(
-                "identity.revoked",
-                serde_json::json!({ "subject_kind": "agent" }),
-            ),
-            frame(
                 "owner.synced",
-                serde_json::json!({ "registers": ["devices"] }),
+                serde_json::json!({ "registers": ["names"] }),
             ),
+            frame("names.changed", serde_json::json!({ "kinds": ["pins"] })),
+            frame("key_move.activated", serde_json::json!({})),
             frame("grant.received", serde_json::json!({ "grant_id": "g1" })),
             frame(
                 "system.revocation_status",
@@ -10471,9 +10601,18 @@ mod tests {
             ),
         ];
         let visible = [
+            frame("identity.revoked", serde_json::json!({ "kind": "agent" })),
+            frame(
+                "owner.synced",
+                serde_json::json!({ "registers": ["devices"] }),
+            ),
             frame(
                 "group.discovered",
                 serde_json::json!({ "group_id": pub_gid }),
+            ),
+            frame(
+                "group.discovered",
+                serde_json::json!({ "group_id": "ee".repeat(32) }),
             ),
             frame(
                 "kv:changed",
