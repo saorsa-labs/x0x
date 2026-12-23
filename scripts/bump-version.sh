@@ -3,9 +3,9 @@
 # Bump the project version in EVERY file the release `version_sync` gate
 # checks, in one shot, so a release can never fail because one copy was
 # forgotten (the recurring SKILL.md drift that broke the 0.22.1 and 0.23.0
-# tags). The version lives in four hand-maintained places — Cargo.toml's
-# [package] version, SKILL.md's frontmatter, the static agent card, and
-# README.md's agent-install-prompt link — all MUST agree with the release tag.
+# tags). Cargo.toml's [package] version, SKILL.md's frontmatter and installer
+# pins, install-facts.json, the static agent card, the agent install docs, and
+# README.md's agent-install-prompt link all MUST agree with the release tag.
 # Always bump via this script (or `just bump-version`) instead of
 # hand-editing these files.
 #
@@ -103,19 +103,46 @@ updated, count = re.subn(
 )
 if count != 1:
     raise SystemExit("Cannot safely update version in SKILL.md")
-replacements[skill_path] = updated
+
+# SKILL.md's generated install block is rendered from install-facts.json, so
+# both files must move together or sync-install-manifests.py --check fails.
+facts_path = Path("docs/manifests/install-facts.json")
+facts_text = facts_path.read_bytes().decode("utf-8")
+for pin_path, pin_text, assets in (
+    (skill_path, updated, ("install.sh", "install.sh.sha256", "install.ps1")),
+    (facts_path, facts_text, ("install.sh",)),
+):
+    for asset in assets:
+        pin_text, count = re.subn(
+            rf"(releases/download/v)[0-9]+\.[0-9]+\.[0-9]+(/{re.escape(asset)})(?![\w.])",
+            rf"\g<1>{version}\g<2>",
+            pin_text,
+        )
+        if count < 1:
+            raise SystemExit(f"Cannot safely update {asset} release pin in {pin_path}")
+    replacements[pin_path] = pin_text
 
 prompt_path = Path("docs/agent-install-prompt.md")
-prompt_text = prompt_path.read_bytes().decode("utf-8")
+prompt_text, count = re.subn(
+    r"(blob/v)[0-9]+\.[0-9]+\.[0-9]+(/SKILL\.md#install-x0x-for-your-human)",
+    rf"\g<1>{version}\g<2>",
+    prompt_path.read_bytes().decode("utf-8"),
+)
+if count != 1:
+    raise SystemExit("Cannot safely update SKILL.md link in docs/agent-install-prompt.md")
+replacements[prompt_path] = prompt_text
+
+procedure_path = Path("docs/agent-install-procedure.md")
+procedure_text = procedure_path.read_bytes().decode("utf-8")
 for pattern, repl, label in (
     (r"(?m)^X0X_RELEASE:\s*v[^\n]*", f"X0X_RELEASE: v{version}", "X0X_RELEASE"),
     (r"(`x0x )[0-9]+\.[0-9]+\.[0-9]+(`)", rf"\g<1>{version}\g<2>", "x0x --version example"),
     (r"(?m)^(TAG=v)[0-9]+\.[0-9]+\.[0-9]+(\s+# the value of X0X_RELEASE)", rf"\g<1>{version}\g<2>", "Step 2 TAG"),
 ):
-    prompt_text, count = re.subn(pattern, repl, prompt_text, count=1)
+    procedure_text, count = re.subn(pattern, repl, procedure_text, count=1)
     if count != 1:
-        raise SystemExit(f"Cannot safely update {label} in docs/agent-install-prompt.md")
-replacements[prompt_path] = prompt_text
+        raise SystemExit(f"Cannot safely update {label} in docs/agent-install-procedure.md")
+replacements[procedure_path] = procedure_text
 
 readme_path = Path("README.md")
 readme_text = readme_path.read_bytes().decode("utf-8")
@@ -174,10 +201,12 @@ echo "Bumped to $VERSION:"
 grep -m1 '^version = ' Cargo.toml | sed 's/^/  Cargo.toml  /'
 grep -m1 '^version:'   SKILL.md   | sed 's/^/  SKILL.md    /'
 python3 -c 'import json; print("  agent.json  version:", json.load(open(".well-known/agent.json"))["version"])'
-grep -m1 '^X0X_RELEASE:' docs/agent-install-prompt.md | sed 's/^/  prompt      /'
+grep -om1 'releases/download/v[^/]*/install\.sh' SKILL.md | sed 's/^/  installer   /'
+grep -om1 'blob/v[^/]*/SKILL\.md' docs/agent-install-prompt.md | sed 's/^/  prompt      /'
+grep -m1 '^X0X_RELEASE:' docs/agent-install-procedure.md | sed 's/^/  procedure   /'
 grep -om1 'blob/v[^/]*/docs/agent-install-prompt\.md' README.md | sed 's/^/  README.md   /'
 
-# Prove all four are now in sync (and consistent with a vX.Y.Z tag) using the
+# Prove the version files are now in sync (and consistent with a vX.Y.Z tag) using the
 # same validator the release workflow runs — fail loudly if anything drifted.
 if [[ -f .github/scripts/validate_release_metadata.py ]]; then
     echo

@@ -126,6 +126,11 @@ def promoted_job_needs_violations(text):
         'publish-promoted-release.yml')
 
 
+VERSION_FILES = ['Cargo.toml', 'SKILL.md', 'docs/agent-install-prompt.md',
+                 'docs/agent-install-procedure.md',
+                 'docs/manifests/install-facts.json', 'README.md']
+
+
 class ReleaseCardTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -135,6 +140,8 @@ class ReleaseCardTests(unittest.TestCase):
                      Path('Cargo.toml'), Path('SKILL.md'),
                      Path('scripts/bump-version.sh'),
                      Path('docs/agent-install-prompt.md'),
+                     Path('docs/agent-install-procedure.md'),
+                     Path('docs/manifests/install-facts.json'),
                      Path('docs/AGENT_CARD.md'),
                      Path('docs/sdk-quickstart.md'),
                      Path('README.md')]:
@@ -224,9 +231,17 @@ class ReleaseCardTests(unittest.TestCase):
         self.assertEqual(self.validate(tag='9.8.7').returncode, 0)
         self.assertEqual(self.validate(tag='9.8.6').returncode, 1)
         prompt_text = (self.root / 'docs/agent-install-prompt.md').read_text(encoding='utf-8')
-        self.assertIn('X0X_RELEASE: v9.8.7', prompt_text)
-        self.assertIn('x0x 9.8.7', prompt_text)
-        self.assertIn('TAG=v9.8.7', prompt_text)
+        self.assertIn('blob/v9.8.7/SKILL.md#install-x0x-for-your-human', prompt_text)
+        procedure_text = (self.root / 'docs/agent-install-procedure.md').read_text(encoding='utf-8')
+        self.assertIn('X0X_RELEASE: v9.8.7', procedure_text)
+        self.assertIn('x0x 9.8.7', procedure_text)
+        self.assertIn('TAG=v9.8.7', procedure_text)
+        skill_text = (self.root / 'SKILL.md').read_text(encoding='utf-8')
+        for asset in ('install.sh ', 'install.sh.sha256', 'install.ps1'):
+            self.assertIn('releases/download/v9.8.7/' + asset, skill_text)
+        self.assertNotIn('releases/download/v' + self.version, skill_text)
+        facts = json.loads((self.root / 'docs/manifests/install-facts.json').read_text())
+        self.assertTrue(facts['installer_url'].endswith('/v9.8.7/install.sh'))
         readme_text = (self.root / 'README.md').read_text(encoding='utf-8')
         self.assertIn('blob/v9.8.7/docs/agent-install-prompt.md', readme_text)
         self.assertIn('Swap `v9.8.7` for the newest tag', readme_text)
@@ -264,7 +279,7 @@ class ReleaseCardTests(unittest.TestCase):
                 for name in ['Cargo.toml', 'SKILL.md']:
                     shutil.copyfile(ROOT / name, self.root / name)
                 (self.root / CARD).write_text(card_text)
-                paths = [Path('Cargo.toml'), Path('SKILL.md'), CARD, Path('docs/agent-install-prompt.md'), Path('README.md')]
+                paths = [Path(name) for name in VERSION_FILES] + [CARD]
                 before = {path: (self.root / path).read_bytes() for path in paths}
                 result = subprocess.run(['bash', 'scripts/bump-version.sh', '9.8.7'],
                                         cwd=self.root, capture_output=True, text=True)
@@ -273,12 +288,12 @@ class ReleaseCardTests(unittest.TestCase):
                                  before, 'validation failure must not partially bump versions')
 
     def test_unmatched_version_file_leaves_inputs_unchanged(self):
-        for broken in ['Cargo.toml', 'SKILL.md', 'docs/agent-install-prompt.md', 'README.md']:
+        for broken in VERSION_FILES:
             with self.subTest(broken=broken):
-                for name in ['Cargo.toml', 'SKILL.md', 'docs/agent-install-prompt.md', 'README.md']:
+                for name in VERSION_FILES:
                     shutil.copyfile(ROOT / name, self.root / name)
                 (self.root / broken).write_text('no version field here\n')
-                paths = [Path('Cargo.toml'), Path('SKILL.md'), CARD, Path('docs/agent-install-prompt.md'), Path('README.md')]
+                paths = [Path(name) for name in VERSION_FILES] + [CARD]
                 before = {path: (self.root / path).read_bytes() for path in paths}
                 result = subprocess.run(['bash', 'scripts/bump-version.sh', '9.8.7'],
                                         cwd=self.root, capture_output=True, text=True)

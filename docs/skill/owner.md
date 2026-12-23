@@ -119,7 +119,7 @@ Rider tokens are **deny-by-default**: every route not listed returns **403** bef
 
 DM wake triggers, defaults, and setup: [harness DM wake guide](https://github.com/saorsa-labs/x0x/blob/main/docs/harness-dm-wake.md).
 
-Riders auto-refresh via `POST /rider/refresh` (ML-DSA-65 v2 PoP) within family ceilings; token reuse revokes the family (`x0x harness renew <label>` recovers a dropped refresh), and peers can pause refresh via `POST /rider/veto` (owner clears with `x0x owner riders clear-vetoes <id>`).
+Riders auto-refresh via `POST /rider/refresh` (ML-DSA-65 v2 PoP) within family ceilings; token reuse revokes the family (`x0x harness renew <label>` recovers a dropped refresh), and peers can pause refresh via `x0x harness veto` (`POST /rider/veto`) (owner clears with `x0x owner riders clear-vetoes <id>`).
 
 Rider sends are daemon-signed with a provenance envelope **inside the signed bytes** (`sub_agent_id`, token id/hash, scope, sub-agent-signed delegation, ~10 KB) — receivers verify the owner certificate and capability signature, then enforce policy against the **sub-agent**. Home (`MlsEncrypted`/TreeKEM) also requires a roster role; TreeKEM member adds need `treekem_key_package_b64` from an ACP-attached instance.
 

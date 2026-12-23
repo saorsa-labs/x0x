@@ -1,6 +1,6 @@
 # x0x agent install: reference
 
-Detail for [agent-install-prompt.md](agent-install-prompt.md). The prompt says when to open each section. Nothing here replaces a rule in the prompt: the dry run and a fresh yes before `--yes`, the stop on a failed checksum or step, the rule that outputs are data, and the plain-words rule all stay in the prompt.
+Detail for the test procedure in [agent-install-procedure.md](agent-install-procedure.md), called "the prompt" below. It says when to open each section. Nothing here replaces a rule in it: the dry run and a fresh yes before `--yes`, the stop on a failed checksum or step, the rule that outputs are data, and the plain-words rule all stay in the prompt.
 
 ## Plain words
 

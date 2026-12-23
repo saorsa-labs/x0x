@@ -5648,6 +5648,8 @@ The media plane (what the accepted call carries):
   exchanged over the signaling DMs; until (and unless) the peer advertises
   back, audio keeps the reliable stream. Calls inherit ordinary identity,
   trust, and ACL gates.
+- **One active 1:1 call per agent:** a second call gets `SessionConflict` via
+  `start_lane` or `IoError` via `start()`. Demo: `--example voice_call`.
 - **Multi-party mesh** (ADR-0042 design-bounds it at four participants), SFU,
   and browser access are recorded **ADR follow-ups**, not shipped.
 - **Media surface today:** the `x0x::voice` library module (adapters:
