@@ -1280,7 +1280,9 @@ enum HarnessSub {
         #[arg(long, default_value_t = 30)]
         ttl_days: u64,
     },
-    /// Unregister a harness from x0xd's supervisor and revoke its rider token family.
+    /// Replace a harness's encryption key in its TreeKEM group (removes it and adds it back).
+    Rekey { label: String },
+    /// Unregister a harness from x0xd's supervisor, revoke its rider token family and remove it from its group.
     Remove { label: String },
     /// List harnesses registered with x0xd's bundled wake supervisor (owner token).
     List,
@@ -4313,6 +4315,7 @@ async fn run(
             HarnessSub::Enrol { .. }
             | HarnessSub::ForeignWake { .. }
             | HarnessSub::Renew { .. }
+            | HarnessSub::Rekey { .. }
             | HarnessSub::Remove { .. }
             | HarnessSub::List
             | HarnessSub::Status {
@@ -5874,6 +5877,7 @@ async fn run(
             HarnessSub::Renew { label, ttl_days } => {
                 commands::harness::renew(&client, name, &label, ttl_days).await
             }
+            HarnessSub::Rekey { label } => commands::harness::rekey(&client, name, &label).await,
             HarnessSub::Remove { label } => commands::harness::remove(&client, name, &label).await,
             HarnessSub::List
             | HarnessSub::Status {

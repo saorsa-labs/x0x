@@ -14,7 +14,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
+use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::cli::{DaemonClient, OutputFormat};
 use x0x_api::harness::{
@@ -27,6 +29,7 @@ pub use x0x_client::rider::{
 use x0x_client::rider::{
     load_or_generate_keypair, save_local_state, save_rider_token, validate_label, write_secret_file,
 };
+use x0x_identity::identity::AgentKeypair;
 use x0x_identity::rider::sign_rider_delegation_v2;
 
 const DEFAULT_SCOPES: &[&str] = &[
@@ -785,15 +788,369 @@ async fn enrol_in_dir(
     Ok(())
 }
 
-fn is_active_group_member(members_resp: &serde_json::Value, agent_id: &str) -> bool {
-    members_resp["members"].as_array().is_some_and(|members| {
-        members.iter().any(|member| {
-            member["agent_id"].as_str() == Some(agent_id)
-                && member["state"]
-                    .as_str()
-                    .is_some_and(|state| state.eq_ignore_ascii_case("active"))
-        })
+fn active_group_member<'a>(
+    members_resp: &'a serde_json::Value,
+    agent_id: &str,
+) -> Option<&'a serde_json::Value> {
+    members_resp["members"].as_array()?.iter().find(|member| {
+        member["agent_id"].as_str() == Some(agent_id)
+            && member["state"]
+                .as_str()
+                .is_some_and(|state| state.eq_ignore_ascii_case("active"))
     })
+}
+
+/// Written once the daemon has accepted a TreeKEM leaf made from this seed.
+fn treekem_seed_path(data_dir: &Path, label: &str, gid: &str) -> PathBuf {
+    let name = blake3::hash(gid.as_bytes()).to_hex();
+    harness_dir(data_dir, label).join(format!("treekem-{name}.seed"))
+}
+
+fn load_rider_keypair(data_dir: &Path, label: &str) -> Result<AgentKeypair> {
+    let path = harness_dir(data_dir, label).join("agent.key");
+    let bytes = Zeroizing::new(std::fs::read(&path).with_context(|| {
+        format!(
+            "could not read the agent key of harness {label:?} ({})",
+            path.display()
+        )
+    })?);
+    x0x_identity::storage::deserialize_agent_keypair(&bytes)
+        .with_context(|| format!("could not decode the agent key of harness {label:?}"))
+}
+
+fn rider_treekem_seed(kp: &AgentKeypair, gid: &str, random: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    let secret = Zeroizing::new(kp.to_bytes().1);
+    let mut hasher = blake3::Hasher::new_derive_key("x0x harness rider treekem seed v1");
+    for part in [secret.as_slice(), gid.as_bytes(), random.as_slice()] {
+        hasher.update(&(part.len() as u64).to_le_bytes());
+        hasher.update(part);
+    }
+    Zeroizing::new(*hasher.finalize().as_bytes())
+}
+
+/// Seat the rider in `gid` with a new secret TreeKEM key.
+async fn admit_rider(
+    client: &DaemonClient,
+    data_dir: &Path,
+    label: &str,
+    gid: &str,
+    kp: &AgentKeypair,
+) -> Result<()> {
+    let mut random = Zeroizing::new([0u8; 32]);
+    rand::rngs::OsRng
+        .try_fill_bytes(random.as_mut_slice())
+        .context("could not read OS randomness for the group key")?;
+    let member = x0x_identity::mls_member::prepare_member(
+        kp.agent_id(),
+        &rider_treekem_seed(kp, gid, &random),
+    )
+    .context("could not create the group key")?;
+    client
+        .post(
+            &format!("/groups/{gid}/members"),
+            &serde_json::json!({
+                "agent_id": hex::encode(kp.agent_id().as_bytes()),
+                "display_name": label,
+                "treekem_key_package_b64": BASE64.encode(member.key_package_bytes()),
+            }),
+        )
+        .await?;
+    if matches!(is_treekem_group(client, gid).await, Ok(false)) {
+        return Ok(());
+    }
+    write_secret_file(&treekem_seed_path(data_dir, label, gid), random.as_slice())
+        .context("the group accepted the rider, but its key seed could not be saved")
+}
+
+fn has_treekem_binding(state: &serde_json::Value) -> bool {
+    state["security_binding"]
+        .as_str()
+        .is_some_and(|binding| binding.starts_with("treekem:"))
+}
+
+async fn is_treekem_group(client: &DaemonClient, gid: &str) -> Result<bool> {
+    let state = client.get(&format!("/groups/{gid}/state")).await?;
+    Ok(has_treekem_binding(&state))
+}
+
+#[derive(Deserialize)]
+struct SavedGroup {
+    #[serde(default)]
+    state_hash: String,
+    #[serde(default)]
+    members_v2: BTreeMap<String, SavedMember>,
+}
+
+#[derive(Deserialize)]
+struct SavedMember {
+    role: String,
+    state: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    treekem_key_package_b64: Option<String>,
+}
+
+/// The members of `gid` from the daemon's own files. No API returns a member's
+/// key package. The files count only if they hold the state the daemon reports.
+fn saved_group_members(
+    data_dir: &Path,
+    gid: &str,
+    live_state_hash: &str,
+) -> Option<BTreeMap<String, SavedMember>> {
+    ["home-suite-groups.json", "named_groups.json"]
+        .iter()
+        .find_map(|file| {
+            let raw = Zeroizing::new(std::fs::read(data_dir.join(file)).ok()?);
+            let mut groups: HashMap<String, SavedGroup> = serde_json::from_slice(&raw).ok()?;
+            let group = groups.remove(gid)?;
+            // An owner-certified group has an empty placeholder in named_groups.json.
+            (group.state_hash == live_state_hash && !group.members_v2.is_empty())
+                .then_some(group.members_v2)
+        })
+}
+
+/// Whether `member` is seated with the key that x0x 0.67.1 and older derived
+/// from its public ids. Key package signatures are randomized, so this compares
+/// the public keys. `None` when the key package cannot be read.
+fn has_public_input_key(member_id: &str, gid: &str, member: &SavedMember) -> Option<bool> {
+    let package = BASE64
+        .decode(member.treekem_key_package_b64.as_deref()?)
+        .ok()?;
+    let seated: saorsa_mls::KeyPackage = postcard::from_bytes(&package).ok()?;
+    let seed = blake3::hash(format!("x0x.harness.tk|{member_id}|{gid}").as_bytes());
+    let public = x0x_identity::mls_member::identity_from_seed(seed.as_bytes())
+        .ok()?
+        .key_package;
+    Some(
+        seated.verifying_key == public.verifying_key
+            || seated.agreement_key == public.agreement_key,
+    )
+}
+
+struct GroupLeaves {
+    treekem: bool,
+    members: Option<BTreeMap<String, SavedMember>>,
+}
+
+impl GroupLeaves {
+    async fn read(client: &DaemonClient, data_dir: &Path, gid: &str) -> Result<Self> {
+        let state = client.get(&format!("/groups/{gid}/state")).await?;
+        let treekem = has_treekem_binding(&state);
+        let members = state["state_hash"]
+            .as_str()
+            .filter(|hash| treekem && !hash.is_empty())
+            .and_then(|hash| saved_group_members(data_dir, gid, hash));
+        Ok(Self { treekem, members })
+    }
+
+    /// Whether the rider's seated key is, or has to be assumed to be, public.
+    fn rider_is_compromised(
+        &self,
+        data_dir: &Path,
+        label: &str,
+        gid: &str,
+        sub_agent_id: &str,
+    ) -> bool {
+        self.treekem
+            && self
+                .members
+                .as_ref()
+                .and_then(|members| members.get(sub_agent_id))
+                .and_then(|member| has_public_input_key(sub_agent_id, gid, member))
+                .unwrap_or_else(|| !treekem_seed_path(data_dir, label, gid).exists())
+    }
+}
+
+/// Remove a member. One that is already gone counts as removed.
+async fn delete_seat(client: &DaemonClient, gid: &str, agent_id: &str) -> Result<()> {
+    match client
+        .delete(&format!("/groups/{gid}/members/{agent_id}"))
+        .await
+    {
+        Err(err) if !err.to_string().contains("(HTTP 404") => Err(err),
+        _ => Ok(()),
+    }
+}
+
+async fn unseat_rider(
+    client: &DaemonClient,
+    data_dir: &Path,
+    label: &str,
+    gid: &str,
+    sub_agent_id: &str,
+) -> Result<()> {
+    delete_seat(client, gid, sub_agent_id).await?;
+    let _ = std::fs::remove_file(treekem_seed_path(data_dir, label, gid));
+    Ok(())
+}
+
+#[derive(Debug, thiserror::Error)]
+enum LeafRotationError {
+    #[error("{0:#}")]
+    NotRotated(anyhow::Error),
+    #[error("{0:#}")]
+    Removed(anyhow::Error),
+}
+
+/// Replace the rider's leaf in `gid`. The daemon has no in-place leaf update
+/// for another agent, so this removes the rider, seats it again and restores
+/// `role`. Returns a warning when the role could not be restored.
+async fn rotate_rider_leaf(
+    client: &DaemonClient,
+    data_dir: &Path,
+    label: &str,
+    gid: &str,
+    kp: &AgentKeypair,
+    role: Option<&str>,
+) -> std::result::Result<Option<String>, LeafRotationError> {
+    let sub_agent_id = hex::encode(kp.agent_id().as_bytes());
+    unseat_rider(client, data_dir, label, gid, &sub_agent_id)
+        .await
+        .map_err(|e| {
+            LeafRotationError::NotRotated(e.context(format!(
+                "harness {label:?} was not rotated and keeps its old key in group {gid}"
+            )))
+        })?;
+    admit_rider(client, data_dir, label, gid, kp)
+        .await
+        .map_err(|e| {
+            LeafRotationError::Removed(e.context(format!(
+                "harness {label:?} was removed from group {gid} to replace its key, but adding it \
+                 back did not complete; run `x0x harness renew {label}` to finish"
+            )))
+        })?;
+    let (role, restored) = match role {
+        None | Some("member") => return Ok(None),
+        // `owner` is a legacy role that ranks as admin and cannot be assigned.
+        Some(role @ ("admin" | "owner")) => (
+            role,
+            client
+                .patch(
+                    &format!("/groups/{gid}/members/{sub_agent_id}/role"),
+                    &serde_json::json!({ "role": "admin" }),
+                )
+                .await
+                .map(|_| ()),
+        ),
+        Some(role) => (
+            role,
+            Err(anyhow::anyhow!("x0xd can no longer assign that role")),
+        ),
+    };
+    Ok(restored.err().map(|e| {
+        format!(
+            "warning: harness {label:?} had role {role:?} in group {gid} and is now a plain member: {e:#}"
+        )
+    }))
+}
+
+fn rotated_notice(label: &str, gid: &str) -> String {
+    format!(
+        "security: replaced the group key of harness {label:?} in group {gid}, because the old key could be computed from public data"
+    )
+}
+
+/// Rotate or remove every other member of `gid` whose key is public. Returns
+/// how many such members are still seated.
+async fn sweep_public_input_leaves(
+    client: &DaemonClient,
+    data_dir: &Path,
+    gid: &str,
+    leaves: &GroupLeaves,
+    skip_agent_id: &str,
+    warn: &mut (dyn FnMut(String) + Send),
+) -> usize {
+    if !leaves.treekem {
+        return 0;
+    }
+    let Some(members) = &leaves.members else {
+        warn(format!(
+            "warning: could not read the seated keys of group {gid}, so other members were not checked for compromised keys; run this on the computer that runs x0xd, with the same data directory"
+        ));
+        return 0;
+    };
+    let mut unreadable = 0usize;
+    let mut compromised = Vec::new();
+    for (id, member) in members {
+        if id == skip_agent_id || member.state != "active" {
+            continue;
+        }
+        match has_public_input_key(id, gid, member) {
+            Some(true) => compromised.push((id, member)),
+            Some(false) => {}
+            None => unreadable += 1,
+        }
+    }
+    if unreadable > 0 {
+        warn(format!(
+            "warning: this x0xd does not hold the keys of {unreadable} member(s) of group {gid}, so they were not checked for compromised keys"
+        ));
+    }
+    if compromised.is_empty() {
+        return 0;
+    }
+    let daemon_agent_id = match client.get("/agent").await {
+        Ok(info) => info["agent_id"].as_str().unwrap_or_default().to_string(),
+        Err(err) => {
+            warn(format!(
+                "security: {} member(s) of group {gid} still have compromised keys, because x0xd did not report its agent id: {err:#}",
+                compromised.len()
+            ));
+            return compromised.len();
+        }
+    };
+    let local: Vec<HarnessLocalState> = local_state_harness_entries(data_dir)
+        .into_iter()
+        .filter(|state| state.group_id == gid)
+        .collect();
+    let mut still_seated = 0;
+    for (id, member) in compromised {
+        if *id == daemon_agent_id {
+            continue;
+        }
+        let label = local
+            .iter()
+            .find(|state| state.sub_agent_id == *id)
+            .map(|state| state.label.as_str());
+        let rider = label.and_then(|label| {
+            let kp = load_rider_keypair(data_dir, label).ok()?;
+            (hex::encode(kp.agent_id().as_bytes()) == *id).then_some((label, kp))
+        });
+        if let Some((label, kp)) = &rider {
+            match rotate_rider_leaf(client, data_dir, label, gid, kp, Some(&member.role)).await {
+                Ok(role_warning) => {
+                    warn(rotated_notice(label, gid));
+                    if let Some(warning) = role_warning {
+                        warn(warning);
+                    }
+                }
+                Err(err @ LeafRotationError::Removed(_)) => warn(format!("warning: {err}")),
+                Err(err) => {
+                    still_seated += 1;
+                    warn(format!("security: compromised key still in use: {err}"));
+                }
+            }
+            continue;
+        }
+        let name = member.display_name.as_deref().unwrap_or("unnamed");
+        let reason = match label {
+            Some(label) => format!("the agent key of harness {label:?} is missing or has changed. Run `x0x harness renew {label}` to add it again"),
+            None => "no harness on this computer uses it. If it is a harness on another computer, update x0x there and run `x0x harness renew <label>`".to_string(),
+        };
+        match delete_seat(client, gid, id).await {
+            Ok(()) => warn(format!(
+                "security: removed member {name:?} ({id}) from group {gid}, because its key could be computed from public data and {reason}"
+            )),
+            Err(err) => {
+                still_seated += 1;
+                warn(format!(
+                    "security: member {name:?} ({id}) is still in group {gid} with a compromised key, because removing it failed: {err:#}"
+                ));
+            }
+        }
+    }
+    still_seated
 }
 
 /// One `(family_id, representative_token_id)` pair per live prior token family
@@ -924,38 +1281,62 @@ pub(crate) async fn enrol_rider(
         .await
         .map_err(|e| enrol_step_error(e, "POST /owner/agents/issue", label))?;
 
-    let already_member = match client.get(&format!("/groups/{gid}/members")).await {
-        Ok(members_resp) => is_active_group_member(&members_resp, &sub_agent_id),
+    let active_seat = match client.get(&format!("/groups/{gid}/members")).await {
+        Ok(members_resp) => active_group_member(&members_resp, &sub_agent_id).cloned(),
         Err(err) => {
             warn(format!(
                 "warning: could not check members of group {gid} before admitting {label:?}: {err}"
             ));
-            false
+            None
         }
     };
-    if !already_member {
-        // Supply a real TreeKEM KeyPackage so MlsEncrypted (`private_secure`)
-        // groups admit the sub-agent cleanly too.
-        let tk_seed =
-            *blake3::hash(format!("x0x.harness.tk|{sub_agent_id}|{gid}").as_bytes()).as_bytes();
-        let tk_kp_b64 = x0x_identity::mls_member::prepare_member(kp.agent_id(), &tk_seed)
-            .ok()
-            .map(|pm| BASE64.encode(pm.key_package_bytes()));
-        let mut member_body = serde_json::json!({
-            "agent_id": sub_agent_id,
-            "display_name": label,
-        });
-        if let Some(kp_b64) = tk_kp_b64 {
-            member_body["treekem_key_package_b64"] = serde_json::Value::String(kp_b64);
-        }
-        if let Err(err) = client
-            .post(&format!("/groups/{gid}/members"), &member_body)
-            .await
-        {
+    let leaves = match GroupLeaves::read(client, data_dir, &gid).await {
+        Ok(leaves) => Some(leaves),
+        Err(err) => {
             warn(format!(
-                "warning: failed to add harness {label:?} ({sub_agent_id}) to group {gid}: {err}"
+                "warning: could not check group {gid} for compromised keys: {err:#}; run `x0x harness rekey {label}`"
+            ));
+            None
+        }
+    };
+    if let Some(seat) = active_seat {
+        if leaves
+            .as_ref()
+            .is_some_and(|leaves| leaves.rider_is_compromised(data_dir, label, &gid, &sub_agent_id))
+        {
+            match rotate_rider_leaf(client, data_dir, label, &gid, &kp, seat["role"].as_str()).await
+            {
+                Ok(role_warning) => {
+                    warn(rotated_notice(label, &gid));
+                    if let Some(warning) = role_warning {
+                        warn(warning);
+                    }
+                }
+                Err(err @ LeafRotationError::Removed(_)) => return Err(err.into()),
+                Err(err) => warn(format!(
+                    "security: harness {label:?} is still on a compromised key: {err}"
+                )),
+            }
+        }
+    } else if let Err(err) = admit_rider(client, data_dir, label, &gid, &kp).await {
+        warn(format!(
+            "warning: failed to add harness {label:?} ({sub_agent_id}) to group {gid}: {err:#}"
+        ));
+        let seated_on_public_key = leaves
+            .as_ref()
+            .and_then(|leaves| leaves.members.as_ref()?.get(&sub_agent_id))
+            .is_some_and(|member| {
+                member.state == "active"
+                    && has_public_input_key(&sub_agent_id, &gid, member) == Some(true)
+            });
+        if seated_on_public_key {
+            warn(format!(
+                "security: harness {label:?} is still on a compromised key in group {gid}; run `x0x harness rekey {label}`"
             ));
         }
+    }
+    if let Some(leaves) = &leaves {
+        sweep_public_input_leaves(client, data_dir, &gid, leaves, &sub_agent_id, warn).await;
     }
 
     let mut scopes: Vec<String> = DEFAULT_SCOPES.iter().map(|s| (*s).to_string()).collect();
@@ -1265,6 +1646,11 @@ mod enrol_owner_tests {
             ("GET /owner/harnesses", 200, r#"{"ok":true,"harnesses":[]}"#.into()),
             ("GET /groups/g1/members", 200, r#"{"ok":true,"members":[]}"#.into()),
             ("POST /groups/g1/members", 200, r#"{"ok":true}"#.into()),
+            (
+                "GET /groups/g1/state",
+                200,
+                r#"{"ok":true,"security_binding":"gss:epoch=1"}"#.into(),
+            ),
             ("POST /owner/agents/issue", 200, r#"{"ok":true}"#.into()),
             (
                 "POST /owner/riders",
@@ -2448,6 +2834,262 @@ mod enrol_owner_tests {
                 .any(|w| w.contains("could not remove harness") && w.contains("g-new")),
             "{warnings_fail:?}"
         );
+    }
+
+    #[test]
+    fn rider_treekem_seed_depends_on_the_secret_key_and_the_random_seed() {
+        let (a, b) = (
+            AgentKeypair::generate().unwrap(),
+            AgentKeypair::generate().unwrap(),
+        );
+        let seed = rider_treekem_seed(&a, "g", &[1; 32]);
+        assert_eq!(seed, rider_treekem_seed(&a, "g", &[1; 32]));
+        assert_ne!(seed, rider_treekem_seed(&b, "g", &[1; 32]));
+        assert_ne!(seed, rider_treekem_seed(&a, "g", &[2; 32]));
+        assert_ne!(seed, rider_treekem_seed(&a, "h", &[1; 32]));
+
+        let sub_id = hex::encode(a.agent_id().as_bytes());
+        let public = *blake3::hash(format!("x0x.harness.tk|{sub_id}|g").as_bytes()).as_bytes();
+        assert_ne!(*seed, public);
+        let keys = |seed: &[u8; 32]| {
+            let package = x0x_identity::mls_member::identity_from_seed(seed)
+                .unwrap()
+                .key_package;
+            (package.verifying_key, package.agreement_key)
+        };
+        assert_ne!(keys(&seed), keys(&public));
+    }
+
+    fn active_member_routes(sub_id: &str) -> Vec<(&'static str, u16, String)> {
+        let delete: &'static str =
+            Box::leak(format!("DELETE /groups/g1/members/{sub_id}").into_boxed_str());
+        let members = serde_json::json!({ "members": [{ "agent_id": sub_id, "state": "active" }] });
+        let mut routes = with_route(
+            healthy_routes(),
+            "GET /groups/g1/members",
+            200,
+            &members.to_string(),
+        );
+        routes.push((
+            "GET /groups/g1/state",
+            200,
+            r#"{"security_binding":"treekem:epoch=1"}"#.into(),
+        ));
+        routes.push((delete, 200, r#"{"ok":true}"#.into()));
+        routes
+    }
+
+    async fn enrol_in_g1(
+        routes: Vec<(&'static str, u16, String)>,
+        dir: &Path,
+    ) -> (Result<HarnessLocalState>, Vec<String>, Vec<String>) {
+        let mock = routed_server(routes).await;
+        let client = DaemonClient::new(None, Some(&mock.url), OutputFormat::Text).unwrap();
+        let mut warnings = Vec::new();
+        let result = enrol_rider(
+            &client,
+            dir,
+            "claude",
+            Some("g1"),
+            None,
+            None,
+            None,
+            30,
+            false,
+            Some(false),
+            Some(ForeignWakeProfile::Off),
+            &[],
+            &EnrolWakeBudgets::default(),
+            &EnrolAdapterOptions::default(),
+            true,
+            &mut |w| warnings.push(w),
+        )
+        .await;
+        let seen = mock.seen.lock().unwrap().clone();
+        (result, warnings, seen)
+    }
+
+    #[tokio::test]
+    async fn enrol_rotation_handles_other_planes_and_each_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let kp = load_or_generate_keypair(dir.path(), "claude").unwrap();
+        let sub_id = hex::encode(kp.agent_id().as_bytes());
+        let seed_path = treekem_seed_path(dir.path(), "claude", "g1");
+        let routes = || active_member_routes(&sub_id);
+        let delete = routes().last().unwrap().0;
+        let add = "POST /groups/g1/members".to_string();
+
+        let gss = with_route(
+            routes(),
+            "GET /groups/g1/state",
+            200,
+            r#"{"security_binding":"gss:epoch=1"}"#,
+        );
+        let (result, warnings, seen) = enrol_in_g1(gss, dir.path()).await;
+        result.unwrap();
+        assert!(!warnings.iter().any(|w| w.contains("g1")), "{warnings:?}");
+        assert!(!seen.contains(&delete.to_string()) && !seen.contains(&add));
+
+        let refused = with_route(routes(), delete, 403, r#"{"error":"admin role required"}"#);
+        let (result, warnings, seen) = enrol_in_g1(refused, dir.path()).await;
+        result.unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("was not rotated") && w.contains("admin role required")),
+            "{warnings:?}"
+        );
+        assert!(!seen.contains(&add));
+        assert!(!seed_path.exists());
+
+        let not_added = with_route(
+            routes(),
+            "POST /groups/g1/members",
+            500,
+            r#"{"error":"seal failed"}"#,
+        );
+        let (result, _, _) = enrol_in_g1(not_added, dir.path()).await;
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(
+            err.contains("harness renew claude") && err.contains("seal failed"),
+            "{err}"
+        );
+        assert!(!seed_path.exists());
+
+        let (result, warnings, seen) = enrol_in_g1(routes(), dir.path()).await;
+        result.unwrap();
+        assert!(
+            warnings.iter().any(|w| w.starts_with("security: replaced")),
+            "{warnings:?}"
+        );
+        assert!(seen.contains(&delete.to_string()) && seen.contains(&add));
+        assert_eq!(std::fs::read(&seed_path).unwrap().len(), 32);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&seed_path), 0o600);
+            assert_eq!(mode(seed_path.parent().unwrap()), 0o700);
+        }
+
+        let (result, _, seen) = enrol_in_g1(routes(), dir.path()).await;
+        result.unwrap();
+        assert!(!seen.contains(&delete.to_string()));
+    }
+
+    fn save_g1_state(dir: &Path, sub_id: &str) {
+        save_local_state(
+            dir,
+            &HarnessLocalState {
+                label: "claude".to_string(),
+                sub_agent_id: sub_id.to_string(),
+                daemon_agent_id: DAEMON_AGENT_ID.to_string(),
+                group_id: "g1".to_string(),
+                token_id: 1,
+                family_id: 1,
+                refresh_seq: 0,
+                expires_at_unix: 4_102_444_800,
+                max_refresh_until: None,
+                groups: vec!["g1".to_string()],
+                scopes: Vec::new(),
+                bin: "claude".to_string(),
+                bin_path: None,
+                cwd: None,
+            },
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_unseat_is_an_error_for_rekey_and_loud_for_enrol_and_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let kp = load_or_generate_keypair(dir.path(), "claude").unwrap();
+        let sub_id = hex::encode(kp.agent_id().as_bytes());
+        save_g1_state(dir.path(), &sub_id);
+        let mut routes = active_member_routes(&sub_id);
+        let delete = routes.last().unwrap().0;
+        routes.push((
+            "DELETE /owner/harnesses/claude",
+            200,
+            r#"{"ok":true}"#.into(),
+        ));
+        let routes = with_route(routes, delete, 403, r#"{"error":"admin role required"}"#);
+
+        let mock = routed_server(routes.clone()).await;
+        let client = DaemonClient::new(None, Some(&mock.url), OutputFormat::Text).unwrap();
+        let err = rekey_in_dir(&client, dir.path(), "claude", &mut |_| {})
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("still on a compromised key"),
+            "{err}"
+        );
+
+        let mut warnings = Vec::new();
+        remove_in_dir(&client, dir.path(), "claude", &mut |w| warnings.push(w))
+            .await
+            .unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.starts_with("WARNING") && w.contains("still a member of group g1")),
+            "{warnings:?}"
+        );
+
+        let (result, warnings, _) = enrol_in_g1(routes, dir.path()).await;
+        result.unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("still on a compromised key")),
+            "{warnings:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rotation_warns_when_a_role_cannot_be_restored() {
+        for role in ["moderator", "guest"] {
+            let dir = tempfile::tempdir().unwrap();
+            let kp = load_or_generate_keypair(dir.path(), "claude").unwrap();
+            let sub_id = hex::encode(kp.agent_id().as_bytes());
+            let members = serde_json::json!({
+                "members": [{ "agent_id": sub_id, "state": "active", "role": role }]
+            });
+            let routes = with_route(
+                active_member_routes(&sub_id),
+                "GET /groups/g1/members",
+                200,
+                &members.to_string(),
+            );
+            let (result, warnings, _) = enrol_in_g1(routes, dir.path()).await;
+            result.unwrap();
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.contains(role) && w.contains("is now a plain member")),
+                "{warnings:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn group_key_seed_is_saved_only_for_treekem_groups() {
+        for (binding, saved) in [("gss:epoch=1", false), ("treekem:epoch=1", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut routes = healthy_routes();
+            routes.push((
+                "GET /groups/g1/state",
+                200,
+                serde_json::json!({ "security_binding": binding }).to_string(),
+            ));
+            let (result, _, seen) = enrol_in_g1(routes, dir.path()).await;
+            result.unwrap();
+            assert!(seen.contains(&"POST /groups/g1/members".to_string()));
+            assert_eq!(
+                treekem_seed_path(dir.path(), "claude", "g1").exists(),
+                saved
+            );
+        }
     }
 
     #[tokio::test]
@@ -3998,6 +4640,58 @@ pub async fn renew(
     Ok(())
 }
 
+/// `x0x harness rekey <label>` — replace the harness's TreeKEM key in its group.
+pub async fn rekey(client: &DaemonClient, instance: Option<&str>, label: &str) -> Result<()> {
+    let data_dir = resolve_data_dir(instance)?;
+    let gid = rekey_in_dir(client, &data_dir, label, &mut |w| eprintln!("{w}")).await?;
+    match client.format() {
+        OutputFormat::Json => println!(
+            "{}",
+            serde_json::json!({ "ok": true, "label": label, "group_id": gid })
+        ),
+        OutputFormat::Text => println!("Replaced the key of harness {label:?} in group {gid}"),
+    }
+    Ok(())
+}
+
+pub(crate) async fn rekey_in_dir(
+    client: &DaemonClient,
+    data_dir: &Path,
+    label: &str,
+    warn: &mut (dyn FnMut(String) + Send),
+) -> Result<String> {
+    validate_label(label)?;
+    let state = load_local_state(data_dir, label)?;
+    let gid = state.group_id;
+    let kp = load_rider_keypair(data_dir, label)?;
+    if hex::encode(kp.agent_id().as_bytes()) != state.sub_agent_id {
+        bail!("the agent key of harness {label:?} does not match its enrolment; run `x0x harness renew {label}`");
+    }
+    let members = client.get(&format!("/groups/{gid}/members")).await?;
+    let Some(seat) = active_group_member(&members, &state.sub_agent_id) else {
+        bail!("harness {label:?} is not an active member of group {gid}; run `x0x harness renew {label}` to add it");
+    };
+    let leaves = GroupLeaves::read(client, data_dir, &gid).await?;
+    if !leaves.treekem {
+        bail!("group {gid} does not use TreeKEM, so harness {label:?} has no group key to replace");
+    }
+    let compromised = leaves.rider_is_compromised(data_dir, label, &gid, &state.sub_agent_id);
+    match rotate_rider_leaf(client, data_dir, label, &gid, &kp, seat["role"].as_str()).await {
+        Ok(None) => {}
+        Ok(Some(warning)) => warn(warning),
+        Err(err @ LeafRotationError::NotRotated(_)) if compromised => {
+            bail!("harness {label:?} is still on a compromised key: {err}")
+        }
+        Err(err) => return Err(err.into()),
+    }
+    let still_seated =
+        sweep_public_input_leaves(client, data_dir, &gid, &leaves, &state.sub_agent_id, warn).await;
+    if still_seated > 0 {
+        bail!("replaced the key of harness {label:?}, but {still_seated} other member(s) of group {gid} still have compromised keys");
+    }
+    Ok(gid)
+}
+
 fn foreign_wake_master_switch_warning(
     label: &str,
     allow_foreign_wake: bool,
@@ -4377,19 +5071,62 @@ pub async fn events(
     Ok(())
 }
 
-/// `x0x harness remove <label>` — unregister from supervisor and revoke token family.
+/// `x0x harness remove <label>` — unregister from supervisor, revoke the token
+/// family and leave the harness group.
 pub async fn remove(client: &DaemonClient, instance: Option<&str>, label: &str) -> Result<()> {
-    validate_label(label)?;
     let data_dir = resolve_data_dir(instance)?;
-    if let Ok(state) = load_local_state(&data_dir, label) {
+    let resp = remove_in_dir(client, &data_dir, label, &mut |w| eprintln!("{w}")).await?;
+    crate::cli::print_value(client.format(), &resp);
+    Ok(())
+}
+
+async fn registered_seat(client: &DaemonClient, label: &str) -> Option<(String, String)> {
+    let registry = client.get("/owner/harnesses").await.ok()?;
+    let entry = registry["harnesses"]
+        .as_array()?
+        .iter()
+        .find(|entry| entry["label"].as_str() == Some(label))?;
+    Some((
+        entry["group_id"].as_str()?.to_string(),
+        entry["sub_agent_id"].as_str()?.to_string(),
+    ))
+}
+
+pub(crate) async fn remove_in_dir(
+    client: &DaemonClient,
+    data_dir: &Path,
+    label: &str,
+    warn: &mut (dyn FnMut(String) + Send),
+) -> Result<serde_json::Value> {
+    validate_label(label)?;
+    let seat = if let Ok(state) = load_local_state(data_dir, label) {
         let _ = client
             .delete(&format!("/owner/riders/{}", state.token_id))
             .await;
+        Some((state.group_id, state.sub_agent_id))
+    } else {
+        registered_seat(client, label).await
+    };
+    clear_pending_hook_ack(data_dir, label);
+    let unregistered = client.delete(&format!("/owner/harnesses/{label}")).await;
+    if let Some((gid, sub_agent_id)) = seat.filter(|(gid, id)| !gid.is_empty() && !id.is_empty()) {
+        let leaves = GroupLeaves::read(client, data_dir, &gid).await;
+        if let Err(err) = unseat_rider(client, data_dir, label, &gid, &sub_agent_id).await {
+            warn(format!(
+                "WARNING: harness {label:?} ({sub_agent_id}) is still a member of group {gid} and its key can still read the group, because removing it failed: {err:#}. Run `x0x group remove-member {gid} {sub_agent_id}`"
+            ));
+        }
+        match leaves {
+            Ok(leaves) => {
+                sweep_public_input_leaves(client, data_dir, &gid, &leaves, &sub_agent_id, warn)
+                    .await;
+            }
+            Err(err) => warn(format!(
+                "warning: could not check group {gid} for compromised keys: {err:#}"
+            )),
+        }
     }
-    clear_pending_hook_ack(&data_dir, label);
-    let resp = client.delete(&format!("/owner/harnesses/{label}")).await?;
-    crate::cli::print_value(client.format(), &resp);
-    Ok(())
+    unregistered
 }
 
 /// `x0x harness who` — list enrolled local harnesses and known peers.

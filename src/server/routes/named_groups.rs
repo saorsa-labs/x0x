@@ -62135,6 +62135,7 @@ pub(in crate::server) mod tests {
     mod awaiting_keys_status;
     mod cache_hardening_followup;
     mod fork_quarantine;
+    mod harness_rider_rekey;
     mod home_control_payload_size;
     mod hs_f2_membership_cluster;
     mod hs_r3_invite_auth;
