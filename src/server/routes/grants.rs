@@ -8,6 +8,7 @@
 
 use super::super::api_error;
 use super::super::rider_auth::ActorContext;
+use super::super::sse::emit_broadcast;
 use super::super::state::AppState;
 use crate as x0x;
 use axum::extract::{Extension, Path, State};
@@ -20,6 +21,66 @@ use x0x::identity::{AgentId, UserId};
 use x0x::share_grant::{
     GrantRole, Grantee, ShareCap, ShareGrant, ShareGrantError, MAX_SHARE_GRANT_LIFETIME_SECS,
 };
+
+const GRANT_ISSUED_EVENT: &str = "grant.issued";
+const GRANT_RENEWED_EVENT: &str = "grant.renewed";
+const GRANT_RECEIVED_EVENT: &str = "grant.received";
+const GRANT_REVOKED_EVENT: &str = "grant.revoked";
+
+fn role_name(role: GrantRole) -> &'static str {
+    match role {
+        GrantRole::Issued => "issued",
+        GrantRole::Received => "received",
+    }
+}
+
+/// `grant.received`: a peer delivered a grant and this install stored it.
+/// `role` is `issued` when the local owner signed it on another install.
+pub(in crate::server) fn emit_grant_received(
+    state: &AppState,
+    grant: &ShareGrant,
+    sender: &AgentId,
+) {
+    let role = state
+        .agent
+        .share_grant_store()
+        .and_then(|store| store.classify(grant));
+    let mut data = grant.to_view(unix_now_secs(), false);
+    data["role"] = serde_json::json!(role.map(role_name));
+    data["sender"] = serde_json::json!(hex::encode(sender.as_bytes()));
+    emit_broadcast(state, GRANT_RECEIVED_EVENT, data);
+}
+
+/// `grant.revoked`, only for a grant this install issued or received.
+/// Gossip also carries revocations of grants between other parties.
+pub(in crate::server) fn emit_grant_revoked(
+    state: &AppState,
+    grant: &x0x::revocation::ShareGrantRevocation,
+    revoked_at: u64,
+) {
+    let role = if state.agent.user_id() == Some(grant.owner) {
+        GrantRole::Issued
+    } else if state.agent.share_grant_store().is_some_and(|store| {
+        store
+            .grants(GrantRole::Received)
+            .iter()
+            .any(|held| held.grant_id == grant.grant_id)
+    }) {
+        GrantRole::Received
+    } else {
+        return;
+    };
+    emit_broadcast(
+        state,
+        GRANT_REVOKED_EVENT,
+        serde_json::json!({
+            "grant_id": hex::encode(grant.grant_id),
+            "owner": hex::encode(grant.owner.as_bytes()),
+            "role": role_name(role),
+            "revoked_at": revoked_at,
+        }),
+    );
+}
 
 const DURABLE_REQUIRED: &str =
     "share-grant management requires the durable API token (not a session or rider token)";
@@ -321,6 +382,16 @@ async fn deliver_new_grant(
     skipped_agents: Option<Vec<x0x::share_grant::SkippedOwnAgent>>,
     released_count: usize,
 ) -> Response {
+    let mut event = grant.to_view(unix_now_secs(), false);
+    let event_type = match renews {
+        Some(old) => {
+            event["renews"] = serde_json::json!(hex::encode(old));
+            GRANT_RENEWED_EVENT
+        }
+        None => GRANT_ISSUED_EVENT,
+    };
+    emit_broadcast(state, event_type, event);
+
     let recipients = state
         .agent
         .share_grant_recipients_classified(&grant, deliver_to)
@@ -918,6 +989,33 @@ mod tests {
         Ok(())
     }
 
+    async fn next_event(
+        events: &mut tokio::sync::broadcast::Receiver<crate::server::sse::SseEvent>,
+        event_type: &str,
+    ) -> anyhow::Result<serde_json::Value> {
+        loop {
+            let event =
+                tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await??;
+            if event.event_type == event_type {
+                return Ok(event.data);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn revocations_of_other_parties_grants_send_no_grant_event() -> anyhow::Result<()> {
+        let (state, _dir) = owner_state().await?;
+        let mut events = state.broadcast_tx.subscribe();
+        let foreign = x0x::revocation::ShareGrantRevocation {
+            grant_id: [0x61; 32],
+            owner: UserId([0x62; 32]),
+            grant_expiry: 0,
+        };
+        emit_grant_revoked(&state, &foreign, 1);
+        assert!(events.try_recv().is_err());
+        Ok(())
+    }
+
     /// An install with an owner key and an in-memory grant store.
     async fn owner_state() -> anyhow::Result<(Arc<AppState>, tempfile::TempDir)> {
         let dir = tempfile::tempdir()?;
@@ -1033,6 +1131,12 @@ mod tests {
     async fn issue1350_renew_issues_a_new_grant_with_no_gap() -> anyhow::Result<()> {
         let (state, _dir) = owner_state().await?;
         let app = grants_router(Arc::clone(&state), false);
+        let mut events = state.broadcast_tx.subscribe();
+        let bridge = crate::server::push_bridges::spawn_revocation_bridge(
+            Arc::clone(&state),
+            state.shutdown_notify.subscribe(),
+        )
+        .await;
         let own = hex::encode(state.agent.agent_id().as_bytes());
         let issue = serde_json::json!({
             "grantee_agent": "c4".repeat(32),
@@ -1048,6 +1152,9 @@ mod tests {
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("grant_id: {json}"))?
             .to_string();
+        let event = next_event(&mut events, GRANT_ISSUED_EVENT).await?;
+        assert_eq!(event["grant_id"], old_id.as_str());
+        assert_eq!(event["agents"], serde_json::json!([own]));
         let old_raw = parse_id32("id", &old_id).map_err(|e| anyhow::anyhow!(e))?;
         let store = state
             .agent
@@ -1067,6 +1174,9 @@ mod tests {
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("new grant_id: {json}"))?;
         assert_ne!(new_id, old_id, "a renewal is a new grant");
+        let event = next_event(&mut events, GRANT_RENEWED_EVENT).await?;
+        assert_eq!(event["grant_id"], new_id);
+        assert_eq!(event["renews"], old_id.as_str());
         let new = store
             .issued(&parse_id32("id", new_id).map_err(|e| anyhow::anyhow!(e))?)
             .ok_or_else(|| anyhow::anyhow!("renewal held"))?;
@@ -1135,6 +1245,10 @@ mod tests {
         let (status, json) =
             send(&app, owner_req("DELETE", &format!("/grants/{old_id}"), "")?).await?;
         assert_eq!(status, StatusCode::OK, "{json}");
+        let event = next_event(&mut events, GRANT_REVOKED_EVENT).await?;
+        assert_eq!(event["grant_id"], old_id.as_str());
+        assert_eq!(event["role"], "issued");
+        bridge.abort();
         let held = store.grants(GrantRole::Issued).len();
         let (status, json) = send(&app, owner_req("POST", &renew_path, "")?).await?;
         assert_eq!(status, StatusCode::BAD_REQUEST, "revoked: {json}");
