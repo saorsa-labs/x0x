@@ -440,6 +440,17 @@ impl RiderClient {
             .await
     }
 
+    /// Subscribe to `/rider/events`. See [`crate::events`].
+    ///
+    /// The stream has its own copy of this client, so `self` stays free for
+    /// [`Self::get_inbox`]. It resumes after the highest row it returned. Read
+    /// the inbox on [`crate::StreamItem::Resync`]: a row verified late can have
+    /// a lower id than that.
+    pub async fn subscribe_events(&self, after_id: Option<u64>) -> Result<crate::EventStream> {
+        let client = Self::open_in(self.data_dir.clone(), self.base_url.clone(), &self.label)?;
+        crate::EventStream::connect_rider(client, after_id).await
+    }
+
     /// Open the `/rider/events` SSE stream, optionally starting after `after_id`.
     ///
     /// SSE `id:` values on `/rider/events` are **not** guaranteed monotonic:

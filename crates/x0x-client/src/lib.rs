@@ -5,6 +5,7 @@
 //! HTTP, SSE, and rider client library for the `x0xd` daemon.
 
 pub mod daemon;
+pub mod events;
 pub mod redact;
 pub mod rider;
 
@@ -14,6 +15,11 @@ pub use daemon::{
     GrantIssueResponse, NewerOperation, OutputFormat, OwnerHarnessView, ResolvedHarness,
     SkippedOwnAgent, StatusResponse, SystemNetworkResumeEvent, DIRECT_SEND_ACK_TIMEOUT_CLI_TIMEOUT,
     DIRECT_SEND_TIMEOUT, MAX_SHARE_GRANT_LIFETIME_SECS,
+};
+pub use events::{
+    DaemonEvent, DirectMessageEvent, DirectSendCancelledEvent, DirectSendFailedEvent, EventStream,
+    EventStreamOptions, ExecCompletedEvent, GossipMessageEvent, KvChangedEvent, OwnerSyncedEvent,
+    Resync, StreamItem, TaskChangedEvent,
 };
 pub use x0x_api::harness::{RIDER_INBOX_DEFAULT_LIMIT, RIDER_INBOX_MAX_LIMIT};
 
