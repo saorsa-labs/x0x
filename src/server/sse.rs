@@ -61,6 +61,17 @@ pub(super) struct SseEvent {
     pub(super) data: serde_json::Value,
 }
 
+pub(in crate::server) fn emit_broadcast(
+    state: &AppState,
+    event_type: &str,
+    data: serde_json::Value,
+) {
+    let _ = state.broadcast_tx.send(SseEvent {
+        event_type: event_type.to_string(),
+        data,
+    });
+}
+
 /// Query parameters for `GET /events`.
 #[derive(Debug, Default, serde::Deserialize)]
 pub(super) struct EventsParams {
