@@ -3,8 +3,9 @@ use std::future::Future;
 
 use crate as x0x;
 use crate::server::sse::{
-    SseEvent, GROUP_EPOCH_CHANGED_EVENT, GROUP_JOIN_REQUEST_OUTCOME_EVENT, GROUP_JOIN_STATUS_EVENT,
-    GROUP_KEYS_READY_EVENT, GROUP_MEMBER_CHANGED_EVENT, GROUP_UPDATED_EVENT,
+    emit_broadcast, GROUP_EPOCH_CHANGED_EVENT, GROUP_JOIN_REQUEST_OUTCOME_EVENT,
+    GROUP_JOIN_STATUS_EVENT, GROUP_KEYS_READY_EVENT, GROUP_MEMBER_CHANGED_EVENT,
+    GROUP_UPDATED_EVENT,
 };
 use crate::server::state::AppState;
 
@@ -84,13 +85,6 @@ pub(in crate::server) fn invite_id_from_secret(invite_secret: &str) -> String {
 
 pub(in crate::server) fn notify_secure_group_listener(state: &AppState) {
     state.secure_group_listener_notify.notify_one();
-}
-
-fn emit_broadcast(state: &AppState, event_type: &str, data: serde_json::Value) {
-    let _ = state.broadcast_tx.send(SseEvent {
-        event_type: event_type.to_string(),
-        data,
-    });
 }
 
 pub(in crate::server) fn emit_mls_keys_ready(state: &AppState, group_id: &str, epoch: u64) {
