@@ -1487,7 +1487,7 @@ function handleWsPushEvent(m){
     if(view==='home')schedulePushRefresh('dash',()=>{if(S.get('view')==='home')return pollDash();},150);
     return;
   }
-  if(t.startsWith('system.')||t==='status'||t.startsWith('rider:')||t.startsWith('harness.')){
+  if(t.startsWith('system.')||t==='status'||t.startsWith('rider:')||t.startsWith('harness.')||t==='harness_unread_manual_wake'){
     if(t==='system.network_resume'||t==='system.health_verdict')refreshUnsettledDm('',1000);
     if(t==='system.upgrade_state'){
       if(view==='home')schedulePushRefresh('dash',()=>{if(S.get('view')==='home')return pollDash();},150);
