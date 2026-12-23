@@ -90,8 +90,8 @@ The person is an everyday AI user, not a developer. You run every command. Ask t
 
 Send ONE plain message saying you will: download x0x from its official release and check it arrived intact (with a test copy, the one "Download from" line instead); install it for this user only, no admin password, and start it; and make it start by itself at login (with **no systemd**: say it won't, and they can ask you to start it). Name yourself ("I'm Claude"). Then match what you promise to the supported assistants available:
 
-- **Two or more supported assistants:** say you will connect them to x0x (changing one settings file for each and letting x0x open an assistant in the background to answer a message addressed to it) and send a test message. If exactly one other supported assistant was found besides you, include it by default (it counts as picked unless the person says not to) and say so ("I'll also connect Gemini. Say if you'd rather I didn't."). If more than one other was found, ask which; default none.
-- **Exactly one supported assistant:** say you will connect that assistant to x0x (changing one settings file and letting x0x open it in the background to answer a message addressed to it), and do not promise a test message. If that one supported assistant is not you, it counts as picked by default unless the person says not to.
+- **Two or more supported assistants:** say you will connect them to x0x (letting x0x open an assistant in the background to answer a message addressed to it; setup only changes an assistant's settings file to remove an old x0x hook) and send a test message. If exactly one other supported assistant was found besides you, include it by default (it counts as picked unless the person says not to) and say so ("I'll also connect Gemini. Say if you'd rather I didn't."). If more than one other was found, ask which; default none.
+- **Exactly one supported assistant:** say you will connect that assistant to x0x (letting x0x open it in the background to answer a message addressed to it), and do not promise a test message. If that one supported assistant is not you, it counts as picked by default unless the person says not to.
 - **No supported assistant:** do not promise to connect any assistant or send a test message. Say nothing will be connected yet, that you will report PARTIAL, and name the assistants x0x can connect: Claude Code, Gemini CLI, Antigravity, and Grok.
 
 In the same message, ask once whether the person already uses x0x on another computer, and end with "Is all of that OK?".
@@ -175,7 +175,7 @@ Every run of step 4, re-runs included, starts with a fresh dry run and a fresh y
 
 2. Only then run `X0X="$HOME/.local/bin/x0x"; "$X0X" setup --yes --json <OWNER_FLAGS> <AGENT_FLAGS>` (with the same `<OWNER_FLAGS>`: `--new-owner --no-recovery-phrase` for a first computer with no recoverable owner, `--recover` for an existing owner, or omitted when `~/.x0x/user.key` already exists; JSON on stdout, progress on stderr). Never pass `--yes` earlier. Never pass `--no-auto-wake`, `--no-hooks` or `--no-test`. It does not pause for the key backup: record whether it created a key and offer the backup in the report.
 
-Record `agents` and `test_message.delivered` from the JSON. Setup adds no hooks. An agent whose `hook.state` is `removed` had an old x0x hook in its settings file; setup took it out and kept the rest of the file. Nothing needs a restart for that.
+Record `agents` and `test_message.delivered` from the JSON. Setup adds no hooks. An agent whose `hook.state` is `removed` had an old x0x hook in its settings file; setup took it out and kept the rest of the file. The old hook did nothing; the restart in step 8 clears its leftover notice in a session that was already open.
 
 ## Step 5: Check the agents
 

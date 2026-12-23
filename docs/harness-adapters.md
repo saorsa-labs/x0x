@@ -1,8 +1,8 @@
 # Harness adapters
 
-x0x 0.65 can wake more than one kind of AI coding CLI. An **adapter** tells x0x how to start a given CLI for a headless wake. It covers which program to run, which flags to pass, how to hand over the prompt, and how to read the reply.
+x0x can wake more than one kind of AI coding CLI. An **adapter** tells x0x how to start a given CLI for a headless wake. It covers which program to run, which flags to pass, how to hand over the prompt, and how to read the reply.
 
-An adapter only controls the wake launch. x0x installs no hooks in the CLI. `x0x harness setup` removes the inbox polling hooks that x0x v0.66 and earlier installed.
+An adapter only controls the wake launch. x0x installs no hooks in the CLI. `x0x harness setup` removes the inbox polling hooks that x0x v0.65.0 and earlier installed.
 
 There are two kinds of adapter:
 
@@ -349,7 +349,7 @@ If the spec's CLI has no flag that turns settings off, set the config-dir variab
 - **Mixed versions work.**
   - An old CLI talking to a new daemon: the daemon infers the adapter.
   - A new CLI talking to an old daemon: the old daemon ignores the `adapter` field and still refuses bins outside its own list.
-  - Without a cross-owner flag, `x0x harness enrol` and `x0x setup` leave the cross-owner default to the daemon. A 0.65 or 0.66 daemon enrols pi with cross-owner wake off, and enrol prints a note. If you pass `--foreign-wake-profile text-only` for pi, that daemon refuses with `400`.
+  - Without a cross-owner flag, `x0x harness enrol` leaves the cross-owner default to the daemon. A daemon older than 0.67 enrols pi with cross-owner wake off, and enrol prints a note. If you pass `--foreign-wake-profile text-only` for pi, that daemon refuses with `400`.
 - **Bins with no adapter** are still refused, as before.
 
 ## Troubleshooting
@@ -383,7 +383,7 @@ Fix the file and wake again. There is nothing to restart.
 **A cross-owner wake was refused.** Look at the audit outcome:
 
 - `refused_profile_off`: cross-owner wake is off. To allow it on an adapter with a spec, run `x0x harness foreign-wake <label> text-only`.
-- `refused_unsupported_cli`: the adapter has no text-only mode. Custom, legacy and spec-less adapters always refuse. Use a claude harness for cross-owner traffic.
+- `refused_unsupported_cli`: the adapter has no text-only mode. Custom, legacy and spec-less adapters always refuse. Use a `claude` or `pi` harness for cross-owner traffic.
 - `refused_invalid_prompt`: the prompt is too large, contains NUL, or starts with `-` or `@`.
 
 If none of these apply, the sender may not be authorised. They may not be a Trusted contact or hold a grant, the message may be older than 15 minutes, or the budget may be used up.
