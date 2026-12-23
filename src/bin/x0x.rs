@@ -33,6 +33,7 @@ const ROOT_HELP_TEMPLATE: &str = "\
 const START_HERE_HELP: &str = "\
 Start here:
   x0x start                    Start the x0xd daemon
+  x0x setup                    Connect the AI agents on this computer
   x0x doctor                   Check daemon health & connectivity
   x0x agent                    Show your agent ID & card
   x0x group create <NAME>      Create a Space / named group (alias: space)
@@ -1239,13 +1240,13 @@ struct HarnessEnrolArgs {
     /// Disable headless auto-wake for this harness.
     #[arg(long)]
     no_auto_wake: bool,
-    /// Allow cross-user messages to trigger headless auto-wake (defaults ON for `claude`, OFF otherwise).
+    /// Allow cross-user messages to trigger headless auto-wake (defaults ON for `claude` and `pi`, OFF otherwise).
     #[arg(long)]
     allow_foreign_wake: bool,
-    /// Explicitly disable cross-user headless auto-wake (overrides the `claude` default).
+    /// Explicitly disable cross-user headless auto-wake (overrides the `claude` and `pi` default).
     #[arg(long, conflicts_with = "allow_foreign_wake")]
     no_foreign_wake: bool,
-    /// Per-harness foreign wake profile (`off` or `text-only`; defaults to `text-only` for `claude`, `off` otherwise).
+    /// Per-harness foreign wake profile (`off` or `text-only`; defaults to `text-only` for `claude` and `pi`, `off` otherwise).
     #[arg(long, value_name = "PROFILE")]
     foreign_wake_profile: Option<String>,
     /// Extra rider scopes to include in the delegation.
@@ -1295,8 +1296,8 @@ enum HarnessSub {
     ///
     /// Best-effort group message: no delivery ACK, a member offline longer than
     /// about 60 s misses it, and the sender still gets HTTP 200. For
-    /// offline-tolerant delivery, the owner should use `x0x direct send`
-    /// (queues up to 24 h by default, or `deliver_until_ms` with a `logical_id`).
+    /// offline-tolerant delivery to one harness, use `x0x harness dm`
+    /// (queues up to 24 h by default).
     Send {
         /// Sender harness label.
         #[arg(long = "as", value_name = "LABEL")]
@@ -4015,7 +4016,7 @@ async fn run(
                 } else {
                     if from_seed.is_some() {
                         eprintln!(
-                            "warning: `--from-seed` on the command line is deprecated and exposes the seed in shell history and process listings; use `--recover` (24-word phrase) or `--from-seed-stdin` instead. `--from-seed` will be removed in 0.66."
+                            "warning: `--from-seed` on the command line is deprecated and exposes the seed in shell history and process listings; use `--recover` (24-word phrase) or `--from-seed-stdin` instead. `--from-seed` will be removed in a future release."
                         );
                     } else {
                         eprintln!(

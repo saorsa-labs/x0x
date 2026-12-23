@@ -1875,7 +1875,7 @@ async fn kv_or_task_event_visible_to_session(state: &AppState, data: &serde_json
     has_identifier != has_lag_null
 }
 
-async fn passthrough_broadcast_visible_to_actor(
+pub(in crate::server) async fn passthrough_broadcast_visible_to_actor(
     state: &AppState,
     event: &super::sse::SseEvent,
     durable_owner: bool,
@@ -10375,6 +10375,213 @@ mod tests {
             assert_eq!(&sse_frames, expected, "/events, durable={durable}");
             assert_eq!(&ws_frames, expected, "/ws, durable={durable}");
             assert_eq!(&ws_direct_frames, expected, "/ws/direct, durable={durable}");
+            let _ = shutdown.send(());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn events_sse_session_token_broadcast_filter_matches_ws() -> anyhow::Result<()> {
+        // Debug builds blow the default 2 MiB test-thread stack inside MLS group creation.
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .thread_stack_size(16 * 1024 * 1024)
+                    .enable_all()
+                    .build()
+                    .expect("build tokio runtime")
+                    .block_on(events_sse_session_token_broadcast_filter_matches_ws_inner())
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("join test thread")
+    }
+
+    async fn events_sse_session_token_broadcast_filter_matches_ws_inner() -> anyhow::Result<()> {
+        use crate::server::rider_auth::ActorContext;
+
+        async fn sse_frames_until(
+            sse: &mut axum::body::BodyDataStream,
+            needle: &str,
+        ) -> Vec<serde_json::Value> {
+            super::super::sse::tests::read_sse_until(sse, needle)
+                .await
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .map(|data| serde_json::from_str(data).expect("SSE frame JSON"))
+                .collect()
+        }
+
+        let (state, _dir) = isolated_ws_test_state().await;
+        let home_gid = super::super::sse::tests::install_request_access_group(
+            &state,
+            b"events-parity-home",
+            "home-grp",
+            true,
+        )
+        .await;
+        let pub_gid = super::super::sse::tests::install_request_access_group(
+            &state,
+            b"events-parity-pub",
+            "pub-grp",
+            false,
+        )
+        .await;
+
+        let frame = |event_type: &str, data: serde_json::Value| serde_json::json!({ "type": event_type, "data": data });
+        let withheld = [
+            frame(
+                "rider:token_reuse_revoked",
+                serde_json::json!({ "family_id": 1 }),
+            ),
+            frame("rider:refreshed", serde_json::json!({ "family_id": 1 })),
+            frame(
+                "rider:refresh_vetoed",
+                serde_json::json!({ "family_id": 1 }),
+            ),
+            frame(
+                "identity.revoked",
+                serde_json::json!({ "subject_kind": "agent" }),
+            ),
+            frame(
+                "owner.synced",
+                serde_json::json!({ "registers": ["devices"] }),
+            ),
+            frame("grant.received", serde_json::json!({ "grant_id": "g1" })),
+            frame(
+                "system.revocation_status",
+                serde_json::json!({ "revocation_resync_required": true }),
+            ),
+            frame("system.unknown", serde_json::json!({})),
+            frame(
+                "group.discovered",
+                serde_json::json!({ "group_id": home_gid }),
+            ),
+            frame("group.discovered", serde_json::json!({})),
+            frame(
+                "kv:changed",
+                serde_json::json!({ "store_id": format!("x0x/group/{home_gid}/kv/s1") }),
+            ),
+            frame("kv:changed", serde_json::json!({})),
+            frame(
+                "task:changed",
+                serde_json::json!({ "list_id": format!("x0x.group.{home_gid}.symphony.t1") }),
+            ),
+        ];
+        let visible = [
+            frame(
+                "group.discovered",
+                serde_json::json!({ "group_id": pub_gid }),
+            ),
+            frame(
+                "kv:changed",
+                serde_json::json!({ "store_id": format!("x0x/group/{pub_gid}/kv/s1") }),
+            ),
+            frame(
+                "kv:changed",
+                serde_json::json!({ "store_id": null, "lagged": true }),
+            ),
+            frame("task:changed", serde_json::json!({ "list_id": "list-1" })),
+            frame("file:offer", serde_json::json!({ "transfer_id": "t1" })),
+            frame("presence.online", serde_json::json!({ "agent_id": "a1" })),
+            frame(
+                "direct_send.delivered",
+                serde_json::json!({ "logical_id": "m1" }),
+            ),
+            frame("direct.request.accepted", serde_json::json!({ "id": "r1" })),
+            frame("call.state", serde_json::json!({ "call_id": "c1" })),
+            frame(
+                "system.health_verdict",
+                serde_json::json!({ "verdict": "degraded" }),
+            ),
+            frame(
+                "system.upgrade_state",
+                serde_json::json!({ "state": "degraded" }),
+            ),
+            frame(
+                "system.report_received",
+                serde_json::json!({ "report_id": "r1" }),
+            ),
+            frame(
+                "system.network_resume",
+                serde_json::json!({ "reason": "sleep_wake" }),
+            ),
+        ];
+        let sent: Vec<_> = withheld.iter().chain(&visible).cloned().collect();
+
+        for (actor, ws_durable, expected) in [
+            (Some(ActorContext::Owner { durable: true }), true, &sent[..]),
+            (
+                Some(ActorContext::Owner { durable: false }),
+                false,
+                &visible[..],
+            ),
+            (None, false, &visible[..]),
+        ] {
+            let (addr, shutdown) = spawn_test_ws_server(Arc::clone(&state), ws_durable).await;
+            let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await?;
+            assert_eq!(next_ws_json(&mut ws).await["type"], "connected");
+
+            let mut streams = Vec::new();
+            for params in [serde_json::json!({}), serde_json::json!({ "backfill": 5 })] {
+                let backfill = params.get("backfill").is_some();
+                let mut sse = super::super::sse::events_sse(
+                    State(Arc::clone(&state)),
+                    actor.clone().map(axum::extract::Extension),
+                    axum::extract::Query(serde_json::from_value(params)?),
+                )
+                .await
+                .into_response()
+                .into_body()
+                .into_data_stream();
+                if backfill {
+                    assert_eq!(
+                        sse_frames_until(&mut sse, "event: live").await,
+                        [frame("live", serde_json::json!({}))]
+                    );
+                }
+                streams.push((backfill, sse, Vec::new()));
+            }
+
+            let mut ws_frames = Vec::new();
+            // Small batches stay under the fixture's broadcast channel capacity.
+            for batch in sent.chunks(7) {
+                let end = frame("status", serde_json::json!({}));
+                for event in batch.iter().chain(std::iter::once(&end)) {
+                    state
+                        .broadcast_tx
+                        .send(super::super::sse::SseEvent {
+                            event_type: event["type"].as_str().expect("type").to_string(),
+                            data: event["data"].clone(),
+                        })
+                        .expect("broadcast receiver");
+                }
+                loop {
+                    let mut received = next_ws_json(&mut ws).await;
+                    if received == end {
+                        break;
+                    }
+                    if received["type"] == "call.state" {
+                        received = frame("call.state", received["call"].take());
+                    }
+                    ws_frames.push(received);
+                }
+                for (_, sse, frames) in &mut streams {
+                    let mut received = sse_frames_until(sse, "event: status").await;
+                    assert_eq!(received.pop(), Some(end.clone()));
+                    frames.extend(received);
+                }
+            }
+
+            assert_eq!(ws_frames, expected, "/ws, actor={actor:?}");
+            for (backfill, _, frames) in &streams {
+                assert_eq!(
+                    frames, expected,
+                    "/events, actor={actor:?}, backfill={backfill}"
+                );
+            }
             let _ = shutdown.send(());
         }
         Ok(())

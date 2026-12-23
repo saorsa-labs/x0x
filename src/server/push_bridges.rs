@@ -2067,6 +2067,77 @@ mod tests {
     }
 
     #[test]
+    fn events_sse_withholds_revocation_status_from_session_tokens() {
+        run_with_large_stack(async {
+            let (state, _dir, _) = build_test_state(60, false).await;
+            let open = |actor: Option<ActorContext>| {
+                let state = Arc::clone(&state);
+                async move {
+                    events_sse(
+                        State(state),
+                        actor.map(axum::extract::Extension),
+                        Query(EventsParams::default()),
+                    )
+                    .await
+                    .into_response()
+                    .into_body()
+                    .into_data_stream()
+                }
+            };
+            let send = |event_type: &str| {
+                let _ = state.broadcast_tx.send(SseEvent {
+                    event_type: event_type.to_string(),
+                    data: serde_json::json!({}),
+                });
+            };
+            let non_durable = [Some(ActorContext::Owner { durable: false }), None];
+
+            let mut before_hold = Vec::new();
+            for actor in non_durable.clone() {
+                before_hold.push(open(actor).await);
+            }
+            state
+                .agent
+                .revocation_set()
+                .write()
+                .await
+                .hold_carrier_until_reconciled(REVOCATION_CARRIER_V1);
+
+            for _ in 0..300 {
+                send("filler");
+            }
+            for stream in &mut before_hold {
+                let lagged =
+                    read_sse_until(stream, "group.lifecycle", Duration::from_secs(5)).await;
+                assert!(lagged.contains("event: resync"), "{lagged}");
+                assert!(!lagged.contains(SYSTEM_REVOCATION_STATUS_EVENT), "{lagged}");
+                assert_no_sse_match(
+                    stream,
+                    SYSTEM_REVOCATION_STATUS_EVENT,
+                    Duration::from_millis(150),
+                )
+                .await;
+            }
+
+            let mut owner = open(Some(ActorContext::Owner { durable: true })).await;
+            read_sse_until(
+                &mut owner,
+                SYSTEM_REVOCATION_STATUS_EVENT,
+                Duration::from_secs(5),
+            )
+            .await;
+            for actor in non_durable {
+                let mut stream = open(actor).await;
+                send("status");
+                let text =
+                    read_sse_until(&mut stream, "event: status", Duration::from_secs(5)).await;
+                assert!(!text.contains(SYSTEM_REVOCATION_STATUS_EVENT), "{text}");
+            }
+            let _ = state.shutdown_notify.send(true);
+        });
+    }
+
+    #[test]
     fn revocation_bridge_lag_resyncs_a_changed_message() {
         run_with_large_stack(async {
             let (state, _dir, _) = build_test_state(60, false).await;

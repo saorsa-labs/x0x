@@ -217,14 +217,23 @@ jobs:
       # The W3-H cases (`(^|::)w3h_`, the same set as the `w3h-gate`
       # default filter) run 20 times each in the ci-full.yml shards, so this
       # job skips them. Other unit tests under src/server/w3h/ still run.
+      #
+      # The hosted runner was lost twice, 50-52 min into this job (run
+      # 51146510940). The Actions cache is over budget and read-only, so
+      # every run builds cold. `--build-jobs 2` bounds that build.
+      # `--test-threads 2` (down from the 4-vCPU default of 4) bounds peak
+      # memory and CPU in the test phase. Tests with `threads-required = 4`
+      # still run under nextest 0.9.151; each takes the whole pool. At 4
+      # threads this phase took 15-16 min, so expect up to about 32 min at
+      # 2, inside the 40 min runtime deadline.
       - name: Run library unit tests
         id: tests
         env:
           X0X_ISOLATION_ROLE: hosted-lib
           X0X_RUNTIME_TIMEOUT_SECONDS: 2400
         run: >-
-          bash scripts/ci/nextest-isolated.sh --locked --workspace --all-features --lib --cargo-profile ci-hosted --
-          --no-tests=fail --no-fail-fast
+          bash scripts/ci/nextest-isolated.sh --locked --workspace --all-features --lib --build-jobs 2 --cargo-profile ci-hosted --
+          --no-tests=fail --no-fail-fast --test-threads 2
           -E "not test(/(^|::)w3h_/) and not (${X0X_HOSTED_SKIP})"
 
       - name: Upload test results

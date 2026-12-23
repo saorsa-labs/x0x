@@ -191,10 +191,10 @@ binding to the D.3 chain, and is capped at 64 KiB body.
 `MlsEncrypted` groups do not use `/groups/:id/send` — use
 `/groups/:id/secure/encrypt` (Phase D.2) or `/groups/:id/secure/send`.
 
-## Encrypted Spaces in v0.65.0: GUI vs CLI/MCP channels
+## Encrypted Spaces: GUI vs CLI/MCP channels
 
-In v0.65.0, an encrypted named Space (`MlsEncrypted`) has two separate chat
-channels that do not see each other. Neither channel raises an error when the
+An encrypted named Space (`MlsEncrypted`) has two separate chat channels that
+do not see each other. Neither channel raises an error when the
 other side sends:
 
 - **Web app (`x0x gui`)**: encrypts messages via `POST /groups/:id/secure/encrypt`
@@ -205,8 +205,8 @@ other side sends:
   `SecureGroupWireFrame` on `x0x.group.<stable_id>.secure.v1`; the daemon
   decrypts verified frames into `/history`.
 
-Pick one channel per encrypted Space in v0.65.0. Unifying both onto one
-encrypted Space channel is planned for v0.66.
+Pick one channel per encrypted Space. Unifying both onto one encrypted Space
+channel is planned for a later release.
 
 ## Setup once
 

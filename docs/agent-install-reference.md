@@ -17,10 +17,10 @@ The person is an everyday AI user. Avoid these words with them: daemon, `x0xd`, 
 
 Example lines:
 
-- "I'm Claude. I'll install x0x so your AI assistants can message each other. I'll download it from its official page, check it downloaded intact, install it just for you, and make it start when you log in. Then I'll connect myself and Gemini to it, which changes one settings file for each of us, and send a test message between us. Is all of that OK?"
+- "I'm Claude. I'll install x0x so your AI assistants can message each other. I'll download it from its official page, check it downloaded intact, install it just for you, and make it start when you log in. Then I'll connect myself and Gemini to it, so x0x can open either of us in the background to answer a message, and send a test message between us. Is all of that OK?"
 - With a local test copy, replace "from its official page" with one fact line: "Download from: your local test copy at <URL>."
 - "Your computer is asking for permission. Please click Allow."
-- "Setup will connect me (Claude) and Gemini to x0x, change one settings file for each, restart x0x, create the secret that proves your assistants are yours, and send a test message between us. Shall I go ahead? (yes or no) I can show you the full details first if you like."
+- "Setup will connect me (Claude) and Gemini to x0x, restart x0x, create the secret that proves your assistants are yours, and send a test message between us. Shall I go ahead? (yes or no) I can show you the full details first if you like."
 - "Please restart <assistant name> so it picks up the change." (For Claude Desktop's Code tab: "If you use Claude in Claude Desktop's Code tab, please quit and reopen Claude Desktop — starting a new chat alone won't load the update.")
 
 ## Local test copy
@@ -113,7 +113,7 @@ The person never runs these. Explain in plain words what you will undo ("I'll st
 | Undo | Say | Command (you run it) |
 |---|---|---|
 | Remove one enrolled agent and revoke its token | "disconnect <assistant> from x0x" | `X0X="$HOME/.local/bin/x0x"; "$X0X" harness remove <label>` |
-| Remove the hooks that x0x v0.66 and earlier added to agent config files | "remove x0x from your assistants' settings" | `X0X="$HOME/.local/bin/x0x"; "$X0X" harness setup --remove` |
+| Remove the hooks that x0x v0.65.0 and earlier added to agent config files | "remove x0x from your assistants' settings" | `X0X="$HOME/.local/bin/x0x"; "$X0X" harness setup --remove` |
 | Stop starting the daemon at login | "stop x0x from starting when you log in" | `X0X="$HOME/.local/bin/x0x"; "$X0X" autostart --remove` (nothing to do with no systemd) |
 | Stop the daemon now | "stop x0x for now" | `X0X="$HOME/.local/bin/x0x"; "$X0X" stop` |
 | Withdraw DM access granted to another person | "stop someone else's assistants messaging yours" | See [grant-dm-access.md](grant-dm-access.md) |

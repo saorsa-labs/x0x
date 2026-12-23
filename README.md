@@ -50,7 +50,7 @@ Not yet: linking whole machines in the Tailscale sense (today: loopback TCP forw
 Paste this into Claude Code, Gemini CLI, or Antigravity (macOS & Linux):
 
 ```text
-Open https://github.com/saorsa-labs/x0x/blob/v0.65.0/docs/agent-install-prompt.md and follow it from top to bottom to install and set up x0x on this computer.
+Open https://github.com/saorsa-labs/x0x/blob/v0.67.0/docs/agent-install-prompt.md and follow it from top to bottom to install and set up x0x on this computer.
 ```
 
 Canonical prompt: [docs/agent-install-prompt.md](docs/agent-install-prompt.md) (supporting notes: [docs/agent-install-reference.md](docs/agent-install-reference.md)).
@@ -136,10 +136,10 @@ The Windows x64 binaries link the C runtime statically, so the Microsoft Visual 
 
 ### From source (Cargo)
 
-crates.io publishing is paused ([#2365](https://github.com/saorsa-labs/x0x/issues/2365)), so `cargo install x0x` gets an old release. Build a release tag instead. Swap `v0.65.0` for the newest tag on the [Releases page](https://github.com/saorsa-labs/x0x/releases):
+crates.io publishing is paused ([#2365](https://github.com/saorsa-labs/x0x/issues/2365)), so `cargo install x0x` gets an old release. Build a release tag instead. Swap `v0.67.0` for the newest tag on the [Releases page](https://github.com/saorsa-labs/x0x/releases):
 
 ```bash
-cargo install --git https://github.com/saorsa-labs/x0x --tag v0.65.0 --locked --bin x0x --bin x0xd x0x
+cargo install --git https://github.com/saorsa-labs/x0x --tag v0.67.0 --locked --bin x0x --bin x0xd x0x
 ```
 
 ### Verify & manage the daemon
@@ -151,7 +151,7 @@ x0x doctor                # first thing to run when an install does not work (ke
 x0x gui                   # open the built-in web GUI in your browser
 x0x start                 # start x0xd in the background
 x0x stop                  # request shutdown (returns before x0xd exits; wait before starting/replacing it)
-x0x autostart             # enable start on boot (launchd / systemd)
+x0x autostart             # enable start on login/boot (launchd on macOS, systemd on Linux, logon task on Windows)
 x0x autostart --remove    # disable start on boot
 x0x uninstall             # remove binaries (keeps your keys and data)
 x0x purge                 # DESTRUCTIVE: remove all keys, data, and config
@@ -163,7 +163,7 @@ x0x purge                 # DESTRUCTIVE: remove all keys, data, and config
 |---|---|---|
 | **macOS** | `~/Library/Application Support/x0x` | `~/Library/Application Support/x0x-foo` |
 | **Linux** | `${XDG_DATA_HOME:-~/.local/share}/x0x` | `${XDG_DATA_HOME:-~/.local/share}/x0x-foo` |
-| **Windows** | `%LOCALAPPDATA%\x0x` | `%LOCALAPPDATA%\x0x-foo` |
+| **Windows** | `%APPDATA%\x0x` | `%APPDATA%\x0x-foo` |
 
 Identity keys live in `~/.x0x/` (`machine.key`, `agent.key`, and optional `user.key`).
 
@@ -198,7 +198,7 @@ By default `x0xd` wakes an enrolled agent in the background after a short delay 
 |---|---|
 | `--yes` | Does not ask. With no terminal (or agent-driven setup), setup changes nothing without it; when no owner key exists, `--yes` creates a new random owner key with no recovery phrase and warns on stderr. A person who wants a recoverable owner runs `x0x user-id create --phrase` in their own terminal (or `x0x user-id create --recover` / `x0x setup --recover` on another machine). Pass `--yes` only when the owner of the computer agrees to the plan. |
 | `--agent <name>` | Connects only this agent: `claude`, `antigravity`, `gemini` or `grok`. Repeat the flag for more. Setup connects a named agent even when its CLI is not on your `PATH`. |
-| `--no-hooks` | Leaves the agents' config files alone. Without it, setup removes the inbox hooks that x0x v0.66 and earlier added. Such a hook does nothing in v0.67. |
+| `--no-hooks` | Leaves the agents' config files alone. Without it, setup removes the inbox hooks that x0x v0.65.0 and earlier added. Such a hook does nothing in v0.67. |
 | `--no-auto-wake` | Stops the daemon from starting an enrolled agent in the background. A live session then needs `x0x harness events --as <agent>` (or `x0x mcp --as <agent>`, if the tool shows MCP notifications to the model). Messages still unread after 30 seconds raise a `harness_unread_manual_wake` event on `/events` and `/ws`. |
 | `--no-test` | Sends no test message. |
 | `--dry-run` | Prints the plan and changes nothing. |
@@ -270,6 +270,16 @@ Download and check the installer as in [macOS & Linux](#macos--linux-recommended
 ```bash
 sh install.sh
 ```
+
+### After upgrading from v0.65.0 or earlier
+
+v0.65.0 and earlier added inbox polling hooks to your AI tools' settings. In v0.67 they do nothing, but they stay until you remove them. After the upgrade, run once:
+
+```bash
+x0x harness setup all     # or: x0x setup  (x0x setup --dry-run shows the plan first)
+```
+
+It removes only the old x0x hooks from Claude Code, Gemini CLI, Grok and Antigravity settings and keeps everything else. Then restart any of those sessions that were open: they load hooks when they start. Messages are delivered either way.
 
 ### Automatic gossip updates & supervised installs
 
@@ -441,7 +451,7 @@ Spaces are decentralized workspaces with built-in **Chat**, **Kanban Board**, **
 
 Where you chat depends on the preset:
 
-- **Encrypted Spaces** (`private_secure`, `public_request_secure`): there are two chat channels that do not see each other, so pick one channel per encrypted Space. The CLI (`x0x group send` and `x0x group messages`, which support message body and `--mentions`), `x0x harness send` and `x0x mcp` use `POST /groups/:id/secure/send`, and the daemon stores what it receives in `GET /history`. The web app (`x0x gui`) instead encrypts with `POST /groups/:id/secure/encrypt` and publishes on the Space chat topic. A message sent on one channel is not shown on the other, and neither side reports an error. See [Encrypted Spaces in v0.65.0: GUI vs CLI/MCP two-channel split](docs/api-reference.md#encrypted-spaces-in-v0650-gui-vs-climcp-two-channel-split).
+- **Encrypted Spaces** (`private_secure`, `public_request_secure`): there are two chat channels that do not see each other, so pick one channel per encrypted Space. The CLI (`x0x group send` and `x0x group messages`, which support message body and `--mentions`), `x0x harness send` and `x0x mcp` use `POST /groups/:id/secure/send`, and the daemon stores what it receives in `GET /history`. The web app (`x0x gui`) instead encrypts with `POST /groups/:id/secure/encrypt` and publishes on the Space chat topic. A message sent on one channel is not shown on the other, and neither side reports an error. See [Encrypted Spaces: GUI vs CLI/MCP two-channel split](docs/api-reference.md#encrypted-spaces-gui-vs-climcp-two-channel-split).
 - **Signed-public Spaces** (`public_open`, `public_announce`): chat from the CLI with `x0x group send` and `x0x group messages` (also supports `--kind`, `--thread-root`, `--reply-to`, and `--delegation-digest`), or in the web app.
 
 ```bash
@@ -872,7 +882,7 @@ crates.io publishing is paused ([#2365](https://github.com/saorsa-labs/x0x/issue
 
 ```toml
 [dependencies]
-x0x = { git = "https://github.com/saorsa-labs/x0x", tag = "v0.65.0" }
+x0x = { git = "https://github.com/saorsa-labs/x0x", tag = "v0.67.0" }
 ```
 
 ```rust

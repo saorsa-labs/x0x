@@ -5,7 +5,7 @@
 #   Invoke-WebRequest -UseBasicParsing -Uri https://github.com/saorsa-labs/x0x/releases/latest/download/install.ps1.sha256 -OutFile install.ps1.sha256
 #   # Verify SHA-256 against install.ps1.sha256 with Get-FileHash before running:
 #   powershell -ExecutionPolicy Bypass -File install.ps1
-#   powershell -ExecutionPolicy Bypass -File install.ps1 -Version v0.65.0
+#   powershell -ExecutionPolicy Bypass -File install.ps1 -Version vX.Y.Z
 #
 # The daemon starts after install, as with install.sh. Pass -NoStart to install
 # without starting it (-Start is accepted for compatibility and is the default).
@@ -555,6 +555,7 @@ if (-not $ShouldStart) {
     Write-Host "Start:  x0xd                      Run the daemon (creates machine and agent keys on first run; owner key is separate)"
 }
 Write-Host "Try:    x0x health                Check the daemon"
+Write-Host "        x0x setup                 Connect the AI agents on this computer"
 Write-Host "        x0x gui                   Open the web GUI"
 Write-Host "        x0x agent                 Show your agent id"
 Write-Host "Invited? Import the inviter's card, then message them:"

@@ -481,8 +481,12 @@ mod tests {
         let dbg_e = format!("{entropy:?}");
         assert_eq!(dbg_p, "RecoveryPhrase([REDACTED])");
         assert_eq!(dbg_e, "Entropy([REDACTED])");
+        // The type name itself contains BIP-39 words ("cover", "over", "very").
+        let unredacted = dbg_p
+            .replace("RecoveryPhrase", "")
+            .replace("[REDACTED]", "");
         for word in phrase.words() {
-            assert!(!dbg_p.contains(word));
+            assert!(!unredacted.contains(word));
         }
     }
 }
