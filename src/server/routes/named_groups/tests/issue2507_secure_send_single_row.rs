@@ -187,6 +187,52 @@ fn drain(wakes: &mut tokio::sync::broadcast::Receiver<()>) -> usize {
     count
 }
 
+async fn next_secure_message(
+    events: &mut tokio::sync::broadcast::Receiver<crate::server::sse::SseEvent>,
+) -> Result<serde_json::Value> {
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv()).await??;
+        if event.event_type == crate::server::sse::GROUP_SECURE_MESSAGE_EVENT {
+            return Ok(event.data);
+        }
+    }
+}
+
+fn assert_no_secure_message(
+    events: &mut tokio::sync::broadcast::Receiver<crate::server::sse::SseEvent>,
+) {
+    while let Ok(event) = events.try_recv() {
+        assert_ne!(
+            event.event_type,
+            crate::server::sse::GROUP_SECURE_MESSAGE_EVENT,
+            "{event:?}"
+        );
+    }
+}
+
+/// The exact keys, so a body or ciphertext field cannot be added unnoticed.
+fn assert_secure_message_is_metadata_only(event: &serde_json::Value) {
+    let keys: std::collections::BTreeSet<&str> = event
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(String::as_str)
+        .filter(|key| *key != "sub_agent_id")
+        .collect();
+    assert_eq!(
+        keys.into_iter().collect::<Vec<_>>(),
+        [
+            "direction",
+            "group_id",
+            "msg_id",
+            "secret_epoch",
+            "sender",
+            "sent_at_ms",
+            "stored"
+        ]
+    );
+}
+
 async fn assert_one_row_for_a_rider_send(
     state: &Arc<AppState>,
     group_id: &str,
@@ -199,6 +245,7 @@ async fn assert_one_row_for_a_rider_send(
         .subscribe(&group_secure_chat_topic(stable))
         .await?;
     let mut wakes = state.rider_wake_tx.subscribe();
+    let mut events = state.broadcast_tx.subscribe();
 
     let (status, Json(sent)) = secure_group_send(
         State(Arc::clone(state)),
@@ -217,6 +264,24 @@ async fn assert_one_row_for_a_rider_send(
         .to_string();
     assert_eq!(msg_id.len(), 64, "msg_id is a 32-byte hex id: {msg_id}");
     assert_eq!(drain(&mut wakes), 1, "{stable}: the send wakes the readers");
+    let event = next_secure_message(&mut events).await?;
+    assert_secure_message_is_metadata_only(&event);
+    assert_eq!(event["group_id"], stable);
+    assert_eq!(event["msg_id"], msg_id.as_str());
+    assert_eq!(event["sub_agent_id"], sender.sub_hex.as_str());
+    assert_eq!(event["direction"], "outbound");
+    assert_eq!(event["stored"], true);
+    assert_eq!(
+        group_rows(state, stable)?.len(),
+        1,
+        "{stable}: the row is readable when the event arrives"
+    );
+    let text = event.to_string();
+    assert!(!text.contains("hello"), "{text}");
+    assert!(
+        !text.contains(sent["ciphertext_b64"].as_str().unwrap_or("hello")),
+        "{text}"
+    );
 
     let looped_back = tokio::time::timeout(Duration::from_secs(10), own_topic.recv())
         .await
@@ -241,6 +306,7 @@ async fn assert_one_row_for_a_rider_send(
         0,
         "{stable}: replayed own frame must not wake again"
     );
+    assert_no_secure_message(&mut events);
 
     drain_history(state, &format!("drain-{stable}")).await?;
     let rows = group_rows(state, stable)?;
@@ -592,6 +658,7 @@ async fn msg_id_absent_when_history_is_disabled() -> Result<()> {
     install_treekem_endpoint_group(&state, &tk_id, tk_stable).await?;
 
     let owner = crate::server::rider_auth::ActorContext::Owner { durable: true };
+    let mut events = state.broadcast_tx.subscribe();
     for gid in [&gss_id, &tk_id] {
         let (status, Json(enc_body)) = secure_group_encrypt(
             State(Arc::clone(&state)),
@@ -625,6 +692,9 @@ async fn msg_id_absent_when_history_is_disabled() -> Result<()> {
             send_body.get("msg_id").is_none(),
             "send {gid} must omit msg_id when history is off: {send_body:?}"
         );
+        let event = next_secure_message(&mut events).await?;
+        assert_secure_message_is_metadata_only(&event);
+        assert_eq!(event["stored"], false);
     }
     Ok(())
 }
