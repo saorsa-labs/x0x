@@ -242,6 +242,16 @@ pub(super) fn parse_resync_stream(raw_data: &str) -> String {
         .to_string()
 }
 
+fn parse_canonical_u64(raw: &str) -> Option<u64> {
+    if raw.is_empty()
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
+        return None;
+    }
+    raw.parse().ok()
+}
+
 /// Opaque monotonic cursor emitted by `events/stream` (`v1:<high_water>:<seq>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct StreamCursor {
@@ -258,8 +268,8 @@ impl StreamCursor {
         let rest = raw.strip_prefix("v1:")?;
         let (hw, seq) = rest.split_once(':')?;
         Some(Self {
-            high_water: hw.parse().ok()?,
-            seq: seq.parse().ok()?,
+            high_water: parse_canonical_u64(hw)?,
+            seq: parse_canonical_u64(seq)?,
         })
     }
 
@@ -267,13 +277,13 @@ impl StreamCursor {
         let Some(raw) = raw_id else {
             return;
         };
-        if let Some(hw) = raw
+        if let Some((hw, _seq)) = raw
             .strip_prefix("r1:")
             .and_then(|rest| rest.split_once(':'))
-            .and_then(|(hw, _)| hw.parse::<u64>().ok())
+            .and_then(|(hw, seq)| Some((parse_canonical_u64(hw)?, parse_canonical_u64(seq)?)))
         {
             self.high_water = self.high_water.max(hw);
-        } else if let Ok(hw) = raw.parse::<u64>() {
+        } else if let Some(hw) = parse_canonical_u64(raw) {
             self.high_water = self.high_water.max(hw);
         }
     }
@@ -1149,6 +1159,7 @@ async fn connect(rc: &mut RiderClient, after_id: u64) -> Result<reqwest::Respons
 async fn reconcile_after_reconnect(
     rc: &mut RiderClient,
     request: &StreamRequest,
+    start_hw: u64,
     cursor: &mut StreamCursor,
     seen_inbox: &mut SeenKeySet,
     oldest_ms: Option<u64>,
@@ -1180,10 +1191,9 @@ async fn reconcile_after_reconnect(
             let Some(id) = row["id"].as_u64() else {
                 continue;
             };
-            // Rows with `id > cursor.high_water` will arrive on the reconnected
-            // `/rider/events?after_id=<high_water>` stream; only rows at or below
-            // `high_water` (late-verified while disconnected) are missed by it.
-            if id > cursor.high_water {
+            // Rows `<= start_hw` predate this stream; rows `> cursor.high_water`
+            // arrive on the reconnected `/rider/events?after_id=<high_water>` stream.
+            if id <= start_hw || id > cursor.high_water {
                 continue;
             }
             let Some(event) = request.matches(row) else {
@@ -1269,6 +1279,7 @@ async fn run_stream(
             snapshot.resync_required,
         ),
     };
+    let start_hw = cursor.high_water;
     let mut upstream = match connect(&mut rc, cursor.high_water).await {
         Ok(upstream) => upstream,
         Err(err) => return Some(EventError::from_daemon(&err).response(&request.id)),
@@ -1287,6 +1298,11 @@ async fn run_stream(
     let mut last_received = Instant::now();
     let mut parser = SseFrameParser::default();
     let mut seen_inbox = SeenKeySet::default();
+    for row in &snapshot.unacked_items {
+        if row["id"].as_u64().is_some_and(|id| id <= start_hw) {
+            seen_inbox.insert(inbox_row_key(row));
+        }
+    }
     let mut seen_outcomes = SeenKeySet::default();
 
     loop {
@@ -1336,6 +1352,7 @@ async fn run_stream(
             reconcile_after_reconnect(
                 &mut rc,
                 request,
+                start_hw,
                 &mut cursor,
                 &mut seen_inbox,
                 oldest_ms,
@@ -1914,6 +1931,36 @@ mod tests {
             ("events/stream", json!({ "name": 1 }), INVALID_PARAMS),
             ("events/stream", json!({ "cursor": "abc" }), INVALID_PARAMS),
             ("events/stream", json!({ "cursor": "10" }), INVALID_PARAMS),
+            (
+                "events/stream",
+                json!({ "cursor": "v1:+10:1" }),
+                INVALID_PARAMS,
+            ),
+            (
+                "events/stream",
+                json!({ "cursor": "v1:10:+1" }),
+                INVALID_PARAMS,
+            ),
+            (
+                "events/stream",
+                json!({ "cursor": "v1:01:1" }),
+                INVALID_PARAMS,
+            ),
+            (
+                "events/stream",
+                json!({ "cursor": "v1:10:01" }),
+                INVALID_PARAMS,
+            ),
+            (
+                "events/stream",
+                json!({ "cursor": "v1:00:0" }),
+                INVALID_PARAMS,
+            ),
+            (
+                "events/stream",
+                json!({ "cursor": "v1::1" }),
+                INVALID_PARAMS,
+            ),
             ("events/stream", json!({ "cursor": 5 }), INVALID_PARAMS),
             ("events/stream", json!({ "maxAgeMs": -1 }), INVALID_PARAMS),
             ("events/stream", json!({ "arguments": [] }), INVALID_PARAMS),
@@ -2277,6 +2324,81 @@ mod tests {
         let active_fresh = next(&mut streams).await;
         assert_eq!(active_fresh["method"], "notifications/events/active");
         assert_eq!(active_fresh["params"]["truncated"], true);
+
+        streams.shutdown().await;
+    }
+
+    #[test]
+    fn stream_cursor_parse_requires_canonical_decimal_parts() {
+        assert_eq!(
+            StreamCursor::parse("v1:0:0"),
+            Some(StreamCursor {
+                high_water: 0,
+                seq: 0,
+            })
+        );
+        assert_eq!(
+            StreamCursor::parse("v1:10:5"),
+            Some(StreamCursor {
+                high_water: 10,
+                seq: 5,
+            })
+        );
+        for bad in [
+            "",
+            "v1:",
+            "v1:10",
+            "v1:10:",
+            "v1::5",
+            "v1:+10:5",
+            "v1:10:+5",
+            "v1:-1:5",
+            "v1:00:0",
+            "v1:01:5",
+            "v1:10:05",
+            "v1:10:5:1",
+            "v1:99999999999999999999999:1",
+            "r1:10:5",
+        ] {
+            assert_eq!(StreamCursor::parse(bad), None, "must reject {bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn fresh_stream_does_not_replay_preexisting_unacked_rows_after_reconnect() {
+        let daemon = TestDaemon::start(10).await;
+        daemon.push_unacked_inbox_row(rider_dm(3));
+        daemon.push_unacked_inbox_row(rider_dm(8));
+        daemon.push_unacked_inbox_row(rider_dm(10));
+
+        let mut streams = EventStreams::new();
+        open(&mut streams, &daemon, json!(1), json!({}));
+        let active = next(&mut streams).await;
+        assert_eq!(active["params"]["cursor"], "v1:10:0");
+        assert_eq!(active["params"]["truncated"], false);
+
+        // Drop upstream immediately before any new row arrives; old unacked rows must not replay.
+        daemon.close_streams();
+        daemon.wait_for_open_streams(0).await;
+        daemon.wait_for_open_streams(1).await;
+        assert_silent(&mut streams).await;
+
+        // A row arriving after the stream started still delivers normally, and a late-verified
+        // row (`11`) above the start floor (`10`) still reconciles across a subsequent drop.
+        let row12 = rider_dm(12);
+        daemon.push_unacked_inbox_row(row12.clone());
+        daemon.push_row(&row12);
+        let ev12 = next(&mut streams).await;
+        assert_eq!(ev12["params"]["eventId"], "msg-12");
+
+        daemon.push_unacked_inbox_row(rider_dm(11));
+        daemon.close_streams();
+        daemon.wait_for_open_streams(0).await;
+        daemon.wait_for_open_streams(1).await;
+
+        let ev11 = next(&mut streams).await;
+        assert_eq!(ev11["params"]["eventId"], "msg-11");
+        assert_silent(&mut streams).await;
 
         streams.shutdown().await;
     }
