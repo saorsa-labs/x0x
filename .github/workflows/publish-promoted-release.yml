@@ -360,7 +360,8 @@ jobs:
   publish-crates:
     name: Publish to crates.io
     needs: validate-promoted-release
-    # Off for 0.63.x: the exact-pinned split crates are not published to crates.io yet. Enable on the 0.64 post-split publish checklist.
+    # Publishes the split crates in dependency order, then x0x. Off until the
+    # repository variable is `true` (#2365); see docs/cicd.md.
     if: vars.PUBLISH_CRATES_IO == 'true'
     environment: release
     runs-on: ubuntu-latest
@@ -372,60 +373,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Resolve crate version
-        id: crate
-        run: |
-          version=$(grep -m1 '^version =' Cargo.toml | sed -E 's/^version *= *"([^"]+)".*/\1/')
-          if [ -z "$version" ]; then
-            echo "::error::could not parse [package].version from Cargo.toml"
-            exit 1
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "x0x crate version: $version"
-
-      - name: Publish x0x crate
+      - name: Publish workspace crates in dependency order
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: |
-          set +e
-          output=$(cargo publish -p x0x --locked 2>&1)
-          status=$?
-          echo "$output"
-          if [ $status -eq 0 ]; then
-            echo "::notice::x0x ${{ steps.crate.outputs.version }} uploaded to crates.io"
-            exit 0
-          fi
-          if echo "$output" | grep -qiE "already (uploaded|exists)"; then
-            echo "::notice::x0x ${{ steps.crate.outputs.version }} already on crates.io — treating as success"
-            exit 0
-          fi
-          echo "::error::cargo publish failed (exit $status); see log above"
-          exit $status
-
-      - name: Verify version is indexed on crates.io
-        run: |
-          # crates.io API rejects requests without a User-Agent (HTTP 403),
-          # per https://crates.io/policies#api. v0.19.4 and v0.19.5 both
-          # had this verify-step false-fail while the actual cargo publish
-          # had already succeeded.
-          version="${{ steps.crate.outputs.version }}"
-          ua="x0x-release-ci/${version} (release@saorsalabs.com)"
-          for attempt in 1 2 3 4 5 6 7 8 9 10; do
-            body=$(curl -fsSL --retry 2 -A "$ua" \
-              "https://crates.io/api/v1/crates/x0x" 2>/dev/null || echo "")
-            if [ -n "$body" ]; then
-              indexed=$(echo "$body" \
-                | python3 -c 'import sys,json; print(json.load(sys.stdin).get("crate",{}).get("max_version",""))' \
-                2>/dev/null || echo "")
-            else
-              indexed=""
-            fi
-            if [ "$indexed" = "$version" ]; then
-              echo "::notice::x0x $version is the indexed max_version on crates.io"
-              exit 0
-            fi
-            echo "attempt $attempt: indexed max_version='$indexed', want='$version'; retrying in 30s"
-            sleep 30
-          done
-          echo "::error::crates.io did not index x0x $version within ~5 min (last seen max_version='$indexed')"
-          exit 1
+        run: python3 .github/scripts/publish_crates.py

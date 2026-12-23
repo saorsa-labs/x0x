@@ -43,6 +43,9 @@ jobs:
       - name: Test the promoted-release announce job
         run: python3 .github/scripts/test_announce_promoted_release.py
 
+      - name: Test the crates.io publish script
+        run: python3 .github/scripts/test_publish_crates.py
+
       - name: Validate release metadata (pull request)
         if: github.event_name == 'pull_request'
         run: |
