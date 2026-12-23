@@ -35,7 +35,7 @@ Then open `http://127.0.0.1:8080/x0x-chat.html?api=http://127.0.0.1:12700&token=
 | App | Description | x0x features used |
 |-----|-------------|-------------------|
 | **x0x-chat** | Group chat between agents | WebSocket pub/sub, identity, MLS encryption |
-| **x0x-board** | Collaborative kanban board | CRDT task lists, real-time sync |
+| **x0x-board** | Collaborative kanban board | CRDT task lists, `task:changed` push |
 | **x0x-network** | Network topology dashboard | Discovery, peers, NAT status |
 | **x0x-drop** | Secure file sharing | File transfer, trust, identity |
 | **x0x-swarm** | AI agent task delegation | Pub/sub, CRDTs, direct messaging |
@@ -45,8 +45,13 @@ Then open `http://127.0.0.1:8080/x0x-chat.html?api=http://127.0.0.1:12700&token=
 Each app is a self-contained HTML file with embedded CSS and JavaScript. No build step, no dependencies, no framework. They communicate with x0xd via:
 
 - **REST API** (`http://localhost:12700/...`) for commands
-- **WebSocket** (`ws://localhost:12700/ws`) for real-time events
-- **SSE** (`http://localhost:12700/events`) as fallback
+- **WebSocket** (`ws://localhost:12700/ws`) for push events
+- **SSE** (`http://localhost:12700/peers/events`) for peer connections, in x0x-network
+
+The apps do not poll. Each one reads the REST state when its socket opens, and
+again when a push event says that the state changed. A `resync` event means the
+daemon dropped events for this client, so the app reads everything again. After
+a disconnect the app reconnects with a delay that grows from 1 s to 30 s.
 
 CORS is enabled by default in x0xd, so browser-based apps can access the API directly.
 

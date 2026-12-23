@@ -110,7 +110,22 @@ async function wsUrl() {
   return WS_BASE + "?token=" + encodeURIComponent(body.session_token);
 }
 
-let ws = null, connected = false, myAgentId = null, sessionId = null, taskListId = null;
+// One read per burst of events, and never two at a time.
+function coalesce(read) {
+  let timer = null, running = false, again = false;
+  const trigger = () => { if (!timer) timer = setTimeout(run, 200); };
+  const run = async () => {
+    timer = null;
+    if (running) { again = true; return; }
+    running = true;
+    try { await read(); } catch (e) { console.warn("refresh failed", e); }
+    running = false;
+    if (again) { again = false; trigger(); }
+  };
+  return trigger;
+}
+
+let ws = null, retryMs = 1000, retryTimer = null, connected = false, myAgentId = null, sessionId = null, taskListId = null;
 let myTasks = [], feedEvents = [], agents = new Map(), taskMap = new Map();
 
 function genId(n) { n = n || 8; return [...crypto.getRandomValues(new Uint8Array(n))].map(b => b.toString(16).padStart(2, "0")).join(""); }
@@ -159,8 +174,6 @@ async function init() {
     setStatus(false, "Opening websocket");
     await ensureTaskList();
     connectWs();
-    pollLoop();
-    discoverAgents();
   } catch (e) {
     setStatus(false, "x0xd not reachable");
     setTimeout(init, 5000);
@@ -181,10 +194,12 @@ async function ensureTaskList() {
 }
 
 async function connectWs() {
-  if (ws) try { ws.close(); } catch (e) { /* ignore */ }
+  clearTimeout(retryTimer);
   let url;
-  try { url = await wsUrl(); } catch (e) { setStatus(false, "Auth failed"); return; }
-  ws = new WebSocket(url);
+  try { url = await wsUrl(); } catch (e) { setStatus(false, "Auth failed"); scheduleReconnect(); return; }
+  if (ws) { const old = ws; ws = null; old.close(); }
+  const sock = new WebSocket(url);
+  ws = sock;
   ws.onopen = () => {
     setStatus(false, "Subscribing");
   };
@@ -195,7 +210,15 @@ async function connectWs() {
       document.getElementById("agentLabel").innerHTML = 'You: <code class="mono">' + shortId(myAgentId) + "</code>";
       ws.send(JSON.stringify({ type: "subscribe", topics: [taskTopic(), resultTopic()] }));
     } else if (msg.type === "subscribed") {
+      retryMs = 1000;
       setStatus(true, "Connected");
+      catchUp();
+    } else if (msg.type === "resync") {
+      catchUp();
+    } else if (msg.type.startsWith("presence.")) {
+      refreshRoster();
+    } else if (msg.type === "task:changed") {
+      if (msg.data.lagged || msg.data.list_id === taskListId) refreshTasks();
     } else if (msg.type === "message") {
       const data = b64d(msg.payload);
       if (!data) return;
@@ -203,9 +226,17 @@ async function connectWs() {
       if (msg.topic === resultTopic()) handleResultEvent(data, msg.origin);
     }
   };
-  ws.onclose = () => { setStatus(false, "Disconnected"); setTimeout(connectWs, 3000); };
-  ws.onerror = () => { if (ws) ws.close(); };
+  // A socket replaced by a newer one must not reconnect.
+  ws.onclose = () => { if (ws === sock) { setStatus(false, "Disconnected"); scheduleReconnect(); } };
 }
+function scheduleReconnect() {
+  clearTimeout(retryTimer);
+  retryTimer = setTimeout(connectWs, retryMs);
+  retryMs = Math.min(retryMs * 2, 30000);
+}
+// x0xd does not replay events. Every connect and every `resync` frame (events
+// were dropped) therefore reads the state again.
+function catchUp() { refreshTasks(); refreshRoster(); }
 
 function wsPub(topic, obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: "publish", topic, payload: b64e(obj) })); }
 
@@ -266,15 +297,12 @@ async function submitTask() {
   document.getElementById("taskDesc").value = ""; document.getElementById("taskCap").value = "";
 }
 
-async function discoverAgents() {
-  try {
-    const d = await api("GET", "/agents/discovered");
-    agents.clear();
-    (d.agents || []).forEach(a => { const id = a.agent_id; if (id) agents.set(id, a); });
-    renderRoster();
-  } catch (e) { /* ok */ }
-  setTimeout(discoverAgents, 8000);
-}
+const refreshRoster = coalesce(async () => {
+  const d = await api("GET", "/agents/discovered");
+  agents.clear();
+  (d.agents || []).forEach(a => { const id = a.agent_id; if (id) agents.set(id, a); });
+  renderRoster();
+});
 
 function renderRoster() {
   const el = document.getElementById("roster");
@@ -283,22 +311,20 @@ function renderRoster() {
   el.innerHTML = [...agents.keys()].map(id => '<span class="agent-pill"><span class="mono">' + shortId(id) + "</span></span>").join("");
 }
 
-async function pollLoop() {
-  if (taskListId) {
-    try {
-      const res = await api("GET", "/task-lists/" + taskListId + "/tasks");
-      const tasks = res.tasks || [];
-      tasks.forEach(t => {
-        const mt = myTasks.find(m => m.description === t.title);
-        if (mt) {
-          const newState = t.state === "Done" ? "done" : t.state === "Claimed" ? "claimed" : "pending";
-          if (mt.state !== newState) { mt.state = newState; renderMyTasks(); }
-        }
-      });
-    } catch (e) { /* ok */ }
-  }
-  setTimeout(pollLoop, 3000);
+function taskState(state) {
+  const s = String(state || "").toLowerCase();
+  return s.startsWith("done") ? "done" : s.startsWith("claimed") ? "claimed" : "pending";
 }
+
+const refreshTasks = coalesce(async () => {
+  if (!taskListId) return;
+  const res = await api("GET", "/task-lists/" + encodeURIComponent(taskListId) + "/tasks");
+  (res.tasks || []).forEach(t => {
+    const mt = myTasks.find(m => m.description === t.title);
+    if (mt) mt.state = taskState(t.state);
+  });
+  renderMyTasks();
+});
 
 document.getElementById("submitBtn").onclick = submitTask;
 document.getElementById("taskDesc").onkeydown = e => { if (e.key === "Enter" && e.metaKey) submitTask(); };
@@ -307,7 +333,7 @@ document.getElementById("joinBtn").onclick = () => {
   if (v && /^[0-9a-f]{4,16}$/i.test(v)) {
     sessionId = v; location.hash = v; document.getElementById("sessionId").textContent = v;
     taskListId = null; myTasks = []; feedEvents = []; taskMap.clear();
-    ensureTaskList(); renderMyTasks(); renderFeed(); connectWs();
+    renderMyTasks(); renderFeed(); ensureTaskList().then(connectWs);
   }
 };
 
