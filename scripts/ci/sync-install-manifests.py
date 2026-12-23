@@ -299,6 +299,17 @@ def check_sync(root: Path) -> list[str]:
         if "authorized" not in block_text or "--no-start" not in block_text:
             errors.append(f"{SKILL_REL}: install block missing human-authorization / --no-start guardrail")
 
+    version_match = re.search(r"(?m)^version:\s*(\S+)", skill_text)
+    skill_version = version_match.group(1) if version_match else None
+    for pin in sorted(set(re.findall(r"releases/download/v([^/\s]+)/install\.", skill_text))):
+        if pin != skill_version:
+            errors.append(
+                f"{SKILL_REL}: installer pin v{pin} != frontmatter version {skill_version}; "
+                "run scripts/bump-version.sh"
+            )
+    if "releases/latest/download/install." in skill_text:
+        errors.append(f"{SKILL_REL}: installer URL must pin the release tag, not releases/latest")
+
     if "| sh" in skill_text:
         errors.append(f"{SKILL_REL}: must not instruct pipe-to-shell ('| sh')")
     for block in re.findall(r"```(?:bash|sh)\n(.*?)```", skill_text, flags=re.DOTALL):
@@ -424,6 +435,19 @@ def self_test() -> int:
                 encoding="utf-8",
             )
             expect_fail(f"interactive pager ({cmd}) in SKILL.md", pager_skill, "interactive pager")
+
+        for slug, old, new, needle in (
+            ("version-mismatch", r"(?m)^version: .*", "version: 99.0.0", "!= frontmatter version 99.0.0"),
+            ("latest-url", r"releases/download/v[^/]+/install\.ps1", "releases/latest/download/install.ps1", "not releases/latest"),
+        ):
+            pin_skill = base / slug
+            _copy_inputs(ROOT, pin_skill)
+            skill_path = pin_skill / SKILL_REL
+            text, count = re.subn(old, new, skill_path.read_text(encoding="utf-8"), count=1)
+            if count != 1:
+                failures.append(f"{slug}: fixture mutation did not apply")
+            skill_path.write_text(text, encoding="utf-8")
+            expect_fail(f"{slug} in SKILL.md", pin_skill, needle)
 
         drifted_limit = base / "drifted-limit"
         _copy_inputs(ROOT, drifted_limit)

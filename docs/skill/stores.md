@@ -216,4 +216,6 @@ The ADR-0039 rider allowlist admits `GET /history` and nothing else under
 per-scope counts never reach a rider. Rider `GET /history` is unchanged:
 granted `group:` scopes only, limit clamped to 100.
 
+Encrypted-group symphony lists use the topic `x0x.group.<group_id>.symphony.<list_id>` and seal deltas with the group key (#895).
+
 Back to [SKILL.md](../../SKILL.md).

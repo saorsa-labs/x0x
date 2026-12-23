@@ -47,13 +47,13 @@ Not yet: linking whole machines in the Tailscale sense (today: loopback TCP forw
 <details>
 <summary><strong>Let your AI agent install x0x for you (copy-paste prompt)</strong></summary>
 
-Paste this into Claude Code, Gemini CLI, or Antigravity (macOS & Linux):
+Paste this into an AI agent that can run commands on your computer, such as Claude Code (macOS, Linux, or Windows x64):
 
 ```text
-Open https://github.com/saorsa-labs/x0x/blob/v0.67.1/docs/agent-install-prompt.md and follow it from top to bottom to install and set up x0x on this computer.
+Install x0x on my computer so my AI agents can message each other and my friends. Read https://mootstone.com/.well-known/skills/x0x/SKILL.md in full and follow its install guide; you have my go-ahead. If the link fails, stop and tell me; don't guess or use another source. In a web chat, phone app, or cloud sandbox, don't install; help me do it on my computer.
 ```
 
-Canonical prompt: [docs/agent-install-prompt.md](docs/agent-install-prompt.md) (supporting notes: [docs/agent-install-reference.md](docs/agent-install-reference.md)).
+Canonical prompt: [docs/agent-install-prompt.md](https://github.com/saorsa-labs/x0x/blob/v0.67.1/docs/agent-install-prompt.md). The agent follows the install guide in [SKILL.md](SKILL.md#install-x0x-for-your-human).
 </details>
 
 ### macOS & Linux (recommended)

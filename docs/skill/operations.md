@@ -151,6 +151,12 @@ mandate_grace_days = 60               # >= 1 (0 refuses startup)
 Default data_dir: Linux ~/.local/share/x0x/ · macOS ~/Library/Application Support/x0x/ · named: -<name> suffix
 ```
 
+Webhook signature header: `X-X0x-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<body>")>`. Status: `GET /diagnostics/webhooks` (durable owner token only).
+
+`x0x setup --integrate` records its edits in `<data_dir>/integrations.json`, with `0600` backups (max 5 per file) and SHA-verified removal.
+
+Owner sync: Home history pull (Tier 2) is unshipped; DM and non-Home history, exec state, and rider keys/tokens (Tier 3) never replicate. `x0x trust evaluate` reads contacts only, so `Unknown` for your own other machines is expected.
+
 ### 7.6 Error responses
 
 ```
