@@ -5759,6 +5759,8 @@ mod tests {
         assert_eq!(items.len(), 3, "{body}");
         assert_eq!(items[0]["id"].as_i64(), Some(old_dm_row));
         assert_eq!(items[0]["acked"].as_bool(), Some(false));
+        crate::cli::commands::mcp_events::assert_row_conforms(&items[0], "x0x.owner_dm");
+        crate::cli::commands::mcp_events::assert_row_conforms(&items[1], "x0x.group_message");
         let bodies: Vec<String> = items
             .iter()
             .map(|it| {

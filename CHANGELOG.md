@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **MCP `2026-07-28` and push events in `x0x mcp` (0.68, #2812):** `x0x mcp` now also serves protocol revision `2026-07-28`, with per-request version selection in `_meta` and `server/discover`, and answers `initialize` with `2025-11-25` when a client asks for it (previously always `2024-11-05`). `2026-07-28` clients can use the MCP Events extension (`io.modelcontextprotocol/events`, SEP-3415): `events/list` describes `x0x.rider_dm`, `x0x.owner_dm` and `x0x.group_message`, and each `events/stream` request pushes matching `/rider/events` rows until it is cancelled or stdin closes. Events carry a resume cursor and message metadata but no message body; read the body with `x0x_inbox`. Delivery is push only: `events/poll` and webhooks are refused. A rider token allows up to 16 concurrent `/rider/events` streams, and omitting `name` receives every type on one stream. Older clients keep `2024-11-05`/`2025-11-25` resource and logging push notifications unchanged. `x0x-client`'s `RiderClient::get_events_stream` no longer ends after 30 seconds, and reports HTTP refusals as the new `RiderEventsHttpError`.
+
 ## [0.67.1] - 2026-12-23
 
 ### Fixed
