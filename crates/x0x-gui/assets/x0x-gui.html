@@ -1439,6 +1439,8 @@ function handleWsPushEvent(m){
     }
     return;
   }
+  // One frame for each encrypted chat message; no view reads that history.
+  if(t==='group.secure_message')return;
   if(t.startsWith('group.')){
     schedulePushRefresh('groups',pollGroups,200);
     if(view==='network')schedulePushRefresh('network',()=>{if(S.get('view')==='network')return pollNetworkView();},250,CHURN_REFRESH_GAP_MS);
