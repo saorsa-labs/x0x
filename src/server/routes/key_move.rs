@@ -15,10 +15,74 @@ use axum::response::IntoResponse;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
+use super::super::sse::emit_broadcast;
 use super::super::state::AppState;
 use super::super::{api_error, bad_request};
 use crate::identity::{AgentId, MachineId};
-use crate::key_move::{Placement, TransferBundle};
+use crate::key_move::{
+    ChainedRecord, MoveActivated, MoveAuthorization, MoveRecord, Placement, TransferBundle,
+};
+
+fn emit_move_event(state: &AppState, step: &str, data: serde_json::Value) {
+    emit_broadcast(state, &format!("key_move.{step}"), data);
+}
+
+/// Ids only. The bundle also holds the sealed key envelope, which must never
+/// reach an event.
+fn authorization_event_data(auth: &MoveAuthorization) -> serde_json::Value {
+    serde_json::json!({
+        "agent_id": hex::encode(auth.agent_id.as_bytes()),
+        "move_epoch": auth.move_epoch,
+        "from_machine": hex::encode(auth.from_machine.as_bytes()),
+        "to_machine": hex::encode(auth.to_machine.as_bytes()),
+        "placement": auth.placement.kind(),
+    })
+}
+
+fn emit_bundle_event(state: &AppState, step: &str, authorization: &ChainedRecord) {
+    if let MoveRecord::MoveAuthorization(auth) = &authorization.record {
+        emit_move_event(state, step, authorization_event_data(auth));
+    }
+}
+
+fn emit_epoch_event(
+    state: &AppState,
+    step: &str,
+    agent: &AgentId,
+    move_epoch: u64,
+    record: &ChainedRecord,
+) {
+    emit_move_event(
+        state,
+        step,
+        serde_json::json!({
+            "agent_id": hex::encode(agent.as_bytes()),
+            "move_epoch": move_epoch,
+            "record_hash": hex::encode(record.record_hash()),
+        }),
+    );
+}
+
+/// `key_move.activated`, only when this install has a part in the move. The
+/// mesh also carries activations of other owners' agents.
+pub(in crate::server) fn emit_move_activated(state: &AppState, activated: &MoveActivated) {
+    let auth = &activated.authorization;
+    let machine = state.agent.machine_id();
+    let owned =
+        state.agent.identity().user_keypair().is_some_and(|user| {
+            user.public_key().as_bytes() == activated.owner_public_key.as_slice()
+        });
+    if !owned
+        && auth.from_machine != machine
+        && auth.to_machine != machine
+        && !state.agent.holds_agent_key(&auth.agent_id)
+    {
+        return;
+    }
+    let mut data = authorization_event_data(auth);
+    data["record_hash"] = serde_json::json!(hex::encode(activated.record_hash));
+    emit_move_event(state, "activated", data);
+}
 
 /// Decode a 32-byte hex id or fail with `400`.
 fn parse_hex_id(
@@ -126,19 +190,37 @@ pub(in crate::server) async fn agent_move_authorize(
         Ok(placement) => placement,
         Err(resp) => return resp,
     };
+    let head_before = state.agent.move_state().read().await.head_hash(&agent);
     match state
         .agent
         .move_authorize(&agent, &to_machine, placement)
         .await
     {
-        Ok(bundle) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "ok": true, "bundle": bundle })),
-        ),
-        Err(e) => api_error(
-            StatusCode::CONFLICT,
-            format!("move authorization rejected: {e}"),
-        ),
+        Ok(bundle) => {
+            emit_bundle_event(&state, "authorized", &bundle.authorization);
+            if bundle.export_receipt.is_some() {
+                emit_bundle_event(&state, "exported", &bundle.authorization);
+            }
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "ok": true, "bundle": bundle })),
+            )
+        }
+        Err(e) => {
+            // The source machine exports in the same call. When only that step
+            // fails, the authorization is already in the log.
+            let moves = state.agent.move_state();
+            let moves = moves.read().await;
+            if moves.head_hash(&agent) != head_before {
+                if let Some(authorization) = moves.log(&agent).last() {
+                    emit_bundle_event(&state, "authorized", authorization);
+                }
+            }
+            api_error(
+                StatusCode::CONFLICT,
+                format!("move authorization rejected: {e}"),
+            )
+        }
     }
 }
 
@@ -164,10 +246,13 @@ pub(in crate::server) async fn agent_move_export(
         );
     }
     match state.agent.move_export(bundle).await {
-        Ok(bundle) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "ok": true, "bundle": bundle })),
-        ),
+        Ok(bundle) => {
+            emit_bundle_event(&state, "exported", &bundle.authorization);
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "ok": true, "bundle": bundle })),
+            )
+        }
         Err(e) => api_error(StatusCode::CONFLICT, format!("export rejected: {e}")),
     }
 }
@@ -194,21 +279,25 @@ pub(in crate::server) async fn agent_move_import(
             "move ceremony requires the durable API token (not a session token)",
         );
     }
+    let authorization = bundle.authorization.clone();
     match state.agent.move_import(bundle).await {
-        Ok(outcome) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "ok": true,
-                "quarantined": true,
-                "receipt_chained": outcome.receipt_chained,
-                // Review r2 C1: when the target could not chain the
-                // receipt itself (no owner key), hand it to the operator —
-                // the owner wraps this variant in a ChainedRecord at the
-                // next owner contact before activating.
-                "receipt": outcome.receipt,
-                "note": "key stored; this machine may sign once the owner activates the move"
-            })),
-        ),
+        Ok(outcome) => {
+            emit_bundle_event(&state, "imported", &authorization);
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "quarantined": true,
+                    "receipt_chained": outcome.receipt_chained,
+                    // Review r2 C1: when the target could not chain the
+                    // receipt itself (no owner key), hand it to the operator —
+                    // the owner wraps this variant in a ChainedRecord at the
+                    // next owner contact before activating.
+                    "receipt": outcome.receipt,
+                    "note": "key stored; this machine may sign once the owner activates the move"
+                })),
+            )
+        }
         Err(e) => api_error(StatusCode::CONFLICT, format!("import rejected: {e}")),
     }
 }
@@ -295,16 +384,19 @@ pub(in crate::server) async fn agent_move_abort(
         .move_abort(&agent, body.move_epoch, body.reason.unwrap_or_default())
         .await
     {
-        Ok(record) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "ok": true,
-                "record_hash": hex::encode(record.record_hash()),
-                // Review r2 C1: a remote target's imported copy is the
-                // operator's to discard — run the same abort there.
-                "note": "epoch burned; if the move's target machine holds an imported key, run this abort there too (its local copy is discarded)"
-            })),
-        ),
+        Ok(record) => {
+            emit_epoch_event(&state, "aborted", &agent, body.move_epoch, &record);
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "record_hash": hex::encode(record.record_hash()),
+                    // Review r2 C1: a remote target's imported copy is the
+                    // operator's to discard — run the same abort there.
+                    "note": "epoch burned; if the move's target machine holds an imported key, run this abort there too (its local copy is discarded)"
+                })),
+            )
+        }
         Err(e) => api_error(StatusCode::CONFLICT, format!("abort rejected: {e}")),
     }
 }
@@ -336,13 +428,16 @@ pub(in crate::server) async fn agent_move_retire(
         Err(resp) => return resp,
     };
     match state.agent.move_retire(&agent, body.move_epoch).await {
-        Ok(record) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "ok": true,
-                "record_hash": hex::encode(record.record_hash()),
-            })),
-        ),
+        Ok(record) => {
+            emit_epoch_event(&state, "retired", &agent, body.move_epoch, &record);
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "record_hash": hex::encode(record.record_hash()),
+                })),
+            )
+        }
         Err(e) => api_error(StatusCode::CONFLICT, format!("retire rejected: {e}")),
     }
 }
@@ -823,6 +918,84 @@ mod tests {
             assert_eq!(status, StatusCode::CONFLICT);
         }
         let _ = owner;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ceremony_steps_send_key_move_events_without_key_material() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = owned_state(dir.path()).await?;
+        let agent_hex = hex::encode(state.agent.agent_id().as_bytes());
+        let target = MachineId([9; 32]);
+        let _ = owner_placement(State(Arc::clone(&state)), owner_ext()).await;
+        let mut events = state.broadcast_tx.subscribe();
+
+        let response = agent_move_authorize(
+            State(Arc::clone(&state)),
+            owner_ext(),
+            Json(MoveAuthorizeRequest {
+                agent_id: agent_hex.clone(),
+                to_machine: hex::encode(target.as_bytes()),
+                placement: "roaming".to_string(),
+                pin: None,
+            }),
+        )
+        .await
+        .into_response();
+        // The target machine has no enrolled key, so the export in the same
+        // call fails and leaves the authorization in flight.
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let event = events.try_recv()?;
+        assert_eq!(event.event_type, "key_move.authorized");
+        let move_epoch = event.data["move_epoch"]
+            .as_u64()
+            .ok_or_else(|| anyhow::anyhow!("move_epoch"))?;
+        assert_eq!(
+            event.data,
+            serde_json::json!({
+                "agent_id": agent_hex,
+                "move_epoch": move_epoch,
+                "from_machine": hex::encode(state.agent.machine_id().as_bytes()),
+                "to_machine": hex::encode(target.as_bytes()),
+                "placement": "roaming",
+            })
+        );
+
+        let response = agent_move_abort(
+            State(Arc::clone(&state)),
+            owner_ext(),
+            Json(MoveAbortRequest {
+                agent_id: agent_hex,
+                move_epoch,
+                reason: Some("private note".to_string()),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let event = events.try_recv()?;
+        assert_eq!(event.event_type, "key_move.aborted");
+        assert_eq!(event.data["move_epoch"], move_epoch);
+        assert!(!event.data.to_string().contains("private note"));
+
+        let activated = |to_machine| MoveActivated {
+            authorization: MoveAuthorization {
+                agent_id: AgentId([0x71; 32]),
+                move_epoch: 3,
+                from_machine: MachineId([0x72; 32]),
+                to_machine,
+                placement: Placement::Roaming,
+                issued_at: 0,
+            },
+            owner_public_key: vec![1],
+            record_hash: [0x73; 32],
+        };
+        emit_move_activated(&state, &activated(MachineId([0x74; 32])));
+        assert!(events.try_recv().is_err(), "a move between other parties");
+        emit_move_activated(&state, &activated(state.agent.machine_id()));
+        let event = events.try_recv()?;
+        assert_eq!(event.event_type, "key_move.activated");
+        assert_eq!(event.data["record_hash"], "73".repeat(32));
         Ok(())
     }
 
