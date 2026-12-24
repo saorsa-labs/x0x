@@ -80,7 +80,8 @@ Auth-class labels used throughout this reference:
   `/owner/agents/:id/placement`, the `/agent/move*` ceremony, the
   ADR-0043 binding form of `/identity/revoke`, and (since #446) the
   owner-act surfaces `POST /agent/sign` (detached signatures outlive
-  any session token), `POST /exec/run`, `POST /exec/cancel`,
+  any session token), `POST /exec/run`, `GET /exec/run/:request_id`,
+  `POST /exec/cancel`,
   `POST /shutdown`, `POST /report` (reads the daemon log tail, #1354),
   `POST /upgrade/apply` (binary swap + restart =
   lifecycle act), `POST /upgrade/announce` (publishes a release for the
@@ -1671,7 +1672,7 @@ A `state:"local"` response (the settled case):
   | `"local"` | this device holds the canonical Home, or is uncontested | the full payload above; `canonical_group_id` is `null` |
   | `"adoption_pending"` | this device holds a Home that LOST the `("home")` election | the full payload above, `canonical_group_id` names the winner, **plus `next_step`** |
   | `"elsewhere"` | the owner's Home is on another device and this one is not a member | a **short** body — `ok`, `state`, `owner_user_id`, `canonical_group_id`, `local_group_id` (nullable), `detail`, **`next_step`** — and **no** `group_id`, `name`, `members`, `duplicates` or `warnings` |
-  | `"provisioning_pending"` | #824: startup provisioning is waiting for owner sync (at most `(rank + 1) × 90 s`) before creating a Home; transient, so poll until another state | the `elsewhere` short body with `canonical_group_id` and `local_group_id` both `null` and **no** `next_step`; poll again |
+  | `"provisioning_pending"` | #824: startup provisioning is waiting for owner sync (at most `(rank + 1) × 90 s`) before creating a Home; transient. To wait, hold `GET /events` open and read `GET /home` again on each `owner.synced` whose `registers` has `home`, on `resync`, and after a reconnect | the `elsewhere` short body with `canonical_group_id` and `local_group_id` both `null` and **no** `next_step` |
 
   `next_step` is present on both `adoption_pending` and `elsewhere`, and absent
   from `local` and `provisioning_pending`. `"elsewhere"` is a `200` rather than a `404` so another owner device
@@ -4911,7 +4912,8 @@ Run a command on **another** agent's machine. Disabled by default; every request
 
 | Method | Endpoint | CLI | Purpose |
 |---|---|---|---|
-| POST | `/exec/run` | `x0x exec <agent_id> [--timeout <secs>] [--stdin-file <path>] [--cwd <dir>] -- <argv...>` | Run a command on a peer (`cwd` is recorded on the wire; the remote ACL currently rejects non-empty values) |
+| POST | `/exec/run` | `x0x exec <agent_id> [--timeout <secs>] [--stdin-file <path>] [--cwd <dir>] [--async] -- <argv...>` | Run a command on a peer (`cwd` is recorded on the wire; the remote ACL currently rejects non-empty values) |
+| GET | `/exec/run/:request_id` | `x0x exec result <request_id>` | Read the state or result of an async run |
 | POST | `/exec/cancel` | `x0x exec cancel <request_id>` | Cancel an in-flight request |
 | GET | `/exec/sessions` | `x0x exec sessions` | List pending client + active server sessions |
 
@@ -4927,6 +4929,40 @@ Run a command on **another** agent's machine. Disabled by default; every request
 ```
 
 `argv` must be non-empty; `stdin_b64` and `timeout_ms` are optional. Any `cwd` is rejected by the v1 ACL. The response carries `code`, `signal`, `duration_ms`, `stdout_b64`, `stderr_b64`, `truncated`, and `denial_reason` (null on success).
+
+### Async runs
+
+Set `"async": true` to start a run and return at once. The daemon answers
+`202`:
+
+```json
+{"ok":true,"request_id":"<32-hex>","state":"running","result_path":"/exec/run/<32-hex>"}
+```
+
+The run belongs to the daemon, not to the HTTP connection: it continues when
+the client disconnects. When it ends, the daemon pushes `exec.completed` on
+`/events`, `/ws` and `/ws/direct`, to the durable API token only. The event
+has ids, exit status and duration. It never has argv, stdout or stderr.
+
+`GET /exec/run/:request_id` reads the run. It needs the durable API token.
+
+| Status | Body |
+|---|---|
+| `200` | `state: "running"` with `agent_id` and `age_ms` |
+| `200` | `state: "completed"` with `agent_id` and every field of a synchronous result. A denied request is `completed` with a `denial_reason` |
+| `200` | `state: "failed"` with `agent_id`, `error_kind`, `error` and `duration_ms`: no result came back, for example `transport` |
+| `400` | The id is not 32 hex characters |
+| `404` | Unknown or expired id, or a synchronous run |
+
+The result is stored before the event is sent, so a client that gets the event
+can read the result. After a `resync` with stream `exec` (or `broadcast` on a
+WebSocket), or after a reconnect, read each run you still wait for.
+
+Results are in memory only. A daemon restart loses them and stops running
+jobs. A result is kept for 1 hour; the daemon keeps at most 256 results and
+64 MiB of output, and removes the oldest first. At most 32 async runs can be
+active: the next one gets `429`. Without `async`, `POST /exec/run` behaves as
+before. A daemon that does not know `async` refuses the field.
 
 ### Cancel request body
 
@@ -5372,6 +5408,7 @@ Server → client (complete outbound frame set):
 | `direct_send.failed` | `data` (`logical_id`, `request_id`, `agent_id`, `error`, `reason`, `retry_count`, `payload_digest`, `failed_at_ms`, `sub_agent_id?`) | A queued durable direct send failed with a non-retryable error or blocked/removed recipient and was committed; every `/ws` and `/ws/direct` session (no payload bytes) |
 | `direct_send.cancelled` | `data` (`logical_id`, `request_id`, `agent_id`, `payload_digest`, `cancelled_at_ms`, `sub_agent_id?`) | A queued durable direct send was cancelled via `DELETE /direct/receipts/:logical_id` and committed; every `/ws` and `/ws/direct` session (no payload bytes) |
 | `direct_send.expired` | `data` (same object as on `GET /events`, plus optional `sub_agent_id`) | (#2359) A queued durable direct send expired past `deliver_until_ms` and was committed to the outbox store; every `/ws` and `/ws/direct` session (`x0x_client::daemon::DirectSendExpiredEvent` decodes `data`) |
+| `exec.completed` | `data` (same object as on `GET /events`) | An async exec run finished. Durable API token only. See [Async runs](#async-runs) |
 | `direct.request.accepted` | `data` (`id`, `accepted_ids`, `accepted_count`, `sender_agent_id`, `trusted_sender`) | Local outcome emitted when `POST /direct/requests/:id/accept` commits an accepted DM request; every `/ws` and `/ws/direct` session (zero wire traffic) |
 | `direct.request.dropped` | `data` (`id`, `dropped_id`, `sender_agent_id`, `blocked_sender`) | Local outcome emitted when `DELETE /direct/requests/:id` drops a queued DM request; every `/ws` and `/ws/direct` session (zero wire traffic) |
 | `harness_unread_manual_wake` | `data` (same object as on `GET /events`) | Messages to a harness enrolled with `auto_wake: false` are still unread after 30 s; every `/ws` and `/ws/direct` session |
@@ -5440,7 +5477,7 @@ durable API token receives it and its `resync`.
 | `direct_send` | The broadcast receiver lagged, or a `direct_send.delivered` frame was dropped | `GET /direct/receipts/:logical_id` for each durable send you track |
 | `direct_message` | This `/ws/direct` client read too slowly and the daemon dropped its oldest queued DMs | `GET /history`, or reconnect to `/ws/direct?backfill=N` |
 | `identity.revoked` | The daemon lost `identity.revoked` or `grant.revoked` events before it could send them | `GET /identity/revocations` |
-| `broadcast` | The broadcast receiver lagged, or a `file:request` or `group.secure_message` frame was dropped | Everything you show that is fed by broadcast events: `GET /files/requests`, `GET /files/transfers`, `GET /stores/:id/keys` for each open store, `GET /task-lists/:id/tasks` for each open list, `GET /groups/:id`, `GET /groups/:id/members`, `GET /groups/:id/join-status`, `GET /calls`, `GET /status` and `GET /health`. With the durable API token, also `GET /owner/riders` |
+| `broadcast` | The broadcast receiver lagged, or a `file:request` or `group.secure_message` frame was dropped | Everything you show that is fed by broadcast events: `GET /files/requests`, `GET /files/transfers`, `GET /stores/:id/keys` for each open store, `GET /task-lists/:id/tasks` for each open list, `GET /groups/:id`, `GET /groups/:id/members`, `GET /groups/:id/join-status`, `GET /calls`, `GET /status` and `GET /health`. With the durable API token, also `GET /owner/riders`, and `GET /exec/run/:request_id` for each async run you wait for |
 | `a2a` | The broadcast receiver lagged. Sent only to a durable-owner socket (on `/ws/direct`, only with `?include_protocol=true`) | Nothing for `a2a.push`: the missed pushes that the daemon still retains follow this frame. For `a2a.stream`, use `tasks/resubscribe` |
 | `topic` | This session read a subscribed topic too slowly and lost `message` or `mention` frames. `topic` names the subscription | `GET /history?scope=topic:<topic>` |
 
@@ -5565,7 +5602,7 @@ and teardown — this is pinned end-to-end by the ignored integration tests
 
 #### Reconnect and replay
 
-SSE events on `/events`, `/direct/events`, `/presence/events`, and `/peers/events` carry no event IDs and do not consume `Last-Event-ID`; `/events` emits `event: resync` (`{"type":"resync","stream":"direct.request"}`, `"group.join_request"`, `"direct_send"`, `"group.lifecycle"`, `"broadcast"`, `"identity.revoked"`, or, for the durable owner token only, `"grant.data_changed"`), `/peers/events` emits it with `"stream":"peer-lifecycle"` (read `GET /peers`), and `/direct/events` emits `event: resync` (`{"type":"resync","stream":"direct.request"}`, `"direct_send"` or `"direct_message"`) if an upstream receiver lags (use `?backfill=N`, `GET /direct/requests`, `GET /groups/:id/requests`, `GET /direct/receipts/:logical_id`, or `/grants/data/:agent/:group/:store` to reconcile; for `group.lifecycle`, which has no backfill, read `GET /groups/:id`, `GET /groups/:id/members` and `GET /groups/:id/join-status`). By contrast, `/rider/events` emits opaque monotonic `r1:<high_water>:<seq>` `id:` cursors and accepts `?cursor=` (or `?after_id=`), emitting `event: resync` with `"stream":"inbox"` when a requested cursor predates the retained floor, `"stream":"direct_send"` on broadcast lag when the rider holds `dm:send`, and `"stream":"tasks"` on broadcast lag when the rider holds `tasks:read`/`tasks:write` and at least one granted group; reconcile late-verified inbox rows via `GET /rider/inbox`. A new `/presence/events` connection begins from
+SSE events on `/events`, `/direct/events`, `/presence/events`, and `/peers/events` carry no event IDs and do not consume `Last-Event-ID`; `/events` emits `event: resync` (`{"type":"resync","stream":"direct.request"}`, `"group.join_request"`, `"direct_send"`, `"group.lifecycle"`, `"broadcast"`, `"identity.revoked"`, or, for the durable owner token only, `"grant.data_changed"`, `"exec"` and `"a2a"`), `/peers/events` emits it with `"stream":"peer-lifecycle"` (read `GET /peers`), and `/direct/events` emits `event: resync` (`{"type":"resync","stream":"direct.request"}`, `"direct_send"` or `"direct_message"`) if an upstream receiver lags (use `?backfill=N`, `GET /direct/requests`, `GET /groups/:id/requests`, `GET /direct/receipts/:logical_id`, or `/grants/data/:agent/:group/:store` to reconcile; for `group.lifecycle`, which has no backfill, read `GET /groups/:id`, `GET /groups/:id/members` and `GET /groups/:id/join-status`; for `exec`, read `GET /exec/run/:request_id`). By contrast, `/rider/events` emits opaque monotonic `r1:<high_water>:<seq>` `id:` cursors and accepts `?cursor=` (or `?after_id=`), emitting `event: resync` with `"stream":"inbox"` when a requested cursor predates the retained floor, `"stream":"direct_send"` on broadcast lag when the rider holds `dm:send`, and `"stream":"tasks"` on broadcast lag when the rider holds `tasks:read`/`tasks:write` and at least one granted group; reconcile late-verified inbox rows via `GET /rider/inbox`. A new `/presence/events` connection begins from
 an empty local comparison map, so currently discovered agents may be emitted as
 `online` state again. Treat presence events as state updates, not an exact
 transition log.
@@ -5635,6 +5672,7 @@ structured push.
 | `GET /events` | `identity.revoked` | `{"type":"identity.revoked","data":{"kind":"agent"\|"machine"\|"binding"\|"share_grant",...,"revoked_at":<secs>,"record_hash":"<64-hex>"}}` — pushed when a verified `Agent`, `Machine`, `AgentMachineBinding`, or `ShareGrant` (`x0x.revocation.v3`) revocation record is newly applied locally (`identity` webhook selector) |
 | `GET /events` | `owner.synced` | `{"type":"owner.synced","data":{"generation":<u64>,"registers":["devices"\|"agents"\|"harnesses"\|"names"\|"profile"\|"home"\|"user_trust",...]}}` — 100 ms-coalesced notice pushed when `OwnerSync` Tier-1 registers change from a remote CRDT merge or local mint/enrollment (`owner` webhook selector) |
 | `GET /events` | `group.discovered` | `{"type":"group.discovered","data":{"group_id","shard_kind":"tag"\|"name"\|"id","shard":<u32>,"name","description","tags","revision":<u64>,"withdrawn":<bool>}}` — pushed when a subscribed directory shard inserts or updates a verified `GroupCard` (`group.discovered` webhook selector; unchanged re-inserts and re-signs that change only timestamps emit nothing, and neither does card expiry) |
+| `GET /events` | `exec.completed` | `{"type":"exec.completed","data":{"request_id":"<32-hex>","agent_id":"<64-hex>","state":"completed"\|"failed","code","signal","duration_ms","truncated","denial_reason","error_kind"}}` — an async exec run finished. Durable API token only. No argv, stdout or stderr. See [Async runs](#async-runs) |
 | `GET /events` | `harness_unread_manual_wake` | `{"type":"harness_unread_manual_wake","data":{"label":"<label>","unread_count":<n>,"sender_id":"<64-hex>","same_owner":<bool>}}` — messages to a harness enrolled with `auto_wake: false` are still unread 30 s after they arrived. At most one event per harness per 30 s, and none again for the same messages. `unread_count` counts the unread messages alerted since the daemon started (up to 256); `sender_id` (rider sub-agent id, or daemon agent id) and `same_owner` describe the newest one. No message text |
 | `GET /events` | `group.join_status` / `group.keys_ready` / `group.epoch_changed` / `group.join_request_outcome` / `group.member_changed` / `group.updated` | outer `{"type":"<event>","data":{...}}`; the fields are in **Group lifecycle events** |
 | `GET /presence/events` | `presence` | `{"event":"online","agent_id","reachable"}` / `{"event":"offline","agent_id"}` / `{"event":"machine_removed","machine_id","reason"}` (no `agent_id`; same `reason` values as `presence.machine_removed` on `/events`; the opening snapshot lists agents only, and a removal missed by a slow client is not replayed) (driven reactively from discovery-cache broadcast and deadline-driven TTL expiry, with no polling loop) |
