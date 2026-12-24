@@ -1715,13 +1715,15 @@ async fn write_header_v2<W: tokio::io::AsyncWrite + Unpin>(
 /// Forward (tailnet) configuration, loaded from `[forward]` in the daemon TOML.
 ///
 /// `require_attestation` defaults to `true` — inbound ForwardV1 streams are
-/// denied (closes the V1 downgrade path, #204 must-fix 1). Set to `false`
-/// for mixed-version deployments where pre-v0.30 peers must open inbound
-/// forwards.
+/// denied (closes the V1 downgrade path, #204 must-fix 1). `ForwardV1` is
+/// deprecated since 0.65 (#2476). Set to `false` only for mixed-version
+/// deployments where pre-v0.30 peers must open inbound forwards; the daemon
+/// then logs a deprecation warning at startup.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ForwardConfig {
     /// When `true` (the default), inbound ForwardV1 streams are denied and
-    /// the outbound path does not fall back to V1. Set `false` to allow V1.
+    /// the outbound path does not fall back to V1. Set `false` to allow V1
+    /// (legacy opt-out, deprecated since 0.65, #2476).
     #[serde(default = "default_require_attestation")]
     pub require_attestation: bool,
     /// Reset a forward or SOCKS tunnel after this many seconds with no bytes
@@ -1732,6 +1734,23 @@ pub struct ForwardConfig {
     /// however active it is. `0` (the default) is no lifetime limit.
     #[serde(default)]
     pub max_lifetime_secs: u64,
+}
+
+/// Startup deprecation warning for the legacy `ForwardV1` path (#2476).
+///
+/// Returns `Some(message)` when `[forward] require_attestation = false`, the
+/// legacy opt-out that re-enables inbound `ForwardV1` streams and the outbound
+/// V1 fallback. Returns `None` for the default (`require_attestation = true`),
+/// where inbound `ForwardV1` is denied.
+#[must_use]
+pub fn legacy_forward_v1_deprecation_warning(require_attestation: bool) -> Option<&'static str> {
+    if require_attestation {
+        None
+    } else {
+        Some(
+            "deprecated: [forward] require_attestation = false enables the legacy ForwardV1 path (#2476); ForwardV1 is deprecated since 0.65, remove the override to require ForwardV2 attestation",
+        )
+    }
 }
 
 fn default_require_attestation() -> bool {
@@ -7791,5 +7810,52 @@ mod tests {
         alice_fwd.shutdown();
         alice.shutdown().await;
         bob.shutdown().await;
+    }
+
+    /// #2476 item 4: the legacy ForwardV1 opt-out is deprecated and warned
+    /// about; the default (require_attestation = true) stays silent.
+    #[test]
+    fn issue2476_legacy_forward_v1_opt_out_is_deprecated() {
+        assert!(ForwardConfig::default().require_attestation);
+        assert_eq!(legacy_forward_v1_deprecation_warning(true), None);
+        let warning = legacy_forward_v1_deprecation_warning(false)
+            .expect("legacy opt-out must produce a deprecation warning");
+        assert!(warning.contains("deprecated"), "{warning}");
+        assert!(warning.contains("ForwardV1"), "{warning}");
+        assert!(warning.contains("#2476"), "{warning}");
+
+        let streams = include_str!("streams.rs");
+        let start = streams
+            .find("ForwardV1 = 0x01")
+            .expect("ForwardV1 variant present");
+        let mut from = start.saturating_sub(900);
+        while !streams.is_char_boundary(from) {
+            from += 1;
+        }
+        let doc = &streams[from..start];
+        assert!(
+            doc.contains("Deprecated since 0.65 (#2476)"),
+            "StreamProtocol::ForwardV1 must be documented as deprecated since 0.65"
+        );
+        let acl_doc = include_str!("../docs/connect-acl.md");
+        assert!(acl_doc.contains("`ForwardV1` is **deprecated since 0.65** (#2476)"));
+
+        // The daemon startup path must emit the warning.
+        let server = include_str!("server/mod.rs");
+        assert!(
+            server.contains(
+                "legacy_forward_v1_deprecation_warning(config.forward.require_attestation)"
+            ),
+            "daemon startup must log the legacy ForwardV1 deprecation warning (#2476)"
+        );
+        let forward_src = include_str!("forward.rs");
+        let cfg_doc = forward_src
+            .split_once("pub struct ForwardConfig {")
+            .map(|(doc, _)| doc)
+            .expect("ForwardConfig present");
+        assert!(
+            cfg_doc.contains("deprecated since 0.65 (#2476)"),
+            "ForwardConfig rustdoc must note ForwardV1 is deprecated since 0.65"
+        );
     }
 }

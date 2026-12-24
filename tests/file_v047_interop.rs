@@ -266,18 +266,6 @@ async fn post_json(daemon: &Daemon, path: &str, body: Value) -> (u16, Value) {
     (status, value)
 }
 
-async fn delete_json(daemon: &Daemon, path: &str) -> (u16, Value) {
-    let response = client(&daemon.token)
-        .delete(format!("{}{path}", daemon.api))
-        .send()
-        .await
-        .unwrap_or_else(|error| panic!("DELETE {path}: {error}\n{}", tail(&daemon.stderr_path)));
-    let status = response.status().as_u16();
-    let text = response.text().await.unwrap_or_default();
-    let value = serde_json::from_str(&text).unwrap_or_else(|_| json!({"body": text}));
-    (status, value)
-}
-
 async fn send_offer(sender: &Daemon, peer_hex: &str, filename: &str, payload: &[u8]) -> String {
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut last = json!({});
@@ -351,26 +339,48 @@ async fn wait_pending(receiver: &Daemon, filename: &str) -> String {
     }
 }
 
-async fn wait_file_request(receiver: &Daemon, filename: &str) -> String {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let body = get_json(receiver, "/files/requests").await;
-        if let Some(id) = body["requests"].as_array().and_then(|requests| {
-            requests.iter().find_map(|req| {
-                (req["filename"].as_str() == Some(filename))
-                    .then(|| req["transfer_id"].as_str())
-                    .flatten()
-            })
-        }) {
-            return id.to_string();
+/// Offer a file as an ownerless, untrusted sender. The receiver must keep it
+/// out of every queue.
+async fn assert_stranger_offer_refused(
+    sender: &Daemon,
+    receiver: &Daemon,
+    peer_hex: &str,
+    filename: &str,
+) {
+    send_offer(sender, peer_hex, filename, filename.as_bytes()).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        for path in ["/files/requests", "/direct/requests"] {
+            let body = get_json(receiver, path).await;
+            assert!(
+                body["requests"].as_array().is_some_and(Vec::is_empty),
+                "ownerless stranger offer {filename} must not reach {path}: {body}"
+            );
         }
+        let body = get_json(receiver, "/files/transfers").await;
         assert!(
-            Instant::now() < deadline,
-            "remote did not queue stranger request {filename}: {body}\n{}",
-            tail(&receiver.stderr_path)
+            body["transfers"]
+                .as_array()
+                .is_some_and(|transfers| transfers
+                    .iter()
+                    .all(|transfer| transfer["filename"].as_str() != Some(filename))),
+            "ownerless stranger offer {filename} must not become a transfer: {body}"
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+}
+
+async fn trust_agent(daemon: &Daemon, agent_id: &str) {
+    let (status, body) = post_json(
+        daemon,
+        "/contacts/trust",
+        json!({"agent_id": agent_id, "level": "trusted"}),
+    )
+    .await;
+    assert!(
+        status == 200 && body["ok"] == true,
+        "trust failed: status={status} body={body}"
+    );
 }
 
 async fn status_of(daemon: &Daemon, transfer_id: &str) -> Value {
@@ -453,78 +463,6 @@ async fn reject_round_trip(sender: &Daemon, receiver: &Daemon, peer_hex: &str, f
     assert_eq!(local["transfer"]["status"], "Rejected");
 }
 
-async fn transfer_round_trip_via_requests(
-    sender: &Daemon,
-    receiver: &Daemon,
-    peer_hex: &str,
-    filename: &str,
-    payload: &[u8],
-) {
-    let sender_id = send_offer(sender, peer_hex, filename, payload).await;
-    let receiver_id = wait_file_request(receiver, filename).await;
-    assert_eq!(
-        sender_id, receiver_id,
-        "the queued stranger request must match the sent transfer"
-    );
-    let transfers_body = get_json(receiver, "/files/transfers").await;
-    assert!(
-        !offer_pending(&transfers_body, filename),
-        "stranger offer {filename} must stay out of GET /files/transfers prior to acceptance"
-    );
-    let (acc_404, _) =
-        post_json(receiver, &format!("/files/accept/{receiver_id}"), json!({})).await;
-    assert_eq!(
-        acc_404, 404,
-        "POST /files/accept/:id must return 404 for a queued request"
-    );
-    let (status, body) = post_json(
-        receiver,
-        &format!("/files/requests/{receiver_id}/accept"),
-        json!({}),
-    )
-    .await;
-    assert!(
-        status == 200 && body["ok"] == true,
-        "request accept failed: status={status} body={body}\n{}",
-        tail(&receiver.stderr_path)
-    );
-    let sent = wait_status(sender, &sender_id, "Complete").await;
-    assert_eq!(sent["transfer"]["status"], "Complete");
-    let received = wait_status(receiver, &receiver_id, "Complete").await;
-    assert_file_bytes(&received, payload);
-}
-
-async fn decline_request_round_trip(
-    sender: &Daemon,
-    receiver: &Daemon,
-    peer_hex: &str,
-    filename: &str,
-) {
-    let payload = filename.as_bytes();
-    let sender_id = send_offer(sender, peer_hex, filename, payload).await;
-    let receiver_id = wait_file_request(receiver, filename).await;
-    let transfers_body = get_json(receiver, "/files/transfers").await;
-    assert!(
-        !offer_pending(&transfers_body, filename),
-        "stranger offer {filename} must stay out of GET /files/transfers"
-    );
-    let (status, body) = delete_json(receiver, &format!("/files/requests/{receiver_id}")).await;
-    assert!(
-        status == 200 && body["ok"] == true,
-        "request decline failed: status={status} body={body}\n{}",
-        tail(&receiver.stderr_path)
-    );
-    let rejected = wait_status(sender, &sender_id, "Rejected").await;
-    assert_eq!(rejected["transfer"]["status"], "Rejected");
-    let remaining = get_json(receiver, "/files/requests").await;
-    assert!(
-        remaining["requests"]
-            .as_array()
-            .is_some_and(|rows| rows.iter().all(|r| r["transfer_id"] != receiver_id)),
-        "declined request must be removed from GET /files/requests"
-    );
-}
-
 #[tokio::test]
 async fn v047_pinned_peer_stores_accepts_and_rejects_both_ways() {
     let old_bin = pinned_v047_bin();
@@ -548,7 +486,9 @@ async fn v047_pinned_peer_stores_accepts_and_rejects_both_ways() {
         b"new node offer stored by v0.47.0",
     )
     .await;
-    transfer_round_trip_via_requests(
+    assert_stranger_offer_refused(&old, &new, &new_hex, "old-to-new-stranger.bin").await;
+    trust_agent(&new, &old_hex).await;
+    transfer_round_trip(
         &old,
         &new,
         &new_hex,
@@ -557,5 +497,5 @@ async fn v047_pinned_peer_stores_accepts_and_rejects_both_ways() {
     )
     .await;
     reject_round_trip(&new, &old, &old_hex, "new-to-old-reject.bin").await;
-    decline_request_round_trip(&old, &new, &new_hex, "old-to-new-reject.bin").await;
+    reject_round_trip(&old, &new, &new_hex, "old-to-new-reject.bin").await;
 }

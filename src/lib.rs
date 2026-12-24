@@ -10474,7 +10474,6 @@ async fn dispatch_raw_direct_after_gates_with_policy(
     let is_relayed_envelope = policy.is_some_and(|gate| {
         is_raw_relayed_dm_envelope(&data, gate.local_agent_id, dm::now_unix_ms())
     });
-    let mut is_stranger_file_offer = false;
     if let Some(gate) = policy {
         if matches!(
             trust_decision,
@@ -10552,94 +10551,90 @@ async fn dispatch_raw_direct_after_gates_with_policy(
             } else {
                 None
             };
-            if verified && verified_owner.is_none() && files::is_strict_file_offer(&data) {
-                is_stranger_file_offer = true;
-            } else {
-                if let (Some(sender_user_id), Some(requests)) = (verified_owner, gate.dm_requests) {
-                    if data.len() <= dm_requests::MAX_REQUEST_PAYLOAD_BYTES {
-                        // Raw QUIC carries no wire request_id; assign a fresh id per
-                        // stream delivery so identical messages are not collapsed.
-                        let mut request_id = [0u8; 16];
-                        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut request_id);
-                        let content_type =
-                            match if route_outcome == dm_inbox::TypedRouteOutcome::RejectedPrefix {
-                                history::classify::classify_ordinary_dm_payload(&data)
-                            } else {
-                                history::classify::classify_dm_payload(&data)
-                            } {
-                                history::classify::DmPayloadClass::Durable(ct) => ct.to_string(),
-                                history::classify::DmPayloadClass::Ephemeral => {
-                                    "application/octet-stream".to_string()
-                                }
-                            };
-                        let sender_pubkey = {
-                            let cache = gate.discovery_cache.read().await;
-                            cache
-                                .get(&sender)
-                                .map(|entry| entry.agent_public_key.clone())
-                                .unwrap_or_default()
+            if let (Some(sender_user_id), Some(requests)) = (verified_owner, gate.dm_requests) {
+                if data.len() <= dm_requests::MAX_REQUEST_PAYLOAD_BYTES {
+                    // Raw QUIC carries no wire request_id; assign a fresh id per
+                    // stream delivery so identical messages are not collapsed.
+                    let mut request_id = [0u8; 16];
+                    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut request_id);
+                    let content_type =
+                        match if route_outcome == dm_inbox::TypedRouteOutcome::RejectedPrefix {
+                            history::classify::classify_ordinary_dm_payload(&data)
+                        } else {
+                            history::classify::classify_dm_payload(&data)
+                        } {
+                            history::classify::DmPayloadClass::Durable(ct) => ct.to_string(),
+                            history::classify::DmPayloadClass::Ephemeral => {
+                                "application/octet-stream".to_string()
+                            }
                         };
-                        let now_ms = dm::now_unix_ms();
-                        let new_req = dm_requests::NewDmRequest {
-                            request_id,
-                            sender_agent_id: hex::encode(sender.as_bytes()),
-                            sender_machine_id: hex::encode(machine_id.as_bytes()),
-                            sender_user_id: hex::encode(sender_user_id.as_bytes()),
-                            origin_authenticated: true,
-                            sender_pubkey,
-                            payload: data,
-                            content_type,
-                            received_at_ms: now_ms,
-                            protocol_version: 0,
-                        };
-                        match requests.enqueue_async(new_req, now_ms).await {
-                            Ok(
-                                dm_requests::EnqueueOutcome::Inserted(_)
-                                | dm_requests::EnqueueOutcome::Duplicate(_),
-                            ) => {
-                                dm.record_incoming_queued_request();
-                                tracing::debug!(
-                                    target: "x0x::direct",
-                                    stage = "recv_queued_pending_approval",
-                                    sender = %network::hex_prefix(&sender.0, 4),
-                                    "raw direct message from verified non-trusted sender queued"
-                                );
-                                return route_outcome;
-                            }
-                            Ok(dm_requests::EnqueueOutcome::DroppedAtCap) => {
-                                dm.record_incoming_queue_dropped_cap();
-                                tracing::debug!(
-                                    target: "x0x::direct",
-                                    stage = "recv_queue_dropped_at_cap",
-                                    sender = %network::hex_prefix(&sender.0, 4),
-                                    "raw direct message dropped silently: requests queue at cap"
-                                );
-                                return route_outcome;
-                            }
-                            Ok(dm_requests::EnqueueOutcome::PayloadTooLarge) => {}
-                            Err(err) => {
-                                tracing::warn!(
-                                    target: "x0x::direct",
-                                    stage = "recv_queue_write_failed",
-                                    sender = %network::hex_prefix(&sender.0, 4),
-                                    error = %err,
-                                    "raw direct message queue write failed; dropped"
-                                );
-                                return route_outcome;
-                            }
+                    let sender_pubkey = {
+                        let cache = gate.discovery_cache.read().await;
+                        cache
+                            .get(&sender)
+                            .map(|entry| entry.agent_public_key.clone())
+                            .unwrap_or_default()
+                    };
+                    let now_ms = dm::now_unix_ms();
+                    let new_req = dm_requests::NewDmRequest {
+                        request_id,
+                        sender_agent_id: hex::encode(sender.as_bytes()),
+                        sender_machine_id: hex::encode(machine_id.as_bytes()),
+                        sender_user_id: hex::encode(sender_user_id.as_bytes()),
+                        origin_authenticated: true,
+                        sender_pubkey,
+                        payload: data,
+                        content_type,
+                        received_at_ms: now_ms,
+                        protocol_version: 0,
+                    };
+                    match requests.enqueue_async(new_req, now_ms).await {
+                        Ok(
+                            dm_requests::EnqueueOutcome::Inserted(_)
+                            | dm_requests::EnqueueOutcome::Duplicate(_),
+                        ) => {
+                            dm.record_incoming_queued_request();
+                            tracing::debug!(
+                                target: "x0x::direct",
+                                stage = "recv_queued_pending_approval",
+                                sender = %network::hex_prefix(&sender.0, 4),
+                                "raw direct message from verified non-trusted sender queued"
+                            );
+                            return route_outcome;
+                        }
+                        Ok(dm_requests::EnqueueOutcome::DroppedAtCap) => {
+                            dm.record_incoming_queue_dropped_cap();
+                            tracing::debug!(
+                                target: "x0x::direct",
+                                stage = "recv_queue_dropped_at_cap",
+                                sender = %network::hex_prefix(&sender.0, 4),
+                                "raw direct message dropped silently: requests queue at cap"
+                            );
+                            return route_outcome;
+                        }
+                        Ok(dm_requests::EnqueueOutcome::PayloadTooLarge) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                target: "x0x::direct",
+                                stage = "recv_queue_write_failed",
+                                sender = %network::hex_prefix(&sender.0, 4),
+                                error = %err,
+                                "raw direct message queue write failed; dropped"
+                            );
+                            return route_outcome;
                         }
                     }
                 }
-                dm.record_incoming_trust_rejected(sender);
-                tracing::debug!(
-                    target: "x0x::direct",
-                    stage = "recv_rejected_unverified_sender",
-                    sender = %network::hex_prefix(&sender.0, 4),
-                    verified,
-                    "raw direct message from non-trusted sender without verified owner cert refused"
-                );
-                return route_outcome;
             }
+            dm.record_incoming_trust_rejected(sender);
+            tracing::debug!(
+                target: "x0x::direct",
+                stage = "recv_rejected_unverified_sender",
+                sender = %network::hex_prefix(&sender.0, 4),
+                verified,
+                "raw direct message from non-trusted sender without verified owner cert refused"
+            );
+            return route_outcome;
         }
     }
 
@@ -10675,7 +10670,7 @@ async fn dispatch_raw_direct_after_gates_with_policy(
             observed_origin,
             None,
             None,
-            is_stranger_file_offer,
+            false,
         )
         .await;
 
@@ -40049,11 +40044,10 @@ mod tests {
             Some(&gate),
         )
         .await;
-        let delivered_offer = generic
-            .try_recv()
-            .expect("verified stranger FileOffer must reach listener");
-        assert_eq!(delivered_offer.payload, offer);
-        assert!(delivered_offer.stranger_file_offer);
+        assert!(
+            generic.try_recv().is_none(),
+            "ownerless stranger FileOffer must be refused (#2476)"
+        );
 
         for (label, data, verified) in [
             (
@@ -41359,11 +41353,10 @@ mod tests {
                 Some(&gate),
             )
             .await;
-            let delivered = generic
-                .try_recv()
-                .expect("ownerless polyglot offer delivered as stranger_file_offer");
-            assert_eq!(delivered.payload, *polyglot);
-            assert!(delivered.stranger_file_offer);
+            assert!(
+                generic.try_recv().is_none(),
+                "ownerless polyglot offer must be refused (#2476)"
+            );
         }
         assert_eq!(dm_requests.count(dm::now_unix_ms()).expect("count"), 0);
 

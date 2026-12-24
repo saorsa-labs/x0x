@@ -4489,7 +4489,9 @@ A verified advert without bit 3 is a v0.47.0 peer. A stored offer counts as succ
 
 ### Stranger file requests
 
-Inbound file offers from strangers (peers without `Accept` trust and without a verified owner certificate) now enter the in-memory requests queue (`GET /files/requests`) instead of `GET /files/transfers`. They emit the SSE event `file:request` on `GET /events` instead of `file:offer`. Offers from trusted senders still enter `GET /files/transfers` as `Pending` and emit `file:offer`. `POST /files/accept/:id` and `POST /files/reject/:id` return `404` for a queued stranger request.
+Inbound file offers follow the direct-message gate (#2476). Offers from `Trusted`, same-owner and `Dm`-grant senders enter `GET /files/transfers` as `Pending` and emit `file:offer`. Offers from other senders with a verified owner certificate wait in `GET /direct/requests`. Offers from senders without one are refused: they are dropped, no event is emitted, and the sender is not told.
+
+The in-memory `/files/requests` queue held those refused offers in earlier releases. Its routes, CLI commands and `file:request` event remain, but no inbound offer enters the queue now, so the list is empty. The rest of this section describes how the routes treat a queued request.
 
 All three `/files/requests*` routes require bearer authentication (durable API token or session token). Rider tokens are refused. This matches the other `/files/*` routes.
 
@@ -5594,7 +5596,7 @@ structured push.
 | Stream | `event:` name | `data:` shape |
 |---|---|---|
 | `GET /events` | `message` | outer `{"type":"message","data":{subscription_id, topic, payload, sender?, verified, trust_level?}}` — only for active REST `/subscribe` subscriptions |
-| `GET /events` | `file:offer` / `file:request` / `file:complete` | outer `{"type":"file:offer"\|"file:request"\|"file:complete","data":{...}}`; `file:offer` (trusted offers in `/files/transfers`) and `file:request` (stranger offers in `/files/requests`) carry `transfer_id`, `filename`, `size`, `sender`, while `file:complete` carries `transfer_id`, `filename`, `sha256`, `path` |
+| `GET /events` | `file:offer` / `file:request` / `file:complete` | outer `{"type":"file:offer"\|"file:request"\|"file:complete","data":{...}}`; `file:offer` (trusted offers in `/files/transfers`) and `file:request` (offers queued in `/files/requests`; not emitted for inbound offers since #2476) carry `transfer_id`, `filename`, `size`, `sender`, while `file:complete` carries `transfer_id`, `filename`, `sha256`, `path` |
 | `GET /events` | `kv:changed` | (#1094) `{"type":"kv:changed","data":{"store_id":"<topic>","origins":["local"\|"remote"]}}` — a KV store this daemon has open changed: a local write or delete, or a merged peer record or direct delta. Notices within 200 ms are merged into one event per store. No keys or values: read the store through `/stores/:id/*`. `{"store_id":null,"lagged":true}` means notices were lost; re-read every store you show |
 | `GET /events` | `grant.data_changed` | `{"type":"grant.data_changed","data":{"grant_id":"<64-hex>","agent_id":"<64-hex>","group_id":"<group>","store_id":"<store>","revision":<u64>,"received_at":<ms>}}` — a granted store covered by an active received `ShareCap::Data` grant mutated on `agent_id`. Coalesced on the grantor (200 ms window, 1/s max per store); no keys or values: re-read through `/grants/data/:agent/:group/:store` |
 | `GET /events` | `task:changed` | (#1094) `{"type":"task:changed","data":{"list_id":"<topic>","origins":["local"\|"remote"]}}` — a task list this daemon has open changed: a local add, claim, complete, reorder or board migration, or a merged peer delta. Merged per 200 ms window like `kv:changed`; no task content: read the list through `/task-lists/:id/*`. `{"list_id":null,"lagged":true}` means notices were lost |

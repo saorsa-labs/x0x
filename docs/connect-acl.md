@@ -66,6 +66,7 @@ It matches any **owner-trusted** requester: the agent presents a valid, unexpire
 - An owner entry must not also set `agent_id` or `machine_id`; an entry with neither a principal nor both ids, or with any other principal value, is a load-time error.
 - Owner entries apply to the inbound stream gate and to attested `ForwardV2` forwards. The legacy `ForwardV1` path (`require_attestation = false`) matches exact pairs only.
 - Owner entries can be added at runtime; see [Managing the ACL at runtime](#managing-the-acl-at-runtime-adr-0070-3).
+- **Same-owner connect is opt-in (#2476).** Owner setup (`x0x user-id create`, `x0x setup`) never writes a `principal = "owner"` entry, so same-owner connect stays off until the owner chooses it. To let your own machines connect, first enable a connect ACL floor that lists the loopback targets you want, then add the owner entry, for example `x0x acl connect add '{"principal":"owner","targets":["127.0.0.1:22"]}'`. The floor must enable connect because overlay entries never turn a disabled plane on. Exec works the same way: see [docs/exec.md](exec.md).
 
 ### `principal = "grant"` (ADR-0070 §2)
 
@@ -153,7 +154,7 @@ This eliminates **both** the multi-agent ambiguity **and** the unannounced-agent
 
 ### `[forward] require_attestation` (default: true)
 
-When `require_attestation = true` (the default), inbound **ForwardV1** streams are **denied** — the unannounced-agent window stays closed. The outbound path opens ForwardV2 and does **not** fall back to V1; a peer that cannot handle V2 simply cannot forward. Set `require_attestation = false` for mixed-version deployments where pre-v0.30 peers must open inbound forwards:
+When `require_attestation = true` (the default), inbound **ForwardV1** streams are **denied** — the unannounced-agent window stays closed. The outbound path opens ForwardV2 and does **not** fall back to V1; a peer that cannot handle V2 simply cannot forward. `ForwardV1` is **deprecated since 0.65** (#2476). Set `require_attestation = false` only for mixed-version deployments where pre-v0.30 peers must open inbound forwards; the daemon then logs a deprecation warning at startup:
 
 ```toml
 [forward]

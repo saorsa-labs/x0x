@@ -482,9 +482,9 @@ pub struct DirectMessage {
     /// 64-lowercase-hex durable history key (`HistoryRecord.msg_id`) when
     /// known at dispatch time.
     msg_id: Option<String>,
-    /// Set by the raw-DM stranger gate when it admitted this frame solely as
-    /// a verified stranger `FileOffer` (non-Accept trust, no verified owner
-    /// cert). Local-only; never serialized on the wire.
+    /// Marks a `FileOffer` for the stranger queue (`/files/requests`). The
+    /// raw-DM gate refuses ownerless strangers (#2476), so no inbound path
+    /// sets it. Local-only; never serialized on the wire.
     pub stranger_file_offer: bool,
 }
 
