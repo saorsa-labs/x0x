@@ -588,6 +588,7 @@ async fn webhook_dm_mention_restart_dedupe_end_to_end() {
         max_per_day: 100,
         body_mode: WebhookBodyMode::Full,
         max_text_chars: 2000,
+        topic_publishers: Default::default(),
         allow_insecure_loopback_for_test: true,
     };
 

@@ -243,7 +243,10 @@ class X0xClient:
         )
 
     def subscribe(self, topic: str) -> Dict[str, Any]:
-        return self._request("POST", "/subscribe", body={"topic": topic})
+        # Fleet daemons are strangers: opt out of the trusted-only default (#2473).
+        return self._request(
+            "POST", "/subscribe", body={"topic": topic, "publishers": "anyone"},
+        )
 
     def unsubscribe(self, subscription_id: str) -> Dict[str, Any]:
         return self._request("DELETE", f"/subscribe/{subscription_id}")

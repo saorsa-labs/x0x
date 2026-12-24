@@ -175,6 +175,7 @@ async fn history_row_json_shape_unchanged_by_schema_v4() {
             "rider_provenance",
             "scope",
             "seen_at_ms",
+            "sender_standing",
             "sent_at_ms",
             "signed",
             "thread_parent",

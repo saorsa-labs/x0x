@@ -2109,6 +2109,26 @@ async fn serialize_inbox_row(
             map.insert("fork_quarantined_at_ingest".to_string(), true.into());
         }
     }
+    // #2475: tag group rows with the sender's standing relative to this rider.
+    if matches!(&r.scope, Scope::Group(_)) {
+        // A rider id that does not parse, or a row with no resolvable
+        // sender, is tagged stranger (fail closed).
+        let standing = match (
+            parse_agent_id_hex(rider_sub_agent_id),
+            crate::server::sender_standing::group_row_sender(r),
+        ) {
+            (Ok(target), Some(sender)) => {
+                crate::server::sender_standing::sender_standing(state, &sender, Some(&target)).await
+            }
+            _ => crate::server::sender_standing::SenderStanding::Stranger,
+        };
+        if let Some(map) = obj.as_object_mut() {
+            map.insert(
+                "sender_standing".to_string(),
+                serde_json::Value::String(standing.as_str().to_string()),
+            );
+        }
+    }
     obj
 }
 
@@ -7118,5 +7138,107 @@ mod tests {
             assert_eq!(c, (id_c, 11));
             assert!(c > (id_c, 10));
         }
+    }
+
+    #[tokio::test]
+    async fn issue2475_rider_events_carry_sender_standing() {
+        use futures::StreamExt as _;
+
+        let owner_kp = x0x::identity::UserKeypair::generate().unwrap();
+        let (state, _dir) = owner_certified_test_state(&owner_kp).await.unwrap();
+        let local_daemon_hex = hex::encode(state.agent.agent_id().as_bytes());
+        let sub_kp = x0x::identity::AgentKeypair::generate().unwrap();
+        let sub_hex = hex::encode(sub_kp.agent_id().as_bytes());
+        let group_id = "g-events-standing";
+        let (_tok, record) = state
+            .rider_tokens
+            .lock()
+            .await
+            .issue(
+                sub_hex.clone(),
+                vec![group_id.to_string()],
+                Some("events-standing-rider".to_string()),
+                3_600,
+                "00".repeat(32),
+                None,
+                None,
+                unix_now_secs(),
+                vec!["inbox:read".to_string()],
+            )
+            .await
+            .expect("issue rider token");
+        let actor = rider_actor_from_record(&record);
+
+        // A locally decrypted secure-group envelope authored by the local
+        // daemon: tagged same_owner.
+        let env = crate::server::routes::named_groups::SecureGroupMessageEnvelope {
+            version: 1,
+            content_type: crate::server::routes::named_groups::SECURE_GROUP_MSG_CONTENT_TYPE
+                .to_string(),
+            body: "events standing row".to_string(),
+            mentions: Vec::new(),
+            sender_daemon_id: local_daemon_hex.clone(),
+            sent_at_ms: 42,
+            rider_provenance: None,
+        };
+        let payload = serde_json::to_vec(&env).unwrap();
+        let rec = x0x::history::HistoryRecord {
+            msg_id: x0x::history::HistoryRecord::compute_msg_id(None, &payload),
+            scope: Scope::Group(group_id.to_string()),
+            author_agent: Some(local_daemon_hex.clone()),
+            author_machine: None,
+            author_pubkey: None,
+            sent_at_ms: i64::try_from(unix_now_secs() * 1_000).unwrap(),
+            seen_at_ms: i64::try_from(unix_now_secs() * 1_000).unwrap(),
+            direction: x0x::history::Direction::Inbound,
+            content_type: "text/plain".to_string(),
+            payload,
+            signed_artifact: None,
+            signature: None,
+            sig_context: None,
+            provenance: x0x::history::Provenance::LocalAppDecrypt,
+            replace_key: None,
+            thread_root: None,
+            thread_parent: None,
+            ingress_sender_agent: None,
+            logical_request_id: None,
+        };
+        state
+            .agent
+            .history()
+            .expect("history enabled")
+            .record_committed(rec)
+            .await
+            .unwrap();
+
+        let resp = rider_events_sse(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(actor),
+            Query(RiderEventsParams {
+                after_id: Some(0),
+                cursor: None,
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut stream = resp.into_body().into_data_stream();
+        let mut text = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !(text.contains("event: inbox") && text.contains("\n\n")) {
+            let next = tokio::time::timeout_at(deadline, stream.next())
+                .await
+                .expect("timed out waiting for rider event");
+            let Some(chunk) = next else { break };
+            text.push_str(&String::from_utf8_lossy(&chunk.expect("sse chunk")));
+        }
+        assert!(text.contains("event: inbox"), "{text}");
+        let data_line = text
+            .lines()
+            .find(|l| l.starts_with("data:"))
+            .expect("sse data line");
+        let event: serde_json::Value =
+            serde_json::from_str(data_line.trim_start_matches("data:").trim()).unwrap();
+        assert_eq!(event["scope"], format!("group:{group_id}"), "{event}");
+        assert_eq!(event["sender_standing"], "same_owner", "{event}");
     }
 }

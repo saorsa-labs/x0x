@@ -164,6 +164,11 @@ pub struct WebhookConfig {
     /// Maximum Unicode scalar characters retained in `text` under `full` mode.
     #[serde(default = "default_max_text_chars")]
     pub max_text_chars: usize,
+    /// #2473: which publishers this webhook's `topic:` sources deliver.
+    /// `trusted_only` (the default) delivers only trusted publishers;
+    /// `anyone` opts out. Does not affect `dm`, `mention` or `group:` events.
+    #[serde(default)]
+    pub(crate) topic_publishers: super::publisher_policy::PublisherPolicy,
     #[cfg(test)]
     #[serde(skip)]
     pub(crate) allow_insecure_loopback_for_test: bool,
@@ -185,6 +190,7 @@ impl Default for WebhookConfig {
             max_per_day: default_max_per_day(),
             body_mode: WebhookBodyMode::Full,
             max_text_chars: default_max_text_chars(),
+            topic_publishers: super::publisher_policy::PublisherPolicy::default(),
             #[cfg(test)]
             allow_insecure_loopback_for_test: false,
         }
@@ -633,6 +639,8 @@ pub(crate) struct ValidatedWebhook {
     max_per_day: u32,
     body_mode: WebhookBodyMode,
     max_text_chars: usize,
+    /// #2473: publisher policy for this webhook's `topic:` sources.
+    topic_publishers: super::publisher_policy::PublisherPolicy,
     allow_insecure_loopback_for_test: bool,
 }
 
@@ -722,6 +730,7 @@ impl ValidatedWebhook {
             max_per_day: cfg.max_per_day,
             body_mode: cfg.body_mode,
             max_text_chars: cfg.max_text_chars,
+            topic_publishers: cfg.topic_publishers,
             allow_insecure_loopback_for_test: allow_test_loopback,
         })
     }
@@ -3091,11 +3100,42 @@ async fn run_topic_source(
                 if is_echo_author(&state, &origin, None).await {
                     continue;
                 }
+                // #2473: several webhooks can share one topic source, so the
+                // trusted-publisher filter is applied per webhook below.
+                // Evaluate the trust check at most once per message.
+                let mut publisher_trusted: Option<bool> = None;
                 let from_name = resolve_from_name(&state, &origin).await;
                 let dedupe_key = topic_dedupe_key(&topic, &origin, &msg.payload);
                 let now_ms = unix_now_ms();
                 let payload_text = String::from_utf8_lossy(&msg.payload);
                 for sub in &subscribers {
+                    // #2473: a trusted-only webhook does not forward topic
+                    // messages from untrusted publishers.
+                    if sub.config.topic_publishers
+                        == super::publisher_policy::PublisherPolicy::TrustedOnly
+                    {
+                        let trusted = match publisher_trusted {
+                            Some(trusted) => trusted,
+                            None => {
+                                let trusted = super::publisher_policy::live_publisher_allowed(
+                                    &state,
+                                    super::publisher_policy::PublisherPolicy::TrustedOnly,
+                                    &msg,
+                                )
+                                .await;
+                                publisher_trusted = Some(trusted);
+                                trusted
+                            }
+                        };
+                        if !trusted {
+                            tracing::debug!(
+                                topic = %topic,
+                                webhook = %sub.config.name,
+                                "dropping webhook topic message from an untrusted publisher"
+                            );
+                            continue;
+                        }
+                    }
                     if dedupe_already_delivered(&dedupe, sub.config.name.clone(), dedupe_key.clone()).await {
                         continue;
                     }

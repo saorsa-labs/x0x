@@ -28159,7 +28159,7 @@ pub(in crate::server) async fn get_group_public_messages(
     };
 
     // Augment each message with its computed msg_id (ADR-0029).
-    let messages_with_id: Vec<serde_json::Value> = msgs
+    let mut messages_with_id: Vec<serde_json::Value> = msgs
         .iter()
         .filter_map(|m| {
             let mut v = serde_json::to_value(m).ok()?;
@@ -28169,6 +28169,16 @@ pub(in crate::server) async fn get_group_public_messages(
             Some(v)
         })
         .collect();
+
+    // #2475: tag each message with its sender's standing.
+    let target = crate::server::sender_standing::target_for_actor(&state, &actor);
+    crate::server::sender_standing::tag_public_messages(
+        &state,
+        &msgs,
+        &mut messages_with_id,
+        target.as_ref(),
+    )
+    .await;
 
     // ADR-0066 §3a (slice 4): this is the group plane's own ADR-0023 read —
     // the §1 map gap slice 2's coverage fixture recorded as
