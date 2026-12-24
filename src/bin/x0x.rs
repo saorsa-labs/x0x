@@ -1874,6 +1874,18 @@ enum OwnerSub {
     },
     /// Derived placement ledger (ADR-0043 Pinned/Roaming + mint status).
     Placement,
+    /// Detach this install from its owner (#2641).
+    ///
+    /// Stops the daemon through its service manager, moves user.key,
+    /// owner.json and agent.cert into `<identity dir>/unlinked-<time>/`,
+    /// and starts the daemon again without an owner. agent.key and
+    /// machine.key stay. Then run `x0x owner lose-device <MACHINE_ID>` on
+    /// another of the owner's devices.
+    Unlink {
+        /// Skip the confirmation prompt.
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
     /// Owner actions on named groups (ADR 0110 §4b(1) recovery).
     Groups {
         #[command(subcommand)]
@@ -3849,6 +3861,9 @@ async fn run(
         }
         Commands::Uninstall => return uninstall().await,
         Commands::Purge => return purge(name).await,
+        Commands::Owner {
+            sub: Some(OwnerSub::Unlink { yes }),
+        } => return commands::owner_unlink::unlink(name, *yes).await,
         Commands::Constitution { raw, json } => {
             // Daemon-served text when reachable (source of truth); the
             // embedded copy remains the offline fallback.
@@ -4539,6 +4554,9 @@ async fn run(
                     force,
                 )
                 .await
+            }
+            Some(OwnerSub::Unlink { .. }) => {
+                anyhow::bail!("owner unlink dispatched earlier — dispatch table out of sync")
             }
         },
         Commands::Move { sub } => match sub {
@@ -6946,6 +6964,34 @@ mod tests {
     ));
     upgrade_now_cli_regression_tests!();
     use super::*;
+
+    // #2641: `x0x owner unlink` parses with and without `--yes`, and with a
+    // named instance.
+    #[test]
+    fn owner_unlink_parses() -> anyhow::Result<()> {
+        let cli = Cli::try_parse_from(["x0x", "owner", "unlink"])?;
+        assert!(matches!(
+            cli.command,
+            Commands::Owner {
+                sub: Some(OwnerSub::Unlink { yes: false })
+            }
+        ));
+        assert_eq!(cli.instance, None);
+
+        for flag in ["--yes", "-y"] {
+            let cli = Cli::try_parse_from(["x0x", "--name", "alice", "owner", "unlink", flag])?;
+            assert!(matches!(
+                cli.command,
+                Commands::Owner {
+                    sub: Some(OwnerSub::Unlink { yes: true })
+                }
+            ));
+            assert_eq!(cli.instance.as_deref(), Some("alice"));
+        }
+
+        assert!(Cli::try_parse_from(["x0x", "owner", "unlink", "extra"]).is_err());
+        Ok(())
+    }
 
     // #1107: `--withdraw-consent` cannot be combined with `--include-user`.
     #[test]
