@@ -4072,17 +4072,40 @@ fn insert_in_tx(
     })
 }
 
+/// The next `history.id`: above every live row and above the deleted-id
+/// high-water mark (`history_seq` in [`ensure_indexes`]). Takes the caller's
+/// transaction so the read and the insert that uses it commit together.
+fn next_history_id(tx: &rusqlite::Transaction<'_>) -> HistoryResult<i64> {
+    let highest: i64 = tx
+        .query_row(
+            "SELECT MAX( \
+               COALESCE((SELECT MAX(id) FROM history), 0), \
+               COALESCE((SELECT hwm FROM history_seq WHERE singleton = 1), 0) \
+             )",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| HistoryError::Database(format!("history id allocation failed: {e}")))?;
+    highest
+        .checked_add(1)
+        .ok_or_else(|| HistoryError::Database("history ids exhausted".into()))
+}
+
+/// The only production insert into `history`: it assigns the id explicitly
+/// because SQLite's own choice reuses the id of a deleted newest row.
 fn insert_row(tx: &rusqlite::Transaction<'_>, record: &HistoryRecord) -> HistoryResult<()> {
+    let id = next_history_id(tx)?;
     let payload_text = searchable_payload_text(&record.content_type, &record.payload);
     let msg_id: &[u8] = &record.msg_id;
     tx.execute(
-        "INSERT INTO history (msg_id, scope_kind, scope_id, author_agent, author_machine, \
+        "INSERT INTO history (id, msg_id, scope_kind, scope_id, author_agent, author_machine, \
          author_pubkey, sent_at_ms, seen_at_ms, direction, content_type, payload, \
          payload_text, signed_artifact, signature, sig_context, provenance, replace_key, \
          thread_root, thread_parent, ingress_sender_agent, logical_request_id) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-         ?18, ?19, ?20, ?21)",
+         ?18, ?19, ?20, ?21, ?22)",
         rusqlite::params![
+            id,
             msg_id,
             record.scope.kind(),
             record.scope.id(),
@@ -4192,20 +4215,25 @@ fn dm_delivery_table_exists(conn: &Connection) -> rusqlite::Result<bool> {
 /// open the DB; the marker is additive and ignorable, and deleting it just
 /// costs one full rebuild pass on the next open).
 ///
-/// `history.id` is `INTEGER PRIMARY KEY` without `AUTOINCREMENT`, so SQLite
-/// REUSES rowids: purge the rows that held the highest ids and the next
-/// insert lands at a reused id at or below the completed cursor, where the
+/// `history.id` is `INTEGER PRIMARY KEY` without `AUTOINCREMENT`, so an
+/// insert that leaves the id to SQLite REUSES rowids once the newest rows are
+/// deleted. `history_seq.hwm` is the highest id known to have been used:
+/// raised to `MAX(id)` at every open, and by `history_seq_on_delete` when a
+/// higher row is deleted. `next_history_id` allocates above it. It is
+/// additive and ignorable like the cursor, but NOT rebuildable: dropping it
+/// forgets the deleted ids. Ids deleted before the table existed are unknown,
+/// and an older binary can still reuse an id.
+///
+/// A reused id at or below the completed backfill cursor is where the
 /// backfill fast path (`scanned_to_id >= MAX(id)` scan from the cursor up)
 /// would never look again. The `history_backfill_lower` trigger closes that
 /// hole in the database file itself — triggers fire for every writer,
 /// including older binaries that predate the cursor and maintain no
 /// projections — by lowering the watermark to just below any inserted id at
 /// or below it, so the next open rescans the reused range. An insert by this
-/// binary normally takes `MAX(id)+1`, above the watermark, and never fires
-/// the trigger; the one exception is the replace path (delete the current
-/// max row, insert its successor), which re-lowers the watermark by one row
-/// and costs a harmless idempotent rescan of a row `insert_row` already
-/// projected.
+/// binary lands above the watermark unless the newest rows were deleted
+/// before `history_seq` existed; that costs a harmless idempotent rescan of a
+/// row `insert_row` already projected.
 fn ensure_indexes(conn: &Connection) -> HistoryResult<()> {
     let setup_err = |e: rusqlite::Error| HistoryError::Database(format!("index setup failed: {e}"));
     // One transaction: a projection recreated empty and the cursor reset it
@@ -4249,6 +4277,19 @@ fn ensure_indexes(conn: &Connection) -> HistoryResult<()> {
          BEGIN \
            UPDATE history_backfill_progress SET scanned_to_id = NEW.id - 1 \
            WHERE singleton = 1; \
+         END; \
+         CREATE TABLE IF NOT EXISTS history_seq ( \
+           singleton INTEGER PRIMARY KEY CHECK (singleton = 1), \
+           hwm INTEGER NOT NULL \
+         ); \
+         INSERT OR IGNORE INTO history_seq (singleton, hwm) VALUES (1, 0); \
+         UPDATE history_seq \
+           SET hwm = MAX(hwm, COALESCE((SELECT MAX(id) FROM history), 0)) \
+           WHERE singleton = 1; \
+         CREATE TRIGGER IF NOT EXISTS history_seq_on_delete AFTER DELETE ON history \
+         WHEN old.id > (SELECT hwm FROM history_seq WHERE singleton = 1) \
+         BEGIN \
+           UPDATE history_seq SET hwm = old.id WHERE singleton = 1; \
          END;",
     )
     .map_err(setup_err)?;
@@ -7985,6 +8026,17 @@ mod tests {
         }
     }
 
+    /// Live bytes the `history_seq` guard adds to main's layout: its own page,
+    /// and two more for `sqlite_schema`, whose one page its SQL overflows.
+    const CHAR_ID_GUARD_BYTES: u64 = 3 * 4096;
+
+    /// The characterization cap main used: two thirds of the live size
+    /// without the guard. The pinned ceiling scales with it.
+    fn char_max_bytes(store: &Store) -> u64 {
+        let live = store.live_bytes().unwrap() - CHAR_ID_GUARD_BYTES;
+        live - live / 3
+    }
+
     /// Digest of every stored row's retention-relevant columns, in
     /// `msg_id` order, plus the row counts by class.
     fn char_digest(store: &Store) -> (String, i64, i64) {
@@ -8045,9 +8097,8 @@ mod tests {
             "stored rows differ from main"
         );
         settle(&store);
-        let live = store.live_bytes().unwrap();
         let policy = RetentionPolicy {
-            max_bytes: live - live / 3,
+            max_bytes: char_max_bytes(&store),
             max_age_days: 30,
             scope_limits: vec![ScopeLimit {
                 scope: "group:g1".into(),
@@ -8841,9 +8892,8 @@ mod tests {
         char_fixture(&with_pins);
         settle(&with_rules);
         settle(&with_pins);
-        let live = with_rules.live_bytes().unwrap();
         let policy = RetentionPolicy {
-            max_bytes: live - live / 3,
+            max_bytes: char_max_bytes(&with_rules),
             max_age_days: 30,
             scope_limits: vec![ScopeLimit {
                 scope: "group:g1".into(),
@@ -10240,6 +10290,325 @@ mod tests {
         assert_ne!(report.state, RetainState::MoreWork, "{report:?}");
         assert!(report.deleted > 0);
         assert_eq!(b_tags(&trimmed), b_tags(&reaped));
+    }
+
+    fn id_insert(store: &Store, tag: &str, scope: Scope) -> i64 {
+        let record = rec(tag.as_bytes(), scope);
+        assert_eq!(store.insert(&record).unwrap(), InsertOutcome::Inserted);
+        store.get_by_msg_id(record.msg_id).unwrap().unwrap().id
+    }
+
+    /// Insert `count` rows into `scope`; returns the highest id.
+    fn id_insert_many(store: &Store, tag: &str, count: usize, scope: &Scope) -> i64 {
+        (0..count)
+            .map(|i| id_insert(store, &format!("{tag}-{i}"), scope.clone()))
+            .max()
+            .unwrap()
+    }
+
+    fn id_exec(store: &Store, sql: &str) -> usize {
+        lock_conn(&store.conn).unwrap().execute(sql, []).unwrap()
+    }
+
+    fn id_hwm(store: &Store) -> i64 {
+        lock_conn(&store.conn)
+            .unwrap()
+            .query_row("SELECT hwm FROM history_seq WHERE singleton = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    }
+
+    const ID_GUARD_DROP: &str = "DROP TRIGGER history_seq_on_delete; DROP TABLE history_seq;";
+
+    /// Make the closed store at `path` look like one released v0.67 wrote.
+    fn id_strip_guard(path: &Path) {
+        Connection::open(path)
+            .unwrap()
+            .execute_batch(ID_GUARD_DROP)
+            .unwrap();
+    }
+
+    #[test]
+    fn rowid_guard_prevents_reuse_after_replace_and_purge_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db");
+        let purged = Scope::Group("purge-me".into());
+        let id_c = {
+            let store = Store::open(&path).unwrap();
+            let slot = |payload: &[u8], sent_at_ms| {
+                let mut record = rec(payload, Scope::Topic("cards".into()));
+                record.replace_key = Some("slot:1".into());
+                record.sent_at_ms = sent_at_ms;
+                record
+            };
+            let a = slot(b"searchable-v1", 1_000);
+            assert_eq!(store.insert(&a).unwrap(), InsertOutcome::Inserted);
+            let id_a = store.get_by_msg_id(a.msg_id).unwrap().unwrap().id;
+            let b = slot(b"searchable-v2", 2_000);
+            assert_eq!(store.insert(&b).unwrap(), InsertOutcome::Replaced);
+            let id_b = store.get_by_msg_id(b.msg_id).unwrap().unwrap().id;
+            assert!(id_b > id_a, "replace reused an id ({id_b} vs {id_a})");
+
+            let hits = store
+                .search("searchable-v2", &HistoryQuery::default())
+                .unwrap();
+            assert_eq!(hits.iter().map(|r| r.id).collect::<Vec<_>>(), vec![id_b]);
+            id_exec(
+                &store,
+                "INSERT INTO history_fts(history_fts, rank) VALUES('integrity-check', 1)",
+            );
+
+            let id_c = id_insert(&store, "purge-max-row", purged.clone());
+            assert!(id_c > id_b);
+            assert_eq!(store.purge(&purged).unwrap(), 1);
+            id_c
+        };
+
+        let id_d = {
+            let store = Store::open(&path).unwrap();
+            assert_eq!(stored_schema_version(&store), 4);
+            let id_d = id_insert(&store, "after-purge-reopen", purged.clone());
+            assert!(id_d > id_c, "reopened store reused a purged id");
+            id_d
+        };
+
+        id_strip_guard(&path);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(stored_schema_version(&store), 4);
+        assert_eq!(store.purge(&purged).unwrap(), 1);
+        let id_e = id_insert(&store, "after-legacy-reopen", purged);
+        assert!(id_e > id_d, "reseeded mark must cover the purged row");
+    }
+
+    #[test]
+    fn history_ids_are_not_reused_after_deleting_the_newest_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db");
+        let topic = Scope::Topic("t".into());
+        let mut last = 0;
+        for round in 0..3 {
+            let store = Store::open(&path).unwrap();
+            for step in 0..3 {
+                let id = id_insert(&store, &format!("{round}-{step}"), topic.clone());
+                assert!(id > last, "reused id {id}, already used up to {last}");
+                last = id;
+                assert_eq!(
+                    id_exec(
+                        &store,
+                        "DELETE FROM history WHERE id = (SELECT MAX(id) FROM history)"
+                    ),
+                    1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn history_ids_are_not_reused_after_a_queued_dm_is_removed() {
+        let (store, _dir) = open();
+        let mut dm = rec(b"refused", Scope::Dm("bb".into()));
+        dm.direction = Direction::Outbound;
+        dm.provenance = Provenance::LocalSend;
+        assert_eq!(
+            store
+                .insert_outbound_dm(&dm, [7; 16], OutboundDmWrite::Queue)
+                .unwrap(),
+            OutboundDmInsert::Created
+        );
+        let removed = store.get_by_msg_id(dm.msg_id).unwrap().unwrap().id;
+        assert_eq!(store.remove_outbound_dm(dm.msg_id).unwrap(), 1);
+        assert!(id_insert(&store, "next", Scope::Dm("bb".into())) > removed);
+    }
+
+    #[test]
+    fn history_ids_are_not_reused_after_purging_the_scope_with_the_newest_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db");
+        let (keep, gone) = (Scope::Group("keep".into()), Scope::Group("gone".into()));
+        let store = Store::open(&path).unwrap();
+        id_insert(&store, "keep", keep.clone());
+        let newest = id_insert_many(&store, "gone", 5, &gone);
+        assert_eq!(store.purge(&gone).unwrap(), 5);
+        let next = id_insert(&store, "same-session", gone.clone());
+        assert!(next > newest);
+        assert_eq!(store.purge(&gone).unwrap(), 1);
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert!(id_insert(&store, "after-reopen", gone) > next);
+    }
+
+    /// Age retention orders by `seen_at_ms`, so rows with the highest ids can
+    /// be the ones that expire. Covers the reaper pass and the runtime trim.
+    #[test]
+    fn history_ids_are_not_reused_after_retention_deletes_the_newest_ids() {
+        for trim in [false, true] {
+            let (store, _dir) = open();
+            let topic = Scope::Topic("t".into());
+            let mut recent = rec(b"recent", topic.clone());
+            recent.seen_at_ms = now_ms();
+            assert_eq!(store.insert(&recent).unwrap(), InsertOutcome::Inserted);
+            let newest = id_insert_many(&store, "aged", 4, &topic);
+
+            let policy = d_age(1);
+            if trim {
+                let (rules, pins) = (HistoryPolicy::default(), PinnedScopes::none());
+                d_trim(&store, &policy, &rules, &pins, 1_000).unwrap();
+            } else {
+                store.retain(&policy).unwrap();
+            }
+            assert_eq!(d_rows(&store), 1, "trim={trim}: only the recent row stays");
+            assert!(store.get_by_msg_id(recent.msg_id).unwrap().is_some());
+            let next = id_insert(&store, "next", topic);
+            assert!(next > newest, "trim={trim}: reused id {next}");
+        }
+    }
+
+    #[test]
+    fn history_ids_are_not_reused_after_size_eviction_empties_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db");
+        let topic = Scope::Topic("t".into());
+        let store = Store::open(&path).unwrap();
+        let newest = id_insert_many(&store, "row", 4, &topic);
+        let policy = RetentionPolicy {
+            max_bytes: u64::MAX,
+            max_age_days: 0,
+            scope_limits: vec![ScopeLimit {
+                scope: "topic:t".into(),
+                max_bytes: 1,
+            }],
+        };
+        store.retain(&policy).unwrap();
+        assert_eq!(d_rows(&store), 0);
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert!(id_insert(&store, "next", topic) > newest);
+    }
+
+    /// `DELETE` without a `WHERE` is SQLite's truncate path, which must still
+    /// run the trigger.
+    #[test]
+    fn history_ids_are_not_reused_after_deleting_every_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db");
+        let topic = Scope::Topic("t".into());
+        let store = Store::open(&path).unwrap();
+        id_insert_many(&store, "row", 4, &topic);
+        assert_eq!(id_exec(&store, "DELETE FROM history"), 4);
+        assert_eq!(id_hwm(&store), 4);
+        assert_eq!(id_insert(&store, "same-session", topic.clone()), 5);
+        id_exec(&store, "DELETE FROM history");
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(id_insert(&store, "after-reopen", topic), 6);
+    }
+
+    /// A v4 database from before the guard. The id of a row that binary
+    /// itself deleted left no trace, so the seed is the highest surviving id.
+    #[test]
+    fn a_v4_database_without_the_id_guard_gains_it_on_open() {
+        for old_binary_deletes_newest in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("history.db");
+            let topic = Scope::Topic("t".into());
+            {
+                let store = Store::open(&path).unwrap();
+                id_insert_many(&store, "old", 5, &topic);
+            }
+            id_strip_guard(&path);
+            let surviving = if old_binary_deletes_newest {
+                Connection::open(&path)
+                    .unwrap()
+                    .execute("DELETE FROM history WHERE id = 5", [])
+                    .unwrap();
+                4
+            } else {
+                5
+            };
+
+            let store = Store::open(&path).unwrap();
+            assert_eq!(stored_schema_version(&store), 4);
+            assert_eq!(id_hwm(&store), surviving);
+            assert_eq!(d_rows(&store), surviving);
+            // Empty the store, so only the seeded mark can hold the ids.
+            id_exec(&store, "DELETE FROM history");
+            let next = id_insert(&store, "new", topic.clone());
+            assert_eq!(next, surviving + 1);
+            id_exec(&store, "DELETE FROM history");
+            drop(store);
+            let store = Store::open(&path).unwrap();
+            assert_eq!(stored_schema_version(&store), 4);
+            assert_eq!(id_insert(&store, "newer", topic), next + 1);
+        }
+    }
+
+    /// Downgrade and back: a binary that ignores `history_seq` still fires
+    /// the trigger, so its deletes are remembered.
+    #[test]
+    fn deletes_by_an_older_binary_raise_the_id_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db");
+        let topic = Scope::Topic("t".into());
+        id_insert(&Store::open(&path).unwrap(), "new-binary", topic.clone());
+        {
+            let old = Connection::open(&path).unwrap();
+            old.execute(
+                "INSERT INTO history (msg_id, scope_kind, scope_id, sent_at_ms, seen_at_ms, \
+                 direction, payload, provenance) VALUES (x'01', 2, 't', 1, 1, 0, x'01', 0)",
+                [],
+            )
+            .unwrap();
+            assert_eq!(old.last_insert_rowid(), 2);
+            old.execute("DELETE FROM history WHERE id = 2", []).unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(id_insert(&store, "back-on-new", topic), 3);
+    }
+
+    #[test]
+    fn concurrent_writers_never_share_or_reuse_a_history_id() {
+        let (store, _dir) = open();
+        let ids: Vec<i64> = std::thread::scope(|threads| {
+            let workers: Vec<_> = (0..4)
+                .map(|worker| {
+                    let store = &store;
+                    threads.spawn(move || {
+                        let scope = Scope::Topic(format!("w{worker}"));
+                        (0..25)
+                            .map(|i| {
+                                let id = id_insert(store, &format!("{worker}-{i}"), scope.clone());
+                                assert_eq!(store.purge(&scope).unwrap(), 1);
+                                id
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|worker| worker.join().unwrap())
+                .collect()
+        });
+        let distinct: std::collections::BTreeSet<i64> = ids.iter().copied().collect();
+        assert_eq!(distinct.len(), 100, "an id was handed out twice");
+    }
+
+    #[test]
+    fn an_exhausted_history_id_space_fails_the_insert() {
+        let (store, _dir) = open();
+        id_exec(
+            &store,
+            &format!(
+                "UPDATE history_seq SET hwm = {} WHERE singleton = 1",
+                i64::MAX
+            ),
+        );
+        let err = store
+            .insert(&rec(b"one too many", Scope::Topic("t".into())))
+            .unwrap_err();
+        assert!(err.to_string().contains("history ids exhausted"), "{err}");
+        assert_eq!(d_rows(&store), 0);
     }
 }
 
