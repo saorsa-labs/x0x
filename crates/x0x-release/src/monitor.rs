@@ -8,7 +8,9 @@ use semver::Version;
 use serde::Deserialize;
 use tracing::{debug, info, warn};
 
-use super::manifest::{encode_signed_manifest, verify_eligible_manifest, ReleaseManifest};
+use super::manifest::{
+    encode_signed_manifest, verify_eligible_manifest, ReleaseManifest, SCHEMA_VERSION,
+};
 use super::signature::RELEASE_SIGNING_KEY;
 use super::ReleaseError;
 
@@ -361,8 +363,8 @@ pub fn version_from_tag(tag: &str) -> &str {
 /// Enforce manifest eligibility at every ingestion, forwarding and apply boundary.
 ///
 /// The existing name is retained for callers. In addition to timestamp limits,
-/// this checks signed channel/version consistency and the unconditional
-/// prerelease ban (D186). No configuration flag can bypass these rules.
+/// this checks the schema version, signed channel/version consistency and the
+/// unconditional prerelease ban (D186). No configuration flag can bypass these rules.
 pub fn validate_manifest_timestamp(manifest: &ReleaseManifest) -> Result<(), ReleaseError> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -372,6 +374,14 @@ pub fn validate_manifest_timestamp(manifest: &ReleaseManifest) -> Result<(), Rel
 }
 
 fn validate_manifest_at(manifest: &ReleaseManifest, now: u64) -> Result<(), ReleaseError> {
+    // Decoding ignores unknown fields, so a newer schema could carry security
+    // fields this build would silently drop.
+    if manifest.schema_version != SCHEMA_VERSION {
+        return Err(ReleaseError::InvalidManifest(format!(
+            "unsupported manifest schema_version {} (expected {SCHEMA_VERSION})",
+            manifest.schema_version
+        )));
+    }
     let version = Version::parse(&manifest.version)
         .map_err(|error| ReleaseError::InvalidManifest(format!("invalid version: {error}")))?;
     match manifest.channel.as_str() {
@@ -721,6 +731,18 @@ mod tests {
             assert!(matches!(
                 verify_eligible_manifest(&tampered, &signature, &public.to_bytes()),
                 Err(ReleaseError::ManifestSignatureInvalid)
+            ));
+        }
+        for schema_version in [0, SCHEMA_VERSION + 1, u32::MAX] {
+            let mut wire = base.clone();
+            wire["schema_version"] = json!(schema_version);
+            let bytes = serde_json::to_vec(&wire).unwrap();
+            let signature =
+                super::super::signature::sign_with_context(&secret.to_bytes(), &bytes).unwrap();
+            let expected = format!("unsupported manifest schema_version {schema_version} ");
+            assert!(matches!(
+                verify_eligible_manifest(&bytes, &signature, &public.to_bytes()),
+                Err(ReleaseError::InvalidManifest(reason)) if reason.starts_with(&expected)
             ));
         }
         let mut manifest: ReleaseManifest = serde_json::from_value(base).unwrap();

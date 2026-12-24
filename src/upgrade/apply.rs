@@ -2925,6 +2925,46 @@ fn verify_extracted_binary_magic(
     }
 }
 
+fn check_binary_size(size: u64) -> Result<(), UpgradeError> {
+    use super::MAX_BINARY_SIZE_BYTES;
+
+    if size > MAX_BINARY_SIZE_BYTES {
+        return Err(UpgradeError::BinaryTooLarge {
+            size,
+            limit: MAX_BINARY_SIZE_BYTES,
+        });
+    }
+    Ok(())
+}
+
+/// Write an archive entry to `output_path`, refusing and removing it if the
+/// entry yields more than `declared_size` bytes.
+fn write_bounded_binary(
+    entry: &mut impl std::io::Read,
+    declared_size: u64,
+    output_path: &Path,
+) -> Result<(), UpgradeError> {
+    use std::io::Read;
+
+    let mut output = std::fs::File::create(output_path)
+        .map_err(|e| UpgradeError::ExtractionError(format!("failed to create output: {e}")))?;
+    // The extra byte detects an oversized entry, and lets an exact one reach
+    // EOF, where the zip reader checks its CRC.
+    let written = std::io::copy(
+        &mut entry.take(declared_size.saturating_add(1)),
+        &mut output,
+    )
+    .map_err(|e| UpgradeError::ExtractionError(format!("failed to extract binary: {e}")))?;
+    if written > declared_size {
+        drop(output);
+        let _ = std::fs::remove_file(output_path);
+        return Err(UpgradeError::ExtractionError(format!(
+            "binary is larger than its declared size of {declared_size} bytes"
+        )));
+    }
+    Ok(())
+}
+
 fn extract_from_tar_gz(
     archive_path: &Path,
     output_path: &Path,
@@ -2971,12 +3011,11 @@ fn extract_from_tar_gz(
         }
 
         debug!(archive_path = %path_str, "Found binary in tar.gz archive: {}", path_str);
-        check_staging_space(output_path, entry.header().size().unwrap_or(u64::MAX))
-            .map_err(UpgradeError::ExtractionError)?;
-        let mut output = std::fs::File::create(output_path)
-            .map_err(|e| UpgradeError::ExtractionError(format!("failed to create output: {e}")))?;
-        std::io::copy(&mut entry, &mut output)
-            .map_err(|e| UpgradeError::ExtractionError(format!("failed to extract binary: {e}")))?;
+        // `Entry::size` includes a PAX override, which the raw header omits.
+        let declared_size = entry.size();
+        check_binary_size(declared_size)?;
+        check_staging_space(output_path, declared_size).map_err(UpgradeError::ExtractionError)?;
+        write_bounded_binary(&mut entry, declared_size, output_path)?;
 
         #[cfg(unix)]
         {
@@ -3049,11 +3088,10 @@ fn extract_from_zip(
             )));
         }
 
-        check_staging_space(output_path, entry.size()).map_err(UpgradeError::ExtractionError)?;
-        let mut output = std::fs::File::create(output_path)
-            .map_err(|e| UpgradeError::ExtractionError(format!("failed to create output: {e}")))?;
-        std::io::copy(&mut entry, &mut output)
-            .map_err(|e| UpgradeError::ExtractionError(format!("failed to extract binary: {e}")))?;
+        let declared_size = entry.size();
+        check_binary_size(declared_size)?;
+        check_staging_space(output_path, declared_size).map_err(UpgradeError::ExtractionError)?;
+        write_bounded_binary(&mut entry, declared_size, output_path)?;
 
         #[cfg(unix)]
         {
@@ -3851,6 +3889,118 @@ mod tests {
         assert!(
             !output.exists(),
             "a refused duplicate must not leave a staged file"
+        );
+    }
+
+    /// Tar.gz whose `x0xd` header, or PAX record, declares `declared` bytes
+    /// while the archive holds only a few.
+    fn create_tar_gz_declaring(dir: &Path, declared: u64, in_pax: bool) -> PathBuf {
+        let (mut builder, archive) = new_tar_gz(dir);
+        let content = fake_binary(b"daemon");
+        if in_pax {
+            builder
+                .append_pax_extensions([("size", declared.to_string().as_bytes())])
+                .unwrap();
+        }
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_path("x0xd").unwrap();
+        header.set_mode(0o755);
+        header.set_size(if in_pax {
+            content.len() as u64
+        } else {
+            declared
+        });
+        header.set_cksum();
+        builder.append(&header, content.as_slice()).unwrap();
+        finish_tar_gz(builder);
+        archive
+    }
+
+    /// Overwrite the uncompressed size in the central directory of a
+    /// single-entry zip.
+    fn set_zip_declared_size(archive: &Path, declared: u32) {
+        let mut bytes = std::fs::read(archive).unwrap();
+        let central = bytes
+            .windows(4)
+            .position(|window| window == b"PK\x01\x02")
+            .unwrap();
+        bytes[central + 24..central + 28].copy_from_slice(&declared.to_le_bytes());
+        std::fs::write(archive, bytes).unwrap();
+    }
+
+    #[test]
+    fn extraction_refuses_a_declared_size_over_the_limit() {
+        let too_large = super::super::MAX_BINARY_SIZE_BYTES + 1;
+        for in_pax in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let archive = create_tar_gz_declaring(dir.path(), too_large, in_pax);
+            let output = dir.path().join("extracted");
+            let result = extract_binary_from_archive(&archive, &output, "x0xd");
+            assert!(
+                matches!(result, Err(UpgradeError::BinaryTooLarge { size, .. }) if size == too_large),
+                "tar in_pax={in_pax}: {result:?}"
+            );
+            assert!(!output.exists());
+        }
+
+        let dir = TempDir::new().unwrap();
+        let archive = create_test_zip(dir.path(), "x0xd", &fake_binary(b"daemon"));
+        set_zip_declared_size(&archive, too_large as u32);
+        let output = dir.path().join("extracted");
+        let result = extract_binary_from_archive(&archive, &output, "x0xd");
+        assert!(
+            matches!(result, Err(UpgradeError::BinaryTooLarge { size, .. }) if size == too_large),
+            "zip: {result:?}"
+        );
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn binary_size_limit_is_inclusive() {
+        let limit = super::super::MAX_BINARY_SIZE_BYTES;
+        assert!(check_binary_size(limit).is_ok());
+        assert!(matches!(
+            check_binary_size(limit + 1),
+            Err(UpgradeError::BinaryTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn bounded_write_stops_an_endless_entry() {
+        let dir = TempDir::new().unwrap();
+        let output = dir.path().join("extracted");
+        let mut endless = std::io::repeat(0);
+        let error = write_bounded_binary(&mut endless, 1024, &output).unwrap_err();
+        assert!(
+            matches!(&error, UpgradeError::ExtractionError(m) if m.contains("declared size")),
+            "{error:?}"
+        );
+        assert!(!output.exists());
+
+        write_bounded_binary(&mut [7u8; 1024].as_slice(), 1024, &output).unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), [7u8; 1024]);
+    }
+
+    /// The bounded reader must still reach EOF, where zip checks the CRC.
+    #[test]
+    fn bounded_extraction_keeps_the_zip_crc_check() {
+        let dir = TempDir::new().unwrap();
+        let content = fake_binary(b"daemon payload");
+        let archive = create_test_zip(dir.path(), "x0xd", &content);
+        let mut bytes = std::fs::read(&archive).unwrap();
+        let start = bytes
+            .windows(content.len())
+            .position(|window| window == content)
+            .unwrap();
+        bytes[start + content.len() - 1] ^= 1;
+        std::fs::write(&archive, bytes).unwrap();
+
+        let output = dir.path().join("extracted");
+        let result = extract_binary_from_archive(&archive, &output, "x0xd");
+        assert!(
+            matches!(&result, Err(UpgradeError::ExtractionError(m)) if m.contains("checksum")),
+            "{result:?}"
         );
     }
 
