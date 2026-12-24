@@ -6,6 +6,59 @@
 #![cfg(test)]
 #![allow(clippy::unwrap_used)]
 
+use std::path::PathBuf;
+
+use x0x_identity::profile::OwnerProfile;
+
+use super::user_id::{adopt_with, create, AdoptBlocker, AdoptReport};
+
+/// An install owned by one key and a second key to adopt.
+pub(crate) struct AdoptFixture {
+    dir: tempfile::TempDir,
+    pub(crate) key: PathBuf,
+    pub(crate) source: PathBuf,
+}
+
+impl AdoptFixture {
+    pub(crate) async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("user.key");
+        let source = dir.path().join("other/user.key");
+        create(Some(key.clone()), None, false).await.unwrap();
+        create(Some(source.clone()), None, false).await.unwrap();
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        Self { dir, key, source }
+    }
+
+    pub(crate) fn data_dir(&self) -> PathBuf {
+        self.dir.path().join("data")
+    }
+
+    pub(crate) fn owner_bytes(&self) -> (Vec<u8>, Option<Vec<u8>>) {
+        (
+            std::fs::read(&self.key).unwrap(),
+            std::fs::read(OwnerProfile::path_for_key(&self.key)).ok(),
+        )
+    }
+
+    pub(crate) async fn adopt(
+        &self,
+        instance: Option<&str>,
+        find_blocker: impl Fn(Option<&str>) -> Option<AdoptBlocker>,
+    ) -> anyhow::Result<AdoptReport> {
+        adopt_with(
+            self.key.clone(),
+            self.data_dir(),
+            Some(&self.source),
+            instance,
+            true,
+            find_blocker,
+            |_, _| Ok(true),
+        )
+        .await
+    }
+}
+
 /// Start a mock axum server that returns the given JSON for any request.
 ///
 /// Returns the base URL and a oneshot sender that shuts the server down when

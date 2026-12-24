@@ -3,12 +3,11 @@
 use anyhow::{Context, Result};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::cli::commands::recovery_io::{
     harden_process_memory, show_and_confirm_new_phrase, SecretPrompter,
 };
-use crate::lifecycle::service;
-use crate::server::InstanceLock;
 use x0x_api::{daemon_paths, owner_quarantine};
 use x0x_identity::identity::UserKeypair;
 use x0x_identity::profile::{KeySource, OwnerProfile, KEY_SOURCE_PHRASE_V1};
@@ -874,18 +873,50 @@ pub(crate) enum AdoptBlocker {
     Unsupervised,
 }
 
+/// The checks for a running x0xd that only core can make. Core registers them
+/// at start-up, because CLI code must not depend on core.
+#[derive(Clone, Copy)]
+pub(crate) struct DaemonProbes {
+    /// Whether a supervisor runs the named instance or would start it again.
+    pub(crate) supervisor_would_respawn: fn(Option<&str>, &Path) -> bool,
+    /// The pid of the live x0xd recorded in a data directory.
+    pub(crate) live_pid: fn(&Path) -> Option<u32>,
+    /// Whether a process holds the instance lock of a data directory. An
+    /// error means that the lock state is unknown.
+    pub(crate) instance_lock_held: fn(&Path) -> std::io::Result<bool>,
+}
+
+static DAEMON_PROBES: OnceLock<DaemonProbes> = OnceLock::new();
+
+/// Register core's checks. The first registration in a process wins.
+pub(crate) fn register_daemon_probes(probes: DaemonProbes) {
+    let _ = DAEMON_PROBES.set(probes);
+}
+
+pub(crate) fn registered_daemon_probes() -> Option<DaemonProbes> {
+    DAEMON_PROBES.get().copied()
+}
+
+/// Without the checks, adopt cannot know that x0xd is stopped, so it refuses.
+fn require_daemon_probes(probes: Option<DaemonProbes>) -> Result<DaemonProbes> {
+    probes.context(
+        "cannot adopt user identity: the checks for a running x0xd are not registered in this \
+         process",
+    )
+}
+
 /// x0xd reads the owner key at start-up only. A live process counts even
 /// when it does not listen, as during start-up and shutdown.
-fn adopt_blocker(
+pub(crate) fn adopt_blocker(
+    name: Option<&str>,
     data_dir: &Path,
-    supervised: impl FnOnce() -> bool,
-    live_pid: impl FnOnce(&Path) -> Option<u32>,
+    probes: &DaemonProbes,
 ) -> Option<AdoptBlocker> {
-    if supervised() {
+    if (probes.supervisor_would_respawn)(name, data_dir) {
         Some(AdoptBlocker::Supervised)
-    } else if live_pid(data_dir).is_some()
+    } else if (probes.live_pid)(data_dir).is_some()
         || daemon_listening_at_port_file(&data_dir.join("api.port"))
-        || instance_lock_blocks_adopt(data_dir)
+        || instance_lock_blocks_adopt(data_dir, probes)
     {
         Some(AdoptBlocker::Unsupervised)
     } else {
@@ -896,8 +927,8 @@ fn adopt_blocker(
 /// The kernel lock also reveals a holder that the pid check cannot: on
 /// Windows, without a recorded pid, or in a process not named `x0xd`. A lock
 /// that cannot be checked blocks too.
-fn instance_lock_blocks_adopt(data_dir: &Path) -> bool {
-    InstanceLock::is_held(data_dir).unwrap_or_else(|error| {
+fn instance_lock_blocks_adopt(data_dir: &Path, probes: &DaemonProbes) -> bool {
+    (probes.instance_lock_held)(data_dir).unwrap_or_else(|error| {
         eprintln!(
             "warning: cannot check the x0xd instance lock in {} ({error}); assuming that x0xd \
              is running",
@@ -930,6 +961,7 @@ pub async fn adopt(
     instance: Option<&str>,
     yes: bool,
 ) -> Result<AdoptReport> {
+    let probes = require_daemon_probes(registered_daemon_probes())?;
     let target_key_path = match instance {
         Some(name) => instance_user_key_path(name)?,
         None => default_user_key_path()?,
@@ -941,13 +973,7 @@ pub async fn adopt(
         source_key,
         instance,
         yes,
-        |name| {
-            adopt_blocker(
-                &data_dir,
-                || service::supervisor_would_respawn(name, &data_dir),
-                service::live_instance_x0xd_pid,
-            )
-        },
+        |name| adopt_blocker(name, &data_dir, &probes),
         |old_id, new_id| confirm_owner_switch_tty(old_id, new_id, instance),
     )
     .await
@@ -1051,6 +1077,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::commands::test_support::AdoptFixture;
     use anyhow::ensure;
 
     #[tokio::test]
@@ -1588,7 +1615,7 @@ mod tests {
             None,
             None,
             true,
-            |_| adopt_blocker(&custom_default_data, || false, |_| None),
+            |name| adopt_blocker(name, &custom_default_data, &X0XD_STOPPED),
             |_, _| Ok(true),
         )
         .await
@@ -1603,51 +1630,20 @@ mod tests {
         ));
     }
 
-    /// An install owned by one key and a second key to adopt.
-    struct AdoptFixture {
-        dir: tempfile::TempDir,
-        key: PathBuf,
-        source: PathBuf,
-    }
+    /// Fake probes for a stopped x0xd that no supervisor runs.
+    const X0XD_STOPPED: DaemonProbes = DaemonProbes {
+        supervisor_would_respawn: |_, _| false,
+        live_pid: |_| None,
+        instance_lock_held: |_| Ok(false),
+    };
 
-    impl AdoptFixture {
-        async fn new() -> Self {
-            let dir = tempfile::tempdir().unwrap();
-            let key = dir.path().join("user.key");
-            let source = dir.path().join("other/user.key");
-            create(Some(key.clone()), None, false).await.unwrap();
-            create(Some(source.clone()), None, false).await.unwrap();
-            std::fs::create_dir_all(dir.path().join("data")).unwrap();
-            Self { dir, key, source }
-        }
-
-        fn data_dir(&self) -> PathBuf {
-            self.dir.path().join("data")
-        }
-
-        fn owner_bytes(&self) -> (Vec<u8>, Option<Vec<u8>>) {
-            (
-                std::fs::read(&self.key).unwrap(),
-                std::fs::read(OwnerProfile::path_for_key(&self.key)).ok(),
-            )
-        }
-
-        async fn adopt(
-            &self,
-            instance: Option<&str>,
-            find_blocker: impl Fn(Option<&str>) -> Option<AdoptBlocker>,
-        ) -> Result<AdoptReport> {
-            adopt_with(
-                self.key.clone(),
-                self.data_dir(),
-                Some(&self.source),
-                instance,
-                true,
-                find_blocker,
-                |_, _| Ok(true),
-            )
-            .await
-        }
+    #[test]
+    fn adopt_refuses_without_registered_probes() {
+        let err = require_daemon_probes(None)
+            .err()
+            .expect("missing probes must block adopt")
+            .to_string();
+        assert!(err.contains("not registered"), "{err}");
     }
 
     #[tokio::test]
@@ -1655,6 +1651,10 @@ mod tests {
         let fixture = AdoptFixture::new().await;
         let before = fixture.owner_bytes();
         let data_dir = fixture.data_dir();
+        let probes = DaemonProbes {
+            live_pid: |_| Some(5128),
+            ..X0XD_STOPPED
+        };
         let closed = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -1664,7 +1664,7 @@ mod tests {
                 std::fs::write(data_dir.join("api.port"), addr).unwrap();
             }
             let err = fixture
-                .adopt(None, |_| adopt_blocker(&data_dir, || false, |_| Some(5128)))
+                .adopt(None, |name| adopt_blocker(name, &data_dir, &probes))
                 .await
                 .expect_err("a live x0xd must block adopt")
                 .to_string();
@@ -1674,71 +1674,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn adopt_refuses_while_the_instance_lock_is_held() {
-        use crate::file_lock::{open_lock_file, try_lock_exclusive};
-
-        let fixture = AdoptFixture::new().await;
-        let before = fixture.owner_bytes();
-        let data_dir = fixture.data_dir();
-        let lock_path = data_dir.join("instance.lock");
-        let holder = open_lock_file(&lock_path).unwrap();
-        assert!(try_lock_exclusive(&holder).unwrap());
-        assert_eq!(holder.metadata().unwrap().len(), 0, "no pid is recorded");
-        assert_eq!(service::live_instance_x0xd_pid(&data_dir), None);
-
-        let err = fixture
-            .adopt(None, |_| {
-                adopt_blocker(&data_dir, || false, service::live_instance_x0xd_pid)
-            })
-            .await
-            .expect_err("a held instance lock must block adopt")
-            .to_string();
-        assert!(err.contains("`x0x stop`"), "{err}");
-        assert_eq!(fixture.owner_bytes(), before);
-    }
-
-    #[tokio::test]
-    async fn adopt_refuses_when_the_instance_lock_cannot_be_checked() {
-        let fixture = AdoptFixture::new().await;
-        let before = fixture.owner_bytes();
-        let data_dir = fixture.data_dir();
-        std::fs::create_dir(data_dir.join("instance.lock")).unwrap();
-        InstanceLock::is_held(&data_dir).expect_err("a directory is not a lock file");
-
-        fixture
-            .adopt(None, |_| {
-                adopt_blocker(&data_dir, || false, service::live_instance_x0xd_pid)
-            })
-            .await
-            .expect_err("an unknown lock state must block adopt");
-        assert_eq!(fixture.owner_bytes(), before);
-    }
-
-    #[tokio::test]
-    async fn adopt_proceeds_without_a_lock_file_and_does_not_create_one() {
-        let fixture = AdoptFixture::new().await;
-        let data_dir = fixture.data_dir();
-        let report = fixture
-            .adopt(None, |_| {
-                adopt_blocker(&data_dir, || false, service::live_instance_x0xd_pid)
-            })
-            .await
-            .unwrap();
-        assert!(report.copied_source);
-        assert!(!data_dir.join("instance.lock").exists());
-    }
-
-    #[tokio::test]
     async fn adopt_refuses_when_a_supervisor_would_start_x0xd() {
         let fixture = AdoptFixture::new().await;
         let before = fixture.owner_bytes();
         let data_dir = fixture.data_dir();
+        let probes = DaemonProbes {
+            supervisor_would_respawn: |_, _| true,
+            ..X0XD_STOPPED
+        };
         for (instance, want) in [
             (None, "`x0x stop --for-good`"),
             (Some("alice"), "`x0x --name alice stop --for-good`"),
         ] {
             let err = fixture
-                .adopt(instance, |_| adopt_blocker(&data_dir, || true, |_| None))
+                .adopt(instance, |name| adopt_blocker(name, &data_dir, &probes))
                 .await
                 .expect_err("a loaded job must block adopt")
                 .to_string();
@@ -1765,34 +1714,6 @@ mod tests {
             .expect_err("x0xd started after the first check");
         assert_eq!(checks.get(), 2);
         assert_eq!(fixture.owner_bytes(), before);
-    }
-
-    #[tokio::test]
-    async fn adopt_ignores_a_stale_lock_and_port_file() {
-        let fixture = AdoptFixture::new().await;
-        let data_dir = fixture.data_dir();
-        let closed = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        std::fs::write(data_dir.join("api.port"), closed.to_string()).unwrap();
-        // This test process is alive but is not x0xd, like a recycled pid.
-        std::fs::write(
-            data_dir.join("instance.lock"),
-            std::process::id().to_string(),
-        )
-        .unwrap();
-        let report = fixture
-            .adopt(None, |_| {
-                adopt_blocker(&data_dir, || false, service::live_instance_x0xd_pid)
-            })
-            .await
-            .unwrap();
-        assert!(report.copied_source);
-        assert_eq!(
-            std::fs::read(&fixture.key).unwrap(),
-            std::fs::read(&fixture.source).unwrap()
-        );
     }
 
     #[tokio::test]
