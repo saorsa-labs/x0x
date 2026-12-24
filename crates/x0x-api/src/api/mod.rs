@@ -375,6 +375,31 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         request: RequestSpec::None,
     },
     EndpointDef {
+        method: Method::Post,
+        path: "/agent/user-id",
+        cli_name: "user-id create",
+        description: "Localhost-only, durable-token-only: create or import (from_seed) the owner user id and load the user key live without a restart; idempotent, returns an existing owner unchanged (#2416)",
+        category: "identity",
+        request: RequestSpec::Fields(&[
+            RequestField {
+                // `--from-seed` on `x0x user-id create` is a hidden,
+                // deprecated flag (removed in 0.66), so it has no --help
+                // token; the CLI forwards it to POST /agent/user-id when
+                // given (#2416).
+                cli: CliExpose::Derived,
+                ..RequestField::body("from_seed", false)
+            },
+            RequestField {
+                cli: CliExpose::ApiOnly,
+                ..RequestField::body("human_name", false)
+            },
+            RequestField {
+                cli: CliExpose::ApiOnly,
+                ..RequestField::body("publish_in_announces", false)
+            },
+        ]),
+    },
+    EndpointDef {
         method: Method::Get,
         path: "/agent/card",
         cli_name: "agent card",

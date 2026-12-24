@@ -1,5 +1,5 @@
 {
-  "endpoint_count": 256,
+  "endpoint_count": 257,
   "endpoints": [
     {
       "category": "status",
@@ -179,6 +179,36 @@
       "path": "/agent/user-id",
       "request": {
         "kind": "none"
+      }
+    },
+    {
+      "category": "identity",
+      "cli_name": "user-id create",
+      "description": "Localhost-only, durable-token-only: create or import (from_seed) the owner user id and load the user key live without a restart; idempotent, returns an existing owner unchanged (#2416)",
+      "method": "POST",
+      "path": "/agent/user-id",
+      "request": {
+        "fields": [
+          {
+            "cli": "derived",
+            "in": "body",
+            "name": "from_seed",
+            "required": false
+          },
+          {
+            "cli": "api-only",
+            "in": "body",
+            "name": "human_name",
+            "required": false
+          },
+          {
+            "cli": "api-only",
+            "in": "body",
+            "name": "publish_in_announces",
+            "required": false
+          }
+        ],
+        "kind": "fields"
       }
     },
     {

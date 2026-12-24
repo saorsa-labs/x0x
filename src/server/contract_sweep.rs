@@ -247,6 +247,7 @@ const AUTH_TABLE: &[RouteContract] = &[
     std_route(ApiMethod::Get, "/agent"),
     std_route(ApiMethod::Post, "/announce"),
     std_route(ApiMethod::Get, "/agent/user-id"),
+    dur_mw(ApiMethod::Post, "/agent/user-id"),
     std_route(ApiMethod::Get, "/agent/card"),
     std_route(ApiMethod::Get, "/introduction"),
     std_route(ApiMethod::Get, "/onboard"),
@@ -1083,9 +1084,9 @@ fn auth_table_covers_registry_and_non_registry_routes_and_matches_middleware_pre
         registry_keys.union(&non_registry_keys).cloned().collect();
     assert_eq!(
         table_keys, expected_all,
-        "AUTH_TABLE must match ENDPOINTS (256) + non-registry (6) = 262 routes exactly"
+        "AUTH_TABLE must match ENDPOINTS (257) + non-registry (6) = 263 routes exactly"
     );
-    assert_eq!(AUTH_TABLE.len(), 262);
+    assert_eq!(AUTH_TABLE.len(), 263);
 
     let sessions = auth::SessionStore::new(
         auth::SESSION_TOKEN_TTL,
