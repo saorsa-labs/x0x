@@ -5143,7 +5143,9 @@ response carries a `push` object with `recipients`, `scheduled`,
 `skipped_not_capable` and `skipped_bound` — what was scheduled at revoke
 time, not what arrived. A recipient of UNKNOWN capability also counts as
 `scheduled`: the push waits for one targeted advert refresh and is skipped
-later if no advert with the bit arrives. When this install does not hold
+later if no advert with the bit arrives. At most 256 of the 1,024 pending
+pushes may wait like this; over either bound a push counts as
+`skipped_bound`. When this install does not hold
 the issued grant, the DELETE still revokes by id (gossip-only) and `push`
 is all zeros — the recipients are unknown here. A `503` DELETE schedules
 no push; the retry does.

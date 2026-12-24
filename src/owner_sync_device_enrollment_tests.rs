@@ -789,7 +789,7 @@ fn device_hashes(records: &[VersionedRecord]) -> Vec<(String, [u8; 32])> {
     records
         .iter()
         .filter(|r| r.kind == SyncKind::DeviceEnrollment)
-        .map(|r| (r.key.clone(), r.record_hash()))
+        .map(|r| (r.key.clone(), r.record_hash().expect("record hash")))
         .collect()
 }
 
