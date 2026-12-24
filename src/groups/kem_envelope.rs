@@ -379,6 +379,21 @@ mod tests {
         let result = AgentKemKeypair::load_or_generate(&path).await;
         assert!(result.is_err(), "corrupted file should fail");
     }
+
+    #[tokio::test]
+    async fn machine_kem_key_is_written_private_with_no_temp_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("machine-kem.key");
+        AgentKemKeypair::load_or_generate(&path).await.unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
     #[test]
     fn roundtrip_seal_open_bytes() {
         let kp = AgentKemKeypair::generate().expect("generate");

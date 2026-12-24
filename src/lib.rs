@@ -23607,14 +23607,17 @@ impl Agent {
 
     /// Whether this machine holds the agent's signing key — the gate
     /// INPUT (§3.2): the local daemon agent always holds; a foreign agent
-    /// holds iff an imported key file exists.
+    /// holds iff its imported key file loads and hashes to `agent`.
     #[must_use]
     pub fn holds_agent_key(&self, agent: &identity::AgentId) -> bool {
         if *agent == self.agent_id() {
             return true;
         }
         self.imported_agent_key_path(agent)
-            .is_some_and(|path| std::path::Path::exists(&path))
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| split_export_payload(&bytes).ok())
+            .and_then(|(public, secret)| identity::AgentKeypair::from_bytes(&public, &secret).ok())
+            .is_some_and(|kp| kp.agent_id() == *agent)
     }
 
     /// The AgentSigningGate decision (§6): `may_sign = holds_key ∧
@@ -24082,12 +24085,12 @@ impl Agent {
     }
 
     /// Target step: verify the transfer bundle, unwrap the envelope with
-    /// THIS machine's KEM key, establish participant state, and only then
-    /// store the key material (§5; review r2 C1: the receipt chains BEFORE
-    /// the secret lands — a crash between the two leaves a receipt with no
-    /// key, which is quarantine-by-possession-false, never a live signer;
-    /// the reverse order left a key on a logless target whose signing gate
-    /// failed open).
+    /// THIS machine's KEM key, check that the local log accepts the records,
+    /// store the key durably, and only then record the receipt (§5). A
+    /// receipt therefore always names a key that is on disk. A crash between
+    /// the two leaves a key with no receipt, which cannot sign: a foreign
+    /// agent needs a local custodian fold to pass
+    /// [`signing_gate_allows`](Self::signing_gate_allows).
     ///
     /// Returns the machine-countersigned `ImportReceipt` VARIANT for the
     /// operator to carry to the owner when this daemon cannot chain it
@@ -24099,7 +24102,9 @@ impl Agent {
     /// Returns an error when this machine is not the move target, the
     /// envelope fails to unwrap, the unwrapped key does not hash to the
     /// agent id, or (owner-key case) the local log cannot accept the
-    /// records — in every error case NO key material is stored.
+    /// records — in these cases NO key material is stored. A storage error
+    /// while recording the receipt leaves the stored key quarantined; run
+    /// the import again.
     pub async fn move_import(
         &self,
         bundle: key_move::TransferBundle,
@@ -24166,7 +24171,6 @@ impl Agent {
                 "unwrapped key does not hash to the authorized agent".to_string(),
             ));
         }
-        // Countersign the ImportReceipt FIRST.
         let receipt_inner = key_move::MoveRecord::ImportReceipt {
             auth_hash: auth.auth_hash(),
             imported_at: Self::unix_timestamp_secs(),
@@ -24182,7 +24186,7 @@ impl Agent {
             &receipt_inner,
             self.identity.machine_keypair().secret_key(),
         )?;
-        let receipt_variant = match receipt_inner {
+        let mut receipt_variant = match receipt_inner {
             key_move::MoveRecord::ImportReceipt {
                 auth_hash,
                 imported_at,
@@ -24196,36 +24200,6 @@ impl Agent {
             },
             _ => unreachable!("receipt_inner is an ImportReceipt"),
         };
-        let mut receipt_chained = false;
-        if let Some(user_kp) = self.identity.user_keypair() {
-            // Co-resident owner+target: chain the operator-carried records
-            // onto the local log. FAILURES PROPAGATE — if the local log
-            // cannot accept them (foreign head, corrupt state), the key
-            // must NOT be stored (review r2 C1).
-            {
-                let mut state = self.move_state.write().await;
-                if let Some(auth_record) = chainable_auth(&bundle.authorization, &state, &auth) {
-                    state.append(&auth.agent_id, auth_record, Some(user_kp.public_key()))?;
-                }
-                if let Some(export_receipt) = bundle.export_receipt.clone() {
-                    state.append(&auth.agent_id, export_receipt, Some(user_kp.public_key()))?;
-                }
-                let head = state.head_hash(&auth.agent_id);
-                let receipt_record = key_move::ChainedRecord::sign(
-                    head,
-                    receipt_variant.clone(),
-                    user_kp.public_key().as_bytes(),
-                    user_kp.secret_key(),
-                )?;
-                state.append(&auth.agent_id, receipt_record, Some(user_kp.public_key()))?;
-            }
-            self.persist_move_state().await?;
-            receipt_chained = true;
-        }
-        // Participant state is durable — NOW store the key material. A
-        // failure here leaves a receipt with no key (quarantine holds:
-        // the fold's custodian is ⊥ until activation, and the empty-log
-        // exception never applies to a foreign agent).
         let path = self
             .imported_agent_key_path(&auth.agent_id)
             .ok_or_else(|| {
@@ -24233,7 +24207,52 @@ impl Agent {
                     "no identity directory for imported keys",
                 ))
             })?;
-        storage::save_private_bytes_to(&path, opened).await?;
+        let mut receipt_chained = false;
+        if let Some(user_kp) = self.identity.user_keypair() {
+            // Co-resident owner+target: chain the operator-carried records
+            // onto the local log. They go to a staged copy first, so a log
+            // that refuses them (foreign head, corrupt state) stores no key,
+            // and a failed key write records no receipt. The lock is held
+            // throughout so the staged copy cannot go stale.
+            {
+                let mut state = self.move_state.write().await;
+                let mut staged = state.clone();
+                if let Some(auth_record) = chainable_auth(&bundle.authorization, &staged, &auth) {
+                    staged.append(&auth.agent_id, auth_record, Some(user_kp.public_key()))?;
+                }
+                if let Some(export_receipt) = bundle.export_receipt.clone() {
+                    staged.append(&auth.agent_id, export_receipt, Some(user_kp.public_key()))?;
+                }
+                // A retry of this import finds its receipt at the head. A
+                // second receipt is not a legal successor, so keep the first.
+                let recorded = match staged.log(&auth.agent_id).last().map(|r| &r.record) {
+                    Some(
+                        record @ key_move::MoveRecord::ImportReceipt {
+                            auth_hash: recorded_hash,
+                            ..
+                        },
+                    ) if *recorded_hash == auth.auth_hash() => Some(record.clone()),
+                    _ => None,
+                };
+                if let Some(record) = recorded {
+                    receipt_variant = record;
+                } else {
+                    let receipt_record = key_move::ChainedRecord::sign(
+                        staged.head_hash(&auth.agent_id),
+                        receipt_variant.clone(),
+                        user_kp.public_key().as_bytes(),
+                        user_kp.secret_key(),
+                    )?;
+                    staged.append(&auth.agent_id, receipt_record, Some(user_kp.public_key()))?;
+                }
+                storage::save_imported_agent_key(&path, opened).await?;
+                *state = staged;
+            }
+            self.persist_move_state().await?;
+            receipt_chained = true;
+        } else {
+            storage::save_imported_agent_key(&path, opened).await?;
+        }
         tracing::info!(
             agent = %hex::encode(auth.agent_id.as_bytes()),
             move_epoch = auth.move_epoch,
@@ -65267,6 +65286,8 @@ mod announce_rename_order_tests;
 #[cfg(test)]
 #[path = "identity_user_consent_persist_tests.rs"]
 mod identity_user_consent_persist_tests;
+#[cfg(test)]
+mod import_durability_tests;
 #[cfg(test)]
 mod issue2158_rider_mode_tests;
 #[cfg(test)]

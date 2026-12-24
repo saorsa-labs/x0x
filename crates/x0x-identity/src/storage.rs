@@ -317,3 +317,50 @@ pub async fn save_agent_certificate_in(dir: &Path, cert: &AgentCertificate) -> R
 pub async fn load_agent_certificate_in(dir: &Path) -> Result<AgentCertificate> {
     load_agent_certificate_from(dir.join(AGENT_CERT_FILE)).await
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn write_private_file_replaces_atomically_and_leaves_no_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub").join("agent.key");
+        write_private_file(&path, vec![1; 64]).await.unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // A replaced file must not inherit loose permissions.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        write_private_file(&path, vec![2; 8]).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), vec![2; 8]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(names(path.parent().unwrap()), ["agent.key"]);
+    }
+
+    #[tokio::test]
+    async fn write_private_file_failure_removes_the_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.key");
+        std::fs::create_dir(&path).unwrap();
+        write_private_file(&path, vec![1]).await.unwrap_err();
+        assert_eq!(names(dir.path()), ["agent.key"]);
+    }
+}

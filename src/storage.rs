@@ -2568,6 +2568,22 @@ pub async fn save_private_bytes_to(path: &std::path::Path, bytes: Vec<u8>) -> Re
     }
 }
 
+/// Durably store an imported agent key: the file, its name in `imported/`,
+/// and the name of `imported/` itself, which the first import creates.
+pub(crate) async fn save_imported_agent_key(path: &Path, bytes: Vec<u8>) -> Result<()> {
+    write_private_bytes_durable(path, bytes).await?;
+    if let Some(identity_dir) = path
+        .parent()
+        .and_then(Path::parent)
+        .filter(|dir| !dir.as_os_str().is_empty())
+    {
+        sync_path(identity_dir, true)
+            .await
+            .map_err(IdentityError::from)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

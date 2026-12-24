@@ -549,4 +549,29 @@ mod tests {
             assert_eq!(fs::read(&target).expect("target intact"), b"target-data");
         }
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_temp_is_0600_before_any_byte_is_written() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (tmp, _file) =
+            create_unique_temp(dir.path(), std::ffi::OsStr::new("agent.key")).unwrap();
+        let meta = fs::metadata(&tmp).unwrap();
+        assert_eq!(meta.len(), 0);
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn write_secret_file_survives_stale_temps_from_a_reused_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.key");
+        let next = TEMP_COUNTER.load(Ordering::Relaxed);
+        for n in next..next + 16 {
+            let stale = format!(".agent.key.{}.{n}.tmp", std::process::id());
+            fs::write(dir.path().join(stale), b"stale").unwrap();
+        }
+        write_secret_file(&path, &[7]).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), vec![7]);
+    }
 }
