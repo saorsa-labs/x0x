@@ -428,10 +428,15 @@ record" proof that `record_committed` gives the generic path.
 
 **Opting in is a promise.** Routes registered with
 `with_durable_typed_payload_route` may back a v2 ACK; routes registered with
-`with_typed_payload_route` may not, and a v2 envelope reaching one is
-withheld under its own trace stage. This daemon does not certify durability
-for a handler that never promised it — that withholding is **stated policy,
-not an oversight**. A route that resolves its completion optimistically,
+`with_typed_payload_route` may not. A v2 envelope that reaches one is not
+handled, and is answered with the refusal ACK
+`AckSemanticsUnavailable { reason: "typed_route_not_durable" }` under its own
+trace stage (#2618). The sender maps it to
+`409 recipient_ack_semantics_unavailable`; before v0.68 the ACK was withheld
+and the sender waited for its timeout (504). With `silent_reject` set, the
+refusal is still withheld. This daemon does not certify durability for a
+handler that never promised it — that is **stated policy, not an oversight**.
+A route that resolves its completion optimistically,
 before its store commit, converts a durable receipt into a lie; the honest
 failure is to drop the sender, which withholds.
 

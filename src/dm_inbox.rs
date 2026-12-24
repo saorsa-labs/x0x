@@ -2712,8 +2712,8 @@ impl DmInboxConfig {
     /// [`DmTypedPayload::completion`] channel once the payload is durably
     /// recorded in *its own* store, and only then. The inbox emits a v2 ACK
     /// solely on that signal, so a route that resolves optimistically converts
-    /// a durable receipt into a lie. Routes that do not opt in never receive a
-    /// v2 ACK — that withholding is stated policy, not an oversight.
+    /// a durable receipt into a lie. A v2 envelope for a route that did not opt
+    /// in is refused with `AckSemanticsUnavailable`, not accepted.
     #[must_use]
     pub fn with_durable_typed_payload_route(
         mut self,
@@ -5567,9 +5567,9 @@ impl InboxPipeline {
         // is what releases the ACK.
         //
         // Routes opt in via `with_durable_typed_payload_route`. A route that
-        // has not opted in still gets no v2 ACK: this daemon will not certify
-        // durability for a handler that has not promised it. That withholding
-        // is stated policy (see the PR/design doc), not an oversight.
+        // has not opted in never gets an accepting v2 ACK: this daemon will not
+        // certify durability for a handler that has not promised it. The sender
+        // gets a typed refusal (#2618), or nothing under `silent_reject`.
         let typed_route_durable = self
             .typed_payload_routes
             .iter()
@@ -5581,7 +5581,7 @@ impl InboxPipeline {
                 stage = "inbound_durable_typed_route_not_opted_in",
                 request_id = %hex::encode(request_id),
                 sender = %hex::encode(sender_agent_id.as_bytes()),
-                "v2 DM matched a typed route that does not report durable completion; ACK withheld by policy (ADR 0030 §7)"
+                "v2 DM matched a typed route that does not report durable completion; not accepted (ADR 0030 §7)"
             );
             // #2618 (Option A): a withheld ACK makes the sender wait out its
             // whole ACK timeout and report 504 ack_timeout, which it cannot
@@ -8027,7 +8027,7 @@ pub(crate) mod tests {
     /// not certify durability for a handler that never promised it — stated
     /// policy, which is why it has its own distinct stage.
     #[tokio::test]
-    async fn durable_typed_route_without_opt_in_is_withheld_by_policy() {
+    async fn durable_typed_route_without_opt_in_is_refused_not_accepted() {
         // #2618 (Option A): deliberately changed from
         // `Withheld("typed_route_not_durable")`. A route that has not opted in
         // still never gets a durable ACK, but the sender is now told so with a

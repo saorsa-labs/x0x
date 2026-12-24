@@ -9657,8 +9657,8 @@ pub(crate) async fn ingest_share_grant_revocation_records(
     identity_dir: Option<&std::path::Path>,
     records: Vec<revocation::RevocationRecord>,
 ) -> bool {
-    // 6a (ADR 0080 §4 / D139): verify and insert in memory FIRST. The only
-    // signature verify runs here, before any outbox ordering, so a forged or
+    // 6a (ADR 0080 §4 / D139): verify and insert in memory FIRST. The
+    // signature verify runs before any outbox ordering, so a forged or
     // duplicate record never holds or waits on the #926 send gate, and a new
     // record is in force the moment the insert returns.
     let mut inserted = false;
