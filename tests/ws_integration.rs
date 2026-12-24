@@ -64,6 +64,57 @@ async fn ws_send(
         .expect("WS send failed");
 }
 
+/// Wait for the first frame `accept` returns true for, skipping async server
+/// pushes. Panics on an `error` frame, on stream end, and at the deadline.
+async fn ws_wait_for_frame(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    what: &str,
+    timeout_secs: u64,
+    accept: impl Fn(&Value) -> bool,
+) {
+    let mut skipped = Vec::new();
+    let outcome = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
+        loop {
+            let text = match ws.next().await {
+                Some(Ok(Message::Text(text))) => text,
+                Some(Ok(Message::Close(close))) => {
+                    panic!("WS closed while waiting for {what}: {close:?}")
+                }
+                Some(Ok(_)) => continue,
+                Some(Err(err)) => panic!("WS read error while waiting for {what}: {err}"),
+                None => panic!("WS stream ended while waiting for {what}"),
+            };
+            let frame: Value = serde_json::from_str(&text).expect("parse WS text frame");
+            assert_ne!(
+                frame["type"], "error",
+                "error frame while waiting for {what}: {frame}"
+            );
+            if accept(&frame) {
+                return;
+            }
+            skipped.push(frame);
+        }
+    })
+    .await;
+
+    if outcome.is_err() {
+        let last = &skipped[skipped.len().saturating_sub(5)..];
+        panic!(
+            "no {what} within {timeout_secs}s; skipped {} text frames, last: {last:?}",
+            skipped.len()
+        );
+    }
+}
+
+fn is_topic_ack(frame: &Value, ack_type: &str, topic: &str) -> bool {
+    frame["type"] == ack_type
+        && frame["topics"]
+            .as_array()
+            .is_some_and(|topics| topics.iter().any(|t| t == topic))
+}
+
 async fn ws_subscribe_topic(
     ws: &mut tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -76,19 +127,14 @@ async fn ws_subscribe_topic(
     )
     .await;
 
-    for _ in 0..5 {
-        let msg = ws_recv_text(ws, 5)
-            .await
-            .expect("should receive subscription confirmation");
-        let frame: Value = serde_json::from_str(&msg).expect("parse subscription confirmation");
-        match frame["type"].as_str() {
-            Some("subscribed") => return,
-            Some("pong") | Some("connected") => continue,
-            _ => panic!("unexpected subscription frame: {msg}"),
-        }
-    }
-
-    panic!("did not receive subscribed frame after subscribe command");
+    ws_wait_for_frame(ws, &format!("subscribed ack for {topic}"), 5, |frame| {
+        assert_ne!(
+            frame["type"], "message",
+            "topic message before subscribed ack for {topic}: {frame}"
+        );
+        is_topic_ack(frame, "subscribed", topic)
+    })
+    .await;
 }
 
 async fn ws_unsubscribe_topic(
@@ -103,25 +149,10 @@ async fn ws_unsubscribe_topic(
     )
     .await;
 
-    let mut confirmed = false;
-    for _ in 0..5 {
-        let Some(msg) = ws_recv_text(ws, 5).await else {
-            break;
-        };
-        let Ok(frame) = serde_json::from_str::<Value>(&msg) else {
-            continue;
-        };
-        match frame["type"].as_str() {
-            Some("unsubscribed") => {
-                confirmed = true;
-                break;
-            }
-            Some("pong") | Some("connected") => continue,
-            _ => {}
-        }
-    }
-
-    assert!(confirmed, "did not receive unsubscribed frame");
+    ws_wait_for_frame(ws, &format!("unsubscribed ack for {topic}"), 5, |frame| {
+        is_topic_ack(frame, "unsubscribed", topic)
+    })
+    .await;
 }
 
 async fn ws_recv_topic_message(
@@ -191,9 +222,7 @@ async fn ws_ping_pong() {
     // Send ping
     ws_send(&mut ws, r#"{"type":"ping"}"#).await;
 
-    let msg = ws_recv_text(&mut ws, 5).await.expect("should receive pong");
-    let frame: Value = serde_json::from_str(&msg).expect("parse JSON");
-    assert_eq!(frame["type"], "pong");
+    ws_wait_for_frame(&mut ws, "pong", 5, |frame| frame["type"] == "pong").await;
 
     ws.close(None).await.expect("close");
 }
@@ -225,9 +254,12 @@ async fn ws_subscribe_publish_receive() {
     assert_eq!(resp.status(), 200);
 
     // Receive via WS
-    let recv_msg = ws_recv_text(&mut ws, 10).await;
-    assert!(
-        recv_msg.is_some(),
+    let received = ws_recv_topic_message(&mut ws, &topic, 10).await;
+    assert_eq!(
+        received
+            .as_ref()
+            .and_then(|frame| frame["payload"].as_str()),
+        Some(payload.as_str()),
         "should receive published message via WS"
     );
 
@@ -467,12 +499,13 @@ async fn ws_concurrent_subscribers() {
             format!("msg-{i}").as_bytes(),
         );
         expected_payloads.push(payload.clone());
-        client
+        let resp = client
             .post(d.url("/publish"))
             .json(&json!({"topic": &topic, "payload": payload}))
             .send()
             .await
             .expect("publish");
+        assert_eq!(resp.status(), 200, "publish #{i} failed");
     }
 
     // Each client should receive all messages
@@ -530,12 +563,13 @@ async fn ws_message_ordering() {
             &base64::engine::general_purpose::STANDARD,
             format!("seq-{i:04}").as_bytes(),
         );
-        client
+        let resp = client
             .post(d.url("/publish"))
             .json(&json!({"topic": &topic, "payload": payload}))
             .send()
             .await
             .expect("publish");
+        assert_eq!(resp.status(), 200, "publish #{i} failed");
     }
 
     let expected_payloads = (0..n).map(|i| format!("seq-{i:04}")).collect::<Vec<_>>();
