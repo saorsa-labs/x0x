@@ -898,7 +898,13 @@ async fn named_group_multiple_display_names() {
     let create: Value = alice
         .post(
             "/groups",
-            serde_json::json!({"name":"Multi-Name Group","display_name":"Alice"}),
+            // Hidden and MlsEncrypted groups, including the default preset,
+            // keep display names off the wire (#2499).
+            serde_json::json!({
+                "name": "Multi-Name Group",
+                "display_name": "Alice",
+                "preset": "public_open"
+            }),
         )
         .await
         .json()
