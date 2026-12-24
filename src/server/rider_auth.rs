@@ -1300,6 +1300,19 @@ impl RiderTokenStore {
     pub(super) fn list(&self) -> Vec<RiderTokenRecord> {
         self.records.values().cloned().collect()
     }
+
+    #[cfg(test)]
+    pub(super) fn mutate_record_for_test(
+        &mut self,
+        token_id: u64,
+        f: impl FnOnce(&mut RiderTokenRecord),
+    ) {
+        if let Some(rec) = self.records.get_mut(&token_id) {
+            f(rec);
+            let next = self.changes_tx.borrow().wrapping_add(1);
+            let _ = self.changes_tx.send(next);
+        }
+    }
 }
 
 /// Current wall-clock unix seconds (best effort; never panics).

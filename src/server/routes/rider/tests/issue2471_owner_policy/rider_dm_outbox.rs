@@ -198,7 +198,7 @@ impl Local {
         let resp = rider_events_sse(
             State(Arc::clone(&self.state)),
             axum::extract::Extension(rider.actor.clone()),
-            Query(RiderEventsParams { after_id: None }),
+            Query(RiderEventsParams::default()),
         )
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -219,10 +219,17 @@ async fn next_outcome(
             if !text.contains("event: direct_send.") {
                 continue;
             }
-            assert!(
-                !text.lines().any(|line| line.starts_with("id:")),
-                "an outcome must not move the client's inbox cursor: {text}"
+            let raw_id = text
+                .lines()
+                .find_map(|line| line.strip_prefix("id: "))
+                .expect("outcome carries opaque monotonic cursor");
+            let (hw, seq) =
+                parse_rider_sse_cursor(raw_id).expect("outcome id must parse as opaque r1 cursor");
+            assert_eq!(
+                hw, 0,
+                "an outcome must not move the client's inbox watermark: {text}"
             );
+            assert!(seq >= 1, "monotonic cursor seq must be >= 1: {text}");
             let data = text
                 .lines()
                 .find_map(|line| line.strip_prefix("data: "))
@@ -1032,7 +1039,7 @@ impl Local {
         let resp = rider_events_sse(
             State(Arc::clone(&self.state)),
             axum::extract::Extension(rider.actor.clone()),
-            Query(RiderEventsParams { after_id: None }),
+            Query(RiderEventsParams::default()),
         )
         .await;
         assert_eq!(resp.status(), StatusCode::OK);

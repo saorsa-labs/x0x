@@ -447,11 +447,11 @@ impl RiderClient {
 
     /// Open the `/rider/events` SSE stream, optionally starting after `after_id`.
     ///
-    /// SSE `id:` values on `/rider/events` are **not** guaranteed monotonic:
-    /// deferred `Unverified` rows keep their original history row id when
-    /// emitted after newer rows once the sending daemon's certificate
-    /// verifies. Callers that resume using the highest observed `id:` can skip
-    /// late-verified rows and should reconcile via [`Self::get_inbox`].
+    /// Every frame on `/rider/events` carries an opaque monotonic cursor
+    /// (`r1:<high_water>:<seq>`) in `id:` (resumable via `?cursor=`). Resuming
+    /// across a disconnect still cannot prove completeness for deferred
+    /// `Unverified` rows that verify after `high_water` advanced; reconcile via
+    /// [`Self::get_inbox`].
     pub async fn get_events_stream(&mut self, after_id: Option<u64>) -> Result<reqwest::Response> {
         self.maybe_auto_refresh().await?;
         let mut url = format!("{}/rider/events", self.base_url);

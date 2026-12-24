@@ -28,6 +28,9 @@ pub const DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY: usize = 100;
 /// Maximum configurable hourly or daily wake cap accepted by CLI and REST.
 pub const MAX_WAKE_BUDGET_CEILING: usize = 10_000;
 
+/// Content type for #2469 owner-to-rider direct messages.
+pub const OWNER_RIDER_DM_CONTENT_TYPE: &str = "application/x0x-owner-rider-dm+json";
+
 /// Maximum rows returned per `GET /rider/inbox` (and rider `GET /history`) request.
 pub const RIDER_INBOX_MAX_LIMIT: usize = 100;
 /// Default rows requested by CLI/MCP/SDK rider inbox reads when `--limit` is omitted.

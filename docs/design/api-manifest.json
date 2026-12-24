@@ -1050,6 +1050,12 @@
             "in": "query",
             "name": "after_id",
             "required": false
+          },
+          {
+            "cli": "api-only",
+            "in": "query",
+            "name": "cursor",
+            "required": false
           }
         ],
         "kind": "fields"

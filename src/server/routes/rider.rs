@@ -19,9 +19,9 @@ use x0x::history::{HistoryQuery, Scope, StoredRecord};
 
 use crate as x0x;
 use crate::server::rider_auth::{
-    scopes_allow_dm_read, scopes_allow_dm_send, scopes_allow_inbox, unix_now_secs, ActorContext,
-    RiderAdapterState, RiderTokenRecord, RotateRiderError, RIDER_HISTORY_MAX_LIMIT,
-    RIDER_MAX_TTL_SECS,
+    scopes_allow_dm_read, scopes_allow_dm_send, scopes_allow_inbox, scopes_allow_tasks,
+    unix_now_secs, ActorContext, RiderAdapterState, RiderTokenRecord, RotateRiderError,
+    RIDER_HISTORY_MAX_LIMIT, RIDER_MAX_TTL_SECS,
 };
 use crate::server::rider_inbox::MAX_ACK_MSG_IDS;
 use crate::server::routes::direct::direct_message_send_config;
@@ -83,10 +83,42 @@ pub(in crate::server) struct RiderAckRequest {
     msg_ids: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub(in crate::server) struct RiderEventsParams {
     #[serde(default)]
-    after_id: Option<u64>,
+    pub(in crate::server) after_id: Option<u64>,
+    #[serde(default)]
+    pub(in crate::server) cursor: Option<String>,
+}
+
+fn parse_canonical_u64(raw: &str) -> Option<u64> {
+    if raw.is_empty()
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
+        return None;
+    }
+    raw.parse().ok()
+}
+
+/// Format an opaque monotonic cursor for `/rider/events` SSE `id:` fields.
+pub(crate) fn format_rider_sse_cursor(high_water: u64, seq: u64) -> String {
+    format!("r1:{high_water}:{seq}")
+}
+
+/// Parse an opaque `/rider/events` SSE cursor (`r1:<high_water>:<seq>`).
+pub(crate) fn parse_rider_sse_cursor(raw: &str) -> Option<(u64, u64)> {
+    let rest = raw.strip_prefix("r1:")?;
+    let (hw, seq) = rest.split_once(':')?;
+    Some((parse_canonical_u64(hw)?, parse_canonical_u64(seq)?))
+}
+
+fn next_rider_sse_cursor(emitted_hw: &mut u64, row_hw: Option<u64>, event_seq: &mut u64) -> String {
+    if let Some(hw) = row_hw {
+        *emitted_hw = (*emitted_hw).max(hw);
+    }
+    *event_seq = event_seq.saturating_add(1);
+    format_rider_sse_cursor(*emitted_hw, *event_seq)
 }
 
 #[derive(Debug, Deserialize)]
@@ -2084,6 +2116,7 @@ pub(in crate::server) async fn rider_inbox(
             "ok": true,
             "sub_agent_id": sub_agent_id,
             "cursor": cursor,
+            "oldest_retained": oldest_retained,
             "resync_required": resync_required,
             "count": items.len(),
             "items": items,
@@ -2213,13 +2246,13 @@ impl Drop for RiderSseSlotGuard {
 }
 
 /// The `direct_send.*` outcomes kept for `sub_agent_id` that are not in
-/// `sent`, oldest first, as SSE frames marked "replay": true. Adds each one
-/// to `sent`.
+/// `sent`, oldest first, as `(event_type, json_data)` marked `"replay": true`.
+/// Adds each one to `sent`.
 fn rider_outcome_replay(
     state: &AppState,
     sub_agent_id: &str,
     sent: &mut HashSet<OutcomeKey>,
-) -> Vec<Event> {
+) -> Vec<(String, String)> {
     let now_ms = now_unix_ms();
     prune_outcome_keys(sent, now_ms);
     let mut frames = Vec::new();
@@ -2231,9 +2264,14 @@ fn rider_outcome_replay(
             continue;
         }
         let data = serde_json::to_string(&ev).unwrap_or_default();
-        frames.push(Event::default().event(ev.event_type).data(data));
+        frames.push((ev.event_type, data));
     }
     frames
+}
+
+enum RiderBroadcastEvent {
+    DirectSend(SseEvent),
+    TaskChanged(SseEvent),
 }
 
 /// `GET /rider/events` — scoped SSE stream for one rider token with bounded
@@ -2250,10 +2288,12 @@ fn rider_outcome_replay(
 /// hold keep `high_water` behind them and are delivered once the store or
 /// resync clears.
 ///
-/// Note on `id:`: because a deferred `Unverified` row keeps its original
-/// history row id when emitted after later rows, SSE `id:` values on
-/// `/rider/events` are **not guaranteed to be monotonic**. Clients must not
-/// treat the last received SSE `id:` as a monotonic cursor.
+/// Note on `id:`: every frame carries an opaque monotonic cursor
+/// (`r1:<high_water>:<seq>`) so deferred late-verified rows and non-inbox
+/// events (`direct_send.*`, `task:changed`, `resync`) never move `id:`
+/// backwards. Resuming across a disconnect still cannot prove completeness
+/// for rows that verified after `high_water` advanced; reconcile via
+/// `GET /rider/inbox`.
 pub(in crate::server) async fn rider_events_sse(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(actor): axum::extract::Extension<ActorContext>,
@@ -2266,6 +2306,18 @@ pub(in crate::server) async fn rider_events_sse(
     if !scopes_allow_inbox(&scopes) {
         return forbidden("rider token is missing scope inbox:read").into_response();
     }
+    let (requested_after, initial_event_seq) = match params.cursor.as_deref() {
+        Some(raw) => {
+            if let Some((hw, seq)) = parse_rider_sse_cursor(raw) {
+                (Some(hw), seq)
+            } else if let Some(hw) = parse_canonical_u64(raw) {
+                (Some(hw), 0)
+            } else {
+                return api_error(StatusCode::BAD_REQUEST, "invalid cursor").into_response();
+            }
+        }
+        None => (params.after_id, 0),
+    };
     let initial_record = match resolve_live_rider_record(&state, token_id, &sub_agent_id).await {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -2307,7 +2359,9 @@ pub(in crate::server) async fn rider_events_sse(
             .and_then(Result::ok)
             .unwrap_or(0)
     };
-    let mut high_water = params.after_id.unwrap_or(initial_cursor);
+    let mut high_water = requested_after.unwrap_or(initial_cursor);
+    let mut emitted_hw = high_water;
+    let mut event_seq: u64 = initial_event_seq;
     let mut token_changes = state.rider_tokens.lock().await.subscribe_changes();
     let mut shutdown_rx = state.shutdown_notify.subscribe();
     let mut wake_rx = state.rider_wake_tx.subscribe();
@@ -2334,8 +2388,13 @@ pub(in crate::server) async fn rider_events_sse(
         // send an outcome this stream already delivered.
         let mut replayed_outcomes: HashSet<OutcomeKey> = HashSet::new();
         if scopes_allow_dm_send(&initial_record.scopes) {
-            for frame in rider_outcome_replay(&state_clone, &sub_agent_id, &mut replayed_outcomes) {
-                yield Ok::<Event, Infallible>(frame);
+            for (event_type, data) in
+                rider_outcome_replay(&state_clone, &sub_agent_id, &mut replayed_outcomes)
+            {
+                let cursor_id = next_rider_sse_cursor(&mut emitted_hw, None, &mut event_seq);
+                yield Ok::<Event, Infallible>(
+                    Event::default().id(cursor_id).event(event_type).data(data),
+                );
             }
         }
         let mut more_pages_pending = false;
@@ -2351,6 +2410,16 @@ pub(in crate::server) async fn rider_events_sse(
         .await
         {
             Ok(scan) => {
+                if requested_after.is_some_and(|req| req > 0)
+                    && scan
+                        .oldest_seen
+                        .is_some_and(|old| old > requested_after.unwrap_or(0).saturating_add(1))
+                {
+                    let cursor_id = next_rider_sse_cursor(&mut emitted_hw, None, &mut event_seq);
+                    yield Ok::<Event, Infallible>(
+                        crate::server::sse::resync_sse_event("inbox").id(cursor_id),
+                    );
+                }
                 let prev_high_water = high_water;
                 held_back = scan.held_back;
                 insert_pending_unverified(&mut pending_unverified, scan.deferred);
@@ -2375,6 +2444,7 @@ pub(in crate::server) async fn rider_events_sse(
                     && high_water > prev_high_water
                     && scan.all_visible_max_id > high_water;
                 for row in scan.rows {
+                    let row_hw = row_id_u64(row.id);
                     let payload = serialize_inbox_row(
                         &state_clone,
                         &row,
@@ -2384,13 +2454,16 @@ pub(in crate::server) async fn rider_events_sse(
                     )
                     .await;
                     let data = serde_json::to_string(&payload).unwrap_or_default();
+                    let cursor_id =
+                        next_rider_sse_cursor(&mut emitted_hw, Some(row_hw), &mut event_seq);
                     yield Ok::<Event, Infallible>(
                         Event::default()
-                            .id(row.id.to_string())
+                            .id(cursor_id)
                             .event("inbox")
                             .data(data),
                     );
                 }
+                emitted_hw = emitted_hw.max(high_water);
             }
             Err(err) => {
                 tracing::warn!(
@@ -2418,7 +2491,7 @@ pub(in crate::server) async fn rider_events_sse(
             let mut scan_history = false;
             let mut recheck_pending = false;
             let mut cert_author_filter: Option<String> = None;
-            let mut pending_bcast_event: Option<crate::server::sse::SseEvent> = None;
+            let mut pending_bcast_event: Option<RiderBroadcastEvent> = None;
             let mut pending_bcast_resync = false;
 
             if more_pages_pending {
@@ -2434,8 +2507,9 @@ pub(in crate::server) async fn rider_events_sse(
                         if changed.is_err() {
                             break;
                         }
-                        if resolve_live_rider_record(&state_clone, token_id, &sub_agent_id).await.is_err() {
-                            break;
+                        match resolve_live_rider_record(&state_clone, token_id, &sub_agent_id).await {
+                            Ok(rec) if scopes_allow_inbox(&rec.scopes) => {}
+                            _ => break,
                         }
                         scan_history = true;
                     }
@@ -2469,18 +2543,21 @@ pub(in crate::server) async fn rider_events_sse(
                     bcast = bcast_rx.recv(), if bcast_open => {
                         match bcast {
                             Ok(ev) => {
-                                if !super::direct_outbox::is_direct_send_event(&ev.event_type) {
+                                if super::direct_outbox::is_direct_send_event(&ev.event_type) {
+                                    let matches_rider = ev
+                                        .data
+                                        .get("sub_agent_id")
+                                        .and_then(|v| v.as_str())
+                                        .is_some_and(|s| s.eq_ignore_ascii_case(&sub_agent_id));
+                                    if !matches_rider {
+                                        continue;
+                                    }
+                                    pending_bcast_event = Some(RiderBroadcastEvent::DirectSend(ev));
+                                } else if ev.event_type == "task:changed" {
+                                    pending_bcast_event = Some(RiderBroadcastEvent::TaskChanged(ev));
+                                } else {
                                     continue;
                                 }
-                                let matches_rider = ev
-                                    .data
-                                    .get("sub_agent_id")
-                                    .and_then(|v| v.as_str())
-                                    .is_some_and(|s| s.eq_ignore_ascii_case(&sub_agent_id));
-                                if !matches_rider {
-                                    continue;
-                                }
-                                pending_bcast_event = Some(ev);
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                                 tracing::warn!(
@@ -2535,28 +2612,103 @@ pub(in crate::server) async fn rider_events_sse(
             let Ok(live_record) = resolve_live_rider_record(&state_clone, token_id, &sub_agent_id).await else {
                 break;
             };
-            if pending_bcast_resync && scopes_allow_dm_send(&live_record.scopes) {
-                yield Ok::<Event, Infallible>(crate::server::sse::resync_sse_event("direct_send"));
-                // Outcomes missed while lagging are replayed from the ledger.
-                // Outcomes this stream already sent are left out, so a lag
-                // does not repeat them.
-                for frame in
-                    rider_outcome_replay(&state_clone, &sub_agent_id, &mut replayed_outcomes)
-                {
-                    yield Ok::<Event, Infallible>(frame);
+            if !scopes_allow_inbox(&live_record.scopes) {
+                break;
+            }
+            if pending_bcast_resync {
+                if scopes_allow_dm_send(&live_record.scopes) {
+                    let cursor_id = next_rider_sse_cursor(&mut emitted_hw, None, &mut event_seq);
+                    yield Ok::<Event, Infallible>(
+                        crate::server::sse::resync_sse_event("direct_send").id(cursor_id),
+                    );
+                    // Outcomes missed while lagging are replayed from the ledger.
+                    // Outcomes this stream already sent are left out, so a lag
+                    // does not repeat them.
+                    for (event_type, data) in
+                        rider_outcome_replay(&state_clone, &sub_agent_id, &mut replayed_outcomes)
+                    {
+                        let cursor_id =
+                            next_rider_sse_cursor(&mut emitted_hw, None, &mut event_seq);
+                        yield Ok::<Event, Infallible>(
+                            Event::default().id(cursor_id).event(event_type).data(data),
+                        );
+                    }
+                }
+                if scopes_allow_tasks(&live_record.scopes, false) && !live_record.groups.is_empty() {
+                    let cursor_id = next_rider_sse_cursor(&mut emitted_hw, None, &mut event_seq);
+                    yield Ok::<Event, Infallible>(
+                        crate::server::sse::resync_sse_event("tasks").id(cursor_id),
+                    );
                 }
             }
-            if let Some(mut ev) = pending_bcast_event {
-                if scopes_allow_dm_send(&live_record.scopes) {
+            match pending_bcast_event {
+                Some(RiderBroadcastEvent::DirectSend(mut ev))
+                    if scopes_allow_dm_send(&live_record.scopes) =>
+                {
                     prune_outcome_keys(&mut replayed_outcomes, now_unix_ms());
                     if outcome_key(&ev).is_none_or(|key| replayed_outcomes.insert(key)) {
                         if let Some(obj) = ev.data.as_object_mut() {
                             obj.insert("replay".to_string(), serde_json::json!(false));
                         }
                         let data = serde_json::to_string(&ev).unwrap_or_default();
-                        yield Ok::<Event, Infallible>(Event::default().event(ev.event_type).data(data));
+                        let cursor_id =
+                            next_rider_sse_cursor(&mut emitted_hw, None, &mut event_seq);
+                        yield Ok::<Event, Infallible>(
+                            Event::default()
+                                .id(cursor_id)
+                                .event(ev.event_type)
+                                .data(data),
+                        );
                     }
                 }
+                Some(RiderBroadcastEvent::TaskChanged(ev)) => {
+                    if ev.data.get("lagged").and_then(|v| v.as_bool()) == Some(true) {
+                        if scopes_allow_tasks(&live_record.scopes, false)
+                            && !live_record.groups.is_empty()
+                        {
+                            let payload = serde_json::json!({
+                                "list_id": serde_json::Value::Null,
+                                "lagged": true,
+                            });
+                            let cursor_id =
+                                next_rider_sse_cursor(&mut emitted_hw, None, &mut event_seq);
+                            yield Ok::<Event, Infallible>(
+                                Event::default()
+                                    .id(cursor_id)
+                                    .event("task:changed")
+                                    .data(payload.to_string()),
+                            );
+                        }
+                    } else if let Some(list_id) = ev.data.get("list_id").and_then(|v| v.as_str()) {
+                        if super::tasks::rider_can_receive_task_changed(
+                            &state_clone,
+                            list_id,
+                            &live_record,
+                        )
+                        .await
+                        {
+                            let origins = ev
+                                .data
+                                .get("origins")
+                                .cloned()
+                                .filter(serde_json::Value::is_array)
+                                .unwrap_or_else(|| serde_json::json!([]));
+                            let payload = serde_json::json!({
+                                "list_id": list_id,
+                                "origins": origins,
+                            });
+                            let cursor_id =
+                                next_rider_sse_cursor(&mut emitted_hw, None, &mut event_seq);
+                            yield Ok::<Event, Infallible>(
+                                Event::default()
+                                    .id(cursor_id)
+                                    .event("task:changed")
+                                    .data(payload.to_string()),
+                            );
+                        }
+                    }
+                }
+                Some(RiderBroadcastEvent::DirectSend(_)) | None => {}
             }
             let mut to_emit = if recheck_pending {
                 reevaluate_pending_unverified(
@@ -2665,6 +2817,7 @@ pub(in crate::server) async fn rider_events_sse(
                     _ => HashSet::new(),
                 };
                 for row in to_emit {
+                    let row_hw = row_id_u64(row.id);
                     let payload = serialize_inbox_row(
                         &state_clone,
                         &row,
@@ -2673,8 +2826,13 @@ pub(in crate::server) async fn rider_events_sse(
                         &acked,
                     ).await;
                     let data = serde_json::to_string(&payload).unwrap_or_default();
-                    yield Ok::<Event, Infallible>(Event::default().id(row.id.to_string()).event("inbox").data(data));
+                    let cursor_id =
+                        next_rider_sse_cursor(&mut emitted_hw, Some(row_hw), &mut event_seq);
+                    yield Ok::<Event, Infallible>(
+                        Event::default().id(cursor_id).event("inbox").data(data),
+                    );
                 }
+                emitted_hw = emitted_hw.max(high_water);
             }
         }
     };
@@ -5759,6 +5917,8 @@ mod tests {
         assert_eq!(items.len(), 3, "{body}");
         assert_eq!(items[0]["id"].as_i64(), Some(old_dm_row));
         assert_eq!(items[0]["acked"].as_bool(), Some(false));
+        crate::cli::commands::mcp_events::assert_row_conforms(&items[0], "x0x.owner_dm");
+        crate::cli::commands::mcp_events::assert_row_conforms(&items[1], "x0x.group_message");
         let bodies: Vec<String> = items
             .iter()
             .map(|it| {
@@ -6207,5 +6367,568 @@ mod tests {
             item_with_local_label["sender_owner_provenance"]["owner_user_id"],
             foreign_owner_hex
         );
+    }
+
+    #[tokio::test]
+    async fn rider_events_sse_streams_scope_gated_task_changed_with_monotonic_cursor_and_live_revocation(
+    ) {
+        use futures::StreamExt as _;
+
+        let owner_kp = x0x::identity::UserKeypair::generate().unwrap();
+        let (state, _dir) = owner_certified_test_state(&owner_kp).await.unwrap();
+        let local_agent = state.agent.agent_id();
+
+        let granted_group = "g1".to_string();
+        let ungranted_group = "g2".to_string();
+        {
+            let mut groups = state.named_groups.write().await;
+            groups.insert(
+                granted_group.clone(),
+                x0x::groups::GroupInfo::new(
+                    "g1".to_string(),
+                    "granted".to_string(),
+                    local_agent,
+                    granted_group.clone(),
+                ),
+            );
+            groups.insert(
+                ungranted_group.clone(),
+                x0x::groups::GroupInfo::new(
+                    "g2".to_string(),
+                    "ungranted".to_string(),
+                    local_agent,
+                    ungranted_group.clone(),
+                ),
+            );
+        }
+
+        // Stream still requires `inbox:read` even when `tasks:read` is held.
+        let sub_no_inbox = "aa".repeat(32);
+        let no_inbox_rec = issue_rider_token_for_test(&state, &sub_no_inbox, &["tasks:read"]).await;
+        let denied = rider_events_sse(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(rider_actor_from_record(&no_inbox_rec)),
+            Query(RiderEventsParams::default()),
+        )
+        .await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+        // Malformed `?cursor=...` is rejected with 400.
+        let sub_hex = "bb".repeat(32);
+        let now = unix_now_secs();
+        let (_tok, record) = state
+            .rider_tokens
+            .lock()
+            .await
+            .issue(
+                sub_hex.clone(),
+                vec![granted_group.clone()],
+                Some("task-rider".to_string()),
+                3_600,
+                "00".repeat(32),
+                None,
+                None,
+                now,
+                vec!["inbox:read".to_string(), "tasks:read".to_string()],
+            )
+            .await
+            .expect("issue task rider");
+        let bad_cursor = rider_events_sse(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(rider_actor_from_record(&record)),
+            Query(RiderEventsParams {
+                after_id: None,
+                cursor: Some("not-a-cursor".to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(bad_cursor.status(), StatusCode::BAD_REQUEST);
+
+        let resp = rider_events_sse(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(rider_actor_from_record(&record)),
+            Query(RiderEventsParams::default()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut stream = resp.into_body().into_data_stream();
+
+        let mut parser = crate::cli::commands::harness::SseFrameParser::default();
+        let next_frame = async |stream: &mut axum::body::BodyDataStream,
+                                parser: &mut crate::cli::commands::harness::SseFrameParser,
+                                wait: Duration| {
+            let deadline = tokio::time::Instant::now() + wait;
+            loop {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let chunk = tokio::time::timeout(rem, stream.next()).await.ok()??.ok()?;
+                let frames = parser.push_chunk(&chunk).ok()?;
+                if let Some(frame) = frames.into_iter().next() {
+                    return Some(frame);
+                }
+            }
+        };
+
+        // Wait briefly for the stream task to subscribe to `broadcast_tx`.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // 1. Personal list, malformed id, and ungranted group must NEVER be emitted.
+        for forbidden_list in [
+            "personal-board",
+            "x0x.group..symphony.board",
+            "x0x.group.g2.symphony.board",
+        ] {
+            let _ = state.broadcast_tx.send(SseEvent {
+                event_type: "task:changed".to_string(),
+                data: serde_json::json!({
+                    "list_id": forbidden_list,
+                    "origins": ["local"],
+                    "extra_secret": "must-not-leak",
+                }),
+            });
+        }
+        assert!(
+            next_frame(&mut stream, &mut parser, Duration::from_millis(120))
+                .await
+                .is_none(),
+            "personal, malformed, and ungranted task lists must never be emitted"
+        );
+
+        // 2. Granted group list IS emitted as metadata only `{list_id, origins}` with monotonic cursor.
+        let _ = state.broadcast_tx.send(SseEvent {
+            event_type: "task:changed".to_string(),
+            data: serde_json::json!({
+                "list_id": "x0x.group.g1.symphony.board",
+                "origins": ["remote"],
+                "extra_secret": "stripped",
+            }),
+        });
+        let f1 = next_frame(&mut stream, &mut parser, Duration::from_secs(2))
+            .await
+            .expect("granted task:changed frame");
+        assert_eq!(f1.event, "task:changed");
+        let c1 =
+            parse_rider_sse_cursor(f1.id.as_deref().expect("cursor id")).expect("opaque r1 cursor");
+        let d1: serde_json::Value = serde_json::from_str(&f1.data).unwrap();
+        assert_eq!(
+            d1,
+            serde_json::json!({
+                "list_id": "x0x.group.g1.symphony.board",
+                "origins": ["remote"],
+            })
+        );
+
+        // 3. CRDT lagged event IS emitted and advances monotonic cursor.
+        let _ = state.broadcast_tx.send(SseEvent {
+            event_type: "task:changed".to_string(),
+            data: serde_json::json!({ "list_id": null, "lagged": true }),
+        });
+        let f2 = next_frame(&mut stream, &mut parser, Duration::from_secs(2))
+            .await
+            .expect("lagged task:changed frame");
+        assert_eq!(f2.event, "task:changed");
+        let c2 = parse_rider_sse_cursor(f2.id.as_deref().expect("cursor id")).unwrap();
+        assert!(
+            c2 > c1,
+            "cursor must be strictly monotonic: {c1:?} -> {c2:?}"
+        );
+        let d2: serde_json::Value = serde_json::from_str(&f2.data).unwrap();
+        assert_eq!(d2, serde_json::json!({ "list_id": null, "lagged": true }));
+
+        // 4. Revoke group `g1` mid-stream -> stops delivery immediately.
+        state
+            .rider_tokens
+            .lock()
+            .await
+            .mutate_record_for_test(record.token_id, |rec| rec.groups.clear());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = state.broadcast_tx.send(SseEvent {
+            event_type: "task:changed".to_string(),
+            data: serde_json::json!({
+                "list_id": "x0x.group.g1.symphony.board",
+                "origins": ["local"],
+            }),
+        });
+        assert!(
+            next_frame(&mut stream, &mut parser, Duration::from_millis(120))
+                .await
+                .is_none(),
+            "revoking group mid-stream must stop task:changed delivery"
+        );
+
+        // 5. Restore group `g1`, then revoke `tasks:read` scope mid-stream -> stops delivery.
+        state
+            .rider_tokens
+            .lock()
+            .await
+            .mutate_record_for_test(record.token_id, |rec| {
+                rec.groups = vec![granted_group.clone()];
+                rec.scopes = vec!["inbox:read".to_string()];
+            });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = state.broadcast_tx.send(SseEvent {
+            event_type: "task:changed".to_string(),
+            data: serde_json::json!({
+                "list_id": "x0x.group.g1.symphony.board",
+                "origins": ["local"],
+            }),
+        });
+        let _ = state.broadcast_tx.send(SseEvent {
+            event_type: "task:changed".to_string(),
+            data: serde_json::json!({ "list_id": null, "lagged": true }),
+        });
+        assert!(
+            next_frame(&mut stream, &mut parser, Duration::from_millis(120))
+                .await
+                .is_none(),
+            "revoking tasks:read scope mid-stream must stop task:changed and lag delivery"
+        );
+
+        // 6. `tasks:write` also authorizes `task:changed`.
+        state
+            .rider_tokens
+            .lock()
+            .await
+            .mutate_record_for_test(record.token_id, |rec| {
+                rec.scopes = vec!["inbox:read".to_string(), "tasks:write".to_string()];
+            });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = state.broadcast_tx.send(SseEvent {
+            event_type: "task:changed".to_string(),
+            data: serde_json::json!({
+                "list_id": "x0x.group.g1.symphony.board",
+                "origins": ["local"],
+            }),
+        });
+        let f3 = next_frame(&mut stream, &mut parser, Duration::from_secs(2))
+            .await
+            .expect("tasks:write must authorize task:changed");
+        let c3 = parse_rider_sse_cursor(f3.id.as_deref().expect("cursor id")).unwrap();
+        assert!(
+            c3 > c2,
+            "cursor must stay strictly monotonic: {c2:?} -> {c3:?}"
+        );
+    }
+
+    #[test]
+    fn parse_rider_sse_cursor_requires_canonical_decimal_parts() {
+        assert_eq!(parse_rider_sse_cursor("r1:0:0"), Some((0, 0)));
+        assert_eq!(parse_rider_sse_cursor("r1:10:5"), Some((10, 5)));
+        assert_eq!(parse_canonical_u64("0"), Some(0));
+        assert_eq!(parse_canonical_u64("42"), Some(42));
+        for bad_cursor in [
+            "",
+            "r1:",
+            "r1:10",
+            "r1:10:",
+            "r1::5",
+            "r1:+10:5",
+            "r1:10:+5",
+            "r1:-1:5",
+            "r1:00:0",
+            "r1:01:5",
+            "r1:10:05",
+            "r1:10:5:1",
+            "r1:99999999999999999999999:1",
+            "v1:10:5",
+            "10",
+        ] {
+            assert_eq!(
+                parse_rider_sse_cursor(bad_cursor),
+                None,
+                "must reject {bad_cursor:?}"
+            );
+        }
+        for bad_num in ["", "+0", "+10", "-1", "00", "01", " 1", "1 ", "10a"] {
+            assert_eq!(
+                parse_canonical_u64(bad_num),
+                None,
+                "must reject {bad_num:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rider_events_cursor_resume_resync_and_inbox_oldest_retained() {
+        use axum::body::to_bytes;
+        use futures::StreamExt as _;
+
+        let owner_kp = x0x::identity::UserKeypair::generate().unwrap();
+        let (state, _dir) = owner_certified_test_state(&owner_kp).await.unwrap();
+        let local_agent = state.agent.agent_id();
+        let granted_group = "g-cursor".to_string();
+        let other_group = "g-other".to_string();
+        {
+            let mut groups = state.named_groups.write().await;
+            groups.insert(
+                granted_group.clone(),
+                x0x::groups::GroupInfo::new(
+                    "g-cursor".to_string(),
+                    "granted".to_string(),
+                    local_agent,
+                    granted_group.clone(),
+                ),
+            );
+        }
+
+        let sub_hex = "cc".repeat(32);
+        let now = unix_now_secs();
+        let (_tok, record) = state
+            .rider_tokens
+            .lock()
+            .await
+            .issue(
+                sub_hex.clone(),
+                vec![granted_group.clone()],
+                Some("cursor-rider".to_string()),
+                3_600,
+                "00".repeat(32),
+                None,
+                None,
+                now,
+                vec!["inbox:read".to_string(), "tasks:read".to_string()],
+            )
+            .await
+            .expect("issue cursor rider");
+        let actor = rider_actor_from_record(&record);
+
+        let read_inbox = || {
+            let state = Arc::clone(&state);
+            let actor = actor.clone();
+            async move {
+                let resp = rider_inbox(
+                    State(state),
+                    axum::extract::Extension(actor),
+                    Query(RiderInboxParams {
+                        after_id: None,
+                        limit: None,
+                        scope: None,
+                        include_acked: None,
+                    }),
+                )
+                .await;
+                assert_eq!(resp.status(), StatusCode::OK);
+                let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+            }
+        };
+
+        // Empty inbox reports `oldest_retained: null`.
+        let empty = read_inbox().await;
+        assert_eq!(empty["oldest_retained"], serde_json::Value::Null);
+        assert_eq!(empty["count"], 0);
+
+        // Non-canonical `?cursor=` values (`+`, leading zeros) are rejected with 400.
+        for bad in ["+1", "01", "00", "r1:+1:0", "r1:1:+0", "r1:01:0", "r1:1:00"] {
+            let resp = rider_events_sse(
+                State(Arc::clone(&state)),
+                axum::extract::Extension(actor.clone()),
+                Query(RiderEventsParams {
+                    after_id: None,
+                    cursor: Some(bad.to_string()),
+                }),
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "must reject non-canonical cursor {bad:?}"
+            );
+        }
+
+        let insert_group_row = |group: &str, body: &str| {
+            let state = Arc::clone(&state);
+            let group = group.to_string();
+            let body = body.as_bytes().to_vec();
+            let author = hex::encode(local_agent.as_bytes());
+            let seen_at_ms = i64::try_from(now.saturating_add(1) * 1_000).unwrap();
+            async move {
+                let msg_id = x0x::history::HistoryRecord::compute_msg_id(None, &body);
+                let rec = x0x::history::HistoryRecord {
+                    msg_id,
+                    scope: Scope::Group(group),
+                    author_agent: Some(author),
+                    author_machine: None,
+                    author_pubkey: None,
+                    sent_at_ms: seen_at_ms,
+                    seen_at_ms,
+                    direction: x0x::history::Direction::Inbound,
+                    content_type: "text/plain".to_string(),
+                    payload: body,
+                    signed_artifact: None,
+                    signature: None,
+                    sig_context: None,
+                    provenance: x0x::history::Provenance::VerifiedEnvelope,
+                    replace_key: None,
+                    thread_root: None,
+                    thread_parent: None,
+                    ingress_sender_agent: None,
+                    logical_request_id: None,
+                };
+                state
+                    .agent
+                    .history()
+                    .expect("history enabled")
+                    .record_committed(rec)
+                    .await
+                    .expect("commit group row")
+            }
+        };
+
+        // Advance row IDs with rows in an ungranted group so `oldest_retained` > 2.
+        for i in 0..3 {
+            insert_group_row(&other_group, &format!("other-{i}")).await;
+        }
+        insert_group_row(&granted_group, "msg-a").await;
+        insert_group_row(&granted_group, "msg-b").await;
+        insert_group_row(&granted_group, "msg-c").await;
+
+        let populated = read_inbox().await;
+        let items = populated["items"].as_array().expect("items array");
+        assert_eq!(items.len(), 3);
+        let id_a = items[0]["id"].as_u64().unwrap();
+        let id_b = items[1]["id"].as_u64().unwrap();
+        let id_c = items[2]["id"].as_u64().unwrap();
+        assert!(id_a > 2, "expected oldest visible row > 2, got {id_a}");
+        assert_eq!(populated["oldest_retained"].as_u64(), Some(id_a));
+
+        let next_frames = async |stream: &mut axum::body::BodyDataStream,
+                                 parser: &mut crate::cli::commands::harness::SseFrameParser,
+                                 want: usize| {
+            let mut out = Vec::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while out.len() < want {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let chunk = tokio::time::timeout(rem, stream.next())
+                    .await
+                    .expect("timed out waiting for SSE frame")
+                    .expect("stream ended early")
+                    .expect("stream chunk ok");
+                out.extend(parser.push_chunk(&chunk).expect("parse SSE chunk"));
+            }
+            out
+        };
+
+        // 1. Gap resync for `inbox`: resuming with `hw = 1` when `oldest_retained = id_a > 2`
+        // emits `resync` (`stream: "inbox"`) with strictly greater cursor, then rows a..=c.
+        {
+            let resp = rider_events_sse(
+                State(Arc::clone(&state)),
+                axum::extract::Extension(actor.clone()),
+                Query(RiderEventsParams {
+                    after_id: None,
+                    cursor: Some("r1:1:7".to_string()),
+                }),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let mut stream = resp.into_body().into_data_stream();
+            let mut parser = crate::cli::commands::harness::SseFrameParser::default();
+            let frames = next_frames(&mut stream, &mut parser, 4).await;
+            assert_eq!(frames[0].event, "resync");
+            let resync_data: serde_json::Value = serde_json::from_str(&frames[0].data).unwrap();
+            assert_eq!(
+                resync_data,
+                serde_json::json!({ "type": "resync", "stream": "inbox" })
+            );
+            let c0 = parse_rider_sse_cursor(frames[0].id.as_deref().unwrap()).unwrap();
+            assert_eq!(c0, (1, 8));
+            assert!(c0 > (1, 7));
+
+            let mut prev = c0;
+            for (frame, expected_id) in frames[1..4].iter().zip([id_a, id_b, id_c]) {
+                assert_eq!(frame.event, "inbox");
+                let row: serde_json::Value = serde_json::from_str(&frame.data).unwrap();
+                assert_eq!(row["id"].as_u64(), Some(expected_id));
+                let cur = parse_rider_sse_cursor(frame.id.as_deref().unwrap()).unwrap();
+                assert!(cur > prev, "cursor must advance: {prev:?} -> {cur:?}");
+                prev = cur;
+            }
+        }
+
+        // 2. Valid `?cursor=r1:<hw>:<seq>` resume seeds `event_seq` from `seq`, so a non-inbox
+        // event at the same `hw` moves strictly forward (`r1:<id_c>:26 > r1:<id_c>:25`).
+        {
+            let resp = rider_events_sse(
+                State(Arc::clone(&state)),
+                axum::extract::Extension(actor.clone()),
+                Query(RiderEventsParams {
+                    after_id: None,
+                    cursor: Some(format!("r1:{id_c}:25")),
+                }),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let mut stream = resp.into_body().into_data_stream();
+            let mut parser = crate::cli::commands::harness::SseFrameParser::default();
+            let _ = state.broadcast_tx.send(SseEvent {
+                event_type: "task:changed".to_string(),
+                data: serde_json::json!({
+                    "list_id": format!("x0x.group.{granted_group}.symphony.board"),
+                    "origins": ["local"],
+                }),
+            });
+            let frames = next_frames(&mut stream, &mut parser, 1).await;
+            assert_eq!(frames[0].event, "task:changed");
+            let c = parse_rider_sse_cursor(frames[0].id.as_deref().unwrap()).unwrap();
+            assert_eq!(c, (id_c, 26));
+            assert!(c > (id_c, 25));
+        }
+
+        // 3. Valid numeric `?cursor=<id_b>` skips rows `<= id_b`, seeds `seq = 0`, and emits row `id_c`.
+        {
+            let resp = rider_events_sse(
+                State(Arc::clone(&state)),
+                axum::extract::Extension(actor.clone()),
+                Query(RiderEventsParams {
+                    after_id: None,
+                    cursor: Some(id_b.to_string()),
+                }),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let mut stream = resp.into_body().into_data_stream();
+            let mut parser = crate::cli::commands::harness::SseFrameParser::default();
+            let frames = next_frames(&mut stream, &mut parser, 1).await;
+            assert_eq!(frames[0].event, "inbox");
+            let row: serde_json::Value = serde_json::from_str(&frames[0].data).unwrap();
+            assert_eq!(row["id"].as_u64(), Some(id_c));
+            assert_eq!(
+                parse_rider_sse_cursor(frames[0].id.as_deref().unwrap()),
+                Some((id_c, 1))
+            );
+        }
+
+        // 4. Broadcast lag emits `resync` with `stream: "tasks"` and a strictly monotonic cursor.
+        {
+            let resp = rider_events_sse(
+                State(Arc::clone(&state)),
+                axum::extract::Extension(actor.clone()),
+                Query(RiderEventsParams {
+                    after_id: None,
+                    cursor: Some(format!("r1:{id_c}:10")),
+                }),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            // Overflow `bcast_rx` (already subscribed inside `rider_events_sse`) before polling.
+            for idx in 0..(crate::server::push_bridges::EVENT_CHANNEL_CAPACITY + 16) {
+                let _ = state.broadcast_tx.send(SseEvent {
+                    event_type: "status".to_string(),
+                    data: serde_json::json!({ "n": idx }),
+                });
+            }
+            let mut stream = resp.into_body().into_data_stream();
+            let mut parser = crate::cli::commands::harness::SseFrameParser::default();
+            let frames = next_frames(&mut stream, &mut parser, 1).await;
+            assert_eq!(frames[0].event, "resync");
+            let data: serde_json::Value = serde_json::from_str(&frames[0].data).unwrap();
+            assert_eq!(
+                data,
+                serde_json::json!({ "type": "resync", "stream": "tasks" })
+            );
+            let c = parse_rider_sse_cursor(frames[0].id.as_deref().unwrap()).unwrap();
+            assert_eq!(c, (id_c, 11));
+            assert!(c > (id_c, 10));
+        }
     }
 }

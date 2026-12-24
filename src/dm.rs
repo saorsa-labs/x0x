@@ -1738,8 +1738,7 @@ pub(crate) const RECIPIENT_UNDISCOVERED: &str = "recipient_undiscovered";
 pub(crate) const PINNED_STANDIN_ADMITTED: &str =
     "in-process stand-in: admitted; no network to write to";
 
-/// Content type for #2469 owner-to-rider direct messages.
-pub const OWNER_RIDER_DM_CONTENT_TYPE: &str = "application/x0x-owner-rider-dm+json";
+pub use x0x_api::harness::OWNER_RIDER_DM_CONTENT_TYPE;
 /// Fixed wire prefix for #2469 owner-to-rider direct message envelopes.
 pub const OWNER_RIDER_DM_PREFIX: &[u8] = b"x0x-owner-rider-dm-v1\0";
 /// Wire version for #2469 owner-to-rider direct message envelopes.
