@@ -884,6 +884,7 @@ const SERVER_SOURCES: &[&str] = &[
     "src/server/routes/profile.rs",
     "src/server/routes/public_group_bootstrap_outbox.rs",
     "src/server/routes/rider.rs",
+    "src/server/routes/rider_info.rs",
     "src/server/routes/sidecar_quarantine.rs",
     "src/server/routes/status.rs",
     "src/server/routes/stores.rs",
@@ -1247,6 +1248,7 @@ const API_ONLY_FIELDS: &[(&str, &str, &str)] = &[
     ("GET", "/rider/inbox", "after_id"),
     ("GET", "/rider/inbox", "scope"),
     ("GET", "/rider/inbox", "include_acked"),
+    ("GET", "/rider/events", "cursor"),
 ];
 
 fn server_sources() -> Vec<(String, String)> {

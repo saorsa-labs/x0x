@@ -999,7 +999,7 @@ async fn sse_high_water_advances_past_unverified_rows() {
     let resp = rider_events_sse(
         State(Arc::clone(&local.state)),
         axum::extract::Extension(rider.actor.clone()),
-        Query(RiderEventsParams { after_id: None }),
+        Query(RiderEventsParams::default()),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1067,6 +1067,30 @@ async fn sse_high_water_advances_past_unverified_rows() {
         "previously-unverified row should precede later row: {combined}"
     );
 
+    // Every emitted SSE `id:` must be an opaque monotonic `r1:<hw>:<seq>` cursor
+    // even though `arrived-before-cert` carries a lower history row id than `while-unverified`.
+    let mut sse_parser = crate::cli::commands::harness::SseFrameParser::default();
+    let mut all_frames = Vec::new();
+    for raw in [&*first_text, &*text_unblocked, &combined] {
+        all_frames.extend(sse_parser.push_chunk(raw.as_bytes()).unwrap());
+    }
+    let cursors: Vec<(u64, u64)> = all_frames
+        .iter()
+        .map(|f| {
+            crate::server::routes::rider::parse_rider_sse_cursor(
+                f.id.as_deref().expect("opaque SSE cursor id"),
+            )
+            .expect("valid r1 cursor")
+        })
+        .collect();
+    assert!(cursors.len() >= 4, "expected >=4 SSE frames: {cursors:?}");
+    for pair in cursors.windows(2) {
+        assert!(
+            pair[1] > pair[0],
+            "SSE cursors must be strictly monotonic even across late-verified row: {cursors:?}"
+        );
+    }
+
     // `GET /rider/inbox` (cursor-based) still surfaces all four rows!
     assert_eq!(
         bodies(&local.inbox(&rider).await),
@@ -1093,7 +1117,7 @@ async fn sse_delivers_unverified_row_on_open_stream_when_verified_cert_lands() {
     let resp = rider_events_sse(
         State(Arc::clone(&local.state)),
         axum::extract::Extension(rider.actor.clone()),
-        Query(RiderEventsParams { after_id: None }),
+        Query(RiderEventsParams::default()),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1163,7 +1187,7 @@ async fn sse_high_water_holds_back_during_resync_hold() {
     let resp = rider_events_sse(
         State(Arc::clone(&local.state)),
         axum::extract::Extension(rider.actor.clone()),
-        Query(RiderEventsParams { after_id: None }),
+        Query(RiderEventsParams::default()),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1681,7 +1705,7 @@ async fn idle_rider_sse_ignores_unrelated_verified_certificates() {
     let resp = rider_events_sse(
         State(Arc::clone(&local.state)),
         axum::extract::Extension(rider.actor.clone()),
-        Query(RiderEventsParams { after_id: None }),
+        Query(RiderEventsParams::default()),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -2152,7 +2176,7 @@ async fn rider_events_sse_delivers_only_owning_rider_direct_send_events_when_dm_
     let resp_a = rider_events_sse(
         State(Arc::clone(&local.state)),
         axum::extract::Extension(rider_a.actor.clone()),
-        Query(RiderEventsParams { after_id: None }),
+        Query(RiderEventsParams::default()),
     )
     .await;
     assert_eq!(resp_a.status(), StatusCode::OK);
@@ -2161,7 +2185,7 @@ async fn rider_events_sse_delivers_only_owning_rider_direct_send_events_when_dm_
     let resp_c = rider_events_sse(
         State(Arc::clone(&local.state)),
         axum::extract::Extension(rider_c.actor.clone()),
-        Query(RiderEventsParams { after_id: None }),
+        Query(RiderEventsParams::default()),
     )
     .await;
     assert_eq!(resp_c.status(), StatusCode::OK);
@@ -2434,7 +2458,7 @@ async fn rider_events_sse_streams_commits_and_auto_replies_immediately_without_p
     let resp = rider_events_sse(
         State(Arc::clone(&local.state)),
         axum::extract::Extension(rider.actor.clone()),
-        Query(RiderEventsParams { after_id: None }),
+        Query(RiderEventsParams::default()),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -2820,7 +2844,7 @@ async fn rider_events_sse_keeps_retrying_repeated_scan_failures_until_recovery_t
     let resp = rider_events_sse(
         State(Arc::clone(&local.state)),
         axum::extract::Extension(rider.actor.clone()),
-        Query(RiderEventsParams { after_id: None }),
+        Query(RiderEventsParams::default()),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);

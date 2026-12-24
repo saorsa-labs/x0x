@@ -28,6 +28,36 @@ pub const DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY: usize = 100;
 /// Maximum configurable hourly or daily wake cap accepted by CLI and REST.
 pub const MAX_WAKE_BUDGET_CEILING: usize = 10_000;
 
+/// Content type for #2469 owner-to-rider direct messages.
+pub const OWNER_RIDER_DM_CONTENT_TYPE: &str = "application/x0x-owner-rider-dm+json";
+
+/// Upper bound on granted named-group ids per rider token.
+pub const RIDER_MAX_GROUPS: usize = 32;
+/// Group-scoped file read.
+pub const FILES_READ_SCOPE: &str = "files:read";
+/// Group-scoped file write.
+pub const FILES_WRITE_SCOPE: &str = "files:write";
+/// Scoped rider contact list read.
+pub const SCOPE_CONTACTS_READ: &str = "contacts:read";
+/// Scoped rider contact block (lower-only, never raises trust).
+pub const SCOPE_CONTACTS_BLOCK: &str = "contacts:block";
+/// Complete allowlist of rider-token scopes the owner may mint.
+pub const RIDER_SCOPES: &[&str] = &[
+    "gui:show",
+    "scratch:read",
+    "scratch:read_write",
+    "inbox:read",
+    "dm:read",
+    "dm:send",
+    "tasks:read",
+    "tasks:write",
+    FILES_READ_SCOPE,
+    FILES_WRITE_SCOPE,
+    "infer:use",
+    SCOPE_CONTACTS_READ,
+    SCOPE_CONTACTS_BLOCK,
+];
+
 /// Maximum rows returned per `GET /rider/inbox` (and rider `GET /history`) request.
 pub const RIDER_INBOX_MAX_LIMIT: usize = 100;
 /// Default rows requested by CLI/MCP/SDK rider inbox reads when `--limit` is omitted.

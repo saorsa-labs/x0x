@@ -4,18 +4,17 @@
 //! keypair — it never reads the owner's `api-token` and transparently rotates
 //! expiring rider tokens via `POST /rider/refresh`.
 //!
-//! Handshake (`initialize`, `ping`, `tools/list`, `resources/list`) is answered
-//! immediately without requiring enrollment or a running daemon. Once the
-//! client sends `notifications/initialized` and a rider client can open, a
-//! background task streams `GET /rider/events` and pushes server-initiated
-//! `notifications/resources/updated` and `notifications/message` events.
+//! Handshake (`initialize`, `ping`, `tools/list`, `resources/list`,
+//! `server/discover`) is answered immediately without requiring enrollment or
+//! a running daemon.
 //!
-//! Protocol note: `x0x://inbox/<label>` starts subscribed by default after
-//! `notifications/initialized`, so `notifications/resources/updated` is emitted
-//! without requiring a prior `resources/subscribe` request. Most stdio MCP
-//! hosts do not send `resources/subscribe`, and pushing resource updates out of
-//! the box lets them react without polling; clients that do not want these
-//! notifications can silence them via `resources/unsubscribe`.
+//! Serves protocol revisions `2024-11-05`, `2025-11-25` and `2026-07-28` (see
+//! `mcp_protocol`). Legacy sessions (`2024-11-05`, `2025-11-25`) open a
+//! background `GET /rider/events` stream after `notifications/initialized` and
+//! push `notifications/resources/updated` (`x0x://inbox/<label>`, subscribed
+//! by default unless silenced with `resources/unsubscribe`) and
+//! `notifications/message`. `2026-07-28` clients use the MCP Events extension
+//! (`io.modelcontextprotocol/events`, see `mcp_events`).
 
 use std::collections::{HashSet, VecDeque};
 use std::time::Duration;
@@ -29,8 +28,11 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufRea
 use crate::cli::commands::harness::{
     is_inbound_unacked_inbox_item, send_as, RiderClient, SseFrameParser,
 };
+use crate::cli::commands::mcp_events::{
+    self, DirectSendFrame, EventStreams, SeenKeySet, TaskChangedFrame,
+};
+use crate::cli::commands::mcp_protocol::{self, ProtocolVersion};
 
-const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const SSE_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
 const SSE_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(5);
 const SSE_SLOT_LIMIT_BACKOFF_MULTIPLIER: u32 = 6;
@@ -58,17 +60,21 @@ enum McpTool {
     Inbox,
     Ack,
     Veto,
+    Status,
+    GroupList,
 }
 
 impl McpTool {
     #[cfg(test)]
-    const ALL: [McpTool; 6] = [
+    const ALL: [McpTool; 8] = [
         McpTool::Who,
         McpTool::Send,
         McpTool::DmSend,
         McpTool::Inbox,
         McpTool::Ack,
         McpTool::Veto,
+        McpTool::Status,
+        McpTool::GroupList,
     ];
 
     #[cfg(test)]
@@ -80,6 +86,8 @@ impl McpTool {
             McpTool::Inbox => "x0x_inbox",
             McpTool::Ack => "x0x_ack",
             McpTool::Veto => "x0x_veto",
+            McpTool::Status => "x0x_status",
+            McpTool::GroupList => "x0x_group_list",
         }
     }
 
@@ -91,6 +99,8 @@ impl McpTool {
             "x0x_inbox" => Some(McpTool::Inbox),
             "x0x_ack" => Some(McpTool::Ack),
             "x0x_veto" => Some(McpTool::Veto),
+            "x0x_status" => Some(McpTool::Status),
+            "x0x_group_list" => Some(McpTool::GroupList),
             _ => None,
         }
     }
@@ -262,21 +272,21 @@ fn classify_request(req: &Value, session: &mut McpSessionState) -> RpcAction {
     };
 
     match method {
-        "initialize" => RpcAction::Respond(Some(ok_response(
+        "initialize" => {
+            let version = ProtocolVersion::negotiate(req);
+            RpcAction::Respond(Some(ok_response(
+                id,
+                json!({
+                    "protocolVersion": version.as_str(),
+                    "capabilities": mcp_protocol::capabilities(version),
+                    "serverInfo": mcp_protocol::server_info(),
+                    "instructions": SERVER_INSTRUCTIONS,
+                }),
+            )))
+        }
+        "server/discover" => RpcAction::Respond(Some(ok_response(
             id,
-            json!({
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {
-                    "tools": {},
-                    "resources": { "subscribe": true },
-                    "logging": {},
-                },
-                "serverInfo": {
-                    "name": "x0x-mcp",
-                    "version": crate::VERSION,
-                },
-                "instructions": SERVER_INSTRUCTIONS,
-            }),
+            mcp_protocol::discover_result(SERVER_INSTRUCTIONS),
         ))),
         "ping" => RpcAction::Respond(Some(ok_response(id, json!({})))),
         "tools/list" => RpcAction::Respond(Some(ok_response(
@@ -400,10 +410,11 @@ pub async fn handle_rpc(rc: &mut RiderClient, req: &Value) -> Option<Value> {
             &uri,
             fetch_inbox_decoded(rc, INBOX_DEFAULT_LIMIT, true).await,
         )),
-        RpcAction::InvokeTool { id, name, args } => Some(tool_call_response(
-            id,
-            dispatch_tool(rc, &name, &args).await,
-        )),
+        RpcAction::InvokeTool { id, name, args } => {
+            let mut outcome = dispatch_tool(rc, &name, &args).await;
+            add_push_status(&name, &mut outcome, false, 0);
+            Some(tool_call_response(id, outcome))
+        }
     }
 }
 
@@ -428,6 +439,49 @@ fn clamp_inbox_limit(args: &Value) -> u64 {
         .as_u64()
         .unwrap_or(INBOX_DEFAULT_LIMIT)
         .clamp(1, INBOX_MAX_LIMIT)
+}
+
+fn is_daemon_unreachable(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|e| e.is_connect() || e.is_timeout() || e.is_request())
+    })
+}
+
+fn is_opener_daemon_down(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}");
+    !msg.contains("is not enrolled") && (msg.contains("is not running") || msg.contains("api.port"))
+}
+
+fn explain_scope_error(rc: &RiderClient, scope: &str, err: anyhow::Error) -> anyhow::Error {
+    // An x0xd without the route answers 403 to a token that has the scope.
+    if rc.state.scopes.iter().any(|s| s == scope) || !err.to_string().contains("403 Forbidden") {
+        return err;
+    }
+    let label = rc.label();
+    anyhow::anyhow!(
+        "rider token for {label:?} is missing scope `{scope}`; ask the owner: x0x harness renew {label} --add-scope {scope}"
+    )
+}
+
+/// Add this process's push state to a successful `x0x_status` result: whether
+/// the background inbox stream runs, and how many `events/stream` requests are open.
+fn add_push_status(name: &str, outcome: &mut Result<Value>, started: bool, event_streams: usize) {
+    if McpTool::parse(name) != Some(McpTool::Status) {
+        return;
+    }
+    if let Ok(Value::Object(status)) = outcome {
+        if status.get("daemon_up") == Some(&Value::Bool(true)) {
+            status.insert(
+                "push".to_string(),
+                json!({
+                    "stream": if started { "started" } else { "not_started" },
+                    "event_streams": event_streams,
+                }),
+            );
+        }
+    }
 }
 
 async fn dispatch_tool(rc: &mut RiderClient, name: &str, args: &Value) -> Result<Value> {
@@ -533,6 +587,23 @@ async fn dispatch_tool(rc: &mut RiderClient, name: &str, args: &Value) -> Result
             )
             .await
         }
+        McpTool::Status => match rc.get_json("/rider/node").await {
+            Ok(val) => Ok(val),
+            Err(err) if is_daemon_unreachable(&err) => Ok(json!({ "daemon_up": false })),
+            Err(err) => Err(explain_scope_error(rc, "inbox:read", err)),
+        },
+        McpTool::GroupList => {
+            let resp = rc
+                .get_json("/rider/groups")
+                .await
+                .map_err(|err| explain_scope_error(rc, "inbox:read", err))?;
+            let groups = resp
+                .get("groups")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            Ok(json!({ "groups": groups }))
+        }
     }
 }
 
@@ -580,6 +651,158 @@ where
 
     fn client_ref(&self) -> Option<&RiderClient> {
         self.client.as_ref()
+    }
+
+    /// A second client for the same rider, for use outside the request loop.
+    fn open_separate(&mut self) -> Result<RiderClient> {
+        let rc = self.get_or_open()?;
+        RiderClient::open_in(
+            rc.data_dir().to_path_buf(),
+            rc.base_url().to_string(),
+            rc.label(),
+        )
+    }
+}
+
+struct McpSession {
+    state: McpSessionState,
+    version: ProtocolVersion,
+    events: EventStreams,
+}
+
+impl McpSession {
+    fn new(label: &str) -> Self {
+        Self {
+            state: McpSessionState::new(label),
+            version: ProtocolVersion::V2024_11_05,
+            events: EventStreams::new(),
+        }
+    }
+
+    async fn handle<F>(
+        &mut self,
+        req: &Value,
+        rider: &mut DeferredRider<F>,
+        sse_task: &mut Option<tokio::task::JoinHandle<()>>,
+        sse_tx: &tokio::sync::mpsc::Sender<McpSseSignal>,
+        initial_backoff: Duration,
+        max_backoff: Duration,
+    ) -> Option<Value>
+    where
+        F: FnMut() -> Result<RiderClient>,
+    {
+        let method = req["method"].as_str().unwrap_or_default();
+        if req.get("id").is_none() {
+            match method {
+                "notifications/cancelled" => {
+                    self.events.cancel(&req["params"]["requestId"]);
+                }
+                "notifications/initialized" => {
+                    self.state.client_initialized = true;
+                    if !self.version.is_modern() {
+                        let _ = rider.try_open_silent();
+                        ensure_sse_started(
+                            &self.state,
+                            rider,
+                            sse_task,
+                            sse_tx,
+                            initial_backoff,
+                            max_backoff,
+                        );
+                    }
+                }
+                _ => {}
+            }
+            return None;
+        }
+        if method == "initialize" {
+            self.version = ProtocolVersion::negotiate(req);
+        }
+        let version = match mcp_protocol::request_version(req, self.version) {
+            Ok(version) => version,
+            Err(reply) => return Some(reply),
+        };
+        let mut reply = if version.is_modern() && method.starts_with("events/") {
+            let scopes: Vec<String> = if method == "events/list" {
+                rider
+                    .try_open_silent()
+                    .map(|rc| {
+                        x0x_client::rider::load_local_state(rc.data_dir(), rc.label())
+                            .map(|s| s.scopes)
+                            .unwrap_or_else(|_| rc.state.scopes.clone())
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            self.events
+                .handle_request(req, &scopes, || rider.open_separate())?
+        } else {
+            match classify_request(req, &mut self.state) {
+                RpcAction::Respond(reply) => reply?,
+                RpcAction::ClientInitialized => return None,
+                RpcAction::ResourceSubscribed { id } => {
+                    if self.state.client_initialized {
+                        let _ = rider.try_open_silent();
+                        ensure_sse_started(
+                            &self.state,
+                            rider,
+                            sse_task,
+                            sse_tx,
+                            initial_backoff,
+                            max_backoff,
+                        );
+                    }
+                    ok_response(id, json!({}))
+                }
+                RpcAction::ReadInboxResource { id, uri } => {
+                    let outcome = match rider.get_or_open() {
+                        Ok(rc) => fetch_inbox_decoded(rc, INBOX_DEFAULT_LIMIT, true).await,
+                        Err(e) => Err(e),
+                    };
+                    if !self.version.is_modern() {
+                        ensure_sse_started(
+                            &self.state,
+                            rider,
+                            sse_task,
+                            sse_tx,
+                            initial_backoff,
+                            max_backoff,
+                        );
+                    }
+                    read_inbox_resource_response(id, &uri, outcome)
+                }
+                RpcAction::InvokeTool { id, name, args } => {
+                    let mut outcome = match rider.get_or_open() {
+                        Ok(rc) => dispatch_tool(rc, &name, &args).await,
+                        Err(e)
+                            if McpTool::parse(&name) == Some(McpTool::Status)
+                                && is_opener_daemon_down(&e) =>
+                        {
+                            Ok(json!({ "daemon_up": false }))
+                        }
+                        Err(e) => Err(e),
+                    };
+                    if !self.version.is_modern() {
+                        ensure_sse_started(
+                            &self.state,
+                            rider,
+                            sse_task,
+                            sse_tx,
+                            initial_backoff,
+                            max_backoff,
+                        );
+                    }
+                    let started = sse_task.as_ref().is_some_and(|task| !task.is_finished());
+                    add_push_status(&name, &mut outcome, started, self.events.open_count());
+                    tool_call_response(id, outcome)
+                }
+            }
+        };
+        if version.is_modern() {
+            mcp_protocol::modernize_reply(method, &mut reply);
+        }
+        Some(reply)
     }
 }
 
@@ -702,6 +925,77 @@ fn slot_limit_warning_notification(label: &str, retry_in_ms: u64) -> Value {
     })
 }
 
+fn direct_send_logging_notification(label: &str, frame: &DirectSendFrame) -> Value {
+    let level = if frame.outcome == "delivered" {
+        "info"
+    } else {
+        "warning"
+    };
+    let req_id = sanitize_metadata_token(&frame.request_id, 96);
+    let agent = sanitize_metadata_token(&frame.agent_id, 80);
+    let short_agent = &agent[..agent.len().min(16)];
+    let summary = format!(
+        "direct_send {} for agent {} (request_id={})",
+        frame.outcome, short_agent, req_id
+    );
+    let mut data = frame.payload.clone();
+    if let Some(obj) = data.as_object_mut() {
+        obj.insert("uri".to_string(), json!(inbox_resource_uri(label)));
+        obj.insert("kind".to_string(), json!(frame.event_type));
+        obj.insert("summary".to_string(), json!(summary));
+    }
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/message",
+        "params": {
+            "level": level,
+            "logger": "x0x-mcp",
+            "data": data,
+        }
+    })
+}
+
+fn task_changed_logging_notification(label: &str, list_id: &str, origins: &[String]) -> Value {
+    let safe_list_id = sanitize_metadata_token(list_id, 128);
+    let summary = format!("task list {safe_list_id} changed");
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/message",
+        "params": {
+            "level": "info",
+            "logger": "x0x-mcp",
+            "data": {
+                "uri": inbox_resource_uri(label),
+                "kind": "task_changed",
+                "list_id": list_id,
+                "origins": origins,
+                "summary": summary,
+            }
+        }
+    })
+}
+
+fn resync_warning_notification(label: &str, stream: &str) -> Value {
+    let safe_stream = sanitize_metadata_token(stream, 64);
+    let summary = format!(
+        "GET /rider/events signaled resync for stream {safe_stream}; re-read state to avoid missed updates"
+    );
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/message",
+        "params": {
+            "level": "warning",
+            "logger": "x0x-mcp",
+            "data": {
+                "uri": inbox_resource_uri(label),
+                "kind": "resync",
+                "stream": safe_stream,
+                "summary": summary,
+            }
+        }
+    })
+}
+
 #[derive(Default)]
 struct SeenRowSet {
     order: VecDeque<String>,
@@ -729,8 +1023,18 @@ impl SeenRowSet {
 
 enum McpSseSignal {
     InboundRow(Value),
+    DirectSend(DirectSendFrame),
+    TaskChanged {
+        list_id: String,
+        origins: Vec<String>,
+    },
+    Resync {
+        stream: String,
+    },
     Reconnected,
-    SlotLimitReached { retry_in_ms: u64 },
+    SlotLimitReached {
+        retry_in_ms: u64,
+    },
 }
 
 fn spawn_rider_events_task(
@@ -747,6 +1051,7 @@ fn spawn_rider_events_task(
         let mut reported_slot_limit = false;
         let mut backoff = initial_backoff;
         let mut seen = SeenRowSet::default();
+        let mut seen_outcomes = SeenKeySet::default();
 
         loop {
             if tx.is_closed() {
@@ -770,17 +1075,55 @@ fn spawn_rider_events_task(
                             break;
                         };
                         for frame in frames {
-                            if frame.event != "inbox" {
-                                continue;
-                            }
-                            let Ok(row) = serde_json::from_str::<Value>(&frame.data) else {
-                                continue;
-                            };
-                            if is_inbound_unacked_inbox_item(&row)
-                                && seen.insert(&row)
-                                && tx.send(McpSseSignal::InboundRow(row)).await.is_err()
-                            {
-                                return;
+                            match frame.event.as_str() {
+                                "inbox" => {
+                                    let Ok(row) = serde_json::from_str::<Value>(&frame.data) else {
+                                        continue;
+                                    };
+                                    if is_inbound_unacked_inbox_item(&row)
+                                        && seen.insert(&row)
+                                        && tx.send(McpSseSignal::InboundRow(row)).await.is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                ev_name if ev_name.starts_with("direct_send.") => {
+                                    let Some(ds) =
+                                        mcp_events::parse_direct_send_frame(ev_name, &frame.data)
+                                    else {
+                                        continue;
+                                    };
+                                    if seen_outcomes.insert(ds.dedupe_key.clone())
+                                        && tx.send(McpSseSignal::DirectSend(ds)).await.is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                "task:changed" => {
+                                    let Some(parsed) =
+                                        mcp_events::parse_task_changed_frame(&frame.data)
+                                    else {
+                                        continue;
+                                    };
+                                    let sig = match parsed {
+                                        TaskChangedFrame::Changed { list_id, origins } => {
+                                            McpSseSignal::TaskChanged { list_id, origins }
+                                        }
+                                        TaskChangedFrame::Lagged => McpSseSignal::Resync {
+                                            stream: "tasks".to_string(),
+                                        },
+                                    };
+                                    if tx.send(sig).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                "resync" => {
+                                    let stream = mcp_events::parse_resync_stream(&frame.data);
+                                    if tx.send(McpSseSignal::Resync { stream }).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -900,7 +1243,7 @@ where
     F: FnMut() -> Result<RiderClient>,
 {
     let mut lines = reader.lines();
-    let mut session = McpSessionState::new(&rider.label);
+    let mut session = McpSession::new(&rider.label);
     let (sse_tx, mut sse_rx) = tokio::sync::mpsc::channel::<McpSseSignal>(128);
     let mut sse_task: Option<tokio::task::JoinHandle<()>> = None;
 
@@ -915,66 +1258,18 @@ where
                     continue;
                 }
                 let response = match serde_json::from_str::<Value>(trimmed) {
-                    Ok(req) => match classify_request(&req, &mut session) {
-                        RpcAction::Respond(reply) => reply,
-                        RpcAction::ClientInitialized => {
-                            session.client_initialized = true;
-                            let _ = rider.try_open_silent();
-                            ensure_sse_started(
-                                &session,
+                    Ok(req) => {
+                        session
+                            .handle(
+                                &req,
                                 rider,
                                 &mut sse_task,
                                 &sse_tx,
                                 initial_backoff,
                                 max_backoff,
-                            );
-                            None
-                        }
-                        RpcAction::ResourceSubscribed { id } => {
-                            if session.client_initialized {
-                                let _ = rider.try_open_silent();
-                                ensure_sse_started(
-                                    &session,
-                                    rider,
-                                    &mut sse_task,
-                                    &sse_tx,
-                                    initial_backoff,
-                                    max_backoff,
-                                );
-                            }
-                            Some(ok_response(id, json!({})))
-                        }
-                        RpcAction::ReadInboxResource { id, uri } => {
-                            let outcome = match rider.get_or_open() {
-                                Ok(rc) => fetch_inbox_decoded(rc, INBOX_DEFAULT_LIMIT, true).await,
-                                Err(e) => Err(e),
-                            };
-                            ensure_sse_started(
-                                &session,
-                                rider,
-                                &mut sse_task,
-                                &sse_tx,
-                                initial_backoff,
-                                max_backoff,
-                            );
-                            Some(read_inbox_resource_response(id, &uri, outcome))
-                        }
-                        RpcAction::InvokeTool { id, name, args } => {
-                            let outcome = match rider.get_or_open() {
-                                Ok(rc) => dispatch_tool(rc, &name, &args).await,
-                                Err(e) => Err(e),
-                            };
-                            ensure_sse_started(
-                                &session,
-                                rider,
-                                &mut sse_task,
-                                &sse_tx,
-                                initial_backoff,
-                                max_backoff,
-                            );
-                            Some(tool_call_response(id, outcome))
-                        }
-                    },
+                            )
+                            .await
+                    }
                     Err(e) => Some(err_response(
                         Value::Null,
                         -32700,
@@ -985,32 +1280,68 @@ where
                     write_json_line(&mut writer, &resp).await?;
                 }
             }
-            Some(signal) = sse_rx.recv(), if session.client_initialized => {
+            Some(signal) = sse_rx.recv(), if session.state.client_initialized => {
                 match signal {
                     McpSseSignal::InboundRow(row) => {
-                        if session.inbox_subscribed {
-                            let notif = resources_updated_notification(&session.label);
+                        if session.state.inbox_subscribed {
+                            let notif = resources_updated_notification(&session.state.label);
                             write_json_line(&mut writer, &notif).await?;
                         }
-                        if LogLevel::Info >= session.min_log_level {
-                            let log_notif = logging_message_notification(&session.label, &row);
+                        if LogLevel::Info >= session.state.min_log_level {
+                            let log_notif = logging_message_notification(&session.state.label, &row);
                             write_json_line(&mut writer, &log_notif).await?;
                         }
                     }
+                    McpSseSignal::DirectSend(ds) => {
+                        let level = if ds.outcome == "delivered" {
+                            LogLevel::Info
+                        } else {
+                            LogLevel::Warning
+                        };
+                        if level >= session.state.min_log_level {
+                            let log_notif =
+                                direct_send_logging_notification(&session.state.label, &ds);
+                            write_json_line(&mut writer, &log_notif).await?;
+                        }
+                    }
+                    McpSseSignal::TaskChanged { list_id, origins } => {
+                        if LogLevel::Info >= session.state.min_log_level {
+                            let log_notif = task_changed_logging_notification(
+                                &session.state.label,
+                                &list_id,
+                                &origins,
+                            );
+                            write_json_line(&mut writer, &log_notif).await?;
+                        }
+                    }
+                    McpSseSignal::Resync { stream } => {
+                        if stream == "inbox" && session.state.inbox_subscribed {
+                            let notif = resources_updated_notification(&session.state.label);
+                            write_json_line(&mut writer, &notif).await?;
+                        }
+                        if LogLevel::Warning >= session.state.min_log_level {
+                            let warn_notif =
+                                resync_warning_notification(&session.state.label, &stream);
+                            write_json_line(&mut writer, &warn_notif).await?;
+                        }
+                    }
                     McpSseSignal::Reconnected => {
-                        if session.inbox_subscribed {
-                            let notif = resources_updated_notification(&session.label);
+                        if session.state.inbox_subscribed {
+                            let notif = resources_updated_notification(&session.state.label);
                             write_json_line(&mut writer, &notif).await?;
                         }
                     }
                     McpSseSignal::SlotLimitReached { retry_in_ms } => {
-                        if LogLevel::Warning >= session.min_log_level {
+                        if LogLevel::Warning >= session.state.min_log_level {
                             let warn_notif =
-                                slot_limit_warning_notification(&session.label, retry_in_ms);
+                                slot_limit_warning_notification(&session.state.label, retry_in_ms);
                             write_json_line(&mut writer, &warn_notif).await?;
                         }
                     }
                 }
+            }
+            message = session.events.next_message() => {
+                write_json_line(&mut writer, &message).await?;
             }
         }
     }
@@ -1018,6 +1349,7 @@ where
     if let Some(handle) = sse_task.take() {
         handle.abort();
     }
+    session.events.shutdown().await;
     Ok(())
 }
 
@@ -1069,6 +1401,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+    use crate::cli::commands::mcp_events::test_daemon::{rider_dm, TestDaemon};
     use x0x_client::rider::{save_local_state, save_rider_token, HarnessLocalState};
 
     const ANNOTATION_HINTS: [&str; 4] = [
@@ -1146,6 +1479,8 @@ mod tests {
             "x0x_inbox",
             "x0x_ack",
             "x0x_veto",
+            "x0x_status",
+            "x0x_group_list",
         ] {
             assert!(names.contains(&expected), "missing MCP tool {expected}");
         }
@@ -1190,18 +1525,22 @@ mod tests {
                     "{name}: annotations.{hint} must be boolean"
                 );
             }
-            assert_eq!(annotations["readOnlyHint"], name == "x0x_who", "{name}");
-            assert_eq!(
-                annotations["openWorldHint"],
-                matches!(name, "x0x_send" | "x0x_dm_send"),
-                "{name}"
-            );
-            assert_eq!(annotations["destructiveHint"], false, "{name}");
-            assert_eq!(
-                annotations["idempotentHint"],
-                matches!(name, "x0x_who" | "x0x_ack"),
-                "{name}"
-            );
+            // (readOnlyHint, destructiveHint, idempotentHint, openWorldHint)
+            let (ro, destr, idem, open) = match name {
+                "x0x_who" => (true, false, true, false),
+                "x0x_send" => (false, false, false, true),
+                "x0x_dm_send" => (false, false, false, true),
+                "x0x_inbox" => (false, false, false, false),
+                "x0x_ack" => (false, false, true, false),
+                "x0x_veto" => (false, false, false, false),
+                "x0x_status" => (true, false, true, false),
+                "x0x_group_list" => (true, false, true, false),
+                other => panic!("missing annotation expectation for {other}"),
+            };
+            assert_eq!(annotations["readOnlyHint"], ro, "{name}");
+            assert_eq!(annotations["destructiveHint"], destr, "{name}");
+            assert_eq!(annotations["idempotentHint"], idem, "{name}");
+            assert_eq!(annotations["openWorldHint"], open, "{name}");
 
             let schema = &tool["inputSchema"];
             assert_eq!(schema["type"], "object", "{name}");
@@ -1232,7 +1571,7 @@ mod tests {
             panic!("initialize must reply without opening rider");
         };
         let result = &reply["result"];
-        assert_eq!(result["protocolVersion"], MCP_PROTOCOL_VERSION);
+        assert_eq!(result["protocolVersion"], "2024-11-05");
         assert_eq!(
             result["capabilities"],
             json!({
@@ -1371,7 +1710,7 @@ mod tests {
         let mut rc = offline_rider_client(dir.path());
         let reply = handle_rpc(
             &mut rc,
-            &rpc_request(1, "tools/call", json!({ "name": "x0x_status" })),
+            &rpc_request(1, "tools/call", json!({ "name": "x0x_nonexistent_tool" })),
         )
         .await
         .unwrap();
@@ -1379,7 +1718,280 @@ mod tests {
         assert_eq!(reply["result"]["isError"], true);
         assert_eq!(
             reply["result"]["content"][0]["text"],
-            "unknown MCP tool: x0x_status"
+            "unknown MCP tool: x0x_nonexistent_tool"
+        );
+    }
+
+    async fn mock_rider_server(
+        routes: Vec<(&'static str, u16, Value)>,
+    ) -> (String, tokio::sync::oneshot::Sender<()>) {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        let map: Arc<HashMap<&'static str, (u16, Value)>> = Arc::new(
+            routes
+                .into_iter()
+                .map(|(path, status, body)| (path, (status, body)))
+                .collect(),
+        );
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let map = Arc::clone(&map);
+            async move {
+                let path = req.uri().path().to_string();
+                let (status, body) = map
+                    .get(path.as_str())
+                    .cloned()
+                    .unwrap_or((404, json!({ "error": "not found" })));
+                axum::response::Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(async {
+                    rx.await.ok();
+                })
+                .await
+                .ok();
+        });
+        (format!("http://{addr}"), tx)
+    }
+
+    fn rider_client_for_url(dir: &std::path::Path, url: &str, scopes: &[&str]) -> RiderClient {
+        let state = HarnessLocalState {
+            label: "claude".to_string(),
+            sub_agent_id: "aa".repeat(32),
+            daemon_agent_id: "bb".repeat(32),
+            group_id: "cc".repeat(32),
+            token_id: 1,
+            family_id: 1,
+            refresh_seq: 0,
+            expires_at_unix: u64::MAX / 2,
+            max_refresh_until: None,
+            groups: vec!["cc".repeat(32)],
+            scopes: scopes.iter().map(|s| (*s).to_string()).collect(),
+            bin: "claude".to_string(),
+            bin_path: None,
+            cwd: None,
+        };
+        save_local_state(dir, &state).unwrap();
+        save_rider_token(dir, "claude", "rider-test-token").unwrap();
+        RiderClient::open_in(dir.to_path_buf(), url.to_string(), "claude").unwrap()
+    }
+
+    #[tokio::test]
+    async fn x0x_status_returns_daemon_down_false_without_error_when_unreachable_or_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rc = offline_rider_client(dir.path());
+        let reply = handle_rpc(
+            &mut rc,
+            &rpc_request(
+                10,
+                "tools/call",
+                json!({ "name": "x0x_status", "arguments": {} }),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply["result"]["isError"], false);
+        let parsed: Value =
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed, json!({ "daemon_up": false }));
+
+        // Also when DeferredRider fails to open because daemon is not running (missing api.port).
+        let mut rider = DeferredRider::new("claude", || {
+            anyhow::bail!("Default instance 'x0x' is not running (missing /tmp/api.port)")
+        });
+        let replies = run_test_session(
+            &[rpc_request(
+                11,
+                "tools/call",
+                json!({ "name": "x0x_status", "arguments": {} }),
+            )],
+            &mut rider,
+        )
+        .await;
+        assert_eq!(replies[0]["result"]["isError"], false);
+        let parsed2: Value =
+            serde_json::from_str(replies[0]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(parsed2, json!({ "daemon_up": false }));
+    }
+
+    #[tokio::test]
+    async fn x0x_status_injects_push_block_and_formats_scope_and_auth_errors() {
+        let (url, _shutdown) = mock_rider_server(vec![(
+            "/rider/node",
+            200,
+            json!({
+                "daemon_up": true,
+                "version": "0.65.0",
+                "uptime_secs": 12,
+                "daemon_agent_id": "bb".repeat(32),
+                "sub_agent_id": "aa".repeat(32),
+                "label": "claude",
+                "connectivity": "connecting",
+                "peer_count": 0,
+                "send_ready_peers": 0,
+                "nat": "unknown",
+                "can_receive_direct": false,
+                "scopes": ["inbox:read"],
+                "token_expires_at_unix": 4_102_444_800u64,
+                "revocation_resync_required": false,
+            }),
+        )])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut rc = rider_client_for_url(dir.path(), &url, &["inbox:read"]);
+        let reply = handle_rpc(
+            &mut rc,
+            &rpc_request(
+                1,
+                "tools/call",
+                json!({ "name": "x0x_status", "arguments": {} }),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply["result"]["isError"], false);
+        let body: Value =
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["daemon_up"], json!(true));
+        assert_eq!(
+            body["push"],
+            json!({ "stream": "not_started", "event_streams": 0 })
+        );
+
+        let mut rider = DeferredRider::new("claude", || {
+            Ok(rider_client_for_url(dir.path(), &url, &["inbox:read"]))
+        });
+        let replies = run_test_session(
+            &[
+                rpc_request(1, "initialize", json!({ "protocolVersion": "2025-11-25" })),
+                json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+                rpc_request(
+                    2,
+                    "tools/call",
+                    json!({ "name": "x0x_status", "arguments": {} }),
+                ),
+            ],
+            &mut rider,
+        )
+        .await;
+        let reply = replies.iter().find(|r| r["id"] == 2).unwrap();
+        let body: Value =
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["push"]["stream"], json!("started"));
+
+        let (url_403, _sd_403) = mock_rider_server(vec![(
+            "/rider/node",
+            403,
+            json!({ "error": "missing scope" }),
+        )])
+        .await;
+        let mut rc_403 = rider_client_for_url(dir.path(), &url_403, &["dm:send"]);
+        let reply_403 = handle_rpc(
+            &mut rc_403,
+            &rpc_request(
+                2,
+                "tools/call",
+                json!({ "name": "x0x_status", "arguments": {} }),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply_403["result"]["isError"], true);
+        let err_403 = reply_403["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            err_403.contains("ask the owner: x0x harness renew claude --add-scope inbox:read"),
+            "{err_403}"
+        );
+
+        let mut rc_old = rider_client_for_url(dir.path(), &url_403, &["inbox:read"]);
+        let err = dispatch_tool(&mut rc_old, "x0x_status", &json!({}))
+            .await
+            .unwrap_err();
+        assert!(!err.to_string().contains("--add-scope"), "{err}");
+
+        let (url_401, _sd_401) =
+            mock_rider_server(vec![("/rider/node", 401, json!({ "error": "revoked" }))]).await;
+        let mut rc_401 = rider_client_for_url(dir.path(), &url_401, &["inbox:read"]);
+        let reply_401 = handle_rpc(
+            &mut rc_401,
+            &rpc_request(
+                3,
+                "tools/call",
+                json!({ "name": "x0x_status", "arguments": {} }),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply_401["result"]["isError"], true);
+    }
+
+    #[tokio::test]
+    async fn x0x_group_list_returns_groups_and_formats_scope_error() {
+        let (url, _shutdown) = mock_rider_server(vec![(
+            "/rider/groups",
+            200,
+            json!({
+                "groups": [{
+                    "group_id": "cc".repeat(32),
+                    "name": "harnesses",
+                    "description": "Local room",
+                    "kind": "mls_encrypted",
+                    "member_count": 2,
+                    "my_role": "member",
+                    "is_home": false,
+                }]
+            }),
+        )])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut rc = rider_client_for_url(dir.path(), &url, &["inbox:read"]);
+        let reply = handle_rpc(
+            &mut rc,
+            &rpc_request(
+                1,
+                "tools/call",
+                json!({ "name": "x0x_group_list", "arguments": {} }),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply["result"]["isError"], false);
+        let body: Value =
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["groups"].as_array().unwrap().len(), 1);
+        assert_eq!(body["groups"][0]["name"], json!("harnesses"));
+
+        let (url_403, _sd_403) = mock_rider_server(vec![(
+            "/rider/groups",
+            403,
+            json!({ "error": "missing scope" }),
+        )])
+        .await;
+        let mut rc_403 = rider_client_for_url(dir.path(), &url_403, &["dm:send"]);
+        let reply_403 = handle_rpc(
+            &mut rc_403,
+            &rpc_request(
+                2,
+                "tools/call",
+                json!({ "name": "x0x_group_list", "arguments": {} }),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply_403["result"]["isError"], true);
+        let err_403 = reply_403["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            err_403.contains("ask the owner: x0x harness renew claude --add-scope inbox:read"),
+            "{err_403}"
         );
     }
 
@@ -2506,5 +3118,480 @@ mod tests {
         drop(client_in);
         server_handle.await.unwrap().unwrap();
         let _ = shutdown_tx.send(());
+    }
+
+    /// Drives `run_loop` over in-memory stdio, checking every line is one JSON message.
+    struct StdioClient {
+        stdin: Option<tokio::io::DuplexStream>,
+        stdout: tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
+        server: tokio::task::JoinHandle<Result<()>>,
+    }
+
+    impl StdioClient {
+        fn start(daemon: std::sync::Arc<TestDaemon>) -> Self {
+            let (stdin, server_in) = tokio::io::duplex(64 * 1024);
+            let (server_out, stdout) = tokio::io::duplex(64 * 1024);
+            let server = tokio::spawn(async move {
+                let mut rider = DeferredRider::new("claude", || daemon.client());
+                run_loop(BufReader::new(server_in), server_out, &mut rider).await
+            });
+            Self {
+                stdin: Some(stdin),
+                stdout: BufReader::new(stdout).lines(),
+                server,
+            }
+        }
+
+        async fn send(&mut self, message: Value) {
+            let stdin = self.stdin.as_mut().unwrap();
+            stdin
+                .write_all(format!("{message}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+
+        async fn recv(&mut self) -> Value {
+            let line =
+                tokio::time::timeout(std::time::Duration::from_secs(10), self.stdout.next_line())
+                    .await
+                    .expect("stdout line")
+                    .unwrap()
+                    .expect("stdout open");
+            serde_json::from_str(&line).unwrap()
+        }
+
+        async fn call(&mut self, message: Value) -> Value {
+            self.send(message).await;
+            self.recv().await
+        }
+    }
+
+    fn modern_request(id: u64, method: &str, mut params: Value) -> Value {
+        params["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {
+                "extensions": { "io.modelcontextprotocol/events": {} },
+            },
+        });
+        rpc_request(id, method, params)
+    }
+
+    #[tokio::test]
+    async fn legacy_sessions_keep_their_responses_and_have_no_events() {
+        for version in ["2024-11-05", "2025-11-25"] {
+            let mut rider = DeferredRider::new("claude", || anyhow::bail!("not enrolled"));
+            let replies = run_test_session(
+                &[
+                    rpc_request(1, "initialize", json!({ "protocolVersion": version })),
+                    rpc_request(2, "ping", json!({})),
+                    rpc_request(3, "tools/list", json!({})),
+                    rpc_request(4, "events/list", json!({})),
+                    rpc_request(5, "events/stream", json!({})),
+                ],
+                &mut rider,
+            )
+            .await;
+            assert_eq!(
+                replies[0]["result"],
+                json!({
+                    "protocolVersion": version,
+                    "capabilities": {
+                        "tools": {},
+                        "resources": { "subscribe": true },
+                        "logging": {},
+                    },
+                    "serverInfo": { "name": "x0x-mcp", "version": crate::VERSION },
+                    "instructions": SERVER_INSTRUCTIONS,
+                })
+            );
+            assert_eq!(replies[1]["result"], json!({}));
+            assert_eq!(replies[2]["result"], json!({ "tools": tool_definitions() }));
+            assert_eq!(replies[3]["error"]["code"], -32601);
+            assert_eq!(replies[4]["error"]["code"], -32601);
+        }
+    }
+
+    #[tokio::test]
+    async fn discover_advertises_events_and_modern_results_are_complete() {
+        let mut rider = DeferredRider::new("claude", || anyhow::bail!("not enrolled"));
+        let mut bad_version = modern_request(4, "tools/list", json!({}));
+        bad_version["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] =
+            json!("2099-01-01");
+        let replies = run_test_session(
+            &[
+                modern_request(1, "server/discover", json!({})),
+                modern_request(2, "tools/list", json!({})),
+                modern_request(3, "events/list", json!({})),
+                bad_version,
+                modern_request(5, "tools/call", json!({ "name": "x0x_who" })),
+                rpc_request(6, "initialize", json!({ "protocolVersion": "2026-07-28" })),
+                rpc_request(7, "events/list", json!({})),
+            ],
+            &mut rider,
+        )
+        .await;
+
+        assert_eq!(
+            replies[0]["result"],
+            json!({
+                "resultType": "complete",
+                "supportedVersions": ["2026-07-28", "2025-11-25", "2024-11-05"],
+                "capabilities": {
+                    "tools": {},
+                    "resources": { "subscribe": true },
+                    "logging": {},
+                    "extensions": {
+                        "io.modelcontextprotocol/events": {
+                            "listChanged": false,
+                            "delivery": ["push"],
+                            "methods": ["events/list", "events/stream", "events/unsubscribe"],
+                        },
+                    },
+                },
+                "instructions": SERVER_INSTRUCTIONS,
+                "ttlMs": 3_600_000,
+                "cacheScope": "public",
+                "_meta": {
+                    "io.modelcontextprotocol/serverInfo": {
+                        "name": "x0x-mcp",
+                        "version": crate::VERSION,
+                    },
+                },
+            })
+        );
+        assert_eq!(replies[1]["result"]["resultType"], "complete");
+        assert_eq!(replies[1]["result"]["tools"], tool_definitions());
+        assert_eq!(replies[2]["result"]["resultType"], "complete");
+        assert_eq!(replies[3]["error"]["code"], -32022);
+        assert_eq!(replies[4]["result"]["resultType"], "complete");
+        assert_eq!(replies[4]["result"]["isError"], true);
+        assert_eq!(replies[5]["result"]["protocolVersion"], "2026-07-28");
+        assert_eq!(
+            replies[5]["result"]["capabilities"],
+            replies[0]["result"]["capabilities"]
+        );
+        assert_eq!(
+            replies[6]["result"]["events"],
+            replies[2]["result"]["events"]
+        );
+    }
+
+    #[tokio::test]
+    async fn events_share_stdout_with_responses_until_cancelled() {
+        let daemon = std::sync::Arc::new(TestDaemon::start(0).await);
+        let mut client = StdioClient::start(std::sync::Arc::clone(&daemon));
+        let active = client
+            .call(modern_request(1, "events/stream", json!({})))
+            .await;
+        assert_eq!(active["method"], "notifications/events/active");
+
+        // `recv` parses each line, so interleaved writes would fail here.
+        const COUNT: u64 = 40;
+        let mut events = Vec::new();
+        let mut replies = Vec::new();
+        for n in 1..=COUNT {
+            daemon.push_row(&rider_dm(n));
+            client
+                .send(rpc_request(100 + n, "tools/list", json!({})))
+                .await;
+            for _ in 0..2 {
+                let message = client.recv().await;
+                match message["params"]["eventId"].as_str() {
+                    Some(event_id) => events.push(event_id.to_string()),
+                    None => replies.push(message["id"].as_u64().unwrap()),
+                }
+            }
+        }
+        assert_eq!(
+            events,
+            (1..=COUNT).map(|n| format!("msg-{n}")).collect::<Vec<_>>()
+        );
+        assert_eq!(replies, (101..=100 + COUNT).collect::<Vec<_>>());
+
+        client
+            .send(json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": 1 },
+            }))
+            .await;
+        daemon.wait_for_open_streams(0).await;
+        daemon.push_row(&rider_dm(COUNT + 1));
+        // Neither the late event nor a reply to the cancelled request appears.
+        assert_eq!(
+            client.call(rpc_request(2, "ping", json!({}))).await["id"],
+            2
+        );
+        client.stdin.take();
+        client.server.await.unwrap().unwrap();
+        assert_eq!(client.stdout.next_line().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn stdin_eof_closes_open_event_streams() {
+        let daemon = std::sync::Arc::new(TestDaemon::start(0).await);
+        let mut client = StdioClient::start(std::sync::Arc::clone(&daemon));
+        client
+            .call(modern_request(1, "events/stream", json!({})))
+            .await;
+        daemon.wait_for_open_streams(1).await;
+        client.stdin.take();
+        tokio::time::timeout(std::time::Duration::from_secs(5), client.server)
+            .await
+            .expect("loop ends at EOF")
+            .unwrap()
+            .unwrap();
+        daemon.wait_for_open_streams(0).await;
+    }
+
+    #[tokio::test]
+    async fn legacy_mcp_forwards_direct_send_resync_and_task_changed_with_replay_dedupe() {
+        use std::convert::Infallible;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let connects = Arc::new(AtomicUsize::new(0));
+        let connects_route = Arc::clone(&connects);
+        let delivered_ev = json!({
+            "type": "direct_send.delivered",
+            "data": {
+                "logical_id": "lid-legacy-1",
+                "request_id": "req-legacy-1",
+                "agent_id": "cc".repeat(32),
+                "sub_agent_id": "aa".repeat(32),
+                "status": "delivered",
+                "late": false,
+                "payload_digest": "dd".repeat(32),
+                "delivered_at_ms": 1_771_515_000_250_u64,
+                "replay": true,
+                "body": "SECRET_DIRECT_SEND_BODY",
+            }
+        });
+        let failed_ev = json!({
+            "type": "direct_send.failed",
+            "data": {
+                "logical_id": "lid-legacy-2",
+                "request_id": "req-legacy-2",
+                "agent_id": "cc".repeat(32),
+                "error": "peer_unreachable",
+                "reason": "timeout",
+                "retry_count": 3,
+                "failed_at_ms": 1_771_515_000_500_u64,
+                "replay": false,
+            }
+        });
+
+        let app = axum::Router::new().route(
+            "/rider/events",
+            axum::routing::get(move || {
+                let n = connects_route.fetch_add(1, Ordering::SeqCst) + 1;
+                let delivered = delivered_ev.clone();
+                let failed = failed_ev.clone();
+                async move {
+                    let stream = async_stream::stream! {
+                        if n == 1 {
+                            yield Ok::<axum::body::Bytes, Infallible>(axum::body::Bytes::from(format!(
+                                "id: r1:1:1\nevent: direct_send.delivered\ndata: {delivered}\n\n"
+                            )));
+                            yield Ok::<axum::body::Bytes, Infallible>(axum::body::Bytes::from(
+                                "id: r1:1:2\nevent: resync\ndata: {\"type\":\"resync\",\"stream\":\"direct_send\"}\n\n"
+                            ));
+                            yield Ok::<axum::body::Bytes, Infallible>(axum::body::Bytes::from(
+                                "id: r1:1:3\nevent: task:changed\ndata: {\"list_id\":\"x0x.group.g1.symphony.board\",\"origins\":[\"remote\"]}\n\n"
+                            ));
+                        } else {
+                            // Reconnect replays delivered (must be deduped!), then sends failed + CRDT lag.
+                            yield Ok::<axum::body::Bytes, Infallible>(axum::body::Bytes::from(format!(
+                                "id: r1:1:1\nevent: direct_send.delivered\ndata: {delivered}\n\n"
+                            )));
+                            yield Ok::<axum::body::Bytes, Infallible>(axum::body::Bytes::from(format!(
+                                "id: r1:1:2\nevent: direct_send.failed\ndata: {failed}\n\n"
+                            )));
+                            yield Ok::<axum::body::Bytes, Infallible>(axum::body::Bytes::from(
+                                "id: r1:1:3\nevent: task:changed\ndata: {\"list_id\":null,\"lagged\":true}\n\n"
+                            ));
+                            std::future::pending::<()>().await;
+                        }
+                    };
+                    axum::response::Response::builder()
+                        .status(200)
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from_stream(stream))
+                        .unwrap()
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+        });
+
+        let base_url = format!("http://{addr}");
+        let (_dir, rc) = enrolled_test_rider_dir(&base_url, "claude");
+        let data_dir = rc.data_dir().to_path_buf();
+        drop(rc);
+
+        let (mut client_in, server_in) = tokio::io::duplex(16 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(16 * 1024);
+        let mut out_lines = BufReader::new(client_out).lines();
+
+        let server_handle = tokio::spawn(async move {
+            let mut rider = DeferredRider::new("claude", move || {
+                RiderClient::open_in(data_dir.clone(), base_url.clone(), "claude")
+            });
+            run_loop_with_backoff(
+                BufReader::new(server_in),
+                server_out,
+                &mut rider,
+                Duration::from_millis(20),
+                Duration::from_millis(80),
+            )
+            .await
+        });
+
+        let mut init_payload =
+            serde_json::to_string(&rpc_request(1, "initialize", json!({}))).unwrap();
+        init_payload.push('\n');
+        init_payload.push_str(
+            &serde_json::to_string(&json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }))
+            .unwrap(),
+        );
+        init_payload.push('\n');
+        client_in.write_all(init_payload.as_bytes()).await.unwrap();
+        client_in.flush().await.unwrap();
+
+        let mut received: Vec<Value> = Vec::new();
+        while !received.iter().any(|v| {
+            v["method"] == "notifications/message"
+                && v["params"]["data"]["kind"] == "resync"
+                && v["params"]["data"]["stream"] == "tasks"
+        }) {
+            let line = tokio::time::timeout(Duration::from_secs(3), out_lines.next_line())
+                .await
+                .expect("timed out waiting for legacy direct_send/resync/task notifications")
+                .unwrap()
+                .unwrap();
+            assert!(
+                !line.contains("SECRET_DIRECT_SEND_BODY"),
+                "legacy notification leaked secret body: {line}"
+            );
+            received.push(serde_json::from_str(&line).unwrap());
+        }
+
+        let delivered_notifs: Vec<&Value> = received
+            .iter()
+            .filter(|v| {
+                v["method"] == "notifications/message"
+                    && v["params"]["data"]["kind"] == "direct_send.delivered"
+            })
+            .collect();
+        assert_eq!(
+            delivered_notifs.len(),
+            1,
+            "replayed direct_send.delivered across reconnect must be deduped: {received:?}"
+        );
+        assert_eq!(delivered_notifs[0]["params"]["level"], "info");
+        assert_eq!(
+            delivered_notifs[0]["params"]["data"]["request_id"],
+            "req-legacy-1"
+        );
+
+        let failed_notifs: Vec<&Value> = received
+            .iter()
+            .filter(|v| {
+                v["method"] == "notifications/message"
+                    && v["params"]["data"]["kind"] == "direct_send.failed"
+            })
+            .collect();
+        assert_eq!(failed_notifs.len(), 1);
+        assert_eq!(failed_notifs[0]["params"]["level"], "warning");
+        assert_eq!(
+            failed_notifs[0]["params"]["data"]["request_id"],
+            "req-legacy-2"
+        );
+
+        let resync_streams: Vec<&str> = received
+            .iter()
+            .filter(|v| {
+                v["method"] == "notifications/message" && v["params"]["data"]["kind"] == "resync"
+            })
+            .filter_map(|v| v["params"]["data"]["stream"].as_str())
+            .collect();
+        assert_eq!(resync_streams, vec!["direct_send", "tasks"]);
+
+        let task_notifs: Vec<&Value> = received
+            .iter()
+            .filter(|v| {
+                v["method"] == "notifications/message"
+                    && v["params"]["data"]["kind"] == "task_changed"
+            })
+            .collect();
+        assert_eq!(task_notifs.len(), 1);
+        assert_eq!(
+            task_notifs[0]["params"]["data"]["list_id"],
+            "x0x.group.g1.symphony.board"
+        );
+
+        drop(client_in);
+        server_handle.await.unwrap().unwrap();
+        let _ = shutdown_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn events_list_over_stdio_exposes_direct_send_and_task_changed_only_with_scopes() {
+        let daemon_basic =
+            std::sync::Arc::new(TestDaemon::start_with_scopes(0, &["inbox:read"]).await);
+        let mut client_basic = StdioClient::start(daemon_basic);
+        let list_basic = client_basic
+            .call(modern_request(1, "events/list", json!({})))
+            .await;
+        let basic_names: Vec<&str> = list_basic["result"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["name"].as_str())
+            .collect();
+        assert_eq!(
+            basic_names,
+            vec!["x0x.rider_dm", "x0x.owner_dm", "x0x.group_message"]
+        );
+        client_basic.stdin.take();
+        client_basic.server.await.unwrap().unwrap();
+
+        let daemon_full = std::sync::Arc::new(
+            TestDaemon::start_with_scopes(0, &["inbox:read", "dm:send", "tasks:read"]).await,
+        );
+        let mut client_full = StdioClient::start(daemon_full);
+        let list_full = client_full
+            .call(modern_request(1, "events/list", json!({})))
+            .await;
+        let full_names: Vec<&str> = list_full["result"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["name"].as_str())
+            .collect();
+        assert_eq!(
+            full_names,
+            vec![
+                "x0x.rider_dm",
+                "x0x.owner_dm",
+                "x0x.group_message",
+                "x0x.direct_send",
+                "x0x.task_changed",
+            ]
+        );
+        client_full.stdin.take();
+        client_full.server.await.unwrap().unwrap();
     }
 }

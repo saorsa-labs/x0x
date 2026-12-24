@@ -10,6 +10,10 @@ All notable changes to this project will be documented in this file.
 - **`file:complete` on the sending daemon:** the event is now sent on both sides and adds `direction`, `remote_agent_id`, `status`, `bytes_transferred` and `total_size`. Only the receiving side has `path`.
 - **Webhook selectors `call`, `file`, `kv`, `task`, `a2a`, `direct_request` and `group_lifecycle`.** `file` leaves out `file:progress`, and `a2a` leaves out stream chunks.
 - **A2A events on `GET /direct/events?include_protocol=true`** for the durable API token, with the same replay as `/ws/direct`.
+- **MCP tools `x0x_status` and `x0x_group_list`:** they read the new rider routes `GET /rider/node` (sanitized connectivity, identity and token state) and `GET /rider/groups` (active groups granted to the token). Both need `inbox:read`. `x0x_status` also reports whether push is running. CLI: `x0x harness node --as <label>` and `x0x harness groups --as <label>`.
+- **`x0x harness renew --add-scope <scope>` / `--remove-scope <scope>`:** changes the scopes of a harness token. A renewal now keeps exactly the scopes and groups the harness has, so a removed default scope stays removed. `x0x setup` keeps them too when it repairs an enrolment. Running `x0x harness enrol` again resets the harness to the default scopes and one group.
+- **`x0x harness grant-group <label> --invite <link>`:** joins a named group and grants it to the harness. `x0x harness remove` leaves every granted group.
+- **Rider scopes `contacts:read` and `contacts:block`:** the owner can mint them; they are off by default and no route uses them yet.
 
 ### Fixed
 
@@ -22,6 +26,14 @@ All notable changes to this project will be documented in this file.
 - **`x0x user-id adopt` could replace the owner key under a live `x0xd`:** it now refuses while the instance lock (`instance.lock` in the data directory) is held or cannot be checked, on all platforms including Windows. On macOS and Linux it also refuses while the `x0xd` process recorded there exists, even one that does not answer, or while autostart would start it again.
 
 The `x0x stop --for-good`, `x0x autostart`, `x0x start` and `x0x user-id adopt` fixes change no wire format, HTTP API or CLI flag.
+
+### Changed
+
+- **MCP `2026-07-28` push events, monotonic `/rider/events` cursors, and scope-gated CRDT `task:changed` (0.68, #2812):** `x0x mcp` now serves protocol revisions `2024-11-05`, `2025-11-25`, and `2026-07-28` over stdio, with per-request version selection in `_meta` and `server/discover`. `2026-07-28` clients can use the MCP Events extension (`io.modelcontextprotocol/events`, SEP-3415, push-only `delivery: ["push"]`, refusing `events/poll` and webhooks; no `io.modelcontextprotocol/tasks` or Streamable HTTP): `events/list` advertises `x0x.rider_dm`, `x0x.owner_dm`, and `x0x.group_message`, plus `x0x.direct_send` when the rider token holds `dm:send` and `x0x.task_changed` when it holds `tasks:read`/`tasks:write`. Legacy `2024-11-05`/`2025-11-25` push (`notifications/resources/updated` and `notifications/message`) stays intact and now also forwards `direct_send.*` (metadata only, replay-deduplicated), `resync`, and `task:changed`. `GET /rider/events` replaces its non-monotonic SSE `id:` with an opaque monotonic cursor (`r1:<high_water>:<seq>`), accepts optional `?cursor=`, and streams metadata-only `task:changed` (`{list_id, origins}`) gated live on `tasks:read`/`tasks:write` plus granted group membership (still requiring `inbox:read`; personal and ungranted lists are never emitted; mid-stream scope/group revocation stops delivery immediately). `GET /rider/inbox` adds `oldest_retained`, and `events/stream` emits an opaque monotonic cursor (`v1:<high_water>:<seq>`), reconciles late-verified rows across reconnects, and maps `resync`, `resync_required`, CRDT `lagged: true`, and unprovable gaps to `truncated: true`. Local-only; no wire change.
+
+### Documentation
+
+- **MCP server guide:** [docs/mcp.md](docs/mcp.md) covers client configuration, protocol versions, tools, push events and security for `x0x mcp`.
 
 ## [0.67.2] - 2026-12-23
 

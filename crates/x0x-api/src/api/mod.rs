@@ -690,7 +690,10 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "harness events",
         description: "Scoped per-rider SSE event stream with live revocation termination (inbox:read)",
         category: "identity",
-        request: RequestSpec::Fields(&[RequestField::query("after_id", false)]),
+        request: RequestSpec::Fields(&[
+            RequestField::query("after_id", false),
+            RequestField::query_api_only("cursor"),
+        ]),
     },
     EndpointDef {
         method: Method::Post,
@@ -730,6 +733,22 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::body("deliver_until_ms", false),
             RequestField::body_as("queue_on_ack_timeout_ms", false, "--queue-on-timeout"),
         ]),
+    },
+    EndpointDef {
+        method: Method::Get,
+        path: "/rider/node",
+        cli_name: "harness node",
+        description: "Sanitized daemon connectivity, identity, and rider token state (inbox:read)",
+        category: "identity",
+        request: RequestSpec::None,
+    },
+    EndpointDef {
+        method: Method::Get,
+        path: "/rider/groups",
+        cli_name: "harness groups",
+        description: "List active named groups granted to the rider token (inbox:read)",
+        category: "identity",
+        request: RequestSpec::None,
     },
     EndpointDef {
         method: Method::Post,
