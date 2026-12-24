@@ -454,6 +454,18 @@ impl AclAdmin {
         }
     }
 
+    /// Whether [`Self::install_exec`] would accept `effective`. Only this
+    /// manager replaces the exec service's policy, always under the exec
+    /// plane mutex, so the answer holds until the caller releases it.
+    fn check_exec_installable(&self, effective: &ExecPolicy) -> Result<(), String> {
+        match self.sink.get() {
+            Some(sink) => {
+                x0x::exec::exec_reload_compatible(&sink.exec_service.current_policy(), effective)
+            }
+            None => Ok(()),
+        }
+    }
+
     /// `GET /acl/connect`.
     pub(super) async fn list_connect(&self) -> serde_json::Value {
         self.connect.lock().await.listing()
@@ -508,16 +520,16 @@ impl AclAdmin {
         let mut state = self.exec.lock().await;
         let (value, next) = prepare_add::<ExecPlane>(&state, spec, install_has_owner)?;
         if let Some((overlay, effective)) = next {
+            // Must precede the write: an entry persisted by a refused add
+            // would silently grant exec at the next start.
+            self.check_exec_installable(&effective)
+                .map_err(AclAdminError::Internal)?;
             if let Err(e) = write_overlay(&state.overlay_path, &overlay).await {
                 // #1101: after the rename the file already holds the new
                 // overlay — commit it (and install the effective policy)
                 // so memory agrees with disk, then still fail: the write
                 // is not confirmed durable.
                 if e.crossed_rename() {
-                    // P3-3 (round 2): install failing here mirrors the
-                    // pre-existing success-path ordering below (write OK,
-                    // install fails => not committed); the on-disk overlay
-                    // applies at next start.
                     if let Err(install) = self.install_exec(&effective) {
                         return Err(AclAdminError::Internal(install));
                     }

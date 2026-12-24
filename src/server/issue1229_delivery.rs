@@ -864,3 +864,57 @@ async fn issue2534_resync_hold_refuses_stored_delivery() -> Result<()> {
     assert!(super::delivery_gate::history_record_delivery_refused(&state, &anon_rec).await);
     Ok(())
 }
+
+/// v0.68 audit H3: a sender id that cannot be parsed cannot be checked for
+/// revocation, so every stored path refuses it. A missing author still passes.
+#[tokio::test]
+async fn unreadable_author_is_refused_and_a_valid_sender_passes() -> Result<()> {
+    let (state, _dir) = secure_endpoint_test_state().await?;
+    let clean_hex = hex_id(AgentKeypair::generate()?.agent_id().as_bytes());
+    let rows = |author: Option<&str>| {
+        [
+            Scope::Dm(clean_hex.clone()),
+            Scope::Group("h3-group".into()),
+            Scope::Topic("h3-topic".into()),
+        ]
+        .map(|scope| text_row(scope, author.map(str::to_string), None, "h3", 1))
+    };
+
+    let not_hex = "zz".repeat(32);
+    let too_long = format!("{clean_hex}00");
+    for bad in ["", "zz", "abcd", &clean_hex[..63], &not_hex, &too_long] {
+        assert!(
+            super::delivery_gate::stored_sender_delivery_refused(&state, bad).await,
+            "{bad:?}"
+        );
+        assert!(
+            super::delivery_gate::stored_dm_delivery_refused(&state, Some(bad), None).await,
+            "{bad:?}"
+        );
+        for row in rows(Some(bad)) {
+            assert_eq!(
+                super::delivery_gate::history_record_delivery_decision(&state, &row).await,
+                super::delivery_gate::DeliveryDecision::Refuse,
+                "{bad:?} in {:?}",
+                row.scope
+            );
+        }
+    }
+
+    assert!(!super::delivery_gate::stored_sender_delivery_refused(&state, &clean_hex).await);
+    assert!(
+        !super::delivery_gate::stored_dm_delivery_refused(&state, Some(&clean_hex), None).await
+    );
+    assert!(!super::delivery_gate::stored_dm_delivery_refused(&state, None, None).await);
+    for author in [Some(clean_hex.as_str()), None] {
+        for row in rows(author) {
+            assert_eq!(
+                super::delivery_gate::history_record_delivery_decision(&state, &row).await,
+                super::delivery_gate::DeliveryDecision::Allow,
+                "{author:?} in {:?}",
+                row.scope
+            );
+        }
+    }
+    Ok(())
+}
