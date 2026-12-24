@@ -115,7 +115,8 @@ pub struct WebhookConfig {
     pub signing_secret_file: Option<PathBuf>,
     /// Event selectors (`dm`, `mention`, `direct_send`, `group:<group_id>`, `topic:<topic>`,
     /// `grant.data_changed`, `grant`, `system`, `identity`, `presence`, `owner`, `harness`,
-    /// `group.discovered`).
+    /// `group.discovered`, `group_lifecycle`, `call`, `file`, `kv`, `task`, `a2a`,
+    /// `direct_request`).
     #[serde(default)]
     pub events: Vec<String>,
     /// Optional 64-hex sender allowlist; when non-empty, only verified DMs from listed senders are delivered.
@@ -539,6 +540,13 @@ enum EventFilter {
     Owner,
     Harness,
     GroupDiscovered,
+    GroupLifecycle,
+    Call,
+    File,
+    Kv,
+    Task,
+    A2a,
+    DirectRequest,
 }
 
 fn parse_event_filter(raw: &str) -> Result<EventFilter, WebhookConfigError> {
@@ -551,6 +559,13 @@ fn parse_event_filter(raw: &str) -> Result<EventFilter, WebhookConfigError> {
         "owner" => return Ok(EventFilter::Owner),
         "harness" => return Ok(EventFilter::Harness),
         "group.discovered" => return Ok(EventFilter::GroupDiscovered),
+        "group_lifecycle" => return Ok(EventFilter::GroupLifecycle),
+        "call" => return Ok(EventFilter::Call),
+        "file" => return Ok(EventFilter::File),
+        "kv" => return Ok(EventFilter::Kv),
+        "task" => return Ok(EventFilter::Task),
+        "a2a" => return Ok(EventFilter::A2a),
+        "direct_request" => return Ok(EventFilter::DirectRequest),
         _ => {}
     }
     if raw == "grant" || raw == crate::server::data_read::GRANT_DATA_CHANGED_EVENT {
@@ -710,8 +725,21 @@ impl ValidatedWebhook {
                     | EventFilter::Owner
                     | EventFilter::Harness
                     | EventFilter::GroupDiscovered
+                    | EventFilter::GroupLifecycle
+                    | EventFilter::Call
+                    | EventFilter::File
+                    | EventFilter::Kv
+                    | EventFilter::Task
+                    | EventFilter::A2a
+                    | EventFilter::DirectRequest
             )
         })
+    }
+
+    fn wants_direct_request(&self) -> bool {
+        self.events
+            .iter()
+            .any(|e| matches!(e, EventFilter::DirectRequest))
     }
 
     fn matches_broadcast_event(&self, event_type: &str) -> bool {
@@ -720,8 +748,30 @@ impl ValidatedWebhook {
             EventFilter::Identity => event_type.starts_with("identity."),
             EventFilter::Presence => event_type.starts_with("presence."),
             EventFilter::Owner => event_type.starts_with("owner."),
-            EventFilter::Harness => event_type.starts_with("harness."),
+            EventFilter::Harness => {
+                event_type.starts_with("harness.")
+                    || event_type == super::harness_supervisor::HARNESS_UNREAD_MANUAL_WAKE_EVENT
+            }
             EventFilter::GroupDiscovered => event_type == "group.discovered",
+            EventFilter::GroupLifecycle => {
+                event_type == super::sse::GROUP_JOIN_REQUEST_EVENT
+                    || event_type.starts_with("group.join_request.")
+                    || super::sse::is_group_lifecycle_event(event_type)
+            }
+            EventFilter::Call => event_type.starts_with("call."),
+            EventFilter::File => {
+                event_type.starts_with("file:") && event_type != super::routes::FILE_PROGRESS_EVENT
+            }
+            EventFilter::Kv => event_type.starts_with("kv:"),
+            EventFilter::Task => event_type.starts_with("task:"),
+            EventFilter::A2a => matches!(
+                event_type,
+                super::a2a_events::A2A_PUSH_EVENT | super::a2a_events::A2A_STREAM_END_EVENT
+            ),
+            EventFilter::DirectRequest => {
+                event_type == super::sse::DIRECT_REQUEST_EVENT
+                    || event_type.starts_with("direct.request.")
+            }
             EventFilter::Dm
             | EventFilter::Mention
             | EventFilter::DirectSend
@@ -1881,6 +1931,7 @@ impl WebhookService {
         let mut grant_data_subscribers: Vec<TargetSubscriber> = Vec::new();
         let mut broadcast_subscribers: Vec<TargetSubscriber> = Vec::new();
         let mut direct_send_subscribers: Vec<TargetSubscriber> = Vec::new();
+        let mut direct_request_subscribers: Vec<TargetSubscriber> = Vec::new();
         let mut group_subscribers: std::collections::HashMap<String, Vec<TargetSubscriber>> =
             std::collections::HashMap::new();
         let mut group_query_aliases: std::collections::HashMap<String, Vec<String>> =
@@ -1917,6 +1968,9 @@ impl WebhookService {
             }
             if target.config.wants_broadcast() {
                 broadcast_subscribers.push(make_sub());
+            }
+            if target.config.wants_direct_request() {
+                direct_request_subscribers.push(make_sub());
             }
             if target.config.wants_direct_send() {
                 direct_send_subscribers.push(make_sub());
@@ -2086,6 +2140,23 @@ impl WebhookService {
                     broadcast_subscribers,
                     b_dedupe,
                     b_cancel,
+                )
+                .await;
+            });
+        }
+
+        if !direct_request_subscribers.is_empty() {
+            let dr_state = Arc::clone(&state);
+            let dr_rx = state.dm_requests.subscribe();
+            let dr_dedupe = Arc::clone(&dedupe);
+            let dr_cancel = self.cancel.clone();
+            tasks.spawn(async move {
+                run_direct_request_source(
+                    dr_state,
+                    dr_rx,
+                    direct_request_subscribers,
+                    dr_dedupe,
+                    dr_cancel,
                 )
                 .await;
             });
@@ -2357,6 +2428,8 @@ async fn run_dm_source(
     // Live tap before history backfill (same seam as sse.rs).
     let mut rx = state.agent.subscribe_direct();
     let mut shutdown_rx = state.shutdown_notify.subscribe();
+    let local_agent_hex = hex::encode(state.agent.agent_id().as_bytes());
+    let mut lag_seq: u64 = 0;
 
     let min_since_ms = subscribers.iter().filter_map(|s| s.backfill_since_ms).min();
 
@@ -2438,6 +2511,19 @@ async fn run_dm_source(
                 let Some(msg) = maybe_msg else {
                     break;
                 };
+                let evicted = rx.take_evicted();
+                if evicted > 0 {
+                    tracing::warn!(evicted, "webhook dm source lost queued direct messages");
+                    lag_seq = lag_seq.wrapping_add(1);
+                    enqueue_resync_item(
+                        &local_agent_hex,
+                        "dm",
+                        super::sse::DIRECT_MESSAGE_RESYNC_STREAM,
+                        evicted,
+                        lag_seq,
+                        &subscribers,
+                    );
+                }
                 if msg
                     .trust_decision
                     .is_some_and(|d| d != x0x::trust::TrustDecision::Accept)
@@ -3024,6 +3110,49 @@ async fn run_topic_source(
     }
 }
 
+/// Tell subscribers that `skipped` events of `stream` were lost, as a
+/// `<source>.resync` item.
+fn enqueue_resync_item(
+    local_agent_hex: &str,
+    source: &str,
+    stream: &str,
+    skipped: u64,
+    seq: u64,
+    subscribers: &[TargetSubscriber],
+) {
+    let now_ms = unix_now_ms();
+    let dedupe_key = format!("{source}:resync:{now_ms}:{seq}");
+    let raw_text = serde_json::json!({
+        "type": super::sse::RESYNC_EVENT,
+        "stream": stream,
+        "skipped": skipped,
+    })
+    .to_string();
+    for sub in subscribers {
+        let queued = QueuedWebhookItem {
+            dedupe_key: dedupe_key.clone(),
+            lane: Lane::Fast,
+            enqueued_at_ms: now_ms,
+            item: WebhookPayloadItem {
+                kind: format!("{source}.resync"),
+                from: local_agent_hex.to_string(),
+                from_name: None,
+                group_id: None,
+                topic: None,
+                ts: now_ms,
+                text: format_item_text(&raw_text, sub.config.body_mode, sub.config.max_text_chars),
+                msg_id: None,
+                request_id: None,
+                grant_id: None,
+                store_id: None,
+                revision: None,
+                flags: vec!["resync".to_string()],
+            },
+        };
+        try_enqueue_to_target(&sub.stats, &sub.tx, queued);
+    }
+}
+
 async fn enqueue_broadcast_event_to_webhooks(
     local_agent_hex: &str,
     event: &super::sse::SseEvent,
@@ -3064,15 +3193,17 @@ async fn enqueue_broadcast_event_to_webhooks(
     let lane = if event.event_type.starts_with("system.")
         || event.event_type.starts_with("identity.")
         || event.event_type == "status"
+        || event.event_type.starts_with("call.")
+        || event.event_type == super::sse::DIRECT_REQUEST_EVENT
+        || event.event_type == super::harness_supervisor::HARNESS_UNREAD_MANUAL_WAKE_EVENT
     {
         Lane::Fast
     } else {
         Lane::Batch
     };
-    let from = event
-        .data
-        .get("agent_id")
-        .and_then(|v| v.as_str())
+    let from = ["agent_id", "sender_agent_id", "sender"]
+        .iter()
+        .find_map(|key| event.data.get(key).and_then(|v| v.as_str()))
         .unwrap_or(local_agent_hex)
         .to_ascii_lowercase();
     let group_id = event
@@ -3151,6 +3282,12 @@ async fn run_broadcast_source(
                             }
                             last_revocation_status = event.data.clone();
                         }
+                        if super::a2a_events::is_a2a_event(&event)
+                            && !super::a2a_events::live_a2a_event_allowed(&state, &event, true)
+                                .await
+                        {
+                            continue;
+                        }
                         enqueue_broadcast_event_to_webhooks(
                             &local_agent_hex,
                             &event,
@@ -3164,8 +3301,17 @@ async fn run_broadcast_source(
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                         tracing::warn!(
                             skipped,
-                            "webhook broadcast source lagged; identity.revoked events may be lost"
+                            "webhook broadcast source lagged; subscribers get a resync item"
                         );
+                        enqueue_resync_item(
+                            &local_agent_hex,
+                            super::sse::BROADCAST_RESYNC_STREAM,
+                            super::sse::BROADCAST_RESYNC_STREAM,
+                            skipped,
+                            seq,
+                            &subscribers,
+                        );
+                        seq = seq.wrapping_add(1);
                         let (_, status) =
                             super::push_bridges::current_revocation_status(&state).await;
                         if status != last_revocation_status {
@@ -3180,6 +3326,58 @@ async fn run_broadcast_source(
                             .await;
                             seq = seq.wrapping_add(1);
                         }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
+async fn run_direct_request_source(
+    state: Arc<AppState>,
+    mut rx: tokio::sync::broadcast::Receiver<x0x::dm_requests::DmRequestSummary>,
+    subscribers: Vec<TargetSubscriber>,
+    dedupe: Arc<StdMutex<WebhookDedupeStore>>,
+    cancel: CancellationToken,
+) {
+    let mut shutdown_rx = state.shutdown_notify.subscribe();
+    let local_agent_hex = hex::encode(state.agent.agent_id().as_bytes());
+    let mut seq: u64 = 0;
+
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            () = state.shutdown_started.cancelled() => break,
+            _ = shutdown_rx.changed() => break,
+            res = rx.recv() => {
+                seq = seq.wrapping_add(1);
+                match res {
+                    Ok(summary) => {
+                        let event = super::sse::SseEvent {
+                            event_type: super::sse::DIRECT_REQUEST_EVENT.to_string(),
+                            data: serde_json::json!(summary),
+                        };
+                        enqueue_broadcast_event_to_webhooks(
+                            &local_agent_hex,
+                            &event,
+                            seq,
+                            &subscribers,
+                            &dedupe,
+                        )
+                        .await;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, "webhook direct_request source lagged");
+                        enqueue_resync_item(
+                            &local_agent_hex,
+                            "direct_request",
+                            super::sse::DIRECT_REQUEST_EVENT,
+                            skipped,
+                            seq,
+                            &subscribers,
+                        );
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
@@ -3213,43 +3411,15 @@ async fn run_direct_send_source(
                             skipped,
                             "webhook direct_send source lagged behind broadcast stream"
                         );
-                        let now_ms = unix_now_ms();
                         lag_seq = lag_seq.wrapping_add(1);
-                        let raw_text = serde_json::json!({
-                            "type": "resync",
-                            "stream": "direct_send",
-                            "skipped": skipped,
-                        })
-                        .to_string();
-                        let dedupe_key = format!("direct_send:resync:{now_ms}:{lag_seq}");
-                        for sub in &subscribers {
-                            let text = format_item_text(
-                                &raw_text,
-                                sub.config.body_mode,
-                                sub.config.max_text_chars,
-                            );
-                            let queued = QueuedWebhookItem {
-                                dedupe_key: dedupe_key.clone(),
-                                lane: Lane::Fast,
-                                enqueued_at_ms: now_ms,
-                                item: WebhookPayloadItem {
-                                    kind: "direct_send.resync".to_string(),
-                                    from: local_agent_hex.clone(),
-                                    from_name: None,
-                                    group_id: None,
-                                    topic: None,
-                                    ts: now_ms,
-                                    text,
-                                    msg_id: None,
-                                    request_id: None,
-                                    grant_id: None,
-                                    store_id: None,
-                                    revision: None,
-                                    flags: vec!["resync".to_string()],
-                                },
-                            };
-                            try_enqueue_to_target(&sub.stats, &sub.tx, queued);
-                        }
+                        enqueue_resync_item(
+                            &local_agent_hex,
+                            "direct_send",
+                            "direct_send",
+                            skipped,
+                            lag_seq,
+                            &subscribers,
+                        );
                         continue;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -3774,6 +3944,12 @@ mod lag_tests {
         ));
         let item = tokio::time::timeout(Duration::from_secs(5), item_rx.recv())
             .await
+            .expect("resync after lag")
+            .expect("source alive");
+        assert_eq!(item.item.kind, "broadcast.resync");
+        assert_eq!(item.item.flags, ["resync"]);
+        let item = tokio::time::timeout(Duration::from_secs(5), item_rx.recv())
+            .await
             .expect("status after lag")
             .expect("source alive");
         assert_eq!(item.item.kind, push_bridges::SYSTEM_REVOCATION_STATUS_EVENT);
@@ -3786,12 +3962,16 @@ mod lag_tests {
             "{item:?}"
         );
 
-        // A second lag with the same status delivers nothing. The status
-        // change after it proves that the source handled that lag.
+        // A second lag with the same status delivers only the resync item.
         overflow(&tx);
         let _ = tx.send(push_bridges::revocation_status_event(
             push_bridges::revocation_status_event_data(false, None),
         ));
+        let resync = tokio::time::timeout(Duration::from_secs(5), item_rx.recv())
+            .await
+            .expect("resync after the second lag")
+            .expect("source alive");
+        assert_eq!(resync.item.kind, "broadcast.resync");
         let next = tokio::time::timeout(Duration::from_secs(5), item_rx.recv())
             .await
             .expect("status change after the second lag")
@@ -3813,7 +3993,7 @@ mod lag_tests {
 mod harness_selector_tests {
     use super::*;
     use crate::server::harness_supervisor::{
-        FOREIGN_WAKE_BLOCKED_EVENT, FOREIGN_WAKE_UNBLOCKED_EVENT,
+        FOREIGN_WAKE_BLOCKED_EVENT, FOREIGN_WAKE_UNBLOCKED_EVENT, HARNESS_UNREAD_MANUAL_WAKE_EVENT,
     };
     use crate::server::sse::SseEvent;
 
@@ -3861,6 +4041,10 @@ mod harness_selector_tests {
                 event_type: FOREIGN_WAKE_UNBLOCKED_EVENT.to_string(),
                 data: serde_json::json!({ "label": "pi", "reason": "version_verified" }),
             },
+            SseEvent {
+                event_type: HARNESS_UNREAD_MANUAL_WAKE_EVENT.to_string(),
+                data: serde_json::json!({ "label": "pi" }),
+            },
         ];
         for (seq, event) in (0..).zip(&events) {
             enqueue_broadcast_event_to_webhooks(&local_agent, event, seq, &subscribers, &dedupe)
@@ -3875,5 +4059,182 @@ mod harness_selector_tests {
         }
         assert!(harness_rx.try_recv().is_err());
         assert!(other_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn each_selector_matches_only_its_own_events() {
+        let cases: [(&str, &[&str]); 7] = [
+            ("call", &["call.incoming", "call.state"]),
+            (
+                "file",
+                &[
+                    "file:offer",
+                    "file:request",
+                    "file:accepted",
+                    "file:rejected",
+                    "file:declined",
+                    "file:failed",
+                    "file:complete",
+                ],
+            ),
+            ("kv", &["kv:changed", "kv:evicted"]),
+            ("task", &["task:changed"]),
+            ("a2a", &["a2a.push", "a2a.stream_end"]),
+            (
+                "direct_request",
+                &[
+                    "direct.request",
+                    "direct.request.accepted",
+                    "direct.request.dropped",
+                ],
+            ),
+            (
+                "group_lifecycle",
+                &[
+                    "group.join_request",
+                    "group.join_request.resolved",
+                    "group.join_request_outcome",
+                    "group.join_status",
+                    "group.keys_ready",
+                    "group.epoch_changed",
+                    "group.member_changed",
+                    "group.updated",
+                ],
+            ),
+        ];
+        let never = [
+            "file:progress",
+            "a2a.stream",
+            "group.discovered",
+            "group.secure_message",
+            "message",
+        ];
+        for (selector, own) in &cases {
+            let (sub, _rx) = subscriber(&[selector]);
+            for (_, events) in &cases {
+                for event in *events {
+                    assert_eq!(
+                        sub.config.matches_broadcast_event(event),
+                        own.contains(event),
+                        "{selector} / {event}"
+                    );
+                }
+            }
+            for event in never {
+                assert!(
+                    !sub.config.matches_broadcast_event(event),
+                    "{selector} / {event}"
+                );
+            }
+        }
+    }
+
+    async fn next_item(rx: &mut mpsc::Receiver<QueuedWebhookItem>) -> WebhookPayloadItem {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("webhook item")
+            .expect("source alive")
+            .item
+    }
+
+    fn dedupe_in(dir: &tempfile::TempDir) -> Arc<StdMutex<WebhookDedupeStore>> {
+        Arc::new(StdMutex::new(
+            WebhookDedupeStore::open(&dir.path().join("hook.db")).expect("dedupe store"),
+        ))
+    }
+
+    #[tokio::test]
+    async fn direct_request_selector_delivers_requests_and_resyncs_on_lag() {
+        let (state, dir) = crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+            .await
+            .expect("state");
+        let (sub, mut items) = subscriber(&["direct_request"]);
+        let summary = |id: &str| x0x::dm_requests::DmRequestSummary {
+            id: id.to_string(),
+            request_id: "01".repeat(16),
+            sender_agent_id: "aa".repeat(32),
+            sender_machine_id: "bb".repeat(32),
+            sender_user_id: String::new(),
+            origin_authenticated: true,
+            content_type: "text/plain".to_string(),
+            payload_bytes: 2,
+            preview: Some("hi".to_string()),
+            received_at_ms: 1,
+            expires_at_ms: 2,
+            protocol_version: 1,
+        };
+        let (tx, rx) = tokio::sync::broadcast::channel(1);
+        for id in ["lost", "kept"] {
+            tx.send(summary(id)).expect("receiver");
+        }
+        let cancel = CancellationToken::new();
+        let source = tokio::spawn(run_direct_request_source(
+            state,
+            rx,
+            vec![sub],
+            dedupe_in(&dir),
+            cancel.clone(),
+        ));
+        assert_eq!(next_item(&mut items).await.kind, "direct_request.resync");
+        let item = next_item(&mut items).await;
+        assert_eq!(item.kind, "direct.request");
+        assert_eq!(item.from, "aa".repeat(32));
+        assert!(
+            item.text.as_deref().is_some_and(|t| t.contains("kept")),
+            "{item:?}"
+        );
+        cancel.cancel();
+        source.await.expect("source task");
+    }
+
+    #[tokio::test]
+    async fn dm_source_reports_evicted_messages() {
+        let (state, dir) = crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+            .await
+            .expect("state");
+        let config = ValidatedWebhook::validate(&WebhookConfig {
+            name: "dm".to_string(),
+            url: "https://example.com/hook".to_string(),
+            events: vec!["dm".to_string()],
+            ..WebhookConfig::default()
+        })
+        .expect("webhook config");
+        let (tx, mut items) = mpsc::channel(16);
+        let sub = TargetSubscriber {
+            stats: Arc::new(WebhookStats::from_validated(&config)),
+            config: Arc::new(config),
+            tx,
+            backfill_since_ms: None,
+        };
+        let cancel = CancellationToken::new();
+        let before = state.agent.direct_messaging().subscriber_count();
+        let source = tokio::spawn(run_dm_source(
+            Arc::clone(&state),
+            vec![sub],
+            dedupe_in(&dir),
+            cancel.clone(),
+        ));
+        while state.agent.direct_messaging().subscriber_count() == before {
+            tokio::task::yield_now().await;
+        }
+        for i in 0..8_200u32 {
+            state
+                .agent
+                .direct_messaging()
+                .handle_incoming(
+                    x0x::identity::MachineId([0xb2; 32]),
+                    x0x::identity::AgentId([0x8a; 32]),
+                    format!("dm {i}").into_bytes(),
+                    true,
+                    Some(x0x::trust::TrustDecision::Accept),
+                    None,
+                )
+                .await;
+        }
+        let item = next_item(&mut items).await;
+        assert_eq!(item.kind, "dm.resync");
+        assert_eq!(item.flags, ["resync"]);
+        cancel.cancel();
+        source.await.expect("source task");
     }
 }

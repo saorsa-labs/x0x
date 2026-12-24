@@ -4,13 +4,24 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Push events for state that apps had to poll:** `GET /events`, `/ws` and `/ws/direct` now carry `group.secure_message` (ids and metadata of an encrypted group message, never its text or ciphertext), `file:accepted`, `file:rejected`, `file:declined`, `file:failed` and `file:progress` (at most one per 250 ms for each transfer), `grant.issued`, `grant.renewed`, `grant.received` and `grant.revoked`, `names.suggestion_received` and `names.changed`, and `key_move.*`. Grant, names and key-move events need the durable API token. These are local API events; nothing changes on the wire.
+- **`file:complete` on the sending daemon:** the event is now sent on both sides and adds `direction`, `remote_agent_id`, `status`, `bytes_transferred` and `total_size`. Only the receiving side has `path`.
+- **Webhook selectors `call`, `file`, `kv`, `task`, `a2a`, `direct_request` and `group_lifecycle`.** `file` leaves out `file:progress`, and `a2a` leaves out stream chunks.
+- **A2A events on `GET /direct/events?include_protocol=true`** for the durable API token, with the same replay as `/ws/direct`.
+
 ### Fixed
 
+- **Lost events are now reported:** `/events` sends a `broadcast` resync when it lags, as `/ws` does; `/peers/events` sends `peer-lifecycle`; `/direct/events` and `/ws/direct` send `direct_message` when the daemon drops queued DMs; lost revocations send `identity.revoked`. Webhook sinks get a `broadcast.resync`, `direct_request.resync` or `dm.resync` item.
+- **WebSocket clients are told about lost topic messages:** when a `/ws` session loses frames of a subscribed topic, it gets `{"type":"resync","stream":"topic","topic":"<topic>"}`, at most one pending per topic. Read `GET /history?scope=topic:<topic>` again.
+- **`harness_unread_manual_wake` reaches webhooks and the GUI:** the webhook `harness` selector and the GUI matched only `harness.*`.
+- **Browser session tokens see the changes they can already read:** `identity.revoked`, `group.discovered` for groups this daemon does not hold, and `owner.synced` limited to the `devices` and `home` registers.
 - **macOS `x0x stop --for-good` and `x0x autostart` failed while launchd was still unloading the job:** both now wait up to 25 s (65 s for a job that runs the launcher) for launchd to remove the job, and retry when launchd reports that it is busy. `x0x autostart` also waits for the old `x0xd` to exit and enables the job before it loads it. `x0x autostart --remove` deletes the job file only after launchd has removed the job.
 - **`x0x start` reported success with no daemon:** it now fails when, after the wait, `x0xd` is not running and its autostart job is not loaded. On macOS it also loads the job again if launchd removed it during the start.
 - **`x0x user-id adopt` could replace the owner key under a live `x0xd`:** it now refuses while the instance lock (`instance.lock` in the data directory) is held or cannot be checked, on all platforms including Windows. On macOS and Linux it also refuses while the `x0xd` process recorded there exists, even one that does not answer, or while autostart would start it again.
 
-No wire, HTTP API or CLI flag change.
+The `x0x stop --for-good`, `x0x autostart`, `x0x start` and `x0x user-id adopt` fixes change no wire format, HTTP API or CLI flag.
 
 ## [0.67.2] - 2026-12-23
 

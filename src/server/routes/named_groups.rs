@@ -45607,6 +45607,54 @@ pub(in crate::server) async fn spawn_secure_group_chat_listener(
     })]
 }
 
+/// The ids of one encrypted group message. It has no body, ciphertext or
+/// mentions: the app reads the message through `/history`.
+struct SecureMessageNotice {
+    group_id: String,
+    msg_id: [u8; 32],
+    sender: String,
+    sub_agent_id: Option<String>,
+    sent_at_ms: u64,
+    secret_epoch: u64,
+    direction: &'static str,
+}
+
+fn emit_secure_message(state: &AppState, notice: &SecureMessageNotice, stored: bool) {
+    let mut data = serde_json::json!({
+        "group_id": notice.group_id,
+        "msg_id": hex::encode(notice.msg_id),
+        "sender": notice.sender,
+        "sent_at_ms": notice.sent_at_ms,
+        "secret_epoch": notice.secret_epoch,
+        "direction": notice.direction,
+        "stored": stored,
+    });
+    if let Some(sub_agent_id) = &notice.sub_agent_id {
+        data["sub_agent_id"] = serde_json::json!(sub_agent_id);
+    }
+    crate::server::sse::emit_broadcast(state, crate::server::sse::GROUP_SECURE_MESSAGE_EVENT, data);
+}
+
+/// The send path queues its history row, so wait for the writer before the
+/// event invites a client to read that row.
+fn emit_sent_secure_message(state: &Arc<AppState>, notice: SecureMessageNotice) {
+    let task_state = Arc::clone(state);
+    state.spawn_detached(async move {
+        let stored = match task_state.agent.history() {
+            Some(history) => {
+                history.settle().await;
+                let store = Arc::clone(history.store());
+                let msg_id = notice.msg_id;
+                tokio::task::spawn_blocking(move || store.get_by_msg_id(msg_id))
+                    .await
+                    .is_ok_and(|row| matches!(row, Ok(Some(_))))
+            }
+            None => false,
+        };
+        emit_secure_message(&task_state, &notice, stored);
+    });
+}
+
 /// `POST /groups/:id/secure/send` — AEAD-encrypt and publish a message to an
 /// `MlsEncrypted` (TreeKEM or GSS) group. Reuses `secure_group_encrypt`'s full
 /// ADR-0039 rider ladder, quarantine gates, and `record_mls_history` while
@@ -45662,6 +45710,9 @@ pub(in crate::server) async fn secure_group_send(
 
     let sender_daemon_id = hex::encode(state.agent.agent_id().as_bytes());
     let sent_at_ms = x0x::dm::now_unix_ms();
+    let sub_agent_id = rider_provenance
+        .as_ref()
+        .map(|prov| prov.sub_agent_id.clone());
     let envelope = SecureGroupMessageEnvelope {
         version: 1,
         content_type: SECURE_GROUP_MSG_CONTENT_TYPE.to_string(),
@@ -45732,7 +45783,7 @@ pub(in crate::server) async fn secure_group_send(
         ciphertext_b64: ciphertext_b64.clone(),
         nonce_b64,
         secure_plane: secure_plane.clone(),
-        sender_daemon_id,
+        sender_daemon_id: sender_daemon_id.clone(),
         sender_pubkey_b64: BASE64.encode(signing_kp.public_key().as_bytes()),
         daemon_signature_hex: hex::encode(sig.as_bytes()),
     };
@@ -45749,6 +45800,27 @@ pub(in crate::server) async fn secure_group_send(
         }
     }
     let _ = state.rider_wake_tx.send(());
+    emit_sent_secure_message(
+        &state,
+        SecureMessageNotice {
+            group_id: stable_group_id.clone(),
+            msg_id: msg_id
+                .as_deref()
+                .and_then(|id| hex::decode(id).ok()?.try_into().ok())
+                .unwrap_or_else(|| {
+                    x0x::history::HistoryRecord::compute_epoch_msg_id(
+                        &stable_group_id,
+                        secret_epoch,
+                        &env_bytes,
+                    )
+                }),
+            sender: sender_daemon_id,
+            sub_agent_id,
+            sent_at_ms,
+            secret_epoch,
+            direction: "outbound",
+        },
+    );
 
     let mut body = serde_json::json!({
         "ok": true,
@@ -45947,15 +46019,26 @@ pub(in crate::server) async fn ingest_secure_group_wire_frame(
         .await?;
     }
 
-    if let Some(history) = state.agent.history() {
-        let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap_or(i64::MAX);
-        let msg_id = x0x::history::HistoryRecord::compute_epoch_msg_id(
+    let notice = SecureMessageNotice {
+        group_id: stable_group_id.clone(),
+        msg_id: x0x::history::HistoryRecord::compute_epoch_msg_id(
             &stable_group_id,
             frame.secret_epoch,
             &plaintext,
-        );
-        history.record(x0x::history::HistoryRecord {
-            msg_id,
+        ),
+        sender: frame.sender_daemon_id.clone(),
+        sub_agent_id: env
+            .rider_provenance
+            .as_ref()
+            .map(|prov| prov.sub_agent_id.clone()),
+        sent_at_ms: env.sent_at_ms,
+        secret_epoch: frame.secret_epoch,
+        direction: "inbound",
+    };
+    let recorded = if let Some(history) = state.agent.history() {
+        let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap_or(i64::MAX);
+        let record = x0x::history::HistoryRecord {
+            msg_id: notice.msg_id,
             scope: x0x::history::Scope::Group(stable_group_id),
             author_agent: Some(frame.sender_daemon_id),
             author_machine: None,
@@ -45974,9 +46057,34 @@ pub(in crate::server) async fn ingest_secure_group_wire_frame(
             thread_parent: None,
             ingress_sender_agent: None,
             logical_request_id: None,
-        });
-    }
+        };
+        Some(history.record_committed(record).await)
+    } else {
+        None
+    };
     let _ = state.rider_wake_tx.send(());
+    match recorded {
+        // A replayed frame: the first copy already sent the event.
+        Some(Ok(x0x::history::InsertOutcome::Duplicate)) => {}
+        Some(Ok(_)) => emit_secure_message(state, &notice, true),
+        Some(Err(error)) => {
+            if matches!(
+                error,
+                x0x::error::HistoryError::WriterBackpressured
+                    | x0x::error::HistoryError::WriterClosed
+            ) {
+                if let Some(history) = state.agent.history() {
+                    history
+                        .counters()
+                        .dropped_full
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            tracing::warn!(group_id = %notice.group_id, %error, "secure group message not stored");
+            emit_secure_message(state, &notice, false);
+        }
+        None => emit_secure_message(state, &notice, false),
+    }
     Ok(true)
 }
 

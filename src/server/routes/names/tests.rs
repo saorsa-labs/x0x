@@ -1070,9 +1070,18 @@ async fn share_grant_dispatch_routes_v2_and_v1_payloads() -> anyhow::Result<()> 
         completion: None,
     };
 
+    let mut events = state.broadcast_tx.subscribe();
     let outcome =
         crate::server::dispatch_share_grant_typed(&state, typed(envelope.to_dm_payload()?)).await;
     assert_eq!(outcome, Ok(DmTypedPayloadCompletion::Inserted));
+    let event = events.try_recv()?;
+    assert_eq!(event.event_type, "grant.received");
+    assert_eq!(event.data["grant_id"], "5a".repeat(32));
+    assert_eq!(event.data["role"], "received");
+    assert_eq!(
+        event.data["sender"],
+        hex::encode(bob_agent.agent_id().as_bytes())
+    );
     assert_eq!(
         state.names.owner("bob-smith").await?.map(|b| b.user_id),
         Some(bob.user_id()),
@@ -1089,6 +1098,7 @@ async fn share_grant_dispatch_routes_v2_and_v1_payloads() -> anyhow::Result<()> 
     let outcome =
         crate::server::dispatch_share_grant_typed(&state, typed(grant.to_dm_payload()?)).await;
     assert_eq!(outcome, Ok(DmTypedPayloadCompletion::Duplicate), "v1 route");
+    assert!(events.try_recv().is_err(), "a duplicate sends no event");
     Ok(())
 }
 

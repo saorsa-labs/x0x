@@ -1319,9 +1319,27 @@ pub struct MoveState {
     /// ADR-0074 §4: woken when the placement cache changes (the ADR-0043
     /// B/P pairing a live stream was admitted under may have flipped).
     change_notify: Option<std::sync::Arc<tokio::sync::Notify>>,
+    activated_tx: Option<tokio::sync::broadcast::Sender<MoveActivated>>,
+}
+
+/// An activation bundle that took effect on this daemon, from the local owner
+/// step or from the mesh.
+#[derive(Debug, Clone)]
+pub(crate) struct MoveActivated {
+    pub(crate) authorization: MoveAuthorization,
+    pub(crate) owner_public_key: Vec<u8>,
+    pub(crate) record_hash: [u8; 32],
 }
 
 impl MoveState {
+    pub(crate) fn subscribe_activations(
+        &mut self,
+    ) -> tokio::sync::broadcast::Receiver<MoveActivated> {
+        self.activated_tx
+            .get_or_insert_with(|| tokio::sync::broadcast::channel(64).0)
+            .subscribe()
+    }
+
     /// Wake `notify` whenever a placement record is cached (ADR-0074 §4).
     pub(crate) fn set_change_notify(&mut self, notify: std::sync::Arc<tokio::sync::Notify>) {
         self.change_notify = Some(notify);
@@ -1457,6 +1475,15 @@ impl MoveState {
         if acceptance.move_epoch > bundle_epoch && self.bundles.get(agent) != Some(chained) {
             self.bundles.insert(*agent, chained.clone());
             changed = true;
+            if let (Some(tx), MoveRecord::ActivationBundle { authorization, .. }) =
+                (&self.activated_tx, &chained.record)
+            {
+                let _ = tx.send(MoveActivated {
+                    authorization: authorization.clone(),
+                    owner_public_key: chained.owner_public_key.clone(),
+                    record_hash: chained.record_hash(),
+                });
+            }
         } else if acceptance.move_epoch == bundle_epoch && self.bundles.get(agent) != Some(chained)
         {
             tracing::warn!(
@@ -2484,6 +2511,23 @@ mod tests {
         let expected = fx.owner.public_key();
         assert!(verify_chain(&[foreign], Some(expected)).is_err());
     }
+    #[test]
+    fn an_ingested_bundle_reports_its_activation_once() {
+        let fx = Fixture::new();
+        let bundle = ceremony(&fx, Placement::Roaming)[4].clone();
+        let agent = fx.agent.agent_id();
+        let mut state = MoveState::new();
+        let mut revoked = RevocationSet::new();
+        let mut activations = state.subscribe_activations();
+        for _ in 0..2 {
+            state.ingest_bundle(&agent, &bundle, &mut revoked).unwrap();
+        }
+        let activated = activations.try_recv().unwrap();
+        assert_eq!(activated.authorization.agent_id, agent);
+        assert_eq!(activated.record_hash, bundle.record_hash());
+        assert!(activations.try_recv().is_err());
+    }
+
     #[test]
     fn mesh_rule_epoch_monotonicity_and_order_independent_tombstones() {
         let fx = Fixture::new();

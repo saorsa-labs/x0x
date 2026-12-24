@@ -1254,6 +1254,7 @@ async fn secure_group_chat_listener_subscribes_promptly_under_500ms_and_shuts_do
 
     let history = state.agent.history().expect("history enabled");
     let mut commit_rx = history.store().subscribe_wake_commits();
+    let mut events = state.broadcast_tx.subscribe();
     let started = Instant::now();
 
     // Persist newly active MlsEncrypted group -> triggers `notify_secure_group_listener`.
@@ -1352,6 +1353,35 @@ async fn secure_group_chat_listener_subscribes_promptly_under_500ms_and_shuts_do
     assert_eq!(rows.len(), 1);
     let stored_env: SecureGroupMessageEnvelope = serde_json::from_slice(&rows[0].record.payload)?;
     assert_eq!(stored_env.body, "promptly decrypted without 3s poll");
+
+    let event = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = events.recv().await?;
+            if event.event_type == "group.secure_message" {
+                return Ok::<_, anyhow::Error>(event.data);
+            }
+        }
+    })
+    .await??;
+    assert_eq!(
+        event,
+        serde_json::json!({
+            "group_id": rows[0].record.scope.id(),
+            "msg_id": hex::encode(rows[0].record.msg_id),
+            "sender": peer_hex,
+            "sent_at_ms": 12_345,
+            "secret_epoch": 1,
+            "direction": "inbound",
+            "stored": true,
+        })
+    );
+    // The frame is delivered again under a new outer message id.
+    ingest_secure_group_wire_frame(&state, event["group_id"].as_str().unwrap(), &frame_bytes)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    while let Ok(event) = events.try_recv() {
+        assert_ne!(event.event_type, "group.secure_message", "replayed frame");
+    }
 
     let _ = state.shutdown_notify.send(true);
     for handle in handles {

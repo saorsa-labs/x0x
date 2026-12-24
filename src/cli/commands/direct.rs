@@ -586,10 +586,15 @@ pub(crate) fn format_direct_sse_frame(
         }
         Some("resync") => {
             let stream = val["stream"].as_str().unwrap_or("unknown");
-            let action = if stream == "direct_send" || stream == "direct_send.delivered" {
-                "check your pending sends with 'x0x direct receipt <logical_id> <agent_id>'"
-            } else {
-                "re-read pending requests"
+            let action = match stream {
+                "direct_send" | "direct_send.delivered" => {
+                    "check your pending sends with 'x0x direct receipt <logical_id> <agent_id>'"
+                }
+                "direct_message" => {
+                    "read stored messages with 'x0x direct events --backfill <count>'"
+                }
+                "a2a" => "retained pushes follow",
+                _ => "re-read pending requests",
             };
             Some(format!(
                 "[resync] stream={}: missed events; {action}",
@@ -1582,6 +1587,13 @@ mod tests {
         .expect("resync line");
         assert!(resync.contains("stream=direct_send.delivered"), "{resync}");
         assert!(resync.contains("x0x direct receipt"), "{resync}");
+        let resync = format_direct_sse_frame(
+            Some("resync"),
+            r#"{"type":"resync","stream":"direct_message"}"#,
+            OutputFormat::Text,
+        )
+        .expect("resync line");
+        assert!(resync.contains("--backfill"), "{resync}");
         // main (#2806) names the resync stream for lost direct_send.* frames
         // "direct_send"; give it the same receipt hint.
         let resync = format_direct_sse_frame(
