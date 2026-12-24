@@ -322,8 +322,15 @@ pub(crate) fn systemd_unquote(word: &str) -> String {
     out
 }
 
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(test)]
 pub(crate) fn systemd_unit_targets_instance(unit: &str, instance: &str) -> bool {
+    systemd_unit_targets(unit, Some(instance))
+}
+
+/// Whether the unit's `ExecStart` runs `x0xd` for `instance` (`None` is the
+/// default instance, started without `--name`).
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn systemd_unit_targets(unit: &str, instance: Option<&str>) -> bool {
     systemd_service_lines(unit).into_iter().any(|line| {
         let Some(("ExecStart", value)) = systemd_directive(&line) else {
             return false;
@@ -338,12 +345,19 @@ pub(crate) fn systemd_unit_targets_instance(unit: &str, instance: &str) -> bool 
         else {
             return false;
         };
-        daemon_name_argument(&tokens[idx + 1..]).as_deref() == Some(instance)
+        daemon_name_argument(&tokens[idx + 1..]).as_deref() == instance
     })
 }
 
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(test)]
 pub(crate) fn windows_wrapper_targets_instance(script: &str, instance: &str) -> bool {
+    windows_wrapper_targets(script, Some(instance))
+}
+
+/// Whether the wrapper's `$x0xArguments` start `x0xd` for `instance`
+/// (`None` is the default instance).
+#[cfg(any(test, target_os = "windows"))]
+pub(crate) fn windows_wrapper_targets(script: &str, instance: Option<&str>) -> bool {
     let Some(line) = script
         .lines()
         .find(|line| line.trim_start().starts_with("$x0xArguments"))
@@ -379,7 +393,7 @@ pub(crate) fn windows_wrapper_targets_instance(script: &str, instance: &str) -> 
         }
         args.push(item);
     }
-    daemon_name_argument(&args).as_deref() == Some(instance)
+    daemon_name_argument(&args).as_deref() == instance
 }
 
 /// Convert a plist to JSON via `plutil`. `Ok(None)` when the file is not a
@@ -498,13 +512,18 @@ fn launchd_direct_or_launcher_x0xd_instance(job: &serde_json::Value) -> Option<O
     Some(daemon_name_argument(daemon_args))
 }
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(test)]
 pub(crate) fn launchd_job_targets_instance(job: &serde_json::Value, instance: &str) -> bool {
+    launchd_job_targets(job, Some(instance))
+}
+
+/// Whether the launchd job starts `x0xd` for `instance` (`None` is the
+/// default instance).
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn launchd_job_targets(job: &serde_json::Value, instance: Option<&str>) -> bool {
     launchd_direct_or_launcher_x0xd_instance(job)
         .or_else(|| wrapper_x0xd_instance(job))
-        .flatten()
-        .as_deref()
-        == Some(instance)
+        .is_some_and(|found| found.as_deref() == instance)
 }
 
 /// `true` when the single host autostart job is configured to launch
@@ -526,6 +545,16 @@ pub(crate) fn autostart_targets_instance_in(
     config_dir: Option<&Path>,
     instance: &str,
 ) -> bool {
+    autostart_targets_in(home_dir, config_dir, Some(instance))
+}
+
+/// `true` when the single host autostart job launches `instance` (`None` is
+/// the default instance, started without `--name`).
+pub(crate) fn autostart_targets_in(
+    home_dir: Option<&Path>,
+    config_dir: Option<&Path>,
+    instance: Option<&str>,
+) -> bool {
     #[cfg(target_os = "macos")]
     {
         let _ = config_dir;
@@ -541,7 +570,7 @@ pub(crate) fn autostart_targets_instance_in(
         read_plist_as_json(&plist_path)
             .ok()
             .flatten()
-            .is_some_and(|job| launchd_job_targets_instance(&job, instance))
+            .is_some_and(|job| launchd_job_targets(&job, instance))
     }
 
     #[cfg(target_os = "linux")]
@@ -553,7 +582,7 @@ pub(crate) fn autostart_targets_instance_in(
         let unit_path = config.join("systemd/user/x0xd.service");
         std::fs::read_to_string(unit_path)
             .ok()
-            .is_some_and(|unit| systemd_unit_targets_instance(&unit, instance))
+            .is_some_and(|unit| systemd_unit_targets(&unit, instance))
     }
 
     #[cfg(target_os = "windows")]
@@ -565,7 +594,7 @@ pub(crate) fn autostart_targets_instance_in(
         let wrapper_path = config.join("x0x").join(WINDOWS_WRAPPER_FILE_NAME);
         std::fs::read_to_string(wrapper_path)
             .ok()
-            .is_some_and(|script| windows_wrapper_targets_instance(&script, instance))
+            .is_some_and(|script| windows_wrapper_targets(&script, instance))
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
