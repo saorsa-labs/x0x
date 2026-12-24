@@ -40,6 +40,7 @@ The `x0x stop --for-good`, `x0x autostart`, `x0x start` and `x0x user-id adopt` 
 
 ### Documentation
 
+- **crates.io is current:** README, SKILL.md and the library guides no longer say that crates.io publishing is paused; `cargo install x0x` gets the current release.
 - **Harness group keys:** [docs/skill/stores.md](docs/skill/stores.md#harness-group-keys-x0x-harness-rekey) and [docs/api-reference.md](docs/api-reference.md#harness-group-keys-x0x-harness-rekey) describe `x0x harness rekey`, `--all` and the exit codes.
 - **MCP server guide:** [docs/mcp.md](docs/mcp.md) covers client configuration, protocol versions, tools, push events and security for `x0x mcp`.
 
