@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- **Calls and voice hardening (0.68):** no wire change.
+  - `X0xSignaling` now passes each frame through the inbound call gate (verified sender, revocation, expiry, trust or a `Call` grant, connect ACL) before `receive_message` returns it. `unauthorized_frames_dropped()` counts the refused frames.
+  - `X0xLinkTransport` accepts media streams only from its configured remote agent. Its inbound queue holds at most 4 MiB of payload and applies backpressure when full. It reads at most 16 lanes at a time, and memory for a frame grows with the bytes received, not with the declared length.
+  - One peer can have at most 2 incoming calls ringing, so it cannot fill all 8 call slots. `GET /calls` adds `stats.invites_dropped_peer_limit`.
+  - Refused invites raise at most one local `call.state` event per peer per minute. All refusals are still counted. `GET /calls` adds `stats.refused_events_suppressed`.
+
 ## [0.67.2] - 2026-12-23
 
 **Operator action:** after upgrading, run `x0x harness rekey <label>` for each enrolled harness. Upgrading alone does not rotate existing keys, and traffic sent before rotation stays exposed. If a harness on another computer was removed from the group as an orphan, update x0x there and run `x0x harness renew <label>`.

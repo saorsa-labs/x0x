@@ -41,7 +41,8 @@ use saorsa_webrtc_core::datagram_lane::{AudioDatagram, AudioLaneMode, MAX_DATAGR
 use saorsa_webrtc_core::link_transport::{
     LinkTransport, LinkTransportError, PeerConnection, StreamType,
 };
-use tokio::sync::{mpsc, Mutex};
+use tokio::io::AsyncReadExt as _;
+use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit, Semaphore};
 
 use crate::identity::AgentId;
 use crate::streams::{PeerStream, StreamProtocol};
@@ -53,6 +54,25 @@ use super::VOICE_SIGNALING_DM_PREFIX;
 /// a full queue drops the oldest pressure onto QUIC flow control (the
 /// per-stream reader simply awaits), so this bounds memory, not loss.
 const INBOUND_QUEUE_DEPTH: usize = 1024;
+
+/// Payload bytes the inbound queue may hold. The depth alone would admit
+/// `INBOUND_QUEUE_DEPTH × MAX_FRAME_BYTES` (1 GiB) behind a slow consumer.
+/// Like the depth, it applies backpressure rather than dropping: the
+/// reliable Data lane shares this queue and must not lose frames.
+///
+/// Must be at least [`MAX_FRAME_BYTES`], or a maximum-size frame could
+/// never be queued.
+const INBOUND_QUEUE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Concurrent inbound lane readers per transport. Each may hold one frame
+/// (up to [`MAX_FRAME_BYTES`]) outside [`INBOUND_QUEUE_BYTES`]. A session
+/// uses one lane per [`StreamType`] (five); the rest covers lanes the peer
+/// has replaced whose readers have not yet seen the reset.
+const MAX_INBOUND_LANES: usize = 16;
+
+/// Read step for a frame body. Memory grows with bytes received, so a
+/// peer that only declares a length pins at most this much.
+const FRAME_READ_CHUNK: usize = 16 * 1024;
 
 /// Upper bound on a single framed payload (1 MiB). Voice frames are
 /// ~200 bytes; anything near this bound is a protocol violation and the
@@ -274,6 +294,79 @@ struct DatagramSession {
     our_nonce: String,
 }
 
+/// One queued inbound frame, holding its share of the byte budget until
+/// the consumer takes it.
+struct InboundFrame {
+    peer: PeerConnection,
+    stream_type: StreamType,
+    data: Vec<u8>,
+    _budget: OwnedSemaphorePermit,
+}
+
+/// Producer side of the inbound queue, bounded by [`INBOUND_QUEUE_DEPTH`]
+/// frames and [`INBOUND_QUEUE_BYTES`] payload bytes.
+#[derive(Clone)]
+struct InboundQueue {
+    tx: mpsc::Sender<InboundFrame>,
+    budget: Arc<Semaphore>,
+}
+
+impl InboundQueue {
+    fn new() -> (Self, mpsc::Receiver<InboundFrame>) {
+        let (tx, rx) = mpsc::channel(INBOUND_QUEUE_DEPTH);
+        let budget = Arc::new(Semaphore::new(INBOUND_QUEUE_BYTES));
+        (Self { tx, budget }, rx)
+    }
+
+    /// Queue a frame, waiting for both bounds. `Err` means the transport
+    /// was dropped.
+    async fn push(
+        &self,
+        peer: PeerConnection,
+        stream_type: StreamType,
+        data: Vec<u8>,
+    ) -> Result<(), ()> {
+        let bytes = u32::try_from(data.len()).map_err(|_| ())?;
+        let permit = tokio::select! {
+            biased;
+            () = self.tx.closed() => return Err(()),
+            permit = Arc::clone(&self.budget).acquire_many_owned(bytes) => permit.map_err(|_| ())?,
+        };
+        self.tx
+            .send(InboundFrame {
+                peer,
+                stream_type,
+                data,
+                _budget: permit,
+            })
+            .await
+            .map_err(|_| ())
+    }
+}
+
+/// Read one `u32-BE length ‖ payload` frame. `None` ends the lane: EOF,
+/// a read error, or a length outside `1..=MAX_FRAME_BYTES`.
+async fn read_frame<R>(recv: &mut R) -> Option<Vec<u8>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut len_buf = [0u8; 4];
+    recv.read_exact(&mut len_buf).await.ok()?;
+    let len = u32::from_be_bytes(len_buf);
+    if len == 0 || len > MAX_FRAME_BYTES {
+        tracing::warn!(target: "voice", len, "invalid frame length; lane dropped");
+        return None;
+    }
+    let len = usize::try_from(len).ok()?;
+    let mut frame = Vec::new();
+    while frame.len() < len {
+        let start = frame.len();
+        frame.resize(len.min(start + FRAME_READ_CHUNK), 0);
+        recv.read_exact(&mut frame[start..]).await.ok()?;
+    }
+    Some(frame)
+}
+
 /// [`LinkTransport`] over x0x `WebRtcV1` peer streams.
 pub struct X0xLinkTransport {
     agent: Arc<Agent>,
@@ -281,8 +374,9 @@ pub struct X0xLinkTransport {
     remote_addr_hint: std::sync::Mutex<SocketAddr>,
     running: AtomicBool,
     lanes: Mutex<HashMap<u8, OutboundLane>>,
-    inbound_tx: mpsc::Sender<(PeerConnection, StreamType, Vec<u8>)>,
-    inbound: Mutex<mpsc::Receiver<(PeerConnection, StreamType, Vec<u8>)>>,
+    inbound_queue: InboundQueue,
+    inbound: Mutex<mpsc::Receiver<InboundFrame>>,
+    inbound_lanes: Arc<Semaphore>,
     accepted_peers_tx: mpsc::Sender<PeerConnection>,
     accepted_peers: Mutex<mpsc::Receiver<PeerConnection>>,
     acceptor_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -313,7 +407,7 @@ impl X0xLinkTransport {
     /// Create a transport bound to one remote agent (1:1 call scope).
     #[must_use]
     pub fn new(agent: Arc<Agent>, remote: AgentId) -> Self {
-        let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_QUEUE_DEPTH);
+        let (inbound_queue, inbound_rx) = InboundQueue::new();
         let (accepted_tx, accepted_rx) = mpsc::channel(16);
         Self {
             agent,
@@ -321,8 +415,9 @@ impl X0xLinkTransport {
             remote_addr_hint: std::sync::Mutex::new(placeholder_addr()),
             running: AtomicBool::new(false),
             lanes: Mutex::new(HashMap::new()),
-            inbound_tx,
+            inbound_queue,
             inbound: Mutex::new(inbound_rx),
+            inbound_lanes: Arc::new(Semaphore::new(MAX_INBOUND_LANES)),
             accepted_peers_tx: accepted_tx,
             accepted_peers: Mutex::new(accepted_rx),
             acceptor_task: Mutex::new(None),
@@ -435,13 +530,17 @@ impl X0xLinkTransport {
                 }
                 other => VoiceLaneError::Setup(other.to_string()),
             })?;
-        let inbound_tx = self.inbound_tx.clone();
+        let remote = self.remote;
+        let inbound_queue = self.inbound_queue.clone();
+        let inbound_lanes = Arc::clone(&self.inbound_lanes);
         let accepted_tx = self.accepted_peers_tx.clone();
         let task = tokio::spawn(async move {
             while let Some(stream) = acceptor.next().await {
                 tokio::spawn(Self::drive_inbound_stream(
                     stream,
-                    inbound_tx.clone(),
+                    remote,
+                    Arc::clone(&inbound_lanes),
+                    inbound_queue.clone(),
                     accepted_tx.clone(),
                 ));
             }
@@ -486,23 +585,34 @@ impl X0xLinkTransport {
     /// then forward length-prefixed frames until EOF/error.
     async fn drive_inbound_stream(
         mut stream: PeerStream,
-        inbound_tx: mpsc::Sender<(PeerConnection, StreamType, Vec<u8>)>,
+        remote: AgentId,
+        lanes: Arc<Semaphore>,
+        inbound_queue: InboundQueue,
         accepted_tx: mpsc::Sender<PeerConnection>,
     ) {
-        // Media streams arrive only after the agent identity gate, so they
-        // always carry an agent. An agentless stream (only the #1040
-        // enrollment-only SyncV1 path creates one) fails closed: the lane is
-        // dropped (reset) without surfacing an accepted peer.
-        let Some(peer_agent) = stream.agent() else {
+        // The identity gate admits any trusted peer, but this transport is
+        // one 1:1 call: only the configured remote may feed it. QUIC proves
+        // the machine, not the opening agent, so match against every agent
+        // on it; `agent()` is only the first and could be a co-resident.
+        // An agentless stream matches nothing and fails closed.
+        if !stream.peer_agents().contains(&remote) {
             tracing::warn!(
                 target: "voice",
                 peer = %hex::encode(stream.peer().0),
-                "media stream carries no agent identity; lane dropped"
+                "media stream is not from this call's remote agent; lane dropped"
+            );
+            return;
+        }
+        let Ok(_lane) = lanes.try_acquire_owned() else {
+            tracing::warn!(
+                target: "voice",
+                cap = MAX_INBOUND_LANES,
+                "too many concurrent inbound media lanes; lane dropped"
             );
             return;
         };
         let peer_conn = PeerConnection {
-            peer_id: hex::encode(peer_agent.0),
+            peer_id: hex::encode(remote.0),
             remote_addr: placeholder_addr(),
         };
         let recv = stream.recv_mut();
@@ -518,22 +628,9 @@ impl X0xLinkTransport {
         // Surface the accepted peer once per inbound lane (accept() feed).
         let _ = accepted_tx.try_send(peer_conn.clone());
 
-        loop {
-            let mut len_buf = [0u8; 4];
-            if recv.read_exact(&mut len_buf).await.is_err() {
-                return; // peer closed the lane
-            }
-            let len = u32::from_be_bytes(len_buf);
-            if len == 0 || len > MAX_FRAME_BYTES {
-                tracing::warn!(target: "voice", len, "invalid frame length; lane dropped");
-                return;
-            }
-            let mut frame = vec![0u8; len as usize];
-            if recv.read_exact(&mut frame).await.is_err() {
-                return;
-            }
-            if inbound_tx
-                .send((peer_conn.clone(), stream_type, frame))
+        while let Some(frame) = read_frame(recv).await {
+            if inbound_queue
+                .push(peer_conn.clone(), stream_type, frame)
                 .await
                 .is_err()
             {
@@ -644,7 +741,7 @@ impl X0xLinkTransport {
         // excess is dropped and counted here, never queued. Invalid
         // (undecodable) datagrams are counted and their warns throttled
         // (first + every 100th) so garbage cannot also spam the log.
-        let inbound_tx = self.inbound_tx.clone();
+        let inbound_queue = self.inbound_queue.clone();
         let peer_conn = self.peer_connection();
         let frames_received = Arc::clone(&self.datagram_frames_received);
         let rate_dropped = Arc::clone(&self.datagram_rate_limited);
@@ -655,7 +752,7 @@ impl X0xLinkTransport {
             drive_datagram_reader(
                 link_conn.recv_datagrams(),
                 link_conn.inner().closed(),
-                inbound_tx,
+                inbound_queue,
                 peer_conn,
                 frames_received,
                 rate_dropped,
@@ -1207,12 +1304,14 @@ impl LinkTransport for X0xLinkTransport {
     }
 
     async fn receive(&self) -> Result<(PeerConnection, StreamType, Vec<u8>), LinkTransportError> {
-        self.inbound
+        let frame = self
+            .inbound
             .lock()
             .await
             .recv()
             .await
-            .ok_or(LinkTransportError::NotConnected)
+            .ok_or(LinkTransportError::NotConnected)?;
+        Ok((frame.peer, frame.stream_type, frame.data))
     }
 
     fn default_peer(&self) -> Result<PeerConnection, LinkTransportError> {
@@ -1226,7 +1325,7 @@ impl LinkTransport for X0xLinkTransport {
 async fn drive_datagram_reader<S, C>(
     mut datagrams: S,
     closed: C,
-    inbound_tx: mpsc::Sender<(PeerConnection, StreamType, Vec<u8>)>,
+    inbound_queue: InboundQueue,
     peer_conn: PeerConnection,
     frames_received: Arc<AtomicU64>,
     rate_dropped: Arc<AtomicU64>,
@@ -1282,8 +1381,8 @@ async fn drive_datagram_reader<S, C>(
             continue;
         }
         frames_received.fetch_add(1, Ordering::Relaxed);
-        if inbound_tx
-            .send((peer_conn.clone(), StreamType::Audio, bytes.to_vec()))
+        if inbound_queue
+            .push(peer_conn.clone(), StreamType::Audio, bytes.to_vec())
             .await
             .is_err()
         {
@@ -1632,7 +1731,7 @@ mod tests {
             dropped: Arc::clone(&dropped),
         };
         let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
-        let (inbound_tx, _inbound_rx) = mpsc::channel(8);
+        let (inbound_queue, _inbound_rx) = InboundQueue::new();
         let peer_conn = PeerConnection {
             peer_id: "11".repeat(32),
             remote_addr: "127.0.0.1:0".parse().unwrap(),
@@ -1646,7 +1745,7 @@ mod tests {
             async move {
                 let _ = close_rx.await;
             },
-            inbound_tx,
+            inbound_queue,
             peer_conn,
             frames_received,
             rate_dropped,
@@ -1670,6 +1769,207 @@ mod tests {
         assert!(
             dropped.load(Ordering::SeqCst),
             "datagram stream must be dropped on exit to deregister mux subscriber"
+        );
+    }
+
+    fn test_peer() -> PeerConnection {
+        PeerConnection {
+            peer_id: "11".repeat(32),
+            remote_addr: placeholder_addr(),
+        }
+    }
+
+    fn framed(payload: &[u8]) -> Vec<u8> {
+        let mut out = u32::try_from(payload.len())
+            .expect("test payload fits u32")
+            .to_be_bytes()
+            .to_vec();
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn a_maximum_size_frame_fits_the_queue_budget() {
+        // WHY: acquiring more permits than the semaphore holds never
+        // completes, which would wedge the lane on a legal frame.
+        assert!(INBOUND_QUEUE_BYTES >= MAX_FRAME_BYTES as usize);
+    }
+
+    #[tokio::test]
+    async fn queued_bytes_are_bounded_and_released_on_receive() {
+        let (queue, mut rx) = InboundQueue::new();
+        let frame = vec![7u8; MAX_FRAME_BYTES as usize];
+        for _ in 0..INBOUND_QUEUE_BYTES / frame.len() {
+            queue
+                .push(test_peer(), StreamType::Data, frame.clone())
+                .await
+                .expect("within the budget");
+        }
+        let blocked = queue.push(test_peer(), StreamType::Data, vec![8]);
+        tokio::pin!(blocked);
+        assert!(
+            futures::poll!(blocked.as_mut()).is_pending(),
+            "a full byte budget must apply backpressure"
+        );
+
+        drop(rx.recv().await.expect("queued frame"));
+        blocked.await.expect("freed budget admits the frame");
+        let mut last = None;
+        while let Ok(frame) = rx.try_recv() {
+            last = Some(frame.data);
+        }
+        assert_eq!(last, Some(vec![8]), "the waiting frame is not lost");
+        assert_eq!(queue.budget.available_permits(), INBOUND_QUEUE_BYTES);
+    }
+
+    #[tokio::test]
+    async fn push_blocked_on_the_budget_ends_when_the_transport_drops() {
+        let (queue, rx) = InboundQueue::new();
+        let _held = Arc::clone(&queue.budget)
+            .acquire_many_owned(u32::try_from(INBOUND_QUEUE_BYTES).expect("fits u32"))
+            .await
+            .expect("whole budget");
+        let blocked = queue.push(test_peer(), StreamType::Data, vec![1]);
+        tokio::pin!(blocked);
+        assert!(futures::poll!(blocked.as_mut()).is_pending());
+        drop(rx);
+        assert!(blocked.await.is_err());
+    }
+
+    /// Serves `data`, then stalls, recording the largest buffer offered.
+    struct StallingReader {
+        data: std::collections::VecDeque<u8>,
+        largest_request: usize,
+    }
+
+    impl tokio::io::AsyncRead for StallingReader {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.largest_request = self.largest_request.max(buf.remaining());
+            if self.data.is_empty() {
+                return std::task::Poll::Pending;
+            }
+            let n = buf.remaining().min(self.data.len());
+            let bytes: Vec<u8> = self.data.drain(..n).collect();
+            buf.put_slice(&bytes);
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_declared_length_does_not_allocate_the_frame() {
+        let mut reader = StallingReader {
+            data: MAX_FRAME_BYTES.to_be_bytes().into_iter().collect(),
+            largest_request: 0,
+        };
+        {
+            let read = read_frame(&mut reader);
+            tokio::pin!(read);
+            assert!(futures::poll!(read.as_mut()).is_pending());
+        }
+        assert_eq!(reader.largest_request, FRAME_READ_CHUNK);
+    }
+
+    #[tokio::test]
+    async fn frames_round_trip_at_the_size_edges() {
+        for len in [
+            1,
+            FRAME_READ_CHUNK - 1,
+            FRAME_READ_CHUNK,
+            FRAME_READ_CHUNK + 1,
+            MAX_FRAME_BYTES as usize,
+        ] {
+            let payload: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let wire = framed(&payload);
+            let mut wire = wire.as_slice();
+            assert!(
+                read_frame(&mut wire).await.as_deref() == Some(payload.as_slice()),
+                "frame of {len} bytes must round-trip"
+            );
+            assert!(wire.is_empty(), "exactly one frame is consumed");
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_and_truncated_frames_end_the_lane() {
+        for wire in [
+            0u32.to_be_bytes().to_vec(),
+            (MAX_FRAME_BYTES + 1).to_be_bytes().to_vec(),
+            u32::MAX.to_be_bytes().to_vec(),
+            vec![0, 0],
+            framed(b"cut short")[..8].to_vec(),
+        ] {
+            assert_eq!(read_frame(&mut wire.as_slice()).await, None, "{wire:?}");
+        }
+    }
+
+    /// Drive one simulated inbound Audio lane carrying `payload` from a
+    /// machine hosting `agents`. Returns the surfaced frame, and whether
+    /// the peer was surfaced as accepted.
+    async fn drive_lane(
+        agents: Vec<AgentId>,
+        remote: AgentId,
+        lanes: Arc<Semaphore>,
+        payload: &[u8],
+    ) -> (Option<(String, StreamType, Vec<u8>)>, bool) {
+        let ((mut peer_send, _peer_recv), (send, recv)) =
+            crate::network::sim::connected_bi_halves().await;
+        let mut wire = vec![StreamType::Audio.as_u8()];
+        wire.extend_from_slice(&framed(payload));
+        peer_send.write_all(&wire).await.expect("peer writes");
+        peer_send.finish().expect("peer finishes");
+        let stream = PeerStream::new(
+            agents,
+            crate::identity::MachineId([0xB1; 32]),
+            StreamProtocol::WebRtcV1,
+            send,
+            recv,
+        );
+        let (queue, mut rx) = InboundQueue::new();
+        let (accepted_tx, mut accepted_rx) = mpsc::channel(1);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            X0xLinkTransport::drive_inbound_stream(stream, remote, lanes, queue, accepted_tx),
+        )
+        .await
+        .expect("lane ends");
+        let frame = rx
+            .try_recv()
+            .ok()
+            .map(|f| (f.peer.peer_id, f.stream_type, f.data));
+        (frame, accepted_rx.try_recv().is_ok())
+    }
+
+    #[tokio::test]
+    async fn only_the_configured_remote_can_feed_the_transport() {
+        let (remote, other) = (AgentId([0x22; 32]), AgentId([0x11; 32]));
+        let lanes = Arc::new(Semaphore::new(MAX_INBOUND_LANES));
+        let expected = Some((hex::encode(remote.0), StreamType::Audio, b"hi".to_vec()));
+
+        let lane = |agents| drive_lane(agents, remote, Arc::clone(&lanes), b"hi");
+        assert_eq!(lane(vec![remote]).await, (expected.clone(), true));
+        // WHY: a machine may host several agents and the stream cannot say
+        // which one opened it; the remote is not always listed first.
+        assert_eq!(lane(vec![other, remote]).await, (expected, true));
+        assert_eq!(lane(vec![other]).await, (None, false));
+        assert_eq!(lane(Vec::new()).await, (None, false));
+        assert_eq!(
+            lanes.available_permits(),
+            MAX_INBOUND_LANES,
+            "ended lanes must return their slot"
+        );
+    }
+
+    #[tokio::test]
+    async fn lanes_over_the_cap_are_dropped() {
+        let remote = AgentId([0x22; 32]);
+        let full = Arc::new(Semaphore::new(0));
+        assert_eq!(
+            drive_lane(vec![remote], remote, full, b"hi").await,
+            (None, false)
         );
     }
 }
