@@ -900,6 +900,85 @@ impl Store {
         collect_rows(&guard, &sql, params)
     }
 
+    /// Query rows oldest-first strictly after `after_id` using the same
+    /// `since_ms` (`seen_at_ms >= ?`) semantics as [`HistoryQuery`].
+    pub(crate) fn query_after(
+        &self,
+        scope: Option<&Scope>,
+        scope_kind: Option<i64>,
+        after_id: i64,
+        since_ms: Option<i64>,
+        limit: usize,
+    ) -> HistoryResult<Vec<StoredRecord>> {
+        let limit = effective_limit(limit);
+        let mut sql = String::from(
+            "SELECT id, msg_id, scope_kind, scope_id, author_agent, author_machine, \
+             author_pubkey, sent_at_ms, seen_at_ms, direction, content_type, payload, \
+             signed_artifact, signature, sig_context, provenance, replace_key, \
+             thread_root, thread_parent, ingress_sender_agent, logical_request_id \
+             FROM history",
+        );
+        let mut parts: Vec<String> = vec!["id > ?".into()];
+        let mut params: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::from(after_id)];
+        if let Some(scope) = scope {
+            parts.push("scope_kind = ?".into());
+            params.push(rusqlite::types::Value::from(scope.kind()));
+            parts.push("scope_id = ?".into());
+            params.push(rusqlite::types::Value::from(scope.id().to_string()));
+        } else if let Some(kind) = scope_kind {
+            parts.push("scope_kind = ?".into());
+            params.push(rusqlite::types::Value::from(kind));
+        }
+        if let Some(since) = since_ms {
+            parts.push("seen_at_ms >= ?".into());
+            params.push(rusqlite::types::Value::from(since));
+        }
+        sql.push_str(" WHERE ");
+        sql.push_str(&parts.join(" AND "));
+        sql.push_str(" ORDER BY id ASC LIMIT ?");
+        params.push(rusqlite::types::Value::from(limit as i64));
+
+        let guard = lock_conn(&self.conn)?;
+        #[cfg(test)]
+        query_lock_park::park_if_prepared(self);
+        collect_rows(&guard, &sql, params)
+    }
+
+    /// Smallest retained `id` matching the optional scope (or scope kind) and
+    /// `since_ms` (`seen_at_ms >= ?`) floor.
+    pub(crate) fn min_id(
+        &self,
+        scope: Option<&Scope>,
+        scope_kind: Option<i64>,
+        since_ms: Option<i64>,
+    ) -> HistoryResult<Option<i64>> {
+        let mut sql = String::from("SELECT MIN(id) FROM history");
+        let mut parts: Vec<String> = Vec::new();
+        let mut params: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(scope) = scope {
+            parts.push("scope_kind = ?".into());
+            params.push(rusqlite::types::Value::from(scope.kind()));
+            parts.push("scope_id = ?".into());
+            params.push(rusqlite::types::Value::from(scope.id().to_string()));
+        } else if let Some(kind) = scope_kind {
+            parts.push("scope_kind = ?".into());
+            params.push(rusqlite::types::Value::from(kind));
+        }
+        if let Some(since) = since_ms {
+            parts.push("seen_at_ms >= ?".into());
+            params.push(rusqlite::types::Value::from(since));
+        }
+        if !parts.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&parts.join(" AND "));
+        }
+
+        let guard = lock_conn(&self.conn)?;
+        guard
+            .query_row(&sql, rusqlite::params_from_iter(params), |r| r.get(0))
+            .map_err(|e| HistoryError::Database(format!("min_id query failed: {e}")))
+    }
+
     /// Query rows in one scope ordered newest-first by authored `sent_at_ms`
     /// with an optional exclusive `before_sent_ms` upper bound.
     ///
@@ -10701,6 +10780,64 @@ mod tests {
                 & 0o777;
             assert_eq!(after, 0o600, "{}", path.display());
         }
+    }
+
+    #[test]
+    fn query_after_and_min_id_respect_cursor_floor_and_limit() {
+        let (store, _dir) = open();
+        let g1 = Scope::Group("g1".into());
+        for i in 1_i64..=5 {
+            let mut r = rec(format!("g1-{i}").as_bytes(), g1.clone());
+            r.seen_at_ms = i * 100;
+            r.sent_at_ms = i * 100;
+            assert_eq!(store.insert(&r).unwrap(), InsertOutcome::Inserted);
+        }
+        let dm1 = Scope::Dm("peer1".into());
+        for (tag, ms) in [("dm1-a", 150_i64), ("dm1-b", 350_i64)] {
+            let mut r = rec(tag.as_bytes(), dm1.clone());
+            r.seen_at_ms = ms;
+            r.sent_at_ms = ms;
+            assert_eq!(store.insert(&r).unwrap(), InsertOutcome::Inserted);
+        }
+        let dm2 = Scope::Dm("peer2".into());
+        let mut r_dm2 = rec(b"dm2-a", dm2.clone());
+        r_dm2.seen_at_ms = 450;
+        r_dm2.sent_at_ms = 450;
+        assert_eq!(store.insert(&r_dm2).unwrap(), InsertOutcome::Inserted);
+
+        // Ascending order strictly after after_id, respecting floor and limit.
+        let page1 = store.query_after(Some(&g1), None, 1, Some(200), 2).unwrap();
+        assert_eq!(page1.len(), 2);
+        assert_eq!(page1[0].id, 2);
+        assert_eq!(page1[1].id, 3);
+
+        let page2 = store
+            .query_after(Some(&g1), None, page1[1].id, Some(200), 2)
+            .unwrap();
+        assert_eq!(page2.len(), 2);
+        assert_eq!(page2[0].id, 4);
+        assert_eq!(page2[1].id, 5);
+
+        let dm_kind = Scope::Dm(String::new()).kind();
+        let dms = store
+            .query_after(None, Some(dm_kind), 0, Some(200), 10)
+            .unwrap();
+        let dm_ids: Vec<i64> = dms.iter().map(|r| r.id).collect();
+        assert_eq!(dm_ids, vec![7, 8]);
+
+        assert_eq!(store.min_id(Some(&g1), None, None).unwrap(), Some(1));
+        assert_eq!(store.min_id(Some(&g1), None, Some(250)).unwrap(), Some(3));
+        assert_eq!(store.min_id(None, Some(dm_kind), None).unwrap(), Some(6));
+        assert_eq!(
+            store.min_id(None, Some(dm_kind), Some(200)).unwrap(),
+            Some(7)
+        );
+        assert_eq!(
+            store
+                .min_id(Some(&Scope::Group("empty".into())), None, None)
+                .unwrap(),
+            None
+        );
     }
 }
 
