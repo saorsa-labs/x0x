@@ -1090,11 +1090,11 @@ async fn probe_health_once(
 
 /// Check whether `pid` owns a TCP listening socket bound to `port`.
 ///
-/// Returns `Some(true)` when confirmed, `Some(false)` when the OS inspection succeeded and
-/// `pid` does not own a listener on `port`, or `None` when OS inspection is unavailable.
+/// Returns `Some(true)` only when confirmed, `Some(false)` when not owned or the inspection
+/// failed, or `None` when this platform has no inspection support.
 #[cfg(target_os = "macos")]
 fn process_owns_listening_port(pid: u32, port: u16) -> Option<bool> {
-    let output = std::process::Command::new("/usr/sbin/lsof")
+    let Ok(output) = std::process::Command::new("/usr/sbin/lsof")
         .env_clear()
         .env("PATH", "/usr/sbin:/usr/bin:/bin")
         .args([
@@ -1110,7 +1110,9 @@ fn process_owns_listening_port(pid: u32, port: u16) -> Option<bool> {
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        .ok()?;
+    else {
+        return Some(false);
+    };
     let expected = format!("p{pid}");
     let stdout = String::from_utf8_lossy(&output.stdout);
     Some(stdout.lines().any(|line| line == expected))
@@ -1161,7 +1163,11 @@ fn parse_linux_proc_net_tcp_listening_inodes(content: &str, port: u16) -> Vec<u6
 
 #[cfg(target_os = "linux")]
 fn process_owns_listening_port(pid: u32, port: u16) -> Option<bool> {
-    let fd_entries = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+    // An exiting process loses its `mm` before `waitpid` can report it; from then on
+    // `/proc/<pid>/fd` is root-owned and unreadable.
+    let Ok(fd_entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return Some(false);
+    };
     let mut owned_inodes = std::collections::HashSet::new();
     for entry in fd_entries.flatten() {
         if let Ok(target) = std::fs::read_link(entry.path()) {
@@ -1174,7 +1180,9 @@ fn process_owns_listening_port(pid: u32, port: u16) -> Option<bool> {
             }
         }
     }
-    let tcp = std::fs::read_to_string("/proc/net/tcp").ok()?;
+    let Ok(tcp) = std::fs::read_to_string("/proc/net/tcp") else {
+        return Some(false);
+    };
     let mut listening = parse_linux_proc_net_tcp_listening_inodes(&tcp, port);
     if let Ok(tcp6) = std::fs::read_to_string("/proc/net/tcp6") {
         listening.extend(parse_linux_proc_net_tcp_listening_inodes(&tcp6, port));
@@ -2303,6 +2311,39 @@ server.serve_forever()
             vec![54321]
         );
         assert!(parse_linux_proc_net_tcp_listening_inodes(sample, 80).is_empty());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn port_ownership_is_confirmed_for_owner_and_denied_for_exited_or_missing_process() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert_eq!(
+            process_owns_listening_port(std::process::id(), port),
+            Some(true)
+        );
+
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        // SAFETY: `info` is a valid out-pointer; `WNOWAIT` leaves the child unreaped, so its
+        // pid stays reserved until `child.wait()`.
+        let waitid_result = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(
+                libc::P_PID,
+                child.id() as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        let zombie_owns_port = process_owns_listening_port(child.id(), port);
+        child.wait().unwrap();
+        assert_eq!(waitid_result, 0);
+        assert_eq!(zombie_owns_port, Some(false));
+
+        assert_eq!(process_owns_listening_port(u32::MAX, port), Some(false));
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
