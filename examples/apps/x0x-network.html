@@ -112,8 +112,35 @@ const API_URL = (CONFIG.get("api") || localStorage.getItem("x0x.apiBase") || "ht
 const API_TOKEN = CONFIG.get("token") || localStorage.getItem("x0x.apiToken") || "";
 if (CONFIG.get("api")) localStorage.setItem("x0x.apiBase", API_URL);
 if (CONFIG.get("token")) localStorage.setItem("x0x.apiToken", API_TOKEN);
-const POLL_MS = 3000;
-let online = false;
+const WS_BASE = API_URL.replace(/^http/, "ws") + "/ws";
+// The durable token must never appear in a URL; exchange it for a short-lived
+// session token (POST /auth/session) each time the streams are opened.
+async function sessionQuery() {
+  if (!API_TOKEN) return "";
+  const res = await fetch(API_URL + "/auth/session", {
+    method: "POST",
+    headers: { "Authorization": "Bearer " + API_TOKEN },
+  });
+  if (!res.ok) throw new Error("session mint failed: " + res.status);
+  const body = await res.json();
+  return "?token=" + encodeURIComponent(body.session_token);
+}
+
+// One read per burst of events, and never two at a time.
+function coalesce(read) {
+  let timer = null, running = false, again = false;
+  const trigger = () => { if (!timer) timer = setTimeout(run, 200); };
+  const run = async () => {
+    timer = null;
+    if (running) { again = true; return; }
+    running = true;
+    try { await read(); } catch (e) { console.warn("refresh failed", e); }
+    running = false;
+    if (again) { again = false; trigger(); }
+  };
+  return trigger;
+}
+let online = false, startedAt = null;
 
 function $(id) { return document.getElementById(id); }
 function trustBadge(t) {
@@ -145,15 +172,15 @@ async function api(path) {
 }
 function setOnline(v) { if (v === online) return; online = v; $("offline").style.display = v ? "none" : "flex"; $("app").style.display = v ? "block" : "none"; }
 
-async function poll() {
+async function refreshStatus() {
   try {
-    const h = await api("/health"); setOnline(true);
+    const h = await api("/health");
     $("health-dot").className = "health-dot " + (h.status === "healthy" ? "ok" : "err");
     const sc = h.status === "healthy" ? "badge-green" : "badge-orange";
     $("h-status").className = "badge " + sc; $("h-status").textContent = h.status || "unknown";
-    $("h-version").textContent = h.version || "--"; $("h-uptime").textContent = fmtUptime(h.uptime_secs);
+    $("h-version").textContent = h.version || "--"; startedAt = Date.now() - (h.uptime_secs || 0) * 1000; tickUptime();
     $("h-peers").textContent = (h.peers != null ? h.peers : "--") + " peers";
-  } catch { setOnline(false); return; }
+  } catch { return; }
 
   try {
     const n = await api("/network/status");
@@ -172,7 +199,9 @@ async function poll() {
     $("i-agent").textContent = a.agent_id || "--"; $("i-machine").textContent = a.machine_id || "--";
     if (a.user_id) { $("i-user-row").style.display = "flex"; $("i-user").textContent = a.user_id; }
   } catch { /* graceful */ }
+}
 
+async function refreshAgents() {
   try {
     const d = await api("/agents/discovered"), agents = d.agents || [];
     $("da-count").textContent = agents.length;
@@ -184,7 +213,9 @@ async function poll() {
       return '<tr><td class="mono clickable" onclick="copyId(this)" title="' + a.agent_id + '">' + truncId(a.agent_id) + '</td><td class="mono" style="color:var(--muted);font-size:0.8em">' + truncId(a.machine_id, 8) + '</td><td class="mono" style="font-size:0.8em">' + addrs + "</td><td>" + ls + "</td></tr>";
     }).join(""); }
   } catch { /* graceful */ }
+}
 
+async function refreshPeers() {
   try {
     const p = await api("/peers"), peers = p.peers || [];
     $("gp-count").textContent = peers.length;
@@ -193,7 +224,9 @@ async function poll() {
     else { el.className = "mono"; el.style.fontSize = "0.82em"; el.style.lineHeight = "1.8";
       el.innerHTML = peers.map(p => '<span class="clickable" onclick="copyId(this)" title="' + p.id + '">' + truncId(p.id) + "</span>").join("<br>"); }
   } catch { /* graceful */ }
+}
 
+async function refreshContacts() {
   try {
     const c = await api("/contacts"), contacts = c.contacts || [];
     $("ct-count").textContent = contacts.length;
@@ -205,8 +238,45 @@ async function poll() {
     }).join(""); }
   } catch { /* graceful */ }
 }
-poll();
-setInterval(poll, POLL_MS);
+function tickUptime() { if (startedAt) $("h-uptime").textContent = fmtUptime((Date.now() - startedAt) / 1000); }
+
+const pushStatus = coalesce(refreshStatus), pushAgents = coalesce(refreshAgents);
+const pushPeers = coalesce(refreshPeers), pushContacts = coalesce(refreshContacts);
+function catchUp() { pushStatus(); pushAgents(); pushPeers(); pushContacts(); }
+function onPush(type) {
+  if (type === "resync") catchUp();
+  else if (type.startsWith("presence.")) { pushAgents(); pushContacts(); }
+  else if (type.startsWith("system.") || type === "status") pushStatus();
+  else if (type.startsWith("direct.request.") || type.startsWith("identity.")) pushContacts();
+}
+
+// x0xd pushes changes on /ws and connection changes on /peers/events, and
+// replays neither. Every connect and every `resync` reads the state again.
+let retryMs = 1000, peerEvents = null;
+function retry() {
+  setOnline(false);
+  if (peerEvents) { peerEvents.close(); peerEvents = null; }
+  setTimeout(connect, retryMs);
+  retryMs = Math.min(retryMs * 2, 30000);
+}
+async function connect() {
+  let query, sock;
+  try { query = await sessionQuery(); sock = new WebSocket(WS_BASE + query); } catch { retry(); return; }
+  sock.onmessage = ev => {
+    let msg; try { msg = JSON.parse(ev.data); } catch { return; }
+    if (msg.type !== "connected") { onPush(msg.type); return; }
+    retryMs = 1000;
+    setOnline(true);
+    catchUp();
+    peerEvents = new EventSource(API_URL + "/peers/events" + query);
+    for (const name of ["open", "peer-lifecycle", "resync"]) {
+      peerEvents.addEventListener(name, () => { pushPeers(); pushStatus(); });
+    }
+  };
+  sock.onclose = retry;
+}
+connect();
+setInterval(tickUptime, 1000);
 </script>
 </body>
 </html>
