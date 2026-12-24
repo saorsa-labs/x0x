@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- **Browser session tokens can no longer revoke the daemon's own agent:** `POST /identity/revoke` with only `agent_id` accepted a session token, and the revocation is permanent. Every form of the route now requires the durable API token and answers 403 to a session token before it checks any field. `x0x identity revoke` is unchanged: it uses the durable token.
+
 ### Added
 
 - **Push events for state that apps had to poll:** `GET /events`, `/ws` and `/ws/direct` now carry `group.secure_message` (ids and metadata of an encrypted group message, never its text or ciphertext), `file:accepted`, `file:rejected`, `file:declined`, `file:failed` and `file:progress` (at most one per 250 ms for each transfer), `grant.issued`, `grant.renewed`, `grant.received` and `grant.revoked`, `names.suggestion_received` and `names.changed`, and `key_move.*`. Grant, names and key-move events need the durable API token. These are local API events; nothing changes on the wire.
