@@ -1393,7 +1393,15 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "exec",
         description: "Run a strictly allowlisted non-interactive command on a remote daemon",
         category: "exec",
-        request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID"), RequestField::body_derived("argv", true), RequestField::body_as("stdin_b64", false, "--stdin-file"), RequestField::body_as("timeout_ms", false, "--timeout"), RequestField::body("cwd", false)]),
+        request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID"), RequestField::body_derived("argv", true), RequestField::body_as("stdin_b64", false, "--stdin-file"), RequestField::body_as("timeout_ms", false, "--timeout"), RequestField::body("cwd", false), RequestField::body_as("async", false, "--async")]),
+    },
+    EndpointDef {
+        method: Method::Get,
+        path: "/exec/run/:request_id",
+        cli_name: "exec result",
+        description: "Read the state and result of an exec request started with async",
+        category: "exec",
+        request: RequestSpec::None,
     },
     EndpointDef {
         method: Method::Post,

@@ -8,6 +8,7 @@
 pub mod acl;
 pub mod audit;
 pub mod diagnostics;
+pub mod jobs;
 pub mod protocol;
 pub mod service;
 
@@ -24,6 +25,7 @@ pub use acl::{
     ExecPolicy, LoadMode,
 };
 pub use diagnostics::{ExecDiagnostics, ExecDiagnosticsSnapshot};
+pub use jobs::{ExecJob, ExecJobState, ExecStartError};
 pub use protocol::{
     decode_frame_payload, decode_frame_payload_quiet, encode_frame_payload, DenialReason,
     ExecFrame, ExecRequestId, ExecRunResult, StreamKind, WarningKind, EXEC_DM_PREFIX,

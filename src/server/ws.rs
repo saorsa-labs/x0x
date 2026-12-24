@@ -1819,6 +1819,7 @@ const WS_PASSTHROUGH_EVENT_PREFIXES: &[&str] = &[
     super::harness_supervisor::HARNESS_UNREAD_MANUAL_WAKE_EVENT,
     "names.",
     "key_move.",
+    "exec.",
 ];
 
 fn is_ws_passthrough_broadcast_type(event_type: &str) -> bool {
