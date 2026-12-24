@@ -244,7 +244,7 @@ class ReleaseCardTests(unittest.TestCase):
         self.assertTrue(facts['installer_url'].endswith('/v9.8.7/install.sh'))
         readme_text = (self.root / 'README.md').read_text(encoding='utf-8')
         self.assertIn('blob/v9.8.7/docs/agent-install-prompt.md', readme_text)
-        self.assertIn('Swap `v9.8.7` for the newest tag', readme_text)
+        self.assertIn('Swap `v9.8.7` for the tag you want', readme_text)
         self.assertIn('--tag v9.8.7 --locked', readme_text)
         self.assertIn('tag = "v9.8.7"', readme_text)
         self.assertNotIn('v0.64.0', readme_text)
