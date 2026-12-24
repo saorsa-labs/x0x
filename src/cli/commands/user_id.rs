@@ -3,6 +3,7 @@
 use anyhow::{Context, Result};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::cli::commands::recovery_io::{
     harden_process_memory, show_and_confirm_new_phrase, SecretPrompter,
@@ -184,8 +185,11 @@ fn daemon_listening_in(
     data_base: Option<&Path>,
     name: Option<&str>,
 ) -> bool {
-    let port_file = port_file_path_in(config_base, data_base, name);
-    let Ok(addr) = std::fs::read_to_string(&port_file) else {
+    daemon_listening_at_port_file(&port_file_path_in(config_base, data_base, name))
+}
+
+fn daemon_listening_at_port_file(port_file: &Path) -> bool {
+    let Ok(addr) = std::fs::read_to_string(port_file) else {
         return false;
     };
     let Ok(addr) = addr.trim().parse::<std::net::SocketAddr>() else {
@@ -1095,12 +1099,105 @@ fn same_file_path(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Why `x0x user-id adopt` must not change the owner now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdoptBlocker {
+    /// A supervisor runs x0xd or would start it again.
+    Supervised,
+    /// An x0xd process runs without a supervisor, or something holds the
+    /// data directory's instance lock.
+    Unsupervised,
+}
+
+/// The checks for a running x0xd that only core can make. Core registers them
+/// at start-up, because CLI code must not depend on core.
+#[derive(Clone, Copy)]
+pub(crate) struct DaemonProbes {
+    /// Whether a supervisor runs the named instance or would start it again.
+    pub(crate) supervisor_would_respawn: fn(Option<&str>, &Path) -> bool,
+    /// The pid of the live x0xd recorded in a data directory.
+    pub(crate) live_pid: fn(&Path) -> Option<u32>,
+    /// Whether a process holds the instance lock of a data directory. An
+    /// error means that the lock state is unknown.
+    pub(crate) instance_lock_held: fn(&Path) -> std::io::Result<bool>,
+}
+
+static DAEMON_PROBES: OnceLock<DaemonProbes> = OnceLock::new();
+
+/// Register core's checks. The first registration in a process wins.
+pub(crate) fn register_daemon_probes(probes: DaemonProbes) {
+    let _ = DAEMON_PROBES.set(probes);
+}
+
+pub(crate) fn registered_daemon_probes() -> Option<DaemonProbes> {
+    DAEMON_PROBES.get().copied()
+}
+
+/// Without the checks, adopt cannot know that x0xd is stopped, so it refuses.
+fn require_daemon_probes(probes: Option<DaemonProbes>) -> Result<DaemonProbes> {
+    probes.context(
+        "cannot adopt user identity: the checks for a running x0xd are not registered in this \
+         process",
+    )
+}
+
+/// x0xd reads the owner key at start-up only. A live process counts even
+/// when it does not listen, as during start-up and shutdown.
+pub(crate) fn adopt_blocker(
+    name: Option<&str>,
+    data_dir: &Path,
+    probes: &DaemonProbes,
+) -> Option<AdoptBlocker> {
+    if (probes.supervisor_would_respawn)(name, data_dir) {
+        Some(AdoptBlocker::Supervised)
+    } else if (probes.live_pid)(data_dir).is_some()
+        || daemon_listening_at_port_file(&data_dir.join("api.port"))
+        || instance_lock_blocks_adopt(data_dir, probes)
+    {
+        Some(AdoptBlocker::Unsupervised)
+    } else {
+        None
+    }
+}
+
+/// The kernel lock also reveals a holder that the pid check cannot: on
+/// Windows, without a recorded pid, or in a process not named `x0xd`. A lock
+/// that cannot be checked blocks too.
+fn instance_lock_blocks_adopt(data_dir: &Path, probes: &DaemonProbes) -> bool {
+    (probes.instance_lock_held)(data_dir).unwrap_or_else(|error| {
+        eprintln!(
+            "warning: cannot check the x0xd instance lock in {} ({error}); assuming that x0xd \
+             is running",
+            data_dir.display()
+        );
+        true
+    })
+}
+
+fn refuse_adopt_if(blocker: Option<AdoptBlocker>, instance: Option<&str>) -> Result<()> {
+    let sel = instance
+        .map(|name| format!(" --name {name}"))
+        .unwrap_or_default();
+    match blocker {
+        None => Ok(()),
+        Some(AdoptBlocker::Supervised) => anyhow::bail!(
+            "cannot adopt user identity while x0xd is running or autostart would start it again; \
+             stop it first with `x0x{sel} stop --for-good`, then retry"
+        ),
+        Some(AdoptBlocker::Unsupervised) => anyhow::bail!(
+            "cannot adopt user identity while x0xd is running; stop it first with `x0x{sel} \
+             stop`, then retry once it has exited"
+        ),
+    }
+}
+
 /// Adopt an existing `user.key` or copy `<SOURCE_KEY>` as this install's owner identity.
 pub async fn adopt(
     source_key: Option<&Path>,
     instance: Option<&str>,
     yes: bool,
 ) -> Result<AdoptReport> {
+    let probes = require_daemon_probes(registered_daemon_probes())?;
     let target_key_path = match instance {
         Some(name) => instance_user_key_path(name)?,
         None => default_user_key_path()?,
@@ -1108,11 +1205,11 @@ pub async fn adopt(
     let data_dir = resolve_daemon_data_dir(instance);
     adopt_with(
         target_key_path,
-        data_dir,
+        data_dir.clone(),
         source_key,
         instance,
         yes,
-        daemon_listening,
+        |name| adopt_blocker(name, &data_dir, &probes),
         |old_id, new_id| confirm_owner_switch_tty(old_id, new_id, instance),
     )
     .await
@@ -1124,21 +1221,14 @@ pub(crate) async fn adopt_with<F, C>(
     source_key: Option<&Path>,
     instance: Option<&str>,
     yes: bool,
-    is_daemon_listening: F,
+    find_blocker: F,
     confirm_switch: C,
 ) -> Result<AdoptReport>
 where
-    F: FnOnce(Option<&str>) -> bool,
+    F: Fn(Option<&str>) -> Option<AdoptBlocker>,
     C: FnOnce(&str, &str) -> Result<bool>,
 {
-    if is_daemon_listening(instance) {
-        let sel = instance
-            .map(|name| format!(" --name {name}"))
-            .unwrap_or_default();
-        anyhow::bail!(
-            "cannot adopt user identity while x0xd is running; stop it first with `x0x{sel} stop`"
-        );
-    }
+    refuse_adopt_if(find_blocker(instance), instance)?;
 
     let _rotate_lock = RotateLock::acquire(&target_key_path).await?;
 
@@ -1170,6 +1260,9 @@ where
             anyhow::bail!("aborted owner switch from {old_id} to {new_user_id}");
         }
     }
+
+    // The confirmation prompt can take any time, and x0xd may start during it.
+    refuse_adopt_if(find_blocker(instance), instance)?;
 
     let copied_source = match source_key {
         Some(src) if !same_file_path(src, &target_key_path) => {
@@ -1220,6 +1313,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::commands::test_support::AdoptFixture;
     use anyhow::ensure;
 
     #[tokio::test]
@@ -1757,7 +1851,7 @@ mod tests {
             None,
             None,
             true,
-            |inst| daemon_listening_in(Some(&config_base), Some(&data_base), inst),
+            |name| adopt_blocker(name, &custom_default_data, &X0XD_STOPPED),
             |_, _| Ok(true),
         )
         .await
@@ -1770,6 +1864,92 @@ mod tests {
             Some(&data_base),
             None
         ));
+    }
+
+    /// Fake probes for a stopped x0xd that no supervisor runs.
+    const X0XD_STOPPED: DaemonProbes = DaemonProbes {
+        supervisor_would_respawn: |_, _| false,
+        live_pid: |_| None,
+        instance_lock_held: |_| Ok(false),
+    };
+
+    #[test]
+    fn adopt_refuses_without_registered_probes() {
+        let err = require_daemon_probes(None)
+            .err()
+            .expect("missing probes must block adopt")
+            .to_string();
+        assert!(err.contains("not registered"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn adopt_refuses_a_live_x0xd_that_does_not_listen() {
+        let fixture = AdoptFixture::new().await;
+        let before = fixture.owner_bytes();
+        let data_dir = fixture.data_dir();
+        let probes = DaemonProbes {
+            live_pid: |_| Some(5128),
+            ..X0XD_STOPPED
+        };
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        for port_file in [None, Some(closed.to_string())] {
+            if let Some(addr) = port_file {
+                std::fs::write(data_dir.join("api.port"), addr).unwrap();
+            }
+            let err = fixture
+                .adopt(None, |name| adopt_blocker(name, &data_dir, &probes))
+                .await
+                .expect_err("a live x0xd must block adopt")
+                .to_string();
+            assert!(err.contains("`x0x stop`"), "{err}");
+            assert_eq!(fixture.owner_bytes(), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn adopt_refuses_when_a_supervisor_would_start_x0xd() {
+        let fixture = AdoptFixture::new().await;
+        let before = fixture.owner_bytes();
+        let data_dir = fixture.data_dir();
+        let probes = DaemonProbes {
+            supervisor_would_respawn: |_, _| true,
+            ..X0XD_STOPPED
+        };
+        for (instance, want) in [
+            (None, "`x0x stop --for-good`"),
+            (Some("alice"), "`x0x --name alice stop --for-good`"),
+        ] {
+            let err = fixture
+                .adopt(instance, |name| adopt_blocker(name, &data_dir, &probes))
+                .await
+                .expect_err("a loaded job must block adopt")
+                .to_string();
+            assert!(err.contains(want), "{err}");
+            assert_eq!(fixture.owner_bytes(), before);
+        }
+        let named = refuse_adopt_if(Some(AdoptBlocker::Unsupervised), Some("alice"))
+            .expect_err("a live x0xd must block adopt")
+            .to_string();
+        assert!(named.contains("`x0x --name alice stop`"), "{named}");
+    }
+
+    #[tokio::test]
+    async fn adopt_checks_again_before_writing() {
+        let fixture = AdoptFixture::new().await;
+        let before = fixture.owner_bytes();
+        let checks = std::cell::Cell::new(0);
+        fixture
+            .adopt(None, |_| {
+                checks.set(checks.get() + 1);
+                (checks.get() > 1).then_some(AdoptBlocker::Unsupervised)
+            })
+            .await
+            .expect_err("x0xd started after the first check");
+        assert_eq!(checks.get(), 2);
+        assert_eq!(fixture.owner_bytes(), before);
     }
 
     #[tokio::test]
@@ -1785,7 +1965,7 @@ mod tests {
             None,
             None,
             true,
-            |_| false,
+            |_| None,
             |_, _| Ok(true),
         )
         .await
@@ -2189,7 +2369,7 @@ mod tests {
             Some(&other_key),
             None,
             true,
-            |_| false,
+            |_| None,
             |_, _| Ok(true),
         )
         .await
