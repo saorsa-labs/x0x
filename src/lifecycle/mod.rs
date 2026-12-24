@@ -7,6 +7,7 @@
 //! `identity rebuild-revocation-store` from here in its own process.
 
 pub mod admin;
+pub(crate) mod cli_probes;
 pub mod service;
 pub(crate) mod supervisor;
 
