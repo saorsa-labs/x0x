@@ -399,6 +399,174 @@ fn claude_cross_owner_argv_and_env_match_2638_byte_for_byte() {
 }
 
 #[test]
+fn issue_2382_omp_has_verified_cross_owner_text_only_spec() {
+    let profile = find_builtin("omp").expect("omp profile");
+    let spec = profile
+        .foreign_text_only
+        .expect("omp has a verified cross-owner text-only spec (#2382)");
+    assert_eq!(
+        spec.tools_off_flags,
+        [
+            "--mode=text",
+            "--no-session",
+            "--no-title",
+            "--no-lsp",
+            "--no-tools",
+            "--no-skills",
+            "--no-rules",
+            "--no-context-files",
+        ]
+    );
+    assert!(spec.auth_env_vars.is_empty());
+    assert_eq!(spec.config_dir_env, None);
+    assert!(
+        !spec
+            .tools_off_flags
+            .iter()
+            .any(|f| f.starts_with("--tools")),
+        "foreign omp must not re-enable the same-owner read-only tool allowlist"
+    );
+    assert_eq!(
+        crate::harness_adapter::builtin::foreign_text_only_spec_for_bin("omp"),
+        Some(spec)
+    );
+    assert_eq!(
+        spec.version_pin.map(|pin| pin.expected_version),
+        Some("19.6.1"),
+        "only the probed omp version may take cross-owner wakes"
+    );
+}
+
+#[test]
+fn issue_2382_gate_accepts_omp_only_after_explicit_opt_in() {
+    let auth = AuthorizedForeignSender::new_unchecked_for_supervisor();
+    let expected = find_builtin("omp")
+        .expect("omp profile")
+        .foreign_text_only
+        .expect("omp spec");
+    let inferred = cross_owner_gate(
+        &entry("omp", "omp", None, true, ForeignWakeProfile::TextOnly),
+        &auth,
+    )
+    .expect("inferred omp accepts cross-owner text-only");
+    let explicit = cross_owner_gate(
+        &entry(
+            "omp-2",
+            "omp",
+            Some("omp"),
+            true,
+            ForeignWakeProfile::TextOnly,
+        ),
+        &auth,
+    )
+    .expect("explicit omp accepts cross-owner text-only");
+    assert_eq!(inferred, expected);
+    assert_eq!(explicit, expected);
+
+    let off = cross_owner_gate(
+        &entry("omp", "omp", None, false, ForeignWakeProfile::TextOnly),
+        &auth,
+    )
+    .expect_err("omp with allow_foreign_wake off stays refused");
+    assert_eq!(off, CrossOwnerRefusal::ProfileOff);
+
+    let mismatch = cross_owner_gate(
+        &entry(
+            "omp",
+            "claude",
+            Some("omp"),
+            true,
+            ForeignWakeProfile::TextOnly,
+        ),
+        &auth,
+    )
+    .expect_err("omp adapter with a different bin is refused");
+    assert_eq!(mismatch, CrossOwnerRefusal::UnsupportedCli);
+
+    let (allow, profile) = default_cross_owner("omp");
+    assert_eq!((allow, profile), (false, ForeignWakeProfile::Off));
+    let default_entry = cross_owner_gate(&entry("omp", "omp", None, allow, profile), &auth)
+        .expect_err("omp enrolled with defaults refuses another owner");
+    assert_eq!(default_entry, CrossOwnerRefusal::ProfileOff);
+}
+
+#[test]
+fn issue_2382_omp_cross_owner_argv_and_env_are_hardened() {
+    let spec = find_builtin("omp")
+        .expect("omp profile")
+        .foreign_text_only
+        .expect("omp spec");
+    let resolved = resolve_profile(
+        &entry("omp", "omp", None, true, ForeignWakeProfile::TextOnly),
+        None,
+    )
+    .expect("resolve omp");
+    let fake_env: HashMap<&str, &str> = HashMap::from([
+        ("HOME", "/tmp/fake-home"),
+        ("USER", "alice"),
+        ("XDG_CONFIG_HOME", "/tmp/fake-xdg"),
+        ("ANTHROPIC_API_KEY", "should-not-pass"),
+        ("OPENAI_API_KEY", "should-not-pass"),
+        ("GITHUB_TOKEN", "should-be-stripped"),
+        ("X0X_API_TOKEN", "should-be-stripped"),
+    ]);
+    let temp_cwd = Path::new("/tmp/x0x-foreign-omp-123");
+    let child_path = OsStr::new("/usr/local/bin:/opt/homebrew/bin");
+    let prompt = "You are omp answering another owner.";
+    let plan = plan_launch(
+        &resolved,
+        &WakeInputs {
+            resolved_bin: Path::new("/usr/local/bin/omp"),
+            prompt,
+            child_path: Some(child_path),
+            isolation: WakeIsolation::CrossOwnerTextOnly { spec, temp_cwd },
+            scratch_dir: None,
+        },
+        &|k| fake_env.get(k).map(OsString::from),
+    )
+    .expect("plan omp cross-owner launch");
+
+    assert_eq!(
+        args_as_strings(&plan.args),
+        [
+            "--mode=text",
+            "--no-session",
+            "--no-title",
+            "--no-lsp",
+            "--no-tools",
+            "--no-skills",
+            "--no-rules",
+            "--no-context-files",
+            "-p",
+            prompt,
+        ]
+    );
+    assert_eq!(plan.cwd, temp_cwd);
+    assert!(plan.config_dir.is_none());
+
+    let EnvPlan::Cleared { set } = plan.env else {
+        panic!("cross-owner wake must use EnvPlan::Cleared");
+    };
+    let mut expected_env = vec![
+        (
+            OsString::from("PATH"),
+            OsString::from("/usr/local/bin:/opt/homebrew/bin"),
+        ),
+        (OsString::from("X0X_HARNESS_WAKE"), OsString::from("1")),
+    ];
+    #[cfg(unix)]
+    {
+        expected_env.push((OsString::from("HOME"), OsString::from("/tmp/fake-home")));
+        expected_env.push((OsString::from("USER"), OsString::from("alice")));
+        expected_env.push((
+            OsString::from("XDG_CONFIG_HOME"),
+            OsString::from("/tmp/fake-xdg"),
+        ));
+    }
+    assert_eq!(set, expected_env);
+}
+
+#[test]
 fn codex_plan_is_exec_stdin_dash_with_output_last_message_never_dash_p() {
     let resolved = resolve_profile(
         &entry("codex", "codex", None, false, ForeignWakeProfile::Off),
@@ -1258,7 +1426,6 @@ fn gate_refuses_every_profile_without_spec() {
     let cases = [
         ("gemini", "gemini", None),
         ("grok", "grok", None),
-        ("omp", "omp", None),
         ("agy", "agy", None),
         ("codex", "codex", None),
         ("droid", "droid", None),
@@ -1329,21 +1496,21 @@ fn gate_returns_claude_spec_for_dm_and_group_alike() {
 
 #[test]
 fn default_cross_owner_follows_enrol_default_constant() {
-    assert_eq!(CROSS_OWNER_ENROL_DEFAULT, EnrolDefault::OnWhenSpecPresent);
-    for with_spec in ["claude", "pi"] {
+    assert_eq!(CROSS_OWNER_ENROL_DEFAULT, EnrolDefault::PerAdapter);
+    for default_on in ["claude", "pi"] {
         assert_eq!(
-            default_cross_owner(with_spec),
+            default_cross_owner(default_on),
             (true, ForeignWakeProfile::TextOnly),
-            "adapter={with_spec}"
+            "adapter={default_on}"
         );
     }
-    for no_spec in [
-        "gemini", "grok", "omp", "agy", "codex", "droid", "amp", "legacy", "mycli",
+    for default_off in [
+        "omp", "gemini", "grok", "agy", "codex", "droid", "amp", "legacy", "mycli",
     ] {
         assert_eq!(
-            default_cross_owner(no_spec),
+            default_cross_owner(default_off),
             (false, ForeignWakeProfile::Off),
-            "adapter={no_spec}"
+            "adapter={default_off}"
         );
     }
 
@@ -2434,7 +2601,8 @@ fn x0x_api_table_matches_builtin_profiles() {
     );
 
     for profile in BUILTIN_PROFILES {
-        let expected = if profile.foreign_text_only.is_some() {
+        // omp has a spec but its owner must opt in.
+        let expected = if profile.foreign_text_only.is_some() && profile.name != "omp" {
             (true, ForeignWakeProfile::TextOnly)
         } else {
             (false, ForeignWakeProfile::Off)

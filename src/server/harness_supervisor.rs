@@ -1283,7 +1283,7 @@ pub(super) struct LocalHarnessEntry {
     pub auto_wake: bool,
     /// Cross-user auto-wake is OFF by default in persisted entries for
     /// backward-compatible upgrades; `POST /owner/harnesses` and CLI
-    /// enrolment apply `default_foreign_wake_for_bin` (`claude` ON, others OFF).
+    /// enrolment apply `default_foreign_wake_for_bin` (`claude` and `pi` ON, others OFF).
     #[serde(default)]
     pub allow_foreign_wake: bool,
     #[serde(default)]
@@ -16608,7 +16608,7 @@ mod tests {
         std::fs::set_permissions(&fake_custom, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         for unsupported in [
-            "gemini", "grok", "omp", "agy", "codex", "droid", "cursor", "fakecli",
+            "gemini", "grok", "agy", "codex", "droid", "cursor", "fakecli",
         ] {
             assert!(
                 foreign_text_only_spec(unsupported).is_none(),

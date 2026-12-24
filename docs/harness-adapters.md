@@ -20,7 +20,7 @@ In the table, `P` is the wake prompt and `S` is a private scratch directory that
 | `grok` | `grok` | `grok --permission-mode dontAsk --disable-web-search --no-subagents --disallowed-tools run_terminal_command,search_replace,web_search,web_fetch,Agent --deny Bash --deny Edit --deny Write --deny WebFetch --deny WebSearch --deny MCPTool --max-turns 8 -p P`, plus `.grok/config.toml` in the workdir | argv (`-p`) | stdout | none (refused) | 1.0.3 |
 | `agy` | `agy` | `agy --disable-slash-commands -p P` | argv (`-p`) | stdout | none (refused) | 1.6.1 |
 | `pi` | `pi` | `pi --mode text --no-session --no-approve --offline --tools read,grep,find,ls -p P` | argv (`-p`) | stdout | **text-only** (other flags, see [Cross-owner policy](#cross-owner-policy)) | 0.80.3 |
-| `omp` | `omp` | `omp --mode=text --no-session --no-title --no-lsp --no-tools --tools=read,grep,glob -p P` | argv (`-p`) | stdout | none (refused) | 19.6.1 |
+| `omp` | `omp` | `omp --mode=text --no-session --no-title --no-lsp --no-tools --tools=read,grep,glob -p P` | argv (`-p`) | stdout | **text-only**, off by default (other flags, see [Cross-owner policy](#cross-owner-policy)) | 19.6.1 |
 | `codex` | `codex` | `codex exec --sandbox read-only --skip-git-repo-check --ephemeral --color never --output-last-message S/reply.txt -` | stdin | file (`--output-last-message`) | none (refused) | 0.159.2 |
 | `droid` | `droid` | `droid exec --output-format text --disabled-tools execute-cli -f S/prompt.txt` | file (`-f`) | stdout | none (refused) | 0.53.0 |
 | `amp` | `amp` | `amp -x`, with the prompt piped on stdin | stdin | stdout | none (refused) | **unverified**. See the [amp execute-mode docs](https://ampcode.com/docs/markdown/cli/execute-mode). |
@@ -28,14 +28,14 @@ In the table, `P` is the wake prompt and `S` is a private scratch directory that
 
 Notes:
 
-- **Verified** means every flag in the row was checked against that CLI version's `--help` output. The Flags column is for same-owner wakes. Cross-owner wakes of `pi` also need the exact version in the table (see [Version pin](#version-pin)).
+- **Verified** means every flag in the row was checked against that CLI version's `--help` output. The Flags column is for same-owner wakes. Cross-owner wakes of `pi` and `omp` also need the exact version in the table (see [Version pin](#version-pin)).
 - gemini runs with `--approval-mode default` (pinning deny-on-ask in headless `-p` mode against a user `settings.json` that sets `yolo` or `auto_edit`) and agy runs with `--disable-slash-commands` (no verified lockdown flag for tools, shell, or edit).
 - In amp's execute mode, amp runs tools without asking for approval. x0x has not tested amp. Its row comes from amp's published docs only.
 - `legacy` exists only so that existing `cursor` entries keep working. It is never chosen for a new CLI.
 - agy, amp and legacy same-owner wakes have no verified tool, shell or edit lockdown. For agy, "verified" means its flags were checked, not that tools are off. Follow-up: [#2744](https://github.com/saorsa-labs/x0x/issues/2744).
-- `claude` and `pi` have verified cross-owner text-only specs. All other adapters refuse cross-owner wakes:
+- `claude`, `pi` and `omp` have verified cross-owner text-only specs. `omp` is off by default (#2382): omp 19.6.1 with `--no-tools` still puts the contents of an `@/abs/path` mention into the prompt. x0x escapes `@` in untrusted text, but the other prompt syntax of omp is not checked, so you must turn it on yourself.
+- All other adapters refuse cross-owner wakes:
   - `grok` (1.0.3): `--tools ""` does not turn tools off. In a live probe the model was still offered `write`, `monitor`, `use_tool` and others, and grok put the contents of an `@/abs/path` mention into the prompt.
-  - `omp` (19.6.1): `--no-tools` turns tools off, but in a live probe omp still put the contents of an `@/abs/path` mention into the prompt. x0x escapes `@` in untrusted text, but omp stays refused until its other prompt syntax is checked.
   - `gemini` (0.46.0): headless `-p` also expands `@path` mentions outside the tool registry, and the system policy directory cannot be overridden.
   - `agy` (1.6.1): no documented `--no-tools` / tool-disable flag or session-persistence disable in `agy --help`; `--settings` JSON schema is undocumented; auth uses the local account store.
   - `codex` (0.159.2): `codex exec` has no `--no-tools` / empty tool allowlist, and `--sandbox read-only` still allows reading host files outside `temp_cwd`.
@@ -69,9 +69,9 @@ x0x harness enrol amp --adapter amp --accept-unverified
 
 Enrol prints a warning that amp runs tools without asking for approval.
 
-**Cross-owner defaults at enrol.** An adapter with a tested text-only mode is enrolled with cross-owner wake on, in text-only mode (`claude` and `pi`). This also applies when you enrol an existing harness again without `--no-foreign-wake`. Every other adapter is enrolled with cross-owner wake off. If you pass `--foreign-wake-profile text-only` for an adapter that has no text-only mode, enrol fails.
+**Cross-owner defaults at enrol.** `claude` and `pi` are enrolled with cross-owner wake on, in text-only mode. This also applies when you enrol an existing harness again without `--no-foreign-wake`. Every other adapter is enrolled with cross-owner wake off, including `omp`, which has a tested text-only mode. To let other owners wake omp, run `x0x harness enrol <label> --bin omp --allow-foreign-wake --foreign-wake-profile text-only`. Both flags are needed, each time you enrol. If you pass `--foreign-wake-profile text-only` for an adapter that has no text-only mode, enrol fails.
 
-**Running `x0x setup` again.** Setup leaves an agent alone if its enrolment still works, so an `off` that you set stays. If the enrolment no longer works (its rider token expired or is missing, or the daemon has no record of it or holds a different key), setup enrols the agent again. It sends no cross-owner fields, so the daemon applies the default: this turns `claude` and `pi` back on, also after `x0x harness foreign-wake pi off`. When setup prints `enrolled again` for such an agent, run `x0x harness foreign-wake <label> off` again to keep it off.
+**Running `x0x setup` again.** Setup leaves an agent alone if its enrolment still works, so an `off` that you set stays. If the enrolment no longer works (its rider token expired or is missing, or the daemon has no record of it or holds a different key), setup enrols the agent again. It sends no cross-owner fields, so the daemon applies the default: this turns `claude` and `pi` back on, also after `x0x harness foreign-wake pi off`, and turns `omp` off. When setup prints `enrolled again` for such an agent, run `x0x harness foreign-wake <label> off` again to keep it off.
 
 **Seeing the result.** `x0x harness status` and `x0x harness list` show each harness's adapter, whether that adapter is verified or unverified, and its cross-owner mode. Unverified adapters are flagged.
 
@@ -247,11 +247,11 @@ The scratch directory and the temp cwd are also removed if the wake times out or
 
 A cross-owner wake is **text-only**. There is no full-tools mode.
 
-**Which adapters.** An adapter can wake cross-owner only if it has a verified text-only spec. That is a tested set of flags that turn every tool and every settings source off. `claude` and `pi` have verified specs, so they are open to cross-owner wake by default on new enrols. Any adapter that gains a tested text-only mode later is also open by default.
+**Which adapters.** An adapter can wake cross-owner only if it has a verified text-only spec. That is a tested set of flags that turn every tool and every settings source off. (`omp` is an exception for settings: it keeps the real `HOME`, see below.) `claude`, `pi` and `omp` have verified specs. `claude` and `pi` are open to cross-owner wake by default on new enrols. `omp` is open only after its owner turns it on.
 
 These adapters always refuse cross-owner wakes with `refused_unsupported_cli`:
 
-- every adapter with no spec: `gemini`, `grok`, `omp`, `agy`, `codex`, `droid`, and `amp`
+- every adapter with no spec: `gemini`, `grok`, `agy`, `codex`, `droid`, and `amp`
 - `legacy`
 - all custom adapters
 - unknown adapters
@@ -271,8 +271,16 @@ pi --mode text --no-session --no-tools --no-extensions --no-skills --no-prompt-t
 
 A stored pi login is not visible inside the isolated `HOME`. Set a provider API key in the environment of `x0xd`, or cross-owner wakes of pi fail.
 
+**For omp (19.6.1), if its owner turned it on, x0x runs:**
+
+```
+omp --mode=text --no-session --no-title --no-lsp --no-tools --no-skills --no-rules --no-context-files -p P
+```
+
+`--no-tools` offers the model no tools. `--no-skills`, `--no-rules` and `--no-context-files` keep your skills, rules and context files (such as `~/.omp/agent/AGENTS.md`) out of the prompt. omp has no tested flag that turns its settings off, and `HOME` is not isolated, because omp reads its stored login from `HOME/.omp`. omp can therefore still read other files in `HOME/.omp`, such as its config.
+
 <a id="version-pin"></a>
-**Version pin.** Before each cross-owner wake of pi, x0x runs `pi --version` in a separate empty `0700` temp directory with a cleared environment. If the version is not the verified one, x0x does not start pi. An update of pi therefore stops its cross-owner wakes until you install the verified version or x0x verifies the new one. The owner can see this in three places:
+**Version pin.** The rules in this section apply to pi and to omp. Before each cross-owner wake of pi, x0x runs `pi --version` in a separate empty `0700` temp directory with a cleared environment. If the version is not the verified one, x0x does not start pi. An update of pi therefore stops its cross-owner wakes until you install the verified version or x0x verifies the new one. The owner can see this in three places:
 
 - `GET /events`, `/ws` and `/ws/direct` send one `harness.foreign_wake_blocked` event for each new cause, and one `harness.foreign_wake_unblocked` event when the block clears. An outbound webhook with the `harness` event selector gets the same events.
 - `x0x harness list` shows `cross_owner_mode: "blocked (CLI version not verified)"` with both versions. The flag clears when a later check passes, or when you enrol the harness again or remove it. While the harness is blocked, each of your own wakes of it also checks the version again.
@@ -311,6 +319,8 @@ x0x harness foreign-wake <label> text-only
 x0x harness foreign-wake <label> off
 ```
 
+`foreign-wake` changes only the profile. If the harness was enrolled without `--allow-foreign-wake` (the omp default), enrol it again with `--allow-foreign-wake --foreign-wake-profile text-only`.
+
 A sender, a grant or Trusted status can never widen a harness. Setting `text-only` on an adapter without a spec is rejected.
 
 **Audit outcomes.** Each cross-owner wake attempt writes an audit record. It includes the channel (DM or group), the adapter name in the `adapter` field, the cross-owner mode in the `profile` field (`off` or `text_only`), the auth source and the isolation used.
@@ -334,7 +344,7 @@ This section is for contributors. A spec is one row in `src/harness_adapter/buil
 
 Steps 1, 2 and 4 are manual probes against the real CLI; there is no automated live test yet. Record the commands you ran and their output in the PR that adds the spec.
 
-If the spec's CLI has no flag that turns settings off, set the config-dir variable. Then the CLI reads an empty config directory inside the temp cwd, and that directory is the only entry there.
+If the spec's CLI has no flag that turns settings off, set the config-dir variable. Then the CLI reads an empty config directory inside the temp cwd, and that directory is the only entry there. `omp` does not follow this rule, which is one reason it is off by default.
 
 ## Migration notes
 
@@ -344,8 +354,9 @@ If the spec's CLI has no flag that turns settings off, set the config-dir variab
 - **Old entries set to `text-only`.** Before 0.65 the daemon accepted `text_only` for any CLI and refused it only at wake. Renewing such an entry for an adapter with no verified text-only spec now fails; run `x0x harness foreign-wake <label> off` first.
 - **codex changes behaviour.** Earlier releases ran `codex -p <prompt>`, but codex reads `-p` as `--profile`, so those wakes did not work. The `codex` adapter now runs `codex exec … -` with the prompt on stdin.
 - **New bins:** `pi`, `omp`, `droid` and `amp` are now accepted. amp still needs `--adapter amp --accept-unverified`.
-- **An upgrade does not change stored values.** Entries keep their `allow_foreign_wake` and `foreign_wake_profile` values. The "open when a spec exists" default applies when you enrol, including when you enrol an existing harness again without `--no-foreign-wake`.
+- **An upgrade does not change stored values.** Entries keep their `allow_foreign_wake` and `foreign_wake_profile` values. The cross-owner default applies when you enrol, including when you enrol an existing harness again without `--no-foreign-wake`.
 - **Old `pi` entries set to `text-only` become active.** If a stored `pi` entry has `allow_foreign_wake: true` and `text_only`, x0x refused its cross-owner wakes before and accepts them now. Run `x0x harness foreign-wake <label> off` if you do not want this.
+- **Old `omp` entries set to `text-only` become active too**, if they also have `allow_foreign_wake: true`. New `omp` enrols stay off.
 - **Mixed versions work.**
   - An old CLI talking to a new daemon: the daemon infers the adapter.
   - A new CLI talking to an old daemon: the old daemon ignores the `adapter` field and still refuses bins outside its own list.
@@ -358,7 +369,7 @@ If the spec's CLI has no flag that turns settings off, set the config-dir variab
 
 **Enrol refuses amp.** Add `--adapter amp --accept-unverified`.
 
-**Enrol rejects `--foreign-wake-profile text-only`.** The adapter has no verified text-only mode. Verified adapters are `claude` and `pi`.
+**Enrol rejects `--foreign-wake-profile text-only`.** The adapter has no verified text-only mode. Verified adapters are `claude`, `pi` and `omp`.
 
 **Enrol rejects a custom adapter's label.** The label names the harness workdir, so it must be a safe single directory name. Choose a simpler label.
 
@@ -382,8 +393,8 @@ Fix the file and wake again. There is nothing to restart.
 
 **A cross-owner wake was refused.** Look at the audit outcome:
 
-- `refused_profile_off`: cross-owner wake is off. To allow it on an adapter with a spec, run `x0x harness foreign-wake <label> text-only`.
-- `refused_unsupported_cli`: the adapter has no text-only mode. Custom, legacy and spec-less adapters always refuse. Use a `claude` or `pi` harness for cross-owner traffic.
+- `refused_profile_off`: cross-owner wake is off. To allow it on an adapter with a spec, run `x0x harness foreign-wake <label> text-only`. If the harness was enrolled without `--allow-foreign-wake` (the omp default), enrol it again with `--allow-foreign-wake --foreign-wake-profile text-only`.
+- `refused_unsupported_cli`: the adapter has no text-only mode. Custom, legacy and spec-less adapters always refuse. Use a `claude`, `pi` or `omp` harness for cross-owner traffic.
 - `refused_invalid_prompt`: the prompt is too large, contains NUL, or starts with `-` or `@`.
 
 If none of these apply, the sender may not be authorised. They may not be a Trusted contact or hold a grant, the message may be older than 15 minutes, or the budget may be used up.

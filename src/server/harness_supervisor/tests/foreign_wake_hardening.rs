@@ -1174,7 +1174,7 @@ async fn upgrade_preserves_existing_harnesses_json_and_rest_defaults_verified_sp
         4
     );
 
-    // Verified cross-owner specs default ON; unsupported bins default OFF.
+    // Only claude and pi default ON; omp (opt-in) and unsupported bins default OFF.
     for (bin, allow, profile) in [
         ("pi", true, "text_only"),
         ("gemini", false, "off"),

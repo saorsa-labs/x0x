@@ -1360,7 +1360,7 @@ fn foreign_unsupported_adapters_refused_and_dm_failure_notices_never_post_to_gro
     use tracing_subscriber::prelude::*;
 
     for bin in [
-        "gemini", "grok", "omp", "agy", "codex", "droid", "cursor", "custom",
+        "gemini", "grok", "agy", "codex", "droid", "cursor", "custom",
     ] {
         let mut e = test_entry(bin, &"44".repeat(32), DM_TEST_GROUP, true);
         e.bin = bin.to_string();
@@ -1374,7 +1374,7 @@ fn foreign_unsupported_adapters_refused_and_dm_failure_notices_never_post_to_gro
         );
     }
     let claude_ok = test_entry("claude", &"44".repeat(32), DM_TEST_GROUP, true);
-    for bin in ["claude", "pi"] {
+    for bin in ["claude", "pi", "omp"] {
         let mut e = test_entry(bin, &"44".repeat(32), DM_TEST_GROUP, true);
         e.bin = bin.to_string();
         assert!(

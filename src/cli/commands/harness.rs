@@ -1477,7 +1477,7 @@ pub(crate) async fn enrol_rider(
     if let Some(warning) = reg_warning {
         warn(warning);
     }
-    let expects_text_only = resolved_adapter.has_foreign_text_only
+    let expects_text_only = x0x_api::harness::cross_owner_default(&resolved_adapter.name).0
         && allow_foreign_wake != Some(false)
         && foreign_wake_profile.is_none();
     let (allow_foreign_wake, foreign_wake_profile) = registered_foreign_wake(
@@ -3953,7 +3953,7 @@ mod enrol_owner_tests {
 
     #[test]
     fn resolve_enrol_foreign_wake_overrides_and_validation() {
-        for name in ["claude", "pi", "gemini", "amp", "legacy", "mycli"] {
+        for name in ["claude", "pi", "omp", "gemini", "amp", "legacy", "mycli"] {
             assert_eq!(
                 resolve_enrol_foreign_wake(name, false, false, None).unwrap(),
                 (None, None),
@@ -3970,7 +3970,7 @@ mod enrol_owner_tests {
                 "{name} must honour --no-foreign-wake"
             );
         }
-        for name in ["claude", "pi"] {
+        for name in ["claude", "pi", "omp"] {
             assert_eq!(
                 resolve_enrol_foreign_wake(name, false, false, Some("text-only")).unwrap(),
                 (None, Some(ForeignWakeProfile::TextOnly)),
@@ -3978,7 +3978,7 @@ mod enrol_owner_tests {
             );
         }
         for name in [
-            "gemini", "grok", "omp", "agy", "codex", "droid", "amp", "legacy", "cursor", "mycli",
+            "gemini", "grok", "agy", "codex", "droid", "amp", "legacy", "cursor", "mycli",
         ] {
             assert!(
                 resolve_enrol_foreign_wake(name, false, false, Some("text-only")).is_err(),

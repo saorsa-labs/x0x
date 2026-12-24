@@ -53,3 +53,7 @@ In `BUILTIN_PROFILES` (`src/harness_adapter/builtin.rs`), only `claude` previous
 - Unit tests: exact argv, environment and config golden vector for `pi`; `claude` golden vector unchanged; never-pass checks for `auth_env_vars`, `config_dir_env` and `config_file_env`; symlink and existing-file refusal in `prepare_config_dir`; version check mismatch, probe failure, retry, timeout and leftover background process.
 - Supervisor tests: an end-to-end `pi` wake with daemon secrets set leaks none of them and passes an `@/abs/path` body as escaped text; repeated version refusals never spawn the CLI, push one event per cause, and clear when the version is right again.
 - Live probes of `claude`, `pi`, `grok` and `omp` with the exact argv, including an `@/abs/path` canary, are recorded in the pull request.
+
+## Amendment (24 Dec 2026): `omp` opt-in
+
+By David's ruling on #2795, `omp` (`19.6.1`) gets a version-pinned text-only spec, but new `omp` enrols stay `allow_foreign_wake: false` / `off`. This replaces the `omp` entry in Decision 4 and the adapter list in Decision 6. The `@/abs/path` finding still holds: x0x escapes `@`, and other `omp` prompt syntax is unchecked, so the owner must opt in. `HOME` is not isolated for `omp`, because it reads its login from `HOME/.omp`. The defaults of `claude` and `pi` do not change.
