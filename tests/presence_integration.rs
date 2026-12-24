@@ -70,7 +70,7 @@ async fn build_loopback_agent(
         // beacon_interval * 3 = 3 s; an event-poll interval of 10 s would
         // almost always land between live beacons (TTL < poll), so a peer
         // would never be observed online within the test window. Production
-        // keeps the invariant the other way (beacon_interval 30 s → TTL 90 s
+        // keeps the invariant the other way (beacon_interval 60 s → TTL 180 s
         // ≫ 10 s poll); this fast-beacon test must mirror that ordering.
         .with_presence_event_poll_interval(1)
         .build()

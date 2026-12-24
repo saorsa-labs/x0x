@@ -366,7 +366,7 @@ pub struct PresenceConfig {
 impl Default for PresenceConfig {
     fn default() -> Self {
         Self {
-            beacon_interval_secs: 30,
+            beacon_interval_secs: 60,
             foaf_default_ttl: 2,
             foaf_timeout_ms: 5000,
             enable_beacons: true,

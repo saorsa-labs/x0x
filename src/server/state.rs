@@ -434,7 +434,8 @@ pub struct DaemonConfig {
     #[serde(default = "default_rendezvous_validity_ms")]
     pub(super) rendezvous_validity_ms: u64,
 
-    /// Override the presence beacon interval (seconds) for tests / embeddings.
+    /// Override the presence beacon interval (seconds; default 60) for tests /
+    /// embeddings.
     #[serde(default)]
     pub(super) presence_beacon_interval_secs: Option<u64>,
 
