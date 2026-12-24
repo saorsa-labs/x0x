@@ -1,7 +1,7 @@
 #![cfg(test)]
 //! In-process API contract sweep with an independent per-route auth table.
 //!
-//! Covers all 256 routes in `x0x_api::api::ENDPOINTS` plus the 6 non-registry
+//! Covers all 258 routes in `x0x_api::api::ENDPOINTS` plus the 6 non-registry
 //! routes (`/gui/`, `/.well-known/agent-card.json`, and `/v1/*`) through the
 //! real `build_api_router` via `tower::ServiceExt::oneshot`.
 
@@ -18,9 +18,8 @@ use x0x_api::api::{Method as ApiMethod, ENDPOINTS};
 use super::auth::{self, Grant};
 use super::build_api_router;
 use super::rider_auth::{
-    self, DM_READ_SCOPE, DM_SEND_SCOPE, FILES_READ_SCOPE, FILES_WRITE_SCOPE, GUI_SHOW_SCOPE,
-    INBOX_READ_SCOPE, INFER_USE_SCOPE, SCRATCH_READ_SCOPE, SCRATCH_READ_WRITE_SCOPE,
-    TASKS_READ_SCOPE, TASKS_WRITE_SCOPE,
+    self, DM_SEND_SCOPE, GUI_SHOW_SCOPE, INBOX_READ_SCOPE, INFER_USE_SCOPE, SCRATCH_READ_SCOPE,
+    SCRATCH_READ_WRITE_SCOPE, TASKS_READ_SCOPE, TASKS_WRITE_SCOPE,
 };
 use super::routes::named_groups::tests::secure_endpoint_test_state_at;
 use super::state::AppState;
@@ -33,19 +32,7 @@ const MAX_INSPECT_BODY_BYTES: usize = 4 * 1024 * 1024;
 const SCRATCH_TEST_GROUP_ID: &str =
     "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 
-const ALL_RIDER_SCOPES: [&str; 11] = [
-    GUI_SHOW_SCOPE,
-    SCRATCH_READ_SCOPE,
-    SCRATCH_READ_WRITE_SCOPE,
-    INBOX_READ_SCOPE,
-    DM_READ_SCOPE,
-    DM_SEND_SCOPE,
-    TASKS_READ_SCOPE,
-    TASKS_WRITE_SCOPE,
-    FILES_READ_SCOPE,
-    FILES_WRITE_SCOPE,
-    INFER_USE_SCOPE,
-];
+const ALL_RIDER_SCOPES: &[&str] = rider_auth::RIDER_SCOPES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RouteOrigin {
@@ -291,6 +278,8 @@ const AUTH_TABLE: &[RouteContract] = &[
     r(ApiMethod::Post, "/rider/refresh", OwnerAuth::SessionOrDurable, RiderAuth::Scope(INBOX_READ_SCOPE), QueryTokenRule::Forbidden, ResponseKind::Json, SideEffect::Safe),
     r(ApiMethod::Post, "/rider/veto", OwnerAuth::SessionOrDurable, RiderAuth::Scope(INBOX_READ_SCOPE), QueryTokenRule::Forbidden, ResponseKind::Json, SideEffect::Safe),
     r(ApiMethod::Post, "/rider/dm/send", OwnerAuth::SessionOrDurable, RiderAuth::Scope(DM_SEND_SCOPE), QueryTokenRule::Forbidden, ResponseKind::Json, SideEffect::Safe),
+    r(ApiMethod::Get, "/rider/node", OwnerAuth::SessionOrDurable, RiderAuth::Scope(INBOX_READ_SCOPE), QueryTokenRule::Forbidden, ResponseKind::Json, SideEffect::Safe),
+    r(ApiMethod::Get, "/rider/groups", OwnerAuth::SessionOrDurable, RiderAuth::Scope(INBOX_READ_SCOPE), QueryTokenRule::Forbidden, ResponseKind::Json, SideEffect::Safe),
     dur_h(ApiMethod::Post, "/owner/groups/:id/recovery-mandate"),
     std_route(ApiMethod::Get, "/sync/devices"),
     dur_mw(ApiMethod::Post, "/sync/devices/enroll"),
@@ -778,7 +767,7 @@ impl SweepFixture {
             );
             canaries.push(revoked_tok.clone());
 
-            for &scope in &ALL_RIDER_SCOPES {
+            for &scope in ALL_RIDER_SCOPES {
                 let (tok, _) = store
                     .issue(
                         "aa".repeat(32),
@@ -1083,9 +1072,9 @@ fn auth_table_covers_registry_and_non_registry_routes_and_matches_middleware_pre
         registry_keys.union(&non_registry_keys).cloned().collect();
     assert_eq!(
         table_keys, expected_all,
-        "AUTH_TABLE must match ENDPOINTS (256) + non-registry (6) = 262 routes exactly"
+        "AUTH_TABLE must match ENDPOINTS (258) + non-registry (6) = 264 routes exactly"
     );
-    assert_eq!(AUTH_TABLE.len(), 262);
+    assert_eq!(AUTH_TABLE.len(), 264);
 
     let sessions = auth::SessionStore::new(
         auth::SESSION_TOKEN_TTL,

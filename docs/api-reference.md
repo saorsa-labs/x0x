@@ -1427,6 +1427,8 @@ A token minted with no `scopes` lists `"scopes": []`.
 | POST | `/rider/refresh` | `inbox:read` | Rotate bearer token with fresh `x0x.rider-delegation.v2` PoP |
 | POST | `/rider/veto` | `inbox:read` | File an advisory anomaly veto pausing auto-refresh for a rider family |
 | POST | `/rider/dm/send` | `dm:send` | Send an attributed rider DM carrying verified `RiderProvenance` |
+| GET | `/rider/node` | `inbox:read` | Sanitized daemon connectivity, NAT reachability, identity, and token expiry/scope view |
+| GET | `/rider/groups` | `inbox:read` | List active named groups in this rider token's granted `groups` list |
 
 All `/rider/*` routes require a rider bearer token in the `Authorization` header (never `?token=`) and refuse owner/session tokens with `403`.
 
@@ -1443,6 +1445,8 @@ All `/rider/*` routes require a rider bearer token in the `Authorization` header
   - `503` `"error": "recipient_machine_changed"` — the target daemon moved to another machine than the one the policy admitted; not queued
   - `503` `"reason": "trust_evidence_busy"` — owner trust evidence is contended or revocation state requires resync (`revocation_resync_required`)
 - **Offline delivery note (`x0x harness send` vs `x0x harness dm`):** `x0x harness send` (`POST /groups/:id/send`, falling back to `POST /groups/:id/secure/send`) is a best-effort group message: there is no delivery ACK, a member offline longer than about 60 s misses it, and the sender still gets `200`. `x0x harness dm` (`POST /rider/dm/send`) and `x0x direct send --to-rider` (`POST /direct/send` with `target_sub_agent_id`) use durable application ACKs and queue offline or retryable failures in `DirectSendOutbox` (`202 queued`, up to 24 h by default), carrying the original `sent_at_ms` on the wire so deliveries delayed past 15 minutes land in the inbox without waking.
+- **`GET /rider/node`:** Returns a sanitized node view (`daemon_up`, `version`, `uptime_secs`, `daemon_agent_id`, `sub_agent_id`, `label`, `connectivity`, `peer_count`, `send_ready_peers`, `nat`, `can_receive_direct`, `scopes`, `token_expires_at_unix`, `revocation_resync_required`) without owner diagnostics (`api_address`, `external_addrs`, bandwidth, warnings, or allocator). Requires `inbox:read` and a live unrevoked rider token (`401` if revoked/expired).
+- **`GET /rider/groups`:** Returns `{"groups": [{group_id, name, description, kind, member_count, my_role, is_home}]}` filtered strictly to active non-withdrawn groups present in the token's active `groups` list (`my_role` is this rider's role, `null` when it has no seat), omitting invite links, policies, join requests, bans, and secrets. Requires `inbox:read` and a live unrevoked rider token (`401` if revoked/expired).
 
 #### Local harness wake supervisor (`/owner/harnesses`)
 

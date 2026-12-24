@@ -175,7 +175,9 @@ pub(in crate::server) struct RiderDmSendRequest {
 /// Extracted from `ActorContext::Rider` for `/rider/*` routes that refuse owner
 /// and session tokens.
 #[allow(clippy::result_large_err)]
-fn require_rider_actor(actor: &ActorContext) -> Result<(u64, String, Vec<String>), Response> {
+pub(super) fn require_rider_actor(
+    actor: &ActorContext,
+) -> Result<(u64, String, Vec<String>), Response> {
     match actor {
         ActorContext::Rider {
             token_id,
@@ -189,7 +191,7 @@ fn require_rider_actor(actor: &ActorContext) -> Result<(u64, String, Vec<String>
     }
 }
 
-async fn resolve_live_rider_record(
+pub(super) async fn resolve_live_rider_record(
     state: &AppState,
     token_id: u64,
     sub_agent_id: &str,

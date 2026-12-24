@@ -1,5 +1,5 @@
 {
-  "endpoint_count": 256,
+  "endpoint_count": 258,
   "endpoints": [
     {
       "category": "status",
@@ -1191,6 +1191,26 @@
           }
         ],
         "kind": "fields"
+      }
+    },
+    {
+      "category": "identity",
+      "cli_name": "harness node",
+      "description": "Sanitized daemon connectivity, identity, and rider token state (inbox:read)",
+      "method": "GET",
+      "path": "/rider/node",
+      "request": {
+        "kind": "none"
+      }
+    },
+    {
+      "category": "identity",
+      "cli_name": "harness groups",
+      "description": "List active named groups granted to the rider token (inbox:read)",
+      "method": "GET",
+      "path": "/rider/groups",
+      "request": {
+        "kind": "none"
       }
     },
     {

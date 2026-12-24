@@ -735,6 +735,22 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         ]),
     },
     EndpointDef {
+        method: Method::Get,
+        path: "/rider/node",
+        cli_name: "harness node",
+        description: "Sanitized daemon connectivity, identity, and rider token state (inbox:read)",
+        category: "identity",
+        request: RequestSpec::None,
+    },
+    EndpointDef {
+        method: Method::Get,
+        path: "/rider/groups",
+        cli_name: "harness groups",
+        description: "List active named groups granted to the rider token (inbox:read)",
+        category: "identity",
+        request: RequestSpec::None,
+    },
+    EndpointDef {
         method: Method::Post,
         path: "/owner/groups/:id/recovery-mandate",
         cli_name: "owner groups recovery-mandate",

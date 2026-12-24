@@ -10,6 +10,10 @@ All notable changes to this project will be documented in this file.
 - **`file:complete` on the sending daemon:** the event is now sent on both sides and adds `direction`, `remote_agent_id`, `status`, `bytes_transferred` and `total_size`. Only the receiving side has `path`.
 - **Webhook selectors `call`, `file`, `kv`, `task`, `a2a`, `direct_request` and `group_lifecycle`.** `file` leaves out `file:progress`, and `a2a` leaves out stream chunks.
 - **A2A events on `GET /direct/events?include_protocol=true`** for the durable API token, with the same replay as `/ws/direct`.
+- **MCP tools `x0x_status` and `x0x_group_list`:** they read the new rider routes `GET /rider/node` (sanitized connectivity, identity and token state) and `GET /rider/groups` (active groups granted to the token). Both need `inbox:read`. `x0x_status` also reports whether push is running. CLI: `x0x harness node --as <label>` and `x0x harness groups --as <label>`.
+- **`x0x harness renew --add-scope <scope>` / `--remove-scope <scope>`:** changes the scopes of a harness token. A renewal now keeps exactly the scopes and groups the harness has, so a removed default scope stays removed. `x0x setup` keeps them too when it repairs an enrolment. Running `x0x harness enrol` again resets the harness to the default scopes and one group.
+- **`x0x harness grant-group <label> --invite <link>`:** joins a named group and grants it to the harness. `x0x harness remove` leaves every granted group.
+- **Rider scopes `contacts:read` and `contacts:block`:** the owner can mint them; they are off by default and no route uses them yet.
 
 ### Fixed
 

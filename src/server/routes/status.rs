@@ -345,7 +345,7 @@ pub(in crate::server) fn classify_health(
 /// Classify the richer `/status` connectivity state from the same transport
 /// readiness predicate used by `/health` while preserving its shorter startup
 /// state transition from `connecting` to `isolated`.
-fn classify_runtime_status(
+pub(super) fn classify_runtime_status(
     peers: usize,
     send_ready_peers: usize,
     uptime_secs: u64,

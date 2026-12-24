@@ -1028,6 +1028,10 @@ impl EventStreams {
         Ok(())
     }
 
+    pub(super) fn open_count(&self) -> usize {
+        self.active.len()
+    }
+
     /// End the stream opened by request `id`. Nothing more is delivered for it,
     /// including messages already queued.
     pub(super) fn cancel(&mut self, id: &Value) -> bool {
