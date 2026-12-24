@@ -3,7 +3,7 @@ use saorsa_gossip_types::TopicId;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const TOKEN_UNITS_PER_MSG: u128 = 1_000_000_000;
 const TOKEN_UNITS_PER_BYTE: u128 = 1_000_000_000;
@@ -28,13 +28,85 @@ pub(crate) const RELAY_TOPIC_EVICT_POLL_SECS: u64 = 600;
 pub(crate) const RELAY_TOPIC_CAP: usize = 16_384;
 
 /// #2456: most pass-through DM inbox topics one relay raises to Critical.
-/// sg's priority registry has no removal, so the set is bounded for the
-/// process lifetime; past the cap a new inbox topic keeps the Normal class.
+/// sg's priority registry has no removal, so evicting a topic here would free
+/// no memory there. The set is therefore bounded for the process lifetime;
+/// past the cap a new inbox topic keeps the Normal class.
 pub(crate) const RELAYED_INBOX_PRIORITY_TOPIC_CAP: usize = 16_384;
+
+/// Most of those topics that one author's signature can raise, so no single
+/// key can use up the cap.
+const RELAYED_INBOX_TOPICS_PER_SENDER: u16 = 128;
+
+/// Inner-signature checks per second for new inbox topics. sg holds its
+/// validator lock during each check. A topic refused here stays Normal and is
+/// checked again on a later frame.
+const RELAYED_INBOX_VERIFIES_PER_SEC: u32 = 32;
+const RELAYED_INBOX_VERIFIES_PER_SENDER_PER_SEC: u32 = 8;
 
 const DM_INBOX_TOPIC_NAME_PREFIX: &[u8] = b"x0x/dm/v1/inbox/";
 
 type RelayedInboxPriorityHook = Box<dyn Fn(TopicId) + Send + Sync>;
+
+#[derive(Default)]
+struct RelayedInboxTopics {
+    raised: HashSet<TopicId>,
+    /// Topics raised per verified author. Never more entries than `raised`.
+    per_sender: HashMap<[u8; 32], u16>,
+}
+
+impl RelayedInboxTopics {
+    fn is_full(&self) -> bool {
+        self.raised.len() >= RELAYED_INBOX_PRIORITY_TOPIC_CAP
+    }
+
+    fn sender_is_full(&self, sender: &[u8; 32]) -> bool {
+        self.per_sender
+            .get(sender)
+            .is_some_and(|count| *count >= RELAYED_INBOX_TOPICS_PER_SENDER)
+    }
+}
+
+/// Signature checks spent in the current one-second window. The sender is only
+/// claimed until the check passes, so `total` is the bound that holds against
+/// forged frames; it also bounds `per_sender`.
+struct VerifyBudget {
+    window_start: Instant,
+    total: u32,
+    per_sender: HashMap<[u8; 32], u32>,
+}
+
+impl VerifyBudget {
+    fn new() -> Self {
+        Self {
+            window_start: Instant::now(),
+            total: 0,
+            per_sender: HashMap::new(),
+        }
+    }
+
+    fn try_take(&mut self, sender: &[u8; 32], now: Instant) -> bool {
+        if now.saturating_duration_since(self.window_start) >= Duration::from_secs(1) {
+            self.window_start = now;
+            self.total = 0;
+            self.per_sender.clear();
+        }
+        if self.total >= RELAYED_INBOX_VERIFIES_PER_SEC {
+            return false;
+        }
+        let spent = self.per_sender.entry(*sender).or_default();
+        if *spent >= RELAYED_INBOX_VERIFIES_PER_SENDER_PER_SEC {
+            return false;
+        }
+        *spent += 1;
+        self.total += 1;
+        true
+    }
+}
+
+/// The author a signed V2/V3 inner envelope claims.
+fn claimed_sender(payload: &[u8]) -> Option<[u8; 32]> {
+    payload.get(1..33)?.try_into().ok()
+}
 
 fn unix_now_secs() -> u64 {
     SystemTime::now()
@@ -280,8 +352,12 @@ pub(crate) struct RelayFanout {
     dm_bus_topic: TopicId,
     skip_legacy_dm_bus: std::sync::atomic::AtomicBool,
     legacy_dm_bus_dropped: AtomicU64,
-    relayed_inbox_topics: RwLock<HashSet<TopicId>>,
+    relayed_inbox_topics: RwLock<RelayedInboxTopics>,
+    relayed_inbox_verify_budget: std::sync::Mutex<VerifyBudget>,
+    #[cfg(test)]
+    relayed_inbox_verifies: AtomicU64,
     relayed_inbox_priority_hook: std::sync::OnceLock<RelayedInboxPriorityHook>,
+    /// Frames for a new inbox topic seen at the cap, before any signature check.
     relayed_inbox_priority_saturated: AtomicU64,
     #[allow(clippy::type_complexity)]
     leaf_push_tap: std::sync::Mutex<
@@ -372,7 +448,10 @@ impl RelayFanout {
             dm_bus_topic: TopicId::from_entity(crate::dm_inbox::DM_BUS_TOPIC.as_bytes()),
             skip_legacy_dm_bus: std::sync::atomic::AtomicBool::new(false),
             legacy_dm_bus_dropped: AtomicU64::new(0),
-            relayed_inbox_topics: RwLock::new(HashSet::new()),
+            relayed_inbox_topics: RwLock::new(RelayedInboxTopics::default()),
+            relayed_inbox_verify_budget: std::sync::Mutex::new(VerifyBudget::new()),
+            #[cfg(test)]
+            relayed_inbox_verifies: AtomicU64::new(0),
             relayed_inbox_priority_hook: std::sync::OnceLock::new(),
             relayed_inbox_priority_saturated: AtomicU64::new(0),
             leaf_push_tap: std::sync::Mutex::new(None),
@@ -423,7 +502,7 @@ impl RelayFanout {
     }
 
     pub(crate) fn relayed_inbox_priority_topics(&self) -> usize {
-        read_unpoisoned(&self.relayed_inbox_topics).len()
+        read_unpoisoned(&self.relayed_inbox_topics).raised.len()
     }
 
     pub(crate) fn relayed_inbox_priority_saturated(&self) -> u64 {
@@ -435,30 +514,52 @@ impl RelayFanout {
         let Some(hook) = self.relayed_inbox_priority_hook.get() else {
             return;
         };
-        if read_unpoisoned(&self.relayed_inbox_topics).contains(topic)
+        if read_unpoisoned(&self.relayed_inbox_topics)
+            .raised
+            .contains(topic)
             || !is_canonical_dm_inbox_frame(topic, payload)
         {
             return;
         }
-        // #2456: the inner name is attacker-chosen until the author's ML-DSA
-        // signature is checked. Without this, a peer can mint canonical-looking
-        // frames for 16,384 topic ids and fill the lifetime cap, so later real
-        // DM inbox and ACK topics stay Normal. Verify once per newly seen
-        // topic, outside the write lock.
+        let Some(sender) = claimed_sender(payload) else {
+            return;
+        };
+        // sg holds its validator lock here, so everything cheap that can refuse
+        // the topic comes before the signature check.
+        {
+            let topics = read_unpoisoned(&self.relayed_inbox_topics);
+            if topics.is_full() {
+                self.relayed_inbox_priority_saturated
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            if topics.sender_is_full(&sender) {
+                return;
+            }
+        }
+        if !self
+            .relayed_inbox_verify_budget
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .try_take(&sender, Instant::now())
+        {
+            return;
+        }
+        #[cfg(test)]
+        self.relayed_inbox_verifies.fetch_add(1, Ordering::Relaxed);
+        // The inner name and sender are attacker-chosen until the author's
+        // ML-DSA signature is checked.
         if crate::gossip::pubsub::decode_verified_signed_envelope(payload).is_err() {
             return;
         }
         {
             let mut topics = write_unpoisoned(&self.relayed_inbox_topics);
-            if topics.contains(topic) {
+            // Another worker may have changed the set during the check.
+            if topics.raised.contains(topic) || topics.is_full() || topics.sender_is_full(&sender) {
                 return;
             }
-            if topics.len() >= RELAYED_INBOX_PRIORITY_TOPIC_CAP {
-                self.relayed_inbox_priority_saturated
-                    .fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            topics.insert(*topic);
+            topics.raised.insert(*topic);
+            *topics.per_sender.entry(sender).or_default() += 1;
         }
         hook(*topic);
     }
@@ -1544,7 +1645,11 @@ mod tests {
     /// A real ML-DSA-signed V2 inner envelope for the given topic name.
     fn signed_v2_envelope(topic: &str) -> Vec<u8> {
         let keypair = crate::identity::AgentKeypair::generate().expect("keygen");
-        let ctx = crate::gossip::pubsub::SigningContext::from_keypair(&keypair);
+        signed_v2_envelope_by(&keypair, topic)
+    }
+
+    fn signed_v2_envelope_by(keypair: &crate::identity::AgentKeypair, topic: &str) -> Vec<u8> {
+        let ctx = crate::gossip::pubsub::SigningContext::from_keypair(keypair);
         let payload = b"body";
         let mut signed = b"x0x-msg-v2".to_vec();
         signed.extend_from_slice(ctx.agent_id.as_bytes());
@@ -1573,6 +1678,18 @@ mod tests {
         let topic = crate::dm::dm_inbox_topic(&crate::identity::AgentId([agent; 32]));
         let name = format!("x0x/dm/v1/inbox/{}", hex::encode(topic.as_bytes()));
         (topic, signed_v2_envelope(&name))
+    }
+
+    /// Start a new signature-check window, as one second of real time does.
+    fn next_verify_window(fanout: &RelayFanout) {
+        *fanout
+            .relayed_inbox_verify_budget
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = VerifyBudget::new();
+    }
+
+    fn verifies(fanout: &RelayFanout) -> u64 {
+        fanout.relayed_inbox_verifies.load(Ordering::Relaxed)
     }
 
     fn priority_recorder(fanout: &RelayFanout) -> Arc<Mutex<Vec<TopicId>>> {
@@ -1712,6 +1829,7 @@ mod tests {
             .relayed_inbox_topics
             .write()
             .unwrap_or_else(PoisonError::into_inner)
+            .raised
             .extend(
                 (0..RELAYED_INBOX_PRIORITY_TOPIC_CAP).map(|index| {
                     TopicId::from_entity(format!("x0x.cap.filler.{index}").as_bytes())
@@ -1733,6 +1851,104 @@ mod tests {
             RELAYED_INBOX_PRIORITY_TOPIC_CAP
         );
         assert_eq!(fanout.relayed_inbox_priority_saturated(), 1);
+        assert_eq!(verifies(&fanout), 0, "a full set must cost no verify");
+    }
+
+    #[test]
+    fn issue2456_one_sender_cannot_fill_the_relayed_inbox_cap() {
+        let fanout = RelayFanout::new(subscriber_set());
+        let raised = priority_recorder(&fanout);
+        let attacker = crate::identity::AgentKeypair::generate().expect("keygen");
+        let inbox = |index: u64| {
+            let topic = TopicId::from_entity(format!("x0x.attacker.{index}").as_bytes());
+            let name = format!("x0x/dm/v1/inbox/{}", hex::encode(topic.as_bytes()));
+            (topic, name)
+        };
+        let per_sender = u64::from(RELAYED_INBOX_TOPICS_PER_SENDER);
+
+        for index in 0..per_sender + 20 {
+            next_verify_window(&fanout);
+            let (topic, name) = inbox(index);
+            assert_eq!(
+                fanout.verdict(&topic, &signed_v2_envelope_by(&attacker, &name)),
+                ValidationAction::LazyForward
+            );
+        }
+        assert_eq!(
+            fanout.relayed_inbox_priority_topics(),
+            usize::from(RELAYED_INBOX_TOPICS_PER_SENDER)
+        );
+        assert_eq!(
+            verifies(&fanout),
+            per_sender,
+            "a sender at its limit must cost no verify"
+        );
+
+        next_verify_window(&fanout);
+        let (legitimate, frame) = canonical_inbox(0x44);
+        fanout.verdict(&legitimate, &frame);
+        // Another author can still raise an inbox the attacker was refused.
+        let (refused, name) = inbox(per_sender);
+        fanout.verdict(&refused, &signed_v2_envelope(&name));
+        let raised = raised.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(raised.ends_with(&[legitimate, refused]));
+    }
+
+    #[test]
+    fn issue2456_forged_inbox_frames_have_a_bounded_verify_cost() {
+        let fanout = RelayFanout::new(subscriber_set());
+        let raised = priority_recorder(&fanout);
+        for index in 0..500_u64 {
+            let topic = TopicId::from_entity(format!("x0x.forged.{index}").as_bytes());
+            let name = format!("x0x/dm/v1/inbox/{}", hex::encode(topic.as_bytes()));
+            let mut frame = signed_inner(0x02, &name);
+            // A new claimed sender per frame gets past the per-sender budget.
+            frame[1..9].copy_from_slice(&index.to_be_bytes());
+            assert_eq!(
+                fanout.verdict(&topic, &frame),
+                ValidationAction::LazyForward,
+                "a frame over the budget is still relayed"
+            );
+        }
+        // The loop can cross into later windows on a slow host.
+        assert!(verifies(&fanout) < 500, "{}", verifies(&fanout));
+        assert_eq!(fanout.relayed_inbox_priority_topics(), 0);
+
+        next_verify_window(&fanout);
+        let (legitimate, frame) = canonical_inbox(0x44);
+        fanout.verdict(&legitimate, &frame);
+        assert_eq!(
+            *raised.lock().unwrap_or_else(PoisonError::into_inner),
+            vec![legitimate]
+        );
+    }
+
+    #[test]
+    fn issue2456_verify_budget_limits_each_sender_and_the_total_per_second() {
+        let start = Instant::now();
+        let mut budget = VerifyBudget::new();
+        budget.window_start = start;
+        let take = |budget: &mut VerifyBudget, sender: u8, now| {
+            (0..100)
+                .filter(|_| budget.try_take(&[sender; 32], now))
+                .count() as u32
+        };
+        assert_eq!(
+            take(&mut budget, 0, start),
+            RELAYED_INBOX_VERIFIES_PER_SENDER_PER_SEC
+        );
+        let rest: u32 = (1..100)
+            .map(|sender| take(&mut budget, sender, start))
+            .sum();
+        assert_eq!(
+            rest,
+            RELAYED_INBOX_VERIFIES_PER_SEC - RELAYED_INBOX_VERIFIES_PER_SENDER_PER_SEC
+        );
+        assert_eq!(take(&mut budget, 200, start), 0);
+        assert_eq!(
+            take(&mut budget, 0, start + Duration::from_secs(1)),
+            RELAYED_INBOX_VERIFIES_PER_SENDER_PER_SEC
+        );
     }
 
     #[test]
