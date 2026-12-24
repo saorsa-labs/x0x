@@ -30,7 +30,7 @@
 //! in `named_groups.rs`. The two outboxes are unrelated in purpose; the
 //! symmetry is so a reader who knows one can read the other.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -42,6 +42,7 @@ use crate::server::parse_agent_id_hex;
 use crate::server::state::AppState;
 use x0x::identity::AgentId;
 
+use super::direct_outbox::{AgentDirectSendTransport, DirectSendTransport};
 use super::named_groups::{
     apply_signed_public_revision_catchup, confirm_named_groups_durability,
     ensure_named_group_listeners, group_membership_lock, named_group_direct_delivery_config,
@@ -60,7 +61,7 @@ pub(in crate::server) const PUBLIC_GROUP_BOOTSTRAP_DM_PREFIX: &[u8] =
 
 const PUBLIC_GROUP_BOOTSTRAP_OUTBOX_VERSION: u32 = 1;
 const PUBLIC_GROUP_BOOTSTRAP_OUTBOX_MAX_ENTRIES: usize = 1024;
-const PUBLIC_GROUP_BOOTSTRAP_RETRY_MAX_DELAY_MS: u64 = 60_000;
+const PUBLIC_GROUP_BOOTSTRAP_RETRY_MAX_DELAY_MS: u64 = 3_600_000;
 /// Key prefix shared by the obligation key and its DM logical request id.
 const PUBLIC_GROUP_BOOTSTRAP_KEY_PREFIX: &str = "public-group-bootstrap:";
 
@@ -806,13 +807,9 @@ fn record_withheld_publication(
     }
 }
 
-/// `1s << min(attempts, 6)`, clamped to 60 s.
+/// `1s << min(attempts, 12)`, clamped to 1 h.
 fn public_group_bootstrap_retry_delay_ms(attempt_count: u32) -> u64 {
-    let shift = attempt_count.min(6);
-    1_000_u64
-        .checked_shl(shift)
-        .unwrap_or(PUBLIC_GROUP_BOOTSTRAP_RETRY_MAX_DELAY_MS)
-        .min(PUBLIC_GROUP_BOOTSTRAP_RETRY_MAX_DELAY_MS)
+    (1_000_u64 << attempt_count.min(12)).min(PUBLIC_GROUP_BOOTSTRAP_RETRY_MAX_DELAY_MS)
 }
 
 /// Re-target an obligation at the group's current committed frontier, or
@@ -960,6 +957,134 @@ async fn reschedule_public_group_bootstrap_obligation(
         public_group_bootstrap_retry_delay_ms(obligation.attempt_count),
     );
     replace_public_group_bootstrap_outbox_unlocked(state, next).await
+}
+
+/// A member that came back: its connection opened, or presence saw it again.
+#[derive(Debug, Clone, Copy)]
+enum ReturnedMember {
+    Machine(x0x::identity::MachineId),
+    Agent(AgentId),
+}
+
+/// Whether a return changes the schedule. A due obligation counts once it has
+/// failed before: its send may be in flight, and a failure would otherwise put
+/// the next one off by the old backoff.
+fn awaits_return(obligation: &PublicGroupBootstrapObligation, now_ms: u64) -> bool {
+    obligation.next_attempt_at_ms > now_ms || obligation.attempt_count > 0
+}
+
+/// Make every obligation owed to a returned member due now and restart its
+/// backoff, so a first send that races the member's capability advert is
+/// repeated in seconds.
+async fn nudge_public_group_bootstrap_outbox(
+    state: &AppState,
+    returned: ReturnedMember,
+) -> std::io::Result<()> {
+    let waiting: HashSet<AgentId> = {
+        let now_ms = now_millis_u64();
+        state
+            .public_group_bootstrap_outbox
+            .read()
+            .await
+            .values()
+            .filter(|obligation| awaits_return(obligation, now_ms))
+            .filter_map(|obligation| parse_agent_id_hex(&obligation.recipient_hex).ok())
+            .collect()
+    };
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    let recipients: HashSet<String> = match returned {
+        ReturnedMember::Agent(agent) => waiting.get(&agent).into_iter().copied().collect(),
+        ReturnedMember::Machine(machine) => {
+            AgentDirectSendTransport(state)
+                .agents_on_machine(machine, &waiting, waiting.len())
+                .await
+        }
+    }
+    .into_iter()
+    .map(|agent| hex::encode(agent.as_bytes()))
+    .collect();
+    if recipients.is_empty() {
+        return Ok(());
+    }
+
+    let _guard = state
+        .public_group_bootstrap_outbox_persistence_lock
+        .lock()
+        .await;
+    let mut next = state.public_group_bootstrap_outbox.read().await.clone();
+    let now_ms = now_millis_u64();
+    let mut changed = false;
+    for obligation in next.values_mut() {
+        if awaits_return(obligation, now_ms) && recipients.contains(&obligation.recipient_hex) {
+            obligation.next_attempt_at_ms = obligation.next_attempt_at_ms.min(now_ms);
+            obligation.attempt_count = 0;
+            changed = true;
+            crate::bandwidth_stats::bump(&crate::bandwidth_stats::stats().outbox_reconnect_retries);
+        }
+    }
+    if changed {
+        replace_public_group_bootstrap_outbox_unlocked(state, next).await?;
+    }
+    Ok(())
+}
+
+async fn next_event<T: Clone>(
+    events: &mut Option<tokio::sync::broadcast::Receiver<T>>,
+) -> Option<T> {
+    use tokio::sync::broadcast::error::RecvError;
+    let Some(receiver) = events else {
+        return std::future::pending().await;
+    };
+    match receiver.recv().await {
+        Ok(event) => Some(event),
+        Err(RecvError::Lagged(_)) => None,
+        Err(RecvError::Closed) => {
+            *events = None;
+            None
+        }
+    }
+}
+
+/// Retry owed bootstraps as soon as an absent member returns, until shutdown.
+/// Without this the member could wait a whole backoff, which reaches 1 h.
+pub(in crate::server) async fn run_public_group_bootstrap_reconnect_nudges(
+    state: Arc<AppState>,
+    mut network_events: Option<tokio::sync::broadcast::Receiver<x0x::network::NetworkEvent>>,
+    mut presence_events: Option<tokio::sync::broadcast::Receiver<x0x::presence::PresenceEvent>>,
+) {
+    while network_events.is_some() || presence_events.is_some() {
+        let returned = tokio::select! {
+            biased;
+            () = state.shutdown_started.cancelled() => return,
+            event = next_event(&mut network_events) => match event {
+                Some(x0x::network::NetworkEvent::PeerConnected { peer_id, .. }) => {
+                    ReturnedMember::Machine(x0x::identity::MachineId(peer_id))
+                }
+                _ => continue,
+            },
+            event = next_event(&mut presence_events) => match event {
+                Some(x0x::presence::PresenceEvent::AgentOnline { agent_id, .. }) => {
+                    ReturnedMember::Agent(agent_id)
+                }
+                _ => continue,
+            },
+        };
+        let nudge_state = Arc::clone(&state);
+        let nudged = state
+            .run_shielded(async move {
+                nudge_public_group_bootstrap_outbox(&nudge_state, returned).await
+            })
+            .await;
+        match nudged {
+            None => return,
+            Some(Ok(())) => {}
+            Some(Err(error)) => {
+                tracing::warn!(%error, "failed to bring public-group bootstrap retries forward");
+            }
+        }
+    }
 }
 
 async fn clear_public_group_bootstrap_obligation_after_ack(
@@ -1184,6 +1309,9 @@ async fn settle_public_group_bootstrap_attempt(
     obligation: &PublicGroupBootstrapObligation,
     attempt: Result<PublicGroupBootstrapDelivery, x0x::dm::DmError>,
 ) {
+    if obligation.attempt_count > 0 {
+        crate::bandwidth_stats::bump(&crate::bandwidth_stats::stats().outbox_retries);
+    }
     match attempt {
         Ok(PublicGroupBootstrapDelivery::V2ApplicationAck(receipt)) => {
             tracing::debug!(
@@ -1918,16 +2046,132 @@ mod tests {
         Ok(())
     }
 
-    /// Why: ADR 0030 §5 fixes the schedule at `1s << min(attempts, 6)` capped
-    /// at 60 s. A disconnected member must not become a hot send loop, and the
+    /// Why: ADR 0030 §5 fixes the schedule at `1s << min(attempts, 12)` capped
+    /// at 1 h. A disconnected member must not become a hot send loop, and the
     /// cap must not be reachable by shift overflow.
     #[test]
-    fn retry_backoff_doubles_then_clamps_at_sixty_seconds() {
+    fn retry_backoff_doubles_then_clamps_at_one_hour() {
         assert_eq!(public_group_bootstrap_retry_delay_ms(0), 1_000);
         assert_eq!(public_group_bootstrap_retry_delay_ms(1), 2_000);
-        assert_eq!(public_group_bootstrap_retry_delay_ms(6), 60_000);
-        assert_eq!(public_group_bootstrap_retry_delay_ms(7), 60_000);
-        assert_eq!(public_group_bootstrap_retry_delay_ms(u32::MAX), 60_000);
+        assert_eq!(public_group_bootstrap_retry_delay_ms(6), 64_000);
+        assert_eq!(public_group_bootstrap_retry_delay_ms(11), 2_048_000);
+        assert_eq!(public_group_bootstrap_retry_delay_ms(12), 3_600_000);
+        assert_eq!(public_group_bootstrap_retry_delay_ms(u32::MAX), 3_600_000);
+    }
+
+    async fn owe_in_one_hour(
+        state: &AppState,
+        mls_group_id: &str,
+    ) -> Result<PublicGroupBootstrapObligation> {
+        let mut obligation = seeded_obligation_for(state, mls_group_id).await?;
+        obligation.attempt_count = 20;
+        obligation.next_attempt_at_ms = now_millis_u64() + 3_600_000;
+        let _guard = state
+            .public_group_bootstrap_outbox_persistence_lock
+            .lock()
+            .await;
+        upsert_public_group_bootstrap_obligation_unlocked(state, obligation.clone()).await?;
+        Ok(obligation)
+    }
+
+    async fn is_due(state: &AppState, key: &str) -> bool {
+        state.public_group_bootstrap_outbox.read().await[key].next_attempt_at_ms <= now_millis_u64()
+    }
+
+    async fn wait_until_due(state: &AppState, key: &str) -> Result<()> {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !is_due(state, key).await {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("the returned member's obligation was not made due")
+    }
+
+    #[tokio::test]
+    async fn a_returning_member_is_retried_at_once_and_others_keep_waiting() -> Result<()> {
+        let (state, _dir) = secure_endpoint_test_state().await?;
+        let by_machine = owe_in_one_hour(&state, &"a1".repeat(32)).await?;
+        let by_presence = owe_in_one_hour(&state, &"a2".repeat(32)).await?;
+        let absent = owe_in_one_hour(&state, &"a3".repeat(32)).await?;
+
+        let machine = x0x::identity::MachineId([0x5a; 32]);
+        let agent = parse_agent_id_hex(&by_machine.recipient_hex).map_err(anyhow::Error::msg)?;
+        state
+            .agent
+            .insert_discovered_agent_for_testing(crate::DiscoveredAgent {
+                agent_id: agent,
+                machine_id: machine,
+                ..crate::server::push_bridges::tests::synthetic_peer(1)
+            })
+            .await;
+
+        let (network_tx, network_rx) = tokio::sync::broadcast::channel(8);
+        let (presence_tx, presence_rx) = tokio::sync::broadcast::channel(8);
+        let runner = tokio::spawn(run_public_group_bootstrap_reconnect_nudges(
+            Arc::clone(&state),
+            Some(network_rx),
+            Some(presence_rx),
+        ));
+
+        network_tx.send(x0x::network::NetworkEvent::PeerConnected {
+            peer_id: machine.0,
+            address: "127.0.0.1:1".parse()?,
+        })?;
+        wait_until_due(&state, &by_machine.key).await?;
+        assert!(!is_due(&state, &by_presence.key).await);
+
+        presence_tx.send(x0x::presence::PresenceEvent::AgentOnline {
+            agent_id: parse_agent_id_hex(&by_presence.recipient_hex).map_err(anyhow::Error::msg)?,
+            addresses: Vec::new(),
+            reachable: Some(false),
+        })?;
+        wait_until_due(&state, &by_presence.key).await?;
+        assert!(!is_due(&state, &absent.key).await);
+
+        assert_eq!(
+            state.public_group_bootstrap_outbox.read().await[&by_machine.key].attempt_count,
+            0
+        );
+        assert_eq!(
+            crate::bandwidth_stats::stats()
+                .outbox_reconnect_retries
+                .load(Ordering::Relaxed),
+            2
+        );
+        load_public_group_bootstrap_outbox(&state).await?;
+        assert!(
+            is_due(&state, &by_machine.key).await,
+            "the earlier retry survives a restart"
+        );
+
+        drop((network_tx, presence_tx));
+        tokio::time::timeout(std::time::Duration::from_secs(5), runner)
+            .await
+            .context("the task ends when both event streams close")??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_return_during_a_failing_send_restarts_the_backoff() -> Result<()> {
+        let (state, _dir) = secure_endpoint_test_state().await?;
+        let mut in_flight = owe_in_one_hour(&state, &"b1".repeat(32)).await?;
+        in_flight.next_attempt_at_ms = now_millis_u64();
+        state
+            .public_group_bootstrap_outbox
+            .write()
+            .await
+            .insert(in_flight.key.clone(), in_flight.clone());
+
+        let recipient = parse_agent_id_hex(&in_flight.recipient_hex).map_err(anyhow::Error::msg)?;
+        nudge_public_group_bootstrap_outbox(&state, ReturnedMember::Agent(recipient)).await?;
+        reschedule_public_group_bootstrap_obligation(&state, &in_flight.key).await?;
+
+        let outbox = state.public_group_bootstrap_outbox.read().await;
+        let next = &outbox[&in_flight.key];
+        assert_eq!(next.attempt_count, 1);
+        assert!(next.next_attempt_at_ms <= now_millis_u64() + 2_000);
+        Ok(())
     }
 
     /// Why: the outbox is the authority's memory of what it owes. If it did

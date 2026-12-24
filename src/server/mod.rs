@@ -85,7 +85,7 @@ use routes::named_groups::CAUSAL_APPROVAL_RETENTION_MS;
 use routes::public_group_bootstrap_outbox::{
     admit_public_group_bootstrap, handle_public_group_bootstrap_typed_payload,
     load_public_group_bootstrap_outbox, public_group_bootstrap_outbox_step,
-    PUBLIC_GROUP_BOOTSTRAP_DM_PREFIX,
+    run_public_group_bootstrap_reconnect_nudges, PUBLIC_GROUP_BOOTSTRAP_DM_PREFIX,
 };
 use routes::sidecar_quarantine_diagnostics;
 use routes::{
@@ -4486,6 +4486,19 @@ async fn serve_with_options_inner(
     }
 
     {
+        let nudge_state = Arc::clone(&state);
+        let network_events = state.agent.network().map(|network| network.subscribe());
+        let presence_events = state.agent.subscribe_presence().await.ok();
+        bg_tasks.push((
+            "public_group_bootstrap_reconnect_nudge",
+            spawn_built(move || {
+                run_public_group_bootstrap_reconnect_nudges(
+                    nudge_state,
+                    network_events,
+                    presence_events,
+                )
+            }),
+        ));
         let bootstrap_state = Arc::clone(&state);
         bg_tasks.push((
             "public_group_bootstrap_outbox",

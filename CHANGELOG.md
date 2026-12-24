@@ -40,6 +40,7 @@ The `x0x stop --for-good`, `x0x autostart`, `x0x start` and `x0x user-id adopt` 
 - **Space cards are published every hour (was 10 minutes), once for each Space.** `group_card_republish_interval_secs` still sets the interval. Delegations are still renewed every 10 minutes.
 - **A deleted Space is announced for 48 hours, then no longer.** The local record of the deletion stays.
 - **Capability requests cause at most one digest extension every 60 s;** a later one is sent when the 60 s end.
+- **An undelivered public-Space snapshot is retried after up to 1 hour (was 1 minute),** and at once when the member comes back.
 
 ### Documentation
 
