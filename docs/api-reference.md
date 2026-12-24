@@ -6154,6 +6154,7 @@ Connect-ACL policy summary, stream allow/deny counters, and background online-pe
     "target_entry_count": 0,
     "disabled_reason": "acl_missing"
   },
+  "acl_warnings": [],
   "reconnect": {
     "attempts": 0,
     "successes": 0,
@@ -6175,6 +6176,8 @@ Connect-ACL policy summary, stream allow/deny counters, and background online-pe
   }
 }
 ```
+
+`acl_warnings` lists advisory findings about the ACL in force (wide owner ranges, targets that include this daemon's own ports, unsafe file permissions or symlinks). `acl_summary.loaded_from` shows the home directory as `~`.
 
 The `reconnect` block reports bounded background reconnector activity for transport-dropped contacts and recent outbound DM peers:
 

@@ -886,6 +886,10 @@ async fn attach_services(admin: &AclAdmin, dir: &Path, exec_policy: ExecPolicy) 
         .attach(AclSink {
             exec_service: x0x::exec::ExecService::spawn(Arc::clone(&agent), exec_policy, rx),
             connect_diagnostics: Arc::new(x0x::connect::ConnectDiagnostics::new(connect.summary())),
+            daemon_ports: x0x::connect::acl::warnings::DaemonPorts {
+                api: 0,
+                socks: None,
+            },
             agent,
         })
         .await;
