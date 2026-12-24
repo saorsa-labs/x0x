@@ -148,16 +148,29 @@ fn fixture_master() -> Vec<(String, String, Option<String>)> {
     read_facts(&copy_fixture(dir.path())).master
 }
 
-/// Schema 4, the released schema object for object, and consistent derived
-/// indexes: FTS checks clean and holds one document per row, every
-/// canonical row points at a row of its scope, and every artifact-bearing
-/// group row has its projection.
+/// `master` without the `history_seq` id guard, which this version adds at
+/// open outside the versioned schema.
+fn without_id_guard(
+    master: &[(String, String, Option<String>)],
+) -> Vec<(String, String, Option<String>)> {
+    master
+        .iter()
+        .filter(|(_, name, _)| !matches!(name.as_str(), "history_seq" | "history_seq_on_delete"))
+        .cloned()
+        .collect()
+}
+
+/// Schema 4, the released schema object for object (apart from the additive
+/// id guard, see [`without_id_guard`]), and consistent derived indexes: FTS
+/// checks clean and holds one document per row, every canonical row points at
+/// a row of its scope, and every artifact-bearing group row has its
+/// projection.
 fn assert_consistent(path: &Path, what: &str) -> DbFacts {
     fts_integrity(path).unwrap_or_else(|e| panic!("{what}: FTS integrity-check failed: {e}"));
     let facts = read_facts(path);
     assert_eq!(facts.schema_version, 4, "{what}: schema version");
     assert_eq!(
-        facts.master,
+        without_id_guard(&facts.master),
         fixture_master(),
         "{what}: schema objects changed"
     );
@@ -223,13 +236,18 @@ fn v0466_fixture_matches_its_provenance() {
     let dir = tempfile::tempdir().unwrap();
     let copy = copy_fixture(dir.path());
     let facts = assert_consistent(&copy, "the released fixture");
+    assert_eq!(
+        facts.master,
+        without_id_guard(&facts.master),
+        "the released file predates the id guard"
+    );
     assert_fixture_rows(&facts);
 }
 
-/// Upgrade: this version opens the released file. Nothing in the schema
-/// changes (no migration, no new object), every row is served, full-text
-/// search and canonical lookups work, and the derived indexes stay
-/// consistent.
+/// Upgrade: this version opens the released file. The released schema is
+/// unchanged (no migration; only the additive id guard is new), every row is
+/// served, full-text search and canonical lookups work, and the derived
+/// indexes stay consistent.
 #[test]
 fn v0466_fixture_opens_with_current_code_unchanged() {
     let dir = tempfile::tempdir().unwrap();
@@ -676,7 +694,11 @@ fn an_interrupted_first_initialization_recovers_and_opens() {
     assert!(!dir.path().join("history.db-journal").exists(), "recovered");
     let facts = read_facts(&path);
     assert_eq!(facts.schema_version, 4);
-    assert_eq!(facts.master, fixture_master(), "a fresh schema-4 store");
+    assert_eq!(
+        without_id_guard(&facts.master),
+        fixture_master(),
+        "a fresh schema-4 store"
+    );
 }
 
 /// Round 3, positive control 2: a hot schema-4 database in rollback-journal
