@@ -540,6 +540,7 @@ pub(super) async fn events_sse(
                                     .data(data));
                             }
                             if durable_owner {
+                                yield Ok(resync_sse_event(super::routes::EXEC_RESYNC_STREAM));
                                 yield Ok(resync_sse_event(super::a2a_events::A2A_RESYNC_STREAM));
                                 for event in a2a_pushes.catch_up(&state, None).await {
                                     yield Ok(broadcast_sse_event(event));
@@ -1394,7 +1395,7 @@ pub(super) mod tests {
         req_id
     }
 
-    async fn isolated_test_state() -> (Arc<AppState>, tempfile::TempDir) {
+    pub(in crate::server) async fn isolated_test_state() -> (Arc<AppState>, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
         let data_dir = dir.path();
         let agent = Arc::new(

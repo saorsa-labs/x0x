@@ -1,3 +1,4 @@
+use crate::events::{DaemonSource, EventStream, EventStreamOptions};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -793,33 +794,59 @@ impl DaemonClient {
     }
 
     /// Stream `GET /events` (gossip, DM requests, group join requests, and system events).
+    ///
+    /// The raw response. [`Self::subscribe_events`] decodes it and reconnects.
     pub async fn events_stream(&self, backfill: Option<usize>) -> Result<reqwest::Response> {
-        let path = match backfill {
-            Some(n) => format!("/events?backfill={n}"),
-            None => "/events".to_string(),
-        };
-        self.get_stream(&path).await
+        self.get_stream(&events_path(backfill)).await
     }
 
     /// Stream `GET /direct/events` (incoming direct messages and pending DM requests).
+    ///
+    /// The raw response. [`Self::subscribe_direct_events`] decodes it and
+    /// reconnects.
     pub async fn direct_events_stream(
         &self,
         backfill: Option<usize>,
         include_protocol: bool,
     ) -> Result<reqwest::Response> {
-        let mut query = Vec::new();
-        if let Some(n) = backfill {
-            query.push(format!("backfill={n}"));
+        self.get_stream(&direct_events_path(backfill, include_protocol))
+            .await
+    }
+
+    /// Subscribe to `GET /events`. See [`crate::events`].
+    pub async fn subscribe_events(&self, options: EventStreamOptions) -> Result<EventStream> {
+        self.subscribe(events_path(options.backfill)).await
+    }
+
+    /// Subscribe to `GET /direct/events`. See [`crate::events`].
+    pub async fn subscribe_direct_events(
+        &self,
+        options: EventStreamOptions,
+    ) -> Result<EventStream> {
+        let path = direct_events_path(options.backfill, options.include_protocol);
+        self.subscribe(path).await
+    }
+
+    /// Subscribe to `GET /presence/events`. Each connection starts with the
+    /// agents that are online now.
+    pub async fn subscribe_presence_events(&self) -> Result<EventStream> {
+        self.subscribe("/presence/events".to_string()).await
+    }
+
+    /// Subscribe to `GET /peers/events`.
+    pub async fn subscribe_peer_events(&self) -> Result<EventStream> {
+        self.subscribe("/peers/events".to_string()).await
+    }
+
+    async fn subscribe(&self, path: String) -> Result<EventStream> {
+        if self.dump {
+            let _ = self.emit_dump("GET", &path, None)?;
+            anyhow::bail!("--dump-request: streaming stopped after request dump");
         }
-        if include_protocol {
-            query.push("include_protocol=true".to_string());
-        }
-        let path = if query.is_empty() {
-            "/direct/events".to_string()
-        } else {
-            format!("/direct/events?{}", query.join("&"))
-        };
-        self.get_stream(&path).await
+        let port_file = self.instance_dir.as_ref().map(|dir| dir.join("api.port"));
+        let source =
+            DaemonSource::new(self.base_url.clone(), port_file, path, self.auth_headers())?;
+        EventStream::connect(source).await
     }
 
     /// #477: GET that returns the parsed body even for non-2xx (the
@@ -1192,8 +1219,7 @@ struct OwnerHarnessesResponse {
 
 /// Payload carried by `direct_send.expired` SSE/WS events (#2359).
 ///
-/// Decodes push frames received from `GET /events` or `/ws`; `DaemonClient`
-/// exposes REST request/response helpers and does not open SSE/WS streams.
+/// [`DaemonClient::subscribe_events`] returns it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectSendExpiredEvent {
     pub logical_id: String,
@@ -1224,14 +1250,35 @@ pub struct DirectSendDeliveredEvent {
 
 /// Payload carried by `system.network_resume` SSE/WS events.
 ///
-/// Decodes push frames received from `GET /events` or `/ws`; `DaemonClient`
-/// exposes REST request/response helpers and does not open SSE/WS streams.
+/// [`DaemonClient::subscribe_events`] returns it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SystemNetworkResumeEvent {
     pub reason: String,
     #[serde(default)]
     pub jump_secs: Option<u64>,
     pub at_unix: u64,
+}
+
+fn events_path(backfill: Option<usize>) -> String {
+    match backfill {
+        Some(n) => format!("/events?backfill={n}"),
+        None => "/events".to_string(),
+    }
+}
+
+fn direct_events_path(backfill: Option<usize>, include_protocol: bool) -> String {
+    let mut query = Vec::new();
+    if let Some(n) = backfill {
+        query.push(format!("backfill={n}"));
+    }
+    if include_protocol {
+        query.push("include_protocol=true".to_string());
+    }
+    if query.is_empty() {
+        "/direct/events".to_string()
+    } else {
+        format!("/direct/events?{}", query.join("&"))
+    }
 }
 
 /// `serde_json::Value::String` helper for the dump-mode query map.

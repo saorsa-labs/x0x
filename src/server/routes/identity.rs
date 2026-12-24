@@ -2027,7 +2027,7 @@ mod owner_act_tests {
         use crate::server::auth::{auth_middleware, refresh_session};
         use crate::server::delegations::delegate_group_authority;
         use crate::server::routes::direct::direct_send;
-        use crate::server::routes::exec::{exec_cancel, exec_run};
+        use crate::server::routes::exec::{exec_cancel, exec_result, exec_run};
         use crate::server::routes::home::rename_home;
         use crate::server::routes::status::shutdown_handler;
         use crate::server::routes::sync::{enroll_device, unenroll_device};
@@ -2038,6 +2038,7 @@ mod owner_act_tests {
             .route("/identity/revoke", post(identity_revoke))
             .route("/announce", post(announce_identity))
             .route("/exec/run", post(exec_run))
+            .route("/exec/run/:request_id", axum::routing::get(exec_result))
             .route("/exec/cancel", post(exec_cancel))
             .route("/shutdown", post(shutdown_handler))
             .route("/sync/devices/enroll", post(enroll_device))
@@ -3146,6 +3147,11 @@ mod owner_act_tests {
                 serde_json::json!({
                     "agent_id": "ab".repeat(32), "argv": []
                 }),
+            ),
+            (
+                "GET",
+                &format!("/exec/run/{}", "ab".repeat(16)),
+                serde_json::json!({}),
             ),
             (
                 "POST",

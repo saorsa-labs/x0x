@@ -1158,6 +1158,7 @@ fn parse_struct_fields(body: &str) -> BTreeMap<String, String> {
             continue;
         };
         let name = name.trim();
+        let name = name.strip_prefix("r#").unwrap_or(name);
         if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
             && !name.is_empty()
             && !keywords().contains(&name)
