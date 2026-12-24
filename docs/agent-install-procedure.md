@@ -11,7 +11,7 @@ Reference detail is in [agent-install-reference.md](agent-install-reference.md) 
 ## Release
 
 ```text
-X0X_RELEASE: v0.67.1
+X0X_RELEASE: v0.67.2
 ```
 
 Install only this tag, and only from its GitHub release page. Never pipe an installer from `main`, `raw.githubusercontent.com` or any other website.
@@ -102,13 +102,13 @@ If they say they already use x0x on another computer, stop here: do not run step
 
 ## Step 2: Install x0x from the pinned release
 
-If `X0X="$HOME/.local/bin/x0x"; "$X0X" --version` already prints `X0X_RELEASE` (`x0x 0.67.1`) or newer, skip the script and go to the checks below. Never downgrade.
+If `X0X="$HOME/.local/bin/x0x"; "$X0X" --version` already prints `X0X_RELEASE` (`x0x 0.67.2`) or newer, skip the script and go to the checks below. Never downgrade.
 
 Otherwise run this as **one command** (rule 7). Set `NO_SYSTEMD=1` only for **no systemd**. If it fails or `STEP2 OK` is missing, stop (rule 8): nothing was installed. Never run `install.sh` by hand.
 
 ```sh
 (
-TAG=v0.67.1   # the value of X0X_RELEASE
+TAG=v0.67.2   # the value of X0X_RELEASE
 NO_SYSTEMD=0  # 1 if step 0 part 5 said "no systemd"
 TMP="$(mktemp -d)" || exit 1
 cd "$TMP" || exit 1

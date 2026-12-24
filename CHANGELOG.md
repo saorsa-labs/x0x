@@ -4,6 +4,23 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.67.2] - 2026-12-23
+
+**Operator action:** after upgrading, run `x0x harness rekey <label>` for each enrolled harness. Upgrading alone does not rotate existing keys, and traffic sent before rotation stays exposed. If a harness on another computer was removed from the group as an orphan, update x0x there and run `x0x harness renew <label>`.
+
+### Security
+
+- **Harness rider TreeKEM keys were derived from public identifiers (P0):** `x0x harness enrol` derived each rider's TreeKEM key from its sub-agent id and group id, which are both public. Keys are now derived from the rider's ML-DSA-65 secret key, the group id and 32 random bytes stored in a 0600 file, with no public-input fallback. Reported privately by Nicholas Koteskey. No wire or HTTP API change.
+- **Detection of compromised keys:** `x0x harness enrol`, `renew`, `rekey` and `remove` now detect seated legacy (compromised) keys. Riders of local harnesses get a new key. Orphaned legacy members, which no harness on this computer uses, are removed from the group with a notice.
+
+### Added
+
+- **`x0x harness rekey <label>`:** replaces a harness rider's TreeKEM key. The command fails while a compromised key stays seated in the group.
+
+### Changed
+
+- **`x0x harness remove <label>` also leaves the group:** besides unregistering the harness and revoking its token, it now removes (unseats) the rider from its group and deletes its seed file.
+
 ## [0.67.1] - 2026-12-23
 
 ### Fixed

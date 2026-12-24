@@ -1,5 +1,5 @@
 {
-  "installer_url": "https://github.com/saorsa-labs/x0x/releases/download/v0.67.1/install.sh",
+  "installer_url": "https://github.com/saorsa-labs/x0x/releases/download/v0.67.2/install.sh",
   "installer_flags": [
     {
       "flag": "--name",
