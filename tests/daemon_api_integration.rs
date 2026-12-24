@@ -2933,6 +2933,11 @@ async fn daemon_api_diagnostics_connect() {
     assert!(r["streams_allowed"].is_number());
     assert!(r["streams_denied"].is_number());
     assert!(r["denial_breakdown"].is_object());
+    assert!(r["reconnect"].is_object());
+    assert!(r["reconnect"]["bounded_redial"].is_object());
+    assert!(r["reconnect"]["bounded_redial"]["attempts"].is_number());
+    assert!(r["reconnect"]["bounded_redial"]["successes"].is_number());
+    assert!(r["reconnect"]["bounded_redial"]["superseded"].is_number());
 }
 
 #[tokio::test]

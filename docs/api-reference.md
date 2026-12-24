@@ -6172,14 +6172,19 @@ Connect-ACL policy summary, stream allow/deny counters, and background online-pe
       }
     },
     "peers_tracked": 0,
-    "in_flight": 0
+    "in_flight": 0,
+    "bounded_redial": {
+      "attempts": 0,
+      "successes": 0,
+      "superseded": 0
+    }
   }
 }
 ```
 
 `acl_warnings` lists advisory findings about the ACL in force (wide owner ranges, targets that include this daemon's own ports, unsafe file permissions or symlinks). `acl_summary.loaded_from` shows the home directory as `~`.
 
-The `reconnect` block reports bounded background reconnector activity for transport-dropped contacts and recent outbound DM peers:
+The `reconnect` block reports bounded background reconnector activity for transport-dropped contacts and recent outbound DM peers, plus immediate post-disconnect bounded redial counters:
 
 | Field | Meaning |
 |---|---|
@@ -6190,6 +6195,9 @@ The `reconnect` block reports bounded background reconnector activity for transp
 | `path_used.established` | Success counts by established transport path (`direct`, `hole_punch`, `relay`, or `coordinated`). |
 | `peers_tracked` | Disconnected peers currently tracked in the backoff table. |
 | `in_flight` | Redial attempts currently executing. |
+| `bounded_redial.attempts` | Total outbound dials started by the immediate post-disconnect bounded redial (`schedule_reconnect`). Does not add to `reconnect.attempts`. |
+| `bounded_redial.successes` | Total bounded-redial dials that returned a connection to the target peer. A bootstrap-cache dial also returns one when the peer is already connected. Does not add to `reconnect.successes`. |
+| `bounded_redial.superseded` | Total bounded-redial dials stopped before they returned: a one-sided repair claimed the peer, the peer connected (by this dial or by another path) and the redial task was aborted, or the daemon shut down. These dials count as neither a success nor a failure. |
 
 See `docs/connect-acl.md` for full documentation including the `denial_breakdown` key reference.
 

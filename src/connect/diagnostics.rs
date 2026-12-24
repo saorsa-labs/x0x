@@ -230,4 +230,45 @@ mod tests {
         diag.set_acl_warnings(Vec::new());
         assert!(diag.snapshot().acl_warnings.is_empty(), "replaced");
     }
+
+    #[test]
+    fn bounded_redial_counters_serialize_independently_of_online_reconnector() {
+        let diag = ConnectDiagnostics::new(ConnectAclSummary {
+            enabled: false,
+            loaded_from: String::new(),
+            loaded_at_unix_ms: 0,
+            allow_entry_count: 0,
+            target_entry_count: 0,
+            disabled_reason: Some("acl_missing".to_string()),
+        });
+
+        let initial_json = serde_json::to_value(diag.snapshot()).expect("serialize initial");
+        assert_eq!(initial_json["reconnect"]["attempts"], 0);
+        assert_eq!(initial_json["reconnect"]["successes"], 0);
+        assert_eq!(initial_json["reconnect"]["bounded_redial"]["attempts"], 0);
+        assert_eq!(initial_json["reconnect"]["bounded_redial"]["successes"], 0);
+        assert_eq!(initial_json["reconnect"]["bounded_redial"]["superseded"], 0);
+
+        let reconnector = Arc::new(ReconnectDiagnostics::new());
+        reconnector.record_bounded_redial_attempt();
+        reconnector.record_bounded_redial_attempt();
+        reconnector.record_bounded_redial_success();
+        reconnector.record_bounded_redial_superseded();
+        diag.attach_reconnector(reconnector);
+
+        let updated_json = serde_json::to_value(diag.snapshot()).expect("serialize updated");
+        assert_eq!(updated_json["reconnect"]["bounded_redial"]["attempts"], 2);
+        assert_eq!(updated_json["reconnect"]["bounded_redial"]["successes"], 1);
+        assert_eq!(updated_json["reconnect"]["bounded_redial"]["superseded"], 1);
+        assert_eq!(updated_json["reconnect"]["attempts"], 0);
+        assert_eq!(updated_json["reconnect"]["successes"], 0);
+        assert_eq!(
+            updated_json["reconnect"]["path_used"]["attempted"]["direct"],
+            0
+        );
+        assert_eq!(
+            updated_json["reconnect"]["path_used"]["attempted"]["coordinated"],
+            0
+        );
+    }
 }

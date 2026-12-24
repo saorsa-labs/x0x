@@ -226,7 +226,12 @@ Returns the [`ConnectDiagnosticsSnapshot`](../src/connect/diagnostics.rs):
       }
     },
     "peers_tracked": 0,
-    "in_flight": 0
+    "in_flight": 0,
+    "bounded_redial": {
+      "attempts": 0,
+      "successes": 0,
+      "superseded": 0
+    }
   }
 }
 ```
@@ -235,7 +240,7 @@ Returns the [`ConnectDiagnosticsSnapshot`](../src/connect/diagnostics.rs):
 
 When connect is enabled, `acl_summary.enabled` is `true`, the entry counts are populated, and `disabled_reason` is absent. The `streams_allowed` / `streams_denied` counters increment on each authorized or denied forward.
 
-The `reconnect` block tracks bounded background redials for transport-dropped contacts and recent outbound DM peers:
+The `reconnect` block tracks bounded background redials for transport-dropped contacts and recent outbound DM peers, plus immediate post-disconnect bounded redial counters:
 
 | Field | Meaning |
 |-------|---------|
@@ -246,6 +251,9 @@ The `reconnect` block tracks bounded background redials for transport-dropped co
 | `path_used.established` | Success counts by established transport path (`direct`, `hole_punch`, `relay`, `coordinated`) |
 | `peers_tracked` | Disconnected peers currently tracked in the backoff table |
 | `in_flight` | Redial attempts currently executing |
+| `bounded_redial.attempts` | Outbound dials started by the immediate post-disconnect bounded redial (`schedule_reconnect`); does not add to `reconnect.attempts` |
+| `bounded_redial.successes` | Bounded-redial dials that returned a connection to the target peer; a bootstrap-cache dial also returns one when the peer is already connected; does not add to `reconnect.successes` |
+| `bounded_redial.superseded` | Bounded-redial dials stopped before they returned (one-sided repair claim, redial task aborted because the peer connected, or daemon shutdown); counted as neither success nor failure |
 
 The `denial_breakdown` map is keyed by `ConnectDenialReason` in `snake_case`:
 
