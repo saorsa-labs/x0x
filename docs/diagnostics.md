@@ -85,7 +85,7 @@ x0x doctor --bundle PATH      # writes PATH, which must not exist yet
 One JSON file: an envelope (`schema`, `version`, `created_unix`,
 `generator`), the redacted `/health` body (fetched as
 `GET /health?detail=redacted`) and the doctor checks
-(`connectivity`, `key_health`, `store_integrity`, `upgrade`, `supervisor`). The file
+(`connectivity`, `key_health`, `store_integrity`, `upgrade`, `supervisor`, `secret_files`). The file
 is always created fresh (mode 0600 on unix); an existing file or a
 symlink at the path is refused. The `doctor` section still carries agent, machine and
 user ids and versions, so it is owner-local only: slice 2 of #1354 must

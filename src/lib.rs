@@ -84,6 +84,7 @@ pub mod storage;
 
 pub(crate) mod durable_fs;
 mod secret_file;
+pub(crate) mod secret_file_inventory;
 mod w3h_inline;
 
 /// Cross-process advisory file locks (instance lock, revocations-v3 writer).

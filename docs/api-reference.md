@@ -518,7 +518,7 @@ bundle: one JSON file whose `health` section is fetched as
 `GET /health?detail=redacted` — exactly the body a non-loopback caller
 without a token gets, reason sentences included (they name bounds, not
 measurements) — plus the doctor checks (`connectivity`,
-`key_health`, `store_integrity`, `upgrade`, `supervisor`) and a small envelope
+`key_health`, `store_integrity`, `upgrade`, `supervisor`, `secret_files`) and a small envelope
 (`schema`, `version`, `created_unix`, `generator`). Against a daemon
 older than the parameter the writer fails closed: it strips the gated
 `verdict.inputs` fields itself (the same `redact_health_detail`) and
