@@ -90,6 +90,9 @@ mod w3h_inline;
 /// Cross-process advisory file locks (instance lock, revocations-v3 writer).
 pub(crate) mod file_lock;
 
+/// Private filesystem mode helpers (`0700` dirs, `0600` files) on Unix.
+pub(crate) mod fs_private;
+
 /// Signed identity revocation records and the grow-only revocation set.
 ///
 /// See [`revocation::RevocationRecord`] for the authority rules (self- and

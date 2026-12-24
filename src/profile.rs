@@ -294,17 +294,8 @@ pub(crate) async fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Resu
     // obligation to apply synced names once the profile save returns, so
     // a host crash must not bring back the old profile after that. fsync
     // the temp file before the rename, and the directory after it.
-    let written = async {
-        #[cfg(not(test))]
-        use tokio::io::AsyncWriteExt as _;
-        let mut file = crate::w3h_inline::fs::File::create(&tmp).await?;
-        file.write_all(bytes).await?;
-        file.sync_all().await?;
-        drop(file);
-        rename_file(&tmp, path).await
-    }
-    .await;
-    if let Err(e) = written {
+    crate::secret_file::write_staged_secret_file(&tmp, bytes).await?;
+    if let Err(e) = rename_file(&tmp, path).await {
         let _ = crate::w3h_inline::fs::remove_file(&tmp).await;
         return Err(e);
     }

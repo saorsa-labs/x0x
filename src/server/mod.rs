@@ -901,7 +901,7 @@ async fn serve_with_options_inner(
         flush_exit,
     } = options;
     let self_update_enabled = effective_self_update_enabled(self_update_enabled, skip_update_check);
-    crate::secret_file::ensure_secret_dir(&config.data_dir)
+    crate::fs_private::ensure_private_dir(&config.data_dir)
         .context("failed to create data directory")?;
 
     // Issue #601: explicit single-instance guard on the data directory.
@@ -3286,9 +3286,7 @@ async fn serve_with_options_inner(
         bg_tasks.push((
             "file_transfer_listener",
             spawn_built(move || async move {
-                if let Err(e) =
-                    crate::w3h_inline::fs::create_dir_all(&file_state.transfers_dir).await
-                {
+                if let Err(e) = crate::fs_private::ensure_private_dir(&file_state.transfers_dir) {
                     tracing::error!("Failed to create transfers dir: {e}");
                 }
                 let mut rx = file_state.agent.subscribe_direct();

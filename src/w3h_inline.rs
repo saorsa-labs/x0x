@@ -230,30 +230,6 @@ pub(crate) mod fs {
             })
         }
 
-        pub async fn create(path: impl AsRef<Path>) -> io::Result<Self> {
-            if shim_active() {
-                return Ok(Self {
-                    inner: FileInner::Std(std::fs::File::create(path)?),
-                });
-            }
-            Ok(Self {
-                inner: FileInner::Tokio(tokio::fs::File::create(path).await?),
-            })
-        }
-
-        pub async fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
-            match &mut self.inner {
-                FileInner::Std(file) => {
-                    use std::io::Write;
-                    file.write_all(buf)
-                }
-                FileInner::Tokio(file) => {
-                    use tokio::io::AsyncWriteExt;
-                    file.write_all(buf).await
-                }
-            }
-        }
-
         pub async fn sync_all(&self) -> io::Result<()> {
             match &self.inner {
                 FileInner::Std(file) => file.sync_all(),
