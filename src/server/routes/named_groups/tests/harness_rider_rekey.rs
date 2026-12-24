@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::cli::commands::harness::{
-    enrol_rider, rekey_all_in_dir, rekey_in_dir, remove_in_dir, EnrolAdapterOptions,
+    enrol_rider_with_grants, rekey_all_in_dir, rekey_in_dir, remove_in_dir, EnrolAdapterOptions,
     EnrolWakeBudgets, SeatProblems,
 };
 use crate::cli::{DaemonClient, OutputFormat};
@@ -109,12 +109,22 @@ impl Fixture {
     }
 
     async fn enrol(&self) -> Result<Vec<String>> {
+        let (problems, warnings) = self.enrol_with_problems().await?;
+        anyhow::ensure!(
+            problems == SeatProblems::default(),
+            "{problems:?} {warnings:?}"
+        );
+        Ok(warnings)
+    }
+
+    async fn enrol_with_problems(&self) -> Result<(SeatProblems, Vec<String>)> {
         let mut warnings = Vec::new();
-        enrol_rider(
+        let (_, problems) = enrol_rider_with_grants(
             &self.client,
             self.data_dir.path(),
             LABEL,
             Some(&self.gid),
+            &[],
             None,
             None,
             None,
@@ -122,14 +132,14 @@ impl Fixture {
             false,
             Some(false),
             None,
-            &[],
+            vec!["inbox:read".to_string()],
             &EnrolWakeBudgets::default(),
             &EnrolAdapterOptions::default(),
             true,
             &mut |w| warnings.push(w),
         )
         .await?;
-        Ok(warnings)
+        Ok((problems, warnings))
     }
 
     fn public_input_key(&self, agent: AgentId) -> Result<Vec<u8>> {
@@ -401,10 +411,11 @@ async fn harness_remove_unseats_the_rider() -> Result<()> {
     fx.enrol().await?;
     let (package, _) = fx.roster_key().await?;
     let mut warnings = Vec::new();
-    remove_in_dir(&fx.client, fx.data_dir.path(), LABEL, &mut |w| {
+    let (_, problems) = remove_in_dir(&fx.client, fx.data_dir.path(), LABEL, &mut |w| {
         warnings.push(w)
     })
     .await?;
+    assert_eq!(problems, SeatProblems::default());
     assert!(warnings.is_empty(), "{warnings:?}");
     assert!(!fx.has_leaf(&package).await?);
     assert_eq!(fx.leaf_count().await?, 1);
@@ -561,5 +572,67 @@ async fn rekey_all_reports_a_group_it_cannot_verify() -> Result<()> {
     let (_, problems, _) = fx.rekey_all().await?;
     assert_eq!(problems, unverified);
     assert!(fx.has_leaf(&key).await?, "an unreadable member is kept");
+    Ok(())
+}
+
+/// A seed file from an earlier seat must not vouch for a key nobody can read.
+#[tokio::test]
+async fn a_stale_seed_file_does_not_hide_an_unreadable_key() -> Result<()> {
+    let fx = Fixture::new().await?;
+    fx.enrol().await?;
+    fx.unseat_rider().await?;
+    fx.seat_public_input_key(fx.rider, LABEL).await?;
+    assert_eq!(fx.seed_files(), 1);
+    let named = fx.data_dir.path().join("named_groups.json");
+    let mut groups: serde_json::Value = serde_json::from_slice(&std::fs::read(&named)?)?;
+    groups[&fx.gid]["members_v2"][&fx.rider_hex()]["treekem_key_package_b64"] =
+        serde_json::Value::Null;
+    std::fs::write(&named, serde_json::to_vec(&groups)?)?;
+
+    let (problems, warnings) = fx.enrol_with_problems().await?;
+    assert_eq!(problems.unverified, 1, "{warnings:?}");
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("could not verify the key")),
+        "{warnings:?}"
+    );
+
+    // Rekey replaces the key without having to read the old one.
+    fx.rekey().await?;
+    assert!(!fx.public_input_leaf_is_live().await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rekey_and_remove_fail_when_the_roster_cannot_be_read() -> Result<()> {
+    let fx = Fixture::new().await?;
+    fx.enrol().await?;
+    let (old, _) = fx.roster_key().await?;
+    // As for `--api` to another computer: the state is there, the files are not.
+    let elsewhere = tempfile::tempdir()?;
+    let from = x0x_client::rider::harness_dir(fx.data_dir.path(), LABEL);
+    let to = x0x_client::rider::harness_dir(elsewhere.path(), LABEL);
+    std::fs::create_dir_all(&to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            std::fs::copy(entry.path(), to.join(entry.file_name()))?;
+        }
+    }
+
+    let err = rekey_in_dir(&fx.client, elsewhere.path(), LABEL, &mut |_| {})
+        .await
+        .expect_err("unverified roster")
+        .to_string();
+    assert!(
+        err.contains("replaced the key") && err.contains("could not be fully checked"),
+        "{err}"
+    );
+    assert!(!fx.has_leaf(&old).await?);
+
+    let (_, problems) = remove_in_dir(&fx.client, elsewhere.path(), LABEL, &mut |_| {}).await?;
+    assert_eq!((problems.unverified, problems.misplaced), (1, 0));
+    assert_eq!(fx.role().await, None);
     Ok(())
 }

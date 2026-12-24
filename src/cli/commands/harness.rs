@@ -796,11 +796,12 @@ async fn enrol_in_dir(
     adapter_opts: &EnrolAdapterOptions<'_>,
     allow_drop_bin_path: bool,
 ) -> Result<()> {
-    let state = enrol_rider(
+    let (state, problems) = enrol_rider_with_grants(
         client,
         data_dir,
         label,
         group_id,
+        &[],
         bin,
         bin_path,
         cwd,
@@ -808,14 +809,15 @@ async fn enrol_in_dir(
         auto_wake,
         allow_foreign_wake,
         foreign_wake_profile,
-        extra_scopes,
+        scopes_with_defaults(extra_scopes),
         wake_budgets,
         adapter_opts,
         allow_drop_bin_path,
         &mut |warning| eprintln!("{warning}"),
     )
     .await?;
-    print_enrolled(client, &state, auto_wake)
+    print_enrolled(client, &state, auto_wake)?;
+    problems.into_result(&format!("enrolled harness {label:?}"))
 }
 
 fn print_enrolled(client: &DaemonClient, state: &HarnessLocalState, auto_wake: bool) -> Result<()> {
@@ -1021,24 +1023,37 @@ impl GroupLeaves {
     }
 
     /// Whether the rider's seated key is, or has to be assumed to be, public.
+    /// `None` when only the seed file says it is not: that file outlives the
+    /// seat it was written for, so it proves nothing about the current one.
     fn rider_is_compromised(
         &self,
         data_dir: &Path,
         label: &str,
         gid: &str,
         sub_agent_id: &str,
-    ) -> bool {
-        self.treekem
-            && self
-                .members
-                .as_ref()
-                .and_then(|members| members.get(sub_agent_id))
-                .and_then(|member| self.has_public_input_key(sub_agent_id, member))
-                .unwrap_or_else(|| !treekem_seed_path(data_dir, label, gid).exists())
+    ) -> Option<bool> {
+        if !self.treekem {
+            return Some(false);
+        }
+        let seated = self.seated_key_is_public(sub_agent_id);
+        if seated.is_none() && !treekem_seed_path(data_dir, label, gid).exists() {
+            return Some(true);
+        }
+        seated
+    }
+
+    /// `None` when `agent_id` has no active seat, or its key cannot be read.
+    fn seated_key_is_public(&self, agent_id: &str) -> Option<bool> {
+        let member = self.members.as_ref()?.get(agent_id)?;
+        if member.state != "active" {
+            return None;
+        }
+        self.has_public_input_key(agent_id, member)
     }
 }
 
 /// What a key check could not put right. `warn` got the details.
+#[must_use]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SeatProblems {
     /// Members still seated on a key that can be computed from public ids.
@@ -1089,13 +1104,30 @@ async fn daemon_agent_id(client: &DaemonClient) -> Result<String> {
         .context("GET /agent did not return agent_id")
 }
 
-/// Remove a member. One that is already gone counts as removed.
+fn is_not_found(err: &anyhow::Error) -> bool {
+    err.to_string().contains("(HTTP 404")
+}
+
+/// `None` when x0xd does not list the members.
+async fn is_active_member(client: &DaemonClient, gid: &str, agent_id: &str) -> Option<bool> {
+    let members = client.get(&format!("/groups/{gid}/members")).await.ok()?;
+    members["members"].as_array()?;
+    Some(active_group_member(&members, agent_id).is_some())
+}
+
+/// Remove a member. One that is already gone counts as removed, also when x0xd
+/// refuses the request before it looks at the seat because it is not an admin.
 async fn delete_seat(client: &DaemonClient, gid: &str, agent_id: &str) -> Result<()> {
     match client
         .delete(&format!("/groups/{gid}/members/{agent_id}"))
         .await
     {
-        Err(err) if !err.to_string().contains("(HTTP 404") => Err(err),
+        Err(err)
+            if !is_not_found(&err)
+                && is_active_member(client, gid, agent_id).await != Some(false) =>
+        {
+            Err(err)
+        }
         _ => Ok(()),
     }
 }
@@ -1282,7 +1314,7 @@ async fn sweep_public_input_leaves(
 
 /// Make the rider a member of `gid` on a key that is not public, then sweep
 /// the group for other compromised keys. Fails only when a rotation removed
-/// the rider and could not add it back; other problems go to `warn`.
+/// the rider and could not add it back; other problems are returned.
 async fn seat_rider(
     client: &DaemonClient,
     data_dir: &Path,
@@ -1290,7 +1322,8 @@ async fn seat_rider(
     gid: &str,
     kp: &AgentKeypair,
     warn: &mut (dyn FnMut(String) + Send),
-) -> Result<()> {
+) -> Result<SeatProblems> {
+    let mut problems = SeatProblems::default();
     let sub_agent_id = hex::encode(kp.agent_id().as_bytes());
     let active_seat = match client.get(&format!("/groups/{gid}/members")).await {
         Ok(members_resp) => active_group_member(&members_resp, &sub_agent_id).cloned(),
@@ -1307,48 +1340,71 @@ async fn seat_rider(
             warn(format!(
                 "warning: could not check group {gid} for compromised keys: {err:#}; run `x0x harness renew {label}`"
             ));
+            problems.unverified = 1;
             None
         }
     };
     if let Some(seat) = active_seat {
-        if leaves
+        let compromised = leaves
             .as_ref()
-            .is_some_and(|leaves| leaves.rider_is_compromised(data_dir, label, gid, &sub_agent_id))
-        {
-            match rotate_rider_leaf(client, data_dir, label, gid, kp, seat["role"].as_str()).await {
-                Ok(role_warning) => {
-                    warn(rotated_notice(label, gid));
-                    if let Some(warning) = role_warning {
-                        warn(warning);
+            .and_then(|leaves| leaves.rider_is_compromised(data_dir, label, gid, &sub_agent_id));
+        match compromised {
+            Some(false) => {}
+            None => {
+                warn(format!(
+                    "warning: could not verify the key of harness {label:?} in group {gid}; to give it a new key, run `x0x group remove-member {gid} {sub_agent_id}` and then `x0x harness renew {label}`"
+                ));
+                problems.unverified = 1;
+            }
+            Some(true) => {
+                match rotate_rider_leaf(client, data_dir, label, gid, kp, seat["role"].as_str())
+                    .await
+                {
+                    Ok(role_warning) => {
+                        warn(rotated_notice(label, gid));
+                        if let Some(warning) = role_warning {
+                            warn(warning);
+                        }
+                    }
+                    Err(err @ LeafRotationError::Removed(_)) => return Err(err.into()),
+                    Err(err) => {
+                        problems.compromised = 1;
+                        warn(format!(
+                            "security: harness {label:?} is still on a compromised key: {err}"
+                        ));
                     }
                 }
-                Err(err @ LeafRotationError::Removed(_)) => return Err(err.into()),
-                Err(err) => warn(format!(
-                    "security: harness {label:?} is still on a compromised key: {err}"
-                )),
             }
         }
     } else if let Err(err) = admit_rider(client, data_dir, label, gid, kp).await {
         warn(format!(
             "warning: failed to add harness {label:?} ({sub_agent_id}) to group {gid}: {err:#}"
         ));
-        let seated_on_public_key = leaves
+        // The add also fails when the rider is a member that the first look missed.
+        let is_seated = is_active_member(client, gid, &sub_agent_id).await == Some(true);
+        let key_is_public = leaves
             .as_ref()
-            .and_then(|leaves| Some((leaves, leaves.members.as_ref()?.get(&sub_agent_id)?)))
-            .is_some_and(|(leaves, member)| {
-                member.state == "active"
-                    && leaves.has_public_input_key(&sub_agent_id, member) == Some(true)
-            });
-        if seated_on_public_key {
+            .and_then(|leaves| leaves.seated_key_is_public(&sub_agent_id));
+        if key_is_public == Some(true) {
+            problems.compromised = 1;
             warn(format!(
                 "security: harness {label:?} is still on a compromised key in group {gid}; run `x0x harness renew {label}`"
             ));
+        } else if !is_seated {
+            problems.misplaced = 1;
+        } else if key_is_public.is_none() && leaves.as_ref().is_some_and(|leaves| leaves.treekem) {
+            problems.unverified = 1;
         }
     }
     if let Some(leaves) = &leaves {
-        sweep_public_input_leaves(client, data_dir, gid, leaves, Some(&sub_agent_id), warn).await;
+        problems.add(
+            sweep_public_input_leaves(client, data_dir, gid, leaves, Some(&sub_agent_id), warn)
+                .await,
+        );
+        // The rider and the other members are in the same group.
+        problems.unverified = problems.unverified.min(1);
     }
-    Ok(())
+    Ok(problems)
 }
 
 /// One `(family_id, representative_token_id)` pair per live prior token family
@@ -1398,51 +1454,8 @@ fn superseded_rider_tokens_to_revoke(
         .collect()
 }
 
-/// Enrol `label` in one group with the default scopes plus `extra_scopes`, and
-/// return its saved state. Prints nothing: each warning goes to `warn`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn enrol_rider(
-    client: &DaemonClient,
-    data_dir: &Path,
-    label: &str,
-    group_id: Option<&str>,
-    bin: Option<&str>,
-    bin_path: Option<&str>,
-    cwd: Option<&str>,
-    ttl_days: u64,
-    auto_wake: bool,
-    allow_foreign_wake: Option<bool>,
-    foreign_wake_profile: Option<ForeignWakeProfile>,
-    extra_scopes: &[String],
-    wake_budgets: &EnrolWakeBudgets,
-    adapter_opts: &EnrolAdapterOptions<'_>,
-    allow_drop_bin_path: bool,
-    warn: &mut (dyn FnMut(String) + Send),
-) -> Result<HarnessLocalState> {
-    enrol_rider_with_grants(
-        client,
-        data_dir,
-        label,
-        group_id,
-        &[],
-        bin,
-        bin_path,
-        cwd,
-        ttl_days,
-        auto_wake,
-        allow_foreign_wake,
-        foreign_wake_profile,
-        scopes_with_defaults(extra_scopes),
-        wake_budgets,
-        adapter_opts,
-        allow_drop_bin_path,
-        warn,
-    )
-    .await
-}
-
-/// [`enrol_rider`] with exactly `scopes`, and with `extra_groups` granted
-/// besides the harness's own group.
+/// Enrol `label` with exactly `scopes`, and with `extra_groups` granted besides
+/// the harness's own group. The enrolment can complete with problems left.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn enrol_rider_with_grants(
     client: &DaemonClient,
@@ -1462,7 +1475,7 @@ pub(crate) async fn enrol_rider_with_grants(
     adapter_opts: &EnrolAdapterOptions<'_>,
     allow_drop_bin_path: bool,
     warn: &mut (dyn FnMut(String) + Send),
-) -> Result<HarnessLocalState> {
+) -> Result<(HarnessLocalState, SeatProblems)> {
     validate_label(label)?;
     let previous_groups = load_local_state(data_dir, label)
         .map(|s| granted_groups(&s))
@@ -1523,8 +1536,9 @@ pub(crate) async fn enrol_rider_with_grants(
         .await
         .map_err(|e| enrol_step_error(e, "POST /owner/agents/issue", label))?;
 
+    let mut problems = SeatProblems::default();
     for group in &groups {
-        seat_rider(client, data_dir, label, group, &kp, warn).await?;
+        problems.add(seat_rider(client, data_dir, label, group, &kp, warn).await?);
     }
 
     let ttl_secs = ttl_days.clamp(1, 90) * 86_400;
@@ -1742,12 +1756,17 @@ pub(crate) async fn enrol_rider_with_grants(
             .delete(&format!("/groups/{old_gid}/members/{sub_agent_id}"))
             .await
         {
+            if !is_not_found(&err)
+                && is_active_member(client, old_gid, &sub_agent_id).await != Some(false)
+            {
+                problems.misplaced += 1;
+            }
             warn(format!(
                 "warning: could not remove harness {label:?} ({sub_agent_id}) from previous group {old_gid}: {err}"
             ));
         }
     }
-    Ok(state)
+    Ok((state, problems))
 }
 
 #[cfg(test)]
@@ -1763,6 +1782,48 @@ mod enrol_owner_tests {
     const NOT_OWNER_BODY: &str = r#"{"ok":false,"error":"harness label already enrolled"}"#;
     const DAEMON_AGENT_ID: &str =
         "1111111111111111111111111111111111111111111111111111111111111111";
+
+    #[allow(clippy::too_many_arguments)]
+    async fn enrol_rider(
+        client: &DaemonClient,
+        data_dir: &Path,
+        label: &str,
+        group_id: Option<&str>,
+        bin: Option<&str>,
+        bin_path: Option<&str>,
+        cwd: Option<&str>,
+        ttl_days: u64,
+        auto_wake: bool,
+        allow_foreign_wake: Option<bool>,
+        foreign_wake_profile: Option<ForeignWakeProfile>,
+        extra_scopes: &[String],
+        wake_budgets: &EnrolWakeBudgets,
+        adapter_opts: &EnrolAdapterOptions<'_>,
+        allow_drop_bin_path: bool,
+        warn: &mut (dyn FnMut(String) + Send),
+    ) -> Result<HarnessLocalState> {
+        enrol_rider_with_grants(
+            client,
+            data_dir,
+            label,
+            group_id,
+            &[],
+            bin,
+            bin_path,
+            cwd,
+            ttl_days,
+            auto_wake,
+            allow_foreign_wake,
+            foreign_wake_profile,
+            scopes_with_defaults(extra_scopes),
+            wake_budgets,
+            adapter_opts,
+            allow_drop_bin_path,
+            warn,
+        )
+        .await
+        .map(|(state, _)| state)
+    }
 
     struct MockDaemon {
         url: String,
@@ -1846,6 +1907,22 @@ mod enrol_owner_tests {
         ]
     }
 
+    fn g2_routes() -> Vec<(&'static str, u16, String)> {
+        vec![
+            (
+                "GET /groups/g2/members",
+                200,
+                r#"{"ok":true,"members":[]}"#.into(),
+            ),
+            ("POST /groups/g2/members", 200, r#"{"ok":true}"#.into()),
+            (
+                "GET /groups/g2/state",
+                200,
+                r#"{"ok":true,"security_binding":"gss:epoch=1"}"#.into(),
+            ),
+        ]
+    }
+
     fn with_route(
         mut routes: Vec<(&'static str, u16, String)>,
         key: &'static str,
@@ -1877,7 +1954,7 @@ mod enrol_owner_tests {
             true,
         )
         .await
-        .expect_err("enrol must fail on a 409")
+        .expect_err("enrol must fail")
     }
 
     async fn assert_conflict_surfaces(step: &'static str) {
@@ -3210,9 +3287,10 @@ mod enrol_owner_tests {
         );
 
         let mut warnings = Vec::new();
-        remove_in_dir(&client, dir.path(), "claude", &mut |w| warnings.push(w))
+        let (_, problems) = remove_in_dir(&client, dir.path(), "claude", &mut |w| warnings.push(w))
             .await
             .unwrap();
+        assert_eq!((problems.misplaced, problems.unverified), (1, 1));
         assert!(
             warnings
                 .iter()
@@ -3228,6 +3306,63 @@ mod enrol_owner_tests {
                 .any(|w| w.contains("still on a compromised key")),
             "{warnings:?}"
         );
+    }
+
+    /// x0xd answers 403, not 404, when it is not an admin of the group.
+    #[tokio::test]
+    async fn remove_succeeds_when_the_harness_had_no_seat_to_leave() {
+        let dir = tempfile::tempdir().unwrap();
+        let kp = load_or_generate_keypair(dir.path(), "claude").unwrap();
+        let sub_id = hex::encode(kp.agent_id().as_bytes());
+        save_g1_state(dir.path(), &sub_id);
+        let mut routes = healthy_routes();
+        let seat: &'static str =
+            Box::leak(format!("DELETE /groups/g1/members/{sub_id}").into_boxed_str());
+        routes.push((seat, 403, r#"{"error":"admin role required"}"#.into()));
+        routes.push((
+            "DELETE /owner/harnesses/claude",
+            200,
+            r#"{"ok":true}"#.into(),
+        ));
+        let mock = routed_server(routes).await;
+        let client = DaemonClient::new(None, Some(&mock.url), OutputFormat::Text).unwrap();
+        let mut warnings = Vec::new();
+        let (_, problems) = remove_in_dir(&client, dir.path(), "claude", &mut |w| warnings.push(w))
+            .await
+            .unwrap();
+        assert_eq!(problems, SeatProblems::default());
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    /// The enrolment itself completes, so the token and state are saved, but
+    /// the command must not report success.
+    #[tokio::test]
+    async fn enrol_fails_when_the_rider_or_the_group_is_not_known_to_be_safe() {
+        let refused_add = with_route(
+            healthy_routes(),
+            "POST /groups/g1/members",
+            409,
+            r#"{"error":"state commit apply failed"}"#,
+        );
+        let no_roster = with_route(
+            healthy_routes(),
+            "GET /groups/g1/state",
+            200,
+            r#"{"security_binding":"treekem:epoch=1","state_hash":"aa"}"#,
+        );
+        for (routes, expected) in [
+            (refused_add, "1 harness seat(s) could not be added"),
+            (no_roster, "1 group(s) could not be fully checked"),
+        ] {
+            let mock = routed_server(routes).await;
+            let dir = tempfile::tempdir().unwrap();
+            let err = run_enrol(&mock, dir.path()).await.to_string();
+            assert!(
+                err.contains("enrolled harness \"claude\", but") && err.contains(expected),
+                "{err}"
+            );
+            assert_eq!(load_local_state(dir.path(), "claude").unwrap().token_id, 7);
+        }
     }
 
     #[tokio::test]
@@ -3452,6 +3587,7 @@ mod enrol_owner_tests {
                     "GET /agent" => (200, format!(r#"{{"ok":true,"agent_id":"{DAEMON_AGENT_ID}"}}"#)),
                     "GET /groups" => (200, r#"{"ok":true,"groups":[{"name":"harnesses","group_id":"g1"}]}"#.to_string()),
                     "GET /groups/g1/members" => (200, r#"{"ok":true,"members":[]}"#.to_string()),
+                    "GET /groups/g1/state" => (200, r#"{"security_binding":"gss:epoch=1"}"#.to_string()),
                     "POST /groups/g1/members" | "POST /owner/agents/issue" | "POST /owner/harnesses" => {
                         (200, r#"{"ok":true}"#.to_string())
                     }
@@ -4799,7 +4935,7 @@ mod enrol_owner_tests {
             200,
             r#"{"ok":true,"harnesses":[]}"#.into(),
         ));
-        routes.push(("POST /groups/g2/members", 200, r#"{"ok":true}"#.into()));
+        routes.extend(g2_routes());
         routes.push(("DELETE /owner/riders/5", 200, r#"{"ok":true}"#.into()));
         let mock = recording_server(routes).await;
         let client = DaemonClient::new(None, Some(&mock.url), OutputFormat::Json).unwrap();
@@ -4855,7 +4991,7 @@ mod enrol_owner_tests {
             vec!["inbox:read".to_string()],
         );
         let mut routes = healthy_routes();
-        routes.push(("POST /groups/g2/members", 200, r#"{"ok":true}"#.into()));
+        routes.extend(g2_routes());
         let mock = recording_server(routes).await;
         let client = DaemonClient::new(None, Some(&mock.url), OutputFormat::Json).unwrap();
         let state = renew_in_dir(&client, dir.path(), "claude", 30, &[], &[])
@@ -4955,16 +5091,23 @@ mod enrol_owner_tests {
             vec!["inbox:read".to_string()],
         );
         let sub_id = load_local_state(dir.path(), "claude").unwrap().sub_agent_id;
-        let mock = recording_server(vec![(
-            "DELETE /owner/harnesses/claude",
-            200,
-            r#"{"ok":true}"#.into(),
-        )])
-        .await;
+        let mut routes = healthy_routes();
+        routes.extend(g2_routes());
+        for path in [
+            "/owner/harnesses/claude".to_string(),
+            "/owner/riders/5".to_string(),
+            format!("/groups/g1/members/{sub_id}"),
+            format!("/groups/g2/members/{sub_id}"),
+        ] {
+            let key: &'static str = Box::leak(format!("DELETE {path}").into_boxed_str());
+            routes.push((key, 200, r#"{"ok":true}"#.into()));
+        }
+        let mock = recording_server(routes).await;
         let client = DaemonClient::new(None, Some(&mock.url), OutputFormat::Json).unwrap();
-        remove_in_dir(&client, dir.path(), "claude", &mut |_| {})
+        let (_, problems) = remove_in_dir(&client, dir.path(), "claude", &mut |_| {})
             .await
             .unwrap();
+        assert_eq!(problems, SeatProblems::default());
         let reqs = mock.requests.lock().unwrap();
         for gid in ["g1", "g2"] {
             let key = format!("DELETE /groups/{gid}/members/{sub_id}");
@@ -5019,7 +5162,7 @@ mod enrol_owner_tests {
             200,
             r#"{"ok":true,"group_id":"g2","join_state":"active"}"#.into(),
         ));
-        routes.push(("POST /groups/g2/members", 200, r#"{"ok":true}"#.into()));
+        routes.extend(g2_routes());
         routes.push(("DELETE /owner/riders/5", 200, r#"{"ok":true}"#.into()));
         let mock = recording_server(routes).await;
         let client = DaemonClient::new(None, Some(&mock.url), OutputFormat::Json).unwrap();
@@ -5149,7 +5292,7 @@ async fn reissue_in_dir(
         adapter: existing_adapter.as_deref(),
         accept_unverified,
     };
-    let state = enrol_rider_with_grants(
+    let (state, problems) = enrol_rider_with_grants(
         client,
         data_dir,
         label,
@@ -5175,6 +5318,7 @@ async fn reissue_in_dir(
             .await;
     }
     print_enrolled(client, &state, auto_wake)?;
+    problems.into_result(&format!("renewed harness {label:?}"))?;
     Ok(state)
 }
 
@@ -5306,7 +5450,8 @@ pub(crate) async fn rekey_in_dir(
     if !leaves.treekem {
         bail!("group {gid} does not use TreeKEM, so harness {label:?} has no group key to replace");
     }
-    let compromised = leaves.rider_is_compromised(data_dir, label, &gid, &state.sub_agent_id);
+    let compromised =
+        leaves.rider_is_compromised(data_dir, label, &gid, &state.sub_agent_id) == Some(true);
     match rotate_rider_leaf(client, data_dir, label, &gid, &kp, seat["role"].as_str()).await {
         Ok(None) => {}
         Ok(Some(warning)) => warn(warning),
@@ -5315,7 +5460,7 @@ pub(crate) async fn rekey_in_dir(
         }
         Err(err) => return Err(err.into()),
     }
-    let still_seated = sweep_public_input_leaves(
+    sweep_public_input_leaves(
         client,
         data_dir,
         &gid,
@@ -5324,10 +5469,9 @@ pub(crate) async fn rekey_in_dir(
         warn,
     )
     .await
-    .compromised;
-    if still_seated > 0 {
-        bail!("replaced the key of harness {label:?}, but {still_seated} other member(s) of group {gid} still have compromised keys");
-    }
+    .into_result(&format!(
+        "replaced the key of harness {label:?} in group {gid}"
+    ))?;
     Ok(gid)
 }
 
@@ -5807,21 +5951,26 @@ pub async fn events(
 /// family and leave every granted group.
 pub async fn remove(client: &DaemonClient, instance: Option<&str>, label: &str) -> Result<()> {
     let data_dir = resolve_data_dir(instance)?;
-    let resp = remove_in_dir(client, &data_dir, label, &mut |w| eprintln!("{w}")).await?;
+    let (resp, problems) =
+        remove_in_dir(client, &data_dir, label, &mut |w| eprintln!("{w}")).await?;
     crate::cli::print_value(client.format(), &resp);
-    Ok(())
+    problems.into_result(&format!("unregistered harness {label:?}"))
 }
 
-async fn registered_seat(client: &DaemonClient, label: &str) -> Option<(String, String)> {
-    let registry = client.get("/owner/harnesses").await.ok()?;
-    let entry = registry["harnesses"]
-        .as_array()?
-        .iter()
-        .find(|entry| entry["label"].as_str() == Some(label))?;
-    Some((
-        entry["group_id"].as_str()?.to_string(),
-        entry["sub_agent_id"].as_str()?.to_string(),
-    ))
+async fn registered_seat(client: &DaemonClient, label: &str) -> Result<Option<(String, String)>> {
+    let registry = client.get("/owner/harnesses").await?;
+    let seat = registry["harnesses"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|entry| entry["label"].as_str() == Some(label))
+        .and_then(|entry| {
+            Some((
+                entry["group_id"].as_str()?.to_string(),
+                entry["sub_agent_id"].as_str()?.to_string(),
+            ))
+        });
+    Ok(seat)
 }
 
 pub(crate) async fn remove_in_dir(
@@ -5829,17 +5978,25 @@ pub(crate) async fn remove_in_dir(
     data_dir: &Path,
     label: &str,
     warn: &mut (dyn FnMut(String) + Send),
-) -> Result<serde_json::Value> {
+) -> Result<(serde_json::Value, SeatProblems)> {
     validate_label(label)?;
+    let mut problems = SeatProblems::default();
     let seat = if let Ok(state) = load_local_state(data_dir, label) {
         let _ = client
             .delete(&format!("/owner/riders/{}", state.token_id))
             .await;
         Some((granted_groups(&state), state.sub_agent_id))
     } else {
-        registered_seat(client, label)
-            .await
-            .map(|(gid, sub_agent_id)| (dedup_non_empty([gid]), sub_agent_id))
+        match registered_seat(client, label).await {
+            Ok(seat) => seat.map(|(gid, sub_agent_id)| (dedup_non_empty([gid]), sub_agent_id)),
+            Err(err) => {
+                warn(format!(
+                    "warning: could not find out which group harness {label:?} is in, so it was not removed from it: {err:#}"
+                ));
+                problems.misplaced += 1;
+                None
+            }
+        }
     };
     clear_pending_hook_ack(data_dir, label);
     let unregistered = client.delete(&format!("/owner/harnesses/{label}")).await;
@@ -5847,12 +6004,13 @@ pub(crate) async fn remove_in_dir(
     for gid in groups {
         let leaves = GroupLeaves::read(client, data_dir, &gid).await;
         if let Err(err) = unseat_rider(client, data_dir, label, &gid, &sub_agent_id).await {
+            problems.misplaced += 1;
             warn(format!(
                 "WARNING: harness {label:?} ({sub_agent_id}) is still a member of group {gid} and its key can still read the group, because removing it failed: {err:#}. Run `x0x group remove-member {gid} {sub_agent_id}`"
             ));
         }
         match leaves {
-            Ok(leaves) => {
+            Ok(leaves) => problems.add(
                 sweep_public_input_leaves(
                     client,
                     data_dir,
@@ -5861,14 +6019,19 @@ pub(crate) async fn remove_in_dir(
                     Some(&sub_agent_id),
                     warn,
                 )
-                .await;
+                .await,
+            ),
+            // x0xd no longer has the group, so there is nothing to check.
+            Err(err) if is_not_found(&err) => {}
+            Err(err) => {
+                problems.unverified += 1;
+                warn(format!(
+                    "warning: could not check group {gid} for compromised keys: {err:#}"
+                ));
             }
-            Err(err) => warn(format!(
-                "warning: could not check group {gid} for compromised keys: {err:#}"
-            )),
         }
     }
-    unregistered
+    Ok((unregistered?, problems))
 }
 
 /// `x0x harness who` — list enrolled local harnesses and known peers.
