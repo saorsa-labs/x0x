@@ -952,6 +952,7 @@ pub struct Agent {
     /// Ensures network event reconciliation listener is spawned once.
     network_event_listener_started: std::sync::atomic::AtomicBool,
     active_reconnects: ReconnectTracker,
+    dial_claims: DialClaims,
     online_reconnector_started: std::sync::atomic::AtomicBool,
     online_reconnector_diagnostics: std::sync::Arc<connect::ReconnectDiagnostics>,
     online_reconnector_wake: std::sync::Arc<tokio::sync::Notify>,
@@ -25849,9 +25850,11 @@ impl Agent {
         let machine_cache = std::sync::Arc::clone(&self.machine_discovery_cache);
         let machine_discovery_events = std::sync::Arc::clone(&self.discovery_event_tx);
         let active_reconnects = std::sync::Arc::clone(&self.active_reconnects);
+        let dial_claims = self.dial_claims.clone();
         // Clones for the lifecycle watcher task (Task 1 moves the originals).
         let lifecycle_machine_cache = std::sync::Arc::clone(&machine_cache);
         let lifecycle_reconnects = std::sync::Arc::clone(&active_reconnects);
+        let lifecycle_dial_claims = dial_claims.clone();
         let event_online_wake = std::sync::Arc::clone(&self.online_reconnector_wake);
         let lifecycle_online_wake = std::sync::Arc::clone(&self.online_reconnector_wake);
         let event_r1_handoff = R1ReconnectHandoff {
@@ -26030,6 +26033,7 @@ impl Agent {
                                 peer_id,
                                 std::sync::Arc::clone(&active_reconnects),
                                 Some(event_r1_handoff.clone()),
+                                dial_claims.clone(),
                             );
                         }
                         event_online_wake.notify_one();
@@ -26048,6 +26052,7 @@ impl Agent {
         let p2p_reconnects = std::sync::Arc::clone(&lifecycle_reconnects);
         let p2p_online_wake = std::sync::Arc::clone(&lifecycle_online_wake);
         let p2p_r1_handoff = lifecycle_r1_handoff.clone();
+        let p2p_dial_claims = lifecycle_dial_claims.clone();
         self.spawn_tracked(async move {
             let Some(events) = p2p_network.subscribe_p2p_events().await else {
                 return;
@@ -26060,6 +26065,7 @@ impl Agent {
                 p2p_reconnects,
                 p2p_online_wake,
                 Some(p2p_r1_handoff),
+                p2p_dial_claims,
             )
             .await;
         });
@@ -26129,6 +26135,7 @@ impl Agent {
                                 peer_id.0,
                                 &lifecycle_reconnects,
                                 Some(lifecycle_r1_handoff.clone()),
+                                lifecycle_dial_claims.clone(),
                             );
                         }
                         lifecycle_online_wake.notify_one();
@@ -29659,8 +29666,8 @@ fn jittered_backoff_delay(delay: std::time::Duration) -> std::time::Duration {
 struct ReconnectSlot {
     handle: tokio::task::JoinHandle<()>,
     /// Set when the task has no dial left and holds the slot only for
-    /// [`RECONNECT_FAILURE_COOLDOWN`]. From then the online reconnector may
-    /// dial the peer.
+    /// [`RECONNECT_FAILURE_COOLDOWN`].
+    #[cfg_attr(not(test), expect(dead_code))]
     dials_done: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -29668,6 +29675,52 @@ struct ReconnectSlot {
 /// network-event listener and the peer-lifecycle watcher.
 type ReconnectTracker =
     std::sync::Arc<std::sync::Mutex<std::collections::HashMap<[u8; 32], ReconnectSlot>>>;
+
+/// Per-peer in-flight dial claim shared between [`schedule_reconnect`] and
+/// [`AgentReconnectDialer`], preventing concurrent dials to the same peer
+/// while allowing both paths to run within their respective schedules.
+#[derive(Clone, Default)]
+struct DialClaims(std::sync::Arc<std::sync::Mutex<std::collections::HashSet<[u8; 32]>>>);
+
+struct DialClaimGuard {
+    claims: DialClaims,
+    peer: [u8; 32],
+}
+
+impl DialClaims {
+    fn try_claim(&self, peer: [u8; 32]) -> Option<DialClaimGuard> {
+        let mut set = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if set.insert(peer) {
+            Some(DialClaimGuard {
+                claims: self.clone(),
+                peer,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn is_claimed(&self, peer: &[u8; 32]) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(peer)
+    }
+}
+
+impl Drop for DialClaimGuard {
+    fn drop(&mut self) {
+        let mut set = self
+            .claims
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        set.remove(&self.peer);
+    }
+}
 
 /// Test-only observation seam for the #510 between-phases guard in
 /// [`schedule_reconnect`]: records, per peer id, how many reconnect attempts
@@ -29727,6 +29780,7 @@ fn schedule_transport_loss_reconnect(
     peer_id_bytes: [u8; 32],
     active_reconnects: &ReconnectTracker,
     r1_handoff: Option<R1ReconnectHandoff>,
+    dial_claims: DialClaims,
 ) {
     network.record_transport_disconnect_if_clear(peer_id_bytes);
     schedule_reconnect_with_r1_handoff(
@@ -29736,12 +29790,14 @@ fn schedule_transport_loss_reconnect(
         peer_id_bytes,
         std::sync::Arc::clone(active_reconnects),
         r1_handoff,
+        dial_claims,
     );
 }
 
 /// Watch raw `ant_quic::P2pEvent::PeerDisconnected` events and start the
 /// bounded redial on transport losses when `PeerLifecycleEvent::Closed` was
 /// missed.
+#[allow(clippy::too_many_arguments)]
 async fn watch_p2p_peer_disconnected(
     mut events: tokio::sync::broadcast::Receiver<ant_quic::P2pEvent>,
     network: std::sync::Arc<network::NetworkNode>,
@@ -29752,6 +29808,7 @@ async fn watch_p2p_peer_disconnected(
     active_reconnects: ReconnectTracker,
     online_wake: std::sync::Arc<tokio::sync::Notify>,
     r1_handoff: Option<R1ReconnectHandoff>,
+    dial_claims: DialClaims,
 ) {
     use ant_quic::{DisconnectReason, P2pEvent};
     use tokio::sync::broadcast::error::RecvError;
@@ -29786,6 +29843,7 @@ async fn watch_p2p_peer_disconnected(
             peer_id.0,
             &active_reconnects,
             r1_handoff.clone(),
+            dial_claims.clone(),
         );
         online_wake.notify_one();
     }
@@ -30237,6 +30295,7 @@ fn schedule_reconnect(
     shutdown_token: tokio_util::sync::CancellationToken,
     peer_id_bytes: [u8; 32],
     active_reconnects: ReconnectTracker,
+    dial_claims: DialClaims,
 ) {
     schedule_reconnect_with_r1_handoff(
         network,
@@ -30245,6 +30304,7 @@ fn schedule_reconnect(
         peer_id_bytes,
         active_reconnects,
         None,
+        dial_claims,
     );
 }
 
@@ -30257,6 +30317,7 @@ fn schedule_reconnect_with_r1_handoff(
     peer_id_bytes: [u8; 32],
     active_reconnects: ReconnectTracker,
     r1_handoff: Option<R1ReconnectHandoff>,
+    dial_claims: DialClaims,
 ) {
     schedule_reconnect_with_backend(
         network,
@@ -30265,6 +30326,7 @@ fn schedule_reconnect_with_r1_handoff(
         peer_id_bytes,
         active_reconnects,
         r1_handoff,
+        dial_claims,
     );
 }
 
@@ -30277,6 +30339,7 @@ fn schedule_reconnect_with_backend<B: ProactiveReconnectBackend>(
     peer_id_bytes: [u8; 32],
     active_reconnects: ReconnectTracker,
     r1_handoff: Option<R1ReconnectHandoff>,
+    dial_claims: DialClaims,
 ) {
     // Defense in depth: never schedule a reconnect for a peer whose redial is
     // suppressed (revocation, policy rejection, admin teardown, capacity
@@ -30490,6 +30553,7 @@ fn schedule_reconnect_with_backend<B: ProactiveReconnectBackend>(
             let phase1_started = tokio::time::Instant::now();
             let mut repair_claimed = false;
             let mut handed_off = false;
+            let mut dial_claimed_elsewhere = false;
             for addr in &candidate_addrs {
                 if attempt == 0 && phase1_started.elapsed() >= RECONNECT_PHASE1_FIRST_ATTEMPT_BUDGET
                 {
@@ -30546,6 +30610,16 @@ fn schedule_reconnect_with_backend<B: ProactiveReconnectBackend>(
                 } else {
                     RECONNECT_CANDIDATE_DIAL_TIMEOUT
                 };
+                let Some(dial_claim) = dial_claims.try_claim(peer_id_bytes) else {
+                    tracing::debug!(
+                        target: "x0x::connect",
+                        peer_id_prefix = %prefix,
+                        attempt,
+                        "reconnect skipped: dial claim already held",
+                    );
+                    dial_claimed_elsewhere = true;
+                    break;
+                };
                 #[cfg(test)]
                 {
                     if let Ok(mut phase1_dials) = RECONNECT_PHASE1_DIALS.lock() {
@@ -30560,6 +30634,7 @@ fn schedule_reconnect_with_backend<B: ProactiveReconnectBackend>(
                         network.dial_discovery_addr(peer_id, *addr),
                     ) => Some(result),
                 };
+                drop(dial_claim);
                 let Some(dial_result) = dial_result else {
                     repair_claimed = true;
                     break;
@@ -30611,7 +30686,7 @@ fn schedule_reconnect_with_backend<B: ProactiveReconnectBackend>(
             }
             // Phase 2: bootstrap-cache fallback (public addresses for remote
             // peers that may have NAT-stable endpoints).
-            if repair_claimed {
+            if repair_claimed || dial_claimed_elsewhere {
                 drop(permit);
                 continue;
             }
@@ -30671,6 +30746,16 @@ fn schedule_reconnect_with_backend<B: ProactiveReconnectBackend>(
                     drop(permit);
                     continue;
                 }
+                let Some(dial_claim) = dial_claims.try_claim(peer_id_bytes) else {
+                    tracing::debug!(
+                        target: "x0x::connect",
+                        peer_id_prefix = %prefix,
+                        attempt,
+                        "reconnect skipped before bootstrap-cache dial: dial claim already held",
+                    );
+                    drop(permit);
+                    continue;
+                };
                 #[cfg(test)]
                 {
                     if let Ok(mut phase2_dials) = RECONNECT_PHASE2_DIALS.lock() {
@@ -30682,6 +30767,7 @@ fn schedule_reconnect_with_backend<B: ProactiveReconnectBackend>(
                     _ = attempt_cancel.cancelled() => None,
                     result = bound_phase2_connect(network.dial_cached_peer(peer_id)) => Some(result),
                 };
+                drop(dial_claim);
                 let Some(phase2_result) = phase2_result else {
                     drop(permit);
                     continue;
@@ -31324,7 +31410,7 @@ struct AgentReconnectDialer {
     contact_store: std::sync::Arc<tokio::sync::RwLock<contacts::ContactStore>>,
     revocation_set: std::sync::Arc<tokio::sync::RwLock<revocation::RevocationSet>>,
     move_state: std::sync::Arc<tokio::sync::RwLock<key_move::MoveState>>,
-    active_reconnects: ReconnectTracker,
+    dial_claims: DialClaims,
     selection_skew: std::sync::Arc<SelectionSkew>,
     estimated_dial_bytes: u64,
 }
@@ -31353,15 +31439,6 @@ impl connect::reconnector::ReconnectDialer for AgentReconnectDialer {
             if !paced {
                 return false;
             }
-        }
-        let proactive_active = self.active_reconnects.lock().ok().is_some_and(|tracker| {
-            tracker.get(&candidate.machine_id.0).is_some_and(|slot| {
-                !slot.handle.is_finished()
-                    && !slot.dials_done.load(std::sync::atomic::Ordering::Acquire)
-            })
-        });
-        if proactive_active {
-            return false;
         }
         let disconnect_eligible = match self.network.last_disconnect_reason(candidate.machine_id.0)
         {
@@ -31414,7 +31491,7 @@ impl connect::reconnector::ReconnectDialer for AgentReconnectDialer {
                 )
             }
         };
-        !blocked_by_trust
+        !blocked_by_trust && !self.dial_claims.is_claimed(&candidate.machine_id.0)
     }
 
     async fn dial(
@@ -31423,6 +31500,11 @@ impl connect::reconnector::ReconnectDialer for AgentReconnectDialer {
         path: connect::reconnector::DialPath,
         shutdown: &tokio_util::sync::CancellationToken,
     ) -> connect::reconnector::DialOutcome {
+        // Authoritative claim lives in dial() rather than pre_dial() so an aborted
+        // reconnector task releases the claim when its future drops.
+        let Some(_dial_claim) = self.dial_claims.try_claim(candidate.machine_id.0) else {
+            return connect::reconnector::DialOutcome::Skipped;
+        };
         let peer_id = ant_quic::PeerId(candidate.machine_id.0);
         let agent_prefix = network::hex_prefix(&candidate.agent_id.0, 4);
         if self.network.upload_cap().is_enabled() {
@@ -31522,7 +31604,7 @@ impl Agent {
             contact_store: std::sync::Arc::clone(&self.contact_store),
             revocation_set: std::sync::Arc::clone(&self.revocation_set),
             move_state: std::sync::Arc::clone(&self.move_state),
-            active_reconnects: std::sync::Arc::clone(&self.active_reconnects),
+            dial_claims: self.dial_claims.clone(),
             selection_skew: std::sync::Arc::clone(&self.selection_skew),
             estimated_dial_bytes,
         }
@@ -32996,6 +33078,7 @@ impl AgentBuilder {
             active_reconnects: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
+            dial_claims: DialClaims::default(),
             online_reconnector_started: std::sync::atomic::AtomicBool::new(false),
             online_reconnector_diagnostics: std::sync::Arc::new(
                 connect::ReconnectDiagnostics::new(),
@@ -46308,6 +46391,7 @@ mod tests {
             std::sync::Arc::clone(&alice.active_reconnects),
             std::sync::Arc::clone(&alice.online_reconnector_wake),
             None,
+            alice.dial_claims.clone(),
         ));
 
         let disconnect_event = |reason| ant_quic::P2pEvent::PeerDisconnected {
@@ -46430,6 +46514,7 @@ mod tests {
             std::sync::Arc::clone(&alice.active_reconnects),
             std::sync::Arc::clone(&alice.online_reconnector_wake),
             None,
+            alice.dial_claims.clone(),
         ));
 
         alice_net
@@ -47234,6 +47319,7 @@ mod tests {
                 alice.shutdown_token.clone(),
                 bob_id,
                 std::sync::Arc::clone(&fresh_tracker),
+                DialClaims::default(),
             );
 
             // Teeth: the final six-second no-redial guard. With suppression
@@ -47417,6 +47503,7 @@ mod tests {
             alice.shutdown_token.clone(),
             bob_id,
             std::sync::Arc::clone(&tracker),
+            DialClaims::default(),
         );
 
         // Proof the attempt is past the top-of-attempt `is_connected` check
@@ -47597,6 +47684,7 @@ mod tests {
             alice.shutdown_token.clone(),
             bob_id,
             std::sync::Arc::clone(&tracker),
+            DialClaims::default(),
         );
 
         let reconnect_deadline = tokio::time::Instant::now()
@@ -48175,6 +48263,7 @@ mod tests {
                 machine_id.0,
                 Arc::clone(&active_reconnects),
                 Some(handoff),
+                DialClaims::default(),
             );
 
             for _ in 0..70 {
@@ -48385,6 +48474,7 @@ mod tests {
             machine_id.0,
             Arc::clone(&active_reconnects),
             Some(stale_handoff),
+            DialClaims::default(),
         );
 
         let mut released_at = None;
@@ -59085,6 +59175,7 @@ mod tests {
                 .expect("bob bound"),
         );
         let bob_peer = ant_quic::PeerId(bob.machine_id().0);
+        let bob_id = bob.machine_id().0;
 
         alice
             .contact_store
@@ -59126,40 +59217,54 @@ mod tests {
             is_denied: false,
             is_suppressed: false,
         };
-        let dialer = alice.build_reconnect_dialer(
+        let dialer = std::sync::Arc::new(alice.build_reconnect_dialer(
             std::sync::Arc::clone(&alice_net),
             connect::reconnector::DEFAULT_ESTIMATED_DIAL_BYTES,
-        );
+        ));
         let shutdown = tokio_util::sync::CancellationToken::new();
 
+        // An active bounded redial slot with dials remaining does not block
+        // pre_dial; coordination is by per-peer dial claim (checked in pre_dial
+        // and re-checked authoritatively via try_claim in dial()).
         let dials_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         alice.active_reconnects.lock().expect("lock").insert(
-            bob.machine_id().0,
+            bob_id,
             ReconnectSlot {
                 handle: tokio::spawn(std::future::pending::<()>()),
                 dials_done: std::sync::Arc::clone(&dials_done),
             },
         );
         assert!(
-            !dialer.pre_dial(&cand, DialPath::Direct, &shutdown).await,
-            "pre_dial must skip peer while schedule_reconnect holds active_reconnects"
+            dialer.pre_dial(&cand, DialPath::Direct, &shutdown).await,
+            "pre_dial must admit peer even while an active bounded slot exists"
         );
-        // The bounded task has no dial left and holds its slot for the
-        // failure cooldown: the reconnector takes the peer over.
-        dials_done.store(true, std::sync::atomic::Ordering::Release);
+
+        let held_claim = alice
+            .dial_claims
+            .try_claim(bob_id)
+            .expect("claim must be free initially");
+        assert!(
+            alice.dial_claims.try_claim(bob_id).is_none(),
+            "two concurrent dial claims for the same peer must be impossible"
+        );
+        assert!(
+            !dialer.pre_dial(&cand, DialPath::Direct, &shutdown).await,
+            "pre_dial must return false while the per-peer dial claim is held"
+        );
+        let skipped_outcome = dialer.dial(&cand, DialPath::Direct, &shutdown).await;
+        assert_eq!(
+            skipped_outcome,
+            DialOutcome::Skipped,
+            "dial must return Skipped while the per-peer claim is held"
+        );
+        assert!(!alice_net.is_connected(&bob_peer).await);
+
+        drop(held_claim);
+        assert!(!alice.dial_claims.is_claimed(&bob_id));
         assert!(
             dialer.pre_dial(&cand, DialPath::Direct, &shutdown).await,
-            "pre_dial must admit the peer once the bounded redial has used its dials"
+            "pre_dial admits peer with claim free even while bounded slot is active"
         );
-        if let Some(slot) = alice
-            .active_reconnects
-            .lock()
-            .expect("lock")
-            .remove(&bob.machine_id().0)
-        {
-            slot.handle.abort();
-        }
-        assert!(dialer.pre_dial(&cand, DialPath::Direct, &shutdown).await);
 
         let direct_outcome = dialer.dial(&cand, DialPath::Direct, &shutdown).await;
         assert_eq!(
@@ -59167,7 +59272,18 @@ mod tests {
             DialOutcome::Connected(EstablishedPath::Direct)
         );
         assert!(alice_net.is_connected(&bob_peer).await);
+        assert!(!alice.dial_claims.is_claimed(&bob_id));
 
+        if let Some(slot) = alice
+            .active_reconnects
+            .lock()
+            .expect("lock")
+            .remove(&bob_id)
+        {
+            slot.handle.abort();
+        }
+
+        // An aborted reconnector dial future must release its dial claim on drop.
         await_quiesced_connection(
             &alice_net,
             &bob_peer,
@@ -59177,13 +59293,45 @@ mod tests {
         alice_net
             .disconnect_with_reason(&bob_peer, network::DisconnectReason::Transport)
             .await
-            .expect("second transport disconnect");
+            .expect("disconnect before abort claim test");
+        let dead_socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind blackhole socket");
+        let dead_addr = dead_socket.local_addr().expect("dead local addr");
+        let blackhole_cand = ReconnectCandidate {
+            addresses: vec![dead_addr],
+            ..cand.clone()
+        };
+        let abort_dialer = std::sync::Arc::clone(&dialer);
+        let abort_shutdown = shutdown.clone();
+        let abort_cand = blackhole_cand;
+        let dial_handle = tokio::spawn(async move {
+            abort_dialer
+                .dial(&abort_cand, DialPath::Direct, &abort_shutdown)
+                .await
+        });
+        let mut wire = [0u8; 64];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5) * test_time_multiplier(),
+            dead_socket.recv_from(&mut wire),
+        )
+        .await
+        .expect("dial task must send packet while holding claim")
+        .expect("recv_from");
+        assert!(alice.dial_claims.is_claimed(&bob_id));
+        assert!(alice.dial_claims.try_claim(bob_id).is_none());
+        dial_handle.abort();
+        let _ = dial_handle.await;
+        assert!(
+            !alice.dial_claims.is_claimed(&bob_id),
+            "aborting a reconnector dial future must release the claim"
+        );
+
         assert!(
             dialer
                 .pre_dial(&cand, DialPath::Coordinated, &shutdown)
                 .await
         );
-
         let coord_outcome = dialer.dial(&cand, DialPath::Coordinated, &shutdown).await;
         assert_eq!(
             coord_outcome,
@@ -59201,8 +59349,8 @@ mod tests {
             .disconnect_with_reason(&bob_peer, network::DisconnectReason::Admin)
             .await
             .expect("admin disconnect");
-        alice_net.expire_reconnect_suppression_for_test(bob.machine_id().0);
-        assert!(!alice_net.is_reconnect_suppressed(bob.machine_id().0));
+        alice_net.expire_reconnect_suppression_for_test(bob_id);
+        assert!(!alice_net.is_reconnect_suppressed(bob_id));
         assert!(
             !dialer.pre_dial(&cand, DialPath::Direct, &shutdown).await,
             "pre_dial must reject Admin-disconnected peer even after suppression TTL expiry"
@@ -59212,42 +59360,84 @@ mod tests {
         let _ = bob.shutdown().await;
     }
 
-    /// The bounded redial makes five dials and then keeps its slot for the
-    /// failure cooldown, so that no second sequence starts. The online
-    /// reconnector must take the peer over at that moment. Its `pre_dial`
-    /// used to skip the peer for the whole cooldown, and no dial was made
-    /// for about 65 s (v0.64.0 shakedown, findings R1 and R2).
+    /// When a bounded redial task has no working route to a contact, the
+    /// online reconnector must be able to dial and reconnect the peer DURING
+    /// the bounded dial phase (item 2 of #2595), while the shared per-peer
+    /// dial claim ensures only one dial runs at a time in either direction.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn online_reconnector_takes_the_peer_over_when_the_bounded_redial_has_no_dial_left() {
-        use connect::reconnector::{DialPath, ReconnectCandidate, ReconnectDialer};
+    async fn online_reconnector_dials_during_the_bounded_dial_phase() {
+        use connect::reconnector::{DialOutcome, DialPath, ReconnectCandidate, ReconnectDialer};
 
         let dir = tempfile::tempdir().expect("tmpdir");
         let alice = build_isolated_loopback_agent(dir.path(), "alice").await;
-        let alice_net = alice.network().expect("alice net").clone();
+        let bob = build_isolated_loopback_agent(dir.path(), "bob").await;
 
-        // A contact on a machine that no cache holds an address for: every
-        // bounded dial fails.
-        let peer_agent = identity::AgentId([0x5b; 32]);
-        let peer_machine = identity::MachineId([0x5a; 32]);
+        let alice_net = alice.network().expect("alice net").clone();
+        let bob_addr = normalize_loopback_addr(
+            bob.network()
+                .expect("bob net")
+                .bound_addr()
+                .await
+                .expect("bob bound"),
+        );
+        let bob_peer = ant_quic::PeerId(bob.machine_id().0);
+        let bob_id = bob.machine_id().0;
+
         alice
             .contact_store
             .write()
             .await
-            .add(test_contact(peer_agent, contacts::TrustLevel::Known));
+            .add(test_contact(bob.agent_id(), contacts::TrustLevel::Known));
+        alice_net.record_disconnect_reason(bob_id, network::DisconnectReason::Transport);
+
+        // Give the bounded redial only a blackhole socket in machine_discovery_cache
+        // (and no bootstrap-cache entry), while identity_discovery_cache holds
+        // bob's live address for OnlineReconnector.
+        let dead_socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind blackhole socket");
+        let dead_addr = dead_socket.local_addr().expect("dead local addr");
+        upsert_discovered_machine(
+            &alice.machine_discovery_cache,
+            DiscoveredMachine {
+                machine_id: bob.machine_id(),
+                addresses: vec![dead_addr],
+                announced_at: 0,
+                last_seen: 1,
+                machine_public_key: Vec::new(),
+                nat_type: None,
+                can_receive_direct: None,
+                is_relay: None,
+                is_coordinator: None,
+                reachable_via: Vec::new(),
+                relay_candidates: Vec::new(),
+                machine_kem_public_key: None,
+                placement_digests: Vec::new(),
+                agent_ids: Vec::new(),
+                user_ids: Vec::new(),
+            },
+        )
+        .await;
+
         let now_secs = Agent::unix_timestamp_secs();
+        alice.identity_discovery_cache.write().await.insert(
+            bob.agent_id(),
+            test_discovered_agent(bob.agent_id(), bob.machine_id(), vec![bob_addr], now_secs),
+        );
+
         let cand = ReconnectCandidate {
-            agent_id: peer_agent,
-            machine_id: peer_machine,
-            addresses: Vec::new(),
+            agent_id: bob.agent_id(),
+            machine_id: bob.machine_id(),
+            addresses: vec![bob_addr],
             announced_at: now_secs,
             last_seen: now_secs,
             has_live_presence: false,
-            nat_type: Some("Symmetric".to_string()),
-            can_receive_direct: Some(false),
+            nat_type: Some("FullCone".to_string()),
+            can_receive_direct: Some(true),
             reachable_via: Vec::new(),
             is_contact: true,
             last_outbound_dm_ms: None,
-            last_disconnect_reason: None,
+            last_disconnect_reason: Some(network::DisconnectReason::Transport),
             is_connected: false,
             is_revoked: false,
             is_denied: false,
@@ -59258,66 +59448,271 @@ mod tests {
             connect::reconnector::DEFAULT_ESTIMATED_DIAL_BYTES,
         );
         let shutdown = tokio_util::sync::CancellationToken::new();
-        assert!(
-            dialer
-                .pre_dial(&cand, DialPath::Coordinated, &shutdown)
-                .await,
-            "the candidate is dialable when no bounded redial runs"
-        );
 
         schedule_reconnect(
             std::sync::Arc::clone(&alice_net),
             std::sync::Arc::clone(&alice.machine_discovery_cache),
             alice.shutdown_token.clone(),
-            peer_machine.0,
+            bob_id,
             std::sync::Arc::clone(&alice.active_reconnects),
-        );
-        assert!(
-            !dialer
-                .pre_dial(&cand, DialPath::Coordinated, &shutdown)
-                .await,
-            "the reconnector stays out while the bounded redial has dials left"
+            alice.dial_claims.clone(),
         );
 
-        // Five dials with waits of 1 + 2 + 4 + 8 + 16 s (each within 20%).
-        let deadline = tokio::time::Instant::now()
-            + std::time::Duration::from_secs(75) * test_time_multiplier();
-        loop {
-            let dials_done = alice
-                .active_reconnects
-                .lock()
-                .expect("lock")
-                .get(&peer_machine.0)
-                .map(|slot| slot.dials_done.load(std::sync::atomic::Ordering::Acquire));
-            match dials_done {
-                Some(true) => break,
-                Some(false) => {}
-                None => panic!("the bounded redial released its slot without a cooldown"),
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the bounded redial did not use its five dials in time"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
+        // Wait until the bounded task enters its Phase 1 dial (holding the claim).
+        let mut wire = [0u8; 64];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5) * test_time_multiplier(),
+            dead_socket.recv_from(&mut wire),
+        )
+        .await
+        .expect("bounded redial must start Phase 1 dial")
+        .expect("recv_from");
 
-        // The task still holds the slot, so a new transport close starts no
-        // second sequence during the cooldown.
-        let slot_held = alice
+        let slot_dials_done = alice
             .active_reconnects
             .lock()
             .expect("lock")
-            .get(&peer_machine.0)
-            .is_some_and(|slot| !slot.handle.is_finished());
-        assert!(slot_held, "the slot is held for the failure cooldown");
+            .get(&bob_id)
+            .map(|slot| std::sync::Arc::clone(&slot.dials_done))
+            .expect("bounded slot must exist during dial phase");
+        assert!(!slot_dials_done.load(std::sync::atomic::Ordering::Acquire));
+        assert!(alice.dial_claims.is_claimed(&bob_id));
         assert!(
-            dialer
-                .pre_dial(&cand, DialPath::Coordinated, &shutdown)
-                .await,
-            "the reconnector must dial the peer during the bounded redial's cooldown"
+            !dialer.pre_dial(&cand, DialPath::Direct, &shutdown).await,
+            "pre_dial must return false while bounded task holds the dial claim"
         );
 
+        assert_eq!(
+            dialer.dial(&cand, DialPath::Direct, &shutdown).await,
+            DialOutcome::Skipped,
+            "reconnector dial must return Skipped while bounded task holds the dial claim"
+        );
+        assert!(!alice_net.is_connected(&bob_peer).await);
+
+        let fast_cfg = connect::ReconnectorConfig {
+            scan_interval: std::time::Duration::from_millis(100),
+            base_backoff: std::time::Duration::from_millis(100),
+            max_backoff: std::time::Duration::from_secs(2),
+            wake_min_interval: std::time::Duration::from_millis(50),
+            ..connect::ReconnectorConfig::default()
+        };
+        alice.start_online_reconnector_with_config(fast_cfg);
+        alice.online_reconnector_wake.notify_one();
+
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(20) * test_time_multiplier();
+        while tokio::time::Instant::now() < deadline {
+            if alice_net.is_connected(&bob_peer).await
+                && alice.reconnect_diagnostics().snapshot().successes >= 1
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            alice_net.is_connected(&bob_peer).await,
+            "contact must reconnect through OnlineReconnector during the bounded dial phase"
+        );
+        assert!(alice.reconnect_diagnostics().snapshot().successes >= 1);
+        assert!(
+            !slot_dials_done.load(std::sync::atomic::Ordering::Acquire),
+            "reconnector must succeed before the bounded task exhausts its dials"
+        );
+
+        // Reverse mutual exclusion: while a claim is held, schedule_reconnect
+        // skips its dial attempt and keeps its backoff schedule, then dials
+        // on the next attempt once the claim is released.
+        let peer_c = [0x5c; 32];
+        for map in [
+            &RECONNECT_CACHE_WAITS,
+            &RECONNECT_PHASE1_DIALS,
+            &RECONNECT_PHASE2_DIALS,
+        ] {
+            map.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&peer_c);
+        }
+        let dead_c_socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind peer_c blackhole socket");
+        let dead_c_addr = dead_c_socket.local_addr().expect("dead_c local addr");
+        upsert_discovered_machine(
+            &alice.machine_discovery_cache,
+            DiscoveredMachine {
+                machine_id: identity::MachineId(peer_c),
+                addresses: vec![dead_c_addr],
+                announced_at: 0,
+                last_seen: 1,
+                machine_public_key: Vec::new(),
+                nat_type: None,
+                can_receive_direct: None,
+                is_relay: None,
+                is_coordinator: None,
+                reachable_via: Vec::new(),
+                relay_candidates: Vec::new(),
+                machine_kem_public_key: None,
+                placement_digests: Vec::new(),
+                agent_ids: Vec::new(),
+                user_ids: Vec::new(),
+            },
+        )
+        .await;
+
+        let held_c = alice
+            .dial_claims
+            .try_claim(peer_c)
+            .expect("peer_c claim free");
+        schedule_reconnect(
+            std::sync::Arc::clone(&alice_net),
+            std::sync::Arc::clone(&alice.machine_discovery_cache),
+            alice.shutdown_token.clone(),
+            peer_c,
+            std::sync::Arc::clone(&alice.active_reconnects),
+            alice.dial_claims.clone(),
+        );
+
+        let wait_deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(10) * test_time_multiplier();
+        loop {
+            let waits = RECONNECT_CACHE_WAITS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&peer_c)
+                .copied()
+                .unwrap_or(0);
+            if waits >= 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < wait_deadline,
+                "bounded task did not reach first attempt"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+        let p1 = RECONNECT_PHASE1_DIALS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&peer_c)
+            .copied()
+            .unwrap_or(0);
+        let p2 = RECONNECT_PHASE2_DIALS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&peer_c)
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(
+            p1, 0,
+            "bounded task must skip Phase 1 dial while claim held"
+        );
+        assert_eq!(
+            p2, 0,
+            "bounded task must skip Phase 2 dial while claim held"
+        );
+        let c_slot_active = alice
+            .active_reconnects
+            .lock()
+            .expect("lock")
+            .get(&peer_c)
+            .is_some_and(|slot| {
+                !slot.handle.is_finished()
+                    && !slot.dials_done.load(std::sync::atomic::Ordering::Acquire)
+            });
+        assert!(
+            c_slot_active,
+            "bounded task must keep its backoff schedule after skipping a claimed attempt"
+        );
+
+        drop(held_c);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15) * test_time_multiplier(),
+            dead_c_socket.recv_from(&mut wire),
+        )
+        .await
+        .expect("bounded task must dial on subsequent attempt once claim is free")
+        .expect("recv_from");
+
         let _ = alice.shutdown().await;
+        let _ = bob.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn online_reconnector_claim_collision_does_not_inflate_attempts() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let alice = build_isolated_loopback_agent(dir.path(), "alice").await;
+        let bob = build_isolated_loopback_agent(dir.path(), "bob").await;
+
+        let alice_net = alice.network().expect("alice net").clone();
+        let bob_addr = normalize_loopback_addr(
+            bob.network()
+                .expect("bob net")
+                .bound_addr()
+                .await
+                .expect("bob bound"),
+        );
+        let bob_peer = ant_quic::PeerId(bob.machine_id().0);
+        let bob_id = bob.machine_id().0;
+
+        alice
+            .contact_store
+            .write()
+            .await
+            .add(test_contact(bob.agent_id(), contacts::TrustLevel::Known));
+        alice_net.record_disconnect_reason(bob_id, network::DisconnectReason::Transport);
+
+        let now_secs = Agent::unix_timestamp_secs();
+        alice.identity_discovery_cache.write().await.insert(
+            bob.agent_id(),
+            test_discovered_agent(bob.agent_id(), bob.machine_id(), vec![bob_addr], now_secs),
+        );
+
+        let config = connect::ReconnectorConfig {
+            base_backoff: std::time::Duration::ZERO,
+            ..connect::ReconnectorConfig::default()
+        };
+        let diagnostics = std::sync::Arc::new(connect::ReconnectDiagnostics::new());
+        let mut reconnector = connect::OnlineReconnector::new(
+            config,
+            std::sync::Arc::new(connect::reconnector::SystemReconnectClock::new()),
+            std::sync::Arc::new(alice.build_reconnect_peer_source(
+                std::sync::Arc::clone(&alice_net),
+                config.recent_dm_window,
+            )),
+            std::sync::Arc::new(alice.build_reconnect_dialer(
+                std::sync::Arc::clone(&alice_net),
+                config.estimated_dial_bytes,
+            )),
+            std::sync::Arc::clone(&diagnostics),
+        );
+        let shutdown = tokio_util::sync::CancellationToken::new();
+
+        let held_claim = alice.dial_claims.try_claim(bob_id).expect("claim free");
+        for _ in 0..2 {
+            assert_eq!(reconnector.step(&shutdown).await, 1);
+            reconnector.wait_for_completions().await;
+        }
+        let snap_while_claimed = diagnostics.snapshot();
+        assert_eq!(snap_while_claimed.attempts, 0);
+        assert_eq!(snap_while_claimed.successes, 0);
+        assert_eq!(snap_while_claimed.failures, 0);
+        assert_eq!(snap_while_claimed.path_used.attempted.direct, 0);
+        assert_eq!(snap_while_claimed.path_used.attempted.coordinated, 0);
+        assert!(!alice_net.is_connected(&bob_peer).await);
+
+        drop(held_claim);
+        assert_eq!(reconnector.step(&shutdown).await, 1);
+        reconnector.wait_for_completions().await;
+
+        let snap_after_release = diagnostics.snapshot();
+        assert_eq!(snap_after_release.attempts, 1);
+        assert_eq!(snap_after_release.successes, 1);
+        assert_eq!(snap_after_release.failures, 0);
+        assert!(alice_net.is_connected(&bob_peer).await);
+
+        let _ = alice.shutdown().await;
+        let _ = bob.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -14794,6 +14794,7 @@ mod tests {
                                 listen_token.clone(),
                                 peer_id,
                                 Arc::clone(&listener_tracker),
+                                crate::DialClaims::default(),
                             );
                         }
                         Ok(_) => {}
@@ -14984,6 +14985,7 @@ mod tests {
             token.clone(),
             peer,
             tracker,
+            crate::DialClaims::default(),
         );
         if claim_during_wait {
             let mut reached_cache = false;
