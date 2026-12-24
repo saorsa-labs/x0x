@@ -856,6 +856,7 @@ curl -H "Authorization: Bearer $TOKEN" "http://$API/contacts"
 - **[SKILL.md](./SKILL.md)** — core agent skill (install, first DM, group join, KV store write) plus topic pages in `docs/skill/`.
 - **[docs/quickstart-two-agents.md](./docs/quickstart-two-agents.md)** — 10-minute two-daemon REST + SSE walkthrough (tested in CI on every PR).
 - **[docs/api-reference.md](./docs/api-reference.md)** — complete REST, WebSocket, and SSE API reference (auth classes, schemas, event tables).
+- **[docs/mcp.md](./docs/mcp.md)** — `x0x mcp` server: client configuration, tools, push events, and security.
 - **[docs/local-apps.md](./docs/local-apps.md)** — integrating non-Rust apps with `x0xd`.
 - **[docs/exec.md](./docs/exec.md)** — opt-in remote exec and ACL configuration.
 - **[docs/upgrade-system.md](./docs/upgrade-system.md)** — self-update architecture, supervision, and recovery.
