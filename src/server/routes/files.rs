@@ -1199,6 +1199,7 @@ pub(in crate::server) async fn file_request_accept_handler(
     if !is_safe_file_transfer_id(&req.transfer_id)
         || req.size > x0x::files::MAX_TRANSFER_SIZE
         || !is_safe_offer_filename(&req.filename)
+        || !is_supported_offer_chunk_size(req.chunk_size)
     {
         return bad_request("invalid file request").into_response();
     }
@@ -1519,6 +1520,12 @@ fn is_safe_offer_filename(filename: &str) -> bool {
         && filename != ".."
 }
 
+/// Senders always use `DEFAULT_CHUNK_SIZE`, which is sized so that an encoded
+/// chunk fits in one DM envelope.
+fn is_supported_offer_chunk_size(chunk_size: usize) -> bool {
+    (1..=x0x::files::DEFAULT_CHUNK_SIZE).contains(&chunk_size)
+}
+
 /// Handle an incoming file offer — queue stranger offers or create a receiving TransferState.
 async fn handle_file_offer(
     state: &Arc<AppState>,
@@ -1563,14 +1570,24 @@ async fn handle_file_offer(
         return;
     }
 
+    if !is_safe_offer_filename(&offer.filename) {
+        tracing::warn!(
+            "Rejected file offer from {sender_hex}: invalid filename {:?}",
+            offer.filename
+        );
+        return;
+    }
+
+    if !is_supported_offer_chunk_size(offer.chunk_size) {
+        tracing::warn!(
+            "Rejected file offer from {sender_hex}: chunk size {} is not in 1..={}",
+            offer.chunk_size,
+            x0x::files::DEFAULT_CHUNK_SIZE
+        );
+        return;
+    }
+
     if is_stranger_offer {
-        if !is_safe_offer_filename(&offer.filename) {
-            tracing::warn!(
-                "Rejected stranger file offer from {sender_hex}: invalid filename {}",
-                offer.filename
-            );
-            return;
-        }
         let transfer_id = offer.transfer_id.to_ascii_lowercase();
         {
             let transfers = state.file_transfers.read().await;
@@ -5289,6 +5306,92 @@ mod tests {
             assert_eq!(entry.filename, "existing-upper.bin");
             assert_eq!(entry.total_size, 77);
             assert_eq!(entry.sha256, "22");
+        }
+    }
+
+    #[tokio::test]
+    async fn file_offer_validates_filename_and_chunk_size_for_every_sender() {
+        let _hook_tests = FILE_ROUTE_HOOK_TEST_LOCK.lock().await;
+        let (state, _dir) = route_state().await;
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _hook = install_file_route_hook(FileRouteTestHook {
+            stub_egress: true,
+            sent_messages: Some(Arc::clone(&sent)),
+            ..FileRouteTestHook::default()
+        });
+        let mut sse_rx = state.broadcast_tx.subscribe();
+        let peer = x0x::identity::AgentId([0x43; 32]);
+        let max_chunk = x0x::files::DEFAULT_CHUNK_SIZE;
+        let max_name = "a".repeat(255);
+        let long_name = "a".repeat(256);
+
+        let rejected = [
+            ("", max_chunk),
+            ("  ", max_chunk),
+            (".", max_chunk),
+            ("..", max_chunk),
+            ("../../etc/passwd", max_chunk),
+            ("dir/file.txt", max_chunk),
+            ("dir\\file.txt", max_chunk),
+            ("nul\0.txt", max_chunk),
+            ("line\nbreak.txt", max_chunk),
+            (long_name.as_str(), max_chunk),
+            ("ok.bin", 0),
+            ("ok.bin", max_chunk + 1),
+            ("ok.bin", usize::MAX),
+        ];
+        let accepted = [
+            ("ok.bin", 1),
+            ("ok.bin", max_chunk),
+            (max_name.as_str(), max_chunk),
+        ];
+
+        for (decision, is_stranger, event_type) in [
+            (x0x::trust::TrustDecision::Accept, false, "file:offer"),
+            (x0x::trust::TrustDecision::Unknown, true, "file:request"),
+        ] {
+            let cases = rejected
+                .iter()
+                .map(|case| (case, false))
+                .chain(accepted.iter().map(|case| (case, true)));
+            for (&(filename, chunk_size), expect_accepted) in cases {
+                let label = format!("{filename:?} chunk_size={chunk_size} {event_type}");
+                let transfer_id = uuid::Uuid::new_v4().to_string();
+                handle_file_message(
+                    &state,
+                    &peer,
+                    None,
+                    x0x::files::FileMessage::Offer(x0x::files::FileOffer {
+                        transfer_id: transfer_id.clone(),
+                        filename: filename.to_string(),
+                        size: 16,
+                        sha256: "aa".to_string(),
+                        chunk_size,
+                        total_chunks: x0x::files::total_chunks_for_size(16, chunk_size),
+                    }),
+                    Some(decision),
+                    is_stranger,
+                )
+                .await;
+
+                let transfer_stored = state.file_transfers.read().await.contains_key(&transfer_id);
+                let request_queued = state
+                    .file_requests
+                    .list(std::time::Instant::now())
+                    .iter()
+                    .any(|req| req.transfer_id == transfer_id);
+                assert_eq!(transfer_stored, expect_accepted && !is_stranger, "{label}");
+                assert_eq!(request_queued, expect_accepted && is_stranger, "{label}");
+                if expect_accepted {
+                    let event = sse_rx.try_recv().expect("offer SSE event");
+                    assert_eq!(event.event_type, event_type, "{label}");
+                    wait_for_offer_ack(&sent, &transfer_id).await;
+                    sent.lock().unwrap().clear();
+                } else {
+                    assert!(sse_rx.try_recv().is_err(), "{label}");
+                    assert!(sent.lock().unwrap().is_empty(), "{label}");
+                }
+            }
         }
     }
 
