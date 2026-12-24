@@ -16,6 +16,7 @@
 //! x0x --name alice health              # target named instance
 //! ```
 
+use anyhow::Context as _;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -4018,11 +4019,16 @@ async fn run(
                 // --from-seed-stdin also goes online when the daemon runs:
                 // the seed is read once here and reused for the local
                 // fallback write if the daemon is older (404/405).
+                // `--dump-request` never creates, reads or rotates a key.
+                if dump_request && (*phrase || *recover || *rotate_owner || *from_seed_stdin) {
+                    anyhow::bail!(
+                        "--dump-request prints POST /agent/user-id; --phrase, --recover, --rotate-owner and --from-seed-stdin have no request to print"
+                    );
+                }
                 let mut tty_secret = commands::recovery_io::TtySecretPrompter;
                 let stdin_seed: Option<zeroize::Zeroizing<String>> = if *from_seed_stdin
                     && path.is_none()
                     && !*rotate_owner
-                    && !dump_request
                     && commands::user_id::daemon_running(name)
                 {
                     Some(commands::user_id::read_seed_hex_once(&mut tty_secret)?)
@@ -4038,102 +4044,101 @@ async fn run(
                 // path would send, without needing a running daemon; the
                 // optional local output PATH is not a request field, so the
                 // parity harness's dummy positional does not suppress it.
-                let dump_online =
-                    dump_request && !*phrase && !*recover && !*rotate_owner && !*from_seed_stdin;
-                if dump_online || (online_eligible && commands::user_id::daemon_running(name)) {
-                    let online = if dump_online {
-                        DaemonClient::new_dump(api, format)
+                if dump_request || (online_eligible && commands::user_id::daemon_running(name)) {
+                    // Neither failure may fall through to the local write.
+                    let online = if dump_request {
+                        DaemonClient::new_dump(api, format).context("--dump-request failed")?
                     } else {
-                        DaemonClient::new(name, api, format)
+                        DaemonClient::new(name, api, format).context(
+                            "the daemon is running but no API client could be built for POST /agent/user-id; not writing the key locally while the daemon runs",
+                        )?
                     };
-                    if online.is_err() && !dump_online {
-                        anyhow::bail!(
-                            "the daemon is running but no API client could be built for POST /agent/user-id; not writing the key locally while the daemon runs"
-                        );
+                    let mut req = serde_json::Map::new();
+                    if let Some(seed) = from_seed.as_deref() {
+                        req.insert("from_seed".to_string(), serde_json::json!(seed));
+                    } else if let Some(seed) = stdin_seed.as_deref() {
+                        req.insert("from_seed".to_string(), serde_json::json!(seed.trim()));
                     }
-                    if let Ok(online) = online {
-                        let mut req = serde_json::Map::new();
-                        if let Some(seed) = from_seed.as_deref() {
-                            req.insert("from_seed".to_string(), serde_json::json!(seed));
-                        } else if let Some(seed) = stdin_seed.as_deref() {
-                            req.insert("from_seed".to_string(), serde_json::json!(seed.trim()));
-                        }
-                        let outcome = online
-                            .post_with_status("/agent/user-id", &serde_json::Value::Object(req))
-                            .await;
-                        // The dump client already printed the wire request;
-                        // nothing was sent, so print no create result.
-                        // Dump mode never creates anything: stop here even
-                        // if the dump failed.
-                        if dump_online {
-                            outcome.map_err(|e| anyhow::anyhow!("--dump-request failed: {e}"))?;
-                            return Ok(());
-                        }
-                        match outcome {
-                            Ok((status, resp)) if (200..300).contains(&status) => {
-                                let key_path = match name {
-                                    Some(instance) => {
-                                        commands::user_id::instance_user_key_path(instance)?
+                    let outcome = online
+                        .post_with_status("/agent/user-id", &serde_json::Value::Object(req))
+                        .await;
+                    // The dump client already printed the wire request;
+                    // nothing was sent, so print no create result.
+                    // Dump mode never creates anything: stop here even
+                    // if the dump failed.
+                    if dump_request {
+                        outcome.context("--dump-request failed")?;
+                        return Ok(());
+                    }
+                    match outcome {
+                        Ok((status, resp)) if (200..300).contains(&status) => {
+                            let key_path = match name {
+                                Some(instance) => {
+                                    commands::user_id::instance_user_key_path(instance)?
+                                }
+                                None => commands::user_id::default_user_key_path()?,
+                            };
+                            let restart_required =
+                                resp["requires_restart"].as_bool().unwrap_or(false);
+                            match format {
+                                OutputFormat::Json => {
+                                    let mut obj = resp.clone();
+                                    if !obj.is_object() {
+                                        obj = serde_json::json!({ "ok": true, "response": obj });
                                     }
-                                    None => commands::user_id::default_user_key_path()?,
-                                };
-                                match format {
-                                    OutputFormat::Json => {
-                                        let mut obj = resp.clone();
-                                        if !obj.is_object() {
-                                            obj =
-                                                serde_json::json!({ "ok": true, "response": obj });
-                                        }
-                                        obj["path"] = serde_json::json!(key_path.to_string_lossy());
-                                        obj["restart_required"] = serde_json::json!(false);
-                                        x0x::cli::print_value(format, &obj);
-                                    }
-                                    OutputFormat::Text => {
-                                        let uid = resp["user_id"].as_str().unwrap_or("");
-                                        if resp["created"].as_bool() == Some(false) {
-                                            println!(
-                                                "User id already exists: {uid} (returned unchanged)."
-                                            );
-                                        } else {
-                                            println!(
-                                                "Created user identity keypair at {}",
-                                                key_path.display()
-                                            );
-                                        }
+                                    obj["path"] = serde_json::json!(key_path.to_string_lossy());
+                                    obj["restart_required"] = serde_json::json!(restart_required);
+                                    x0x::cli::print_value(format, &obj);
+                                }
+                                OutputFormat::Text => {
+                                    let uid = resp["user_id"].as_str().unwrap_or("");
+                                    if resp["created"].as_bool() == Some(false) {
                                         println!(
+                                            "User id already exists: {uid} (returned unchanged)."
+                                        );
+                                    } else {
+                                        println!(
+                                            "Created user identity keypair at {}",
+                                            key_path.display()
+                                        );
+                                    }
+                                    println!(
                                             "Back up {} now. It is your owner key, and x0x cannot recover it if it is lost.",
                                             key_path.display()
                                         );
-                                        println!(
-                                            "x0xd loaded the user key live; no restart is needed."
-                                        );
-                                    }
-                                }
-                                return Ok(());
-                            }
-                            // Older daemon without the endpoint: local write.
-                            Ok((404 | 405, _)) => {}
-                            Ok((status, resp)) => {
-                                let err = resp["error"].as_str().unwrap_or("unknown error");
-                                let detail = resp["detail"].as_str().unwrap_or("");
-                                if detail.is_empty() {
-                                    anyhow::bail!(
-                                        "daemon refused POST /agent/user-id (HTTP {status}): {err}"
+                                    println!(
+                                        "{}",
+                                        commands::user_id::live_create_notice(
+                                            name,
+                                            restart_required
+                                        )
                                     );
                                 }
+                            }
+                            return Ok(());
+                        }
+                        // Older daemon without the endpoint: local write.
+                        Ok((404 | 405, _)) => {}
+                        Ok((status, resp)) => {
+                            let err = resp["error"].as_str().unwrap_or("unknown error");
+                            let detail = resp["detail"].as_str().unwrap_or("");
+                            if detail.is_empty() {
                                 anyhow::bail!(
+                                    "daemon refused POST /agent/user-id (HTTP {status}): {err}"
+                                );
+                            }
+                            anyhow::bail!(
                                     "daemon refused POST /agent/user-id (HTTP {status}): {err}: {detail}"
                                 );
-                            }
-                            // The daemon was reachable but the request failed
-                            // in transport: it may be the new version and may
-                            // even have created the owner already, so do not
-                            // write locally behind its back.
-                            Err(e) => {
-                                anyhow::bail!(
+                        }
+                        // The daemon was reachable but the request failed
+                        // in transport: it may be the new version and may
+                        // even have created the owner already, so do not
+                        // write locally behind its back.
+                        Err(e) => {
+                            anyhow::bail!(
                                     "the daemon is running but POST /agent/user-id failed: {e}; not writing the key locally while the daemon runs (stop the daemon to create the user id offline)"
                                 );
-                            }
                         }
                     }
                 }
@@ -6677,7 +6682,6 @@ impl UninstallHost for RealUninstallHost {
     }
 
     async fn remove_autostart(&self, instance: Option<&str>) -> anyhow::Result<()> {
-        use anyhow::Context as _;
         // Spawn the CLI binary because `autostart --remove` execs `x0xd` on Unix.
         let mut cmd = tokio::process::Command::new(&self.x0x_path);
         if let Some(name) = instance {

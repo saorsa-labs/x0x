@@ -101,6 +101,23 @@ pub fn post_create_notice(
     )
 }
 
+/// What to do after a running x0xd created or returned the owner through
+/// `POST /agent/user-id`. The key is live, but owner sync starts only at
+/// start-up, so owner commands stay `409` until a restart.
+pub fn live_create_notice(instance: Option<&str>, restart_required: bool) -> String {
+    if !restart_required {
+        return "x0xd loaded the user key live; no restart is needed.".to_string();
+    }
+    let sel = instance
+        .map(|name| format!(" --name {name}"))
+        .unwrap_or_default();
+    format!(
+        "x0xd loaded the user key live, but owner sync, device enrolment and \
+         `x0x{sel} owner machines` start only after a restart: `x0x{sel} stop`, \
+         then `x0x{sel} start`."
+    )
+}
+
 /// Format a 64-hex `UserId` as its four-word identity + short hex id (`word-word-word-word (12chars…)`).
 pub fn format_owner_label(user_id_hex: &str) -> String {
     match four_word_networking::IdentityEncoder::new()
@@ -1619,6 +1636,19 @@ mod tests {
     }
 
     /// A named instance gets `--name` in the commands it is told
+    #[test]
+    fn live_create_notice_names_the_restart_only_when_required() {
+        let notice = live_create_notice(Some("alice"), true);
+        assert!(
+            notice.contains("`x0x --name alice stop`, then `x0x --name alice start`"),
+            "{notice}"
+        );
+        assert!(notice.contains("owner sync"), "{notice}");
+        let live = live_create_notice(None, false);
+        assert!(live.contains("no restart is needed"), "{live}");
+        assert!(!live.contains("x0x stop"), "{live}");
+    }
+
     /// to run, so the restart hits the right daemon.
     #[test]
     fn post_create_notice_echoes_instance_selector() {

@@ -1645,7 +1645,7 @@ pub(in crate::server) async fn agent_verify(
 
 /// POST /agent/user-id request body (#2416). Every field is optional;
 /// an empty body or no body means "create a fresh owner key".
-#[derive(Debug, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::server) struct CreateUserIdRequest {
     /// 64-hex FIPS 204 seed to import.
@@ -1692,7 +1692,9 @@ fn peer_is_local(ip: std::net::IpAddr) -> bool {
 static USER_ID_CREATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// POST /agent/user-id — create (or import from seed) the owner user id and
-/// load the user key live, without a daemon restart (#2416).
+/// load the user key live (#2416). Owner sync is built only at start-up, so
+/// `requires_restart` is true while this process runs without it: until then
+/// `/sync/devices` and `/owner/machines` answer `409`.
 ///
 /// Localhost only, durable API token only. Idempotent: an existing owner is
 /// returned (200), never overwritten; rotation is never available here.
@@ -1700,7 +1702,6 @@ pub(in crate::server) async fn create_agent_user_id(
     State(state): State<Arc<AppState>>,
     connect_info: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     actor: Option<axum::extract::Extension<crate::server::rider_auth::ActorContext>>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> axum::response::Response {
     // Loopback first, from the accepted peer address only; a missing
@@ -1762,7 +1763,6 @@ pub(in crate::server) async fn create_agent_user_id(
             }
         }
     };
-    let _ = &headers;
     if req.rotate_owner.is_some() {
         return user_id_error(
             StatusCode::BAD_REQUEST,
@@ -2013,7 +2013,7 @@ pub(in crate::server) async fn create_agent_user_id(
             "created": ensured.created,
             "agent_certificate_issued": agent_certificate_issued,
             "publish_in_announces": published,
-            "requires_restart": false,
+            "requires_restart": state.owner_sync.is_none(),
         })),
     )
         .into_response()
@@ -4028,7 +4028,7 @@ mod issue2416_tests {
         assert_eq!(r.json["created"], true);
         assert_eq!(r.json["agent_certificate_issued"], true);
         assert_eq!(r.json["publish_in_announces"], false);
-        assert_eq!(r.json["requires_restart"], false);
+        assert_eq!(r.json["requires_restart"], true);
         let uid = r.json["user_id"].as_str().expect("user_id").to_string();
         assert_eq!(uid.len(), 64);
         assert!(dir.path().join("user.key").exists());
@@ -4049,6 +4049,84 @@ mod issue2416_tests {
         assert_eq!(r2.status, StatusCode::OK, "{}", r2.json);
         assert_eq!(r2.json["created"], false);
         assert_eq!(r2.json["user_id"], uid);
+    }
+
+    /// Owner sync is built only at start-up, so the owner routes stay closed
+    /// after a live create and the reply must ask for the restart.
+    #[tokio::test]
+    async fn issue2416_owner_routes_need_the_restart_that_a_live_create_reports() {
+        async fn call(state: &Arc<AppState>, method: &str, uri: &str) -> StatusCode {
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("authorization", format!("Bearer {DURABLE}"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(if method == "POST" {
+                    "{}"
+                } else {
+                    ""
+                }))
+                .expect("request");
+            router(Arc::clone(state))
+                .oneshot(req)
+                .await
+                .expect("router answers")
+                .status()
+        }
+        const OWNER_ROUTES: [(&str, &str); 3] = [
+            ("GET", "/sync/devices"),
+            ("POST", "/sync/devices/enroll"),
+            ("GET", "/owner/machines"),
+        ];
+
+        let (state, first) = fresh_state().await;
+        for body in ["{}", ""] {
+            let r = post(&router(Arc::clone(&state)), Some(DURABLE), LOCAL, body).await;
+            assert!(r.status.is_success(), "{}", r.json);
+            assert_eq!(r.json["requires_restart"], true, "{}", r.json);
+            for (method, uri) in OWNER_ROUTES {
+                assert_eq!(
+                    call(&state, method, uri).await,
+                    StatusCode::CONFLICT,
+                    "{uri}"
+                );
+            }
+        }
+
+        // A daemon that starts with the key that the live create wrote.
+        let dir = tempfile::tempdir().expect("tempdir");
+        for name in ["user.key", "owner.json"] {
+            std::fs::copy(first.path().join(name), dir.path().join(name)).expect("copy");
+        }
+        let agent = Arc::new(
+            crate::Agent::builder()
+                .with_machine_key(dir.path().join("machine.key"))
+                .with_agent_key(crate::identity::AgentKeypair::generate().expect("agent key"))
+                .with_agent_cert_path(dir.path().join("agent.cert"))
+                .with_user_key_path(dir.path().join("user.key"))
+                .with_identity_dir(dir.path())
+                .with_contact_store_path(dir.path().join("contacts.json"))
+                .with_peer_cache_disabled()
+                .build()
+                .await
+                .expect("offline agent"),
+        );
+        let started = crate::server::routes::named_groups::tests::secure_endpoint_test_state_at(
+            dir.path(),
+            agent,
+        )
+        .await
+        .expect("state");
+        assert!(
+            started.owner_sync.is_some(),
+            "owner sync runs from start-up"
+        );
+        for (method, uri) in OWNER_ROUTES {
+            assert_eq!(call(&started, method, uri).await, StatusCode::OK, "{uri}");
+        }
+        let r = post(&router(Arc::clone(&started)), Some(DURABLE), LOCAL, "{}").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+        assert_eq!(r.json["requires_restart"], false, "{}", r.json);
     }
 
     #[tokio::test]

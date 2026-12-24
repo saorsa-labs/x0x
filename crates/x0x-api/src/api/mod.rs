@@ -378,7 +378,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         method: Method::Post,
         path: "/agent/user-id",
         cli_name: "user-id create",
-        description: "Localhost-only, durable-token-only: create or import (from_seed) the owner user id and load the user key live without a restart; idempotent, returns an existing owner unchanged (#2416)",
+        description: "Localhost-only, durable-token-only: create or import (from_seed) the owner user id and load the user key live; requires_restart says whether owner sync needs a restart; idempotent, returns an existing owner unchanged (#2416)",
         category: "identity",
         request: RequestSpec::Fields(&[
             RequestField {

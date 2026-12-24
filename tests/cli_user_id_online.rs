@@ -98,11 +98,6 @@ fn issue2416_cli_online_create_uses_endpoint_and_reports_no_restart() {
         std::sync::Arc::clone(&hits),
     );
     install_port_file(home.path(), addr);
-    eprintln!(
-        "before: {:?}",
-        std::fs::read_dir(home.path().join(".x0x"))
-            .map(|d| d.map(|e| e.unwrap().path()).collect::<Vec<_>>())
-    );
     let out = run_x0x(home.path(), &["--json", "user-id", "create"]);
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(
@@ -206,6 +201,47 @@ fn issue2416_cli_dump_request_prints_request_and_writes_nothing() {
         !home.path().join(".x0x/user.key").exists(),
         "--dump-request must not create a key"
     );
+}
+
+#[test]
+fn issue2416_cli_dump_request_refuses_key_flags_and_writes_nothing() {
+    for flag in [
+        "--rotate-owner",
+        "--phrase",
+        "--recover",
+        "--from-seed-stdin",
+    ] {
+        let home = tempfile::tempdir().expect("home");
+        let out = run_x0x(home.path(), &["--dump-request", "user-id", "create", flag]);
+        assert!(!out.status.success(), "{flag}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("no request to print"),
+            "{flag}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!home.path().join(".x0x/user.key").exists(), "{flag}");
+    }
+}
+
+#[test]
+fn issue2416_cli_online_create_passes_on_a_required_restart() {
+    let home = tempfile::tempdir().expect("home");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().unwrap();
+    let _h = serve_mock(
+        listener,
+        "201 Created",
+        "{\"ok\":true,\"user_id\":\"ab\",\"created\":true,\"requires_restart\":true}",
+        std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    );
+    install_port_file(home.path(), addr);
+    let json = run_x0x(home.path(), &["--json", "user-id", "create"]);
+    let json = String::from_utf8_lossy(&json.stdout).to_string();
+    assert!(json.contains("\"restart_required\": true"), "{json}");
+    let text = run_x0x(home.path(), &["user-id", "create"]);
+    let text = String::from_utf8_lossy(&text.stdout).to_string();
+    assert!(text.contains("`x0x stop`, then `x0x start`"), "{text}");
+    assert!(!text.contains("no restart is needed"), "{text}");
 }
 
 /// Mock that records the body of each POST /agent/user-id.
