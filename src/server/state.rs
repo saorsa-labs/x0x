@@ -479,7 +479,8 @@ pub struct DaemonConfig {
     /// Forward (tailnet) configuration (TOML: `[forward]`).
     /// Default: `require_attestation = true` — inbound ForwardV1 streams are
     /// denied. Set `require_attestation = false` for mixed-version deployments
-    /// (#204 must-fix 1).
+    /// (#204 must-fix 1). `idle_timeout_secs` and `max_lifetime_secs` bound
+    /// each tunnel; both default to `0` (off).
     #[serde(default)]
     pub(super) forward: x0x::forward::ForwardConfig,
 
@@ -2735,6 +2736,23 @@ mod tests {
         let daemon: DaemonConfig =
             toml::from_str("[groups]\nmandate_grace_days = 5\n").expect("section parses");
         assert_eq!(daemon.groups.mandate_grace_days, 5);
+    }
+
+    #[test]
+    fn forward_tunnel_limits_default_off_and_parse_from_daemon_toml() {
+        let limits = |text: &str| {
+            let config: DaemonConfig = toml::from_str(text).expect("daemon config parses");
+            (
+                config.forward.idle_timeout_secs,
+                config.forward.max_lifetime_secs,
+            )
+        };
+        assert_eq!(limits(""), (0, 0));
+        assert_eq!(limits("[forward]\nrequire_attestation = true\n"), (0, 0));
+        assert_eq!(
+            limits("[forward]\nidle_timeout_secs = 900\nmax_lifetime_secs = 86400\n"),
+            (900, 86_400)
+        );
     }
 
     use super::*;

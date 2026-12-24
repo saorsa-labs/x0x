@@ -162,6 +162,16 @@ require_attestation = false
 
 > **Note:** v0.29 peers cannot open inbound forwards to v0.30 defaults; flip the flag or upgrade.
 
+### `[forward]` tunnel time limits (default: off)
+
+`idle_timeout_secs` and `max_lifetime_secs` reset a tunnel that is idle for too long or has been open for too long. Both are off by default. See the tunnel limits in [the API reference](api-reference.md).
+
+```toml
+[forward]
+idle_timeout_secs = 900
+max_lifetime_secs = 86400
+```
+
 ### Limitations: announced agents only (ForwardV1 path)
 
 The ForwardV1 path (pre-#204) resolves the opener from the identity **discovery cache**. Under `require_attestation = true` (the default), V1 streams are denied outright. When `require_attestation = false`, the V1 path applies the multi-agent fail-closed (#192): every announced agent on the machine must be authorized. The residual window (an unannounced hostile agent) is only closed by ForwardV2 attestation.

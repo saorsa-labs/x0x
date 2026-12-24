@@ -94,13 +94,18 @@ const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// peer before resetting the stream (DoS bound — FIX 2).
 const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Maximum time to write the connect response to a peer. The peer controls
+/// the stream's flow credit, so the write can otherwise block forever.
+const RESPONSE_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Global cap on concurrently-active INBOUND forward streams (FIX 3). A peer
 /// cannot exhaust task/memory beyond this; the (N+1)th is reset + counted.
 const MAX_INBOUND_STREAMS: usize = 256;
 /// Global cap on concurrently-active OUTBOUND driven connections (FIX 3).
 const MAX_OUTBOUND_STREAMS: usize = 256;
-/// Per-peer cap on concurrently-active forward streams, inbound + outbound
-/// combined (FIX 3). Matches the issue #132 plan's "32 streams/peer" default.
+/// Per-peer cap on concurrently-active forward streams, counted separately
+/// for each direction (FIX 3). Matches the issue #132 plan's "32
+/// streams/peer" default. Also caps a peer's concurrent inbound handshakes.
 const MAX_STREAMS_PER_PEER: u32 = 32;
 
 /// Forward header — the first framed message on a `ForwardV1` stream.
@@ -1257,6 +1262,13 @@ pub(crate) struct InboundCtx {
     /// Wake the open-stream reauth loop after early registration so a
     /// revocation that landed in the admit→register gap is applied promptly.
     pub reauth: Arc<tokio::sync::Notify>,
+    /// Inbound admission caps, taken only once the gate has allowed the
+    /// stream.
+    permits: Arc<tokio::sync::Semaphore>,
+    per_peer: PeerCounts,
+    /// Per-peer key for `per_peer`.
+    slot_key: AgentId,
+    limits: teardown::BridgeLimits,
 }
 
 /// Drive the inbound half of a forward: read the header, run the connect
@@ -1266,7 +1278,10 @@ pub(crate) struct InboundCtx {
 /// identity gate). Records allow/deny into `connect_diag` and connect
 /// failures into `fwd_diag`. On any failure the stream is closed (the halves
 /// are dropped) — zero bytes reach the target on a denial.
-pub(crate) async fn handle_inbound(mut stream: PeerStream, ctx: &InboundCtx) {
+///
+/// `handshake` bounds how many of the peer's streams can sit before the
+/// gate; it is swapped for an [`Admission`] once the gate allows.
+async fn handle_inbound(mut stream: PeerStream, handshake: PeerSlot, ctx: &InboundCtx) {
     let agents: Vec<AgentId> = stream.peer_agents().to_vec();
     let machine_id = stream.peer();
     let peer = machine_id;
@@ -1483,6 +1498,17 @@ pub(crate) async fn handle_inbound(mut stream: PeerStream, ctx: &InboundCtx) {
         return;
     }
 
+    let Some(_admission) = admit_to(&ctx.permits, &ctx.per_peer, ctx.slot_key) else {
+        ctx.fwd_diag.record_over_cap();
+        tracing::info!(
+            target: "x0x::forward",
+            agent = %hex::encode(ctx.slot_key.as_bytes()),
+            "inbound forward refused: concurrency cap reached — resetting"
+        );
+        return;
+    };
+    drop(handshake);
+
     // ADR-0074 §4: register before the connect/response window so a
     // revocation in that gap is visible to the reauth loop (≤5 s), not only
     // after the 30 s sweep. Kick a pass now; abort if already cancelled.
@@ -1536,9 +1562,14 @@ pub(crate) async fn handle_inbound(mut stream: PeerStream, ctx: &InboundCtx) {
     // Signal connected, then bridge. The connect-allow counter records that
     // the gate admitted this flow.
     ctx.connect_diag.record_allowed();
+    // The peer controls flow credit, so an unbounded write could hold the
+    // admission outside the bridge's time bounds.
     match teardown::wait_cancellable(
         live.token(),
-        stream.send_mut().write_all(&encode_response_connected()),
+        tokio::time::timeout(
+            RESPONSE_WRITE_TIMEOUT,
+            stream.send_mut().write_all(&encode_response_connected()),
+        ),
     )
     .await
     {
@@ -1546,15 +1577,15 @@ pub(crate) async fn handle_inbound(mut stream: PeerStream, ctx: &InboundCtx) {
             teardown::deny_pre_bridge(&mut stream, Some(&local));
             return;
         }
-        Ok(Err(_)) => return,
-        Ok(Ok(())) => {}
+        Ok(Err(_) | Ok(Err(_))) => return,
+        Ok(Ok(Ok(()))) => {}
     }
     if live.token().is_cancelled() {
         teardown::deny_pre_bridge(&mut stream, Some(&local));
         return;
     }
     let (send, recv) = stream.into_split();
-    bridge(local, send, recv, live.token()).await;
+    bridge(local, send, recv, live.token(), ctx.limits).await;
 }
 
 /// RAII guard that decrements the active-stream counter when a forward task ends.
@@ -1573,18 +1604,17 @@ impl Drop for StreamLeaveGuard {
 /// buffered data, so returning right after is safe.
 async fn send_denial(stream: &mut PeerStream, reason: ConnectDenialReason) {
     let send = stream.send_mut();
-    if send
-        .write_all(&encode_response_denied(reason))
-        .await
-        .is_ok()
-    {
+    let denial = encode_response_denied(reason);
+    let write = tokio::time::timeout(RESPONSE_WRITE_TIMEOUT, send.write_all(&denial));
+    if matches!(write.await, Ok(Ok(()))) {
         let _ = send.finish();
     }
 }
 
 /// Bridge a local TCP connection and the peer stream's two halves until both
-/// directions close. QUIC provides native flow control; `copy` is bounded by
-/// QUIC backpressure so no unbounded buffer is introduced.
+/// directions close or a bound in `limits` passes. QUIC provides native flow
+/// control; `copy` is bounded by QUIC backpressure so no unbounded buffer is
+/// introduced.
 ///
 /// Half-close propagates per direction (#961): when a source reaches a clean
 /// EOF the destination writer is shut down — a QUIC FIN for the send stream,
@@ -1597,6 +1627,7 @@ async fn bridge(
     mut send: HighLevelSendStream,
     mut recv: HighLevelRecvStream,
     cancel: &CancellationToken,
+    limits: teardown::BridgeLimits,
 ) {
     // #961: split the TCP so each direction can half-close independently.
     // When the local client is done writing, we finish the QUIC send half
@@ -1607,8 +1638,15 @@ async fn bridge(
     // halves reset with DROPPED_UNFINISHED_ERROR_CODE (same as main's deny
     // drop path) and TCP linger 0 / RST so neither end keeps a half-open
     // zombie. Reauth teardowns are counted in `torn_down_reauth`.
-    let torn_down =
-        teardown::bridge_io(&mut tcp_read, &mut tcp_write, &mut recv, &mut send, cancel).await;
+    let torn_down = teardown::bridge_io(
+        &mut tcp_read,
+        &mut tcp_write,
+        &mut recv,
+        &mut send,
+        cancel,
+        limits,
+    )
+    .await;
     if torn_down {
         teardown::reset_quic(&mut send, &mut recv);
         // Linger 0 + forget the write half so drop does not send FIN first
@@ -1686,6 +1724,14 @@ pub struct ForwardConfig {
     /// the outbound path does not fall back to V1. Set `false` to allow V1.
     #[serde(default = "default_require_attestation")]
     pub require_attestation: bool,
+    /// Reset a forward or SOCKS tunnel after this many seconds with no bytes
+    /// in either direction. `0` (the default) is no idle limit.
+    #[serde(default)]
+    pub idle_timeout_secs: u64,
+    /// Reset a forward or SOCKS tunnel this many seconds after it opened,
+    /// however active it is. `0` (the default) is no lifetime limit.
+    #[serde(default)]
+    pub max_lifetime_secs: u64,
 }
 
 fn default_require_attestation() -> bool {
@@ -1696,6 +1742,8 @@ impl Default for ForwardConfig {
     fn default() -> Self {
         Self {
             require_attestation: true,
+            idle_timeout_secs: 0,
+            max_lifetime_secs: 0,
         }
     }
 }
@@ -1705,6 +1753,14 @@ impl ForwardConfig {
     #[must_use]
     pub fn secure() -> Self {
         Self::default()
+    }
+
+    fn bridge_limits(&self) -> teardown::BridgeLimits {
+        let bound = |secs: u64| (secs > 0).then(|| std::time::Duration::from_secs(secs));
+        teardown::BridgeLimits {
+            idle: bound(self.idle_timeout_secs),
+            lifetime: bound(self.max_lifetime_secs),
+        }
     }
 }
 // ===========================================================================
@@ -1949,11 +2005,18 @@ pub struct ForwardService {
         )>,
     >,
     /// FIX 3: global + per-peer concurrency caps. Admission requires a global
-    /// permit (held for the stream's lifetime) AND a per-peer slot; a stream
-    /// beyond either cap is reset + counted rather than spawned unbounded.
+    /// permit (held for the stream's lifetime) AND a per-peer slot, both
+    /// counted per direction so inbound streams from a peer cannot use up our
+    /// outbound quota to it. A stream beyond either cap is reset + counted
+    /// rather than spawned unbounded.
     inbound_permits: Arc<tokio::sync::Semaphore>,
     outbound_permits: Arc<tokio::sync::Semaphore>,
-    per_peer: Arc<std::sync::Mutex<HashMap<AgentId, u32>>>,
+    inbound_per_peer: PeerCounts,
+    outbound_per_peer: PeerCounts,
+    /// Inbound streams per peer that have not cleared the gate yet. Kept
+    /// apart from admission so an unauthorized stream holds no admission
+    /// slot, while one peer still cannot start unlimited header reads.
+    inbound_handshakes: PeerCounts,
     /// Shared revocation set for the FIX 4 pre-header re-check.
     revocation_set: Arc<tokio::sync::RwLock<crate::revocation::RevocationSet>>,
     /// ADR-0043 derived move state — the mid-flight B/P pairing re-check.
@@ -1970,17 +2033,23 @@ pub struct ForwardService {
     /// (#204 must-fix 1). Set `[forward] require_attestation = false` in the
     /// daemon TOML to allow V1 for mixed-version deployments.
     require_attestation: bool,
+    /// Time bounds for every tunnel this forwarder bridges. Off unless set
+    /// with [`Self::with_tunnel_limits`].
+    tunnel_limits: teardown::BridgeLimits,
     /// ADR-0074 §4: live bridged streams, re-checked when authority changes.
     live: Arc<teardown::LiveStreams>,
     /// Ensures the reauth loop is spawned once.
     reauth_started: std::sync::atomic::AtomicBool,
 }
 
+/// Live stream count per peer.
+type PeerCounts = Arc<std::sync::Mutex<HashMap<AgentId, u32>>>;
+
 /// RAII per-peer slot: decrements the per-peer counter (and prunes the entry
 /// at zero) when dropped, so a forwarder task ending releases the slot.
 struct PeerSlot {
     peer: AgentId,
-    map: Arc<std::sync::Mutex<HashMap<AgentId, u32>>>,
+    map: PeerCounts,
 }
 impl Drop for PeerSlot {
     fn drop(&mut self) {
@@ -2003,13 +2072,13 @@ struct Admission {
     _slot: PeerSlot,
 }
 
-/// FIX 3: try to admit a forward stream against a global permit pool + the
-/// shared per-peer map. Free function so both the inbound consumer and the
-/// outbound listener (which owns cloned caps) share one admission path.
+/// FIX 3: try to admit a forward stream against one direction's global permit
+/// pool + per-peer map. Free function so the inbound handler and the outbound
+/// listener (which own cloned caps) share one admission path.
 /// Global cap first (leaves per-peer untouched on failure), then per-peer.
 fn admit_to(
     permits: &Arc<tokio::sync::Semaphore>,
-    per_peer: &Arc<std::sync::Mutex<HashMap<AgentId, u32>>>,
+    per_peer: &PeerCounts,
     peer: AgentId,
 ) -> Option<Admission> {
     let permit = permits.clone().try_acquire_owned().ok()?;
@@ -2022,10 +2091,7 @@ fn admit_to(
 
 /// Increment the per-peer counter if under [`MAX_STREAMS_PER_PEER`]; returns a
 /// [`PeerSlot`] whose Drop decrements it. Fails closed on poison.
-fn try_peer_slot(
-    map: &Arc<std::sync::Mutex<HashMap<AgentId, u32>>>,
-    peer: AgentId,
-) -> Option<PeerSlot> {
+fn try_peer_slot(map: &PeerCounts, peer: AgentId) -> Option<PeerSlot> {
     let Ok(mut m) = map.lock() else {
         return None;
     };
@@ -2096,34 +2162,32 @@ impl ForwardService {
             inbound_acceptors: std::sync::Mutex::new(Some((acceptor_v1, acceptor_v2))),
             inbound_permits: Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_STREAMS)),
             outbound_permits: Arc::new(tokio::sync::Semaphore::new(MAX_OUTBOUND_STREAMS)),
-            per_peer: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            inbound_per_peer: PeerCounts::default(),
+            outbound_per_peer: PeerCounts::default(),
+            inbound_handshakes: PeerCounts::default(),
             revocation_set,
             move_state,
             discovery_cache,
             contact_store,
             require_attestation,
+            tunnel_limits: teardown::BridgeLimits::OFF,
             reauth_started: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Apply `idle_timeout_secs` and `max_lifetime_secs` from `config` to
+    /// every tunnel this forwarder bridges, in both directions. Other fields
+    /// of `config` are not read. Without this call both limits are off.
+    #[must_use]
+    pub fn with_tunnel_limits(mut self, config: &ForwardConfig) -> Self {
+        self.tunnel_limits = config.bridge_limits();
+        self
     }
 
     /// Forwarder-owned diagnostics (connect-failed + active-stream counters).
     #[must_use]
     pub fn diagnostics(&self) -> &ForwardDiagnostics {
         &self.fwd_diag
-    }
-
-    /// FIX 3: try to admit a forward stream against the global + per-peer
-    /// concurrency caps. On success returns an [`Admission`] whose lifetime
-    /// bounds the stream's task (it releases both slots on drop). On a cap
-    /// hit returns `None` — the caller resets the stream + counts it. `inbound`
-    /// selects the global permit pool (separate inbound/outbound caps).
-    fn admit(&self, peer: AgentId, inbound: bool) -> Option<Admission> {
-        let permits = if inbound {
-            &self.inbound_permits
-        } else {
-            &self.outbound_permits
-        };
-        admit_to(permits, &self.per_peer, peer)
     }
 
     /// Start the inbound consumer loops — one per registered forward-protocol
@@ -2197,17 +2261,18 @@ impl ForwardService {
         });
     }
 
-    /// Admit one inbound forward stream (FIX 3 concurrency caps) and spawn
-    /// its `handle_inbound` task. Over-cap streams are reset (dropped) +
-    /// counted rather than spawning unbounded.
+    /// Take a handshake slot for one inbound forward stream and spawn its
+    /// `handle_inbound` task, which admits the stream (FIX 3 concurrency
+    /// caps) after the gate. Over-cap streams are reset (dropped) + counted
+    /// rather than spawning unbounded.
     fn spawn_stream_handler(self: &Arc<Self>, stream: PeerStream) {
         // Forward streams normally reach this acceptor after the agent
         // identity gate, so they carry an agent. #1107: an enrolled owner
         // machine with no known agent may open `ForwardV2` (see
         // `Agent::route_enrolled_owner_sync`); that stream carries no agent,
         // and its gate decides from the signed header and the evidence store.
-        // Its admission slot is keyed by the machine. Any other agentless
-        // stream fails closed: it is dropped, which resets it.
+        // Its slots are keyed by the machine. Any other agentless stream
+        // fails closed: it is dropped, which resets it.
         let peer_agent = match stream.agent() {
             Some(agent) => agent,
             None if stream.protocol() == StreamProtocol::ForwardV2 => AgentId(stream.peer().0),
@@ -2220,21 +2285,17 @@ impl ForwardService {
                 return;
             }
         };
-        let admission = match self.admit(peer_agent, true) {
-            Some(a) => a,
-            None => {
-                self.fwd_diag.record_over_cap();
-                tracing::info!(
-                    target: "x0x::forward",
-                    agent = %hex::encode(peer_agent.as_bytes()),
-                    "inbound forward refused: concurrency cap reached — resetting"
-                );
-                return;
-            }
+        let Some(handshake) = try_peer_slot(&self.inbound_handshakes, peer_agent) else {
+            self.fwd_diag.record_over_cap();
+            tracing::info!(
+                target: "x0x::forward",
+                agent = %hex::encode(peer_agent.as_bytes()),
+                "inbound forward refused: handshake cap reached — resetting"
+            );
+            return;
         };
         let this = Arc::clone(self);
         tokio::spawn(async move {
-            let _admission = admission;
             this.fwd_diag.enter_stream();
             let _leave = StreamLeaveGuard(Arc::clone(&this.fwd_diag));
             let inbound_ctx = InboundCtx {
@@ -2253,8 +2314,12 @@ impl ForwardService {
                 owner_trust: this.agent.owner_trust().clone(),
                 live: Arc::clone(&this.live),
                 reauth: this.agent.stream_reauth_signal(),
+                permits: Arc::clone(&this.inbound_permits),
+                per_peer: Arc::clone(&this.inbound_per_peer),
+                slot_key: peer_agent,
+                limits: this.tunnel_limits,
             };
-            handle_inbound(stream, &inbound_ctx).await;
+            handle_inbound(stream, handshake, &inbound_ctx).await;
         });
     }
 
@@ -2462,12 +2527,13 @@ impl ForwardService {
             pinned_machine: entry.binding.pinned_machine,
             target_host: entry.spec.target_host.clone(),
             target_port: entry.spec.target_port,
+            limits: self.tunnel_limits,
         };
         entry.state = EntryState::Active(cancel.clone());
         let agent = Arc::clone(&self.agent);
         let fwd_diag = Arc::clone(&self.fwd_diag);
         let outbound_permits = Arc::clone(&self.outbound_permits);
-        let per_peer = Arc::clone(&self.per_peer);
+        let per_peer = Arc::clone(&self.outbound_per_peer);
         let require_attestation = self.require_attestation;
         let live = Arc::clone(&self.live);
         #[cfg(test)]
@@ -2894,7 +2960,8 @@ impl ForwardService {
         self.ensure_reauth_loop();
         // Same global outbound / per-peer caps as `add_forward`. The permit
         // stays inside the returned tunnel until `bridge` finishes.
-        let Some(admission) = self.admit(*peer, false) else {
+        let Some(admission) = admit_to(&self.outbound_permits, &self.outbound_per_peer, *peer)
+        else {
             self.fwd_diag.record_over_cap();
             return Err(PrepareSocksError::Failed);
         };
@@ -2906,6 +2973,7 @@ impl ForwardService {
             &self.live,
             admission,
             &self.fwd_diag,
+            self.tunnel_limits,
         )
         .await
     }
@@ -2948,6 +3016,7 @@ pub struct PreparedSocksTunnel {
     /// Active-stream count for `/streams`. Held for the tunnel lifetime,
     /// including [`Self::bridge`], and released on drop.
     active: StreamLeaveGuard,
+    limits: teardown::BridgeLimits,
 }
 
 impl PreparedSocksTunnel {
@@ -2961,7 +3030,7 @@ impl PreparedSocksTunnel {
             return;
         }
         let (send, recv) = stream.into_split();
-        bridge(tcp, send, recv, self.guard.token()).await;
+        bridge(tcp, send, recv, self.guard.token(), self.limits).await;
         // Admission and the active-stream guard drop with `self`.
         let _caps = (&self.admission, &self.active);
     }
@@ -2979,6 +3048,7 @@ impl Drop for PreparedSocksTunnel {
 
 /// Open ForwardV2, write the attested header, read the peer response.
 /// Does not take a local TCP — the SOCKS layer writes its reply first.
+#[allow(clippy::too_many_arguments)]
 async fn prepare_outbound_v2_for_socks(
     agent: &Arc<crate::Agent>,
     peer_agent: &AgentId,
@@ -2987,6 +3057,7 @@ async fn prepare_outbound_v2_for_socks(
     live: &Arc<teardown::LiveStreams>,
     admission: Admission,
     fwd_diag: &Arc<ForwardDiagnostics>,
+    limits: teardown::BridgeLimits,
 ) -> Result<PreparedSocksTunnel, PrepareSocksError> {
     let ready =
         match open_signed_forward_v2(agent, peer_agent, target_host, target_port, live).await {
@@ -3001,6 +3072,7 @@ async fn prepare_outbound_v2_for_socks(
                 guard: ready.guard,
                 admission,
                 active: StreamLeaveGuard(Arc::clone(fwd_diag)),
+                limits,
             })
         }
         Some(false) => {
@@ -3293,6 +3365,7 @@ struct OutboundTarget {
     pinned_machine: Option<MachineId>,
     target_host: String,
     target_port: u16,
+    limits: teardown::BridgeLimits,
 }
 
 /// Result of [`send_header_to_pinned`].
@@ -3606,7 +3679,7 @@ async fn try_outbound_v2(
         }
         Ok(Ok(())) => {}
     }
-    finish_outbound(stream, resp, peer_agent, tcp, guard).await;
+    finish_outbound(stream, resp, target, tcp, guard).await;
     OutboundOutcome::Done
 }
 
@@ -3685,7 +3758,7 @@ async fn drive_outbound_v1(
         }
         Ok(Ok(())) => {}
     }
-    finish_outbound(stream, resp, peer_agent, tcp, guard).await;
+    finish_outbound(stream, resp, target, tcp, guard).await;
 }
 
 /// Shared tail: interpret the connect-response byte and bridge on `connected`.
@@ -3696,7 +3769,7 @@ async fn drive_outbound_v1(
 async fn finish_outbound(
     mut stream: PeerStream,
     resp: [u8; 1],
-    peer_agent: &AgentId,
+    target: &OutboundTarget,
     tcp: TcpStream,
     guard: teardown::LiveStreamGuard,
 ) {
@@ -3707,12 +3780,12 @@ async fn finish_outbound(
     match response_connected(resp[0]) {
         Some(true) => {
             let (send, recv) = stream.into_split();
-            bridge(tcp, send, recv, guard.token()).await;
+            bridge(tcp, send, recv, guard.token(), target.limits).await;
         }
         Some(false) => {
             tracing::info!(
                 target: "x0x::forward",
-                peer = %hex::encode(peer_agent.as_bytes()),
+                peer = %hex::encode(target.peer_agent.as_bytes()),
                 "outbound forward: peer denied at connect gate — closing local TCP"
             );
         }
@@ -4828,6 +4901,41 @@ mod tests {
         // Must-fix 1: default config must deny V1.
         assert!(ForwardConfig::default().require_attestation);
         assert!(ForwardConfig::secure().require_attestation);
+    }
+
+    /// WHY: tunnel time limits are opt-in. An absent key and `0` are both
+    /// off, and each key sets only its own bound.
+    #[test]
+    fn forward_config_tunnel_limits_are_off_unless_set() {
+        use std::time::Duration;
+        let limits = |toml: &str| {
+            toml::from_str::<ForwardConfig>(toml)
+                .expect("forward config parses")
+                .bridge_limits()
+        };
+        assert_eq!(
+            ForwardConfig::default().bridge_limits(),
+            teardown::BridgeLimits::OFF
+        );
+        assert_eq!(limits(""), teardown::BridgeLimits::OFF);
+        assert_eq!(
+            limits("idle_timeout_secs = 0\nmax_lifetime_secs = 0"),
+            teardown::BridgeLimits::OFF
+        );
+        assert_eq!(
+            limits("idle_timeout_secs = 900"),
+            teardown::BridgeLimits {
+                idle: Some(Duration::from_secs(900)),
+                lifetime: None,
+            }
+        );
+        assert_eq!(
+            limits("max_lifetime_secs = 86400"),
+            teardown::BridgeLimits {
+                idle: None,
+                lifetime: Some(Duration::from_secs(86_400)),
+            }
+        );
     }
 
     /// RC12 / Codex P2 (#1388): `ForwardService::shutdown` cancels every live
@@ -6283,16 +6391,286 @@ mod tests {
             owner_trust: crate::owner_trust::OwnerTrust::default(),
             live: Arc::new(teardown::LiveStreams::new(Arc::clone(&fwd_diag))),
             reauth: Arc::new(tokio::sync::Notify::new()),
+            permits: Arc::new(tokio::sync::Semaphore::new(1)),
+            per_peer: PeerCounts::default(),
+            slot_key: AgentId(machine.0),
+            limits: teardown::BridgeLimits::OFF,
         };
         let ((send, recv), (_peer_send, _peer_recv)) =
             crate::network::sim::connected_bi_halves().await;
         let stream = PeerStream::new(Vec::new(), machine, StreamProtocol::ForwardV2, send, recv);
-        handle_inbound(stream, &ctx).await;
+        let handshake =
+            try_peer_slot(&PeerCounts::default(), ctx.slot_key).expect("handshake slot");
+        handle_inbound(stream, handshake, &ctx).await;
         assert_eq!(
             fwd_diag.revoked_mid_flight(),
             1,
             "the revoked machine is dropped before the header read"
         );
+    }
+
+    /// One inbound `ForwardV2` stream driven through [`handle_inbound`] over
+    /// the simulated QUIC halves, with the caps it is counted against.
+    struct InboundRig {
+        ctx: InboundCtx,
+        handshakes: PeerCounts,
+        opener: AgentKeypair,
+        opener_machine: MachineId,
+        listener: TcpListener,
+        _dir: tempfile::TempDir,
+    }
+
+    const RIG_PERMITS: usize = 4;
+
+    impl InboundRig {
+        /// The ACL allows the opener to reach `listener`.
+        async fn new(limits: teardown::BridgeLimits) -> Self {
+            let opener = AgentKeypair::generate().expect("opener");
+            let opener_machine = MachineId([0x21; 32]);
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("target");
+            let target = listener.local_addr().expect("target addr");
+            let policy = Arc::new(policy_with_allow(opener.agent_id(), opener_machine, target));
+            let fwd_diag = Arc::new(ForwardDiagnostics::default());
+            let dir = tempfile::tempdir().expect("tmpdir");
+            let ctx = InboundCtx {
+                connect_diag: Arc::new(ConnectDiagnostics::new(policy.summary())),
+                policy,
+                fwd_diag: Arc::clone(&fwd_diag),
+                revocation_set: Arc::new(tokio::sync::RwLock::new(
+                    crate::revocation::RevocationSet::new(),
+                )),
+                move_state: Arc::new(tokio::sync::RwLock::new(crate::key_move::MoveState::new())),
+                discovery_cache: cache_with_agent(&opener, opener_machine),
+                contact_store: trusted_store(opener.agent_id()),
+                own_machine_id: MachineId([0x22; 32]),
+                require_attestation: true,
+                owner_trust: crate::owner_trust::OwnerTrust::default(),
+                live: Arc::new(teardown::LiveStreams::new(fwd_diag)),
+                reauth: Arc::new(tokio::sync::Notify::new()),
+                permits: Arc::new(tokio::sync::Semaphore::new(RIG_PERMITS)),
+                per_peer: PeerCounts::default(),
+                slot_key: opener.agent_id(),
+                limits,
+            };
+            Self {
+                ctx,
+                handshakes: PeerCounts::default(),
+                opener,
+                opener_machine,
+                listener,
+                _dir: dir,
+            }
+        }
+
+        fn header_for(&self, port: u16) -> Vec<u8> {
+            signed_v2_header("127.0.0.1", port, &self.opener, self.ctx.own_machine_id).encode()
+        }
+
+        fn allowed_port(&self) -> u16 {
+            self.listener.local_addr().expect("target addr").port()
+        }
+
+        /// (admissions held, handshake slots held)
+        fn held(&self) -> (usize, u32) {
+            let count = |map: &PeerCounts| map.lock().expect("counts").values().sum::<u32>();
+            let admitted = RIG_PERMITS - self.ctx.permits.available_permits();
+            assert_eq!(
+                admitted,
+                count(&self.ctx.per_peer) as usize,
+                "global and per-peer admission must move together"
+            );
+            (admitted, count(&self.handshakes))
+        }
+
+        async fn handle(&self, send: HighLevelSendStream, recv: HighLevelRecvStream) {
+            let stream = PeerStream::new(
+                vec![self.ctx.slot_key],
+                self.opener_machine,
+                StreamProtocol::ForwardV2,
+                send,
+                recv,
+            );
+            let handshake =
+                try_peer_slot(&self.handshakes, self.ctx.slot_key).expect("handshake slot");
+            handle_inbound(stream, handshake, &self.ctx).await;
+        }
+
+        /// Open an allowed tunnel, check that it holds one admission slot,
+        /// then run `client` until the handler closes the tunnel. Returns how
+        /// long the bridge stayed up.
+        async fn run_until_closed(&self, keep_sending: bool) -> std::time::Duration {
+            use tokio::io::AsyncReadExt;
+            let ((send, recv), (mut peer_send, mut peer_recv)) =
+                crate::network::sim::connected_bi_halves().await;
+            let client = async {
+                peer_send
+                    .write_all(&self.header_for(self.allowed_port()))
+                    .await
+                    .expect("header");
+                let (mut target, _) = self.listener.accept().await.expect("target accept");
+                let mut resp = [0u8; 1];
+                peer_recv.read_exact(&mut resp).await.expect("response");
+                assert_eq!(resp[0], RESP_CONNECTED);
+                let started = std::time::Instant::now();
+                assert_eq!(self.held(), (1, 0), "a live tunnel holds one admission");
+                let mut buf = [0u8; 1];
+                loop {
+                    if keep_sending && peer_send.write_all(b"x").await.is_err() {
+                        break;
+                    }
+                    let read = tokio::time::timeout(
+                        std::time::Duration::from_millis(20),
+                        target.read(&mut buf),
+                    )
+                    .await;
+                    if matches!(read, Ok(Ok(0) | Err(_))) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                let closed = peer_recv.read_exact(&mut resp).await;
+                assert!(closed.is_err(), "the peer's stream must end too");
+                started.elapsed()
+            };
+            let ((), lived) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::join!(self.handle(send, recv), client)
+            })
+            .await
+            .expect("the time bound must close the tunnel");
+            assert_eq!(self.ctx.live.len(), 0, "the tunnel is unregistered");
+            lived
+        }
+    }
+
+    /// WHY (v0.68 audit F1): an allowed peer that parks an idle tunnel must
+    /// lose it, and its admission slot, at the idle bound.
+    #[tokio::test]
+    async fn idle_inbound_tunnel_closes_and_releases_its_slot() {
+        let rig = InboundRig::new(teardown::BridgeLimits {
+            idle: Some(std::time::Duration::from_millis(200)),
+            lifetime: None,
+        })
+        .await;
+        rig.run_until_closed(false).await;
+        assert_eq!(rig.held(), (0, 0));
+    }
+
+    /// WHY (v0.68 audit F1): a tunnel that never goes idle still ends at the
+    /// lifetime bound and releases its slot.
+    #[tokio::test]
+    async fn long_lived_inbound_tunnel_closes_and_releases_its_slot() {
+        let rig = InboundRig::new(teardown::BridgeLimits {
+            idle: None,
+            lifetime: Some(std::time::Duration::from_millis(400)),
+        })
+        .await;
+        let lived = rig.run_until_closed(true).await;
+        assert!(
+            lived >= std::time::Duration::from_millis(200),
+            "closed long before the lifetime bound: {lived:?}"
+        );
+        assert_eq!(rig.held(), (0, 0));
+    }
+
+    /// WHY (v0.68 audit F1): a stream that has not cleared the gate must not
+    /// hold an admission slot, and must leave nothing behind when it fails.
+    #[tokio::test]
+    async fn stalled_malformed_and_denied_streams_take_no_admission_slot() {
+        let rig = InboundRig::new(teardown::BridgeLimits::OFF).await;
+
+        // Stalled before the header, then malformed: an oversize prefix.
+        let ((send, recv), (mut peer_send, _peer_recv)) =
+            crate::network::sim::connected_bi_halves().await;
+        let client = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert_eq!(rig.held(), (0, 1), "a stalled header holds no admission");
+            peer_send
+                .write_all(&(MAX_HEADER_V2_BYTES + 1).to_be_bytes())
+                .await
+                .expect("prefix");
+        };
+        tokio::join!(rig.handle(send, recv), client);
+        assert_eq!(rig.held(), (0, 0));
+
+        // A well-formed header the ACL refuses. With every admission slot
+        // taken, the peer still gets the typed denial rather than an over-cap
+        // reset, so the gate ran before admission.
+        let taken = Arc::clone(&rig.ctx.permits)
+            .try_acquire_many_owned(RIG_PERMITS as u32)
+            .expect("take every permit");
+        let ((send, recv), (mut peer_send, mut peer_recv)) =
+            crate::network::sim::connected_bi_halves().await;
+        peer_send
+            .write_all(&rig.header_for(rig.allowed_port() ^ 1))
+            .await
+            .expect("header");
+        rig.handle(send, recv).await;
+        let mut resp = [0xFFu8; 1];
+        peer_recv.read_exact(&mut resp).await.expect("denial");
+        assert_eq!(resp[0], RESP_DENIED);
+        assert_eq!(rig.ctx.fwd_diag.streams_over_cap(), 0);
+
+        // The same full pool refuses an allowed stream, and counts it.
+        let ((send, recv), (mut peer_send, _peer_recv)) =
+            crate::network::sim::connected_bi_halves().await;
+        peer_send
+            .write_all(&rig.header_for(rig.allowed_port()))
+            .await
+            .expect("header");
+        rig.handle(send, recv).await;
+        assert_eq!(rig.ctx.fwd_diag.streams_over_cap(), 1);
+        drop(taken);
+        assert_eq!(rig.held(), (0, 0));
+    }
+
+    /// WHY (v0.68 audit F2): a peer at its inbound cap must not use up our
+    /// outbound quota to it, or the reverse.
+    #[tokio::test]
+    async fn inbound_and_outbound_per_peer_counts_are_independent() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let Some(agent) = build_loopback_agent(dir.path(), "alice").await else {
+            return;
+        };
+        let agent = Arc::new(agent);
+        let policy = Arc::new(ConnectPolicy::default());
+        let diag = Arc::new(ConnectDiagnostics::new(policy.summary()));
+        let fwd = ForwardService::new(Arc::clone(&agent), policy, diag, true).expect("forwarder");
+        let peer = AgentId([0x31; 32]);
+        let inbound = || admit_to(&fwd.inbound_permits, &fwd.inbound_per_peer, peer);
+        let fill_inbound = || -> Vec<Admission> {
+            (0..MAX_STREAMS_PER_PEER)
+                .map(|_| inbound().expect("under the inbound cap"))
+                .collect()
+        };
+
+        // At the inbound cap, the outbound path gets past admission (and then
+        // fails to reach the unknown peer).
+        let held = fill_inbound();
+        assert!(inbound().is_none(), "inbound cap reached");
+        assert!(fwd.prepare_socks_tunnel(&peer, 9).await.is_err());
+        assert_eq!(fwd.diagnostics().streams_over_cap(), 0);
+        assert!(
+            fwd.outbound_per_peer.lock().expect("counts").is_empty(),
+            "a failed outbound open releases its slot"
+        );
+        drop(held);
+
+        // At the outbound cap, outbound is refused and inbound is not.
+        let held: Vec<Admission> = (0..MAX_STREAMS_PER_PEER)
+            .map(|_| {
+                admit_to(&fwd.outbound_permits, &fwd.outbound_per_peer, peer)
+                    .expect("under the outbound cap")
+            })
+            .collect();
+        assert!(fwd.prepare_socks_tunnel(&peer, 9).await.is_err());
+        assert_eq!(fwd.diagnostics().streams_over_cap(), 1);
+        drop(fill_inbound());
+        drop(held);
+
+        assert!(fwd.inbound_per_peer.lock().expect("counts").is_empty());
+        assert!(fwd.outbound_per_peer.lock().expect("counts").is_empty());
+        fwd.shutdown();
+        agent.shutdown().await;
     }
 
     fn peer_stream(
@@ -6794,13 +7172,17 @@ mod tests {
     }
 
     async fn evidence_forward_rig() -> Option<EvidenceForwardRig> {
-        evidence_forward_rig_with(false).await
+        evidence_forward_rig_with(false, &ForwardConfig::default()).await
     }
 
     /// The rig; with `restart_bob`, Bob is shut down after the past
     /// session's files are written and built again from them: a true
     /// restart of the receiver, with empty in-memory caches.
-    async fn evidence_forward_rig_with(restart_bob: bool) -> Option<EvidenceForwardRig> {
+    /// `alice_config` sets the opener's tunnel limits; Bob keeps the default.
+    async fn evidence_forward_rig_with(
+        restart_bob: bool,
+        alice_config: &ForwardConfig,
+    ) -> Option<EvidenceForwardRig> {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let owner = crate::identity::UserKeypair::generate().expect("owner");
         let bob_home = dir.path().join("bob");
@@ -6952,7 +7334,8 @@ mod tests {
         let alice_diag = Arc::new(ConnectDiagnostics::new(alice_policy.summary()));
         let alice_fwd = Arc::new(
             ForwardService::new(Arc::clone(&alice), alice_policy, alice_diag, true)
-                .expect("alice forwarder"),
+                .expect("alice forwarder")
+                .with_tunnel_limits(alice_config),
         );
         let local = alice_fwd
             .add_forward(ForwardSpec {
@@ -7041,6 +7424,59 @@ mod tests {
         );
     }
 
+    /// WHY: the configured idle limit must reach the tunnels a forward and a
+    /// SOCKS client open, not only accepted ones. Bob has no limit, so only
+    /// Alice's setting can end these tunnels.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn configured_idle_limit_closes_outbound_forward_and_socks_tunnels() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let config = ForwardConfig {
+            idle_timeout_secs: 1,
+            ..ForwardConfig::default()
+        };
+        let Some(rig) = evidence_forward_rig_with(false, &config).await else {
+            return;
+        };
+        let closes = |mut client: TcpStream| async move {
+            let mut buf = [0u8; 16];
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while matches!(client.read(&mut buf).await, Ok(n) if n > 0) {}
+            })
+            .await
+            .is_ok()
+        };
+
+        let mut client = TcpStream::connect(rig.local).await.expect("client");
+        client.write_all(b"first").await.expect("write");
+        let forward_carried = rig.target_reaches(5, 15).await;
+        let forward_closed = closes(client).await;
+
+        let tunnel = rig
+            .alice_fwd
+            .prepare_socks_tunnel(&rig.bob.agent_id(), rig.target.port())
+            .await
+            .expect("socks tunnel");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("socks local");
+        let addr = listener.local_addr().expect("socks addr");
+        let mut client = TcpStream::connect(addr).await.expect("socks client");
+        let (local, _) = listener.accept().await.expect("socks accept");
+        let bridge = tokio::spawn(tunnel.bridge(local));
+        client.write_all(b"second").await.expect("socks write");
+        let socks_carried = rig.target_reaches(11, 15).await;
+        let socks_closed = closes(client).await;
+        bridge.await.expect("socks bridge");
+
+        let torn = rig.bob_fwd.diagnostics().torn_down_reauth();
+        rig.shutdown().await;
+        assert!(forward_carried && socks_carried, "both tunnels carry bytes");
+        assert!(
+            forward_closed,
+            "the forward tunnel closes at the idle limit"
+        );
+        assert!(socks_closed, "the SOCKS tunnel closes at the idle limit");
+        assert_eq!(torn, 0, "no reauth teardown ended the tunnels");
+    }
+
     /// #1107 acceptance: the forward gate after a true restart of the
     /// receiver. Bob is shut down and built again from his files (keys,
     /// owner device store, ADR 0089 evidence store); his discovery cache and
@@ -7053,7 +7489,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn forward_is_admitted_after_a_true_restart_of_the_receiver() {
         use tokio::io::AsyncWriteExt;
-        let Some(rig) = evidence_forward_rig_with(true).await else {
+        let Some(rig) = evidence_forward_rig_with(true, &ForwardConfig::default()).await else {
             return;
         };
         let mut client = TcpStream::connect(rig.local).await.expect("client");

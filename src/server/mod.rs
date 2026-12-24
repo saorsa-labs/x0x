@@ -1462,7 +1462,7 @@ async fn serve_with_options_inner(
         )
         .context("failed to register forwarder stream acceptors")
         {
-            Ok(service) => Arc::new(service),
+            Ok(service) => Arc::new(service.with_tunnel_limits(&config.forward)),
             Err(primary) => {
                 return Err(finish_startup_error(
                     &exec_service,
