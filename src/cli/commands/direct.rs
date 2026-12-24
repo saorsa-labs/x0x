@@ -77,6 +77,12 @@ fn queued_after_timeout_notice(resp: &serde_json::Value) -> Option<String> {
 /// `require_ack`. This does NOT prove the specific message was delivered;
 /// it proves the peer's receive pipeline is live when the call returned.
 ///
+/// #2658: the probe needs a direct QUIC connection. When there is none (a peer
+/// reachable only through the gossip inbox) and the send was durably acked,
+/// `require_ack` is `{"ok": true, "source": "durable_ack", "rtt_ms": <send to
+/// ACK>}`; when the send was not durably acked it is `{"ok": false, "error":
+/// "no_direct_connection", "path": <send path>}`.
+///
 /// `require_durable_app_ack` is sent explicitly rather than left to the
 /// daemon default (ADR 0030 §4). The CLI is a product surface, so its own
 /// default is durable; sending the field means an older CLI paired with a
