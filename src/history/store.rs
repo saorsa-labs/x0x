@@ -673,8 +673,8 @@ impl Store {
         busy: std::time::Duration,
         migrate_allowed: bool,
     ) -> HistoryResult<Option<Self>> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            crate::secret_file::ensure_secret_dir(parent).map_err(|e| {
                 // Surface the resolved db path (the operator's `<data_dir>`
                 // or an explicit `history.db_path`) so a permission/ENOENT
                 // failure names the path actually attempted, not just the
@@ -682,6 +682,16 @@ impl Store {
                 HistoryError::Io(std::io::Error::new(
                     e.kind(),
                     format!("create parent dir for history db {}: {e}", path.display()),
+                ))
+            })?;
+        }
+        // Pre-create a missing database at mode 0600 before SQLite opens it;
+        // existing files stay untouched until schema checks pass.
+        if !path.exists() {
+            crate::secret_file::prepare_sqlite_secret_file(path).map_err(|e| {
+                HistoryError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("create private history db {}: {e}", path.display()),
                 ))
             })?;
         }
@@ -766,6 +776,7 @@ impl Store {
             "{set_auto_vacuum}PRAGMA journal_mode = WAL;\nPRAGMA synchronous = NORMAL;"
         ))
         .map_err(pragma_error)?;
+        crate::secret_file::tighten_sqlite_sidecars(path);
         // Acquire the exclusive lock NOW so a second process fails at open,
         // not at first write.
         if let Err(e) = conn.execute_batch("BEGIN IMMEDIATE; COMMIT;") {
@@ -774,6 +785,7 @@ impl Store {
         migrate(&conn)?;
         ensure_indexes(&conn)?;
         backfill_canonical_ids(&conn)?;
+        crate::secret_file::tighten_sqlite_sidecars(path);
         let text_encoding: String = conn.query_row("PRAGMA encoding", [], |r| r.get(0))?;
         let (before_close, after_close) = close_watch::signals();
         Ok(Some(Self {

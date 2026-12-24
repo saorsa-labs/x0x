@@ -901,8 +901,7 @@ async fn serve_with_options_inner(
         flush_exit,
     } = options;
     let self_update_enabled = effective_self_update_enabled(self_update_enabled, skip_update_check);
-    crate::w3h_inline::fs::create_dir_all(&config.data_dir)
-        .await
+    crate::secret_file::ensure_secret_dir(&config.data_dir)
         .context("failed to create data directory")?;
 
     // Issue #601: explicit single-instance guard on the data directory.
@@ -951,8 +950,7 @@ async fn serve_with_options_inner(
 
     let identity_dir = match (&config.identity_dir, &instance_name) {
         (Some(dir), _) => {
-            crate::w3h_inline::fs::create_dir_all(dir)
-                .await
+            crate::secret_file::ensure_secret_dir(dir)
                 .context("failed to create configured identity directory")?;
             tracing::info!("Identity directory: {} (configured)", dir.display());
             Some(dir.clone())
@@ -960,8 +958,7 @@ async fn serve_with_options_inner(
         (None, Some(name)) => {
             let dir = crate::storage::x0x_instance_dir(name)
                 .context("home directory required for instance identity directory")?;
-            crate::w3h_inline::fs::create_dir_all(&dir)
-                .await
+            crate::secret_file::ensure_secret_dir(&dir)
                 .context("failed to create instance identity directory")?;
             tracing::info!("Identity directory: {}", dir.display());
             Some(dir)
@@ -1188,7 +1185,7 @@ async fn serve_with_options_inner(
     let public_group_bootstrap_outbox_path =
         config.data_dir.join("public_group_bootstrap_outbox.json");
     let treekem_dir = config.data_dir.join("treekem");
-    if let Err(e) = crate::w3h_inline::fs::create_dir_all(&treekem_dir).await {
+    if let Err(e) = crate::secret_file::ensure_secret_dir(&treekem_dir) {
         tracing::warn!(
             "failed to create TreeKEM snapshot dir {}: {e}",
             treekem_dir.display()

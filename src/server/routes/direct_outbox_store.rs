@@ -602,11 +602,6 @@ fn ensure_open<'a>(
 }
 
 fn open_and_init(db_path: &Path, busy_timeout_ms: i64) -> Result<Connection, StoreOpenError> {
-    if let Some(parent) = db_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            StoreOpenError::transient(format!("create outbox dir {}: {e}", parent.display()))
-        })?;
-    }
     if db_path.is_dir() {
         return Err(StoreOpenError::transient(format!(
             "{} is a directory",
@@ -614,18 +609,10 @@ fn open_and_init(db_path: &Path, busy_timeout_ms: i64) -> Result<Connection, Sto
         )));
     }
     let existed = db_path.exists();
-    #[cfg(unix)]
     if !existed {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .open(db_path)
-            .map_err(|e| {
-                StoreOpenError::transient(format!("create private {}: {e}", db_path.display()))
-            })?;
+        crate::secret_file::prepare_sqlite_secret_file(db_path).map_err(|e| {
+            StoreOpenError::transient(format!("create private {}: {e}", db_path.display()))
+        })?;
     }
     let mut conn = Connection::open(db_path)
         .map_err(|e| classify_sqlite_error(&format!("open {}", db_path.display()), e))?;

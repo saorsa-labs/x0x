@@ -90,29 +90,12 @@ impl AgentKemKeypair {
             }
             return Ok(kp);
         }
-        if let Some(parent) = path.parent() {
-            crate::w3h_inline::fs::create_dir_all(parent)
-                .await
-                .map_err(IdentityError::from)?;
-        }
         let kp = Self::generate()?;
         let bytes = bincode::serialize(&kp)
             .map_err(|e| IdentityError::Serialization(format!("ML-KEM save: {e}")))?;
-        crate::w3h_inline::fs::write(path, bytes)
+        crate::secret_file::write_secret_file(path, &bytes)
             .await
             .map_err(IdentityError::from)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = crate::w3h_inline::fs::metadata(path)
-                .await
-                .map_err(IdentityError::from)?
-                .permissions();
-            perms.set_mode(0o600);
-            crate::w3h_inline::fs::set_permissions(path, perms)
-                .await
-                .map_err(IdentityError::from)?;
-        }
         Ok(kp)
     }
 

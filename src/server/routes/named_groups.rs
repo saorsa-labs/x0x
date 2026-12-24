@@ -50686,40 +50686,11 @@ async fn sync_parent_dir(path: &FsPath) -> Result<()> {
         .with_context(|| format!("failed to sync parent directory of {}", path.display()))
 }
 
-/// Write `bytes` to `path` through a synced temporary file and a rename.
+/// Write `bytes` to `path` through a synced `0600` temporary file and a rename.
 async fn write_durably(path: &FsPath, bytes: &[u8]) -> Result<()> {
-    use tokio::io::AsyncWriteExt as _;
-    let tmp = path.with_extension("tmp-1604");
-    // #1809: the bytes are a copy of a group secret file. A new temp file
-    // is created 0600; a stale temp left by a crash keeps its old mode
-    // through a truncating open, so it is set to 0600 on the open handle
-    // before any byte lands.
-    let mut options = tokio::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    options.mode(SECRET_FILE_MODE);
-    let mut file = options
-        .open(&tmp)
+    crate::secret_file::write_secret_file(path, bytes)
         .await
-        .with_context(|| format!("failed to create {}", tmp.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(SECRET_FILE_MODE))
-            .await
-            .with_context(|| format!("failed to restrict {}", tmp.display()))?;
-    }
-    file.write_all(bytes)
-        .await
-        .with_context(|| format!("failed to write {}", tmp.display()))?;
-    file.sync_all()
-        .await
-        .with_context(|| format!("failed to sync {}", tmp.display()))?;
-    drop(file);
-    tokio::fs::rename(&tmp, path)
-        .await
-        .with_context(|| format!("failed to rename {} to {}", tmp.display(), path.display()))?;
-    sync_parent_dir(path).await
+        .with_context(|| format!("failed to write {}", path.display()))
 }
 
 pub(in crate::server) async fn load_named_groups_merged(

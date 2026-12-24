@@ -793,7 +793,7 @@ impl RiderTokenStore {
         };
         let bytes = serde_json::to_vec_pretty(&file)
             .map_err(|e| std::io::Error::other(format!("serialize rider tokens: {e}")))?;
-        crate::profile::write_atomically(&self.path, &bytes).await
+        crate::secret_file::write_secret_file(&self.path, &bytes).await
     }
 
     /// Issue a new rider token. Returns the one-time secret (shown to

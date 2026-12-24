@@ -835,15 +835,9 @@ pub(crate) struct WebhookDedupeStore {
 
 impl WebhookDedupeStore {
     pub(crate) fn open(path: &Path) -> Result<Self, rusqlite::Error> {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
+        let _ = crate::secret_file::prepare_sqlite_secret_file(path);
         let conn = rusqlite::Connection::open(path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-        }
+        let _ = crate::secret_file::tighten_secret_file(path);
         conn.execute_batch(
             "PRAGMA journal_mode = DELETE;
              PRAGMA synchronous = FULL;

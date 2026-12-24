@@ -2053,7 +2053,7 @@ impl HarnessRegistry {
         };
         let bytes = serde_json::to_vec_pretty(&file)
             .map_err(|e| std::io::Error::other(format!("serialize harnesses: {e}")))?;
-        crate::profile::write_atomically(&self.path, &bytes).await
+        crate::secret_file::write_secret_file(&self.path, &bytes).await
     }
 
     fn wake_state_write_lock(&self) -> Arc<Mutex<()>> {
@@ -2945,12 +2945,7 @@ fn check_window_limit(
 }
 
 async fn write_wake_state_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = tokio::fs::create_dir_all(parent).await;
-        }
-    }
-    crate::profile::write_atomically(path, bytes).await
+    crate::secret_file::write_secret_file(path, bytes).await
 }
 
 async fn persist_wake_state_unlocked(

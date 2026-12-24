@@ -3,10 +3,7 @@
 use crate::error::{KeyError, Result};
 use crate::identity::{AgentCertificate, AgentKeypair, MachineKeypair, UserKeypair};
 use serde::{Deserialize, Serialize};
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::fs;
 
 #[derive(Serialize, Deserialize)]
@@ -170,50 +167,13 @@ pub const USER_KEY_FILE: &str = "user.key";
 /// Agent certificate file name.
 pub const AGENT_CERT_FILE: &str = "agent.cert";
 
-static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Atomically write `bytes` to `path` with mode `0o600` on Unix.
+/// Atomically write `bytes` to `path` with mode `0600` on Unix.
 pub async fn write_private_file(path: &Path, bytes: Vec<u8>) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).await.map_err(KeyError::from)?;
-
-    let file_name = path.file_name().ok_or_else(|| {
-        KeyError::from(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "invalid path: missing file name",
-        ))
-    })?;
-    let unique = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(
-        ".{}.{}.{}.tmp",
-        file_name.to_string_lossy(),
-        std::process::id(),
-        unique
-    ));
-
-    fs::write(&tmp_path, bytes).await.map_err(KeyError::from)?;
-
-    #[cfg(unix)]
-    {
-        let mut perms = fs::metadata(&tmp_path)
-            .await
-            .map_err(KeyError::from)?
-            .permissions();
-        perms.set_mode(0o600);
-        fs::set_permissions(&tmp_path, perms)
-            .await
-            .map_err(KeyError::from)?;
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, path).await {
-        let _ = fs::remove_file(&tmp_path).await;
-        return Err(KeyError::from(err));
-    }
-
-    Ok(())
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || crate::secret_file::write_secret_file(&path, &bytes))
+        .await
+        .map_err(|err| KeyError::from(std::io::Error::other(err)))?
+        .map_err(KeyError::from)
 }
 
 /// Pure resolution core for the default x0x identity directory:
