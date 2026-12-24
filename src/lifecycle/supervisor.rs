@@ -418,6 +418,30 @@ pub(crate) fn launchctl_domain_missing(output: &str, success: bool) -> bool {
     !success && output.contains("Could not find domain")
 }
 
+/// The value of a top-level `key` (written `"name = "`) in a `launchctl print`
+/// job dump. Top-level keys are indented by exactly one tab; nested blocks
+/// (coalitions, endpoints) are indented further.
+#[cfg(any(test, target_os = "macos"))]
+fn launchctl_print_value<'a>(output: &'a str, key: &str) -> Option<&'a str> {
+    output.lines().find_map(|line| {
+        let rest = line.strip_prefix('\t')?;
+        if rest.starts_with(['\t', ' ']) {
+            return None;
+        }
+        rest.strip_prefix(key).map(str::trim)
+    })
+}
+
+/// The loaded job's `ExitTimeOut` from `launchctl print`: how long launchd
+/// waits after SIGTERM before it sends SIGKILL.
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn parse_launchctl_exit_timeout(output: &str) -> Option<std::time::Duration> {
+    launchctl_print_value(output, "exit timeout = ")?
+        .parse()
+        .ok()
+        .map(std::time::Duration::from_secs)
+}
+
 /// Classify combined `launchctl print <domain>/<uid>/<label>` output
 /// (stdout and stderr together) and whether `launchctl` exited `0`.
 #[cfg(any(test, target_os = "macos"))]
@@ -433,21 +457,10 @@ pub(crate) fn parse_launchctl_print(output: &str, success: bool) -> LaunchdJobSt
             LaunchdJobState::Unknown
         };
     }
-    // Top-level keys of the job dump are indented by exactly one tab;
-    // nested blocks (coalitions, endpoints) are indented further.
-    let top_level = |key: &str| {
-        output.lines().find_map(|line| {
-            let rest = line.strip_prefix('\t')?;
-            if rest.starts_with(['\t', ' ']) {
-                return None;
-            }
-            rest.strip_prefix(key).map(str::trim)
-        })
-    };
-    let Some(state) = top_level("state = ") else {
+    let Some(state) = launchctl_print_value(output, "state = ") else {
         return LaunchdJobState::Unknown;
     };
-    let pid = top_level("pid = ")
+    let pid = launchctl_print_value(output, "pid = ")
         .and_then(|pid| pid.parse::<u32>().ok())
         .filter(|&pid| pid != 0);
     LaunchdJobState::Loaded {

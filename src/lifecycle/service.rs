@@ -741,9 +741,21 @@ const LAUNCHD_PID_TIMEOUT: Duration = Duration::from_secs(12);
 #[cfg(any(test, target_os = "macos"))]
 const LAUNCHD_PID_TIMEOUT_AFTER_ERROR: Duration = Duration::from_secs(2);
 
-/// Time budget to unload one launchd job.
+/// Time budget to unload one launchd job: launchd's documented default
+/// `ExitTimeOut` of 20 s plus [`LAUNCHD_BOOTOUT_MARGIN`].
 #[cfg(any(test, target_os = "macos"))]
-const LAUNCHD_BOOTOUT_TIMEOUT: Duration = Duration::from_secs(20);
+const LAUNCHD_BOOTOUT_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// Time for launchd to remove a job after it kills the process.
+#[cfg(any(test, target_os = "macos"))]
+const LAUNCHD_BOOTOUT_MARGIN: Duration = Duration::from_secs(5);
+
+/// The unload budget for a job whose `ExitTimeOut` is `exit_timeout`. It
+/// covers a launcher job, but no more: a job file can set any value.
+#[cfg(any(test, target_os = "macos"))]
+fn launchd_bootout_budget(exit_timeout: Duration) -> Duration {
+    exit_timeout.min(Duration::from_secs(LAUNCHER_EXIT_TIMEOUT_SECS)) + LAUNCHD_BOOTOUT_MARGIN
+}
 
 /// How long a job may stay loaded after a refused `bootout` before its x0xd
 /// process is sent SIGTERM.
@@ -811,10 +823,31 @@ fn launchd_print_state(
     host: &dyn AutostartHost,
     target: &str,
 ) -> crate::lifecycle::supervisor::LaunchdJobState {
-    use crate::lifecycle::supervisor::{parse_launchctl_print, LaunchdJobState};
+    launchd_print_job(host, target).0
+}
+
+/// The state of the job `target` and, when launchd reports it, its
+/// `ExitTimeOut`.
+#[cfg(any(test, target_os = "macos"))]
+fn launchd_print_job(
+    host: &dyn AutostartHost,
+    target: &str,
+) -> (
+    crate::lifecycle::supervisor::LaunchdJobState,
+    Option<Duration>,
+) {
+    use crate::lifecycle::supervisor::{
+        parse_launchctl_exit_timeout, parse_launchctl_print, LaunchdJobState,
+    };
     match host.run_captured("launchctl", &["print", target]) {
-        Ok(out) => parse_launchctl_print(&format!("{}{}", out.stdout, out.stderr), out.success),
-        Err(_) => LaunchdJobState::Unknown,
+        Ok(out) => {
+            let text = format!("{}{}", out.stdout, out.stderr);
+            (
+                parse_launchctl_print(&text, out.success),
+                parse_launchctl_exit_timeout(&text),
+            )
+        }
+        Err(_) => (LaunchdJobState::Unknown, None),
     }
 }
 
@@ -823,12 +856,13 @@ fn launchd_print_state(
 /// `bootout` can return before the job is gone, or fail while a teardown is
 /// under way, so only `launchctl print` decides success. A state that cannot
 /// be read never counts as unloaded. The daemon is not stopped first, because
-/// `KeepAlive` would start it again.
+/// `KeepAlive` would start it again. `timeout` grows to fit the job's own
+/// `ExitTimeOut` ([`launchd_bootout_budget`]).
 #[cfg(any(test, target_os = "macos"))]
 fn launchd_bootout_target_with(
     host: &dyn AutostartHost,
     target: &str,
-    timeout: Duration,
+    mut timeout: Duration,
     pause_fn: &dyn Fn(Duration),
     sigterm_fn: &dyn Fn(u32),
 ) -> Result<()> {
@@ -856,7 +890,10 @@ fn launchd_bootout_target_with(
             Some(LAUNCHD_SIGTERM_GRACE.max(clock.elapsed()) + launchd_backoff(LAUNCHD_MAX_ATTEMPTS))
         };
         loop {
-            let state = launchd_print_state(host, target);
+            let (state, exit_timeout) = launchd_print_job(host, target);
+            if let Some(exit_timeout) = exit_timeout {
+                timeout = timeout.max(launchd_bootout_budget(exit_timeout));
+            }
             let loaded_pid = match &state {
                 LaunchdJobState::NotLoaded => return Ok(()),
                 LaunchdJobState::Loaded { pid, .. } if refused => anyhow::bail!(
@@ -8643,6 +8680,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let host = FakeAutostartHost::new(dir.path(), |_, args| CommandOutcome {
             success: args.first().copied() == Some("/Query"),
+            exit_code: None,
             stderr: String::new(),
         });
         let wrapper_path = host.config.join("x0x").join(WINDOWS_WRAPPER_FILE_NAME);
@@ -10055,6 +10093,36 @@ mod tests {
             }
             assert_eq!(count_calls(&host, "launchctl bootout"), 4);
             assert_eq!(host.paused.get(), LAUNCHD_BOOTOUT_TIMEOUT);
+        }
+    }
+
+    #[test]
+    fn bootout_waits_longer_than_the_exit_timeout_of_the_job() {
+        for (exit_timeout, budget) in [
+            (None, 25),
+            (Some(5), 25),
+            (Some(20), 25),
+            (Some(LAUNCHER_EXIT_TIMEOUT_SECS), 65),
+            (Some(3600), 65),
+        ] {
+            let line = exit_timeout.map_or_else(String::new, |s| format!("\texit timeout = {s}\n"));
+            let print = format!("x = {{\n\tstate = running\n\tpid = 5128\n{line}}}\n");
+            let host = FakeSupervisorHost::new(
+                Path::new("/nonexistent"),
+                scripted(vec![
+                    ("bootout", vec![exited(0, "")]),
+                    // The longer budget holds once the dump is unreadable.
+                    (
+                        "print",
+                        vec![captured(true, &print, ""), captured(true, "", "")],
+                    ),
+                ]),
+            );
+            let err = launchd_bootout_target(&host, GUI_JOB)
+                .expect_err("the job is never unloaded")
+                .to_string();
+            assert!(err.contains(&format!("after {budget} s")), "{err}");
+            assert_eq!(host.paused.get(), Duration::from_secs(budget));
         }
     }
 

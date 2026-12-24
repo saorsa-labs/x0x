@@ -8,6 +8,7 @@ use crate::cli::commands::recovery_io::{
     harden_process_memory, show_and_confirm_new_phrase, SecretPrompter,
 };
 use crate::lifecycle::service;
+use crate::server::InstanceLock;
 use x0x_api::{daemon_paths, owner_quarantine};
 use x0x_identity::identity::UserKeypair;
 use x0x_identity::profile::{KeySource, OwnerProfile, KEY_SOURCE_PHRASE_V1};
@@ -868,7 +869,8 @@ fn same_file_path(a: &Path, b: &Path) -> bool {
 pub(crate) enum AdoptBlocker {
     /// A supervisor runs x0xd or would start it again.
     Supervised,
-    /// An x0xd process runs without a supervisor.
+    /// An x0xd process runs without a supervisor, or something holds the
+    /// data directory's instance lock.
     Unsupervised,
 }
 
@@ -883,11 +885,26 @@ fn adopt_blocker(
         Some(AdoptBlocker::Supervised)
     } else if live_pid(data_dir).is_some()
         || daemon_listening_at_port_file(&data_dir.join("api.port"))
+        || instance_lock_blocks_adopt(data_dir)
     {
         Some(AdoptBlocker::Unsupervised)
     } else {
         None
     }
+}
+
+/// The kernel lock also reveals a holder that the pid check cannot: on
+/// Windows, without a recorded pid, or in a process not named `x0xd`. A lock
+/// that cannot be checked blocks too.
+fn instance_lock_blocks_adopt(data_dir: &Path) -> bool {
+    InstanceLock::is_held(data_dir).unwrap_or_else(|error| {
+        eprintln!(
+            "warning: cannot check the x0xd instance lock in {} ({error}); assuming that x0xd \
+             is running",
+            data_dir.display()
+        );
+        true
+    })
 }
 
 fn refuse_adopt_if(blocker: Option<AdoptBlocker>, instance: Option<&str>) -> Result<()> {
@@ -1654,6 +1671,61 @@ mod tests {
             assert!(err.contains("`x0x stop`"), "{err}");
             assert_eq!(fixture.owner_bytes(), before);
         }
+    }
+
+    #[tokio::test]
+    async fn adopt_refuses_while_the_instance_lock_is_held() {
+        use crate::file_lock::{open_lock_file, try_lock_exclusive};
+
+        let fixture = AdoptFixture::new().await;
+        let before = fixture.owner_bytes();
+        let data_dir = fixture.data_dir();
+        let lock_path = data_dir.join("instance.lock");
+        let holder = open_lock_file(&lock_path).unwrap();
+        assert!(try_lock_exclusive(&holder).unwrap());
+        assert_eq!(holder.metadata().unwrap().len(), 0, "no pid is recorded");
+        assert_eq!(service::live_instance_x0xd_pid(&data_dir), None);
+
+        let err = fixture
+            .adopt(None, |_| {
+                adopt_blocker(&data_dir, || false, service::live_instance_x0xd_pid)
+            })
+            .await
+            .expect_err("a held instance lock must block adopt")
+            .to_string();
+        assert!(err.contains("`x0x stop`"), "{err}");
+        assert_eq!(fixture.owner_bytes(), before);
+    }
+
+    #[tokio::test]
+    async fn adopt_refuses_when_the_instance_lock_cannot_be_checked() {
+        let fixture = AdoptFixture::new().await;
+        let before = fixture.owner_bytes();
+        let data_dir = fixture.data_dir();
+        std::fs::create_dir(data_dir.join("instance.lock")).unwrap();
+        InstanceLock::is_held(&data_dir).expect_err("a directory is not a lock file");
+
+        fixture
+            .adopt(None, |_| {
+                adopt_blocker(&data_dir, || false, service::live_instance_x0xd_pid)
+            })
+            .await
+            .expect_err("an unknown lock state must block adopt");
+        assert_eq!(fixture.owner_bytes(), before);
+    }
+
+    #[tokio::test]
+    async fn adopt_proceeds_without_a_lock_file_and_does_not_create_one() {
+        let fixture = AdoptFixture::new().await;
+        let data_dir = fixture.data_dir();
+        let report = fixture
+            .adopt(None, |_| {
+                adopt_blocker(&data_dir, || false, service::live_instance_x0xd_pid)
+            })
+            .await
+            .unwrap();
+        assert!(report.copied_source);
+        assert!(!data_dir.join("instance.lock").exists());
     }
 
     #[tokio::test]
