@@ -7323,6 +7323,54 @@ pub(in crate::server) async fn offer_signed_public_kv_catchup(
     }
 }
 
+/// #2415: ask an ahead active peer for a commit-log catch-up page when this
+/// daemon is an active member of a non-quarantined `SignedPublic` group whose
+/// local `state_revision` lags `observed_revision`. Throttled by
+/// `treekem_catchup_throttle` so repeated cards or KV skews do not flood.
+pub(in crate::server) async fn request_signed_public_catchup_if_behind(
+    state: &Arc<AppState>,
+    group_key: &str,
+    peer: AgentId,
+    observed_revision: u64,
+) -> bool {
+    if state.shutdown_started.is_cancelled() {
+        return false;
+    }
+    let local_hex = hex::encode(state.agent.agent_id().as_bytes());
+    let peer_hex = hex::encode(peer.as_bytes());
+    if peer_hex == local_hex {
+        return false;
+    }
+    let Some((resolved_key, from_revision)) = ({
+        let groups = state.named_groups.read().await;
+        crate::server::resolve_group_entry_locked(&groups, group_key).and_then(|(key, info)| {
+            if is_signed_public_catchup_group(info)
+                && info.has_active_member(&local_hex)
+                && info.has_active_member(&peer_hex)
+                && observed_revision > info.state_revision
+            {
+                Some((key.to_string(), info.state_revision))
+            } else {
+                None
+            }
+        })
+    }) else {
+        return false;
+    };
+    let throttle_key = format!("{resolved_key}:{peer_hex}:{from_revision}:0");
+    {
+        let mut throttle = state.treekem_catchup_throttle.write().await;
+        if throttle
+            .get(&throttle_key)
+            .is_some_and(|last| last.elapsed() < TREEKEM_CATCHUP_THROTTLE)
+        {
+            return false;
+        }
+        throttle.insert(throttle_key, tokio::time::Instant::now());
+    }
+    request_treekem_catchup_page(state, &resolved_key, &peer).await
+}
+
 pub(in crate::server) async fn stop_named_group_metadata_listener(
     state: &AppState,
     group_id: &str,
@@ -11784,12 +11832,29 @@ async fn current_treekem_epoch(state: &AppState, group_id: &str) -> Option<u64> 
     Some(epoch)
 }
 
+/// #2415: whether `info` is an active, non-quarantined `SignedPublic` group
+/// eligible for multi-revision catch-up over the existing commit-log paging
+/// protocol.
+fn is_signed_public_catchup_group(info: &x0x::groups::GroupInfo) -> bool {
+    !info.withdrawn
+        && info.fork_quarantine.is_none()
+        && info.policy.confidentiality == x0x::groups::GroupConfidentiality::SignedPublic
+        && info.secure_plane != x0x::mls::SecureGroupPlane::TreeKem
+}
+
 fn authorized_treekem_membership_event_for_queue(
     info: &x0x::groups::GroupInfo,
     event: &NamedGroupMetadataEvent,
     sender_hex: &str,
 ) -> bool {
     if info.withdrawn {
+        return false;
+    }
+    let is_signed_public = info.policy.confidentiality
+        == x0x::groups::GroupConfidentiality::SignedPublic
+        && info.secure_plane != x0x::mls::SecureGroupPlane::TreeKem;
+    // #2415: a fork-quarantined SignedPublic group queues nothing.
+    if is_signed_public && info.fork_quarantine.is_some() {
         return false;
     }
     match event {
@@ -11799,11 +11864,17 @@ fn authorized_treekem_membership_event_for_queue(
             // pattern above).
             owner_mandate: _,
             commit: Some(_),
-            treekem_commit_b64: Some(_),
-            treekem_epoch: Some(_),
+            treekem_commit_b64,
+            treekem_epoch,
             ..
         } => {
-            actor == sender_hex
+            let plane_fields_ok = if is_signed_public {
+                treekem_commit_b64.is_none() && treekem_epoch.is_none()
+            } else {
+                treekem_commit_b64.is_some() && treekem_epoch.is_some()
+            };
+            plane_fields_ok
+                && actor == sender_hex
                 && info
                     .caller_role(actor)
                     .is_some_and(|r| r.at_least(x0x::groups::GroupRole::Admin))
@@ -11816,12 +11887,16 @@ fn authorized_treekem_membership_event_for_queue(
             treekem_epoch,
             ..
         } => {
+            let admin_plane_fields_ok = if is_signed_public {
+                treekem_commit_b64.is_none() && treekem_epoch.is_none()
+            } else {
+                treekem_commit_b64.is_some() && treekem_epoch.is_some()
+            };
             let admin_remove = actor == sender_hex
                 && info
                     .caller_role(actor)
                     .is_some_and(|r| r.at_least(x0x::groups::GroupRole::Admin))
-                && treekem_commit_b64.is_some()
-                && treekem_epoch.is_some();
+                && admin_plane_fields_ok;
             let self_leave = sender_hex == agent_id
                 && actor == sender_hex
                 && info.has_active_member(sender_hex)
@@ -11837,7 +11912,9 @@ fn authorized_treekem_membership_event_for_queue(
             treekem_commit_b64,
             treekem_epoch,
             ..
-        } if treekem_commit_b64.is_some() == treekem_epoch.is_some() => {
+        } if (is_signed_public && treekem_commit_b64.is_none() && treekem_epoch.is_none())
+            || (!is_signed_public && treekem_commit_b64.is_some() == treekem_epoch.is_some()) =>
+        {
             actor == sender_hex
                 && info
                     .caller_role(actor)
@@ -11848,11 +11925,17 @@ fn authorized_treekem_membership_event_for_queue(
             requester_agent_id,
             request_id,
             commit: Some(_),
-            treekem_commit_b64: Some(_),
-            treekem_epoch: Some(_),
+            treekem_commit_b64,
+            treekem_epoch,
             ..
         } => {
-            actor == sender_hex
+            let plane_fields_ok = if is_signed_public {
+                treekem_commit_b64.is_none() && treekem_epoch.is_none()
+            } else {
+                treekem_commit_b64.is_some() && treekem_epoch.is_some()
+            };
+            plane_fields_ok
+                && actor == sender_hex
                 && info
                     .caller_role(actor)
                     .is_some_and(|r| r.at_least(x0x::groups::GroupRole::Admin))
@@ -11977,6 +12060,22 @@ fn treekem_state_frontier_gap_reason(
     local_epoch: Option<u64>,
 ) -> Option<String> {
     if info.withdrawn {
+        return None;
+    }
+    // #2415: active members of a non-quarantined SignedPublic group can fall
+    // more than one revision behind (e.g. under heavy load or after downtime)
+    // where #1105 single-revision bootstrap catch-up intentionally refuses
+    // to apply. Queue the ahead membership event and request commit-log
+    // catch-up pages, while leaving adjacent-revision prev_state_hash
+    // mismatches on the normal apply path so fork detection is preserved.
+    if is_signed_public_catchup_group(info) {
+        if !info.has_active_member(local_agent_hex) {
+            return None;
+        }
+        let frontier = treekem_membership_event_frontier(event)?;
+        if frontier.commit.revision > info.state_revision.saturating_add(1) {
+            return Some("revision_gap".to_string());
+        }
         return None;
     }
     if info.secure_plane != x0x::mls::SecureGroupPlane::TreeKem {
@@ -16562,6 +16661,10 @@ pub(in crate::server) async fn handle_treekem_catchup_response(
                         Some(author) => author,
                         None => apply_sender,
                     };
+                // #2415: a SignedPublic commit relayed by another active
+                // member applies as its verified signer.
+                let apply_sender =
+                    signed_public_catchup_relay_author(&response_info, &event).unwrap_or(apply_sender);
                 // #1623: rule (b) gates a pre-Welcome page link (see
                 // `refuse_unarmed_pre_welcome_page_link`).
                 let page_link = named_group_metadata_event_commit(&event)
@@ -17962,6 +18065,75 @@ async fn rearm_one_stopped_treekem_catchup_page(
             peer_hex,
             TREEKEM_PAGE_STOP_REARM_REASON,
         ));
+}
+
+/// #2415: a SignedPublic catch-up page can come from any active member,
+/// not only the admin that signed the commits. Apply checks actor ==
+/// sender, so a page relayed by another member would be refused and the
+/// lagging member would stay stuck. For a non-quarantined SignedPublic
+/// group, return the commit signer when the event carries a signed commit,
+/// names that signer as actor, carries no TreeKEM payload a relay could
+/// swap, and the commit signature verifies. The normal apply checks
+/// (commit chain, authority, fork and quarantine) still run unchanged.
+fn signed_public_catchup_relay_author(
+    info: &x0x::groups::GroupInfo,
+    event: &NamedGroupMetadataEvent,
+) -> Option<AgentId> {
+    if !is_signed_public_catchup_group(info) {
+        return None;
+    }
+    let no_treekem =
+        |commit_b64: &Option<String>, epoch: &Option<u64>| commit_b64.is_none() && epoch.is_none();
+    let (actor, commit) = match event {
+        NamedGroupMetadataEvent::MemberAdded {
+            actor,
+            commit: Some(commit),
+            treekem_commit_b64,
+            treekem_welcome_b64,
+            treekem_epoch,
+            ..
+        } if no_treekem(treekem_commit_b64, treekem_epoch) && treekem_welcome_b64.is_none() => {
+            (actor, commit)
+        }
+        NamedGroupMetadataEvent::MemberRemoved {
+            actor,
+            commit: Some(commit),
+            treekem_commit_b64,
+            treekem_epoch,
+            ..
+        }
+        | NamedGroupMetadataEvent::MemberBanned {
+            actor,
+            commit: Some(commit),
+            treekem_commit_b64,
+            treekem_epoch,
+            ..
+        }
+        | NamedGroupMetadataEvent::JoinRequestApproved {
+            actor,
+            commit: Some(commit),
+            treekem_commit_b64,
+            treekem_epoch,
+            ..
+        } if no_treekem(treekem_commit_b64, treekem_epoch) => (actor, commit),
+        NamedGroupMetadataEvent::MemberRoleUpdated {
+            actor,
+            commit: Some(commit),
+            ..
+        } => (actor, commit),
+        // JoinRequestRejected is deliberately excluded: join-request records
+        // are not covered by state_hash, and a pre-#1623 unbound rejection is
+        // accepted on actor == sender alone, so promoting a relayed rejection
+        // to its signer would let any active member redirect it to another
+        // pending request. Honest relays never serve rejections anyway
+        // (relayable_state_only_link excludes them).
+        _ => return None,
+    };
+    if actor != &commit.committed_by {
+        return None;
+    }
+    commit.verify_structure().ok()?;
+    parse_agent_id_hex(&commit.committed_by).ok()
 }
 
 fn verified_catchup_member_removed_author(
@@ -23931,6 +24103,24 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                         verdict.admitted_trust.as_ref(),
                     )
                     .await;
+                }
+                if is_signed_public_catchup_group(&info)
+                    && info.has_active_member(&local_agent_hex)
+                    && card.revision > info.state_revision
+                    && sender_hex != local_agent_hex
+                {
+                    let task_state = Arc::clone(state);
+                    let task_group = resolved_group_key.clone();
+                    let observed_revision = card.revision;
+                    let _ = state.spawn_detached(async move {
+                        let _ = request_signed_public_catchup_if_behind(
+                            &task_state,
+                            &task_group,
+                            sender,
+                            observed_revision,
+                        )
+                        .await;
+                    });
                 }
             }
             ApplyMetadataResult::ACCEPTED_CONTINUE
@@ -31229,6 +31419,7 @@ async fn handle_open_join_request(
     };
 
     publish_named_group_metadata_event(&state, &metadata_topic, &event).await;
+    remember_treekem_membership_event(&state, &event).await;
     spawn_public_group_bootstrap_delivery(&state);
     spawn_named_group_event_delivery_to_active_members(&state, &bootstrap_group, &event, &[]);
     maybe_publish_group_card_after_state_change(&state, &group_key).await;
@@ -33011,6 +33202,7 @@ pub(in crate::server) async fn add_named_group_member(
     };
 
     publish_named_group_metadata_event(&state, &metadata_topic, &event).await;
+    remember_treekem_membership_event(&state, &event).await;
     if bootstrap_group.policy.confidentiality == x0x::groups::GroupConfidentiality::SignedPublic {
         spawn_public_group_bootstrap_delivery(&state);
     }
@@ -33655,6 +33847,7 @@ pub(in crate::server) async fn remove_named_group_member(
     if !drop_initial_volley(&event) {
         publish_named_group_metadata_event(&state, &metadata_topic, &event).await;
     }
+    remember_treekem_membership_event(&state, &event).await;
     // ADR 0030 §5: the removal is committed, so the bootstrap debt to this
     // member no longer exists.
     cancel_public_group_bootstrap_obligations_for_removal(&state, &agent_id_hex, &delivery_roster)
@@ -39211,6 +39404,7 @@ pub(in crate::server) async fn leave_group(
         );
     }
     publish_named_group_metadata_event(&state, &metadata_topic, &event).await;
+    remember_treekem_membership_event(&state, &event).await;
     spawn_named_group_event_delivery_to_active_members(&state, &delivery_roster, &event, &[]);
     maybe_publish_group_card_after_state_change(&state, &id).await;
 
@@ -41512,6 +41706,7 @@ pub(in crate::server) async fn ban_group_member(
     if !drop_initial_volley(&event) {
         publish_named_group_metadata_event(&state, &metadata_topic, &event).await;
     }
+    remember_treekem_membership_event(&state, &event).await;
     // #344: a lost `MemberBanned` leaves the banned peer holding its roster
     // entry and key material exactly like a lost removal — the banned member
     // has no reason to poll for what it cannot see coming. Bounded resend.
@@ -43409,6 +43604,7 @@ pub(in crate::server) async fn approve_join_request(
         commit: Some(commit),
     };
     publish_named_group_metadata_event(&state, &metadata_topic, &event).await;
+    remember_treekem_membership_event(&state, &event).await;
 
     // Direct + delayed delivery of the signed JoinRequestApproved to every
     // non-local active member (the already-present witnesses) AND the new
@@ -62262,6 +62458,8 @@ pub(in crate::server) mod tests {
     mod issue2202_welcome_listener;
     mod issue2207_join_result_lanes;
     mod issue2411_group_state_and_discover;
+    #[path = "issue2415_signed_public_multi_revision_catchup.rs"]
+    mod issue2415_signed_public_multi_revision_catchup;
     mod issue2462_join_status_local_wait;
     mod issue2464_policy_confidentiality_upgrade;
     mod issue2507_secure_send_single_row;

@@ -1741,10 +1741,17 @@ fn install_public_kv_revision_catchup(
     let queue = Arc::new(std::sync::Mutex::new(Vec::new()));
     // Do not capture `ctx`. Clones share `skew_hook`, so a hook that owns a
     // clone keeps that context's roster, watch sender, and queue alive after
-    // the caller drops it. `note_public_revision_skew` already admits only a
-    // valid context, an active member, and exactly one revision of lag.
+    // the caller drops it. `note_public_revision_skew` admits a valid context
+    // and an active writer, and either exactly one revision of peer lag
+    // (#1105 snapshot offer) or two or more revisions of local lag
+    // (#2415 commit-log catch-up pull).
     ctx.set_revision_skew_hook(Arc::new(move |skew| {
-        if skew.signed_revision.saturating_add(1) != skew.local_revision {
+        let offer_one_rev = skew.signed_revision.saturating_add(1) == skew.local_revision;
+        // #2415: when this node lags the verified KV author by more than one
+        // revision, pull commit-log catch-up pages from the author (leaving the
+        // 1-revision skew path to #1105 single-revision bootstrap push).
+        let pull_multi_rev = skew.signed_revision > skew.local_revision.saturating_add(1);
+        if !offer_one_rev && !pull_multi_rev {
             return;
         }
         let Some(state) = state.upgrade() else {
@@ -1775,13 +1782,23 @@ fn install_public_kv_revision_catchup(
             author,
         };
         if !state.spawn_detached(async move {
-            super::named_groups::offer_signed_public_kv_catchup(
-                &task_state,
-                &task_group,
-                signed_revision,
-                author,
-            )
-            .await;
+            if offer_one_rev {
+                super::named_groups::offer_signed_public_kv_catchup(
+                    &task_state,
+                    &task_group,
+                    signed_revision,
+                    author,
+                )
+                .await;
+            } else {
+                let _ = super::named_groups::request_signed_public_catchup_if_behind(
+                    &task_state,
+                    &task_group,
+                    author,
+                    signed_revision,
+                )
+                .await;
+            }
             drop(guard);
         }) {
             tracing::debug!(
