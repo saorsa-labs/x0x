@@ -3008,7 +3008,9 @@ enum GroupSub {
         group_id: String,
         /// Agent ID.
         agent_id: String,
-        /// Optional display name to store locally for that member.
+        /// Optional display name for that member (kept local for hidden or
+        /// encrypted groups; published in metadata events for public
+        /// discoverable groups).
         #[arg(long)]
         display_name: Option<String>,
         /// Base64 TreeKEM key package for direct-add to encrypted groups

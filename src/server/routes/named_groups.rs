@@ -6205,6 +6205,60 @@ enum MetadataPublishOutcome {
     TimedOut,
 }
 
+/// #2499: Hidden and MlsEncrypted groups must not publish human-readable
+/// labels (display_name, group_name) on unencrypted gossip topics
+/// (.meta, .chat/general), because any node on the same plane can
+/// subscribe to those topics and read plaintext JSON payloads.
+pub(in crate::server) fn group_suppresses_plaintext_wire_labels(
+    policy: &x0x::groups::GroupPolicy,
+) -> bool {
+    policy.discoverability == x0x::groups::GroupDiscoverability::Hidden
+        || policy.confidentiality == x0x::groups::GroupConfidentiality::MlsEncrypted
+}
+
+fn wire_display_name_for_policy(
+    policy: &x0x::groups::GroupPolicy,
+    display_name: Option<String>,
+) -> Option<String> {
+    if group_suppresses_plaintext_wire_labels(policy) {
+        None
+    } else {
+        display_name
+    }
+}
+
+fn build_chat_group_event_announcement(
+    policy: &x0x::groups::GroupPolicy,
+    event: &str,
+    agent_hex: &str,
+    display_name: Option<&str>,
+    group_id: Option<&str>,
+    group_name: &str,
+) -> Option<Vec<u8>> {
+    if group_suppresses_plaintext_wire_labels(policy) {
+        return None;
+    }
+    let display = display_name
+        .map(str::to_string)
+        .unwrap_or_else(|| agent_hex[..8.min(agent_hex.len())].to_string());
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut announcement = serde_json::json!({
+        "type": "group_event",
+        "event": event,
+        "agent_id": agent_hex,
+        "display_name": display,
+        "group_name": group_name,
+        "ts": ts,
+    });
+    if let Some(gid) = group_id {
+        announcement["group_id"] = serde_json::Value::String(gid.to_string());
+    }
+    Some(announcement.to_string().into_bytes())
+}
+
 async fn publish_named_group_metadata_event(
     state: &AppState,
     metadata_topic: &str,
@@ -25199,7 +25253,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 revision,
                 actor: inviter_agent_id.clone(),
                 agent_id: member_agent_id.clone(),
-                display_name: display_name.clone(),
+                display_name: wire_display_name_for_policy(&next.policy, display_name.clone()),
                 treekem_commit_b64: treekem_commit.map(|c| BASE64.encode(c)),
                 treekem_welcome_b64: None,
                 welcome_ref,
@@ -25793,10 +25847,12 @@ pub(in crate::server) async fn create_named_group(
                     role: info
                         .caller_role(&creator_hex)
                         .unwrap_or(x0x::groups::GroupRole::Admin),
-                    display_name: info
-                        .members_v2
-                        .get(&creator_hex)
-                        .and_then(|member| member.display_name.clone()),
+                    display_name: wire_display_name_for_policy(
+                        &info.policy,
+                        info.members_v2
+                            .get(&creator_hex)
+                            .and_then(|member| member.display_name.clone()),
+                    ),
                     inviter_agent_id: creator_hex.clone(),
                     invite_secret: String::new(),
                     ts_ms: info
@@ -25978,43 +26034,35 @@ pub(in crate::server) async fn create_named_group(
             // it off the request task keeps the handler unblocked when the
             // gossip publish path is slow.
             let agent_hex = hex::encode(agent_id.as_bytes());
-            let display = info
-                .display_names
-                .get(&agent_hex)
-                .cloned()
-                .unwrap_or_else(|| agent_hex[..8].to_string());
-            let announcement = serde_json::json!({
-                "type": "group_event",
-                "event": "created",
-                "agent_id": agent_hex,
-                "display_name": display,
-                "group_name": info.name,
-                "ts": std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs(),
-            });
-            let state_for_chat = Arc::clone(&state);
-            let chat_topic_for_chat = chat_topic.clone();
-            let announcement_bytes = announcement.to_string().into_bytes();
-            // #1269: shutdown-owned; it holds the AppState across the delay.
-            state.spawn_detached(async move {
-                tokio::select! {
-                    biased;
-                    () = state_for_chat.shutdown_started.cancelled() => return,
-                    () = tokio::time::sleep(GROUP_BACKGROUND_PUBLISH_DELAY) => {}
-                }
-                let result = tokio::select! {
-                    biased;
-                    () = state_for_chat.shutdown_started.cancelled() => return,
-                    res = state_for_chat
-                        .agent
-                        .publish(&chat_topic_for_chat, announcement_bytes) => res,
-                };
-                if let Err(e) = result {
-                    tracing::debug!(topic = %chat_topic_for_chat, "chat-create publish failed: {e}");
-                }
-            });
+            if let Some(announcement_bytes) = build_chat_group_event_announcement(
+                &info.policy,
+                "created",
+                &agent_hex,
+                info.display_names.get(&agent_hex).map(String::as_str),
+                None,
+                &info.name,
+            ) {
+                let state_for_chat = Arc::clone(&state);
+                let chat_topic_for_chat = chat_topic.clone();
+                // #1269: shutdown-owned; it holds the AppState across the delay.
+                state.spawn_detached(async move {
+                    tokio::select! {
+                        biased;
+                        () = state_for_chat.shutdown_started.cancelled() => return,
+                        () = tokio::time::sleep(GROUP_BACKGROUND_PUBLISH_DELAY) => {}
+                    }
+                    let result = tokio::select! {
+                        biased;
+                        () = state_for_chat.shutdown_started.cancelled() => return,
+                        res = state_for_chat
+                            .agent
+                            .publish(&chat_topic_for_chat, announcement_bytes) => res,
+                    };
+                    if let Err(e) = result {
+                        tracing::debug!(topic = %chat_topic_for_chat, "chat-create publish failed: {e}");
+                    }
+                });
+            }
 
             (
                 StatusCode::CREATED,
@@ -30159,13 +30207,14 @@ fn build_signed_member_joined_resend(
                 && info.secure_plane == x0x::mls::SecureGroupPlane::Gss
         })
         .map(|kp| BASE64.encode(&kp.public_bytes));
+    let wire_display_name = wire_display_name_for_policy(&info.policy, display_name.clone());
     let canonical = canonical_member_joined_bytes(
         &info.mls_group_id,
         Some(&stable_id_for_event),
         joiner_hex,
         &member_pubkey_b64,
         x0x::groups::GroupRole::Member,
-        display_name.as_deref(),
+        wire_display_name.as_deref(),
         &invite.inviter,
         &invite.invite_secret,
         now_ms,
@@ -30192,7 +30241,7 @@ fn build_signed_member_joined_resend(
                 member_agent_id: joiner_hex.to_string(),
                 member_public_key_b64: member_pubkey_b64,
                 role: x0x::groups::GroupRole::Member,
-                display_name: display_name.clone(),
+                display_name: wire_display_name,
                 inviter_agent_id: invite.inviter.clone(),
                 invite_secret: invite.invite_secret.clone(),
                 ts_ms: now_ms,
@@ -31214,7 +31263,7 @@ async fn handle_open_join_request(
         revision,
         actor: actor_hex,
         agent_id: sender_hex,
-        display_name,
+        display_name: wire_display_name_for_policy(&bootstrap_group.policy, display_name),
         treekem_commit_b64: None,
         treekem_welcome_b64: None,
         welcome_ref: None,
@@ -32101,6 +32150,7 @@ pub(super) async fn join_group_via_invite_inner(
             .await;
 
             let chat_topic = info.general_chat_topic();
+            let join_policy = info.policy.clone();
 
             // #458 (review r2): the joiner must NOT durably record an
             // unconfirmed join. The stub is inserted in MEMORY so the
@@ -32641,30 +32691,20 @@ pub(super) async fn join_group_via_invite_inner(
             // Announce join on the chat topic so the inviter sees us —
             // attempt-owned and delayed like every other background send.
             let agent_hex = joiner_hex.clone();
-            let display = req
-                .display_name
-                .clone()
-                .unwrap_or_else(|| agent_hex[..8].to_string());
-            let announcement = serde_json::json!({
-                "type": "group_event",
-                "event": "joined",
-                "agent_id": agent_hex,
-                "display_name": display,
-                "group_id": group_id_hex,
-                "group_name": invite.group_name,
-                "ts": std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs(),
-            });
-            {
+            if let Some(announcement_bytes) = build_chat_group_event_announcement(
+                &join_policy,
+                "joined",
+                &agent_hex,
+                req.display_name.as_deref(),
+                Some(&group_id_hex),
+                &invite.group_name,
+            ) {
                 let owner_state = Arc::clone(&state);
                 let owner_group = group_id_hex.clone();
                 let owner_event_group = stable_id_for_event.clone();
                 let owner_member = joiner_hex.clone();
                 let owner_attempt = installed_attempt_id.clone();
                 let chat_topic_for_join = chat_topic.clone();
-                let announcement_bytes = announcement.to_string().into_bytes();
                 spawn_attempt_task_under_guard(
                     &state,
                     &stable_id_for_event,
@@ -32983,7 +33023,7 @@ pub(in crate::server) async fn add_named_group_member(
             revision,
             actor: actor_hex,
             agent_id: agent_hex.clone(),
-            display_name: req.display_name,
+            display_name: wire_display_name_for_policy(&bootstrap_group.policy, req.display_name),
             treekem_commit_b64: None,
             treekem_welcome_b64: None,
             welcome_ref: None,
@@ -33134,7 +33174,7 @@ async fn add_treekem_named_group_member(
         member_agent_id: agent_hex.clone(),
         member_public_key_b64: String::new(),
         role: x0x::groups::GroupRole::Member,
-        display_name: req.display_name.clone(),
+        display_name: wire_display_name_for_policy(&next.policy, req.display_name.clone()),
         inviter_agent_id: actor_hex.clone(),
         invite_secret: String::new(),
         ts_ms: now_ms,
@@ -33281,7 +33321,7 @@ async fn add_treekem_named_group_member(
         revision,
         actor: actor_hex,
         agent_id: agent_hex.clone(),
-        display_name: req.display_name,
+        display_name: wire_display_name_for_policy(&next.policy, req.display_name),
         treekem_commit_b64: Some(base64::engine::general_purpose::STANDARD.encode(out.commit)),
         treekem_welcome_b64: None,
         welcome_ref: Some(welcome_ref),
@@ -40946,7 +40986,13 @@ pub(in crate::server) async fn update_named_group(
         description: desc_update,
         commit: Some(commit),
     };
-    publish_named_group_metadata_event(&state, &metadata_topic, &event).await;
+    // #2499: GroupMetadataUpdated carries the new name/description in
+    // plaintext, so Hidden or MlsEncrypted groups must not gossip it on
+    // the .meta topic. The full event still goes to active members over
+    // encrypted direct deliveries and stays in the TreeKEM catch-up log below.
+    if !group_suppresses_plaintext_wire_labels(&delivery_roster.policy) {
+        publish_named_group_metadata_event(&state, &metadata_topic, &event).await;
+    }
     // #1623: the catch-up log serves this signed link to a joiner whose gap holds it.
     remember_treekem_membership_event(&state, &event).await;
     spawn_named_group_event_delivery_to_active_members(&state, &delivery_roster, &event, &[]);
@@ -62185,6 +62231,7 @@ pub(in crate::server) mod tests {
     mod issue2411_group_state_and_discover;
     mod issue2462_join_status_local_wait;
     mod issue2464_policy_confidentiality_upgrade;
+    mod issue2499_hidden_group_wire_labels;
     mod issue2507_secure_send_single_row;
     mod issue2508_invite_public_meta;
     mod issue2580_state_only_gap_catchup;
@@ -64394,8 +64441,8 @@ pub(in crate::server) mod tests {
             let b_task_handles = abort_handles_for(&attempt_b);
             assert_eq!(
                 b_task_handles.len(),
-                5,
-                "B's route spawned five owned tasks"
+                4,
+                "B's route spawned four owned tasks (#2499: a hidden group is not announced)"
             );
             // 5. B's stored bytes reach the authority: the real apply
             //    stages the typed consumed refusal for EXACTLY B's attempt.
@@ -64553,7 +64600,7 @@ pub(in crate::server) mod tests {
             //     finalized AT THE APPLY SITE (seat wins: no outcome, no
             //     stub teardown, registry entry gone, tasks aborted).
             let a_task_handles = abort_handles_for(&attempt_a);
-            assert_eq!(a_task_handles.len(), 5);
+            assert_eq!(a_task_handles.len(), 4);
             let (event, attestation) = staged_a;
             handle_join_result_message(
                 &joiner_a_state,
@@ -66851,8 +66898,8 @@ pub(in crate::server) mod tests {
         }
 
         /// #477 (r7 item 2): EVERY task the REAL route spawns for the
-        /// attempt is registered by the reserve-then-spawn helper (five:
-        /// initial + delayed deliveries, replay, announcement, poll) and is
+        /// attempt is registered by the reserve-then-spawn helper (four:
+        /// initial + delayed deliveries, replay, poll) and is
         /// ABORTED when a valid refusal through the REAL arm finalizes the
         /// attempt.
         #[tokio::test]
@@ -66879,13 +66926,13 @@ pub(in crate::server) mod tests {
             };
             assert_eq!(polls, 1, "the join-result poll is registered at return");
             assert_eq!(
-                tasks, 4,
-                "initial delivery, delayed delivery, delayed replay, announcement — all registered"
+                tasks, 3,
+                "initial delivery, delayed delivery, delayed replay — all registered (#2499: a hidden group is not announced)"
             );
             let handles = abort_handles_for(&attempt_id);
             assert_eq!(
                 handles.len(),
-                5,
+                4,
                 "every route-spawned task went through the reserve-then-spawn helper"
             );
             assert!(
