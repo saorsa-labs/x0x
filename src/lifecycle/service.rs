@@ -3991,6 +3991,18 @@ fn launchd_user_domains(host: &dyn AutostartHost) -> [String; 2] {
     [host.gui_domain(), format!("user/{}", host.uid())]
 }
 
+/// The state of job `label` in each launchd domain of this user.
+#[cfg(all(unix, any(test, target_os = "macos")))]
+fn launchd_job_states(
+    host: &dyn AutostartHost,
+    label: &str,
+) -> [(String, crate::lifecycle::supervisor::LaunchdJobState); 2] {
+    launchd_user_domains(host).map(|domain| {
+        let state = launchd_print_state(host, &format!("{domain}/{label}"));
+        (domain, state)
+    })
+}
+
 /// Unload `label` from both launchd domains of this user.
 #[cfg(all(unix, any(test, target_os = "macos")))]
 fn launchd_bootout_all(host: &dyn AutostartHost, label: &str) -> Result<()> {
@@ -4022,10 +4034,7 @@ fn replace_launchd_job(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error).with_context(|| format!("read {}", plist.display())),
     };
-    let before = launchd_user_domains(host).map(|domain| {
-        let state = launchd_print_state(host, &format!("{domain}/{label}"));
-        (domain, state)
-    });
+    let before = launchd_job_states(host, label);
     let old_pid = daemon
         .filter(|&daemon| {
             before.iter().any(|(_, state)| {
@@ -4123,12 +4132,22 @@ fn reload_launchd_job(
             clock.pause(LAUNCHD_POLL);
         }
     }
-    let domain = host.gui_domain();
+    launchd_enable_and_bootstrap(host, label, &host.gui_domain(), plist)
+}
+
+/// Enable the job, load it into `domain` and confirm that launchd holds it.
+#[cfg(all(unix, any(test, target_os = "macos")))]
+fn launchd_enable_and_bootstrap(
+    host: &dyn AutostartHost,
+    label: &str,
+    domain: &str,
+    plist: &Path,
+) -> Result<()> {
     let target = format!("{domain}/{label}");
     let enabled = host
         .run("launchctl", &["enable", &target])
         .context("failed to run launchctl enable")?;
-    launchd_bootstrap_target(host, &domain, plist, &target).map_err(|error| {
+    launchd_bootstrap_target(host, domain, plist, &target).map_err(|error| {
         if enabled.success {
             error
         } else {
@@ -4138,6 +4157,46 @@ fn reload_launchd_job(
             ))
         }
     })
+}
+
+/// Unload the autostart job for `x0x owner unlink` and return the domain that
+/// held it, or `None` when it was not loaded. The job file stays. When the
+/// unload fails, each domain that did lose the job gets it back.
+#[cfg(all(unix, any(test, target_os = "macos")))]
+fn unlink_stop_launchd_job_with(
+    host: &dyn AutostartHost,
+    label: &str,
+    plist: &Path,
+) -> Result<Option<String>> {
+    use crate::lifecycle::supervisor::LaunchdJobState;
+
+    let before = launchd_job_states(host, label);
+    if let Some((domain, _)) = before
+        .iter()
+        .find(|(_, state)| *state == LaunchdJobState::Unknown)
+    {
+        anyhow::bail!("cannot read from launchd whether {domain}/{label} is loaded");
+    }
+    let Some((domain, _)) = before
+        .iter()
+        .find(|(_, state)| matches!(state, LaunchdJobState::Loaded { .. }))
+    else {
+        return Ok(None);
+    };
+    launchd_bootout_all(host, label)
+        .map_err(|error| error.context(reload_previous_job(host, label, plist, &before)))?;
+    Ok(Some(domain.clone()))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn unlink_stop_launchd_job(plist: &Path) -> Result<Option<String>> {
+    unlink_stop_launchd_job_with(&RealAutostartHost, AUTOSTART_LAUNCHD_LABEL, plist)
+}
+
+/// Load the job that [`unlink_stop_launchd_job`] unloaded into its `domain`.
+#[cfg(target_os = "macos")]
+pub(crate) fn unlink_start_launchd_job(domain: &str, plist: &Path) -> Result<()> {
+    launchd_enable_and_bootstrap(&RealAutostartHost, AUTOSTART_LAUNCHD_LABEL, domain, plist)
 }
 
 /// The config file x0xd started with `HOME=home` and no `--config` reads
@@ -10427,6 +10486,114 @@ mod tests {
         let err = format!("{:#}", run.result.expect_err("the new job must fail"));
         assert!(err.contains("no job is installed"), "{err}");
         assert_eq!(run.plist_after, None);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unlink_stop_waits_until_launchd_removed_the_job() -> Result<()> {
+        let mut prints = vec![not_loaded(), captured(true, LOADED, ""), not_loaded()];
+        prints.extend(loaded_times(8));
+        prints.push(not_loaded());
+        let host = FakeSupervisorHost::new(
+            Path::new("/nonexistent"),
+            scripted(vec![
+                ("bootout", vec![exited(3, ""), exited(5, ""), exited(0, "")]),
+                ("print", prints),
+            ]),
+        );
+        let domain =
+            unlink_stop_launchd_job_with(&host, AUTOSTART_LAUNCHD_LABEL, Path::new("/x.plist"))?;
+        assert_eq!(domain.as_deref(), Some("user/501"));
+        assert_eq!(
+            count_calls(&host, "launchctl bootout user/501/com.saorsalabs.x0xd"),
+            2,
+            "a transient error is retried"
+        );
+        assert_eq!(count_calls(&host, "launchctl print"), 12);
+        assert_eq!(count_calls(&host, "launchctl bootstrap"), 0);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unlink_stop_leaves_an_unloaded_or_unreadable_job_alone() -> Result<()> {
+        let stop = |print: CapturedCommand| {
+            let host = FakeSupervisorHost::new(
+                Path::new("/nonexistent"),
+                scripted(vec![("print", vec![print])]),
+            );
+            let stopped =
+                unlink_stop_launchd_job_with(&host, AUTOSTART_LAUNCHD_LABEL, Path::new("/x.plist"));
+            assert_eq!(count_calls(&host, "launchctl bootout"), 0);
+            stopped
+        };
+        assert_eq!(stop(not_loaded())?, None);
+        let err = stop(exited(1, "")).expect_err("an unknown state is not \"not loaded\"");
+        assert!(err.to_string().contains(GUI_JOB), "{err:#}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unlink_stop_loads_the_job_again_when_one_domain_stays_loaded() {
+        // gui/ unloads, user/ refuses: gui/ must get its job back.
+        let host = FakeSupervisorHost::new(
+            Path::new("/nonexistent"),
+            scripted(vec![
+                ("bootout", vec![exited(0, ""), exited(125, "refused")]),
+                (
+                    "print",
+                    vec![
+                        captured(true, LOADED, ""),
+                        captured(true, LOADED, ""),
+                        not_loaded(),
+                        captured(true, LOADED, ""),
+                        not_loaded(),
+                        captured(true, LOADED, ""),
+                    ],
+                ),
+            ]),
+        );
+        let err =
+            unlink_stop_launchd_job_with(&host, AUTOSTART_LAUNCHD_LABEL, Path::new("/x.plist"))
+                .expect_err("user/501 stays loaded");
+        let err = format!("{err:#}");
+        assert!(
+            err.contains(&format!("{GUI_JOB} was loaded again")),
+            "{err}"
+        );
+        assert!(err.contains("refused"), "{err}");
+        assert_eq!(count_calls(&host, "launchctl bootstrap gui/501"), 1);
+        assert_eq!(count_calls(&host, "launchctl bootstrap user/501"), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unlink_start_enables_loads_and_confirms_the_job_in_its_domain() -> Result<()> {
+        let host = FakeSupervisorHost::new(
+            Path::new("/nonexistent"),
+            scripted(vec![
+                ("bootstrap", vec![exited(5, ""), exited(0, "")]),
+                ("print", vec![not_loaded(), captured(true, LOADED, "")]),
+            ]),
+        );
+        launchd_enable_and_bootstrap(
+            &host,
+            AUTOSTART_LAUNCHD_LABEL,
+            "user/501",
+            Path::new("/x.plist"),
+        )?;
+        assert_eq!(
+            host.recorded_calls(),
+            vec![
+                "launchctl enable user/501/com.saorsalabs.x0xd",
+                "launchctl bootstrap user/501 /x.plist",
+                "launchctl print user/501/com.saorsalabs.x0xd",
+                "launchctl bootstrap user/501 /x.plist",
+                "launchctl print user/501/com.saorsalabs.x0xd",
+            ]
+        );
         Ok(())
     }
 

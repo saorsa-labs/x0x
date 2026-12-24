@@ -46,7 +46,7 @@ fn resolve_daemon_data_dir_in(
     })
 }
 
-fn resolve_daemon_data_dir(name: Option<&str>) -> PathBuf {
+pub(crate) fn resolve_daemon_data_dir(name: Option<&str>) -> PathBuf {
     resolve_daemon_data_dir_in(
         dirs::config_dir().as_deref(),
         dirs::data_dir().as_deref(),
@@ -272,7 +272,7 @@ pub(crate) fn resolve_sync_data_dir_in(
 /// meaningfully past that without a hung filesystem).
 const ROTATE_LOCK_STALE_AFTER_SECS: u64 = 60;
 
-struct RotateLock {
+pub(crate) struct RotateLock {
     path: std::path::PathBuf,
     released: bool,
 }
@@ -284,7 +284,7 @@ impl RotateLock {
     /// # Errors
     /// Returns an error when the lock is held by a live process, or the
     /// filesystem refuses the lock file.
-    async fn acquire(key_path: &std::path::Path) -> Result<Self> {
+    pub(crate) async fn acquire(key_path: &std::path::Path) -> Result<Self> {
         // `<key-file-name>.ownerlock` (sibling of the key; NOT
         // with_extension — that would rename user.key to user.ownerlock).
         let path = key_path.with_file_name(format!(
@@ -1150,12 +1150,15 @@ pub(crate) fn registered_daemon_probes() -> Option<DaemonProbes> {
     DAEMON_PROBES.get().copied()
 }
 
-/// Without the checks, adopt cannot know that x0xd is stopped, so it refuses.
-fn require_daemon_probes(probes: Option<DaemonProbes>) -> Result<DaemonProbes> {
-    probes.context(
-        "cannot adopt user identity: the checks for a running x0xd are not registered in this \
-         process",
-    )
+/// Without the checks, a command that changes the owner cannot know that x0xd
+/// is stopped, so it refuses.
+pub(crate) fn require_daemon_probes(
+    probes: Option<DaemonProbes>,
+    action: &str,
+) -> Result<DaemonProbes> {
+    probes.with_context(|| {
+        format!("cannot {action}: the checks for a running x0xd are not registered in this process")
+    })
 }
 
 /// x0xd reads the owner key at start-up only. A live process counts even
@@ -1168,13 +1171,25 @@ pub(crate) fn adopt_blocker(
     if (probes.supervisor_would_respawn)(name, data_dir) {
         Some(AdoptBlocker::Supervised)
     } else if (probes.live_pid)(data_dir).is_some()
-        || daemon_listening_at_port_file(&data_dir.join("api.port"))
+        || daemon_listening_in_data_dir(data_dir)
         || instance_lock_blocks_adopt(data_dir, probes)
     {
         Some(AdoptBlocker::Unsupervised)
     } else {
         None
     }
+}
+
+/// Whether an x0xd uses `data_dir`, listening or not. A lock that cannot be
+/// checked counts as held.
+pub(crate) fn daemon_alive(data_dir: &Path, probes: &DaemonProbes) -> bool {
+    (probes.live_pid)(data_dir).is_some()
+        || daemon_listening_in_data_dir(data_dir)
+        || (probes.instance_lock_held)(data_dir).unwrap_or(true)
+}
+
+pub(crate) fn daemon_listening_in_data_dir(data_dir: &Path) -> bool {
+    daemon_listening_at_port_file(&data_dir.join("api.port"))
 }
 
 /// The kernel lock also reveals a holder that the pid check cannot: on
@@ -1214,7 +1229,7 @@ pub async fn adopt(
     instance: Option<&str>,
     yes: bool,
 ) -> Result<AdoptReport> {
-    let probes = require_daemon_probes(registered_daemon_probes())?;
+    let probes = require_daemon_probes(registered_daemon_probes(), "adopt user identity")?;
     let target_key_path = match instance {
         Some(name) => instance_user_key_path(name)?,
         None => default_user_key_path()?,
@@ -1621,6 +1636,19 @@ mod tests {
         assert!(notice.contains("`x0x stop`, then `x0x start`"), "{notice}");
     }
 
+    #[test]
+    fn live_create_notice_names_the_restart_only_when_required() {
+        let notice = live_create_notice(Some("alice"), true);
+        assert!(
+            notice.contains("`x0x --name alice stop`, then `x0x --name alice start`"),
+            "{notice}"
+        );
+        assert!(notice.contains("owner sync"), "{notice}");
+        let live = live_create_notice(None, false);
+        assert!(live.contains("no restart is needed"), "{live}");
+        assert!(!live.contains("x0x stop"), "{live}");
+    }
+
     /// With no daemon running, the notice says the next start
     /// loads the key and does not ask for a stop.
     #[test]
@@ -1636,19 +1664,6 @@ mod tests {
     }
 
     /// A named instance gets `--name` in the commands it is told
-    #[test]
-    fn live_create_notice_names_the_restart_only_when_required() {
-        let notice = live_create_notice(Some("alice"), true);
-        assert!(
-            notice.contains("`x0x --name alice stop`, then `x0x --name alice start`"),
-            "{notice}"
-        );
-        assert!(notice.contains("owner sync"), "{notice}");
-        let live = live_create_notice(None, false);
-        assert!(live.contains("no restart is needed"), "{live}");
-        assert!(!live.contains("x0x stop"), "{live}");
-    }
-
     /// to run, so the restart hits the right daemon.
     #[test]
     fn post_create_notice_echoes_instance_selector() {
@@ -1905,7 +1920,7 @@ mod tests {
 
     #[test]
     fn adopt_refuses_without_registered_probes() {
-        let err = require_daemon_probes(None)
+        let err = require_daemon_probes(None, "adopt user identity")
             .err()
             .expect("missing probes must block adopt")
             .to_string();

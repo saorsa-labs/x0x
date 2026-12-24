@@ -15,6 +15,10 @@ use anyhow::{Context, Result};
 
 #[cfg(target_os = "macos")]
 use super::purge::AUTOSTART_LAUNCHD_LABEL;
+use super::user_id::{
+    daemon_alive, daemon_listening_in_data_dir, registered_daemon_probes, require_daemon_probes,
+    resolve_daemon_data_dir, DaemonProbes, RotateLock,
+};
 use crate::cli::{DaemonClient, OutputFormat};
 
 /// Files that link an install to its owner, in the order they are moved.
@@ -24,7 +28,7 @@ pub(crate) const OWNER_LINK_FILES: [&str; 3] = ["owner.json", "user.key", "agent
 
 const ARCHIVE_PREFIX: &str = "unlinked-";
 const MAX_ARCHIVE_SUFFIX: u32 = 100;
-const STOP_POLL_ATTEMPTS: usize = 100;
+const STOP_POLL_ATTEMPTS: usize = 150;
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Identity-related keys read from the daemon's `config.toml`.
@@ -264,7 +268,10 @@ pub(crate) trait UnlinkHost: Sync {
     /// service manager runs it.
     fn stop_supervisor(&self) -> Result<Option<SupervisedJob>>;
     fn start_supervisor(&self, job: &SupervisedJob) -> Result<()>;
+    /// Whether an x0xd still uses the data directory, listening or not.
     async fn daemon_running(&self) -> bool;
+    /// Whether a supervisor would still start the daemon again.
+    fn would_respawn(&self) -> bool;
     /// Ask a running daemon to shut down and wait until it has stopped.
     async fn stop_daemon(&self) -> Result<()>;
     async fn start_daemon(&self) -> Result<()>;
@@ -318,7 +325,11 @@ async fn execute_unlink_with(
         run_after = true;
     }
 
-    let archive = match archive(identity_dir, timestamp) {
+    let archived = match lock_stopped_install(host, identity_dir).await {
+        Ok(_rotate_lock) => archive(identity_dir, timestamp),
+        Err(err) => Err(err),
+    };
+    let archive = match archived {
         Ok(archive) => archive,
         Err(err) => {
             if err.downcast_ref::<IncompleteRollback>().is_some() {
@@ -337,6 +348,18 @@ async fn execute_unlink_with(
 
     let restart = restore(host, job.as_ref(), run_after).await;
     Ok(UnlinkOutcome { archive, restart })
+}
+
+/// Keep `x0x user-id` commands away from the owner files and check that x0xd
+/// did not come back since it was stopped.
+async fn lock_stopped_install(host: &dyn UnlinkHost, identity_dir: &Path) -> Result<RotateLock> {
+    let lock = RotateLock::acquire(&identity_dir.join("user.key")).await?;
+    if host.would_respawn() || host.daemon_running().await {
+        anyhow::bail!(
+            "x0xd is running again, or a supervisor would start it again; nothing was moved"
+        );
+    }
+    Ok(lock)
 }
 
 async fn restore(host: &dyn UnlinkHost, job: Option<&SupervisedJob>, run_daemon: bool) -> Restart {
@@ -377,18 +400,40 @@ pub(crate) fn lose_device_hint(machine_id: Option<&str>) -> String {
     }
 }
 
-// Service-manager stop/start for unlink. Kept in the CLI so new CLI code
-// does not reach into crate::lifecycle (crate split plan, section 7).
+// Service-manager stop/start for unlink. New CLI code must not reach into
+// crate::lifecycle (crate split plan, section 7), so core registers the
+// launchd operations at start-up.
+
+/// The launchd operations unlink needs from core.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+pub(crate) struct LaunchdHooks {
+    /// Unload the autostart job and wait until launchd has removed it. Returns
+    /// the domain that held it, `None` when it was not loaded.
+    pub(crate) stop: fn(&Path) -> Result<Option<String>>,
+    /// Load the job file into a domain and confirm that launchd holds the job.
+    pub(crate) start: fn(&str, &Path) -> Result<()>,
+}
+
+#[cfg(target_os = "macos")]
+static LAUNCHD_HOOKS: std::sync::OnceLock<LaunchdHooks> = std::sync::OnceLock::new();
+
+/// Register core's launchd operations. The first registration wins.
+#[cfg(target_os = "macos")]
+pub(crate) fn register_launchd_hooks(hooks: LaunchdHooks) {
+    let _ = LAUNCHD_HOOKS.set(hooks);
+}
+
+#[cfg(target_os = "macos")]
+fn registered_launchd_hooks() -> Result<LaunchdHooks> {
+    LAUNCHD_HOOKS
+        .get()
+        .copied()
+        .context("the launchd operations are not registered in this process")
+}
 
 /// Scheduled-task name the Windows autostart registers.
 const WINDOWS_AUTOSTART_TASK: &str = "x0xd";
-
-/// The launchd domain of this user's GUI session: `gui/<uid>`.
-#[cfg(target_os = "macos")]
-fn launchd_gui_domain() -> String {
-    // SAFETY: getuid has no preconditions and cannot fail.
-    format!("gui/{}", unsafe { libc::getuid() })
-}
 
 /// Build a `std::process::Command`, panicking under `cfg(test)` for host autostart tools so a
 /// test can never reach the real service manager.
@@ -402,19 +447,17 @@ fn system_command(program: &str) -> std::process::Command {
 
 /// Exit status and captured stderr from a host service-manager command.
 struct CommandOutcome {
-    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     success: bool,
     /// Exit code, or `None` when the process was killed by a signal.
-    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     code: Option<i32>,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     stdout: String,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     stderr: String,
 }
 
 impl CommandOutcome {
-    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    #[cfg(all(test, target_os = "linux"))]
     fn from_success(success: bool, stderr: String) -> Self {
         Self {
             success,
@@ -433,11 +476,13 @@ trait SupervisorHost {
     #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
     fn config_dir(&self) -> Result<PathBuf>;
 
-    #[cfg_attr(
-        not(any(target_os = "linux", target_os = "macos", target_os = "windows")),
-        allow(dead_code)
-    )]
     fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutcome>;
+
+    #[cfg(target_os = "macos")]
+    fn stop_launchd_job(&self, plist: &Path) -> Result<Option<String>>;
+
+    #[cfg(target_os = "macos")]
+    fn start_launchd_job(&self, domain: &str, plist: &Path) -> Result<()>;
 }
 
 /// Production [`SupervisorHost`] backed by user directories and [`system_command`].
@@ -464,15 +509,25 @@ impl SupervisorHost for RealSupervisorHost {
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         })
     }
+
+    #[cfg(target_os = "macos")]
+    fn stop_launchd_job(&self, plist: &Path) -> Result<Option<String>> {
+        (registered_launchd_hooks()?.stop)(plist)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn start_launchd_job(&self, domain: &str, plist: &Path) -> Result<()> {
+        (registered_launchd_hooks()?.start)(domain, plist)
+    }
 }
 
 /// A service-manager job that `x0x owner unlink` stopped and starts again
 /// once the owner files have moved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SupervisedJob {
-    /// The launchd agent, booted out with its plist left in place.
+    /// The launchd agent, booted out of `domain` with its plist left in place.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    Launchd { plist: PathBuf },
+    Launchd { domain: String, plist: PathBuf },
     /// The `systemd --user` unit `x0xd.service`.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Systemd {
@@ -574,39 +629,9 @@ fn unlink_stop_supervisor_with(
             .home_dir()?
             .join("Library/LaunchAgents")
             .join(format!("{AUTOSTART_LAUNCHD_LABEL}.plist"));
-        let target = format!("{}/{AUTOSTART_LAUNCHD_LABEL}", launchd_gui_domain());
-        // Ok(true) loaded, Ok(false) not loaded, Err when launchd could not
-        // be asked (so "unknown" is never mistaken for "not loaded").
-        let loaded = |host: &dyn SupervisorHost| -> Result<bool> {
-            let out = host
-                .run("launchctl", &["print", &target])
-                .context("cannot ask launchd whether the x0xd job is loaded")?;
-            if out.success {
-                return Ok(true);
-            }
-            // launchctl exits 113 when the service is not found in the domain.
-            if out.code == Some(113) || out.stderr.contains("Could not find service") {
-                return Ok(false);
-            }
-            anyhow::bail!(
-                "launchctl print {target} failed (exit {:?}): {}",
-                out.code,
-                out.stderr.trim()
-            )
-        };
-        if !loaded(host)? {
-            return Ok(None);
-        }
-        let bootout = host
-            .run("launchctl", &["bootout", &target])
-            .context("failed to run launchctl bootout")?;
-        if loaded(host)? {
-            anyhow::bail!(
-                "launchctl bootout {target} left the job loaded: {}",
-                bootout.stderr.trim()
-            );
-        }
-        Ok(Some(SupervisedJob::Launchd { plist }))
+        Ok(host
+            .stop_launchd_job(&plist)?
+            .map(|domain| SupervisedJob::Launchd { domain, plist }))
     }
 
     #[cfg(target_os = "linux")]
@@ -739,14 +764,9 @@ fn parse_systemd_show(stdout: &str) -> Option<SystemdUnitState> {
 fn unlink_start_supervisor_with(host: &dyn SupervisorHost, job: &SupervisedJob) -> Result<()> {
     let (program, args): (&str, Vec<String>) = match job {
         #[cfg(target_os = "macos")]
-        SupervisedJob::Launchd { plist } => (
-            "launchctl",
-            vec![
-                "bootstrap".to_string(),
-                launchd_gui_domain(),
-                plist.display().to_string(),
-            ],
-        ),
+        SupervisedJob::Launchd { domain, plist } => {
+            return host.start_launchd_job(domain, plist);
+        }
         SupervisedJob::Systemd { .. } => {
             let _ = host.run("systemctl", &["--user", "reset-failed", "x0xd"]);
             (
@@ -775,6 +795,8 @@ fn unlink_start_supervisor_with(host: &dyn SupervisorHost, job: &SupervisedJob) 
 
 struct RealUnlinkHost<'a> {
     instance: Option<&'a str>,
+    data_dir: PathBuf,
+    probes: DaemonProbes,
 }
 
 #[async_trait::async_trait]
@@ -788,30 +810,68 @@ impl UnlinkHost for RealUnlinkHost<'_> {
     }
 
     async fn daemon_running(&self) -> bool {
-        super::user_id::daemon_running(self.instance)
+        daemon_alive(&self.data_dir, &self.probes)
+    }
+
+    fn would_respawn(&self) -> bool {
+        (self.probes.supervisor_would_respawn)(self.instance, &self.data_dir)
     }
 
     async fn stop_daemon(&self) -> Result<()> {
-        let client = DaemonClient::new(self.instance, None, OutputFormat::Text)?;
-        if let Err(err) = super::lifecycle::request_shutdown(&client).await {
-            // The daemon can exit between the listen check and this request
-            // (for example right after the service manager stopped it).
-            if !super::user_id::daemon_running(self.instance) {
-                return Ok(());
-            }
-            return Err(err);
-        }
-        for _ in 0..STOP_POLL_ATTEMPTS {
-            if !super::user_id::daemon_running(self.instance) {
-                return Ok(());
-            }
-            tokio::time::sleep(STOP_POLL_INTERVAL).await;
-        }
-        anyhow::bail!("the daemon is still listening after /shutdown; stop it and re-run")
+        stop_daemon_with(&self.data_dir, &self.probes, STOP_POLL_ATTEMPTS, || async {
+            let client = DaemonClient::new(self.instance, None, OutputFormat::Text)?;
+            super::lifecycle::request_shutdown(&client).await
+        })
+        .await
     }
 
     async fn start_daemon(&self) -> Result<()> {
         super::lifecycle::start(self.instance, None, false).await
+    }
+}
+
+/// Wait until no x0xd uses `data_dir`. One that listens is asked to shut down
+/// once; one that does not (starting or already stopping) is waited for.
+pub(crate) async fn stop_daemon_with<F, Fut>(
+    data_dir: &Path,
+    probes: &DaemonProbes,
+    attempts: usize,
+    request_shutdown: F,
+) -> Result<()>
+where
+    F: Fn() -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = Result<()>> + Send,
+{
+    let mut asked = None;
+    for _ in 0..attempts {
+        if !daemon_alive(data_dir, probes) {
+            return Ok(());
+        }
+        if asked.is_none() && daemon_listening_in_data_dir(data_dir) {
+            asked = Some(request_shutdown().await);
+        }
+        tokio::time::sleep(STOP_POLL_INTERVAL).await;
+    }
+    if !daemon_alive(data_dir, probes) {
+        return Ok(());
+    }
+    let still = match (
+        (probes.live_pid)(data_dir),
+        (probes.instance_lock_held)(data_dir),
+    ) {
+        (Some(pid), _) => format!("x0xd (pid {pid}) is still running; stop it and re-run"),
+        (None, Err(err)) => format!(
+            "cannot check the x0xd instance lock in {}: {err}",
+            data_dir.display()
+        ),
+        (None, Ok(_)) => format!(
+            "an x0xd still uses {}; stop it and re-run",
+            data_dir.display()
+        ),
+    };
+    match asked {
+        Some(Err(err)) => Err(err.context(still)),
+        _ => anyhow::bail!(still),
     }
 }
 
@@ -860,6 +920,11 @@ pub async fn unlink(instance: Option<&str>, yes: bool) -> Result<()> {
         );
         return Ok(());
     }
+    let host = RealUnlinkHost {
+        instance,
+        data_dir: resolve_daemon_data_dir(instance),
+        probes: require_daemon_probes(registered_daemon_probes(), "unlink the owner")?,
+    };
     if !yes && !confirm(&identity_dir, &files)? {
         eprintln!("Cancelled.");
         return Ok(());
@@ -872,7 +937,7 @@ pub async fn unlink(instance: Option<&str>, yes: bool) -> Result<()> {
             .map(|d| d.as_secs())
             .unwrap_or(0),
     );
-    let outcome = execute_unlink(&RealUnlinkHost { instance }, &identity_dir, &timestamp).await?;
+    let outcome = execute_unlink(&host, &identity_dir, &timestamp).await?;
 
     match &outcome.archive {
         Some(archive) => println!(
@@ -1134,6 +1199,7 @@ mod tests {
         job: Option<SupervisedJob>,
         running: Mutex<bool>,
         fail_stop_daemon: bool,
+        respawns: bool,
         calls: Mutex<Vec<String>>,
     }
 
@@ -1144,6 +1210,7 @@ mod tests {
                 job,
                 running: Mutex::new(running),
                 fail_stop_daemon: false,
+                respawns: false,
                 calls: Mutex::new(Vec::new()),
             }
         }
@@ -1177,6 +1244,9 @@ mod tests {
         async fn daemon_running(&self) -> bool {
             *self.running.lock().expect("lock")
         }
+        fn would_respawn(&self) -> bool {
+            self.respawns
+        }
         async fn stop_daemon(&self) -> Result<()> {
             self.record("stop_daemon");
             if self.fail_stop_daemon {
@@ -1197,6 +1267,7 @@ mod tests {
         let host = FakeHost::new(
             dir.path(),
             Some(SupervisedJob::Launchd {
+                domain: "gui/501".to_string(),
                 plist: PathBuf::from("/fake.plist"),
             }),
             true,
@@ -1287,6 +1358,88 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_supervisor_that_still_owns_the_daemon_moves_nothing() {
+        let dir = linked_dir();
+        let mut host = FakeHost::new(dir.path(), None, false);
+        host.respawns = true;
+        let err = execute_unlink(&host, dir.path(), "T")
+            .await
+            .expect_err("must refuse");
+        assert!(format!("{err:#}").contains("nothing was moved"), "{err:#}");
+        assert_eq!(present_link_files(dir.path()).len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_held_owner_lock_moves_nothing_and_is_kept() {
+        let dir = linked_dir();
+        let held = RotateLock::acquire(&dir.path().join("user.key"))
+            .await
+            .expect("lock");
+        let host = FakeHost::new(
+            dir.path(),
+            Some(SupervisedJob::Systemd { restart: true }),
+            false,
+        );
+        let err = execute_unlink(&host, dir.path(), "T")
+            .await
+            .expect_err("must refuse");
+        assert!(format!("{err:#}").contains("in progress"), "{err:#}");
+        assert_eq!(
+            host.calls(),
+            vec!["stop_supervisor files=3", "start_supervisor files=3"]
+        );
+        assert!(dir.path().join("user.key.ownerlock").exists());
+        drop(held);
+        execute_unlink(&host, dir.path(), "T")
+            .await
+            .expect("the lock is free");
+        assert!(!dir.path().join("user.key.ownerlock").exists());
+    }
+
+    const STOPPED: DaemonProbes = DaemonProbes {
+        supervisor_would_respawn: |_, _| false,
+        live_pid: |_| None,
+        instance_lock_held: |_| Ok(false),
+    };
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_waits_for_a_live_x0xd_that_does_not_listen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let never_asked = || async { anyhow::bail!("a silent x0xd cannot be asked") };
+
+        let live = DaemonProbes {
+            live_pid: |_| Some(5128),
+            ..STOPPED
+        };
+        let err = stop_daemon_with(dir.path(), &live, 5, never_asked)
+            .await
+            .expect_err("a live pid blocks unlink");
+        assert!(err.to_string().contains("pid 5128"), "{err:#}");
+
+        let unknown = DaemonProbes {
+            instance_lock_held: |_| Err(std::io::Error::other("unreadable")),
+            ..STOPPED
+        };
+        let err = stop_daemon_with(dir.path(), &unknown, 5, never_asked)
+            .await
+            .expect_err("an unknown lock state blocks unlink");
+        assert!(err.to_string().contains("unreadable"), "{err:#}");
+
+        let exits = DaemonProbes {
+            live_pid: |dir| {
+                let polls = dir.join("polls");
+                let seen = std::fs::read(&polls).map_or(0, |b| b.len());
+                std::fs::write(&polls, vec![0; seen + 1]).ok()?;
+                (seen < 3).then_some(5128)
+            },
+            ..STOPPED
+        };
+        stop_daemon_with(dir.path(), &exits, 5, never_asked)
+            .await
+            .expect("x0xd exited during the wait");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn failed_archive_restarts_the_supervisor_and_keeps_files() {
@@ -1313,11 +1466,11 @@ mod tests {
         assert_eq!(present_link_files(dir.path()).len(), 3);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     type FakeResponder = Box<dyn Fn(&str, &[&str]) -> CommandOutcome>;
 
     /// Recording test double for [`SupervisorHost`].
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     struct FakeSupervisorHost {
         home: PathBuf,
         config: PathBuf,
@@ -1325,7 +1478,7 @@ mod tests {
         respond: FakeResponder,
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     impl FakeSupervisorHost {
         fn new(root: &Path, respond: impl Fn(&str, &[&str]) -> CommandOutcome + 'static) -> Self {
             Self {
@@ -1344,7 +1497,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     impl SupervisorHost for FakeSupervisorHost {
         fn home_dir(&self) -> Result<PathBuf> {
             Ok(self.home.clone())
@@ -1368,86 +1521,68 @@ mod tests {
         }
     }
 
+    /// Stands in for the launchd hooks: one job, loaded in `domain`.
     #[cfg(target_os = "macos")]
-    #[test]
-    fn unlink_stop_boots_out_loaded_launchd_job_and_keeps_plist() -> Result<()> {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let dir = tempfile::tempdir()?;
-        let loaded = std::sync::Arc::new(AtomicBool::new(true));
-        let state = loaded.clone();
-        let host = FakeSupervisorHost::new(dir.path(), move |_, args| {
-            let success = match args.first().copied() {
-                Some("print") => state.load(Ordering::SeqCst),
-                Some("bootout") => {
-                    state.store(false, Ordering::SeqCst);
-                    true
-                }
-                _ => true,
-            };
-            let mut outcome = CommandOutcome::from_success(success, String::new());
-            if !success && args.first().copied() == Some("print") {
-                // launchctl exits 113 when the service is not loaded.
-                outcome.code = Some(113);
-            }
-            outcome
-        });
-        assert_eq!(unlink_stop_supervisor_with(&host, false)?, None);
-        assert!(host.recorded_calls().is_empty());
+    struct FakeLaunchdHost {
+        home: Option<PathBuf>,
+        domain: Option<&'static str>,
+        calls: Mutex<Vec<String>>,
+    }
 
-        let job = unlink_stop_supervisor_with(&host, true)?;
-        let plist = dir
-            .path()
-            .join("home/Library/LaunchAgents")
-            .join(format!("{AUTOSTART_LAUNCHD_LABEL}.plist"));
-        assert_eq!(
-            job,
-            Some(SupervisedJob::Launchd {
-                plist: plist.clone()
-            })
-        );
-        let target = format!("{}/{AUTOSTART_LAUNCHD_LABEL}", launchd_gui_domain());
-        assert_eq!(
-            host.recorded_calls(),
-            vec![
-                format!("launchctl print {target}"),
-                format!("launchctl bootout {target}"),
-                format!("launchctl print {target}"),
-            ]
-        );
+    #[cfg(target_os = "macos")]
+    impl SupervisorHost for FakeLaunchdHost {
+        fn home_dir(&self) -> Result<PathBuf> {
+            self.home.clone().context("no home")
+        }
 
-        let job = job.ok_or_else(|| anyhow::anyhow!("job"))?;
-        unlink_start_supervisor_with(&host, &job)?;
-        assert_eq!(
-            host.recorded_calls().last().cloned(),
-            Some(format!(
-                "launchctl bootstrap {} {}",
-                launchd_gui_domain(),
-                plist.display()
-            ))
-        );
-        Ok(())
+        fn config_dir(&self) -> Result<PathBuf> {
+            anyhow::bail!("launchd needs no config directory")
+        }
+
+        fn run(&self, program: &str, _args: &[&str]) -> Result<CommandOutcome> {
+            anyhow::bail!("unlink must reach {program} through the launchd hooks")
+        }
+
+        fn stop_launchd_job(&self, plist: &Path) -> Result<Option<String>> {
+            self.calls
+                .lock()
+                .expect("lock")
+                .push(format!("stop {}", plist.display()));
+            Ok(self.domain.map(str::to_string))
+        }
+
+        fn start_launchd_job(&self, domain: &str, plist: &Path) -> Result<()> {
+            self.calls
+                .lock()
+                .expect("lock")
+                .push(format!("start {domain} {}", plist.display()));
+            Ok(())
+        }
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn unlink_stop_skips_unloaded_launchd_job_and_fails_if_bootout_does_not_unload() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let unloaded = FakeSupervisorHost::new(dir.path(), |_, _| CommandOutcome {
-            success: false,
-            code: Some(113),
-            stdout: String::new(),
-            stderr: "Could not find service".to_string(),
-        });
-        assert_eq!(unlink_stop_supervisor_with(&unloaded, true)?, None);
-        assert_eq!(unloaded.recorded_calls().len(), 1);
+    fn unlink_restarts_the_launchd_job_in_the_domain_that_held_it() -> Result<()> {
+        let host = |domain| FakeLaunchdHost {
+            home: Some(PathBuf::from("/home/u")),
+            domain,
+            calls: Mutex::new(Vec::new()),
+        };
+        let plist = format!("/home/u/Library/LaunchAgents/{AUTOSTART_LAUNCHD_LABEL}.plist");
 
-        let stuck = FakeSupervisorHost::new(dir.path(), |_, _| {
-            CommandOutcome::from_success(true, "still here".to_string())
-        });
-        let err = unlink_stop_supervisor_with(&stuck, true)
-            .err()
-            .ok_or_else(|| anyhow::anyhow!("a job left loaded must fail"))?;
-        assert!(format!("{err:#}").contains("left the job loaded"));
+        let other_instance = host(Some("gui/501"));
+        assert_eq!(unlink_stop_supervisor_with(&other_instance, false)?, None);
+        assert!(other_instance.calls.lock().expect("lock").is_empty());
+
+        assert_eq!(unlink_stop_supervisor_with(&host(None), true)?, None);
+
+        let loaded = host(Some("user/501"));
+        let job = unlink_stop_supervisor_with(&loaded, true)?.context("the job was loaded")?;
+        unlink_start_supervisor_with(&loaded, &job)?;
+        assert_eq!(
+            *loaded.calls.lock().expect("lock"),
+            vec![format!("stop {plist}"), format!("start user/501 {plist}")]
+        );
         Ok(())
     }
 
@@ -1522,6 +1657,7 @@ mod tests {
         let host = FakeHost::new(
             dir.path(),
             Some(SupervisedJob::Launchd {
+                domain: "gui/501".to_string(),
                 plist: PathBuf::from("/fake.plist"),
             }),
             true,
@@ -1547,6 +1683,7 @@ mod tests {
         let host = FakeHost::new(
             dir.path(),
             Some(SupervisedJob::Launchd {
+                domain: "gui/501".to_string(),
                 plist: PathBuf::from("/fake.plist"),
             }),
             true,
@@ -1705,6 +1842,7 @@ mod tests {
         assert!(!SupervisedJob::Systemd { restart: false }.restart_after());
         assert!(SupervisedJob::WindowsTask.restart_after());
         assert!(SupervisedJob::Launchd {
+            domain: "gui/501".to_string(),
             plist: PathBuf::from("/x")
         }
         .restart_after());
@@ -1712,50 +1850,13 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn launchd_query_failure_is_an_error_not_no_job() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        // Exit 1 with no "not found" message: launchd could not be asked.
-        let broken = FakeSupervisorHost::new(dir.path(), |_, _| {
-            CommandOutcome::from_success(false, "Operation not permitted".to_string())
-        });
-        let err = unlink_stop_supervisor_with(&broken, true)
-            .err()
-            .ok_or_else(|| anyhow::anyhow!("query failure must not look like no job"))?;
-        assert!(format!("{err:#}").contains("launchctl print"), "{err:#}");
-        assert_eq!(broken.recorded_calls().len(), 1);
-
-        Ok(())
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn launchd_not_found_by_message_counts_as_unloaded() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let host = FakeSupervisorHost::new(dir.path(), |_, _| CommandOutcome {
-            success: false,
-            code: Some(1),
-            stdout: String::new(),
-            stderr: "Could not find service \"com.saorsalabs.x0xd\"".to_string(),
-        });
-        assert_eq!(unlink_stop_supervisor_with(&host, true)?, None);
-        Ok(())
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
     fn unresolvable_home_directory_is_an_error() {
-        struct NoHome;
-        impl SupervisorHost for NoHome {
-            fn home_dir(&self) -> Result<PathBuf> {
-                anyhow::bail!("no home")
-            }
-            fn config_dir(&self) -> Result<PathBuf> {
-                anyhow::bail!("no config")
-            }
-            fn run(&self, _: &str, _: &[&str]) -> Result<CommandOutcome> {
-                anyhow::bail!("must not run")
-            }
-        }
-        assert!(unlink_stop_supervisor_for(&NoHome, None).is_err());
+        let host = FakeLaunchdHost {
+            home: None,
+            domain: Some("gui/501"),
+            calls: Mutex::new(Vec::new()),
+        };
+        assert!(unlink_stop_supervisor_for(&host, None).is_err());
+        assert!(host.calls.lock().expect("lock").is_empty());
     }
 }
