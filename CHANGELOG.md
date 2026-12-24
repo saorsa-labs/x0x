@@ -30,6 +30,7 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - **Lost events are now reported:** `/events` sends a `broadcast` resync when it lags, as `/ws` does; `/peers/events` sends `peer-lifecycle`; `/direct/events` and `/ws/direct` send `direct_message` when the daemon drops queued DMs; lost revocations send `identity.revoked`. Webhook sinks get a `broadcast.resync`, `direct_request.resync` or `dm.resync` item.
+- **WebSocket clients are told about lost topic messages:** when a `/ws` session loses frames of a subscribed topic, it gets `{"type":"resync","stream":"topic","topic":"<topic>"}`, at most one pending per topic. Read `GET /history?scope=topic:<topic>` again.
 - **`harness_unread_manual_wake` reaches webhooks and the GUI:** the webhook `harness` selector and the GUI matched only `harness.*`.
 - **Browser session tokens see the changes they can already read:** `identity.revoked`, `group.discovered` for groups this daemon does not hold, and `owner.synced` limited to the `devices` and `home` registers.
 

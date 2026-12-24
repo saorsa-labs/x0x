@@ -5334,6 +5334,7 @@ Server → client (complete outbound frame set):
 {"type":"resync","stream":"direct_send"}
 {"type":"resync","stream":"a2a"}
 {"type":"resync","stream":"broadcast"}
+{"type":"resync","stream":"topic","topic":"topic-a"}
 {"type":"kv:changed","data":{...}}
 {"type":"pong"}
 {"type":"error","message":"..."}
@@ -5353,7 +5354,7 @@ Server → client (complete outbound frame set):
 | `direct.request` | `data` (`DmRequestSummary`) | Pending DM request stored in `dm_requests.db` (owner-only `/ws` and `/ws/direct`; `/ws/direct?backfill=N` also replays up to `N` pending requests before `live` and deduplicates live overlaps) |
 | `group.join_request` | `data` (`request_id`, `group_id`, `group_name`, `requester_agent_id`, `requester_user_id`, `requested_role`, `message`, `created_at`, `status`) | Pending join request for an administered group (`/ws` and `/ws/direct`; `subscribe` with `backfill` also replays pending join requests for that group's topic before `live`). Home and `OwnerCertified` group requests are visible only to the durable owner token |
 | `grant.data_changed` | `data` (`grant_id`, `agent_id`, `group_id`, `store_id`, `revision`, `received_at`) | Verified invalidation notice for an active received `ShareCap::Data` grant (`/ws` and `/ws/direct`, durable owner token only; `/ws?backfill=N` replays retained active invalidations before `live` and deduplicates live overlaps) |
-| `resync` | `stream` (`"direct.request"` \| `"group.join_request"` \| `"direct_send"` \| `"grant.data_changed"` \| `"broadcast"` \| `"a2a"` \| `"direct_message"` \| `"identity.revoked"`) | Frames were lost: an upstream broadcast receiver lagged, or a `direct.request`, `group.join_request`, `group.join_request.*`, `grant.data_changed`, `direct_send.delivered`, `file:request` or `group.secure_message` frame was dropped under back-pressure, or this daemon dropped or could not yet verify inbound `grant.data_changed` notices. Coalesced to one pending `resync` per stream and sent once the writer has capacity, except `a2a`, which is queued on each lag ahead of the replayed `a2a.push` frames. A lagged daemon broadcast receiver sends every stream (`"grant.data_changed"` and `"a2a"` with the durable owner token only; on `/ws/direct`, `"a2a"` also needs `?include_protocol=true`); there `"direct.request"` covers a lost `direct.request.accepted` / `direct.request.dropped`. Reconcile via `GET /direct/requests`, `GET /groups/:id/requests`, `GET /direct/receipts/:logical_id`, `/grants/data/:agent/:group/:store`, or `?backfill=N`. See [What to re-read on `resync`](#what-to-re-read-on-resync) |
+| `resync` | `stream` (`"direct.request"` \| `"group.join_request"` \| `"direct_send"` \| `"grant.data_changed"` \| `"broadcast"` \| `"a2a"` \| `"direct_message"` \| `"identity.revoked"` \| `"topic"`), `topic?` (only with `"topic"`) | Frames were lost: an upstream broadcast receiver lagged, frames of a subscribed topic were dropped, or a `direct.request`, `group.join_request`, `group.join_request.*`, `grant.data_changed`, `direct_send.delivered`, `file:request` or `group.secure_message` frame was dropped under back-pressure, or this daemon dropped or could not yet verify inbound `grant.data_changed` notices. Coalesced to one pending `resync` per stream (for `"topic"`, per topic) and sent once the writer has capacity, except `a2a`, which is queued on each lag ahead of the replayed `a2a.push` frames. A lagged daemon broadcast receiver sends every stream (`"grant.data_changed"` and `"a2a"` with the durable owner token only; on `/ws/direct`, `"a2a"` also needs `?include_protocol=true`); there `"direct.request"` covers a lost `direct.request.accepted` / `direct.request.dropped`. Reconcile via `GET /direct/requests`, `GET /groups/:id/requests`, `GET /direct/receipts/:logical_id`, `/grants/data/:agent/:group/:store`, or `?backfill=N`. See [What to re-read on `resync`](#what-to-re-read-on-resync) |
 | `live` | `topic` (`"direct"` on `/ws/direct?backfill=N`, `"events"` on `/ws?backfill=N`) | A requested best-effort backfill attempt has transitioned to live frames (ADR-0023); this does not confirm that history existed, its query succeeded, or every replay row reached the client |
 | `subscribed` / `unsubscribed` | `topics[]` | After the corresponding client command |
 | `mention` | `topic`, `group_id`, `msg_id`, `author_agent_id`, `reason` (`"mention"` \| `"delegation"`), `mentions[]` (omitted when empty), `timestamp` | An ingested, validated group message names the local agent (ADR-0040). **Emitted only on the group's shared topic channel — the session must be subscribed to the group's topic; an unsubscribed `/ws` session gets nothing (routing still happens daemon-side).** A delegation carrier directed at the local agent produces the same frame with `reason: "delegation"` — there is no separate `delegation` event type |
@@ -5437,6 +5438,7 @@ durable API token receives it and its `resync`.
 | `identity.revoked` | The daemon lost `identity.revoked` or `grant.revoked` events before it could send them | `GET /identity/revocations` |
 | `broadcast` | The broadcast receiver lagged, or a `file:request` or `group.secure_message` frame was dropped | Everything you show that is fed by broadcast events: `GET /files/requests`, `GET /files/transfers`, `GET /stores/:id/keys` for each open store, `GET /task-lists/:id/tasks` for each open list, `GET /groups/:id`, `GET /groups/:id/members`, `GET /groups/:id/join-status`, `GET /calls`, `GET /status` and `GET /health`. With the durable API token, also `GET /owner/riders` |
 | `a2a` | The broadcast receiver lagged. Sent only to a durable-owner socket (on `/ws/direct`, only with `?include_protocol=true`) | Nothing for `a2a.push`: the missed pushes that the daemon still retains follow this frame. For `a2a.stream`, use `tasks/resubscribe` |
+| `topic` | This session read a subscribed topic too slowly and lost `message` or `mention` frames. `topic` names the subscription | `GET /history?scope=topic:<topic>` |
 
 A `resync` does not say which event was lost. Broadcast lag sends
 `direct.request`, `group.join_request`, `direct_send` and `broadcast`, and also
@@ -5447,8 +5449,8 @@ by the retained `a2a.push` frames, but only to a durable-owner socket, and on
 **Live `message` delivery is best-effort.** After a subscriber restart,
 subscribe-time anti-entropy can re-serve messages from the sender's roughly
 60-second cache, so applications should expect duplicate frames. Under
-backpressure, `feed_droppable` may also drop topic frames from the bounded
-outbound queue (`ws_outbound_dropped`). A live frame carries
+backpressure, the daemon may also drop topic frames, and then sends a `resync`
+with `stream: "topic"` (`ws_outbound_dropped` counts the full-queue drops). A live frame carries
 `transport_msg_id` when the inbound frame is a validated legacy v2 eager
 message and x0x bound that `MessageHeader.msg_id` to this delivery. x0x
 copies that id. It does not derive one from the payload bytes. Current
@@ -5514,8 +5516,9 @@ the daemon's feeders and the socket writer; it is the daemon's only memory
 bound against a local client that stops reading. When that queue is full:
 
 - **topic, control and error frames are dropped** and counted in
-  `ws_outbound_dropped`. Topic data is re-obtainable via gossip and history;
-  control frames are best-effort. These frames may fill the whole queue;
+  `ws_outbound_dropped`. A topic drop also latches one coalesced `resync` with
+  `stream: "topic"` per topic; control frames are best-effort. These frames may
+  fill the whole queue;
 - **request frames are dropped and latch a `resync`**: `direct.request`,
   `group.join_request`, `group.join_request.*`, `grant.data_changed`,
   `direct_send.delivered`, `file:request` and `group.secure_message`. They are counted in
