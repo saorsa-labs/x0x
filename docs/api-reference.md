@@ -78,7 +78,7 @@ Auth-class labels used throughout this reference:
   `DELETE /owner/agents/:id`, `POST /owner/riders`, `GET /owner/riders`,
   `DELETE /owner/riders/:id`, `/owner/placement`,
   `/owner/agents/:id/placement`, the `/agent/move*` ceremony, the
-  ADR-0043 binding form of `/identity/revoke`, and (since #446) the
+  `POST /identity/revoke` in every form, and (since #446) the
   owner-act surfaces `POST /agent/sign` (detached signatures outlive
   any session token), `POST /exec/run`, `POST /exec/cancel`,
   `POST /shutdown`, `POST /report` (reads the daemon log tail, #1354),
@@ -962,14 +962,15 @@ bundle retired has no record of its own; `GET /agent/moves` counts it in
 
 ### Key revocation
 
-The one-id form of `POST /identity/revoke` revokes an identity whose key this
-daemon holds:
+Every form of `POST /identity/revoke` requires the durable API token. A
+session token or a rider token gets `403`.
+
+The one-id form revokes an identity whose key this daemon holds:
 
 - `agent_id` set to this daemon's own agent: the daemon signs with its agent
-  key.
+  key. The revocation cannot be undone.
 - `machine_id` set to this daemon's own machine: the daemon signs with its
-  machine key. This needs the durable API token (`403` for a session token).
-  The answer has a `warning` field. The revocation cannot be undone: peers
+  machine key. The answer has a `warning` field. The revocation cannot be undone: peers
   refuse this machine and every agent on it for good. `x0xd` does not stop
   itself; it keeps running and peers refuse it. A repeat call signs no new
   record; it answers the same fields and `"already_revoked": true`. To use the computer again,
@@ -992,11 +993,9 @@ durable API token, the loaded owner key and the sub-agent's retained
 certificate in the owner's journal.
 
 Both `agent_id` and `machine_id` plus `move_epoch` select the separate
-owner-signed binding form. It requires the durable API token and a subject
-certificate. It revokes that agent–machine binding, not the machine key.
-After the selected form's token check, neither id, malformed ids, or both ids
-without `move_epoch` return `400`. The binding form rejects a session token
-with `403` before these field checks.
+owner-signed binding form. It requires a subject certificate. It revokes that
+agent–machine binding, not the machine key. After the token check, neither
+id, malformed ids, or both ids without `move_epoch` return `400`.
 
 ### Lost device
 
@@ -2028,8 +2027,9 @@ hex each) **plus** `move_epoch` (u64, orders the tombstone against placement
 records). CLI (all three flags together):
 `x0x identity revoke --agent-id <hex> --machine-id <hex> --move-epoch <N>`.
 Durable-owner only — a session token answers `403`; a missing
-`move_epoch` answers `400`. The one-id form supports only this daemon's
-own agent; see [Key revocation](#key-revocation).
+`move_epoch` answers `400`. The one-id form, also durable-owner only,
+supports only this daemon's own agent or own machine; see
+[Key revocation](#key-revocation).
 
 Revoking the daemon's OWN agent binding (#797) resolves the certificate
 from the identity dir (`agent.cert`) when it was issued by the loaded

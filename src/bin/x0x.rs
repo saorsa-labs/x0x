@@ -2382,14 +2382,13 @@ enum IdentitySub {
     ///
     /// With one id, only this daemon's own agent or own machine is
     /// supported. The daemon signs with that key; it cannot revoke another
-    /// agent or machine through this form. Revoking the own machine needs
-    /// the durable API token and cannot be undone. For a registered
-    /// sub-agent, use `x0x owner agents revoke <AGENT_ID>`. For a lost
-    /// device, use `x0x owner lose-device <MACHINE_ID>`. Both ids plus
-    /// --move-epoch select an owner-signed binding revocation and require
-    /// the durable API token. A machine revocation does not cut a device
-    /// that still holds the agent key off TreeKEM group content; revoke
-    /// the agent or remove the member for that (#1929).
+    /// agent or machine through this form. The revocation cannot be undone.
+    /// For a registered sub-agent, use `x0x owner agents revoke <AGENT_ID>`.
+    /// For a lost device, use `x0x owner lose-device <MACHINE_ID>`. Both ids
+    /// plus --move-epoch select an owner-signed binding revocation. Every
+    /// form requires the durable API token. A machine revocation does not cut
+    /// a device that still holds the agent key off TreeKEM group content;
+    /// revoke the agent or remove the member for that (#1929).
     Revoke {
         /// Agent ID to revoke (hex, 64 chars).
         #[arg(long)]

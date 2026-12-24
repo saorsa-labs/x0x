@@ -7,6 +7,7 @@ All notable changes to this project will be documented in this file.
 ### Security
 
 - **x0xd refuses TreeKEM keys that can be computed from public ids:** a daemon no longer seats a member on the key that `x0x` 0.67.1 and older derived for harness riders, so an old CLI cannot put a compromised key back into a group. `POST /groups/:id/members` and the approval of a join request answer `422`; an inviter ignores such a join and the invite stays usable. Commits that another admin signed, catch-up and replay are applied as before, so rosters still converge. Update `x0x` on the member's computer to 0.67.2 or later. No wire change.
+- **Browser session tokens can no longer revoke the daemon's own agent:** `POST /identity/revoke` with only `agent_id` accepted a session token, and the revocation is permanent. Every form of the route now requires the durable API token and answers 403 to a session token before it checks any field. `x0x identity revoke` is unchanged: it uses the durable token.
 
 ### Added
 
