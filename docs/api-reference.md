@@ -1456,6 +1456,8 @@ All `/rider/*` routes require a rider bearer token in the `Authorization` header
 | POST | `/owner/harnesses` | `x0x harness enrol <LABEL> [--adapter <NAME>] [--accept-unverified]`, `x0x harness foreign-wake <LABEL> <text-only\|off>` | Register or update a local harness in the bundled wake supervisor |
 | DELETE | `/owner/harnesses/:label` | `x0x harness remove <LABEL>` | Unregister a local harness from the bundled wake supervisor |
 
+`x0x harness remove` also revokes the harness's token and, since 0.67.2, removes the harness from every group it was granted. The DELETE route alone does not.
+
 All three routes are durable-owner only (`403` for session and rider tokens). `POST /owner/harnesses` (and `x0x harness enrol`) accepts built-in adapters (`claude`, `gemini`, `grok`, `agy`, `pi`, `omp`, `codex`, `droid`, `amp`, `legacy` for `cursor`) and owner-defined custom TOML profiles in `<data_dir>/harness-profiles/<name>.toml` (see [Harness adapters](harness-adapters.md)).
 
 Each harness entry on `POST /owner/harnesses` (and in `GET /owner/harnesses`) accepts adapter selection, wake timing, and budget fields (defaults apply when omitted):
@@ -1495,6 +1497,41 @@ Every foreign wake attempt or refusal — plus `stale_dm` drops — emits an `x0
 - **Failure notices:** A failed DM wake logs via `tracing::error!`, updates `last_wake_error`, emits an `x0x::harness::audit` event for foreign wakes, and at most sends an owner DM (a same-owner failure is reported to the owner by direct DM). Failure notices for DM wakes are never posted to a group. DM wake rows are acknowledged by message id, so a newer wake never marks an older unread DM as read.
 
 See [docs/harness-dm-wake.md](harness-dm-wake.md) for a two-owner setup walkthrough.
+
+#### Harness group keys (`x0x harness rekey`)
+
+A harness in a TreeKEM group has its own group key. x0x 0.67.1 and older derived that key from the harness's agent id and the group id, which are public, so anyone who could see them could compute it. x0x 0.67.2 and later use a secret key.
+
+| Command | What it does |
+|---|---|
+| `x0x harness rekey <LABEL>` | Replaces the key of one harness in its own group, compromised or not. Then checks the other members of that group. |
+| `x0x harness rekey --all` | Checks every TreeKEM group in which this daemon is an active member, including owner-certified groups and groups that no local harness uses any more. Replaces only compromised keys. |
+
+There is no HTTP route for `rekey`. The CLI uses the routes for group members and reads the seated keys from the data directory of `x0xd`, because no route returns them. Run it on the computer that runs `x0xd`, with the same `--name`.
+
+When a check finds a compromised key:
+
+- A harness of this computer gets a new key. It leaves the group and joins again, and an admin role is restored.
+- Any other member is removed, with a message on stderr. If it is a harness on another computer, update x0x there and run `x0x harness renew <LABEL>`.
+- The daemon's own seat and members with healthy keys are not touched.
+
+`enrol`, `renew`, `grant-group` and `remove` do the same check in the groups they work on.
+
+**Exit codes (0.68).** Each command exits 0 only when all of this is true. Otherwise it exits 1 and stderr says why.
+
+| Situation | `rekey`, `rekey --all` | `enrol`, `renew`, `grant-group` | `remove` |
+|---|---|---|---|
+| Every member's key was checked and none is compromised | 0 | 0 | 0 |
+| A compromised key was found and replaced or removed | 0 | 0 | 0 |
+| The group does not use TreeKEM | 1 (`--all` skips it) | 0 | 0 |
+| A compromised key is still in the group, for example because this daemon is not an admin | 1 | 1 | 1 |
+| The keys could not be read: `--api` to another computer, another data directory, or a roster that changed during the check | 1 | 1 | 1 |
+| `x0xd` does not hold the key package of a member | 1 | 1 | 1 |
+| The harness could not be added to its group, or removed from one it should leave | 1 | 1 | 1 |
+
+`enrol`, `renew`, `grant-group` and `remove` finish their own work before they exit 1: the token and the enrolment are saved, or the harness is unregistered, and the result is printed on stdout. The exception is a harness that was removed to replace its key and could not be added back: the command stops there, and `x0x harness renew <LABEL>` finishes the job. `rekey --all` goes through all groups before it exits. `x0x setup` prints the same problems as notes and does not change its exit code.
+
+`POST /groups/:id/members` and `POST /groups/:id/requests/:request_id/approve` answer `422` when the new member's key package holds a compromised key. An `x0xd` that receives a join for an invite it issued ignores such a join, and the invite stays usable.
 
 ### Owner recovery of a group (ADR 0110 §4b(1))
 

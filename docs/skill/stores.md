@@ -136,6 +136,17 @@ digest, and idempotency key; do not create a new key to force another import.
 A receipt attributes endorsement to the current writer, not to the legacy
 entries' original authors.
 
+#### Harness group keys (`x0x harness rekey`)
+
+```bash
+x0x harness rekey <label>   # new key for one harness in its own group
+x0x harness rekey --all     # check every TreeKEM group of this daemon
+```
+
+x0x 0.67.1 and older derived harness keys in TreeKEM groups from public data. Both commands give local harnesses on such a key a new one and remove other members on one. `--all` leaves healthy keys alone and also covers groups no harness uses now. Run them on the computer that runs `x0xd`.
+
+Exit 1 means a compromised key is left, or not every member's key could be checked; read stderr. `enrol`, `renew`, `grant-group` and `remove` do the same, after finishing their own work. Details: [API reference](https://github.com/saorsa-labs/x0x/blob/main/docs/api-reference.md#harness-group-keys-x0x-harness-rekey).
+
 ### 4.6 Files
 
 ```bash

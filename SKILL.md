@@ -236,6 +236,7 @@ Connect local AI harnesses via one `x0xd` daemon (`x0x setup` auto-enrols `claud
 x0x setup                                              # --new-owner / --recover (TTY) / --yes (§2.1)
 x0x harness enrol <label> [--adapter <name>]           # keypair, rider token, room, supervisor
 x0x harness events --as claude                         # live push: SSE stream of the harness inbox
+x0x harness rekey <label>|--all                        # replace exposed group keys
 x0x harness who                                        # local enrolled harnesses & peers.json (use GET /rider/directory for cross-machine)
 x0x harness wakes [--limit 50] [--json]                # read-only log of headless wakes (works with x0xd stopped)
 x0x harness send --as claude antigravity "Review PR"   # room post (unacked gossip, lost if away >~1 min)
