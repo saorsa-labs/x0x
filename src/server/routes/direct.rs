@@ -1750,7 +1750,22 @@ fn direct_send_error_response(
     ack_window_ms: u64,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let (status, err_kind) = dm_error_status_code(e);
-    tracing::error!("direct_send failed ({err_kind}): {e}");
+    // A send that does not deliver is usually a routine per-request outcome,
+    // not a daemon fault: the recipient's trust gate refuses it (#2470
+    // `recipient_rejected`), the peer is not yet converged
+    // (`recipient_ack_semantics_unavailable`, `recipient_key_unavailable`),
+    // or the caller reused a `logical_id` (`idempotency_conflict`). Logging
+    // every one at ERROR floods the sender's log and buries real faults —
+    // and under the 0.64 DM gate, a DM to any not-yet-trusted peer takes
+    // this path. Keep ERROR for genuine server-side failures (a 500 that is
+    // this daemon's own: envelope build, publish, relay build); log peer /
+    // transport conditions (502/503/504) at WARN and client / policy /
+    // peer-state outcomes (4xx) at DEBUG.
+    match dm_send_failure_log_level(status) {
+        tracing::Level::ERROR => tracing::error!("direct_send failed ({err_kind}): {e}"),
+        tracing::Level::WARN => tracing::warn!("direct_send failed ({err_kind}): {e}"),
+        _ => tracing::debug!("direct_send not delivered ({err_kind}): {e}"),
+    }
     let mut body = dm_error_body(err_kind, e);
     if matches!(e, x0x::dm::DmError::Timeout { .. }) {
         let snap = state.agent.direct_messaging().diagnostics_snapshot();
@@ -1780,6 +1795,20 @@ fn direct_send_error_response(
         }
     }
     (status, Json(body))
+}
+
+/// Log level for a `/direct/send` failure, chosen from the HTTP status it
+/// maps to. A 500 is this daemon's own fault (ERROR); 502/503/504 are peer /
+/// transport conditions (WARN); every 4xx is a routine client / policy /
+/// peer-state outcome the caller already receives in the body (DEBUG) —
+/// including the 0.64 DM-gate refusal, which would otherwise log an ERROR on
+/// every send to a not-yet-trusted peer.
+fn dm_send_failure_log_level(status: StatusCode) -> tracing::Level {
+    match status {
+        StatusCode::INTERNAL_SERVER_ERROR => tracing::Level::ERROR,
+        s if s.is_server_error() => tracing::Level::WARN,
+        _ => tracing::Level::DEBUG,
+    }
 }
 
 /// The HTTP status and stable error code `/direct/send` answers for a
@@ -3303,6 +3332,60 @@ mod tests {
             x0x_api::dm_hints::recipient_rejected_hint("reject_unverified_sender")
         );
         assert_eq!(recipient_rejected_hint("reject_blocked"), None);
+    }
+
+    #[test]
+    fn dm_send_failure_log_level_keeps_error_for_server_faults_only() {
+        use x0x::dm::DmError;
+        // Routine gate / peer-state outcomes must NOT log at ERROR. Under the
+        // 0.64 DM gate, a DM to any not-yet-trusted peer returns
+        // `recipient_rejected` (403), so ERROR here would flood the log.
+        for e in [
+            DmError::RecipientRejected {
+                reason: "reject_unverified_sender".to_string(),
+            },
+            DmError::AckSemanticsUnavailable("no v2 advert".to_string()),
+            DmError::RecipientKeyUnavailable("no key".to_string()),
+            DmError::IdempotencyConflict("reused".to_string()),
+            DmError::RecipientUpgradeRequired { capability: "cap" },
+            DmError::PayloadTooLarge { len: 1, max: 0 },
+        ] {
+            let (status, kind) = dm_error_status_code(&e);
+            assert_eq!(
+                dm_send_failure_log_level(status),
+                tracing::Level::DEBUG,
+                "{kind} ({status}) is a routine per-request outcome and must log at DEBUG",
+            );
+        }
+        // Transport / peer conditions are WARN, not ERROR.
+        for e in [
+            DmError::PeerLikelyOffline {
+                phi: 9.0,
+                last_seen_ms_ago: Some(1000),
+            },
+            DmError::RecipientUndiscovered("gap".to_string()),
+            DmError::NoConnectivity("none".to_string()),
+        ] {
+            let (status, kind) = dm_error_status_code(&e);
+            assert_eq!(
+                dm_send_failure_log_level(status),
+                tracing::Level::WARN,
+                "{kind} ({status}) is a transient peer/transport condition and must log at WARN",
+            );
+        }
+        // Only this daemon's own 500-class faults keep ERROR.
+        for e in [
+            DmError::EnvelopeConstruction("sign failed".to_string()),
+            DmError::PublishFailed("no route".to_string()),
+            DmError::RelayBuildFailed("bad relay".to_string()),
+        ] {
+            let (status, kind) = dm_error_status_code(&e);
+            assert_eq!(
+                dm_send_failure_log_level(status),
+                tracing::Level::ERROR,
+                "{kind} ({status}) is a server-side fault and must stay ERROR",
+            );
+        }
     }
 
     #[test]
