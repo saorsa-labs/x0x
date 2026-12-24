@@ -18,6 +18,14 @@ All notable changes to this project will be documented in this file.
 - **`harness_unread_manual_wake` reaches webhooks and the GUI:** the webhook `harness` selector and the GUI matched only `harness.*`.
 - **Browser session tokens see the changes they can already read:** `identity.revoked`, `group.discovered` for groups this daemon does not hold, and `owner.synced` limited to the `devices` and `home` registers.
 
+### Fixed
+
+- **macOS `x0x stop --for-good` and `x0x autostart` failed while launchd was still unloading the job:** both now wait up to 25 s (65 s for a job that runs the launcher) for launchd to remove the job, and retry when launchd reports that it is busy. `x0x autostart` also waits for the old `x0xd` to exit and enables the job before it loads it. `x0x autostart --remove` deletes the job file only after launchd has removed the job.
+- **`x0x start` reported success with no daemon:** it now fails when, after the wait, `x0xd` is not running and its autostart job is not loaded. On macOS it also loads the job again if launchd removed it during the start.
+- **`x0x user-id adopt` could replace the owner key under a live `x0xd`:** it now refuses while the instance lock (`instance.lock` in the data directory) is held or cannot be checked, on all platforms including Windows. On macOS and Linux it also refuses while the `x0xd` process recorded there exists, even one that does not answer, or while autostart would start it again.
+
+No wire, HTTP API or CLI flag change.
+
 ## [0.67.2] - 2026-12-23
 
 **Operator action:** after upgrading, run `x0x harness rekey <label>` for each enrolled harness. Upgrading alone does not rotate existing keys, and traffic sent before rotation stays exposed. If a harness on another computer was removed from the group as an orphan, update x0x there and run `x0x harness renew <label>`.

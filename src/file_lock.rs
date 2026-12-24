@@ -49,30 +49,54 @@ pub(crate) async fn lock_exclusive_with_retry(
     }
 }
 
-#[cfg(unix)]
+/// Whether another holder has the lock on `path`. The file is never created
+/// or changed, and a missing file is not locked.
+///
+/// The probe opens and locks exactly as a holder does, so a holder that
+/// starts while the probe has the lock sees contention. That window is only
+/// the few system calls below.
+///
+/// # Errors
+/// The lock state could not be determined. Callers must not read this as
+/// "not locked".
+pub(crate) fn is_locked(path: &Path) -> std::io::Result<bool> {
+    let file = match lock_file_options().open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if open_failure_means_contention(&e) => return Ok(true),
+        Err(e) => return Err(e),
+    };
+    if !try_lock_exclusive(&file)? {
+        return Ok(true);
+    }
+    unlock(&file)?;
+    Ok(false)
+}
+
 pub(crate) fn open_lock_file(path: &Path) -> std::io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
+    lock_file_options().create(true).truncate(false).open(path)
+}
+
+/// Write access is needed on both platforms: Linux NFS refuses an exclusive
+/// `flock` on a read-only descriptor, and on Windows it is what a holder's
+/// share mode denies.
+#[cfg(unix)]
+fn lock_file_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    options
 }
 
 #[cfg(windows)]
-pub(crate) fn open_lock_file(path: &Path) -> std::io::Result<File> {
+fn lock_file_options() -> OpenOptions {
     use std::os::windows::fs::OpenOptionsExt;
     // FILE_SHARE_READ only: a refused second daemon can still READ the
     // lockfile (for the holder pid in its error message), but its own
     // write-access open fails with a sharing violation — the guard.
     const FILE_SHARE_READ: u32 = 0x0000_0001;
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .share_mode(FILE_SHARE_READ)
-        .open(path)
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).share_mode(FILE_SHARE_READ);
+    options
 }
 
 /// Whether an `open_lock_file` failure means "another live daemon holds the
@@ -109,6 +133,25 @@ pub(crate) fn try_lock_exclusive(file: &File) -> std::io::Result<bool> {
         return Ok(false);
     }
     Err(err)
+}
+
+/// Closing the file is not enough: a child that another thread has forked but
+/// not yet exec'd shares the descriptor and would keep the lock.
+#[cfg(unix)]
+fn unlock(file: &File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: `flock` operates on our own open fd and never invalidates it.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// The open handle is the lock, so closing it releases it.
+#[cfg(windows)]
+fn unlock(_file: &File) -> std::io::Result<()> {
+    Ok(())
 }
 
 #[cfg(windows)]

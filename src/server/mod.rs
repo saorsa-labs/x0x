@@ -31,6 +31,7 @@ pub(crate) mod harness_supervisor;
 /// registry — the ERROR-event count is the verdict's log input.
 pub mod health_verdict;
 mod instance_lock;
+pub(crate) use instance_lock::InstanceLock;
 #[cfg(test)]
 pub(crate) use instance_lock::{InstanceLockError, LockTarget};
 mod kv_change_events;

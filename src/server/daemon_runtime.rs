@@ -119,6 +119,7 @@ where
     Fut::Output: Send + 'static,
 {
     crate::owner_sync::register_cli_quarantine_hook();
+    crate::lifecycle::cli_probes::register();
     #[cfg(unix)]
     set_sigpipe_mask(libc::SIG_BLOCK);
     #[cfg(unix)]

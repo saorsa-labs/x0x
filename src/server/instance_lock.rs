@@ -38,7 +38,9 @@
 use std::fmt;
 use std::fs::File;
 
-use crate::file_lock::{open_failure_means_contention, open_lock_file, try_lock_exclusive};
+use crate::file_lock::{
+    is_locked, open_failure_means_contention, open_lock_file, try_lock_exclusive,
+};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -195,6 +197,16 @@ impl InstanceLock {
         Self::acquire_for(identity_dir, LockTarget::IdentityDir)
     }
 
+    /// Whether a live process holds the lock of `dir`, for a caller that must
+    /// not own the directory itself. Creates and changes nothing; a missing
+    /// directory or lockfile is not held.
+    ///
+    /// # Errors
+    /// The lock state could not be determined; treat the lock as held.
+    pub(crate) fn is_held(dir: &Path) -> std::io::Result<bool> {
+        is_locked(&dir.join(INSTANCE_LOCK_FILE))
+    }
+
     fn acquire_for(dir: &Path, target: LockTarget) -> Result<Self, InstanceLockError> {
         let path = dir.join(INSTANCE_LOCK_FILE);
         let file = open_lock_file(&path).map_err(|source| {
@@ -329,6 +341,35 @@ mod tests {
         // lockfile must never block a restart.
         let second = InstanceLock::acquire(dir.path()).expect("re-acquire after drop");
         drop(second);
+    }
+
+    #[test]
+    fn is_held_sees_a_holder_and_changes_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(INSTANCE_LOCK_FILE);
+
+        assert!(!InstanceLock::is_held(&dir.path().join("missing")).expect("missing dir"));
+        assert!(!InstanceLock::is_held(dir.path()).expect("missing lockfile"));
+        assert!(!path.exists(), "the probe must not create the lockfile");
+
+        std::fs::write(&path, "4242").expect("stale lockfile");
+        for _ in 0..2 {
+            assert!(!InstanceLock::is_held(dir.path()).expect("free lockfile"));
+        }
+        assert_eq!(std::fs::read_to_string(&path).expect("readable"), "4242");
+
+        let holder = InstanceLock::acquire(dir.path()).expect("the probe released the lock");
+        assert!(InstanceLock::is_held(dir.path()).expect("held lockfile"));
+        drop(holder);
+    }
+
+    /// A directory in place of the lockfile fails to open on every platform
+    /// and for every user, unlike a permission error, which root never sees.
+    #[test]
+    fn is_held_reports_an_unreadable_lock_as_an_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join(INSTANCE_LOCK_FILE)).expect("mkdir");
+        InstanceLock::is_held(dir.path()).expect_err("the lock state is unknown");
     }
 
     /// The regression that motivated issue #601: with `history.enabled =
