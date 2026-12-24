@@ -1756,6 +1756,7 @@ async fn ensure_owner_key(
                         &keypair,
                         KeySource::RecoverPhrase,
                         false,
+                        false,
                         true,
                     )
                     .await
@@ -1796,6 +1797,7 @@ async fn ensure_owner_key(
                 KeySource::RecoverPhrase,
                 false,
                 false,
+                false,
             )
             .await
             .context("could not write recovered owner key")?;
@@ -1824,6 +1826,7 @@ async fn ensure_owner_key(
                 Some(host.data_dir.clone()),
                 &keypair,
                 KeySource::NewPhrase,
+                false,
                 false,
                 false,
             )

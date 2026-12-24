@@ -358,7 +358,19 @@ pub async fn create(
     from_seed_hex: Option<&str>,
     rotate_owner: bool,
 ) -> Result<PathBuf> {
-    create_with_data_dir(output, None, from_seed_hex, rotate_owner)
+    create_with_force(output, from_seed_hex, rotate_owner, false).await
+}
+
+/// `x0x user-id create [PATH]` with explicit `--force` confirmation for
+/// overwriting a foreign or unreadable on-disk `user.key` during
+/// `--rotate-owner`.
+pub async fn create_with_force(
+    output: Option<PathBuf>,
+    from_seed_hex: Option<&str>,
+    rotate_owner: bool,
+    force: bool,
+) -> Result<PathBuf> {
+    create_with_data_dir(output, None, from_seed_hex, rotate_owner, force)
         .await
         .map(|(path, _)| path)
 }
@@ -369,6 +381,7 @@ pub async fn create_with_data_dir(
     data_dir: Option<PathBuf>,
     from_seed_hex: Option<&str>,
     rotate_owner: bool,
+    force: bool,
 ) -> Result<(PathBuf, Option<QuarantineReport>)> {
     let custom_output = output.is_some();
     let path = match output {
@@ -393,7 +406,16 @@ pub async fn create_with_data_dir(
     } else {
         KeySource::Random
     };
-    write_keypair_with_data_dir(path, sync_data_dir, &keypair, source, rotate_owner, false).await
+    write_keypair_with_data_dir(
+        path,
+        sync_data_dir,
+        &keypair,
+        source,
+        rotate_owner,
+        force,
+        false,
+    )
+    .await
 }
 
 fn derive_keypair_from_hex_seed(hex_seed: &str) -> Result<UserKeypair> {
@@ -478,6 +500,7 @@ pub async fn create_phrase_with_data_dir(
         KeySource::NewPhrase,
         false,
         false,
+        false,
     )
     .await
 }
@@ -543,6 +566,7 @@ pub async fn create_recover_with_data_dir(
         &keypair,
         KeySource::RecoverPhrase,
         false,
+        false,
         key_exists,
     )
     .await
@@ -553,6 +577,7 @@ pub async fn create_from_seed_stdin_with_data_dir(
     output: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     rotate_owner: bool,
+    force: bool,
     prompter: &mut dyn SecretPrompter,
 ) -> Result<(PathBuf, Option<QuarantineReport>)> {
     harden_process_memory();
@@ -566,6 +591,7 @@ pub async fn create_from_seed_stdin_with_data_dir(
         &keypair,
         KeySource::Seed,
         rotate_owner,
+        force,
         false,
     )
     .await
@@ -578,6 +604,7 @@ pub(crate) async fn write_keypair_with_data_dir(
     keypair: &UserKeypair,
     source: KeySource,
     rotate_owner: bool,
+    force: bool,
     skip_key_rewrite_if_matching: bool,
 ) -> Result<(PathBuf, Option<QuarantineReport>)> {
     // Review R2: the two-file update runs under an inter-process lock so
@@ -606,15 +633,16 @@ pub(crate) async fn write_keypair_with_data_dir(
         }
     }
 
+    let key_exists = tokio::fs::try_exists(&path)
+        .await
+        .with_context(|| format!("failed to check existing user key at {}", path.display()))?;
+
     // Review P0/P1 — fail closed on a pre-existing key file even when NO
     // owner record exists (a pre-0036 install): the resident key's identity
     // IS the owner until explicitly rotated. An unreadable existing key
     // also refuses (never overwrite what cannot be compared).
-    let key_exists = tokio::fs::try_exists(&path).await.unwrap_or(false);
     let mut key_already_matches = false;
     if key_exists && !rotate_owner {
-        // (--rotate-owner skips the load entirely: replacing a key we
-        // cannot read is exactly what rotation is FOR.)
         let existing_key = load_user_keypair_from(&path).await.map_err(|e| {
             anyhow::anyhow!(
                 "existing user key at {} is unreadable ({e}); if replacing with an \
@@ -624,7 +652,7 @@ pub(crate) async fn write_keypair_with_data_dir(
             )
         })?;
         let existing_id = hex::encode(existing_key.user_id().as_bytes());
-        if existing_id != new_user_id && !rotate_owner {
+        if existing_id != new_user_id {
             anyhow::bail!(
                 "refusing to overwrite user key {} with a different identity {}: \
                  one owner per install (ADR-0036). To adopt an already-copied user.key, \
@@ -635,6 +663,37 @@ pub(crate) async fn write_keypair_with_data_dir(
             );
         }
         key_already_matches = existing_id == new_user_id;
+    } else if key_exists && rotate_owner && !force {
+        match load_user_keypair_from(&path).await {
+            Ok(existing_key) => {
+                let existing_id = hex::encode(existing_key.user_id().as_bytes());
+                match &existing_owner {
+                    Some(owner) if owner.user_id == existing_id => {}
+                    Some(owner) => {
+                        anyhow::bail!(
+                            "refusing to overwrite {} (user id {}) because this install's recorded owner is {}: to keep and adopt this key as the install owner, run `x0x user-id adopt`. `--rotate-owner` generates a NEW key and overwrites user.key; pass `--rotate-owner --force` to confirm replacing it.",
+                            path.display(),
+                            existing_id,
+                            owner.user_id
+                        );
+                    }
+                    None => {
+                        anyhow::bail!(
+                            "refusing to overwrite {} (user id {}) because this install has no recorded owner in {}: to keep and adopt this key as the install owner, run `x0x user-id adopt`. `--rotate-owner` generates a NEW key and overwrites user.key; pass `--rotate-owner --force` to confirm replacing it.",
+                            path.display(),
+                            existing_id,
+                            owner_path.display()
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                anyhow::bail!(
+                    "refusing to overwrite unreadable user key at {} ({e}): if you meant to keep a copied key, restore a valid key and run `x0x user-id adopt`. `--rotate-owner` generates a NEW key and overwrites user.key; pass `--rotate-owner --force` to confirm replacing it.",
+                    path.display()
+                );
+            }
+        }
     }
 
     // Transactional ordering (review P1): both writes are atomic
@@ -1329,10 +1388,224 @@ mod tests {
             err.to_string().contains("unreadable"),
             "error names the reason: {err}"
         );
-        // Explicit rotation recovers.
-        create(Some(path.clone()), Some(SEED_A), true)
+        assert!(
+            create(Some(path.clone()), Some(SEED_A), true)
+                .await
+                .is_err(),
+            "rotate without --force must refuse an unreadable key"
+        );
+        create_with_force(Some(path.clone()), Some(SEED_A), true, true)
             .await
-            .expect("rotate recovers an unreadable key");
+            .expect("rotate with --force recovers an unreadable key");
+    }
+
+    #[tokio::test]
+    async fn rotate_owner_refuses_foreign_key_without_force_and_preserves_bytes() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("user.key");
+        create(Some(path.clone()), Some(SEED_A), false)
+            .await
+            .unwrap();
+        let owner_path = OwnerProfile::path_for_key(&path);
+        let original_owner = OwnerProfile::load_from(&owner_path).await.unwrap().unwrap();
+
+        let foreign_dir = tempfile::tempdir().unwrap();
+        let foreign_path = foreign_dir.path().join("user.key");
+        create(Some(foreign_path.clone()), Some(SEED_B), false)
+            .await
+            .unwrap();
+        let foreign_bytes = std::fs::read(&foreign_path).unwrap();
+        std::fs::write(&path, &foreign_bytes).unwrap();
+
+        let err = create_with_force(Some(path.clone()), None, true, false)
+            .await
+            .expect_err("rotating over a foreign user.key without --force must refuse");
+        let msg = err.to_string();
+        let adopt_pos = msg
+            .find("x0x user-id adopt")
+            .expect("error must name `x0x user-id adopt`");
+        let rotate_pos = msg
+            .find("--rotate-owner")
+            .expect("error must name `--rotate-owner`");
+        let force_pos = msg.find("--force").expect("error must name `--force`");
+        assert!(
+            adopt_pos < rotate_pos && adopt_pos < force_pos,
+            "error must name `x0x user-id adopt` first: {msg}"
+        );
+        assert!(
+            msg.contains("generates a NEW key") && msg.contains("overwrites user.key"),
+            "error must state that --rotate-owner generates a NEW key and overwrites user.key: {msg}"
+        );
+
+        assert_eq!(std::fs::read(&path).unwrap(), foreign_bytes);
+        let owner_after = OwnerProfile::load_from(&owner_path).await.unwrap().unwrap();
+        assert_eq!(owner_after.user_id, original_owner.user_id);
+    }
+
+    #[tokio::test]
+    async fn rotate_owner_allows_foreign_key_with_force() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("user.key");
+        create(Some(path.clone()), Some(SEED_A), false)
+            .await
+            .unwrap();
+        let owner_path = OwnerProfile::path_for_key(&path);
+        let mut owner = OwnerProfile::load_from(&owner_path).await.unwrap().unwrap();
+        owner.human_name = Some("Operator".to_string());
+        owner.save_to(&owner_path).await.unwrap();
+        let id_a = owner.user_id;
+
+        let foreign_dir = tempfile::tempdir().unwrap();
+        let foreign_path = foreign_dir.path().join("user.key");
+        create(Some(foreign_path.clone()), Some(SEED_B), false)
+            .await
+            .unwrap();
+        let id_b = hex::encode(
+            load_user_keypair_from(&foreign_path)
+                .await
+                .unwrap()
+                .user_id()
+                .as_bytes(),
+        );
+        std::fs::write(&path, std::fs::read(&foreign_path).unwrap()).unwrap();
+
+        create_with_force(Some(path.clone()), None, true, true)
+            .await
+            .expect("rotating over a foreign user.key with --force must succeed");
+
+        let new_id = hex::encode(
+            load_user_keypair_from(&path)
+                .await
+                .unwrap()
+                .user_id()
+                .as_bytes(),
+        );
+        assert_ne!(new_id, id_a);
+        assert_ne!(new_id, id_b);
+        let updated = OwnerProfile::load_from(&owner_path).await.unwrap().unwrap();
+        assert_eq!(updated.user_id, new_id);
+        assert_eq!(updated.human_name.as_deref(), Some("Operator"));
+    }
+
+    #[tokio::test]
+    async fn rotate_owner_with_matching_key_rotates_without_force() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("user.key");
+        create(Some(path.clone()), Some(SEED_A), false)
+            .await
+            .unwrap();
+
+        create_with_force(Some(path.clone()), Some(SEED_B), true, false)
+            .await
+            .expect("normal rotation with matching key must succeed without --force");
+
+        let id_b = hex::encode(
+            load_user_keypair_from(&path)
+                .await
+                .unwrap()
+                .user_id()
+                .as_bytes(),
+        );
+        let owner = OwnerProfile::load_from(&OwnerProfile::path_for_key(&path))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(owner.user_id, id_b);
+    }
+
+    #[tokio::test]
+    async fn rotate_owner_refuses_unreadable_key_without_force_and_allows_with_force() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("user.key");
+        create(Some(path.clone()), Some(SEED_A), false)
+            .await
+            .unwrap();
+        std::fs::write(&path, b"corrupt-key-bytes").unwrap();
+
+        let err = create_with_force(Some(path.clone()), Some(SEED_B), true, false)
+            .await
+            .expect_err("rotating over an unreadable key without --force must refuse");
+        let msg = err.to_string();
+        let adopt_pos = msg
+            .find("x0x user-id adopt")
+            .expect("error must name `x0x user-id adopt`");
+        let rotate_pos = msg
+            .find("--rotate-owner")
+            .expect("error must name `--rotate-owner`");
+        let force_pos = msg.find("--force").expect("error must name `--force`");
+        assert!(
+            adopt_pos < rotate_pos && adopt_pos < force_pos,
+            "error must name `x0x user-id adopt` first: {msg}"
+        );
+        assert!(
+            msg.contains("generates a NEW key") && msg.contains("overwrites user.key"),
+            "error must state that --rotate-owner generates a NEW key and overwrites user.key: {msg}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"corrupt-key-bytes");
+
+        create_with_force(Some(path.clone()), Some(SEED_B), true, true)
+            .await
+            .expect("rotating over an unreadable key with --force must succeed");
+        let id_b = hex::encode(
+            load_user_keypair_from(&path)
+                .await
+                .unwrap()
+                .user_id()
+                .as_bytes(),
+        );
+        let owner = OwnerProfile::load_from(&OwnerProfile::path_for_key(&path))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(owner.user_id, id_b);
+    }
+
+    #[tokio::test]
+    async fn rotate_owner_refuses_unrecorded_key_without_force() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("user.key");
+        let src_dir = tempfile::tempdir().unwrap();
+        let src_path = src_dir.path().join("user.key");
+        create(Some(src_path.clone()), Some(SEED_A), false)
+            .await
+            .unwrap();
+        let copied_bytes = std::fs::read(&src_path).unwrap();
+        std::fs::write(&path, &copied_bytes).unwrap();
+
+        let err = create_with_force(Some(path.clone()), Some(SEED_B), true, false)
+            .await
+            .expect_err("rotating over an unrecorded user.key without --force must refuse");
+        let msg = err.to_string();
+        let adopt_pos = msg
+            .find("x0x user-id adopt")
+            .expect("error must name `x0x user-id adopt`");
+        let rotate_pos = msg
+            .find("--rotate-owner")
+            .expect("error must name `--rotate-owner`");
+        assert!(
+            adopt_pos < rotate_pos,
+            "error must name `x0x user-id adopt` first: {msg}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), copied_bytes);
+
+        create_with_force(Some(path.clone()), Some(SEED_B), true, true)
+            .await
+            .expect("rotating over an unrecorded user.key with --force must succeed");
+    }
+
+    #[tokio::test]
+    async fn rotate_owner_on_fresh_install_needs_no_force() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("user.key");
+
+        create_with_force(Some(path.clone()), Some(SEED_A), true, false)
+            .await
+            .expect("fresh install with --rotate-owner needs no --force");
+        assert!(path.is_file());
+        assert!(OwnerProfile::load_from(&OwnerProfile::path_for_key(&path))
+            .await
+            .unwrap()
+            .is_some());
     }
 
     const SEED_A: &str = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
@@ -2238,6 +2511,7 @@ mod tests {
         create_from_seed_stdin_with_data_dir(
             Some(key_path.clone()),
             Some(dir.path().to_path_buf()),
+            false,
             false,
             &mut p,
         )

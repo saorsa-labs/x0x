@@ -32,6 +32,7 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
 - **SOCKS shutdown stops live tunnels (0.68):** `SocksService::shutdown_and_wait` now gives live tunnels 1 second to finish, then aborts and joins them. Before, they kept running until either end closed.
+- **`x0x user-id create --rotate-owner` refuses on foreign or unreadable `user.key` without `--force` — CLI BEHAVIOUR CHANGE:** when an on-disk `user.key` exists and either derives a different `UserId` from the install's recorded `owner.json` (or no `owner.json` exists) or cannot be read as a key, `x0x user-id create --rotate-owner` now refuses without modifying `user.key`, pointing first to `x0x user-id adopt` and explaining that `--rotate-owner` generates a new key and overwrites `user.key` unless `--force` (which requires `--rotate-owner`) is also passed. Normal rotation when `user.key` matches `owner.json` and fresh installs remain unchanged without `--force`. Adds `x0x::cli::commands::user_id::create_with_force`.
 
 ### Fixed
 
