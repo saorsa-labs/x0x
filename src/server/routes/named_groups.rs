@@ -24729,6 +24729,21 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 } else {
                     None
                 };
+            // This daemon is the inviter and is about to author the admission.
+            // Nothing is persisted yet, so the invite stays usable.
+            if treekem_key_package_bytes.as_ref().is_some_and(|kp| {
+                would_seat_public_input_key(&info, &resolved_group_key, &member_agent_id, kp)
+            }) {
+                tracing::warn!(
+                    group_id = %LogHexId::group(&resolved_group_key),
+                    member = %LogHexId::agent(&member_agent_id),
+                    "MemberJoined: refused a joiner whose TreeKEM key can be computed from public ids"
+                );
+                state
+                    .groups_diagnostics
+                    .record_invite_refusal(&resolved_group_key, "public_input_treekem_key");
+                return ApplyMetadataResult::REJECTED;
+            }
             let recovery_original =
                 treekem_key_package_b64
                     .as_ref()
@@ -32859,12 +32874,20 @@ pub(in crate::server) async fn add_named_group_member(
             Ok(info) => info,
             Err(resp) => return resp,
         };
+        let agent_hex = hex::encode(agent_id.as_bytes());
         if info.secure_plane == x0x::mls::SecureGroupPlane::TreeKem {
+            // The TreeKEM helper below reports a missing or undecodable package.
+            let kp_bytes = req
+                .treekem_key_package_b64
+                .as_deref()
+                .and_then(|kp_b64| BASE64.decode(kp_b64).ok());
+            if kp_bytes.is_some_and(|kp| would_seat_public_input_key(info, &id, &agent_hex, &kp)) {
+                return public_input_key_refusal(&id, &agent_hex);
+            }
             drop(named_groups);
             return add_treekem_named_group_member(state, id, agent_id, req).await;
         }
 
-        let agent_hex = hex::encode(agent_id.as_bytes());
         if info.has_member(&agent_hex) {
             return api_error(StatusCode::CONFLICT, "member already present");
         }
@@ -33028,6 +33051,48 @@ pub(in crate::server) async fn add_named_group_member(
     )
 }
 
+/// Whether a new seat for `member_hex` would use a TreeKEM key that anyone can
+/// compute from public ids, as harness riders of x0x 0.67.1 and older did. A
+/// key package that cannot be read is left to the TreeKEM add, which rejects it.
+///
+/// Only a daemon that is about to author the admission may ask this. A commit
+/// another admin has signed, and any replay of one, must apply the same on
+/// every node, so those paths never refuse such a key.
+fn would_seat_public_input_key(
+    info: &x0x::groups::GroupInfo,
+    group_key: &str,
+    member_hex: &str,
+    key_package: &[u8],
+) -> bool {
+    [
+        group_key,
+        info.mls_group_id.as_str(),
+        info.stable_group_id(),
+    ]
+    .iter()
+    .any(|group_id| {
+        x0x_identity::mls_member::has_public_input_key(member_hex, group_id, key_package)
+            == Some(true)
+    })
+}
+
+fn public_input_key_refusal(
+    group_key: &str,
+    member_hex: &str,
+) -> (StatusCode, Json<serde_json::Value>) {
+    tracing::warn!(
+        group_id = %LogHexId::group(group_key),
+        member = %LogHexId::agent(member_hex),
+        "refused to seat a member whose TreeKEM key can be computed from public ids"
+    );
+    api_error(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "the member's TreeKEM key package can be computed from public ids, so the group would not be private; update x0x on the member's computer to 0.67.2 or later and try again",
+    )
+}
+
+/// Seat a member on the TreeKEM plane. [`add_named_group_member`] has already
+/// refused a key package with a public key ([`would_seat_public_input_key`]).
 async fn add_treekem_named_group_member(
     state: Arc<AppState>,
     id: String,
@@ -43500,6 +43565,9 @@ async fn approve_treekem_join_request(
                 return bad_request("request TreeKEM KeyPackage is not valid base64");
             }
         };
+        if would_seat_public_input_key(info, &id, &req.requester_agent_id, &kp_bytes) {
+            return public_input_key_refusal(&id, &req.requester_agent_id);
+        }
         (
             info.clone(),
             info.metadata_topic.clone(),
@@ -62309,6 +62377,7 @@ pub(in crate::server) mod tests {
     mod owner_mandate;
     mod owner_offline_delegation;
     pub(in crate::server) mod pr291_restart_marker_matrix;
+    mod public_input_key_admission;
     #[path = "issue1105_public_revision_catchup.rs"]
     mod public_revision_catchup_1105;
     mod push_wake_lifecycle_events;

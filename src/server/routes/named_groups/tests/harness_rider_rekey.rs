@@ -152,9 +152,23 @@ impl Fixture {
         Ok(())
     }
 
-    async fn add_with_public_input_key(&self) -> Result<()> {
-        self.add(self.rider, LABEL, &self.public_input_key(self.rider)?)
-            .await
+    /// Seat a member on its public-input key, as every x0xd did before the
+    /// member route refused such keys.
+    async fn seat_public_input_key(&self, agent: AgentId, name: &str) -> Result<Vec<u8>> {
+        let key_package = self.public_input_key(agent)?;
+        let (status, Json(body)) = add_treekem_named_group_member(
+            Arc::clone(&self.state),
+            self.gid.clone(),
+            agent,
+            AddNamedGroupMemberRequest {
+                agent_id: hex::encode(agent.as_bytes()),
+                display_name: Some(name.to_string()),
+                treekem_key_package_b64: Some(BASE64.encode(&key_package)),
+            },
+        )
+        .await;
+        anyhow::ensure!(status == StatusCode::OK, "seat: {status} {body}");
+        Ok(key_package)
     }
 
     async fn unseat_rider(&self) -> Result<()> {
@@ -255,7 +269,7 @@ async fn harness_enrol_seats_a_secret_leaf_and_keeps_it_on_re_enrol() -> Result<
 #[tokio::test]
 async fn harness_enrol_rotates_a_rider_off_its_public_input_leaf() -> Result<()> {
     let fx = Fixture::new().await?;
-    fx.add_with_public_input_key().await?;
+    fx.seat_public_input_key(fx.rider, LABEL).await?;
     assert!(fx.public_input_leaf_is_live().await?);
     let (_, old_hash) = fx.roster_key().await?;
     fx.promote_to_admin().await?;
@@ -294,8 +308,7 @@ async fn harness_rekey_replaces_the_leaf_every_time() -> Result<()> {
 async fn harness_enrol_removes_an_orphaned_public_input_leaf_and_no_other_member() -> Result<()> {
     let fx = Fixture::new().await?;
     let orphan = x0x::identity::AgentKeypair::generate()?.agent_id();
-    let orphan_key = fx.public_input_key(orphan)?;
-    fx.add(orphan, "old-harness", &orphan_key).await?;
+    let orphan_key = fx.seat_public_input_key(orphan, "old-harness").await?;
     let bystander = x0x::identity::AgentKeypair::generate()?.agent_id();
     let bystander_key = TreeKemMlsGroup::prepare_member(bystander, &[7; 32])?
         .key_package_bytes()
@@ -325,8 +338,7 @@ async fn harness_enrol_rotates_another_local_harness() -> Result<()> {
     state.label = "grok".to_string();
     state.sub_agent_id = hex::encode(other.as_bytes());
     x0x_client::rider::save_local_state(fx.data_dir.path(), &state)?;
-    let other_key = fx.public_input_key(other)?;
-    fx.add(other, "grok", &other_key).await?;
+    let other_key = fx.seat_public_input_key(other, "grok").await?;
 
     let warnings = fx.enrol().await?;
     assert!(
@@ -345,7 +357,7 @@ async fn harness_enrol_rotates_a_public_input_leaf_behind_a_stale_seed_file() ->
     let fx = Fixture::new().await?;
     fx.enrol().await?;
     fx.unseat_rider().await?;
-    fx.add_with_public_input_key().await?;
+    fx.seat_public_input_key(fx.rider, LABEL).await?;
     assert_eq!(fx.seed_files(), 1);
     assert!(fx.public_input_leaf_is_live().await?);
 
@@ -393,7 +405,7 @@ async fn harness_enrol_removes_the_public_input_leaf_of_a_replaced_agent_key() -
     let fx = Fixture::new().await?;
     fx.enrol().await?;
     fx.unseat_rider().await?;
-    fx.add_with_public_input_key().await?;
+    fx.seat_public_input_key(fx.rider, LABEL).await?;
     let key = x0x_client::rider::harness_dir(fx.data_dir.path(), LABEL).join("agent.key");
     std::fs::remove_file(&key)?;
 

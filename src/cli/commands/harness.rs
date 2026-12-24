@@ -974,22 +974,13 @@ fn saved_group_members(
         })
 }
 
-/// Whether `member` is seated with the key that x0x 0.67.1 and older derived
-/// from its public ids. Key package signatures are randomized, so this compares
-/// the public keys. `None` when the key package cannot be read.
+/// Whether `member` is seated with a key that can be computed from public ids.
+/// `None` when the key package cannot be read.
 fn has_public_input_key(member_id: &str, gid: &str, member: &SavedMember) -> Option<bool> {
     let package = BASE64
         .decode(member.treekem_key_package_b64.as_deref()?)
         .ok()?;
-    let seated: saorsa_mls::KeyPackage = postcard::from_bytes(&package).ok()?;
-    let seed = blake3::hash(format!("x0x.harness.tk|{member_id}|{gid}").as_bytes());
-    let public = x0x_identity::mls_member::identity_from_seed(seed.as_bytes())
-        .ok()?
-        .key_package;
-    Some(
-        seated.verifying_key == public.verifying_key
-            || seated.agreement_key == public.agreement_key,
-    )
+    x0x_identity::mls_member::has_public_input_key(member_id, gid, &package)
 }
 
 struct GroupLeaves {

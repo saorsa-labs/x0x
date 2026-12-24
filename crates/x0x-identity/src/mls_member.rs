@@ -45,6 +45,23 @@ pub fn identity_from_seed(seed: &[u8; 32]) -> Result<MemberIdentity> {
         .map_err(|e| MlsMemberError::Identity(format!("from_seed: {e}")))
 }
 
+/// Whether `key_package` holds the key that x0x 0.67.1 and older derived for a
+/// harness rider from its public ids: `member_id` (the agent id in lowercase
+/// hex) and `group_id`. Anyone can compute the secret half of such a key.
+///
+/// Key package signatures are randomized, so this compares the public keys.
+/// `None` when the key package cannot be read.
+#[must_use]
+pub fn has_public_input_key(member_id: &str, group_id: &str, key_package: &[u8]) -> Option<bool> {
+    let package: saorsa_mls::KeyPackage = postcard::from_bytes(key_package).ok()?;
+    let seed = blake3::hash(format!("x0x.harness.tk|{member_id}|{group_id}").as_bytes());
+    let public = identity_from_seed(seed.as_bytes()).ok()?.key_package;
+    Some(
+        package.verifying_key == public.verifying_key
+            || package.agreement_key == public.agreement_key,
+    )
+}
+
 fn encode<T: Serialize>(value: &T, what: &str) -> Result<Vec<u8>> {
     postcard::to_stdvec(value).map_err(|e| MlsMemberError::Encode(format!("encode {what}: {e}")))
 }
@@ -106,4 +123,30 @@ pub fn prepare_member(agent: AgentId, seed: &[u8; 32]) -> Result<PreparedMember>
         identity,
         key_package_bytes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn has_public_input_key_matches_only_the_public_derivation() {
+        let agent = AgentId([7; 32]);
+        let member_id = "07".repeat(32);
+        let seed = |group: &str| {
+            *blake3::hash(format!("x0x.harness.tk|{member_id}|{group}").as_bytes()).as_bytes()
+        };
+        let legacy = prepare_member(agent, &seed("g1")).unwrap();
+        let healthy = prepare_member(agent, &[9; 32]).unwrap();
+
+        let check = |group: &str, package: &[u8]| has_public_input_key(&member_id, group, package);
+        assert_eq!(check("g1", legacy.key_package_bytes()), Some(true));
+        assert_eq!(check("g2", legacy.key_package_bytes()), Some(false));
+        assert_eq!(check("g1", healthy.key_package_bytes()), Some(false));
+        assert_eq!(check("g1", b"not a key package"), None);
+        assert_eq!(
+            has_public_input_key(&"08".repeat(32), "g1", legacy.key_package_bytes()),
+            Some(false)
+        );
+    }
 }

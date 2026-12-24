@@ -19,7 +19,8 @@ pub use identity::{
     EXPIRY_CLOCK_SKEW_SECS, PEER_ID_LENGTH,
 };
 pub use mls_member::{
-    identity_from_seed, member_id_from_seed, prepare_member, suite, MlsMemberError, PreparedMember,
+    has_public_input_key, identity_from_seed, member_id_from_seed, prepare_member, suite,
+    MlsMemberError, PreparedMember,
 };
 pub use profile::{
     KeySource, OwnerProfile, KEY_SOURCE_PHRASE_V1, KEY_SOURCE_RANDOM, KEY_SOURCE_SEED,

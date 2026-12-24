@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- **x0xd refuses TreeKEM keys that can be computed from public ids:** a daemon no longer seats a member on the key that `x0x` 0.67.1 and older derived for harness riders, so an old CLI cannot put a compromised key back into a group. `POST /groups/:id/members` and the approval of a join request answer `422`; an inviter ignores such a join and the invite stays usable. Commits that another admin signed, catch-up and replay are applied as before, so rosters still converge. Update `x0x` on the member's computer to 0.67.2 or later. No wire change.
+
 ### Added
 
 - **Push events for state that apps had to poll:** `GET /events`, `/ws` and `/ws/direct` now carry `group.secure_message` (ids and metadata of an encrypted group message, never its text or ciphertext), `file:accepted`, `file:rejected`, `file:declined`, `file:failed` and `file:progress` (at most one per 250 ms for each transfer), `grant.issued`, `grant.renewed`, `grant.received` and `grant.revoked`, `names.suggestion_received` and `names.changed`, and `key_move.*`. Grant, names and key-move events need the durable API token. These are local API events; nothing changes on the wire.
