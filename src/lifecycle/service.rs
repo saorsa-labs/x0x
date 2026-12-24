@@ -4322,6 +4322,72 @@ fn job_data_dir(
     })
 }
 
+/// `Some(true)` when `loginctl show-user <user> -p Linger` says `Linger=yes`,
+/// `Some(false)` for `Linger=no`, and `None` when the answer is missing or
+/// not understood (#2695).
+#[cfg(any(test, target_os = "linux"))]
+fn parse_loginctl_linger(stdout: &str) -> Option<bool> {
+    stdout.lines().find_map(|line| match line.trim() {
+        "Linger=yes" => Some(true),
+        "Linger=no" => Some(false),
+        _ => None,
+    })
+}
+
+/// The one-line warning printed by Linux `x0x autostart` when systemd linger
+/// is off for `user`: the user service stops at logout. It only tells the
+/// user how to turn linger on; x0x never runs `loginctl enable-linger`
+/// itself, because that is a system-level change (#2695).
+#[cfg(any(test, target_os = "linux"))]
+fn linger_logout_warning(user: &str, linger: Option<bool>) -> Option<String> {
+    if linger != Some(false) || user.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Note: systemd linger is off for {user}, so the x0x user service stops when you log out. \
+         To keep it running after logout, run: loginctl enable-linger {user}"
+    ))
+}
+
+/// The current login name (`id -un`, else `USER`, else `LOGNAME`).
+#[cfg(target_os = "linux")]
+fn current_login_name() -> Option<String> {
+    let from_id = system_command("id")
+        .arg("-un")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string());
+    from_id
+        .into_iter()
+        .chain(
+            ["USER", "LOGNAME"]
+                .into_iter()
+                .filter_map(|key| std::env::var(key).ok()),
+        )
+        .map(|name| name.trim().to_string())
+        .find(|name| !name.is_empty())
+}
+
+/// After Linux `autostart` enables the user unit, warn when linger is off.
+/// Best effort: a missing or failing `loginctl` prints nothing and never
+/// fails autostart (#2695).
+#[cfg(target_os = "linux")]
+fn warn_if_linux_linger_off() {
+    let Some(user) = current_login_name() else {
+        return;
+    };
+    let linger = system_command("loginctl")
+        .args(["show-user", user.as_str(), "-p", "Linger"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| parse_loginctl_linger(&String::from_utf8_lossy(&out.stdout)));
+    if let Some(message) = linger_logout_warning(&user, linger) {
+        println!("{message}");
+    }
+}
+
 /// `x0x autostart` — configure daemon to start on boot. With `launcher`
 /// (macOS, opt-in while the launcher is dormant) the launchd job runs the
 /// stable launcher installed next to x0xd, with its trial authority (#1379).
@@ -4375,6 +4441,8 @@ pub async fn autostart(name: Option<&str>, launcher: bool, cli: Option<&Path>) -
         println!("  systemctl --user start x0xd");
         println!("  systemctl --user status x0xd");
         println!("  systemctl --user stop x0xd");
+        // #2695: a user unit stops at logout unless linger is on; warn only.
+        warn_if_linux_linger_off();
     }
 
     #[cfg(target_os = "macos")]
@@ -6137,6 +6205,73 @@ fn find_x0xd() -> Result<std::path::PathBuf> {
     }
 
     anyhow::bail!("x0xd not found. Install it or ensure it's in the same directory as x0x.")
+}
+
+#[cfg(test)]
+mod linux_linger_warning_tests {
+    use super::*;
+
+    #[test]
+    fn parses_linger_yes_no_and_unknown() {
+        assert_eq!(parse_loginctl_linger("Linger=yes\n"), Some(true));
+        assert_eq!(parse_loginctl_linger("Linger=no\n"), Some(false));
+        assert_eq!(parse_loginctl_linger("  Linger=no  "), Some(false));
+        assert_eq!(parse_loginctl_linger("Linger=maybe\n"), None);
+        assert_eq!(parse_loginctl_linger(""), None);
+        assert_eq!(
+            parse_loginctl_linger("Failed to get user: No such process"),
+            None
+        );
+    }
+
+    #[test]
+    fn linger_no_warns_and_names_enable_linger() {
+        let msg = linger_logout_warning("alice", parse_loginctl_linger("Linger=no\n"))
+            .expect("linger off warns");
+        assert!(msg.contains("stops when you log out"), "{msg}");
+        assert!(msg.contains("loginctl enable-linger alice"), "{msg}");
+        assert!(!msg.contains('\n'), "one line: {msg}");
+    }
+
+    #[test]
+    fn linger_yes_or_unreadable_is_silent() {
+        assert!(linger_logout_warning("alice", parse_loginctl_linger("Linger=yes\n")).is_none());
+        assert!(linger_logout_warning("alice", parse_loginctl_linger("")).is_none());
+        assert!(linger_logout_warning("alice", None).is_none());
+        assert!(linger_logout_warning("", Some(false)).is_none());
+    }
+
+    #[test]
+    fn linux_autostart_warns_about_linger_but_never_enables_it() {
+        let source = include_str!("service.rs");
+        let linux_branch = source
+            .split("let unit_path = unit_dir.join(\"x0xd.service\");")
+            .nth(1)
+            .and_then(|rest| rest.split("#[cfg(target_os = \"macos\")]").next())
+            .unwrap_or_default();
+        assert!(linux_branch.contains("warn_if_linux_linger_off();"));
+        let helper = source
+            .split("fn warn_if_linux_linger_off() {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .unwrap_or_default();
+        assert!(helper.contains("\"loginctl\""));
+        assert!(helper.contains("\"show-user\""));
+        assert!(
+            !helper.contains("enable-linger"),
+            "autostart must not turn linger on itself"
+        );
+        // enable-linger appears only inside the warning text.
+        let executed = source
+            .lines()
+            .filter(|line| line.contains("enable-linger"))
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .filter(|line| !line.contains("run: loginctl enable-linger"))
+            .filter(|line| !line.contains("contains("))
+            .filter(|line| !line.contains("assert"))
+            .count();
+        assert_eq!(executed, 0, "enable-linger must never be executed");
+    }
 }
 
 #[cfg(test)]
