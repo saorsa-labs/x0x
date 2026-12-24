@@ -462,9 +462,13 @@ x0x group join 'x0x://invite/...' --display-name "Bob"   # run by the collaborat
 x0x group send <GROUP_ID> "Welcome to the launch Space!"
 x0x group messages <GROUP_ID>
 x0x gui                                                  # or open the Space and use its Chat tab
+```
 
-# Or create a signed-public space and chat from the CLI (supports threads and @mentions)
-x0x group create "Launch Updates" --description "Q4 release" --preset public_open
+> **Public Spaces are public at once.** `public_request_secure`, `public_open` and `public_announce` list the Space in the directory of the live x0x network, where every node can see its name and description. Use `private_secure` to try things out. The commands below that create a public Space are commented out; uncomment one only for a Space you mean to publish.
+
+```bash
+# Signed-public Space: chat from the CLI (supports threads and @mentions)
+# x0x group create "Launch Updates" --description "Q4 release" --preset public_open
 x0x group send <GROUP_ID> "Kickoff notes are in the Wiki."
 x0x group send <GROUP_ID> "Good catch!" --thread-root <MSG_ID> --reply-to <MSG_ID>
 x0x group messages <GROUP_ID>
@@ -576,8 +580,9 @@ x0x owner agents revoke <AGENT_ID>   # revoke the sub-agent itself (invalidates 
 
    ```bash
    # Create a signed-public Space for delegated work and add Agent B and Agent C
-   # (invite them, or they join it from the public directory)
-   x0x group create "Eng Updates" --preset public_open
+   # (invite them, or they join it from the public directory).
+   # This lists the Space on the live x0x network; uncomment it to publish.
+   # x0x group create "Eng Updates" --preset public_open
    x0x group invite <GROUP_ID>
 
    # Issue a delegation grant (expiry_ms is Unix timestamp in milliseconds)

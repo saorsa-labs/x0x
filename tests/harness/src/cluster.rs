@@ -123,6 +123,7 @@ impl AgentInstance {
             .arg("--name")
             .arg(&self.name)
             .arg("--no-hard-coded-bootstrap")
+            .env("X0X_TEST_ISOLATION", "1")
             .stdout(stdout)
             .stderr(stderr);
         drop(reservations);
@@ -185,6 +186,7 @@ impl AgentInstance {
             // unreachable by its own dialing so reconnection is attributable
             // solely to the survivor's proactive path.
             .arg("--no-hard-coded-bootstrap")
+            .env("X0X_TEST_ISOLATION", "1")
             .stdout(stdout)
             .stderr(stderr);
         drop(reservations);
@@ -1234,6 +1236,7 @@ async fn start_instance_with_env(
         .arg("--name")
         .arg(name)
         .arg("--no-hard-coded-bootstrap")
+        .env("X0X_TEST_ISOLATION", "1")
         .stdout(stdout)
         .stderr(stderr);
     for (key, value) in env {

@@ -6,6 +6,8 @@ Loaded when working on files in `tests/`. The root `AGENTS.md` covers architectu
 
 Test daemons join the real network. Some in-process tests also dial real seeds — including `nat_traversal_integration.rs` `--ignored` VPS tests, `vps_e2e_integration.rs`, and `e2e_live_network.sh`. "No daemon started" does not mean "no network". Run all tests via `just test` or `python3 scripts/dev/test-isolated.py` (Linux loopback-only namespace; macOS/Windows fail closed). Plain `cargo nextest run` only for a selector confirmed to open no network.
 
+Second line of defence: the nextest wrapper and the daemon harness set `X0X_TEST_ISOLATION=1`, and unit-test builds behave as if it were set. A node then refuses to dial a public address, maps no port, and uses mDNS only on a private plane. A test that is meant to reach live nodes needs `X0X_TEST_LIVE_MESH=1`. Give a local daemon that a script starts by hand a private `network_id`, or set `X0X_TEST_ISOLATION=1`.
+
 ## Integration tests
 
 A core subset; `tests/` holds many more files.

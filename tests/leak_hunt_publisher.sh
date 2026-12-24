@@ -17,6 +17,7 @@
 #   X0XD_BIN=target/debug/x0xd tests/leak_hunt_publisher.sh
 
 set -euo pipefail
+export X0X_TEST_ISOLATION=1
 
 DURATION_MIN=10
 POST_IDLE_MIN=0

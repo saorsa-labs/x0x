@@ -6,6 +6,10 @@
 # backstop for any site not yet routed through the resolver) to a scratch
 # directory. To debug against a different location, change it here.
 #
+# X0X_TEST_ISOLATION=1 makes every test process, and every daemon it starts,
+# refuse to dial a public address, map a port, or use mDNS on the production
+# plane. A test that is meant to reach live nodes needs X0X_TEST_LIVE_MESH=1.
+#
 # Review r2fix (PR #465 CI abort): RUST_MIN_STACK=16MiB gives the libtest
 # worker threads real headroom. The deep async fixtures (the shared
 # secure_endpoint_test_state machine nests the whole Agent builder future)
@@ -21,7 +25,7 @@ experimental = ["wrapper-scripts"]
 nextest-version = { recommended = "0.9.151" }
 
 [scripts.wrapper.x0x-test-home]
-command = 'env RUST_MIN_STACK=16777216 X0X_HOME=/tmp/x0x-nextest-home HOME=/tmp/x0x-nextest-home'
+command = 'env RUST_MIN_STACK=16777216 X0X_HOME=/tmp/x0x-nextest-home HOME=/tmp/x0x-nextest-home X0X_TEST_ISOLATION=1'
 
 [[profile.default.scripts]]
 filter = 'all()'
@@ -39,7 +43,7 @@ run-wrapper = 'x0x-test-home'
 # 20`, and `scripts/ci/w3h-trace-check.py` requires the same verdict with
 # complete receipts in every rerun (D196); distinct traces are reported.
 [scripts.wrapper.w3h-sim]
-command = 'env RUST_MIN_STACK=16777216 X0X_HOME=/tmp/x0x-nextest-home HOME=/tmp/x0x-nextest-home LD_PRELOAD=target/w3h/libw3h_shim.so W3H_SHIM_ACTIVE=1 W3H_ENTROPY_SEED=0x1164 W3H_TRACE_DIR=target/w3h/traces'
+command = 'env RUST_MIN_STACK=16777216 X0X_HOME=/tmp/x0x-nextest-home HOME=/tmp/x0x-nextest-home X0X_TEST_ISOLATION=1 LD_PRELOAD=target/w3h/libw3h_shim.so W3H_SHIM_ACTIVE=1 W3H_ENTROPY_SEED=0x1164 W3H_TRACE_DIR=target/w3h/traces'
 
 [[profile.w3h.scripts]]
 filter = 'all()'
@@ -113,7 +117,7 @@ priority = 55
 # traces, and the output of passing tests (`W3H-TRACE`, `W3H-ENTROPY`,
 # receipts) in the log. No other job or recipe uses this profile.
 [scripts.wrapper.w3h-sim-dump]
-command = 'env RUST_MIN_STACK=16777216 X0X_HOME=/tmp/x0x-nextest-home HOME=/tmp/x0x-nextest-home LD_PRELOAD=target/w3h/libw3h_shim.so W3H_SHIM_ACTIVE=1 W3H_ENTROPY_SEED=0x1164 W3H_TRACE_DIR=target/w3h/traces W3H_DUMP_PAYLOADS=1'
+command = 'env RUST_MIN_STACK=16777216 X0X_HOME=/tmp/x0x-nextest-home HOME=/tmp/x0x-nextest-home X0X_TEST_ISOLATION=1 LD_PRELOAD=target/w3h/libw3h_shim.so W3H_SHIM_ACTIVE=1 W3H_ENTROPY_SEED=0x1164 W3H_TRACE_DIR=target/w3h/traces W3H_DUMP_PAYLOADS=1'
 
 [[profile.w3h-gate.scripts]]
 filter = 'all()'
@@ -218,7 +222,7 @@ priority = 50
 # to its own trace dir, so its receipts are gated on their own (`just
 # test-w3h-permuted`). The positive control stays unpermuted.
 [scripts.wrapper.w3h-sim-creator-low]
-command = 'env RUST_MIN_STACK=16777216 X0X_HOME=/tmp/x0x-nextest-home HOME=/tmp/x0x-nextest-home LD_PRELOAD=target/w3h/libw3h_shim.so W3H_SHIM_ACTIVE=1 W3H_ENTROPY_SEED=0x1164 W3H_TRACE_DIR=target/w3h/traces-creator-low W3H_IDENTITY_ORDER=O,X,A,J'
+command = 'env RUST_MIN_STACK=16777216 X0X_HOME=/tmp/x0x-nextest-home HOME=/tmp/x0x-nextest-home X0X_TEST_ISOLATION=1 LD_PRELOAD=target/w3h/libw3h_shim.so W3H_SHIM_ACTIVE=1 W3H_ENTROPY_SEED=0x1164 W3H_TRACE_DIR=target/w3h/traces-creator-low W3H_IDENTITY_ORDER=O,X,A,J'
 
 [[profile.w3h-permuted-creator-low.scripts]]
 filter = 'all()'
@@ -229,7 +233,7 @@ default-filter = 'test(/(^|::)w3h_1143_/) and not test(/positive_control/)'
 slow-timeout = { period = "60s", terminate-after = 5 }
 
 [scripts.wrapper.w3h-sim-admin-low]
-command = 'env RUST_MIN_STACK=16777216 X0X_HOME=/tmp/x0x-nextest-home HOME=/tmp/x0x-nextest-home LD_PRELOAD=target/w3h/libw3h_shim.so W3H_SHIM_ACTIVE=1 W3H_ENTROPY_SEED=0x1164 W3H_TRACE_DIR=target/w3h/traces-admin-low W3H_IDENTITY_ORDER=A,X,O,J'
+command = 'env RUST_MIN_STACK=16777216 X0X_HOME=/tmp/x0x-nextest-home HOME=/tmp/x0x-nextest-home X0X_TEST_ISOLATION=1 LD_PRELOAD=target/w3h/libw3h_shim.so W3H_SHIM_ACTIVE=1 W3H_ENTROPY_SEED=0x1164 W3H_TRACE_DIR=target/w3h/traces-admin-low W3H_IDENTITY_ORDER=A,X,O,J'
 
 [[profile.w3h-permuted-admin-low.scripts]]
 filter = 'all()'

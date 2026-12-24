@@ -24,6 +24,7 @@ All notable changes to this project will be documented in this file.
 - **macOS `x0x stop --for-good` and `x0x autostart` failed while launchd was still unloading the job:** both now wait up to 25 s (65 s for a job that runs the launcher) for launchd to remove the job, and retry when launchd reports that it is busy. `x0x autostart` also waits for the old `x0xd` to exit and enables the job before it loads it. `x0x autostart --remove` deletes the job file only after launchd has removed the job.
 - **`x0x start` reported success with no daemon:** it now fails when, after the wait, `x0xd` is not running and its autostart job is not loaded. On macOS it also loads the job again if launchd removed it during the start.
 - **`x0x user-id adopt` could replace the owner key under a live `x0xd`:** it now refuses while the instance lock (`instance.lock` in the data directory) is held or cannot be checked, on all platforms including Windows. On macOS and Linux it also refuses while the `x0xd` process recorded there exists, even one that does not answer, or while autostart would start it again.
+- **Tests could reach the live network:** a test node with the default network settings could dial the public seed nodes, or find a running `x0xd` by mDNS. Unit-test builds and `X0X_TEST_ISOLATION=1` now refuse public addresses, port mapping and mDNS on the production plane.
 
 The `x0x stop --for-good`, `x0x autostart`, `x0x start` and `x0x user-id adopt` fixes change no wire format, HTTP API or CLI flag.
 
@@ -34,6 +35,7 @@ The `x0x stop --for-good`, `x0x autostart`, `x0x start` and `x0x user-id adopt` 
 ### Documentation
 
 - **MCP server guide:** [docs/mcp.md](docs/mcp.md) covers client configuration, protocol versions, tools, push events and security for `x0x mcp`.
+- **README quickstarts no longer create public Spaces:** the commands that list a Space on the live network are commented out and marked.
 
 ## [0.67.2] - 2026-12-23
 

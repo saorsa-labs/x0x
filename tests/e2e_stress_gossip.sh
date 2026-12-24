@@ -68,7 +68,10 @@ cleanup() {
 trap cleanup EXIT
 
 # Spin up N isolated daemons. Each gets its own identity dir, log file,
-# api port, and X0X_LOG_DIR so logs are per-daemon.
+# api port, and X0X_LOG_DIR so logs are per-daemon. They find each other over
+# mDNS, so the private plane is what keeps a live x0xd on this LAN out.
+CONFIG_PATH="$PROOF_DIR/config.toml"
+printf 'network_id = "x0x.stress-%s"\n' "$$" > "$CONFIG_PATH"
 for i in $(seq 1 "$NODES"); do
     INSTANCE="stress-$i"
     ID_DIR="$PROOF_DIR/node-$i"
@@ -80,6 +83,7 @@ for i in $(seq 1 "$NODES"); do
 
     log "Launching daemon $i on port $PORT"
     "$BIN" \
+        --config "$CONFIG_PATH" \
         --name "$INSTANCE" \
         --api-port "$PORT" \
         --no-hard-coded-bootstrap \
