@@ -775,6 +775,7 @@ async fn bandwidth_diagnostics(
     bandwidth["outbound_bytes_by_class"] = serde_json::json!(
         crate::bandwidth_stats::outbound_bytes_by_class(outbound_by_topic_named)
     );
+    bandwidth["spaces"] = super::named_groups::space_card_gauges(state).await;
     bandwidth["bootstrap_outbox"]["pending"] = state
         .public_group_bootstrap_outbox
         .read()

@@ -5,6 +5,8 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::groups::CardSignerRole;
+
 /// The counters. Every field only grows.
 #[derive(Debug, Default)]
 pub(crate) struct BandwidthStats {
@@ -53,6 +55,18 @@ pub(crate) fn bump(counter: &AtomicU64) {
 }
 
 impl BandwidthStats {
+    /// Count one public Space card that left this daemon or was withheld,
+    /// by what the signer is in the Space.
+    pub(crate) fn note_card(&self, role: CardSignerRole) {
+        bump(match role {
+            CardSignerRole::Owner => &self.card_published_owner,
+            CardSignerRole::DelegatedAdmin => &self.card_published_delegated_admin,
+            CardSignerRole::UndelegatedAdmin => &self.card_withheld_undelegated_admin,
+            CardSignerRole::Member => &self.card_withheld_member,
+            CardSignerRole::NonMember => &self.card_withheld_non_member,
+        });
+    }
+
     /// The counters, grouped for `GET /diagnostics/gossip`.
     pub(crate) fn to_json(&self) -> serde_json::Value {
         let read = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
@@ -168,5 +182,26 @@ mod tests {
             ])
         );
         assert!(outbound_bytes_by_class(&serde_json::Value::Null).is_empty());
+    }
+
+    #[test]
+    fn a_card_is_counted_under_its_signer_role() {
+        let stats = BandwidthStats::default();
+        for role in [
+            CardSignerRole::Owner,
+            CardSignerRole::Owner,
+            CardSignerRole::DelegatedAdmin,
+            CardSignerRole::UndelegatedAdmin,
+            CardSignerRole::Member,
+            CardSignerRole::NonMember,
+        ] {
+            stats.note_card(role);
+        }
+        let json = stats.to_json();
+        assert_eq!(json["space_cards"]["published"]["owner"], 2);
+        assert_eq!(json["space_cards"]["published"]["delegated_admin"], 1);
+        assert_eq!(json["space_cards"]["withheld"]["undelegated_admin"], 1);
+        assert_eq!(json["space_cards"]["withheld"]["member"], 1);
+        assert_eq!(json["space_cards"]["withheld"]["non_member"], 1);
     }
 }

@@ -631,6 +631,35 @@ async fn admit_remote_group_card_for_state(
         .as_deref()
         .is_some_and(|owner| card.owner_agent_id.eq_ignore_ascii_case(owner));
 
+    if card.is_expired_at(now_ms) {
+        let refusal = x0x::groups::directory::CardRefusal::Expired;
+        note_group_card_refusal(surface, &card, refusal);
+        // A delegation floor only rises, so the floor of an expired card counts.
+        let cached_owner_matches =
+            state
+                .group_card_cache
+                .read()
+                .await
+                .get(&key)
+                .is_some_and(|cached| {
+                    !cached.owner_agent_id.is_empty()
+                        && card
+                            .owner_agent_id
+                            .eq_ignore_ascii_case(&cached.owner_agent_id)
+                });
+        maybe_record_floor_from_card(
+            state,
+            &card,
+            false,
+            cached_owner_matches,
+            stub_genesis_owner_matches,
+            now_ms,
+            surface == "import",
+        )
+        .await;
+        return x0x::groups::CardVerdict::refused(refusal, None);
+    }
+
     // Snapshot cache entry under a read lock and evaluate delegation ML-DSA
     // outside the cache write locks so spammed delegated cards cannot stall
     // concurrent `discover_groups` / `get_group_card` readers (#1224).
@@ -1201,6 +1230,11 @@ fn note_group_card_refusal(
     card: &x0x::groups::GroupCard,
     refusal: x0x::groups::directory::CardRefusal,
 ) {
+    if refusal == x0x::groups::directory::CardRefusal::Expired {
+        let stats = crate::bandwidth_stats::stats();
+        crate::bandwidth_stats::bump(&stats.card_refused_expired);
+        return;
+    }
     let total = GROUP_CARD_AUTHORITY_REFUSALS
         .fetch_add(1, Ordering::Relaxed)
         .saturating_add(1);
@@ -4720,6 +4754,88 @@ fn named_group_member_values_all(
         .collect()
 }
 
+/// How long the owner or a delegated admin announces a deleted Space. Twice
+/// the card lifetime: every listing made before the deletion has expired by
+/// then. The local tombstone stays.
+const WITHDRAWN_CARD_ANNOUNCE_MS: u64 = 48 * 60 * 60 * 1_000;
+
+/// Whether a deleted Space is no longer announced. `updated_at` is the time
+/// of the withdrawal commit, which is the last commit of a group.
+fn withdrawn_card_cutoff_passed(info: &x0x::groups::GroupInfo, now_ms: u64) -> bool {
+    info.withdrawn && now_ms.abs_diff(info.updated_at) > WITHDRAWN_CARD_ANNOUNCE_MS
+}
+
+/// The map keys whose cards the periodic pass publishes: one for each stable
+/// group id, although a group can be held under several aliases.
+pub(in crate::server) fn group_keys_for_card_republish(
+    groups: &HashMap<String, x0x::groups::GroupInfo>,
+    now_ms: u64,
+) -> Vec<String> {
+    let mut chosen: HashMap<&str, (&String, &x0x::groups::GroupInfo)> = HashMap::new();
+    let rank = |key: &str, info: &x0x::groups::GroupInfo| {
+        (
+            info.state_revision,
+            info.withdrawn,
+            key == info.stable_group_id(),
+        )
+    };
+    for (key, info) in groups {
+        if !group_card_is_listable(info) {
+            continue;
+        }
+        chosen
+            .entry(info.stable_group_id())
+            .and_modify(|held| {
+                if rank(key, info) > rank(held.0, held.1) {
+                    *held = (key, info);
+                }
+            })
+            .or_insert((key, info));
+    }
+    chosen
+        .into_values()
+        .filter(|(_, info)| {
+            let passed = withdrawn_card_cutoff_passed(info, now_ms);
+            if passed {
+                let stats = crate::bandwidth_stats::stats();
+                crate::bandwidth_stats::bump(&stats.card_withheld_withdrawn_cutoff);
+            }
+            !passed
+        })
+        .map(|(key, _)| key.clone())
+        .collect()
+}
+
+/// Space counts for `GET /diagnostics/gossip`, one per stable group id.
+pub(in crate::server) async fn space_card_gauges(state: &AppState) -> serde_json::Value {
+    let now_ms = now_millis_u64();
+    let (withdrawn, past_cutoff) = {
+        let groups = state.named_groups.read().await;
+        let mut withdrawn = HashSet::new();
+        let mut past_cutoff = HashSet::new();
+        for info in groups.values().filter(|info| info.withdrawn) {
+            withdrawn.insert(info.stable_group_id());
+            if withdrawn_card_cutoff_passed(info, now_ms) {
+                past_cutoff.insert(info.stable_group_id());
+            }
+        }
+        (withdrawn.len(), past_cutoff.len())
+    };
+    let expired: HashSet<String> = state
+        .directory_cache
+        .read()
+        .await
+        .iter_all()
+        .filter(|card| card.is_expired_at(now_ms))
+        .map(|card| card.group_id.clone())
+        .collect();
+    serde_json::json!({
+        "withdrawn": withdrawn,
+        "withdrawn_past_cutoff": past_cutoff,
+        "expired_cards_cached": expired.len(),
+    })
+}
+
 /// Well-known gossip topic that every daemon subscribes to for public group card
 /// discovery. Publishing a `GroupCardPublished` event here makes the group
 /// visible in any peer's `/groups/discover` without requiring manual card import.
@@ -4770,7 +4886,7 @@ async fn publish_group_card_to_discovery_inner(
         .unwrap_or_default()
         .as_millis() as u64;
 
-    let (signed_card, commit, updated_info) = {
+    let (signed_card, commit, updated_info, role) = {
         let groups = state.named_groups.read().await;
         let info = groups.get(group_id)?;
         // #506: the single choke point for public-discovery card publishing.
@@ -4795,6 +4911,14 @@ async fn publish_group_card_to_discovery_inner(
         // retries the sidecar write, so a seal may itself end the hold
         // and succeed (Engineer ruling, 29 Oct 2026, 19:56).
         if !reseal && group_recovery::is_card_held_back(state, info.stable_group_id()) {
+            return None;
+        }
+        let role = info.card_signer_role(&hex::encode(signing_kp.agent_id().as_bytes()), now_ms);
+        if !reseal
+            && x0x::groups::may_publish_to_public_shards(info.policy.discoverability)
+            && !role.may_publish()
+        {
+            crate::bandwidth_stats::stats().note_card(role);
             return None;
         }
         let mut candidate = info.clone();
@@ -4823,7 +4947,7 @@ async fn publish_group_card_to_discovery_inner(
                 return None;
             }
         };
-        (card, commit, reseal.then_some(candidate))
+        (card, commit, reseal.then_some(candidate), role)
     };
 
     if let Some(updated_info) = updated_info {
@@ -4854,6 +4978,13 @@ async fn publish_group_card_to_discovery_inner(
                 "C.2: skipping fan-out (Hidden — stays local)"
             );
         }
+        return commit;
+    }
+
+    // Receivers refuse a card whose signer they cannot tie to the owner, or
+    // use it to keep a Space listed that its owner has abandoned.
+    crate::bandwidth_stats::stats().note_card(role);
+    if !role.may_publish() {
         return commit;
     }
 
@@ -5290,7 +5421,11 @@ async fn unsubscribe_shard(state: &AppState, kind: x0x::groups::ShardKind, shard
 
 /// Publish a digest of our known entries in a shard (AE summary).
 async fn emit_shard_digest(state: &AppState, kind: x0x::groups::ShardKind, shard: u32) {
-    let entries = state.directory_cache.read().await.shard_digest(kind, shard);
+    let entries = {
+        let mut cache = state.directory_cache.write().await;
+        cache.prune_expired(now_millis_u64());
+        cache.shard_digest(kind, shard)
+    };
     if entries.is_empty() {
         return; // nothing to advertise yet
     }
@@ -5543,6 +5678,8 @@ async fn respond_to_pull(
     requester: Option<&x0x::identity::AgentId>,
 ) {
     let signing_kp = state.agent.identity().agent_keypair();
+    let signer_hex = hex::encode(signing_kp.agent_id().as_bytes());
+    let now_ms = now_millis_u64();
     let topic = x0x::groups::topic_for(kind, shard);
     let groups = state.named_groups.read().await;
     for gid in group_ids {
@@ -5552,11 +5689,23 @@ async fn respond_to_pull(
         // before the cooldown, so a pull for a group we cannot answer never
         // touches the cooldown table.
         let mut card_bytes = None;
+        let mut signed_as = None;
         if let Some(info) = pull_card_record(state, &groups, gid) {
-            if !x0x::groups::may_publish_to_public_shards(info.policy.discoverability) {
+            if !x0x::groups::may_publish_to_public_shards(info.policy.discoverability)
+                || withdrawn_card_cutoff_passed(info, now_ms)
+            {
                 continue;
             }
-            if let Ok(Some(card)) = info.to_signed_group_card(signing_kp) {
+            // Any other holder relays the cached card of the owner or a
+            // delegate, as for a Space it does not hold.
+            let role = info.card_signer_role(&signer_hex, now_ms);
+            if !role.may_publish() {
+                crate::bandwidth_stats::stats().note_card(role);
+                if info.withdrawn {
+                    continue;
+                }
+            } else if let Ok(Some(card)) = info.to_signed_group_card_at(signing_kp, now_ms) {
+                signed_as = Some(role);
                 card_bytes = Some(
                     x0x::groups::DirectoryMessage::Card {
                         card: Box::new(card),
@@ -5568,7 +5717,13 @@ async fn respond_to_pull(
         if card_bytes.is_none() {
             // Fall back to re-broadcasting a cached card verbatim if we have
             // one (relay-forward semantics).
-            if let Some(cached) = state.directory_cache.read().await.get(gid) {
+            if let Some(cached) = state
+                .directory_cache
+                .read()
+                .await
+                .get(gid)
+                .filter(|cached| !cached.is_expired_at(now_ms))
+            {
                 card_bytes = Some(
                     x0x::groups::DirectoryMessage::Card {
                         card: Box::new(cached.clone()),
@@ -5585,7 +5740,13 @@ async fn respond_to_pull(
             requester,
             &topic,
             gid,
-            || async { state.agent.publish(&topic, bytes).await.map(|_| ()) },
+            || async {
+                state.agent.publish(&topic, bytes).await.map(|_| {
+                    if let Some(role) = signed_as {
+                        crate::bandwidth_stats::stats().note_card(role);
+                    }
+                })
+            },
         )
         .await;
     }
@@ -5801,11 +5962,16 @@ pub(in crate::server) async fn handle_directory_message(
             if peer_shard != shard || peer_kind != kind {
                 return;
             }
+            let now_ms = now_millis_u64();
+            let live: Vec<x0x::groups::DigestEntry> = entries
+                .into_iter()
+                .filter(|entry| !entry.is_expired_at(now_ms))
+                .collect();
             let pulls = state
                 .directory_cache
                 .read()
                 .await
-                .pull_targets(kind, shard, &entries);
+                .pull_targets(kind, shard, &live);
             if !pulls.is_empty() {
                 let req = x0x::groups::DirectoryMessage::Pull {
                     shard,
@@ -44016,7 +44182,11 @@ pub(in crate::server) async fn discover_groups(
     };
 
     let mut cards: HashMap<String, x0x::groups::GroupCard> = HashMap::new();
+    let now_ms = now_millis_u64();
     let mut merge_card = |card: &x0x::groups::GroupCard| {
+        if card.is_expired_at(now_ms) {
+            return;
+        }
         // #506: a Hidden card never appears on this listing surface, no matter
         // which store it came from. Live Hidden cards cannot be synthesized
         // (`to_group_card` yields none), but withdrawn Hidden tombstones can be
@@ -44151,9 +44321,10 @@ pub(in crate::server) async fn discover_groups_nearby(
 ) -> impl IntoResponse {
     let mut seen = std::collections::HashSet::<String>::new();
     let mut out: Vec<x0x::groups::GroupCard> = Vec::new();
+    let now_ms = now_millis_u64();
     let shard_cache = state.directory_cache.read().await;
     for card in shard_cache.iter_all() {
-        if card.withdrawn {
+        if card.withdrawn || card.is_expired_at(now_ms) {
             continue;
         }
         if card.policy_summary.discoverability != x0x::groups::GroupDiscoverability::PublicDirectory
@@ -62318,6 +62489,7 @@ pub(in crate::server) mod tests {
     mod requester_offer;
     mod s4_catchup_listener_1357;
     mod s4_key_delivery_1508;
+    mod space_card_traffic;
     #[path = "issue1224_unsigned_group_card.rs"]
     mod unsigned_group_card_1224;
     mod wp_c;

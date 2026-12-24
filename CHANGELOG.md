@@ -25,6 +25,7 @@ All notable changes to this project will be documented in this file.
 - **macOS `x0x stop --for-good` and `x0x autostart` failed while launchd was still unloading the job:** both now wait up to 25 s (65 s for a job that runs the launcher) for launchd to remove the job, and retry when launchd reports that it is busy. `x0x autostart` also waits for the old `x0xd` to exit and enables the job before it loads it. `x0x autostart --remove` deletes the job file only after launchd has removed the job.
 - **`x0x start` reported success with no daemon:** it now fails when, after the wait, `x0xd` is not running and its autostart job is not loaded. On macOS it also loads the job again if launchd removed it during the start.
 - **`x0x user-id adopt` could replace the owner key under a live `x0xd`:** it now refuses while the instance lock (`instance.lock` in the data directory) is held or cannot be checked, on all platforms including Windows. On macOS and Linux it also refuses while the `x0xd` process recorded there exists, even one that does not answer, or while autostart would start it again.
+- **Expired Space cards came back:** a card that expired more than 15 minutes ago is now refused when it arrives by gossip or import (`409`, `card_expired`), and is left out of directory digests, pull replies, `GET /groups/discover` and `GET /groups/discover/nearby`.
 - **Tests could reach the live network:** a test node with the default network settings could dial the public seed nodes, or find a running `x0xd` by mDNS. Unit-test builds and `X0X_TEST_ISOLATION=1` now refuse public addresses, port mapping and mDNS on the production plane.
 
 The `x0x stop --for-good`, `x0x autostart`, `x0x start` and `x0x user-id adopt` fixes change no wire format, HTTP API or CLI flag.
@@ -35,6 +36,9 @@ The `x0x stop --for-good`, `x0x autostart`, `x0x start` and `x0x user-id adopt` 
 - **Revocations are not repeated after every change learned from a peer:** a node publishes its revocation set on the next heartbeat only after a change made here, and every 2 h as before. A revocation learned by gossip still reaches a peer that reconnects. The three heartbeat loops now share one schedule, so an extra loop no longer means an extra publish.
 - **Revocation snapshots refill more slowly:** one snapshot every 5 minutes (was 1 minute) after the first two. The limit of one per peer every 10 minutes is unchanged.
 - **Presence beacons are sent every 60 s by default (was 30 s):** set `presence_beacon_interval_secs` to change it. A peer that goes away without a goodbye can show as online for up to 3 minutes.
+- **Only the owner of a Space, or an admin with a current delegation from the owner, publishes its public card.** Other members and nodes that imported the card pass on the owner's card when asked. If the owner is gone and no admin has a delegation, the Space leaves the public directory when its last card expires (24 h).
+- **Space cards are published every hour (was 10 minutes), once for each Space.** `group_card_republish_interval_secs` still sets the interval. Delegations are still renewed every 10 minutes.
+- **A deleted Space is announced for 48 hours, then no longer.** The local record of the deletion stays.
 - **Capability requests cause at most one digest extension every 60 s;** a later one is sent when the 60 s end.
 
 ### Documentation

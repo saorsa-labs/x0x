@@ -3046,25 +3046,74 @@ impl GroupInfo {
                     card.delegation_floor = Some(floor);
                 }
             }
-        } else if !card.withdrawn
-            && self.policy.admission.owner_certified_user_id().is_none()
-            && !matches!(self.policy.admission, policy::GroupAdmission::Unknown)
-        {
-            if let Some(del) = self.card_delegation.as_ref() {
-                if del.delegate_agent_id.eq_ignore_ascii_case(&signer_hex)
-                    && del.group_id.eq_ignore_ascii_case(&card.group_id)
-                    && del
-                        .owner_agent_id
-                        .eq_ignore_ascii_case(&card.owner_agent_id)
-                    && del.granted_at_revision <= card.revision
-                    && now_ms < del.expires_at
-                {
-                    card.delegation = Some(del.clone());
-                }
-            }
+        } else if !card.withdrawn {
+            card.delegation = self.live_card_delegation(&signer_hex, now_ms).cloned();
         }
         card.sign(keypair)?;
         Ok(Some(card))
+    }
+
+    /// The owner's delegation that lets `signer_hex` sign this group's card
+    /// at `now_ms`.
+    fn live_card_delegation(&self, signer_hex: &str, now_ms: u64) -> Option<&CardDelegation> {
+        if self.policy.admission.owner_certified_user_id().is_some()
+            || matches!(self.policy.admission, policy::GroupAdmission::Unknown)
+        {
+            return None;
+        }
+        self.card_delegation.as_ref().filter(|del| {
+            del.delegate_agent_id.eq_ignore_ascii_case(signer_hex)
+                && del.group_id.eq_ignore_ascii_case(self.stable_group_id())
+                && del
+                    .owner_agent_id
+                    .eq_ignore_ascii_case(&self.card_owner_agent_id())
+                && del.granted_at_revision <= self.state_revision
+                && now_ms < del.expires_at
+        })
+    }
+
+    /// What `signer_hex` is to this group when it signs a card at `now_ms`.
+    /// Only the first two roles publish a card on a public topic.
+    #[must_use]
+    pub(crate) fn card_signer_role(&self, signer_hex: &str, now_ms: u64) -> CardSignerRole {
+        if self.card_owner_agent_id().eq_ignore_ascii_case(signer_hex) {
+            return CardSignerRole::Owner;
+        }
+        match self
+            .members_v2
+            .values()
+            .find(|m| m.is_active() && m.agent_id.eq_ignore_ascii_case(signer_hex))
+        {
+            None => CardSignerRole::NonMember,
+            Some(m) if !m.role.at_least(GroupRole::Admin) => CardSignerRole::Member,
+            Some(_) if self.live_card_delegation(signer_hex, now_ms).is_some() => {
+                CardSignerRole::DelegatedAdmin
+            }
+            Some(_) => CardSignerRole::UndelegatedAdmin,
+        }
+    }
+}
+
+/// What the signer of a group card is to the group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CardSignerRole {
+    /// The owner the card advertises.
+    Owner,
+    /// An active admin that holds a live delegation from the owner.
+    DelegatedAdmin,
+    /// An active admin with no live delegation.
+    UndelegatedAdmin,
+    /// Any other active member.
+    Member,
+    /// Not an active member, for example the holder of an imported card.
+    NonMember,
+}
+
+impl CardSignerRole {
+    /// Whether receivers can prove this signer's authority from the card.
+    #[must_use]
+    pub(crate) fn may_publish(self) -> bool {
+        matches!(self, Self::Owner | Self::DelegatedAdmin)
     }
 }
 

@@ -467,8 +467,9 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub(super) directory_digest_interval_secs: Option<u64>,
 
-    /// Override discoverable group card republish interval (seconds).
-    /// `Some(0)` disables the periodic republish loop for tests.
+    /// Override discoverable group card republish interval (seconds; default
+    /// 3,600). Delegation renewal keeps its own 600 s cadence. `Some(0)`
+    /// disables the whole loop, renewal included, for tests.
     #[serde(default)]
     pub(super) group_card_republish_interval_secs: Option<u64>,
 

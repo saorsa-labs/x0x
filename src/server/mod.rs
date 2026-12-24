@@ -745,9 +745,54 @@ pub(in crate::server) async fn flush_delegation_floors_step(
         .is_some()
 }
 
+/// Time between passes that renew card delegations and save the delegation
+/// floors. A slower card publish must not slow these: a delegation renews at
+/// half its life, and a crash loses the floors recorded since the last save.
+const GROUP_CARD_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(600);
+
+/// Default time between publishes of an unchanged Space card. A card lives
+/// 24 h; a state change publishes at once.
+const DEFAULT_GROUP_CARD_REPUBLISH_SECS: u64 = 3_600;
+
+/// When the card worker wakes, and whether that pass also publishes cards.
+struct GroupCardSchedule {
+    publish_interval: Duration,
+    next_maintenance: tokio::time::Instant,
+    next_publish: tokio::time::Instant,
+}
+
+impl GroupCardSchedule {
+    fn new(publish_interval: Duration, first: tokio::time::Instant) -> Self {
+        Self {
+            publish_interval,
+            next_maintenance: first,
+            next_publish: first,
+        }
+    }
+
+    fn next_wake(&self) -> tokio::time::Instant {
+        self.next_maintenance.min(self.next_publish)
+    }
+
+    /// Plan the passes after the one that starts at `now`. Returns whether
+    /// this pass publishes. `jitter` (0 to 1) shortens the next publish
+    /// interval by up to a tenth, so daemons that started together drift
+    /// apart.
+    fn begin_pass(&mut self, now: tokio::time::Instant, jitter: f64) -> bool {
+        self.next_maintenance = now + GROUP_CARD_MAINTENANCE_INTERVAL;
+        let publish = now >= self.next_publish;
+        if publish {
+            let factor = 1.0 - jitter.clamp(0.0, 1.0) / 10.0;
+            self.next_publish = now + self.publish_interval.mul_f64(factor);
+        }
+        publish
+    }
+}
+
 pub(in crate::server) async fn run_group_card_republish_and_remint_step(
     state: &Arc<AppState>,
     shutdown: &mut watch::Receiver<bool>,
+    publish: bool,
 ) -> bool {
     if !remint_expiring_card_delegations_step(state, shutdown).await {
         return false;
@@ -755,15 +800,14 @@ pub(in crate::server) async fn run_group_card_republish_and_remint_step(
     if *shutdown.borrow() || state.shutdown_started.is_cancelled() {
         return false;
     }
-    let current_ids: Vec<String> = {
+    let current_ids = if publish {
         let groups = state.named_groups.read().await;
-        groups
-            .iter()
-            .filter(|(_, info)| {
-                info.policy.discoverability != x0x::groups::GroupDiscoverability::Hidden
-            })
-            .map(|(id, _)| id.clone())
-            .collect()
+        routes::named_groups::group_keys_for_card_republish(
+            &groups,
+            routes::named_groups::now_millis_u64(),
+        )
+    } else {
+        Vec::new()
     };
     for id in current_ids {
         if *shutdown.borrow() || state.shutdown_started.is_cancelled() {
@@ -784,7 +828,7 @@ pub(in crate::server) async fn run_group_card_republish_and_remint_step(
 #[cfg(test)]
 pub(in crate::server) async fn run_group_card_republish_and_remint_tick(state: &Arc<AppState>) {
     let mut shutdown = state.shutdown_notify.subscribe();
-    run_group_card_republish_and_remint_step(state, &mut shutdown).await;
+    run_group_card_republish_and_remint_step(state, &mut shutdown, true).await;
 }
 
 /// Start the x0x server in-process with explicit runtime options.
@@ -2610,7 +2654,9 @@ async fn serve_with_options_inner(
     ));
 
     delegations::rebuild_global_delegation_registry(&state).await;
-    let republish_interval_secs = config.group_card_republish_interval_secs.unwrap_or(600);
+    let republish_interval_secs = config
+        .group_card_republish_interval_secs
+        .unwrap_or(DEFAULT_GROUP_CARD_REPUBLISH_SECS);
     if republish_interval_secs > 0 {
         let state_for_republish = Arc::clone(&state);
         bg_tasks.push((
@@ -2620,26 +2666,27 @@ async fn serve_with_options_inner(
                 if *shutdown.borrow() || state_for_republish.shutdown_started.is_cancelled() {
                     return;
                 }
-                tokio::select! {
-                    biased;
-                    () = state_for_republish.shutdown_started.cancelled() => return,
-                    _ = shutdown.changed() => return,
-                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-                }
+                let mut schedule = GroupCardSchedule::new(
+                    Duration::from_secs(republish_interval_secs),
+                    tokio::time::Instant::now() + Duration::from_secs(2),
+                );
                 loop {
-                    if !run_group_card_republish_and_remint_step(
-                        &state_for_republish,
-                        &mut shutdown,
-                    )
-                    .await
-                    {
-                        break;
-                    }
                     tokio::select! {
                         biased;
                         () = state_for_republish.shutdown_started.cancelled() => break,
                         _ = shutdown.changed() => break,
-                        _ = tokio::time::sleep(Duration::from_secs(republish_interval_secs)) => {}
+                        () = tokio::time::sleep_until(schedule.next_wake()) => {}
+                    }
+                    let publish =
+                        schedule.begin_pass(tokio::time::Instant::now(), rand::random::<f64>());
+                    if !run_group_card_republish_and_remint_step(
+                        &state_for_republish,
+                        &mut shutdown,
+                        publish,
+                    )
+                    .await
+                    {
+                        break;
                     }
                 }
             }),
@@ -7827,6 +7874,54 @@ fn resolve_auto_promote_interval(
             .unwrap_or(Duration::from_secs(DEFAULT_AUTO_PROMOTE_INTERVAL_SECS))
     } else {
         Duration::from_secs(DEFAULT_AUTO_PROMOTE_INTERVAL_SECS)
+    }
+}
+
+#[cfg(test)]
+mod group_card_schedule_tests {
+    use super::*;
+
+    #[test]
+    fn cards_publish_hourly_while_maintenance_runs_every_ten_minutes() {
+        let start = tokio::time::Instant::now();
+        let mut schedule = GroupCardSchedule::new(
+            Duration::from_secs(DEFAULT_GROUP_CARD_REPUBLISH_SECS),
+            start,
+        );
+        let mut passes = Vec::new();
+        while schedule.next_wake() <= start + Duration::from_secs(7_200) {
+            let now = schedule.next_wake();
+            passes.push(((now - start).as_secs(), schedule.begin_pass(now, 0.0)));
+        }
+        assert_eq!(passes.len(), 13);
+        assert!(passes
+            .iter()
+            .enumerate()
+            .all(|(index, (at, _))| *at == index as u64 * 600));
+        let published: Vec<u64> = passes
+            .iter()
+            .filter_map(|(at, publish)| publish.then_some(*at))
+            .collect();
+        assert_eq!(published, [0, 3_600, 7_200]);
+    }
+
+    #[test]
+    fn jitter_only_brings_the_next_publish_forward_by_up_to_a_tenth() {
+        let start = tokio::time::Instant::now();
+        let interval = Duration::from_secs(DEFAULT_GROUP_CARD_REPUBLISH_SECS);
+        for (jitter, expected) in [(0.0, 3_600), (0.5, 3_420), (1.0, 3_240)] {
+            let mut schedule = GroupCardSchedule::new(interval, start);
+            assert!(schedule.begin_pass(start, jitter));
+            assert_eq!(schedule.next_publish - start, Duration::from_secs(expected));
+        }
+    }
+
+    #[test]
+    fn a_configured_short_publish_interval_is_kept() {
+        let start = tokio::time::Instant::now();
+        let mut schedule = GroupCardSchedule::new(Duration::from_secs(5), start);
+        assert!(schedule.begin_pass(start, 0.0));
+        assert_eq!(schedule.next_wake(), start + Duration::from_secs(5));
     }
 }
 
