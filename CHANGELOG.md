@@ -131,6 +131,8 @@ All notable changes to this project will be documented in this file.
 
 ### Security
 
+- **Trust follow-ups (#2476):** corrects the file-offer trust wording in `src/files/mod.rs` and `docs/primers/trust.md` to match the current gate: offers from senders with a verified owner certificate that the gate does not admit wait in `/direct/requests`, and offers from verified senders without an owner certificate wait in the capped `/files/requests` queue (#2581, #2755), which is unchanged. Documents that same-owner connect and exec stay opt-in: owner setup writes no `principal = "owner"` ACL entry, and the owner adds one explicitly. Deprecates the legacy `ForwardV1` path: `StreamProtocol::ForwardV1` is documented as deprecated since 0.65, and a daemon that enables connect with `[forward] require_attestation = false` logs a deprecation warning at startup. The default (`require_attestation = true`) and the wire format are unchanged.
+
 - **fips204 0.5.1 and saorsa-pqc 0.5.3 (RUSTSEC-2026-0682):** the direct `fips204` pins in `x0x`, `x0x-identity` and `x0x-release` move from 0.4.6 to 0.5.1, and `saorsa-pqc` moves from 0.5.2 to 0.5.3, so the dependency tree holds only fips204 0.5.1. This clears RUSTSEC-2026-0682 (possible 32-bit overflow in ML-DSA verification). ML-DSA key and signature encodings and verification results are unchanged between fips204 0.4.6 and 0.5.1. No wire or API change.
 
 ### Added

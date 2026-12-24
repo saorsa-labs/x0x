@@ -5,8 +5,12 @@
 //! inbound DM gate as other user-facing DMs: offers from a `Blocked`
 //! contact (or failing pin/revocation) are dropped, and offers from
 //! senders not admitted as `Trusted`, same-owner, or `Dm` grant holders
-//! are queued in `/direct/requests` or refused. Any admitted offer waits
-//! as pending, and no bytes move until the receiver accepts it.
+//! are queued for local approval: senders with a verified owner certificate
+//! go to `/direct/requests`, and verified senders without one go to the
+//! separate, capped `/files/requests` queue (#2581, #2755: at most 16 per
+//! sender and 128 globally, expiring after 20 minutes). Unverified senders are
+//! refused. Any admitted offer waits as pending, and no bytes move until the
+//! receiver accepts it.
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -1048,5 +1052,39 @@ mod tests {
         assert!(!is_file_message_payload(&genuine_refusal));
         assert!(!is_file_message_payload(&genuine_catchup));
         assert!(!is_file_message_payload(b"not json"));
+    }
+
+    /// #2476 item 1: the file-offer trust docs must describe the post-#2755
+    /// split. Non-admitted offers from senders with a verified owner
+    /// certificate wait in /direct/requests; verified senders without one
+    /// wait in the capped /files/requests queue.
+    #[test]
+    fn issue2476_file_offer_trust_docs_describe_files_requests_queue() {
+        let module_src = include_str!("mod.rs");
+        // Only the module documentation, not this test module (whose comments
+        // and assertions also mention /files/requests).
+        let module_doc = module_src
+            .split_once("#[cfg(test)]")
+            .map_or(module_src, |(doc, _)| doc);
+        let primer = include_str!("../../docs/primers/trust.md");
+        for (name, text) in [
+            ("src/files/mod.rs", module_doc),
+            ("docs/primers/trust.md", primer),
+        ] {
+            assert!(
+                text.contains("/files/requests"),
+                "{name} must name the /files/requests stranger queue (#2476)"
+            );
+            assert!(
+                text.contains("/direct/requests")
+                    && text.contains("verified owner certificate")
+                    && text.contains("without one"),
+                "{name} must describe the owner-certificate split between /direct/requests and /files/requests (#2476)"
+            );
+            assert!(
+                !text.contains(concat!("are queued in `/direct/requests`", " or refused")),
+                "{name} still carries the stale pre-#2755 file-offer wording (#2476)"
+            );
+        }
     }
 }

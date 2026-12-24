@@ -1454,6 +1454,11 @@ async fn serve_with_options_inner(
     ));
     connect_diagnostics.attach_reconnector(agent.reconnect_diagnostics());
     let forward_service = if connect_policy.enabled() {
+        if let Some(warning) =
+            x0x::forward::legacy_forward_v1_deprecation_warning(config.forward.require_attestation)
+        {
+            tracing::warn!(target: "x0x::forward", "{warning}");
+        }
         let fs = match x0x::forward::ForwardService::new(
             Arc::clone(&agent),
             Arc::new(connect_policy.clone()),
