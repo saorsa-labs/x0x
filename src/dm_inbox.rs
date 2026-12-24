@@ -5583,7 +5583,41 @@ impl InboxPipeline {
                 sender = %hex::encode(sender_agent_id.as_bytes()),
                 "v2 DM matched a typed route that does not report durable completion; ACK withheld by policy (ADR 0030 §7)"
             );
-            return DurableAckDecision::Withheld("typed_route_not_durable");
+            // #2618 (Option A): a withheld ACK makes the sender wait out its
+            // whole ACK timeout and report 504 ack_timeout, which it cannot
+            // tell apart from an offline or slow peer. Answer with the
+            // existing typed refusal instead, which the sender maps to
+            // 409 recipient_ack_semantics_unavailable. The refusal depends
+            // only on the prefix, the route table and silent_reject, so it is
+            // the same for strangers, Known and Trusted senders; blocked and
+            // machine-mismatch senders were already refused above.
+            //
+            // silent_reject keeps the old silent withhold, and nothing is
+            // cached then, so a later replay cannot be answered from cache.
+            if self.silent_reject {
+                return DurableAckDecision::Withheld("typed_route_not_durable");
+            }
+            let refusal = DmAckOutcome::AckSemanticsUnavailable {
+                reason: "typed_route_not_durable".to_string(),
+            };
+            // Cache the refusal without a durable binding so a replay of the
+            // same logical request is answered with the same refusal (from
+            // the fast replay path, or from step 2 below on this path).
+            self.cache
+                .insert_for_protocol(dedupe, refusal.clone(), envelope.protocol_version);
+            let _ = self
+                .publish_ack_for_protocol(
+                    sender_agent_id,
+                    request_id,
+                    refusal,
+                    envelope.protocol_version,
+                    ack_legacy_bus,
+                )
+                .await;
+            return DurableAckDecision::Acked {
+                protocol_version: envelope.protocol_version,
+                accepted: false,
+            };
         }
         let is_durable_typed_route = typed_route_durable == Some(true);
 
@@ -7904,6 +7938,7 @@ pub(crate) mod tests {
     async fn durable_typed_decision<F>(
         request_byte: u8,
         durable_completion: bool,
+        silent_reject: bool,
         respond: F,
     ) -> DurableAckDecision
     where
@@ -7913,6 +7948,7 @@ pub(crate) mod tests {
         let machine = MachineId([0xD8; 32]);
         let mut harness = make_inbox_harness(&sender, Some(machine), None).await;
         let _service = attach_history(&mut harness);
+        harness.pipeline.silent_reject = silent_reject;
         let (tx, mut rx) = mpsc::channel::<DmTypedPayload>(8);
         harness.pipeline.typed_payload_routes = vec![DmTypedPayloadRoute {
             durable_completion,
@@ -7966,7 +8002,7 @@ pub(crate) mod tests {
             DmTypedPayloadCompletion::Inserted,
             DmTypedPayloadCompletion::Duplicate,
         ] {
-            let decision = durable_typed_decision(0x58, true, move |typed| {
+            let decision = durable_typed_decision(0x58, true, false, move |typed| {
                 assert_eq!(
                     typed.request_id, [0x58; 16],
                     "handler must receive the logical request id it dedupes on"
@@ -7992,7 +8028,138 @@ pub(crate) mod tests {
     /// policy, which is why it has its own distinct stage.
     #[tokio::test]
     async fn durable_typed_route_without_opt_in_is_withheld_by_policy() {
-        let decision = durable_typed_decision(0x59, false, |_typed| {}).await;
+        // #2618 (Option A): deliberately changed from
+        // `Withheld("typed_route_not_durable")`. A route that has not opted in
+        // still never gets a durable ACK, but the sender is now told so with a
+        // typed refusal (409) instead of being left to time out (504).
+        let decision = durable_typed_decision(0x59, false, false, |_typed| {}).await;
+        assert_eq!(
+            decision,
+            DurableAckDecision::Acked {
+                protocol_version: DM_PROTOCOL_DURABLE_ACK,
+                accepted: false,
+            }
+        );
+    }
+
+    /// #2618 (Option A): the refusal is published as
+    /// `AckSemanticsUnavailable { reason: "typed_route_not_durable" }`, cached
+    /// without a durable binding, and a replay through the real inbound path
+    /// gets the same refusal.
+    #[tokio::test]
+    async fn issue2618_non_durable_typed_route_refuses_with_ack_semantics_unavailable() {
+        let sender = test_keypair();
+        let machine = MachineId([0xD8; 32]);
+        let mut harness = make_inbox_harness(&sender, Some(machine), None).await;
+        let _service = attach_history(&mut harness);
+        // The test harness defaults silent_reject to true; production default is false.
+        harness.pipeline.silent_reject = false;
+        let (tx, _rx) = mpsc::channel::<DmTypedPayload>(8);
+        harness.pipeline.typed_payload_routes = vec![DmTypedPayloadRoute {
+            durable_completion: false,
+            prefix: b"X0X-KV-DELTA-V1\n".to_vec(),
+            sender: tx,
+            validator: None,
+        }];
+        let mut acks = watch_acks_to(&harness, &sender).await;
+        let mut payload = b"X0X-KV-DELTA-V1\n".to_vec();
+        payload.extend_from_slice(b"{\"k\":1}");
+        let refusal = DmAckOutcome::AckSemanticsUnavailable {
+            reason: "typed_route_not_durable".to_string(),
+        };
+
+        let msg = durable_payload_message(&harness, &sender, machine, 0x61, &payload);
+        harness
+            .pipeline
+            .handle_incoming(msg, false, crate::dm::DmAckIngress::Subscription)
+            .await;
+        assert_eq!(next_ack_outcome(&mut acks).await, refusal);
+
+        let envelope = craft_unsigned_payload_envelope_versioned(
+            &harness,
+            &sender,
+            machine,
+            0x61,
+            DM_PROTOCOL_DURABLE_ACK,
+            payload.clone(),
+        );
+        let cached = harness
+            .pipeline
+            .cache
+            .lookup(&envelope.dedupe_key())
+            .expect("refusal must be cached for replay");
+        assert_eq!(cached.outcome, refusal);
+        assert!(
+            cached.durable_binding.is_none(),
+            "a refusal must not claim a durable binding"
+        );
+
+        // Replay of the same logical request: same refusal, not a timeout.
+        let msg = durable_payload_message(&harness, &sender, machine, 0x61, &payload);
+        harness
+            .pipeline
+            .handle_incoming(msg, false, crate::dm::DmAckIngress::Subscription)
+            .await;
+        assert_eq!(next_ack_outcome(&mut acks).await, refusal);
+        assert!(harness.receiver.try_recv().is_none());
+    }
+
+    /// #2618 (Option A): with `silent_reject` set the refusal stays withheld
+    /// and is not cached, so a replay is withheld too.
+    #[tokio::test]
+    async fn issue2618_silent_reject_keeps_non_durable_typed_route_withheld() {
+        let sender = test_keypair();
+        let machine = MachineId([0xD8; 32]);
+        let mut harness = make_inbox_harness(&sender, Some(machine), None).await;
+        let _service = attach_history(&mut harness);
+        harness.pipeline.silent_reject = true;
+        let (tx, _rx) = mpsc::channel::<DmTypedPayload>(8);
+        harness.pipeline.typed_payload_routes = vec![DmTypedPayloadRoute {
+            durable_completion: false,
+            prefix: b"X0X-KV-DELTA-V1\n".to_vec(),
+            sender: tx,
+            validator: None,
+        }];
+        let mut acks = watch_acks_to(&harness, &sender).await;
+        let mut payload = b"X0X-KV-DELTA-V1\n".to_vec();
+        payload.extend_from_slice(b"{\"k\":1}");
+
+        for _ in 0..2 {
+            let msg = durable_payload_message(&harness, &sender, machine, 0x62, &payload);
+            harness
+                .pipeline
+                .handle_incoming(msg, false, crate::dm::DmAckIngress::Subscription)
+                .await;
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), acks.recv())
+                .await
+                .is_err(),
+            "silent_reject must keep the typed-route refusal withheld"
+        );
+        let envelope = craft_unsigned_payload_envelope_versioned(
+            &harness,
+            &sender,
+            machine,
+            0x62,
+            DM_PROTOCOL_DURABLE_ACK,
+            payload.clone(),
+        );
+        assert!(
+            harness
+                .pipeline
+                .cache
+                .lookup(&envelope.dedupe_key())
+                .is_none(),
+            "silent_reject must not cache the refusal"
+        );
+    }
+
+    /// #2618 (Option A): `silent_reject` keeps the old withhold for a typed
+    /// route that has not opted in.
+    #[tokio::test]
+    async fn durable_typed_route_without_opt_in_is_withheld_under_silent_reject() {
+        let decision = durable_typed_decision(0x63, false, true, |_typed| {}).await;
         assert_eq!(
             decision,
             DurableAckDecision::Withheld("typed_route_not_durable")
@@ -8006,7 +8173,7 @@ pub(crate) mod tests {
     async fn durable_typed_route_withholds_on_every_non_completion() {
         // Handler reports failure.
         assert_eq!(
-            durable_typed_decision(0x5A, true, |typed| {
+            durable_typed_decision(0x5A, true, false, |typed| {
                 if let Some(tx) = typed.completion {
                     let _ = tx.send(Err("store write failed".to_string()));
                 }
@@ -8018,7 +8185,7 @@ pub(crate) mod tests {
         // Handler drops the completion sender — the "forgot to answer" case,
         // including any early return on the handler's own error path.
         assert_eq!(
-            durable_typed_decision(0x5B, true, |typed| {
+            durable_typed_decision(0x5B, true, false, |typed| {
                 drop(typed.completion);
             })
             .await,
