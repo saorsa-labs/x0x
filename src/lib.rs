@@ -25931,8 +25931,8 @@ impl Agent {
                         // closed; only cancel the redial and clear the reason while live.
                         if network.is_connected(&ant_quic::PeerId(peer_id)).await {
                             if let Ok(mut tracker) = active_reconnects.lock() {
-                                if let Some(handle) = tracker.remove(&peer_id) {
-                                    handle.abort();
+                                if let Some(slot) = tracker.remove(&peer_id) {
+                                    slot.handle.abort();
                                 }
                             }
                             network.clear_last_disconnect_reason(peer_id);
@@ -29655,11 +29655,19 @@ fn jittered_backoff_delay(delay: std::time::Duration) -> std::time::Duration {
     delay.mul_f64(factor)
 }
 
+/// One bounded redial task ([`schedule_reconnect`]) and its state.
+struct ReconnectSlot {
+    handle: tokio::task::JoinHandle<()>,
+    /// Set when the task has no dial left and holds the slot only for
+    /// [`RECONNECT_FAILURE_COOLDOWN`]. From then the online reconnector may
+    /// dial the peer.
+    dials_done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
 /// Type alias for the single-flight reconnect tracker shared between the
 /// network-event listener and the peer-lifecycle watcher.
-type ReconnectTracker = std::sync::Arc<
-    std::sync::Mutex<std::collections::HashMap<[u8; 32], tokio::task::JoinHandle<()>>>,
->;
+type ReconnectTracker =
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<[u8; 32], ReconnectSlot>>>;
 
 /// Test-only observation seam for the #510 between-phases guard in
 /// [`schedule_reconnect`]: records, per peer id, how many reconnect attempts
@@ -30290,6 +30298,8 @@ fn schedule_reconnect_with_backend<B: ProactiveReconnectBackend>(
     }
 
     let tracker_clone = std::sync::Arc::clone(&active_reconnects);
+    let dials_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let task_dials_done = std::sync::Arc::clone(&dials_done);
     let handle = tokio::spawn(async move {
         let peer_id = ant_quic::PeerId(peer_id_bytes);
         let machine_id = identity::MachineId(peer_id_bytes);
@@ -30720,8 +30730,12 @@ fn schedule_reconnect_with_backend<B: ProactiveReconnectBackend>(
         // present makes the existing single-flight guard suppress re-scheduling
         // for the window. A genuine recovery via any path (PeerConnected aborts
         // this task and removes the entry) ends the cooldown early.
+        //
+        // The online reconnector takes the peer over for that window. It
+        // dials with its own backoff and does not start a new sequence here.
         let mut r1_eligible = false;
         if !network.is_connected(&peer_id).await {
+            task_dials_done.store(true, std::sync::atomic::Ordering::Release);
             r1_eligible = match r1_handoff.as_ref() {
                 Some(handoff) => handoff.is_r1_eligible(machine_id).await,
                 None => false,
@@ -30749,7 +30763,7 @@ fn schedule_reconnect_with_backend<B: ProactiveReconnectBackend>(
         }
     });
 
-    tracker.insert(peer_id_bytes, handle);
+    tracker.insert(peer_id_bytes, ReconnectSlot { handle, dials_done });
 }
 
 async fn seed_reachable_via_coordinators_from(
@@ -31341,9 +31355,10 @@ impl connect::reconnector::ReconnectDialer for AgentReconnectDialer {
             }
         }
         let proactive_active = self.active_reconnects.lock().ok().is_some_and(|tracker| {
-            tracker
-                .get(&candidate.machine_id.0)
-                .is_some_and(|handle| !handle.is_finished())
+            tracker.get(&candidate.machine_id.0).is_some_and(|slot| {
+                !slot.handle.is_finished()
+                    && !slot.dials_done.load(std::sync::atomic::Ordering::Acquire)
+            })
         });
         if proactive_active {
             return false;
@@ -46706,7 +46721,7 @@ mod tests {
             let tracker = alice.active_reconnects.lock().expect("lock");
             tracker
                 .get(&bob_machine.0)
-                .is_some_and(|handle| !handle.is_finished())
+                .is_some_and(|slot| !slot.handle.is_finished())
         };
         let redial_deadline = tokio::time::Instant::now()
             + std::time::Duration::from_secs(5) * test_time_multiplier();
@@ -47946,7 +47961,7 @@ mod tests {
                 !self.active_reconnects.lock().ok().is_some_and(|tracker| {
                     tracker
                         .get(&cand.machine_id.0)
-                        .is_some_and(|handle| !handle.is_finished())
+                        .is_some_and(|slot| !slot.handle.is_finished())
                 })
             }
 
@@ -48174,9 +48189,9 @@ mod tests {
                 .lock()
                 .expect("lock")
                 .remove(&machine_id.0);
-            if let Some(h) = handle {
-                h.abort();
-                let _ = h.await;
+            if let Some(slot) = handle {
+                slot.handle.abort();
+                let _ = slot.handle.await;
             }
 
             let fired = dialed_at
@@ -59117,23 +59132,32 @@ mod tests {
         );
         let shutdown = tokio_util::sync::CancellationToken::new();
 
-        let pending = tokio::spawn(std::future::pending::<()>());
-        alice
-            .active_reconnects
-            .lock()
-            .expect("lock")
-            .insert(bob.machine_id().0, pending);
+        let dials_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        alice.active_reconnects.lock().expect("lock").insert(
+            bob.machine_id().0,
+            ReconnectSlot {
+                handle: tokio::spawn(std::future::pending::<()>()),
+                dials_done: std::sync::Arc::clone(&dials_done),
+            },
+        );
         assert!(
             !dialer.pre_dial(&cand, DialPath::Direct, &shutdown).await,
             "pre_dial must skip peer while schedule_reconnect holds active_reconnects"
         );
-        if let Some(handle) = alice
+        // The bounded task has no dial left and holds its slot for the
+        // failure cooldown: the reconnector takes the peer over.
+        dials_done.store(true, std::sync::atomic::Ordering::Release);
+        assert!(
+            dialer.pre_dial(&cand, DialPath::Direct, &shutdown).await,
+            "pre_dial must admit the peer once the bounded redial has used its dials"
+        );
+        if let Some(slot) = alice
             .active_reconnects
             .lock()
             .expect("lock")
             .remove(&bob.machine_id().0)
         {
-            handle.abort();
+            slot.handle.abort();
         }
         assert!(dialer.pre_dial(&cand, DialPath::Direct, &shutdown).await);
 
@@ -59186,6 +59210,114 @@ mod tests {
 
         let _ = alice.shutdown().await;
         let _ = bob.shutdown().await;
+    }
+
+    /// The bounded redial makes five dials and then keeps its slot for the
+    /// failure cooldown, so that no second sequence starts. The online
+    /// reconnector must take the peer over at that moment. Its `pre_dial`
+    /// used to skip the peer for the whole cooldown, and no dial was made
+    /// for about 65 s (v0.64.0 shakedown, findings R1 and R2).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn online_reconnector_takes_the_peer_over_when_the_bounded_redial_has_no_dial_left() {
+        use connect::reconnector::{DialPath, ReconnectCandidate, ReconnectDialer};
+
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let alice = build_isolated_loopback_agent(dir.path(), "alice").await;
+        let alice_net = alice.network().expect("alice net").clone();
+
+        // A contact on a machine that no cache holds an address for: every
+        // bounded dial fails.
+        let peer_agent = identity::AgentId([0x5b; 32]);
+        let peer_machine = identity::MachineId([0x5a; 32]);
+        alice
+            .contact_store
+            .write()
+            .await
+            .add(test_contact(peer_agent, contacts::TrustLevel::Known));
+        let now_secs = Agent::unix_timestamp_secs();
+        let cand = ReconnectCandidate {
+            agent_id: peer_agent,
+            machine_id: peer_machine,
+            addresses: Vec::new(),
+            announced_at: now_secs,
+            last_seen: now_secs,
+            has_live_presence: false,
+            nat_type: Some("Symmetric".to_string()),
+            can_receive_direct: Some(false),
+            reachable_via: Vec::new(),
+            is_contact: true,
+            last_outbound_dm_ms: None,
+            last_disconnect_reason: None,
+            is_connected: false,
+            is_revoked: false,
+            is_denied: false,
+            is_suppressed: false,
+        };
+        let dialer = alice.build_reconnect_dialer(
+            std::sync::Arc::clone(&alice_net),
+            connect::reconnector::DEFAULT_ESTIMATED_DIAL_BYTES,
+        );
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        assert!(
+            dialer
+                .pre_dial(&cand, DialPath::Coordinated, &shutdown)
+                .await,
+            "the candidate is dialable when no bounded redial runs"
+        );
+
+        schedule_reconnect(
+            std::sync::Arc::clone(&alice_net),
+            std::sync::Arc::clone(&alice.machine_discovery_cache),
+            alice.shutdown_token.clone(),
+            peer_machine.0,
+            std::sync::Arc::clone(&alice.active_reconnects),
+        );
+        assert!(
+            !dialer
+                .pre_dial(&cand, DialPath::Coordinated, &shutdown)
+                .await,
+            "the reconnector stays out while the bounded redial has dials left"
+        );
+
+        // Five dials with waits of 1 + 2 + 4 + 8 + 16 s (each within 20%).
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(75) * test_time_multiplier();
+        loop {
+            let dials_done = alice
+                .active_reconnects
+                .lock()
+                .expect("lock")
+                .get(&peer_machine.0)
+                .map(|slot| slot.dials_done.load(std::sync::atomic::Ordering::Acquire));
+            match dials_done {
+                Some(true) => break,
+                Some(false) => {}
+                None => panic!("the bounded redial released its slot without a cooldown"),
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the bounded redial did not use its five dials in time"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+
+        // The task still holds the slot, so a new transport close starts no
+        // second sequence during the cooldown.
+        let slot_held = alice
+            .active_reconnects
+            .lock()
+            .expect("lock")
+            .get(&peer_machine.0)
+            .is_some_and(|slot| !slot.handle.is_finished());
+        assert!(slot_held, "the slot is held for the failure cooldown");
+        assert!(
+            dialer
+                .pre_dial(&cand, DialPath::Coordinated, &shutdown)
+                .await,
+            "the reconnector must dial the peer during the bounded redial's cooldown"
+        );
+
+        let _ = alice.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -59509,7 +59641,13 @@ mod tests {
         node.active_reconnects
             .lock()
             .expect("active_reconnects lock")
-            .insert(placeholder_peer, tokio::spawn(std::future::pending::<()>()));
+            .insert(
+                placeholder_peer,
+                ReconnectSlot {
+                    handle: tokio::spawn(std::future::pending::<()>()),
+                    dials_done: std::sync::Arc::default(),
+                },
+            );
         let loop_handle = tokio::spawn(run_peerless_bootstrap_loop(
             std::sync::Arc::clone(&node_net),
             None,
@@ -59530,8 +59668,8 @@ mod tests {
             .lock()
             .expect("active_reconnects lock")
             .remove(&placeholder_peer);
-        if let Some(handle) = placeholder_handle {
-            handle.abort();
+        if let Some(slot) = placeholder_handle {
+            slot.handle.abort();
         }
 
         let seed_peer = ant_quic::PeerId(seed.machine_id().0);
@@ -60127,7 +60265,13 @@ mod tests {
         node.active_reconnects
             .lock()
             .expect("active_reconnects lock")
-            .insert(hold_peer, tokio::spawn(std::future::pending::<()>()));
+            .insert(
+                hold_peer,
+                ReconnectSlot {
+                    handle: tokio::spawn(std::future::pending::<()>()),
+                    dials_done: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                },
+            );
 
         seed1.shutdown().await;
         drop(seed1);
@@ -60166,7 +60310,7 @@ mod tests {
                 .active_reconnects
                 .lock()
                 .expect("active_reconnects lock");
-            tracker.drain().map(|(_, handle)| handle).collect()
+            tracker.drain().map(|(_, slot)| slot.handle).collect()
         };
         for handle in drained {
             handle.abort();
@@ -60185,7 +60329,7 @@ mod tests {
                     .active_reconnects
                     .lock()
                     .expect("active_reconnects lock");
-                tracker.drain().map(|(_, handle)| handle).collect()
+                tracker.drain().map(|(_, slot)| slot.handle).collect()
             };
             for handle in late {
                 handle.abort();

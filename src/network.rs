@@ -14775,10 +14775,8 @@ mod tests {
             crate::identity::MachineId,
             crate::DiscoveredMachine,
         >::new()));
-        let tracker = Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
-            [u8; 32],
-            tokio::task::JoinHandle<()>,
-        >::new()));
+        let tracker: crate::ReconnectTracker =
+            Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let listener_cache = Arc::clone(&cache);
         let listener_tracker = Arc::clone(&tracker);
         let cancel = listen_token.clone();
@@ -14979,10 +14977,7 @@ mod tests {
             );
         }
         let token = tokio_util::sync::CancellationToken::new();
-        let tracker = Arc::new(std::sync::Mutex::new(HashMap::<
-            [u8; 32],
-            tokio::task::JoinHandle<()>,
-        >::new()));
+        let tracker: crate::ReconnectTracker = Arc::new(std::sync::Mutex::new(HashMap::new()));
         crate::schedule_reconnect(
             Arc::clone(&node),
             Arc::clone(&cache),
