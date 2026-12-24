@@ -1769,16 +1769,19 @@ remove it first with `x0x autostart --remove`.
 Every `x0x autostart` on macOS writes the plist in one step (a new
 temporary file, mode 0644, fsync, rename, directory fsync). It then loads
 the plist with `launchctl bootout` and `launchctl bootstrap gui/<uid>`.
+It unloads the job from `gui/<uid>` and `user/<uid>`, waits up to 20 s for
+each until `launchctl print` no longer finds the job, waits up to 15 s for
+the old `x0xd` to exit, and runs `launchctl enable` before `bootstrap`.
 The previous plist is kept until the new job loads:
-- if `bootout` leaves the old job loaded, the old file is restored and
-  nothing changes;
-- if `bootstrap` fails, the old file is restored, and it is loaded again
+- if `bootout` leaves the old job loaded, the old file is restored;
+- if a later step fails, the old file is restored, and it is loaded again
   only if it was loaded before; when there was no old file, the new file
   is removed.
 
 If the restore itself fails, the error reports both failures.
 
-`--remove` uses `bootout`.
+`--remove` uses the same unload, and deletes the plist only after the job
+is gone.
 
 `x0x autostart --repair --launcher` moves each existing x0xd job onto the
 launcher. It moves only a job that the plain repair accepts (`KeepAlive`

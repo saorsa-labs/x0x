@@ -385,7 +385,7 @@ pub async fn start(name: Option<&str>, config: Option<&Path>, foreground: bool) 
         if let StartConfigHandover::Allow {
             effective_name,
             instance_dir,
-            custom_config_note,
+            mut custom_config_note,
         } = resolve_start_config_handover(
             name,
             config,
@@ -395,23 +395,29 @@ pub async fn start(name: Option<&str>, config: Option<&Path>, foreground: bool) 
             cwd.as_deref(),
         ) {
             let eff = effective_name.as_deref();
-            match handover_to_installed_supervisor(eff, Some(&instance_dir)).await? {
-                SupervisorHandover::NotInstalled | SupervisorHandover::StartFailed => {}
-                SupervisorHandover::AlreadyRunning => {
-                    if let Some(note) = custom_config_note {
-                        eprintln!("{note}");
-                    }
+            let mut retried = false;
+            loop {
+                let handover = handover_to_installed_supervisor(eff, Some(&instance_dir)).await?;
+                if matches!(
+                    handover,
+                    SupervisorHandover::NotInstalled | SupervisorHandover::StartFailed
+                ) {
+                    break;
+                }
+                if let Some(note) = custom_config_note.take() {
+                    eprintln!("{note}");
+                }
+                if handover == SupervisorHandover::AlreadyRunning {
                     if let Some(base_url) = reachable_base_url(eff).await? {
                         println!("Daemon already running at {base_url}");
                         return Ok(());
                     }
-                    return wait_for_supervised_reachable(eff, "started").await;
                 }
-                SupervisorHandover::Started => {
-                    if let Some(note) = custom_config_note {
-                        eprintln!("{note}");
-                    }
-                    return wait_for_supervised_reachable(eff, "started").await;
+                match wait_for_supervised_reachable(eff, &instance_dir, "started").await {
+                    // The probe can see a job that launchd is still tearing
+                    // down; once that ends, the job can be loaded again.
+                    Err(_) if !retried => retried = true,
+                    waited => return waited,
                 }
             }
         }
@@ -473,13 +479,38 @@ pub async fn start(name: Option<&str>, config: Option<&Path>, foreground: bool) 
     Ok(())
 }
 
-async fn wait_for_supervised_reachable(name: Option<&str>, verb: &str) -> Result<()> {
-    for _ in 0..150 {
+async fn wait_for_supervised_reachable(
+    name: Option<&str>,
+    instance_dir: &Path,
+    verb: &str,
+) -> Result<()> {
+    wait_for_supervised_reachable_with(name, verb, 150, || {
+        live_instance_x0xd_pid(instance_dir).is_some() || installed_supervisor_active(name)
+    })
+    .await
+}
+
+/// Poll for a reachable daemon `polls` times, 100 ms apart. After that, a
+/// daemon that `may_still_appear` is reported as slow; otherwise it is an error.
+async fn wait_for_supervised_reachable_with(
+    name: Option<&str>,
+    verb: &str,
+    polls: u32,
+    may_still_appear: impl FnOnce() -> bool,
+) -> Result<()> {
+    for _ in 0..polls {
         if let Some(base_url) = reachable_base_url(name).await? {
             println!("Daemon {verb} at {base_url}");
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if !may_still_appear() {
+        let sel = name.map(|n| format!(" --name {n}")).unwrap_or_default();
+        anyhow::bail!(
+            "x0xd is not running and its autostart job is not loaded; run `x0x{sel} doctor`, \
+             then `x0x{sel} start`"
+        );
     }
     let fallback_url =
         discovered_base_url(name)?.unwrap_or_else(|| String::from("http://127.0.0.1:12700"));
@@ -700,35 +731,292 @@ fn preflight_macos_supervisor_start(
     Ok(())
 }
 
+/// How long a started launchd job may take to get a process. launchd
+/// throttles respawns to one per 10 s.
 #[cfg(any(test, target_os = "macos"))]
-fn execute_macos_supervisor_start(
-    host: &dyn AutostartHost,
-    start: &LaunchdSupervisorStart,
-) -> Result<()> {
-    use crate::lifecycle::supervisor::{parse_launchctl_print, LaunchdJobState};
+const LAUNCHD_PID_TIMEOUT: Duration = Duration::from_secs(12);
 
-    let print_state = |target: &str| -> LaunchdJobState {
-        match host.run_captured("launchctl", &["print", target]) {
-            Ok(out) => parse_launchctl_print(&format!("{}{}", out.stdout, out.stderr), out.success),
-            Err(_) => LaunchdJobState::Unknown,
+/// The same wait after a failed `kickstart`, which fails harmlessly when
+/// launchd is already starting the job.
+#[cfg(any(test, target_os = "macos"))]
+const LAUNCHD_PID_TIMEOUT_AFTER_ERROR: Duration = Duration::from_secs(2);
+
+/// Time budget to unload one launchd job.
+#[cfg(any(test, target_os = "macos"))]
+const LAUNCHD_BOOTOUT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long a job may stay loaded after a refused `bootout` before its x0xd
+/// process is sent SIGTERM.
+#[cfg(any(test, target_os = "macos"))]
+const LAUNCHD_SIGTERM_GRACE: Duration = Duration::from_secs(2);
+
+#[cfg(any(test, target_os = "macos"))]
+const LAUNCHD_MAX_ATTEMPTS: u32 = 4;
+
+#[cfg(any(test, target_os = "macos"))]
+const LAUNCHD_POLL: Duration = Duration::from_millis(200);
+
+/// Elapsed time that also counts requested pauses, so that a time budget
+/// still runs out in tests whose pauses return at once.
+#[cfg(any(test, target_os = "macos"))]
+struct PausedClock<'a> {
+    started: std::time::Instant,
+    paused: Duration,
+    pause: &'a dyn Fn(Duration),
+}
+
+#[cfg(any(test, target_os = "macos"))]
+impl<'a> PausedClock<'a> {
+    fn new(pause: &'a dyn Fn(Duration)) -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            paused: Duration::ZERO,
+            pause,
         }
-    };
+    }
 
-    match start {
-        LaunchdSupervisorStart::Kickstart { service_target, .. } => {
-            let out = host.run("launchctl", &["kickstart", service_target])?;
-            if !out.success
-                && !matches!(
-                    print_state(service_target),
-                    LaunchdJobState::Loaded { pid: Some(_), .. }
-                )
-            {
+    fn elapsed(&self) -> Duration {
+        self.started.elapsed().max(self.paused)
+    }
+
+    fn pause(&mut self, duration: Duration) {
+        (self.pause)(duration);
+        self.paused += duration;
+    }
+}
+
+/// The delay after launchd attempt number `attempt` (from 1): 200 ms, 400 ms,
+/// 800 ms, then 1 s.
+#[cfg(any(test, target_os = "macos"))]
+fn launchd_backoff(attempt: u32) -> Duration {
+    Duration::from_millis((100_u64 << attempt.min(4)).min(1000))
+}
+
+/// EIO and EINPROGRESS: launchd is still loading or unloading the job.
+#[cfg(any(test, target_os = "macos"))]
+fn launchctl_exit_is_transient(exit_code: Option<i32>) -> bool {
+    matches!(exit_code, Some(5 | 36))
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn describe_launchctl_failure(out: &CommandOutcome) -> String {
+    let code = out
+        .exit_code
+        .map_or_else(|| "none".to_string(), |code| code.to_string());
+    format!("exit code {code}: {}", out.stderr.trim())
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn launchd_print_state(
+    host: &dyn AutostartHost,
+    target: &str,
+) -> crate::lifecycle::supervisor::LaunchdJobState {
+    use crate::lifecycle::supervisor::{parse_launchctl_print, LaunchdJobState};
+    match host.run_captured("launchctl", &["print", target]) {
+        Ok(out) => parse_launchctl_print(&format!("{}{}", out.stdout, out.stderr), out.success),
+        Err(_) => LaunchdJobState::Unknown,
+    }
+}
+
+/// Unload the launchd job `target` and wait until launchd has removed it.
+///
+/// `bootout` can return before the job is gone, or fail while a teardown is
+/// under way, so only `launchctl print` decides success. A state that cannot
+/// be read never counts as unloaded. The daemon is not stopped first, because
+/// `KeepAlive` would start it again.
+#[cfg(any(test, target_os = "macos"))]
+fn launchd_bootout_target_with(
+    host: &dyn AutostartHost,
+    target: &str,
+    timeout: Duration,
+    pause_fn: &dyn Fn(Duration),
+    sigterm_fn: &dyn Fn(u32),
+) -> Result<()> {
+    use crate::lifecycle::supervisor::LaunchdJobState;
+
+    let mut clock = PausedClock::new(pause_fn);
+    let mut attempts = 0;
+    let mut signalled = false;
+    loop {
+        let bootout = host
+            .run("launchctl", &["bootout", target])
+            .with_context(|| format!("failed to run launchctl bootout {target}"))?;
+        attempts += 1;
+        let transient = launchctl_exit_is_transient(bootout.exit_code);
+        // 3 and 113 mean "not loaded". No code means that `launchctl` itself
+        // was cut off, which does not stop the teardown it asked for.
+        let refused = !transient && !matches!(bootout.exit_code, None | Some(0 | 3 | 113));
+        let retry_at = if !transient || attempts >= LAUNCHD_MAX_ATTEMPTS {
+            None
+        } else if attempts + 1 < LAUNCHD_MAX_ATTEMPTS {
+            Some(clock.elapsed() + launchd_backoff(attempts))
+        } else {
+            // Keep the last attempt until after the SIGTERM: `KeepAlive` can
+            // start the daemon again if launchd accepted no `bootout`.
+            Some(LAUNCHD_SIGTERM_GRACE.max(clock.elapsed()) + launchd_backoff(LAUNCHD_MAX_ATTEMPTS))
+        };
+        loop {
+            let state = launchd_print_state(host, target);
+            let loaded_pid = match &state {
+                LaunchdJobState::NotLoaded => return Ok(()),
+                LaunchdJobState::Loaded { pid, .. } if refused => anyhow::bail!(
+                    "launchctl bootout {target} left the job loaded (pid {pid:?}): {}",
+                    describe_launchctl_failure(&bootout)
+                ),
+                LaunchdJobState::Loaded { pid, .. } => *pid,
+                LaunchdJobState::Unknown => None,
+            };
+            let elapsed = clock.elapsed();
+            if elapsed >= timeout {
+                let what = if state == LaunchdJobState::Unknown {
+                    "could not be confirmed as unloaded"
+                } else {
+                    "left the job loaded"
+                };
                 anyhow::bail!(
-                    "launchctl kickstart {service_target} failed: {}",
-                    out.stderr.trim()
+                    "launchctl bootout {target} {what} after {} s; last state {state:?}, last \
+                     bootout {}",
+                    timeout.as_secs(),
+                    describe_launchctl_failure(&bootout)
                 );
             }
-            Ok(())
+            if transient && !signalled && elapsed >= LAUNCHD_SIGTERM_GRACE {
+                if let Some(pid) = loaded_pid.filter(|&pid| host.x0xd_is_live(pid)) {
+                    signalled = true;
+                    sigterm_fn(pid);
+                }
+            }
+            if retry_at.is_some_and(|at| elapsed >= at) {
+                break;
+            }
+            clock.pause(LAUNCHD_POLL.min(timeout - elapsed));
+        }
+    }
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn launchd_bootout_target(host: &dyn AutostartHost, target: &str) -> Result<()> {
+    launchd_bootout_target_with(
+        host,
+        target,
+        LAUNCHD_BOOTOUT_TIMEOUT,
+        &|duration| host.pause(duration),
+        &|pid| host.sigterm_x0xd(pid),
+    )
+}
+
+/// Load `plist` into `domain` and confirm that launchd holds the job.
+///
+/// It does not run `launchctl enable`, so a job that the user disabled stays
+/// disabled unless the caller enables it.
+#[cfg(any(test, target_os = "macos"))]
+fn launchd_bootstrap_target(
+    host: &dyn AutostartHost,
+    domain: &str,
+    plist: &Path,
+    target: &str,
+) -> Result<()> {
+    use crate::lifecycle::supervisor::LaunchdJobState;
+
+    let plist_str = plist
+        .to_str()
+        .context("launchd plist path is not valid UTF-8")?;
+    let mut attempt = 1;
+    loop {
+        let boot = host
+            .run("launchctl", &["bootstrap", domain, plist_str])
+            .context("failed to run launchctl bootstrap")?;
+        let mut state = launchd_print_state(host, target);
+        for reread in 1..LAUNCHD_MAX_ATTEMPTS {
+            if state != LaunchdJobState::Unknown {
+                break;
+            }
+            host.pause(launchd_backoff(reread));
+            state = launchd_print_state(host, target);
+        }
+        if matches!(state, LaunchdJobState::Loaded { .. }) {
+            return Ok(());
+        }
+        let retry = state == LaunchdJobState::NotLoaded
+            && (boot.success || launchctl_exit_is_transient(boot.exit_code));
+        if !retry || attempt >= LAUNCHD_MAX_ATTEMPTS {
+            if boot.success {
+                anyhow::bail!(
+                    "launchctl bootstrap {domain} {} succeeded but the job was not confirmed as \
+                     loaded; last state {state:?}",
+                    plist.display()
+                );
+            }
+            anyhow::bail!(
+                "launchctl bootstrap {domain} {} failed: {}",
+                plist.display(),
+                describe_launchctl_failure(&boot)
+            );
+        }
+        host.pause(launchd_backoff(attempt));
+        attempt += 1;
+    }
+}
+
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchdStartOutcome {
+    Running,
+    /// launchd removed the job during the start: an earlier `bootout` was
+    /// still under way.
+    Vanished,
+}
+
+/// Kickstart `target` and wait until launchd reports a process for it.
+#[cfg(any(test, target_os = "macos"))]
+fn launchd_kickstart_target(host: &dyn AutostartHost, target: &str) -> Result<LaunchdStartOutcome> {
+    use crate::lifecycle::supervisor::LaunchdJobState;
+
+    // Without -k, kickstart starts jobs lacking RunAtLoad without killing one bootstrap started.
+    let out = host
+        .run("launchctl", &["kickstart", target])
+        .context("failed to run launchctl kickstart")?;
+    let timeout = if out.success {
+        LAUNCHD_PID_TIMEOUT
+    } else {
+        LAUNCHD_PID_TIMEOUT_AFTER_ERROR
+    };
+    let pause = |duration| host.pause(duration);
+    let mut clock = PausedClock::new(&pause);
+    loop {
+        let state = launchd_print_state(host, target);
+        match &state {
+            LaunchdJobState::Loaded { pid: Some(_), .. } => {
+                return Ok(LaunchdStartOutcome::Running);
+            }
+            LaunchdJobState::NotLoaded => return Ok(LaunchdStartOutcome::Vanished),
+            _ => {}
+        }
+        if clock.elapsed() >= timeout {
+            if out.success {
+                anyhow::bail!(
+                    "launchctl kickstart {target} started no process within {} s; last state \
+                     {state:?}",
+                    timeout.as_secs()
+                );
+            }
+            anyhow::bail!(
+                "launchctl kickstart {target} failed: {}",
+                describe_launchctl_failure(&out)
+            );
+        }
+        clock.pause(LAUNCHD_POLL);
+    }
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn run_macos_supervisor_start(
+    host: &dyn AutostartHost,
+    start: &LaunchdSupervisorStart,
+) -> Result<LaunchdStartOutcome> {
+    match start {
+        LaunchdSupervisorStart::Kickstart { service_target, .. } => {
+            launchd_kickstart_target(host, service_target)
         }
         LaunchdSupervisorStart::Bootstrap {
             domain,
@@ -737,22 +1025,21 @@ fn execute_macos_supervisor_start(
             ..
         } => {
             host.check_plist_safe(plist)?;
-            let plist_str = plist
-                .to_str()
-                .context("launchd plist path is not valid UTF-8")?;
-            let boot = host.run("launchctl", &["bootstrap", domain, plist_str])?;
-            if !boot.success
-                && !matches!(print_state(service_target), LaunchdJobState::Loaded { .. })
-            {
-                anyhow::bail!(
-                    "launchctl bootstrap {domain} {} failed: {}",
-                    plist.display(),
-                    boot.stderr.trim()
-                );
-            }
-            // Without -k, kickstart starts jobs lacking RunAtLoad without killing one bootstrap started.
-            let _ = host.run("launchctl", &["kickstart", service_target]);
-            Ok(())
+            launchd_bootstrap_target(host, domain, plist, service_target)?;
+            launchd_kickstart_target(host, service_target)
+        }
+    }
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn execute_macos_supervisor_start(
+    host: &dyn AutostartHost,
+    start: &LaunchdSupervisorStart,
+) -> Result<()> {
+    match run_macos_supervisor_start(host, start)? {
+        LaunchdStartOutcome::Running => Ok(()),
+        LaunchdStartOutcome::Vanished => {
+            anyhow::bail!("launchd unloaded the x0xd job while it was being started")
         }
     }
 }
@@ -947,6 +1234,20 @@ pub(crate) fn pid_is_live_x0xd(pid: u32) -> bool {
     }
 }
 
+/// Ask `pid` to shut down if it is a live x0xd process, so a recycled pid is
+/// never signalled.
+#[cfg(unix)]
+fn sigterm_live_x0xd(pid: u32) {
+    if !pid_is_live_x0xd(pid) {
+        return;
+    }
+    if let Some(raw_pid) = libc::pid_t::try_from(pid).ok().filter(|&p| p > 0) {
+        // SAFETY: `pid` was just verified to be a live `x0xd` process;
+        // SIGTERM triggers x0xd's graceful shutdown handler.
+        let _ = unsafe { libc::kill(raw_pid, libc::SIGTERM) };
+    }
+}
+
 pub(crate) async fn wait_for_x0xd_pid_exit(pid: Option<u32>, timeout: Duration) -> Result<()> {
     let Some(pid) = pid else {
         return Ok(());
@@ -1055,11 +1356,22 @@ fn start_macos_supervisor_after_stop_with(
     name: Option<&str>,
     live: Option<crate::lifecycle::supervisor::LiveDaemon>,
 ) -> SupervisorHandover {
-    match probe_macos_supervisor_with(host, name, live) {
-        MacosSupervisorDecision::NotInstalled => SupervisorHandover::NotInstalled,
-        MacosSupervisorDecision::AlreadySupervised { .. } => SupervisorHandover::AlreadyRunning,
-        MacosSupervisorDecision::Handover { start, .. } => {
-            supervisor_start_outcome(execute_macos_supervisor_start(host, &start))
+    let mut retried = false;
+    loop {
+        let start = match probe_macos_supervisor_with(host, name, live) {
+            MacosSupervisorDecision::NotInstalled => return SupervisorHandover::NotInstalled,
+            MacosSupervisorDecision::AlreadySupervised { .. } => {
+                return SupervisorHandover::AlreadyRunning;
+            }
+            MacosSupervisorDecision::Handover { start, .. } => start,
+        };
+        if retried {
+            return supervisor_start_outcome(execute_macos_supervisor_start(host, &start));
+        }
+        match run_macos_supervisor_start(host, &start) {
+            Ok(LaunchdStartOutcome::Running) => return SupervisorHandover::Started,
+            Ok(LaunchdStartOutcome::Vanished) => retried = true,
+            Err(error) => return supervisor_start_outcome(Err(error)),
         }
     }
 }
@@ -1107,12 +1419,8 @@ async fn stop_unsupervised_instance(
 
     #[cfg(unix)]
     if !requested_http_stop {
-        if let Some(pid) = unsupervised_pid.filter(|&p| pid_is_live_x0xd(p)) {
-            if let Some(raw_pid) = libc::pid_t::try_from(pid).ok().filter(|&p| p > 0) {
-                // SAFETY: `pid` was just verified to be a live `x0xd` process;
-                // SIGTERM triggers x0xd's graceful shutdown handler.
-                let _ = unsafe { libc::kill(raw_pid, libc::SIGTERM) };
-            }
+        if let Some(pid) = unsupervised_pid {
+            sigterm_live_x0xd(pid);
         }
     }
     #[cfg(not(unix))]
@@ -1242,11 +1550,16 @@ pub(crate) fn decide_macos_stop(
     let targets: Vec<String> = jobs
         .iter()
         .enumerate()
-        .filter_map(|(idx, job)| match states.get(idx) {
+        .flat_map(|(idx, job)| match states.get(idx) {
             Some((dom, LaunchdJobState::Loaded { .. })) => {
-                Some(format!("{}/{}", domain_for(*dom), job.label))
+                vec![format!("{}/{}", domain_for(*dom), job.label)]
             }
-            _ => None,
+            // The job may be loaded in either domain.
+            Some((_, LaunchdJobState::Unknown)) if for_good => vec![
+                format!("{gui_domain}/{}", job.label),
+                format!("user/{uid}/{}", job.label),
+            ],
+            _ => Vec::new(),
         })
         .collect();
 
@@ -1290,9 +1603,7 @@ fn probe_macos_stop_with(
     process_respawns: Option<bool>,
     for_good: bool,
 ) -> StopPlan {
-    use crate::lifecycle::supervisor::{
-        installed_launchd_jobs_in, parse_launchctl_print, LaunchdJobState,
-    };
+    use crate::lifecycle::supervisor::{installed_launchd_jobs_in, LaunchdJobState};
 
     let Ok(home) = host.home_dir() else {
         return decide_macos_stop(
@@ -1325,16 +1636,10 @@ fn probe_macos_stop_with(
             let mut unknown = false;
             for domain in ["gui", "user"] {
                 let target = format!("{domain}/{uid}/{}", job.label);
-                match host.run_captured("launchctl", &["print", &target]) {
-                    Ok(out) => {
-                        let combined = format!("{}{}", out.stdout, out.stderr);
-                        match parse_launchctl_print(&combined, out.success) {
-                            LaunchdJobState::NotLoaded => {}
-                            LaunchdJobState::Unknown => unknown = true,
-                            loaded => return (Some(domain), loaded),
-                        }
-                    }
-                    Err(_) => unknown = true,
+                match launchd_print_state(host, &target) {
+                    LaunchdJobState::NotLoaded => {}
+                    LaunchdJobState::Unknown => unknown = true,
+                    loaded => return (Some(domain), loaded),
                 }
             }
             (
@@ -1355,29 +1660,9 @@ fn execute_macos_supervisor_stop_for_good(
     host: &dyn AutostartHost,
     targets: &[String],
 ) -> Result<()> {
-    use crate::lifecycle::supervisor::{parse_launchctl_print, LaunchdJobState};
-
-    for target in targets {
-        let bootout = host
-            .run("launchctl", &["bootout", target])
-            .with_context(|| format!("failed to run launchctl bootout {target}"))?;
-        let still_loaded = host
-            .run_captured("launchctl", &["print", target])
-            .ok()
-            .is_some_and(|out| {
-                matches!(
-                    parse_launchctl_print(&format!("{}{}", out.stdout, out.stderr), out.success),
-                    LaunchdJobState::Loaded { .. }
-                )
-            });
-        if still_loaded {
-            anyhow::bail!(
-                "launchctl bootout {target} left the job loaded: {}",
-                bootout.stderr.trim()
-            );
-        }
-    }
-    Ok(())
+    targets
+        .iter()
+        .try_for_each(|target| launchd_bootout_target(host, target))
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -1516,7 +1801,10 @@ fn probe_stop_plan_for_host(
         .and_then(|dir| std::fs::read_to_string(dir.join("instance.lock")).ok())
         .and_then(|s| s.split_whitespace().next()?.parse::<u32>().ok())
         .and_then(process_respawns_after_exit);
+    probe_stop_plan(name, process_respawns, for_good)
+}
 
+fn probe_stop_plan(name: Option<&str>, process_respawns: Option<bool>, for_good: bool) -> StopPlan {
     #[cfg(target_os = "macos")]
     {
         probe_macos_stop_with(&RealAutostartHost, name, process_respawns, for_good)
@@ -1532,6 +1820,28 @@ fn probe_stop_plan_for_host(
             wait_for_exit: for_good,
         }
     }
+}
+
+/// Whether the installed supervisor has the instance's job loaded (launchd)
+/// or active (systemd).
+fn installed_supervisor_active(name: Option<&str>) -> bool {
+    stop_plan_means_respawn(&probe_stop_plan(name, None, false))
+}
+
+/// Whether a supervisor would start this instance's x0xd again, even if no
+/// x0xd runs now. A launchd job whose state cannot be read counts.
+pub(crate) fn supervisor_would_respawn(name: Option<&str>, instance_dir: &Path) -> bool {
+    // `instance.lock` can hold a recycled pid that some other service owns.
+    let process_respawns =
+        live_instance_x0xd_pid(instance_dir).and_then(process_respawns_after_exit);
+    // `for_good` makes a launchd plan include jobs of unknown state. A systemd
+    // plan would also include failed units, which do not respawn.
+    let for_good = cfg!(target_os = "macos");
+    stop_plan_means_respawn(&probe_stop_plan(name, process_respawns, for_good))
+}
+
+fn stop_plan_means_respawn(plan: &StopPlan) -> bool {
+    !matches!(plan, StopPlan::PlainShutdown { .. })
 }
 
 /// `x0x stop [--for-good]` (`x0xd service stop`).
@@ -1812,7 +2122,7 @@ pub async fn restart(name: Option<&str>) -> Result<()> {
                     }
                     let _ = wait_for_x0xd_pid_exit(Some(daemon_pid), Duration::from_secs(15)).await;
                 }
-                wait_for_supervised_reachable(name, "restarted").await
+                wait_for_supervised_reachable(name, &instance_dir, "restarted").await
             }
             #[cfg(target_os = "linux")]
             {
@@ -1824,7 +2134,7 @@ pub async fn restart(name: Option<&str>) -> Result<()> {
                     },
                 )?;
                 let _ = wait_for_x0xd_pid_exit(Some(daemon_pid), Duration::from_secs(15)).await;
-                wait_for_supervised_reachable(name, "restarted").await
+                wait_for_supervised_reachable(name, &instance_dir, "restarted").await
             }
             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             {
@@ -1840,7 +2150,7 @@ pub async fn restart(name: Option<&str>) -> Result<()> {
                     spawn_background_and_wait_restarted(name).await
                 }
                 SupervisorHandover::AlreadyRunning | SupervisorHandover::Started => {
-                    wait_for_supervised_reachable(name, "restarted").await
+                    wait_for_supervised_reachable(name, &instance_dir, "restarted").await
                 }
             }
         }
@@ -3638,110 +3948,159 @@ fn launchd_gui_domain() -> String {
     format!("gui/{}", unsafe { libc::getuid() })
 }
 
-/// Whether the job `label` is loaded in `domain` (`launchctl print`).
-#[cfg(target_os = "macos")]
-fn launchd_job_loaded(domain: &str, label: &str) -> bool {
-    system_command("launchctl")
-        .args(["print", &format!("{domain}/{label}")])
-        .output()
-        .is_ok_and(|out| out.status.success())
+/// The launchd domains that can hold this user's job.
+#[cfg(all(unix, any(test, target_os = "macos")))]
+fn launchd_user_domains(host: &dyn AutostartHost) -> [String; 2] {
+    [host.gui_domain(), format!("user/{}", host.uid())]
 }
 
-/// Unload the job `label` from `domain`. `bootout` fails for a job that is
-/// not loaded, so its result is judged by whether the job is still loaded
-/// afterwards (#2063 review): an error only when it is.
-#[cfg(target_os = "macos")]
-fn launchd_bootout(domain: &str, label: &str) -> Result<()> {
-    let out = system_command("launchctl")
-        .args(["bootout", &format!("{domain}/{label}")])
-        .output()
-        .context("failed to run launchctl bootout")?;
-    if launchd_job_loaded(domain, label) {
-        anyhow::bail!(
-            "launchctl bootout {domain}/{label} left the job loaded ({}): {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(())
+/// Unload `label` from both launchd domains of this user.
+#[cfg(all(unix, any(test, target_os = "macos")))]
+fn launchd_bootout_all(host: &dyn AutostartHost, label: &str) -> Result<()> {
+    launchd_user_domains(host)
+        .iter()
+        .try_for_each(|domain| launchd_bootout_target(host, &format!("{domain}/{label}")))
 }
 
-/// Load `plist` into `domain`.
-#[cfg(target_os = "macos")]
-fn launchd_bootstrap(domain: &str, plist: &Path) -> Result<()> {
-    let out = system_command("launchctl")
-        .args(["bootstrap", domain])
-        .arg(plist)
-        .output()
-        .context("failed to run launchctl bootstrap")?;
-    if !out.status.success() {
-        anyhow::bail!(
-            "launchctl bootstrap {domain} {} failed ({}): {}",
-            plist.display(),
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(())
-}
-
-/// Replace the job file at `plist` with `bytes` and reload it in `domain`
-/// (#2063 review). The previous file is kept until the new job loads:
-/// - a failed `bootout` (the old job stays loaded) restores the old file
-///   and changes nothing;
-/// - a failed `bootstrap` restores the old file and, when the old job was
-///   loaded before, loads it again; with no old file it removes the new
-///   one.
+/// Replace the job file at `plist` with `bytes`, enable the job and load it
+/// in the GUI domain (#2063 review). `daemon` is the instance's live x0xd; if
+/// the old job runs it, the new job loads only after it exits, because both
+/// need `instance.lock`.
 ///
-/// A failed restore is reported together with the error that caused it.
-#[cfg(target_os = "macos")]
-fn replace_launchd_job(domain: &str, label: &str, plist: &Path, bytes: &[u8]) -> Result<()> {
+/// On any failure the previous file is restored (or the new one removed, when
+/// there was none) and a job that was loaded before is loaded again. A failed
+/// restore is reported together with the error that caused it.
+#[cfg(all(unix, any(test, target_os = "macos")))]
+fn replace_launchd_job(
+    host: &dyn AutostartHost,
+    label: &str,
+    plist: &Path,
+    bytes: &[u8],
+    daemon: Option<crate::lifecycle::supervisor::LiveDaemon>,
+) -> Result<()> {
+    use crate::lifecycle::supervisor::{job_runs_daemon, LaunchdJobState};
+
     let previous = match std::fs::read(plist) {
         Ok(previous) => Some(previous),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error).with_context(|| format!("read {}", plist.display())),
     };
-    let was_loaded = launchd_job_loaded(domain, label);
-    let restore = || -> Result<()> {
-        match &previous {
-            Some(previous) => write_file_atomically(plist, previous, 0o644),
-            None => {
-                std::fs::remove_file(plist).with_context(|| format!("remove {}", plist.display()))
-            }
-        }
+    let before = launchd_user_domains(host).map(|domain| {
+        let state = launchd_print_state(host, &format!("{domain}/{label}"));
+        (domain, state)
+    });
+    let old_pid = daemon
+        .filter(|&daemon| {
+            before.iter().any(|(_, state)| {
+                matches!(state, LaunchdJobState::Loaded { pid, .. } if job_runs_daemon(*pid, daemon))
+            })
+        })
+        .map(|daemon| daemon.pid);
+
+    write_file_atomically(plist, bytes, 0o644)?;
+    let Err(error) = reload_launchd_job(host, label, plist, old_pid) else {
+        return Ok(());
     };
-    let restore_failed = |error: anyhow::Error, restore_error: anyhow::Error| {
-        error.context(format!(
+
+    let restored = match &previous {
+        Some(previous) => write_file_atomically(plist, previous, 0o644),
+        None => std::fs::remove_file(plist).with_context(|| format!("remove {}", plist.display())),
+    };
+    if let Err(restore_error) = restored {
+        return Err(error.context(format!(
             "restoring the previous job file also failed, so {} holds the new job: \
              {restore_error:#}",
             plist.display()
-        ))
-    };
-    write_file_atomically(plist, bytes, 0o644)?;
-    if let Err(error) = launchd_bootout(domain, label) {
-        return Err(match restore() {
-            Ok(()) => error.context("the previous job file was restored; nothing changed"),
-            Err(restore_error) => restore_failed(error, restore_error),
+        )));
+    }
+    if previous.is_none() {
+        return Err(error.context("the new job file was removed; no job is installed"));
+    }
+    Err(error.context(format!(
+        "the previous job file was restored; {}",
+        reload_previous_job(host, label, plist, &before)
+    )))
+}
+
+/// Load the restored job again in each domain that held it `before`, and
+/// describe the result.
+#[cfg(all(unix, any(test, target_os = "macos")))]
+fn reload_previous_job(
+    host: &dyn AutostartHost,
+    label: &str,
+    plist: &Path,
+    before: &[(String, crate::lifecycle::supervisor::LaunchdJobState)],
+) -> String {
+    use crate::lifecycle::supervisor::LaunchdJobState;
+
+    let mut results = Vec::new();
+    for (domain, state) in before {
+        let target = format!("{domain}/{label}");
+        results.push(match state {
+            LaunchdJobState::NotLoaded => continue,
+            LaunchdJobState::Unknown => {
+                format!("whether {target} was loaded before is unknown")
+            }
+            LaunchdJobState::Loaded { .. }
+                if launchd_print_state(host, &target) != LaunchdJobState::NotLoaded =>
+            {
+                format!("launchd did not confirm unloading {target}")
+            }
+            LaunchdJobState::Loaded { .. } => {
+                match launchd_bootstrap_target(host, domain, plist, &target) {
+                    Ok(()) => format!("{target} was loaded again"),
+                    Err(error) => format!(
+                        "{target} is not loaded ({error:#}); load it with launchctl bootstrap"
+                    ),
+                }
+            }
         });
     }
-    if let Err(error) = launchd_bootstrap(domain, plist) {
-        if let Err(restore_error) = restore() {
-            return Err(restore_failed(error, restore_error));
-        }
-        let state = match (&previous, was_loaded) {
-            (None, _) => "the new job file was removed; no job is installed",
-            (Some(_), false) => "the previous job file was restored; it was not loaded before",
-            (Some(_), true) if launchd_bootstrap(domain, plist).is_ok() => {
-                "the previous job was restored and loaded again"
-            }
-            (Some(_), true) => {
-                "the previous job file was restored but is not loaded; load it with launchctl \
-                 bootstrap"
-            }
-        };
-        return Err(error.context(state));
+    if results.is_empty() {
+        return "it was not loaded before".to_string();
     }
-    Ok(())
+    results.join("; ")
+}
+
+/// Unload the old job, wait for its daemon `old_pid`, then load `plist`.
+#[cfg(all(unix, any(test, target_os = "macos")))]
+fn reload_launchd_job(
+    host: &dyn AutostartHost,
+    label: &str,
+    plist: &Path,
+    old_pid: Option<u32>,
+) -> Result<()> {
+    const EXIT_TIMEOUT: Duration = Duration::from_secs(15);
+
+    launchd_bootout_all(host, label)?;
+    if let Some(pid) = old_pid {
+        let pause = |duration| host.pause(duration);
+        let mut clock = PausedClock::new(&pause);
+        while host.x0xd_is_live(pid) {
+            if clock.elapsed() >= EXIT_TIMEOUT {
+                anyhow::bail!(
+                    "x0xd (pid {pid}) did not stop within {} seconds",
+                    EXIT_TIMEOUT.as_secs()
+                );
+            }
+            clock.pause(LAUNCHD_POLL);
+        }
+    }
+    let domain = host.gui_domain();
+    let target = format!("{domain}/{label}");
+    let enabled = host
+        .run("launchctl", &["enable", &target])
+        .context("failed to run launchctl enable")?;
+    launchd_bootstrap_target(host, &domain, plist, &target).map_err(|error| {
+        if enabled.success {
+            error
+        } else {
+            error.context(format!(
+                "launchctl enable {target} failed: {}",
+                describe_launchctl_failure(&enabled)
+            ))
+        }
+    })
 }
 
 /// The config file x0xd started with `HOME=home` and no `--config` reads
@@ -3960,14 +4319,19 @@ pub async fn autostart(name: Option<&str>, launcher: bool, cli: Option<&Path>) -
         };
         let plist =
             render_launchd_plist_with(&x0xd, &args, &log_path, binding.as_ref(), &carried_env)?;
-        // Replace any loaded job in this user's GUI domain and load the new
-        // one so it starts now and at login; on failure the previous job
-        // file is restored.
+        // Replace any loaded job of this user and load the new one so it
+        // starts now and at login; on failure the previous job is restored.
+        let instance_dir = crate::server::resolve_daemon_data_dir_in(
+            dirs::config_dir().as_deref(),
+            dirs::data_dir().as_deref(),
+            name,
+        );
         replace_launchd_job(
-            &launchd_gui_domain(),
+            &RealAutostartHost,
             AUTOSTART_LAUNCHD_LABEL,
             &plist_path,
             plist.as_bytes(),
+            crate::lifecycle::supervisor::read_live_daemon(&instance_dir),
         )?;
 
         println!("Autostart enabled (launchd agent)");
@@ -5242,6 +5606,9 @@ fn system_command(program: &str) -> std::process::Command {
 struct CommandOutcome {
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     success: bool,
+    /// `None` when a signal or a timeout ended the command.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    exit_code: Option<i32>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     stderr: String,
 }
@@ -5249,6 +5616,8 @@ struct CommandOutcome {
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
 struct CapturedCommand {
     success: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
+    exit_code: Option<i32>,
     stdout: String,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     stderr: String,
@@ -5276,6 +5645,7 @@ trait AutostartHost {
         let out = self.run(program, args)?;
         Ok(CapturedCommand {
             success: out.success,
+            exit_code: out.exit_code,
             stdout: String::new(),
             stderr: out.stderr,
         })
@@ -5306,6 +5676,18 @@ trait AutostartHost {
     fn gui_domain(&self) -> String {
         format!("gui/{}", self.uid())
     }
+
+    /// Wait between launchd polls and retries.
+    #[cfg(any(test, target_os = "macos"))]
+    fn pause(&self, duration: Duration);
+
+    /// Whether `pid` is a live x0xd process, not a recycled pid.
+    #[cfg(any(test, target_os = "macos"))]
+    fn x0xd_is_live(&self, pid: u32) -> bool;
+
+    /// Send SIGTERM to `pid` if it is a live x0xd process.
+    #[cfg(any(test, target_os = "macos"))]
+    fn sigterm_x0xd(&self, pid: u32);
 }
 
 /// Production [`AutostartHost`] backed by user directories and [`system_command`].
@@ -5321,12 +5703,35 @@ impl AutostartHost for RealAutostartHost {
     }
 
     fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutcome> {
+        #[cfg(target_os = "macos")]
+        if program == "launchctl" && args.first().copied() == Some("bootout") {
+            // `bootout` can block until the job exits. launchd goes on with
+            // the teardown when the client is cut off.
+            const BOOTOUT_CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
+            let mut cmd = system_command(program);
+            cmd.args(args);
+            let out =
+                crate::lifecycle::supervisor::run_launchctl_bounded(cmd, BOOTOUT_CLIENT_TIMEOUT);
+            return Ok(out.map_or_else(
+                || CommandOutcome {
+                    success: false,
+                    exit_code: None,
+                    stderr: "launchctl did not run to completion".to_string(),
+                },
+                |out| CommandOutcome {
+                    success: out.success,
+                    exit_code: out.exit_code,
+                    stderr: out.text,
+                },
+            ));
+        }
         let out = system_command(program)
             .args(args)
             .output()
             .with_context(|| format!("failed to run {program}"))?;
         Ok(CommandOutcome {
             success: out.status.success(),
+            exit_code: out.status.code(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         })
     }
@@ -5337,11 +5742,12 @@ impl AutostartHost for RealAutostartHost {
         if program == "launchctl" && args.first().copied() == Some("print") {
             let mut cmd = system_command(program);
             cmd.args(args);
-            let (stdout, success) = crate::lifecycle::supervisor::run_launchctl_print_bounded(cmd)
+            let out = crate::lifecycle::supervisor::run_launchctl_print_bounded(cmd)
                 .context("launchctl print timed out or failed")?;
             return Ok(CapturedCommand {
-                success,
-                stdout,
+                success: out.success,
+                exit_code: out.exit_code,
+                stdout: out.text,
                 stderr: String::new(),
             });
         }
@@ -5357,6 +5763,7 @@ impl AutostartHost for RealAutostartHost {
             .context("systemctl show timed out or failed")?;
             return Ok(CapturedCommand {
                 success: true,
+                exit_code: Some(0),
                 stdout,
                 stderr: String::new(),
             });
@@ -5367,6 +5774,7 @@ impl AutostartHost for RealAutostartHost {
             .with_context(|| format!("failed to run {program}"))?;
         Ok(CapturedCommand {
             success: out.status.success(),
+            exit_code: out.status.code(),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         })
@@ -5428,6 +5836,24 @@ impl AutostartHost for RealAutostartHost {
             format!("gui/{}", self.uid())
         }
     }
+
+    #[cfg(any(test, target_os = "macos"))]
+    fn pause(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    fn x0xd_is_live(&self, pid: u32) -> bool {
+        pid_is_live_x0xd(pid)
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    fn sigterm_x0xd(&self, pid: u32) {
+        #[cfg(unix)]
+        sigterm_live_x0xd(pid);
+        #[cfg(not(unix))]
+        let _ = pid;
+    }
 }
 
 pub use crate::cli::commands::purge::autostart_targets_instance;
@@ -5466,20 +5892,7 @@ fn autostart_remove_with(host: &dyn AutostartHost) -> Result<()> {
         let launch_agents = host.home_dir()?.join("Library/LaunchAgents");
         let plist_path = launch_agents.join(format!("{AUTOSTART_LAUNCHD_LABEL}.plist"));
         if plist_path.exists() {
-            let domain = launchd_gui_domain();
-            let target = format!("{domain}/{AUTOSTART_LAUNCHD_LABEL}");
-            let bootout = host
-                .run("launchctl", &["bootout", &target])
-                .context("failed to run launchctl bootout")?;
-            let still_loaded = host
-                .run("launchctl", &["print", &target])
-                .is_ok_and(|out| out.success);
-            if still_loaded {
-                anyhow::bail!(
-                    "launchctl bootout {target} left the job loaded: {}",
-                    bootout.stderr.trim()
-                );
-            }
+            launchd_bootout_all(host, AUTOSTART_LAUNCHD_LABEL)?;
             std::fs::remove_file(&plist_path)?;
         }
         let anchor_path = launch_agents.join(format!("{AUTOSTART_LAUNCHD_LABEL}.anchor.json"));
@@ -8051,6 +8464,14 @@ mod tests {
             }
             Ok((self.respond)(program, args))
         }
+
+        fn pause(&self, _duration: Duration) {}
+
+        fn x0xd_is_live(&self, _pid: u32) -> bool {
+            false
+        }
+
+        fn sigterm_x0xd(&self, _pid: u32) {}
     }
 
     #[cfg(target_os = "macos")]
@@ -8059,6 +8480,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let host = FakeAutostartHost::new(dir.path(), |_, _| CommandOutcome {
             success: false,
+            exit_code: Some(1),
             stderr: String::new(),
         });
         std::fs::create_dir_all(&host.home)?;
@@ -8079,10 +8501,12 @@ mod tests {
         let host = FakeAutostartHost::new(dir.path(), |_, args| match args.first().copied() {
             Some("print") => CommandOutcome {
                 success: false,
-                stderr: String::new(),
+                exit_code: Some(113),
+                stderr: "Could not find service".to_string(),
             },
             _ => CommandOutcome {
                 success: false,
+                exit_code: Some(3),
                 stderr: "No such process".to_string(),
             },
         });
@@ -8095,13 +8519,13 @@ mod tests {
 
         autostart_remove_with(&host)?;
 
-        let domain = launchd_gui_domain();
-        let target = format!("{domain}/{AUTOSTART_LAUNCHD_LABEL}");
         assert_eq!(
             host.recorded_calls(),
             vec![
-                format!("launchctl bootout {target}"),
-                format!("launchctl print {target}"),
+                "launchctl bootout gui/501/com.saorsalabs.x0xd",
+                "launchctl print gui/501/com.saorsalabs.x0xd",
+                "launchctl bootout user/501/com.saorsalabs.x0xd",
+                "launchctl print user/501/com.saorsalabs.x0xd",
             ]
         );
         assert!(!plist_path.exists());
@@ -8111,32 +8535,27 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn autostart_remove_macos_keeps_plist_when_still_loaded() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let host = FakeAutostartHost::new(dir.path(), |_, args| match args.first().copied() {
-            Some("print") => CommandOutcome {
-                success: true,
-                stderr: String::new(),
-            },
-            _ => CommandOutcome {
-                success: false,
-                stderr: "Boot-out failed: 5: Input/output error\n".to_string(),
-            },
-        });
-        let launch_agents = host.home.join("Library/LaunchAgents");
-        std::fs::create_dir_all(&launch_agents)?;
-        let plist_path = launch_agents.join(format!("{AUTOSTART_LAUNCHD_LABEL}.plist"));
-        std::fs::write(&plist_path, b"plist")?;
+    fn autostart_remove_macos_keeps_plist_and_anchor_unless_unloaded() -> Result<()> {
+        for (print, want) in [
+            (captured(true, LOADED, ""), "left the job loaded"),
+            (captured(true, "", ""), "could not be confirmed as unloaded"),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let host = FakeSupervisorHost::new(dir.path(), move |_, args| match args {
+                ["print", ..] => captured(print.success, &print.stdout, ""),
+                _ => exited(5, "Boot-out failed: 5: Input/output error\n"),
+            });
+            write_default_launch_agent(&host)?;
+            let agents = host.home.join("Library/LaunchAgents");
+            let anchor = agents.join("com.saorsalabs.x0xd.anchor.json");
+            std::fs::write(&anchor, b"{}")?;
 
-        let Err(err) = autostart_remove_with(&host) else {
-            anyhow::bail!("expected error when launchd job remains loaded");
-        };
+            let err = autostart_remove_with(&host).expect_err("the job is not unloaded");
 
-        assert!(
-            err.to_string().contains("left the job loaded"),
-            "unexpected error: {err}"
-        );
-        assert!(plist_path.exists());
+            assert!(err.to_string().contains(want), "{err:#}");
+            assert!(agents.join("com.saorsalabs.x0xd.plist").exists());
+            assert!(anchor.exists());
+        }
         Ok(())
     }
 
@@ -8146,6 +8565,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let host = FakeAutostartHost::new(dir.path(), |_, _| CommandOutcome {
             success: true,
+            exit_code: Some(0),
             stderr: String::new(),
         });
         let unit_path = host.config.join("systemd/user/x0xd.service");
@@ -8173,6 +8593,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let host = FakeAutostartHost::new(dir.path(), |_, _| CommandOutcome {
             success: false,
+            exit_code: Some(1),
             stderr: String::new(),
         });
 
@@ -8194,6 +8615,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let host = FakeAutostartHost::new(dir.path(), |_, _| CommandOutcome {
             success: true,
+            exit_code: Some(0),
             stderr: String::new(),
         });
         let wrapper_path = host.config.join("x0x").join(WINDOWS_WRAPPER_FILE_NAME);
@@ -8247,6 +8669,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let host = FakeAutostartHost::new(dir.path(), |_, _| CommandOutcome {
             success: false,
+            exit_code: Some(1),
             stderr: String::new(),
         });
         let wrapper_path = host.config.join("x0x").join(WINDOWS_WRAPPER_FILE_NAME);
@@ -8299,6 +8722,7 @@ mod tests {
             let dir = tempfile::tempdir()?;
             let host = FakeAutostartHost::new(dir.path(), |_, _| CommandOutcome {
                 success: true,
+                exit_code: Some(0),
                 stderr: String::new(),
             });
             assert!(!autostart_targets_instance_with(&host, "alice"));
@@ -8314,6 +8738,7 @@ mod tests {
             let dir = tempfile::tempdir()?;
             let host = FakeAutostartHost::new(dir.path(), |_, _| CommandOutcome {
                 success: true,
+                exit_code: Some(0),
                 stderr: String::new(),
             });
             assert!(!autostart_targets_instance_with(&host, "alice"));
@@ -9004,7 +9429,12 @@ mod tests {
         uid: u32,
         plist_safe: bool,
         privileged: bool,
+        /// Commands, live-pid checks and signals, in order.
         calls: std::sync::Mutex<Vec<String>>,
+        /// Requested pauses; none of them sleeps.
+        paused: std::cell::Cell<Duration>,
+        /// How many more `x0xd_is_live` checks report a live daemon.
+        live_checks: std::cell::Cell<u32>,
         respond: FakeCapturedResponder,
     }
 
@@ -9017,8 +9447,17 @@ mod tests {
                 plist_safe: true,
                 privileged: false,
                 calls: std::sync::Mutex::new(Vec::new()),
+                paused: std::cell::Cell::new(Duration::ZERO),
+                live_checks: std::cell::Cell::new(0),
                 respond: Box::new(respond),
             }
+        }
+
+        fn record(&self, line: String) {
+            self.calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(line);
         }
 
         fn recorded_calls(&self) -> Vec<String> {
@@ -9042,6 +9481,7 @@ mod tests {
             let cap = self.run_captured(program, args)?;
             Ok(CommandOutcome {
                 success: cap.success,
+                exit_code: cap.exit_code,
                 stderr: cap.stderr,
             })
         }
@@ -9052,10 +9492,7 @@ mod tests {
             } else {
                 format!("{program} {}", args.join(" "))
             };
-            self.calls
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(line);
+            self.record(line);
             Ok((self.respond)(program, args))
         }
 
@@ -9079,6 +9516,21 @@ mod tests {
 
         fn uid(&self) -> u32 {
             self.uid
+        }
+
+        fn pause(&self, duration: Duration) {
+            self.paused.set(self.paused.get() + duration);
+        }
+
+        fn x0xd_is_live(&self, pid: u32) -> bool {
+            self.record(format!("live-check {pid}"));
+            let left = self.live_checks.get();
+            self.live_checks.set(left.saturating_sub(1));
+            left > 0
+        }
+
+        fn sigterm_x0xd(&self, pid: u32) {
+            self.record(format!("sigterm {pid}"));
         }
     }
 
@@ -9205,20 +9657,17 @@ mod tests {
         use crate::lifecycle::supervisor::LiveDaemon;
 
         let dir = tempfile::tempdir()?;
-        let host = FakeSupervisorHost::new(dir.path(), |_, args| match args {
-            ["print", "gui/501/com.saorsalabs.x0xd"] => CapturedCommand {
-                success: true,
-                stdout: "gui/501/com.saorsalabs.x0xd = {\n\tstate = not running\n\truns = 111\n}\n"
-                    .to_string(),
-                stderr: String::new(),
-            },
-            ["kickstart", "gui/501/com.saorsalabs.x0xd"] => CapturedCommand {
-                success: true,
-                stdout: String::new(),
-                stderr: String::new(),
-            },
+        let kicked = std::cell::Cell::new(false);
+        let host = FakeSupervisorHost::new(dir.path(), move |_, args| match args {
+            ["print", "gui/501/com.saorsalabs.x0xd"] if kicked.get() => captured(true, LOADED, ""),
+            ["print", "gui/501/com.saorsalabs.x0xd"] => captured(true, NO_PROCESS, ""),
+            ["kickstart", "gui/501/com.saorsalabs.x0xd"] => {
+                kicked.set(true);
+                captured(true, "", "")
+            }
             _ => CapturedCommand {
                 success: false,
+                exit_code: Some(1),
                 stdout: String::new(),
                 stderr: "Could not find service".to_string(),
             },
@@ -9268,6 +9717,7 @@ mod tests {
             vec![
                 "launchctl print gui/501/com.saorsalabs.x0xd",
                 "launchctl kickstart gui/501/com.saorsalabs.x0xd",
+                "launchctl print gui/501/com.saorsalabs.x0xd",
             ]
         );
 
@@ -9276,6 +9726,7 @@ mod tests {
         let mut unsafe_host =
             FakeSupervisorHost::new(dir_unloaded.path(), |_, _| CapturedCommand {
                 success: false,
+                exit_code: Some(1),
                 stdout: String::new(),
                 stderr: "Could not find service".to_string(),
             });
@@ -9296,17 +9747,9 @@ mod tests {
         );
 
         let dir_boot = tempfile::tempdir()?;
-        let boot_host = FakeSupervisorHost::new(dir_boot.path(), |_, args| match args.first() {
-            Some(&"bootstrap") | Some(&"kickstart") => CapturedCommand {
-                success: true,
-                stdout: String::new(),
-                stderr: String::new(),
-            },
-            _ => CapturedCommand {
-                success: false,
-                stdout: String::new(),
-                stderr: "Could not find service".to_string(),
-            },
+        let boot_host = FakeSupervisorHost::new(dir_boot.path(), |_, args| match args {
+            ["print", ..] => captured(true, LOADED, ""),
+            _ => captured(true, "", ""),
         });
         let boot_plist = dir_boot
             .path()
@@ -9322,7 +9765,9 @@ mod tests {
             boot_host.recorded_calls(),
             vec![
                 format!("launchctl bootstrap gui/501 {}", boot_plist.display()),
+                "launchctl print gui/501/com.saorsalabs.x0xd".to_string(),
                 "launchctl kickstart gui/501/com.saorsalabs.x0xd".to_string(),
+                "launchctl print gui/501/com.saorsalabs.x0xd".to_string(),
             ]
         );
         Ok(())
@@ -9420,17 +9865,20 @@ mod tests {
             match args {
             ["--user", "show", "x0xd", ..] => CapturedCommand {
                 success: true,
+                exit_code: Some(0),
                 stdout: "ActiveState=failed\nSubState=start-limit-hit\nNRestarts=5\nMainPID=0\nUnitFileState=enabled\n"
                     .to_string(),
                 stderr: String::new(),
             },
             ["--user", "reset-failed", "x0xd"] | ["--user", "start", "x0xd"] => CapturedCommand {
                 success: true,
+                exit_code: Some(0),
                 stdout: String::new(),
                 stderr: String::new(),
             },
             _ => CapturedCommand {
                 success: false,
+                exit_code: Some(1),
                 stdout: String::new(),
                 stderr: "unexpected".to_string(),
             },
@@ -9475,9 +9923,559 @@ mod tests {
     fn captured(success: bool, stdout: &str, stderr: &str) -> CapturedCommand {
         CapturedCommand {
             success,
+            exit_code: Some(i32::from(!success)),
             stdout: stdout.to_string(),
             stderr: stderr.to_string(),
         }
+    }
+
+    const LOADED: &str = "x = {\n\tstate = running\n\tpid = 5128\n}\n";
+    const NO_PROCESS: &str = "x = {\n\tstate = not running\n}\n";
+    const GUI_JOB: &str = "gui/501/com.saorsalabs.x0xd";
+
+    fn exited(code: i32, stderr: &str) -> CapturedCommand {
+        CapturedCommand {
+            exit_code: Some(code),
+            ..captured(code == 0, "", stderr)
+        }
+    }
+
+    fn not_loaded() -> CapturedCommand {
+        exited(113, "Could not find service")
+    }
+
+    /// Answers each `launchctl <verb>` with the next scripted reply for that
+    /// verb. The last reply of a verb repeats; an unscripted verb succeeds.
+    fn scripted(
+        script: Vec<(&'static str, Vec<CapturedCommand>)>,
+    ) -> impl Fn(&str, &[&str]) -> CapturedCommand {
+        let script = std::cell::RefCell::new(script);
+        move |_, args| {
+            let mut script = script.borrow_mut();
+            let Some((_, replies)) = script
+                .iter_mut()
+                .find(|(verb, _)| Some(verb) == args.first())
+            else {
+                return exited(0, "");
+            };
+            let reply = replies.remove(0);
+            if replies.is_empty() {
+                replies.push(CapturedCommand {
+                    stdout: reply.stdout.clone(),
+                    stderr: reply.stderr.clone(),
+                    ..reply
+                });
+            }
+            reply
+        }
+    }
+
+    fn loaded_times(count: usize) -> Vec<CapturedCommand> {
+        (0..count).map(|_| captured(true, LOADED, "")).collect()
+    }
+
+    fn count_calls(host: &FakeSupervisorHost, prefix: &str) -> usize {
+        host.recorded_calls()
+            .iter()
+            .filter(|call| call.starts_with(prefix))
+            .count()
+    }
+
+    #[test]
+    fn bootout_waits_until_launchd_removed_the_job() -> Result<()> {
+        let mut prints = loaded_times(8);
+        prints.push(captured(true, "", ""));
+        prints.push(not_loaded());
+        let host = FakeSupervisorHost::new(
+            Path::new("/nonexistent"),
+            scripted(vec![("bootout", vec![exited(0, "")]), ("print", prints)]),
+        );
+        launchd_bootout_target(&host, GUI_JOB)?;
+        assert_eq!(count_calls(&host, "launchctl bootout"), 1);
+        assert_eq!(count_calls(&host, "launchctl print"), 10);
+        assert_eq!(count_calls(&host, "sigterm"), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn bootout_of_an_unloaded_job_succeeds_for_any_exit_code() -> Result<()> {
+        for code in [3, 113, 125] {
+            let host = FakeSupervisorHost::new(
+                Path::new("/nonexistent"),
+                scripted(vec![
+                    ("bootout", vec![exited(code, "No such process")]),
+                    ("print", vec![not_loaded()]),
+                ]),
+            );
+            launchd_bootout_target(&host, GUI_JOB)?;
+            assert_eq!(host.recorded_calls().len(), 2, "exit code {code}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bootout_retries_eio_and_einprogress() -> Result<()> {
+        let mut prints = loaded_times(6);
+        prints.push(not_loaded());
+        let host = FakeSupervisorHost::new(
+            Path::new("/nonexistent"),
+            scripted(vec![
+                (
+                    "bootout",
+                    vec![exited(5, ""), exited(36, ""), exited(0, "")],
+                ),
+                ("print", prints),
+            ]),
+        );
+        launchd_bootout_target(&host, GUI_JOB)?;
+        assert_eq!(count_calls(&host, "launchctl bootout"), 3);
+        assert_eq!(count_calls(&host, "sigterm"), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn bootout_timeout_names_target_state_and_last_error() {
+        for (print, want) in [
+            (captured(true, LOADED, ""), "pid: Some(5128)"),
+            (captured(true, "", ""), "Unknown"),
+            (exited(1, "launchctl print timed out"), "Unknown"),
+        ] {
+            let host = FakeSupervisorHost::new(
+                Path::new("/nonexistent"),
+                scripted(vec![
+                    ("bootout", vec![exited(5, "Input/output error")]),
+                    ("print", vec![print]),
+                ]),
+            );
+            let err = launchd_bootout_target(&host, GUI_JOB)
+                .expect_err("the job is never unloaded")
+                .to_string();
+            for part in [GUI_JOB, want, "exit code 5", "Input/output error"] {
+                assert!(err.contains(part), "missing {part:?} in: {err}");
+            }
+            assert_eq!(count_calls(&host, "launchctl bootout"), 4);
+            assert_eq!(host.paused.get(), LAUNCHD_BOOTOUT_TIMEOUT);
+        }
+    }
+
+    #[test]
+    fn bootout_signals_a_live_x0xd_once_after_the_grace_period() {
+        for (live_checks, signals) in [(u32::MAX, 1), (0, 0)] {
+            let host = FakeSupervisorHost::new(
+                Path::new("/nonexistent"),
+                scripted(vec![
+                    ("bootout", vec![exited(5, "")]),
+                    ("print", vec![captured(true, LOADED, "")]),
+                ]),
+            );
+            host.live_checks.set(live_checks);
+            let paused_at_signal = std::cell::RefCell::new(Vec::new());
+            launchd_bootout_target_with(
+                &host,
+                GUI_JOB,
+                LAUNCHD_BOOTOUT_TIMEOUT,
+                &|duration| host.pause(duration),
+                &|pid| {
+                    assert_eq!(pid, 5128);
+                    assert_eq!(count_calls(&host, "launchctl bootout"), 3);
+                    paused_at_signal.borrow_mut().push(host.paused.get());
+                },
+            )
+            .expect_err("the job is never unloaded");
+            let paused = paused_at_signal.into_inner();
+            assert_eq!(paused.len(), signals);
+            assert!(paused.iter().all(|&at| at >= LAUNCHD_SIGTERM_GRACE));
+            assert_eq!(count_calls(&host, "launchctl bootout"), 4);
+        }
+    }
+
+    #[test]
+    fn bootout_does_not_signal_when_launchd_accepted_it() {
+        let host = FakeSupervisorHost::new(
+            Path::new("/nonexistent"),
+            scripted(vec![
+                ("bootout", vec![exited(0, "")]),
+                ("print", vec![captured(true, LOADED, "")]),
+            ]),
+        );
+        host.live_checks.set(u32::MAX);
+        launchd_bootout_target(&host, GUI_JOB).expect_err("the job is never unloaded");
+        assert_eq!(count_calls(&host, "sigterm"), 0);
+        assert_eq!(count_calls(&host, "launchctl bootout"), 1);
+    }
+
+    #[test]
+    fn bootout_permanent_error_fails_at_once() {
+        let host = FakeSupervisorHost::new(
+            Path::new("/nonexistent"),
+            scripted(vec![
+                (
+                    "bootout",
+                    vec![exited(125, "Domain does not support specified action")],
+                ),
+                ("print", vec![captured(true, LOADED, "")]),
+            ]),
+        );
+        let err = launchd_bootout_target(&host, GUI_JOB)
+            .expect_err("a permanent error is not retried")
+            .to_string();
+        for part in [GUI_JOB, "exit code 125", "does not support"] {
+            assert!(err.contains(part), "missing {part:?} in: {err}");
+        }
+        assert_eq!(host.recorded_calls().len(), 2);
+        assert_eq!(host.paused.get(), Duration::ZERO);
+    }
+
+    #[test]
+    fn stop_for_good_stops_at_the_first_job_that_stays_loaded() {
+        let host = FakeSupervisorHost::new(
+            Path::new("/nonexistent"),
+            scripted(vec![("print", vec![captured(true, LOADED, "")])]),
+        );
+        let targets = [GUI_JOB.to_string(), "gui/501/com.example.x0xd".to_string()];
+        assert!(execute_macos_supervisor_stop_for_good(&host, &targets).is_err());
+        assert!(host
+            .recorded_calls()
+            .iter()
+            .all(|call| call.ends_with(GUI_JOB)));
+    }
+
+    #[test]
+    fn macos_stop_for_good_targets_jobs_of_unknown_state() {
+        use crate::lifecycle::supervisor::{LaunchdJobState, LaunchdPlistJob};
+        let job = LaunchdPlistJob {
+            label: AUTOSTART_LAUNCHD_LABEL.to_string(),
+            path: std::path::PathBuf::from("/x.plist"),
+        };
+        let plan = |for_good| {
+            decide_macos_stop(
+                std::slice::from_ref(&job),
+                &[(None, LaunchdJobState::Unknown)],
+                501,
+                "gui/501",
+                None,
+                for_good,
+            )
+        };
+        assert_eq!(
+            plan(true),
+            StopPlan::UnloadSupervisorForGood {
+                supervisor_kind: "launchd",
+                targets: vec![
+                    GUI_JOB.to_string(),
+                    "user/501/com.saorsalabs.x0xd".to_string()
+                ],
+                reset_failed: false,
+            }
+        );
+        assert!(stop_plan_means_respawn(&plan(true)));
+        assert_eq!(
+            plan(false),
+            StopPlan::PlainShutdown {
+                wait_for_exit: false
+            }
+        );
+        assert!(!stop_plan_means_respawn(&plan(false)));
+    }
+
+    #[cfg(unix)]
+    struct ReplaceRun {
+        result: Result<()>,
+        calls: Vec<String>,
+        plist_after: Option<Vec<u8>>,
+        plist: String,
+    }
+
+    /// Replace the job file `old` by `new` on a host with scripted replies.
+    /// The old job runs x0xd as pid 5128, live for `live_checks` checks.
+    #[cfg(unix)]
+    fn run_replace(
+        old: Option<&[u8]>,
+        live_checks: u32,
+        script: Vec<(&'static str, Vec<CapturedCommand>)>,
+    ) -> Result<ReplaceRun> {
+        let dir = tempfile::tempdir()?;
+        let plist = dir.path().join("com.saorsalabs.x0xd.plist");
+        if let Some(old) = old {
+            std::fs::write(&plist, old)?;
+        }
+        let host = FakeSupervisorHost::new(dir.path(), scripted(script));
+        host.live_checks.set(live_checks);
+        let daemon = crate::lifecycle::supervisor::LiveDaemon {
+            pid: 5128,
+            ppid: Some(1),
+        };
+        let result =
+            replace_launchd_job(&host, AUTOSTART_LAUNCHD_LABEL, &plist, b"new", Some(daemon));
+        Ok(ReplaceRun {
+            result,
+            calls: host.recorded_calls(),
+            plist_after: std::fs::read(&plist).ok(),
+            plist: plist.display().to_string(),
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_job_waits_for_unload_and_exit_before_loading() -> Result<()> {
+        let run = run_replace(
+            Some(b"old"),
+            1,
+            vec![(
+                "print",
+                vec![
+                    captured(true, LOADED, ""),
+                    not_loaded(),
+                    captured(true, LOADED, ""),
+                    not_loaded(),
+                    not_loaded(),
+                    captured(true, LOADED, ""),
+                ],
+            )],
+        )?;
+        run.result?;
+        assert_eq!(run.plist_after.as_deref(), Some(b"new".as_slice()));
+        assert_eq!(
+            run.calls,
+            vec![
+                "launchctl print gui/501/com.saorsalabs.x0xd".to_string(),
+                "launchctl print user/501/com.saorsalabs.x0xd".to_string(),
+                "launchctl bootout gui/501/com.saorsalabs.x0xd".to_string(),
+                "launchctl print gui/501/com.saorsalabs.x0xd".to_string(),
+                "launchctl print gui/501/com.saorsalabs.x0xd".to_string(),
+                "launchctl bootout user/501/com.saorsalabs.x0xd".to_string(),
+                "launchctl print user/501/com.saorsalabs.x0xd".to_string(),
+                "live-check 5128".to_string(),
+                "live-check 5128".to_string(),
+                "launchctl enable gui/501/com.saorsalabs.x0xd".to_string(),
+                format!("launchctl bootstrap gui/501 {}", run.plist),
+                "launchctl print gui/501/com.saorsalabs.x0xd".to_string(),
+            ]
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_job_does_not_wait_for_an_unsupervised_daemon() -> Result<()> {
+        let run = run_replace(
+            None,
+            u32::MAX,
+            vec![(
+                "print",
+                vec![
+                    not_loaded(),
+                    not_loaded(),
+                    not_loaded(),
+                    not_loaded(),
+                    captured(true, LOADED, ""),
+                ],
+            )],
+        )?;
+        run.result?;
+        assert!(run.calls.iter().all(|call| !call.starts_with("live-check")));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_job_retries_a_transient_bootstrap_error() -> Result<()> {
+        let mut prints: Vec<_> = (0..6).map(|_| not_loaded()).collect();
+        prints.push(captured(true, LOADED, ""));
+        let run = run_replace(
+            Some(b"old"),
+            0,
+            vec![
+                (
+                    "bootstrap",
+                    vec![exited(5, ""), exited(36, ""), exited(0, "")],
+                ),
+                ("print", prints),
+            ],
+        )?;
+        run.result?;
+        let bootstraps = run.calls.iter().filter(|c| c.contains(" bootstrap "));
+        assert_eq!(bootstraps.count(), 3);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_job_restores_the_old_file_when_the_old_job_stays_loaded() -> Result<()> {
+        let run = run_replace(
+            Some(b"old"),
+            0,
+            vec![("print", vec![captured(true, LOADED, "")])],
+        )?;
+        let err = format!("{:#}", run.result.expect_err("the old job stays loaded"));
+        assert!(err.contains("left the job loaded"), "{err}");
+        assert_eq!(run.plist_after.as_deref(), Some(b"old".as_slice()));
+        assert!(run
+            .calls
+            .iter()
+            .all(|c| !c.contains(" enable ") && !c.contains(" bootstrap ")));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_job_loads_the_old_job_again_when_the_new_one_fails() -> Result<()> {
+        // The daemon never exits, or launchd rejects the new job.
+        for (live_checks, bootstraps, want) in [
+            (u32::MAX, vec![exited(0, "")], "did not stop within 15"),
+            (
+                0,
+                vec![exited(109, "bad plist"), exited(0, "")],
+                "bad plist",
+            ),
+        ] {
+            let mut prints = vec![captured(true, LOADED, "")];
+            let gone = if live_checks == 0 { 5 } else { 4 };
+            prints.extend((0..gone).map(|_| not_loaded()));
+            prints.push(captured(true, LOADED, ""));
+            let run = run_replace(
+                Some(b"old"),
+                live_checks,
+                vec![("bootstrap", bootstraps), ("print", prints)],
+            )?;
+            let err = format!("{:#}", run.result.expect_err("the new job must fail"));
+            assert!(err.contains(want), "{err}");
+            assert!(
+                err.contains("gui/501/com.saorsalabs.x0xd was loaded again"),
+                "{err}"
+            );
+            assert_eq!(run.plist_after.as_deref(), Some(b"old".as_slice()));
+        }
+
+        // With no old job, nothing stays installed.
+        let run = run_replace(
+            None,
+            0,
+            vec![
+                ("bootstrap", vec![exited(109, "bad plist")]),
+                ("print", vec![not_loaded()]),
+            ],
+        )?;
+        let err = format!("{:#}", run.result.expect_err("the new job must fail"));
+        assert!(err.contains("no job is installed"), "{err}");
+        assert_eq!(run.plist_after, None);
+        Ok(())
+    }
+
+    #[test]
+    fn bootstrap_is_not_repeated_while_the_job_state_is_unknown() {
+        for (print, loads) in [(captured(true, LOADED, ""), true), (exited(1, ""), false)] {
+            let host = FakeSupervisorHost::new(
+                Path::new("/nonexistent"),
+                scripted(vec![("print", vec![exited(1, ""), print])]),
+            );
+            let result = launchd_bootstrap_target(&host, "gui/501", Path::new("/x.plist"), GUI_JOB);
+            assert_eq!(result.is_ok(), loads, "{result:?}");
+            assert_eq!(count_calls(&host, "launchctl bootstrap"), 1);
+        }
+    }
+
+    fn kickstart_default_job() -> LaunchdSupervisorStart {
+        LaunchdSupervisorStart::Kickstart {
+            label: AUTOSTART_LAUNCHD_LABEL.to_string(),
+            service_target: GUI_JOB.to_string(),
+        }
+    }
+
+    #[test]
+    fn macos_start_fails_when_the_job_gets_no_process() {
+        let bootstrap = LaunchdSupervisorStart::Bootstrap {
+            label: AUTOSTART_LAUNCHD_LABEL.to_string(),
+            domain: "gui/501".to_string(),
+            plist: std::path::PathBuf::from("/x.plist"),
+            service_target: GUI_JOB.to_string(),
+        };
+        for start in [kickstart_default_job(), bootstrap] {
+            for (code, want) in [(0, "started no process"), (37, "exit code 37: busy")] {
+                let host = FakeSupervisorHost::new(
+                    Path::new("/nonexistent"),
+                    scripted(vec![
+                        ("kickstart", vec![exited(code, "busy")]),
+                        ("print", vec![captured(true, NO_PROCESS, "")]),
+                    ]),
+                );
+                let err = execute_macos_supervisor_start(&host, &start)
+                    .expect_err("no process was started");
+                assert!(err.to_string().contains(want), "{err:#}");
+                assert_eq!(count_calls(&host, "launchctl enable"), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn macos_start_accepts_a_running_job_after_a_kickstart_error() -> Result<()> {
+        let host = FakeSupervisorHost::new(
+            Path::new("/nonexistent"),
+            scripted(vec![
+                ("kickstart", vec![exited(37, "busy")]),
+                (
+                    "print",
+                    vec![captured(true, NO_PROCESS, ""), captured(true, LOADED, "")],
+                ),
+            ]),
+        );
+        execute_macos_supervisor_start(&host, &kickstart_default_job())
+    }
+
+    #[test]
+    fn macos_start_loads_a_job_that_vanished_during_the_start() -> Result<()> {
+        for (kickstart_code, comes_back) in [(0, true), (113, true), (0, false)] {
+            let dir = tempfile::tempdir()?;
+            let bootstrapped = std::cell::Cell::new(false);
+            let kicked = std::cell::Cell::new(false);
+            let host = FakeSupervisorHost::new(dir.path(), move |_, args| match args {
+                ["print", GUI_JOB] if bootstrapped.get() && comes_back => {
+                    captured(true, LOADED, "")
+                }
+                ["print", GUI_JOB] if !kicked.get() => captured(true, NO_PROCESS, ""),
+                ["print", ..] => not_loaded(),
+                ["bootstrap", ..] => {
+                    bootstrapped.set(true);
+                    exited(0, "")
+                }
+                ["kickstart", ..] if !bootstrapped.get() => {
+                    kicked.set(true);
+                    exited(kickstart_code, "")
+                }
+                _ => exited(0, ""),
+            });
+            write_default_launch_agent(&host)?;
+            let want = if comes_back {
+                SupervisorHandover::Started
+            } else {
+                SupervisorHandover::StartFailed
+            };
+            assert_eq!(
+                start_macos_supervisor_after_stop_with(&host, None, None),
+                want
+            );
+            assert!(count_calls(&host, "launchctl bootstrap") >= 1);
+            assert_eq!(count_calls(&host, "launchctl enable"), 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn supervised_wait_fails_only_when_no_daemon_can_appear() {
+        let name = Some("nonexistent-instance-xyz-12345");
+        let err = wait_for_supervised_reachable_with(name, "started", 0, || false)
+            .await
+            .expect_err("no job and no process");
+        assert!(
+            err.to_string()
+                .contains("x0x --name nonexistent-instance-xyz-12345 start"),
+            "{err:#}"
+        );
+        assert!(
+            wait_for_supervised_reachable_with(name, "started", 0, || true)
+                .await
+                .is_ok()
+        );
     }
 
     fn write_default_launch_agent(host: &FakeSupervisorHost) -> Result<()> {
@@ -9540,12 +10538,17 @@ mod tests {
 
         // A job loaded in the user domain can still be started.
         let dir = tempfile::tempdir()?;
-        let host = FakeSupervisorHost::new(dir.path(), |_, args| match args {
+        let kicked = std::cell::Cell::new(false);
+        let host = FakeSupervisorHost::new(dir.path(), move |_, args| match args {
             ["print", target] if target.starts_with("gui/") => {
                 captured(false, "", "Could not find domain for user gui: 501")
             }
-            ["print", _] => captured(true, "x = {\n\tstate = not running\n}\n", ""),
-            _ => captured(true, "", ""),
+            ["print", _] if kicked.get() => captured(true, LOADED, ""),
+            ["print", _] => captured(true, NO_PROCESS, ""),
+            _ => {
+                kicked.set(true);
+                captured(true, "", "")
+            }
         });
         write_default_launch_agent(&host)?;
         let (outcome, stopped) = run_macos_handover(&host).await;
@@ -9774,6 +10777,7 @@ mod tests {
                 bootout_done_resp.store(true, std::sync::atomic::Ordering::SeqCst);
                 CapturedCommand {
                     success: true,
+                    exit_code: Some(0),
                     stdout: String::new(),
                     stderr: String::new(),
                 }
@@ -9782,12 +10786,14 @@ mod tests {
                 if bootout_done_resp.load(std::sync::atomic::Ordering::SeqCst) {
                     CapturedCommand {
                         success: false,
+                        exit_code: Some(1),
                         stdout: String::new(),
                         stderr: "Could not find service".to_string(),
                     }
                 } else {
                     CapturedCommand {
                         success: true,
+                        exit_code: Some(0),
                         stdout:
                             "gui/501/com.saorsalabs.x0xd = {\n\tstate = running\n\tpid = 5128\n}\n"
                                 .to_string(),
@@ -9797,6 +10803,7 @@ mod tests {
             }
             _ => CapturedCommand {
                 success: false,
+                exit_code: Some(1),
                 stdout: String::new(),
                 stderr: "Could not find service".to_string(),
             },
@@ -9924,17 +10931,20 @@ mod tests {
             match args {
             ["--user", "show", "x0xd", ..] => CapturedCommand {
                 success: true,
+                exit_code: Some(0),
                 stdout: "ActiveState=failed\nSubState=start-limit-hit\nNRestarts=5\nMainPID=0\nUnitFileState=enabled\n"
                     .to_string(),
                 stderr: String::new(),
             },
             ["--user", "stop", "x0xd"] | ["--user", "reset-failed", "x0xd"] => CapturedCommand {
                 success: true,
+                exit_code: Some(0),
                 stdout: String::new(),
                 stderr: String::new(),
             },
             _ => CapturedCommand {
                 success: false,
+                exit_code: Some(1),
                 stdout: String::new(),
                 stderr: "unexpected".to_string(),
             },

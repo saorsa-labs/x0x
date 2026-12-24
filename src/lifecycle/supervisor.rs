@@ -671,13 +671,29 @@ fn read_capped(mut pipe: impl std::io::Read, cap: usize) -> Vec<u8> {
     buf
 }
 
-/// Run a read-only `launchctl print` command with a wall-clock bound,
-/// returning its combined stdout and stderr and whether it exited `0`.
+/// Result of a bounded `launchctl` run: combined stdout and stderr, and the
+/// exit code (`None` when a signal ended it).
+#[cfg(target_os = "macos")]
+pub(crate) struct BoundedLaunchctl {
+    pub(crate) text: String,
+    pub(crate) success: bool,
+    pub(crate) exit_code: Option<i32>,
+}
+
+/// Run a read-only `launchctl print` command with a wall-clock bound.
 /// `None` when `launchctl` cannot run, times out, or exceeds the output cap.
 #[cfg(target_os = "macos")]
-pub(crate) fn run_launchctl_print_bounded(
+pub(crate) fn run_launchctl_print_bounded(cmd: std::process::Command) -> Option<BoundedLaunchctl> {
+    run_launchctl_bounded(cmd, LAUNCHCTL_PRINT_TIMEOUT)
+}
+
+/// Run a `launchctl` command for at most `timeout`. `None` as for
+/// [`run_launchctl_print_bounded`].
+#[cfg(target_os = "macos")]
+pub(crate) fn run_launchctl_bounded(
     mut cmd: std::process::Command,
-) -> Option<(String, bool)> {
+    timeout: Duration,
+) -> Option<BoundedLaunchctl> {
     use std::process::Stdio;
     let mut child = cmd
         .stdin(Stdio::null())
@@ -692,7 +708,7 @@ pub(crate) fn run_launchctl_print_bounded(
     };
     let out_reader = std::thread::spawn(move || read_capped(stdout, LAUNCHCTL_OUTPUT_CAP));
     let err_reader = std::thread::spawn(move || read_capped(stderr, LAUNCHCTL_OUTPUT_CAP));
-    let deadline = std::time::Instant::now() + LAUNCHCTL_PRINT_TIMEOUT;
+    let deadline = std::time::Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -717,18 +733,18 @@ pub(crate) fn run_launchctl_print_bounded(
     if text.len() > LAUNCHCTL_OUTPUT_CAP {
         return None;
     }
-    Some((
-        String::from_utf8_lossy(&text).into_owned(),
-        status.success(),
-    ))
+    Some(BoundedLaunchctl {
+        text: String::from_utf8_lossy(&text).into_owned(),
+        success: status.success(),
+        exit_code: status.code(),
+    })
 }
 
 /// Run read-only `launchctl print <domain>/<uid>/<label>` with a wall-clock
-/// bound, returning its combined stdout and stderr and whether it exited
-/// `0`. `None` when `launchctl` cannot run, times out, or exceeds the
+/// bound. `None` when `launchctl` cannot run, times out, or exceeds the
 /// output cap.
 #[cfg(target_os = "macos")]
-fn launchctl_print_bounded(domain: &str, uid: u32, label: &str) -> Option<(String, bool)> {
+fn launchctl_print_bounded(domain: &str, uid: u32, label: &str) -> Option<BoundedLaunchctl> {
     let mut cmd = std::process::Command::new("launchctl");
     cmd.args(["print", &format!("{domain}/{uid}/{label}")]);
     run_launchctl_print_bounded(cmd)
@@ -739,7 +755,7 @@ fn launchd_job_state(uid: u32, label: &str) -> LaunchdJobState {
     let mut unknown = false;
     for domain in ["gui", "user"] {
         match launchctl_print_bounded(domain, uid, label) {
-            Some((text, success)) => match parse_launchctl_print(&text, success) {
+            Some(out) => match parse_launchctl_print(&out.text, out.success) {
                 LaunchdJobState::NotLoaded => {}
                 LaunchdJobState::Unknown => unknown = true,
                 loaded => return loaded,

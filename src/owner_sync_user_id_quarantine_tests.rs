@@ -10,6 +10,7 @@ use super::{
 };
 use crate::cli::commands::user_id::{
     adopt_with, confirm_owner_switch_with_tty, create_with_data_dir, resolve_sync_data_dir_in,
+    AdoptBlocker,
 };
 use crate::groups::GroupPolicy;
 
@@ -112,7 +113,7 @@ async fn adopt_existing_and_source_key_and_refuses_when_daemon_running_or_unconf
         Some(&source_path),
         None,
         true,
-        |_| true,
+        |_| Some(AdoptBlocker::Unsupervised),
         |_, _| Ok(true),
     )
     .await
@@ -127,7 +128,7 @@ async fn adopt_existing_and_source_key_and_refuses_when_daemon_running_or_unconf
         Some(&bad_source),
         None,
         true,
-        |_| false,
+        |_| None,
         |_, _| Ok(true),
     )
     .await
@@ -144,7 +145,7 @@ async fn adopt_existing_and_source_key_and_refuses_when_daemon_running_or_unconf
         Some(&source_path),
         None,
         false,
-        |_| false,
+        |_| None,
         |old, new| {
             assert_eq!(old, hex::encode(owner_a.user_id().as_bytes()));
             assert_eq!(new, hex::encode(owner_b.user_id().as_bytes()));
@@ -169,7 +170,7 @@ async fn adopt_existing_and_source_key_and_refuses_when_daemon_running_or_unconf
         Some(&source_path),
         None,
         false,
-        |_| false,
+        |_| None,
         |old, new| confirm_owner_switch_with_tty(old, new, None, false),
     )
     .await
@@ -226,7 +227,7 @@ async fn adopt_existing_and_source_key_and_refuses_when_daemon_running_or_unconf
         Some(&source_path),
         None,
         true,
-        |_| false,
+        |_| None,
         |_, _| Ok(false),
     )
     .await
@@ -272,7 +273,7 @@ async fn adopt_existing_and_source_key_and_refuses_when_daemon_running_or_unconf
         None,
         None,
         false,
-        |_| false,
+        |_| None,
         |_, _| panic!("matching adopt must not prompt"),
     )
     .await
@@ -288,7 +289,7 @@ async fn adopt_existing_and_source_key_and_refuses_when_daemon_running_or_unconf
         None,
         None,
         false,
-        |_| false,
+        |_| None,
         |_, _| panic!("missing owner.json must not prompt"),
     )
     .await
