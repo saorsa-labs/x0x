@@ -49,6 +49,8 @@ pub use x0x_api::names::{
 /// File name of the name store inside the instance data dir.
 pub const NAMES_STORE_FILE: &str = "names.json";
 
+const NAMES_CHANGE_CAPACITY: usize = 64;
+
 /// Most owner petnames the store holds.
 pub const MAX_OWNER_LABELS: usize = 1024;
 
@@ -715,6 +717,46 @@ struct NamesFile {
     conflicts: Vec<ConflictRecord>,
 }
 
+/// Which parts of the name store one commit changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NamesChange {
+    /// `owners`, `pins`, `suggestions` or `conflicts`.
+    pub(crate) kinds: Vec<&'static str>,
+    /// Suggestions that offer something the store did not hold before.
+    pub(crate) suggested: Vec<(String, NameSuggestion)>,
+}
+
+impl NamesChange {
+    pub(crate) const ALL_KINDS: [&'static str; 4] = ["owners", "pins", "suggestions", "conflicts"];
+
+    fn between(before: &NamesState, after: &NamesState) -> Self {
+        let changed = [
+            before.owners != after.owners,
+            before.pins != after.pins,
+            before.suggestions != after.suggestions,
+            before.conflicts != after.conflicts,
+        ];
+        let kinds = Self::ALL_KINDS
+            .into_iter()
+            .zip(changed)
+            .filter_map(|(kind, changed)| changed.then_some(kind))
+            .collect();
+        let suggested = after
+            .suggestions
+            .iter()
+            .filter(|(label, next)| {
+                before.suggestions.get(*label).is_none_or(|held| {
+                    held.user_id != next.user_id
+                        || (next.owner_name.is_some() && held.owner_name != next.owner_name)
+                        || next.machines.iter().any(|m| !held.machines.contains(m))
+                })
+            })
+            .map(|(label, next)| (label.clone(), next.clone()))
+            .collect();
+        Self { kinds, suggested }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 struct NamesState {
     owners: BTreeMap<String, OwnerBinding>,
@@ -946,6 +988,7 @@ pub struct NameStore {
     /// under the lock so a cancelled persist await cannot lose the
     /// advanced disk state (Send-safe; no raw pointers in the future).
     install_slot: std::sync::Arc<std::sync::Mutex<Option<NamesState>>>,
+    changes_tx: tokio::sync::broadcast::Sender<NamesChange>,
     /// Tasks blocked in [`Self::lock_state`], not the holder. The rename
     /// cancellation test waits until a later write is queued on this lock.
     #[cfg(test)]
@@ -1007,11 +1050,17 @@ impl NameStore {
             load_error: None,
             pending_durability: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             install_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            changes_tx: tokio::sync::broadcast::channel(NAMES_CHANGE_CAPACITY).0,
             #[cfg(test)]
             lock_waiters: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             pin_gate: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Changes that took effect after this call.
+    pub(crate) fn subscribe_changes(&self) -> tokio::sync::broadcast::Receiver<NamesChange> {
+        self.changes_tx.subscribe()
     }
 
     /// Pause the next pin commit until the test sets the gate's release flag.
@@ -1192,6 +1241,7 @@ impl NameStore {
         let slot = std::sync::Arc::clone(&self.install_slot);
         let pending = std::sync::Arc::clone(&self.pending_durability);
         let path = self.path.clone();
+        let changes_tx = self.changes_tx.clone();
         #[cfg(test)]
         let waiters = std::sync::Arc::clone(&self.lock_waiters);
         let task = tokio::spawn(Self::commit_holding_lock(
@@ -1199,6 +1249,7 @@ impl NameStore {
             slot,
             pending,
             path,
+            changes_tx,
             #[cfg(test)]
             waiters,
             mutate,
@@ -1216,6 +1267,7 @@ impl NameStore {
         slot: std::sync::Arc<std::sync::Mutex<Option<NamesState>>>,
         pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
         path: Option<PathBuf>,
+        changes_tx: tokio::sync::broadcast::Sender<NamesChange>,
         #[cfg(test)] waiters: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         mutate: impl FnOnce(&mut NamesState) -> Result<(T, bool), NameError> + Send,
     ) -> Result<T, NameError> {
@@ -1236,6 +1288,7 @@ impl NameStore {
         let (out, changed) = mutate(&mut next)?;
         if changed {
             let to_install = next.clone();
+            let change = NamesChange::between(&held.guard, &next);
             let slot = std::sync::Arc::clone(&held.slot);
             let pending = std::sync::Arc::clone(&held.pending);
             match Self::persist_with_install(&path, &next, move || {
@@ -1250,10 +1303,12 @@ impl NameStore {
                     held.drain();
                     held.pending.store(false, Ordering::Release);
                     held.install_on_drop = false;
+                    let _ = changes_tx.send(change);
                 }
                 Err(e) if e.crossed_rename() => {
                     held.drain();
                     held.install_on_drop = false;
+                    let _ = changes_tx.send(change);
                     return Err(NameError::Store(format!(
                         "applied, but durability is not confirmed (directory fsync failed): \
                          {e}; the change is in effect"

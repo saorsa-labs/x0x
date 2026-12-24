@@ -1253,6 +1253,8 @@ pub(super) struct DelegationFloorsPersistenceState {
 pub(in crate::server) struct FileTransferTable {
     inner: RwLock<HashMap<String, x0x::files::TransferState>>,
     index: x0x::files::FileCorrelationIndex,
+    /// Transfers with a `file:progress` event already scheduled.
+    progress_armed: StdMutex<HashSet<String>>,
 }
 
 impl FileTransferTable {
@@ -1260,7 +1262,23 @@ impl FileTransferTable {
         Self {
             inner: RwLock::new(HashMap::new()),
             index: x0x::files::FileCorrelationIndex::default(),
+            progress_armed: StdMutex::new(HashSet::new()),
         }
+    }
+
+    /// `false` when a progress event for this transfer is already scheduled.
+    pub(in crate::server) fn arm_progress(&self, transfer_id: &str) -> bool {
+        self.progress_armed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(transfer_id.to_string())
+    }
+
+    pub(in crate::server) fn disarm_progress(&self, transfer_id: &str) {
+        self.progress_armed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(transfer_id);
     }
 
     pub(in crate::server) fn correlation_index(&self) -> x0x::files::FileCorrelationIndex {

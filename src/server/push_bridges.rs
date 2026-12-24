@@ -9,8 +9,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, watch};
 
 use crate::identity::{AgentId, MachineId, UserId};
+use crate::key_move::MoveActivated;
+use crate::names::NamesChange;
 use crate::owner_sync::OwnerSyncService;
-use crate::revocation::RevocationLocalEvent;
+use crate::revocation::{RevocationLocalEvent, RevokedSubject};
 use crate::{DiscoveredAgent, DiscoveredMachine, DiscoveryCacheEvent};
 
 use super::routes::discovery::{discovered_agent_entry, discovered_machine_entry};
@@ -24,8 +26,13 @@ pub(in crate::server) const PRESENCE_MACHINE_DISCOVERED_EVENT: &str = "presence.
 pub(in crate::server) const PRESENCE_MACHINE_REMOVED_EVENT: &str = "presence.machine_removed";
 pub(in crate::server) const SYSTEM_REVOCATION_STATUS_EVENT: &str = "system.revocation_status";
 pub(in crate::server) const IDENTITY_REVOKED_EVENT: &str = "identity.revoked";
+/// Broadcast marker that `identity.revoked` events were lost. Streams send it
+/// to the client as a `resync` frame for [`IDENTITY_REVOKED_EVENT`].
+pub(in crate::server) const IDENTITY_REVOKED_RESYNC_EVENT: &str = "identity.revoked.resync";
 pub(in crate::server) const OWNER_SYNCED_EVENT: &str = "owner.synced";
 pub(in crate::server) const GROUP_DISCOVERED_EVENT: &str = "group.discovered";
+const NAMES_CHANGED_EVENT: &str = "names.changed";
+const NAMES_SUGGESTION_RECEIVED_EVENT: &str = "names.suggestion_received";
 
 pub(in crate::server) const PRESENCE_SSE_CAPACITY: usize = 512;
 const OWNER_SYNC_COALESCE_WINDOW: Duration = Duration::from_millis(100);
@@ -735,12 +742,22 @@ async fn run_revocation_bridge(
                             event_type: IDENTITY_REVOKED_EVENT.to_string(),
                             data: record.to_identity_revoked_json(),
                         });
+                        if let RevokedSubject::ShareGrant(grant) = &record.subject {
+                            super::routes::emit_grant_revoked(&state, grant, record.revoked_at);
+                        }
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         tracing::warn!(
                             skipped,
                             "revocation bridge lagged; identity.revoked events may be lost"
                         );
+                        let _ = state.broadcast_tx.send(SseEvent {
+                            event_type: IDENTITY_REVOKED_RESYNC_EVENT.to_string(),
+                            data: serde_json::json!({
+                                "type": super::sse::RESYNC_EVENT,
+                                "stream": IDENTITY_REVOKED_EVENT,
+                            }),
+                        });
                         let (_, status) = current_revocation_status(&state).await;
                         if status != last_status {
                             last_status = status.clone();
@@ -751,6 +768,94 @@ async fn run_revocation_bridge(
                 }
             }
         }
+    }
+}
+
+/// Subscribes to name-store changes and key-move activations before returning,
+/// as [`spawn_revocation_bridge`] does.
+pub(in crate::server) async fn spawn_names_and_moves_bridge(
+    state: Arc<AppState>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    let names_rx = state.names.subscribe_changes();
+    let moves_rx = state
+        .agent
+        .move_state()
+        .write()
+        .await
+        .subscribe_activations();
+    tokio::spawn(run_names_and_moves_bridge(
+        state,
+        names_rx,
+        moves_rx,
+        shutdown_rx,
+    ))
+}
+
+async fn run_names_and_moves_bridge(
+    state: Arc<AppState>,
+    mut names_rx: broadcast::Receiver<NamesChange>,
+    mut moves_rx: broadcast::Receiver<MoveActivated>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    loop {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        tokio::select! {
+            _ = shutdown_rx.changed() => return,
+            res = names_rx.recv() => match res {
+                Ok(change) => emit_names_change(&state, &change),
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "name store bridge lagged; reporting every kind as changed");
+                    emit_names_change(&state, &NamesChange {
+                        kinds: NamesChange::ALL_KINDS.to_vec(),
+                        suggested: Vec::new(),
+                    });
+                }
+                Err(broadcast::error::RecvError::Closed) => return,
+            },
+            res = moves_rx.recv() => match res {
+                Ok(activated) => super::routes::emit_move_activated(&state, &activated),
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "key move bridge lagged; key_move.activated events lost");
+                }
+                Err(broadcast::error::RecvError::Closed) => return,
+            },
+        }
+    }
+}
+
+fn emit_names_change(state: &AppState, change: &NamesChange) {
+    for (label, suggestion) in &change.suggested {
+        let machines: Vec<serde_json::Value> = suggestion
+            .machines
+            .iter()
+            .map(|(id, name)| {
+                serde_json::json!({
+                    "machine_id": hex::encode(id.as_bytes()),
+                    "machine_name": name,
+                })
+            })
+            .collect();
+        super::sse::emit_broadcast(
+            state,
+            NAMES_SUGGESTION_RECEIVED_EVENT,
+            serde_json::json!({
+                "label": label,
+                "user_id": hex::encode(suggestion.user_id.as_bytes()),
+                "owner_name": suggestion.owner_name,
+                "machines": machines,
+                "suggested_at": suggestion.suggested_at,
+            }),
+        );
+    }
+    if !change.kinds.is_empty() {
+        super::sse::emit_broadcast(
+            state,
+            NAMES_CHANGED_EVENT,
+            serde_json::json!({ "kinds": change.kinds }),
+        );
     }
 }
 
@@ -2164,6 +2269,96 @@ mod tests {
             let event = next_event(&mut events, SYSTEM_REVOCATION_STATUS_EVENT).await;
             assert_eq!(event.data["message"], REVOCATION_RESYNC_STATUS);
             let _ = state.shutdown_notify.send(true);
+        });
+    }
+
+    #[test]
+    fn revocation_bridge_lag_reports_lost_revocations() {
+        run_with_large_stack(async {
+            let (state, _dir, _) = build_test_state(60, false).await;
+            let mut events = state.broadcast_tx.subscribe();
+            let (tx, rx) = broadcast::channel(1);
+            for _ in 0..3 {
+                let _ = tx.send(RevocationLocalEvent::StatusChanged {
+                    revocation_resync_required: false,
+                    message: None,
+                });
+            }
+            let _bridge = tokio::spawn(run_revocation_bridge(
+                Arc::clone(&state),
+                rx,
+                revocation_status_event_data(false, None),
+                state.shutdown_notify.subscribe(),
+            ));
+            let event = next_event(&mut events, IDENTITY_REVOKED_RESYNC_EVENT).await;
+            assert_eq!(event.data["stream"], IDENTITY_REVOKED_EVENT);
+            let _ = state.shutdown_notify.send(true);
+        });
+    }
+
+    #[test]
+    fn name_store_changes_and_bridge_lag_reach_the_event_stream() {
+        run_with_large_stack(async {
+            let (state, _dir, _) = build_test_state(60, false).await;
+            let mut events = state.broadcast_tx.subscribe();
+            let _bridge =
+                spawn_names_and_moves_bridge(Arc::clone(&state), state.shutdown_notify.subscribe())
+                    .await;
+            let defaults = crate::names::GrantNameDefaults {
+                owner: UserId([0x31; 32]),
+                owner_name: Some("Bob Smith".to_string()),
+                machines: vec![(MachineId([0x32; 32]), "Far Box".to_string())],
+                verified_hosts: Default::default(),
+            };
+            state
+                .names
+                .apply_grant_names(&defaults, false, 7)
+                .await
+                .expect("suggestion");
+            let event = next_event(&mut events, NAMES_SUGGESTION_RECEIVED_EVENT).await;
+            assert_eq!(event.data["label"], "bob-smith");
+            assert_eq!(event.data["user_id"], "31".repeat(32));
+            assert_eq!(event.data["machines"][0]["machine_name"], "Far Box");
+            let event = next_event(&mut events, NAMES_CHANGED_EVENT).await;
+            assert_eq!(event.data["kinds"], serde_json::json!(["suggestions"]));
+
+            state
+                .names
+                .apply_grant_names(&defaults, false, 8)
+                .await
+                .expect("same suggestion");
+            state
+                .names
+                .dismiss_suggestion("bob-smith")
+                .await
+                .expect("dismiss");
+            let event = events.recv().await.expect("event");
+            assert_eq!(
+                event.event_type, NAMES_CHANGED_EVENT,
+                "a repeated grant and a dismissal send no new suggestion"
+            );
+            let _ = state.shutdown_notify.send(true);
+
+            let (names_tx, names_rx) = broadcast::channel(1);
+            let (_moves_tx, moves_rx) = broadcast::channel(1);
+            for _ in 0..3 {
+                let _ = names_tx.send(NamesChange {
+                    kinds: vec!["pins"],
+                    suggested: Vec::new(),
+                });
+            }
+            let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+            let _lagged = tokio::spawn(run_names_and_moves_bridge(
+                Arc::clone(&state),
+                names_rx,
+                moves_rx,
+                shutdown_rx,
+            ));
+            let event = next_event(&mut events, NAMES_CHANGED_EVENT).await;
+            assert_eq!(
+                event.data["kinds"],
+                serde_json::json!(NamesChange::ALL_KINDS)
+            );
         });
     }
 

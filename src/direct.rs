@@ -593,6 +593,7 @@ struct DirectSubscriberQueue {
     queue: Mutex<VecDeque<DirectMessage>>,
     notify: Notify,
     closed: AtomicBool,
+    evicted: AtomicU64,
     capacity: usize,
 }
 
@@ -602,6 +603,7 @@ impl DirectSubscriberQueue {
             queue: Mutex::new(VecDeque::with_capacity(capacity)),
             notify: Notify::new(),
             closed: AtomicBool::new(false),
+            evicted: AtomicU64::new(0),
             capacity,
         }
     }
@@ -622,6 +624,7 @@ impl DirectSubscriberQueue {
         }
         let evicted = if queue.len() >= self.capacity {
             queue.pop_front();
+            self.evicted.fetch_add(1, Ordering::Relaxed);
             true
         } else {
             false
@@ -725,6 +728,12 @@ impl DirectMessageReceiver {
     /// Returns `None` if no message is available or channel is closed.
     pub fn try_recv(&mut self) -> Option<DirectMessage> {
         self.queue.pop_front()
+    }
+
+    /// Number of messages this receiver has lost to queue overflow since the
+    /// last call. Check it after each receive to detect a gap in the stream.
+    pub fn take_evicted(&mut self) -> u64 {
+        self.queue.evicted.swap(0, Ordering::Relaxed)
     }
 }
 
@@ -3376,6 +3385,26 @@ mod tests {
         assert_eq!(rx1.recv().await.unwrap().payload, payload);
         assert_eq!(rx2.recv().await.unwrap().payload, payload);
         assert_eq!(dm.subscriber_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn take_evicted_reports_each_loss_once() {
+        let dm = DirectMessaging::with_subscriber_capacity(2);
+        let mut rx = dm.subscribe();
+        for idx in 0_u8..5 {
+            dm.handle_incoming(
+                MachineId([6; 32]),
+                AgentId([5; 32]),
+                vec![idx],
+                true,
+                None,
+                None,
+            )
+            .await;
+        }
+        assert_eq!(rx.recv().await.unwrap().payload, vec![3]);
+        assert_eq!(rx.take_evicted(), 3);
+        assert_eq!(rx.take_evicted(), 0);
     }
 
     #[tokio::test]

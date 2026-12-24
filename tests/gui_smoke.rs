@@ -2793,6 +2793,16 @@ fn gui_push_events_replace_setinterval_polling() {
   ctx.handleWsMsg({type:'harness.foreign_wake_unblocked',data:{}});
   flushTimers();
   assert.equal(calls.pollDash,1,'harness.foreign_wake_unblocked refreshes home dashboard');
+  reset();
+  S.set('view','home');
+  ctx.handleWsMsg({type:'harness_unread_manual_wake',data:{}});
+  flushTimers();
+  assert.equal(calls.pollDash,1,'harness_unread_manual_wake refreshes home dashboard');
+
+  reset();
+  S.set('view','home');
+  ctx.handleWsMsg({type:'group.secure_message',data:{group_id:'g1'}});
+  assert.equal(timers.size,0,'an encrypted chat message must not reload every group');
 
   // 5. presence.* events refresh contacts, machines, and active home/network/presence views.
   reset();
@@ -3534,10 +3544,10 @@ fn gui_push_events_replace_setinterval_polling() {
   ctx.api=origApiSub;
 
   // 30. Every event type the daemon broadcasts schedules a refresh in some view.
-  // No GUI view shows harness inboxes, so harness_unread_manual_wake refreshes nothing.
+  // No GUI view shows owner names, suggestions or the history of encrypted group chat.
   // a2a.* frames are for the local agent or app that runs the A2A task. The GUI
   // has no A2A view, and its DM view omits stream and push DMs (`protocol/a2a`).
-  const NOT_REFRESHES=new Set(['message','gui.show','live','resync','harness_unread_manual_wake','a2a.stream','a2a.stream_end','a2a.push']);
+  const NOT_REFRESHES=new Set(['message','gui.show','live','resync','names.changed','names.suggestion_received','group.secure_message','a2a.stream','a2a.stream_end','a2a.push']);
   const VIEWS=[['home',''],['network',''],['people',''],['dm',''],['discover',''],['presence',''],['space','board'],['space','files']];
   const unhandled=DAEMON_EVENTS.filter(type=>{
     if(NOT_REFRESHES.has(type)||type.startsWith('call.'))return false;

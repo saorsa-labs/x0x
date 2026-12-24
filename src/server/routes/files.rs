@@ -3,7 +3,7 @@
 //! Extracted verbatim from `src/server/mod.rs` as part of the #125 / WS1.4
 //! server decomposition. The router registrations stay in the parent module.
 
-use super::super::sse::SseEvent;
+use super::super::sse::{emit_broadcast, SseEvent};
 use super::super::state::AppState;
 use super::super::{api_error, bad_request, not_found, parse_agent_id_hex};
 use crate as x0x;
@@ -20,6 +20,81 @@ use std::sync::Arc;
 use std::time::Duration;
 use x0x::contacts::TrustLevel;
 use x0x::identity::AgentId;
+
+pub(in crate::server) const FILE_PROGRESS_EVENT: &str = "file:progress";
+const FILE_ACCEPTED_EVENT: &str = "file:accepted";
+const FILE_REJECTED_EVENT: &str = "file:rejected";
+const FILE_DECLINED_EVENT: &str = "file:declined";
+const FILE_FAILED_EVENT: &str = "file:failed";
+const FILE_COMPLETE_EVENT: &str = "file:complete";
+
+/// At most one `file:progress` event per transfer in this window.
+const FILE_PROGRESS_WINDOW: Duration = Duration::from_millis(250);
+
+fn transfer_event_data(t: &x0x::files::TransferState) -> serde_json::Value {
+    let mut data = serde_json::json!({
+        "transfer_id": t.transfer_id,
+        "direction": t.direction,
+        "remote_agent_id": t.remote_agent_id,
+        "filename": t.filename,
+        "status": t.status,
+        "bytes_transferred": t.bytes_transferred,
+        "total_size": t.total_size,
+    });
+    if let Some(error) = &t.error {
+        data["error"] = serde_json::json!(error);
+    }
+    data
+}
+
+/// Callers hold the transfer table lock, so events leave in the order of the
+/// state changes they report.
+fn emit_transfer_event(state: &AppState, event_type: &str, t: &x0x::files::TransferState) {
+    emit_broadcast(state, event_type, transfer_event_data(t));
+}
+
+/// The first terminal status stands, so a client sees one terminal event for
+/// each transfer.
+fn fail_transfer(state: &AppState, t: &mut x0x::files::TransferState, error: String) {
+    if t.status.is_terminal() {
+        return;
+    }
+    t.status = x0x::files::TransferStatus::Failed;
+    t.error = Some(error);
+    t.completed_at_unix_ms = Some(file_transfer_now().1);
+    emit_transfer_event(state, FILE_FAILED_EVENT, t);
+}
+
+async fn mark_transfer_failed(state: &AppState, transfer_id: &str, error: String) {
+    let mut transfers = state.file_transfers.write().await;
+    if let Some(t) = transfers.get_mut(transfer_id) {
+        fail_transfer(state, t, error);
+    }
+}
+
+/// Emit one `file:progress` with the latest byte count when the window ends.
+/// A transfer that ended inside the window emits only its terminal event.
+fn schedule_file_progress(state: &Arc<AppState>, transfer_id: &str) {
+    if !state.file_transfers.arm_progress(transfer_id) {
+        return;
+    }
+    let task_state = Arc::clone(state);
+    let id = transfer_id.to_string();
+    let spawned = state.spawn_detached(async move {
+        tokio::time::sleep(FILE_PROGRESS_WINDOW).await;
+        task_state.file_transfers.disarm_progress(&id);
+        let transfers = task_state.file_transfers.read().await;
+        if let Some(t) = transfers
+            .get(&id)
+            .filter(|t| t.status == x0x::files::TransferStatus::InProgress)
+        {
+            emit_transfer_event(&task_state, FILE_PROGRESS_EVENT, t);
+        }
+    });
+    if !spawned {
+        state.file_transfers.disarm_progress(transfer_id);
+    }
+}
 
 fn file_transfer_now() -> (u64, u64) {
     let now = std::time::SystemTime::now()
@@ -957,12 +1032,7 @@ pub(in crate::server) async fn file_send_handler(
         }
         Err(e) => {
             tracing::error!("Failed to send file offer: {e}");
-            let mut transfers = state.file_transfers.write().await;
-            if let Some(t) = transfers.get_mut(&transfer_id) {
-                t.status = x0x::files::TransferStatus::Failed;
-                t.error = Some(format!("Failed to send offer: {e}"));
-                t.completed_at_unix_ms = Some(file_transfer_now().1);
-            }
+            mark_transfer_failed(&state, &transfer_id, format!("Failed to send offer: {e}")).await;
             api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("send offer failed: {e}"),
@@ -1019,8 +1089,12 @@ pub(in crate::server) async fn file_accept_handler(
                         || (t.status == x0x::files::TransferStatus::InProgress
                             && t.accept_dispatched)) =>
             {
+                let newly_accepted = t.status == x0x::files::TransferStatus::Pending;
                 t.status = x0x::files::TransferStatus::InProgress;
                 t.accept_dispatched = true;
+                if newly_accepted {
+                    emit_transfer_event(&state, FILE_ACCEPTED_EVENT, t);
+                }
                 remote_agent_hex = t.remote_agent_id.clone();
             }
             Some(_) => {
@@ -1158,6 +1232,7 @@ pub(in crate::server) async fn file_request_accept_handler(
             accept_dispatched: true,
             chunk_admit_held: false,
         };
+        emit_transfer_event(&state, FILE_ACCEPTED_EVENT, &transfer);
         transfers.insert(req.transfer_id.clone(), transfer);
     }
 
@@ -1175,6 +1250,17 @@ pub(in crate::server) async fn file_request_decline_handler(
     else {
         return not_found("file request not found").into_response();
     };
+    emit_broadcast(
+        &state,
+        FILE_DECLINED_EVENT,
+        serde_json::json!({
+            "transfer_id": req.transfer_id,
+            "direction": x0x::files::TransferDirection::Receiving,
+            "remote_agent_id": req.sender_hex,
+            "filename": req.filename,
+            "total_size": req.size,
+        }),
+    );
 
     if is_sender_blocked_or_revoked(&state, &req.sender_agent_id, req.sender_machine_id).await {
         return (
@@ -1245,6 +1331,7 @@ pub(in crate::server) async fn file_reject_handler(
                 t.status = x0x::files::TransferStatus::Rejected;
                 t.error = Some(reason.clone());
                 t.completed_at_unix_ms = Some(file_transfer_now().1);
+                emit_transfer_event(&state, FILE_REJECTED_EVENT, t);
                 remote_agent_hex = t.remote_agent_id.clone();
             }
             Some(_) => {
@@ -1740,6 +1827,7 @@ async fn handle_file_accept(state: &Arc<AppState>, sender: &AgentId, transfer_id
         match t.status {
             x0x::files::TransferStatus::Pending => {
                 t.status = x0x::files::TransferStatus::InProgress;
+                emit_transfer_event(state, FILE_ACCEPTED_EVENT, t);
                 (
                     t.source_path.clone(),
                     t.sha256.clone(),
@@ -1760,12 +1848,7 @@ async fn handle_file_accept(state: &Arc<AppState>, sender: &AgentId, transfer_id
 
     let Some(path) = source_path else {
         tracing::error!("No source path for transfer {transfer_id}");
-        let mut transfers = state.file_transfers.write().await;
-        if let Some(t) = transfers.get_mut(transfer_id) {
-            t.status = x0x::files::TransferStatus::Failed;
-            t.error = Some("No source path available".to_string());
-            t.completed_at_unix_ms = Some(file_transfer_now().1);
-        }
+        mark_transfer_failed(state, transfer_id, "No source path available".to_string()).await;
         return;
     };
 
@@ -1789,12 +1872,7 @@ async fn handle_file_accept(state: &Arc<AppState>, sender: &AgentId, transfer_id
     if !state.spawn_detached(async move {
         stream_file_chunks(&task_state, &task_transfer_id, &path, &sha256, &agent_id).await;
     }) {
-        let mut transfers = state.file_transfers.write().await;
-        if let Some(t) = transfers.get_mut(transfer_id) {
-            t.status = x0x::files::TransferStatus::Failed;
-            t.error = Some("daemon is shutting down".to_string());
-            t.completed_at_unix_ms = Some(file_transfer_now().1);
-        }
+        mark_transfer_failed(state, transfer_id, "daemon is shutting down".to_string()).await;
     }
 }
 
@@ -1834,26 +1912,11 @@ async fn stream_file_chunks(
         .await
         .insert(transfer_id.to_string(), Arc::clone(&ack_slot));
 
-    // Helper that always cleans up the ack slot, regardless of how the
-    // streaming task exits.
-    let mark_failed = |state: &Arc<AppState>, transfer_id: &str, error: String| {
-        let state = Arc::clone(state);
-        let transfer_id = transfer_id.to_string();
-        async move {
-            let mut transfers = state.file_transfers.write().await;
-            if let Some(t) = transfers.get_mut(&transfer_id) {
-                t.status = x0x::files::TransferStatus::Failed;
-                t.error = Some(error);
-                t.completed_at_unix_ms = Some(file_transfer_now().1);
-            }
-        }
-    };
-
     let mut file = match tokio::fs::File::open(source_path).await {
         Ok(f) => f,
         Err(e) => {
             tracing::error!("Cannot open file {source_path}: {e}");
-            mark_failed(state, transfer_id, format!("Cannot open file: {e}")).await;
+            mark_transfer_failed(state, transfer_id, format!("Cannot open file: {e}")).await;
             state.file_chunk_acks.write().await.remove(transfer_id);
             return;
         }
@@ -1868,7 +1931,7 @@ async fn stream_file_chunks(
             Ok(n) => n,
             Err(e) => {
                 tracing::error!("Read error on {source_path}: {e}");
-                mark_failed(state, transfer_id, format!("Read error: {e}")).await;
+                mark_transfer_failed(state, transfer_id, format!("Read error: {e}")).await;
                 state.file_chunk_acks.write().await.remove(transfer_id);
                 return;
             }
@@ -1878,7 +1941,7 @@ async fn stream_file_chunks(
         // FILE_CHUNK_WINDOW chunks ahead of the receiver's last ack.
         if let Err(e) = wait_for_chunk_window(&ack_slot, sequence).await {
             tracing::error!("Chunk window wait failed for {transfer_id}: {e}");
-            mark_failed(state, transfer_id, e).await;
+            mark_transfer_failed(state, transfer_id, e).await;
             state.file_chunk_acks.write().await.remove(transfer_id);
             return;
         }
@@ -1897,7 +1960,7 @@ async fn stream_file_chunks(
         .await
         {
             tracing::error!("Send chunk {sequence} failed: {e}");
-            mark_failed(
+            mark_transfer_failed(
                 state,
                 transfer_id,
                 format!("Send failed at chunk {sequence}: {e}"),
@@ -1914,6 +1977,7 @@ async fn stream_file_chunks(
                 t.bytes_transferred += n as u64;
             }
         }
+        schedule_file_progress(state, transfer_id);
 
         sequence += 1;
     }
@@ -1927,7 +1991,7 @@ async fn stream_file_chunks(
         let last_seq = sequence - 1;
         if let Err(e) = wait_for_final_acks(&ack_slot, last_seq).await {
             tracing::error!("Final chunk ack wait failed for {transfer_id}: {e}");
-            mark_failed(state, transfer_id, e).await;
+            mark_transfer_failed(state, transfer_id, e).await;
             state.file_chunk_acks.write().await.remove(transfer_id);
             return;
         }
@@ -1945,7 +2009,7 @@ async fn stream_file_chunks(
     .await
     {
         tracing::error!("Send complete message failed: {e}");
-        mark_failed(state, transfer_id, format!("Send complete failed: {e}")).await;
+        mark_transfer_failed(state, transfer_id, format!("Send complete failed: {e}")).await;
         state.file_chunk_acks.write().await.remove(transfer_id);
         return;
     }
@@ -1954,9 +2018,14 @@ async fn stream_file_chunks(
     let completed_outbound = {
         let mut transfers = state.file_transfers.write().await;
         if let Some(t) = transfers.get_mut(transfer_id) {
-            let newly_completed = t.status != x0x::files::TransferStatus::Complete;
-            t.status = x0x::files::TransferStatus::Complete;
-            t.completed_at_unix_ms = Some(file_transfer_now().1);
+            let newly_completed = !t.status.is_terminal();
+            if newly_completed {
+                t.status = x0x::files::TransferStatus::Complete;
+                t.completed_at_unix_ms = Some(file_transfer_now().1);
+                let mut data = transfer_event_data(t);
+                data["sha256"] = serde_json::json!(t.sha256);
+                emit_broadcast(state, FILE_COMPLETE_EVENT, data);
+            }
             newly_completed.then(|| (t.remote_agent_id.clone(), t.filename.clone(), t.total_size))
         } else {
             None
@@ -2055,6 +2124,7 @@ async fn handle_file_reject(
                 t.status = x0x::files::TransferStatus::Rejected;
                 t.error = Some(reason.to_string());
                 t.completed_at_unix_ms = Some(file_transfer_now().1);
+                emit_transfer_event(state, FILE_REJECTED_EVENT, t);
                 true
             }
             _ => false,
@@ -2293,6 +2363,7 @@ async fn begin_chunk_admission(
         && transfer.remote_agent_id == sender_hex
     {
         transfer.status = x0x::files::TransferStatus::InProgress;
+        emit_transfer_event(state, FILE_ACCEPTED_EVENT, transfer);
     }
     transfer.chunk_admit_held = true;
     ChunkAdmissionDecision::Admit(admission)
@@ -2364,9 +2435,7 @@ async fn handle_file_chunk(state: &Arc<AppState>, sender: &AgentId, chunk: x0x::
             tracing::error!("Chunk decode error for {}: {e}", chunk.transfer_id);
             let mut transfers = state.file_transfers.write().await;
             if let Some(t) = transfers.get_mut(&chunk.transfer_id) {
-                t.status = x0x::files::TransferStatus::Failed;
-                t.error = Some(format!("Chunk decode error: {e}"));
-                t.completed_at_unix_ms = Some(file_transfer_now().1);
+                fail_transfer(state, t, format!("Chunk decode error: {e}"));
                 t.chunk_admit_held = false;
             }
             drop(transfers);
@@ -2431,9 +2500,7 @@ async fn handle_file_chunk(state: &Arc<AppState>, sender: &AgentId, chunk: x0x::
         tracing::error!("File chunk apply failed for {}: {e}", chunk.transfer_id);
         let mut transfers = state.file_transfers.write().await;
         if let Some(t) = transfers.get_mut(&chunk.transfer_id) {
-            t.status = x0x::files::TransferStatus::Failed;
-            t.error = Some(e);
-            t.completed_at_unix_ms = Some(file_transfer_now().1);
+            fail_transfer(state, t, e);
             t.chunk_admit_held = false;
         }
         drop(transfers);
@@ -2591,6 +2658,8 @@ async fn apply_ready_file_chunks(
             }
         };
 
+        schedule_file_progress(state, transfer_id);
+
         if let Some(expected_sha256) = maybe_expected_sha256 {
             finalize_received_transfer(state, transfer_id, &expected_sha256).await;
             return Ok(());
@@ -2635,12 +2704,7 @@ async fn finalize_received_transfer(
         Ok(path) => path,
         Err(e) => {
             tracing::error!("Cannot finalize received transfer: {e}");
-            let mut transfers = state.file_transfers.write().await;
-            if let Some(t) = transfers.get_mut(transfer_id) {
-                t.status = x0x::files::TransferStatus::Failed;
-                t.error = Some(e);
-                t.completed_at_unix_ms = Some(file_transfer_now().1);
-            }
+            mark_transfer_failed(state, transfer_id, e).await;
             return;
         }
     };
@@ -2651,12 +2715,7 @@ async fn finalize_received_transfer(
             Some(hasher) => hex::encode(hasher.finalize()),
             None => {
                 tracing::error!("No hasher found for transfer {transfer_id}");
-                let mut transfers = state.file_transfers.write().await;
-                if let Some(t) = transfers.get_mut(transfer_id) {
-                    t.status = x0x::files::TransferStatus::Failed;
-                    t.error = Some("No hash state found".to_string());
-                    t.completed_at_unix_ms = Some(file_transfer_now().1);
-                }
+                mark_transfer_failed(state, transfer_id, "No hash state found".to_string()).await;
                 return;
             }
         }
@@ -2669,15 +2728,15 @@ async fn finalize_received_transfer(
             computed_hash
         );
         let _ = tokio::fs::remove_file(&part_path).await;
-        let mut transfers = state.file_transfers.write().await;
-        if let Some(t) = transfers.get_mut(transfer_id) {
-            t.status = x0x::files::TransferStatus::Failed;
-            t.error = Some(format!(
+        mark_transfer_failed(
+            state,
+            transfer_id,
+            format!(
                 "SHA-256 mismatch: expected {} got {}",
                 expected_sha256, computed_hash
-            ));
-            t.completed_at_unix_ms = Some(file_transfer_now().1);
-        }
+            ),
+        )
+        .await;
         return;
     }
 
@@ -2693,12 +2752,7 @@ async fn finalize_received_transfer(
     let final_path = state.transfers_dir.join(&filename);
     if let Err(e) = tokio::fs::rename(&part_path, &final_path).await {
         tracing::error!("Failed to rename part file: {e}");
-        let mut transfers = state.file_transfers.write().await;
-        if let Some(t) = transfers.get_mut(transfer_id) {
-            t.status = x0x::files::TransferStatus::Failed;
-            t.error = Some(format!("Failed to finalize file: {e}"));
-            t.completed_at_unix_ms = Some(file_transfer_now().1);
-        }
+        mark_transfer_failed(state, transfer_id, format!("Failed to finalize file: {e}")).await;
         return;
     }
 
@@ -2709,22 +2763,17 @@ async fn finalize_received_transfer(
             t.status = x0x::files::TransferStatus::Complete;
             t.output_path = Some(final_path.to_string_lossy().to_string());
             t.completed_at_unix_ms = Some(file_transfer_now().1);
+            let mut data = transfer_event_data(t);
+            data["filename"] = serde_json::json!(filename);
+            data["sha256"] = serde_json::json!(computed_hash);
+            data["path"] = serde_json::json!(final_path.to_string_lossy());
+            emit_broadcast(state, FILE_COMPLETE_EVENT, data);
             newly_completed.then(|| (t.remote_agent_id.clone(), t.filename.clone(), t.total_size))
         } else {
             None
         }
     };
     state.pending_file_chunks.write().await.remove(transfer_id);
-
-    let _ = state.broadcast_tx.send(SseEvent {
-        event_type: "file:complete".to_string(),
-        data: serde_json::json!({
-            "transfer_id": transfer_id,
-            "filename": filename,
-            "sha256": computed_hash,
-            "path": final_path.to_string_lossy(),
-        }),
-    });
 
     if let Some((remote_agent_id, raw_filename, total_size)) = completed_inbound {
         crate::server::harness_supervisor::notify_completed_file_transfer(
@@ -4026,13 +4075,17 @@ mod tests {
         )
         .await;
         wait_for_offer_ack(&sent, &decline_id).await;
-        let _ = sse_rx.try_recv();
+        drain_file_events(&mut sse_rx);
         let (dec_status, dec_body) = json_body(
             file_request_decline_handler(State(Arc::clone(&state)), Path(decline_id.clone())).await,
         )
         .await;
         assert_eq!(dec_status, StatusCode::OK);
         assert_eq!(dec_body["notified_sender"], true);
+        let declined = drain_file_events(&mut sse_rx);
+        assert_eq!(event_names(&declined), ["file:declined"]);
+        assert_eq!(declined[0].1["transfer_id"], decline_id);
+        assert_eq!(declined[0].1["remote_agent_id"], stranger_hex);
         assert!(state
             .file_requests
             .list(std::time::Instant::now())
@@ -4394,6 +4447,163 @@ mod tests {
         let too_big_msg =
             x0x::direct::DirectMessage::new_verified(sender, machine, oversized_chunk, true, None);
         assert!(decode_file_message(&too_big_msg).is_none());
+    }
+
+    fn drain_file_events(
+        events: &mut tokio::sync::broadcast::Receiver<SseEvent>,
+    ) -> Vec<(String, serde_json::Value)> {
+        let mut out = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if event.event_type.starts_with("file:") {
+                out.push((event.event_type, event.data));
+            }
+        }
+        out
+    }
+
+    fn event_names(events: &[(String, serde_json::Value)]) -> Vec<&str> {
+        events.iter().map(|(name, _)| name.as_str()).collect()
+    }
+
+    async fn insert_transfer(
+        state: &AppState,
+        direction: x0x::files::TransferDirection,
+        status: x0x::files::TransferStatus,
+        peer: &AgentId,
+    ) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut transfer = test_receiving_transfer(&id, peer, "file.bin", 64, "00".to_string());
+        transfer.direction = direction;
+        transfer.status = status;
+        transfer.accept_dispatched = false;
+        state
+            .file_transfers
+            .write()
+            .await
+            .insert(id.clone(), transfer);
+        id
+    }
+
+    #[tokio::test]
+    async fn accept_reject_and_failure_send_one_lifecycle_event_each() {
+        use x0x::files::{TransferDirection, TransferStatus};
+        let _hook_tests = FILE_ROUTE_HOOK_TEST_LOCK.lock().await;
+        let _hook = install_file_route_hook(FileRouteTestHook {
+            stub_egress: true,
+            ..FileRouteTestHook::default()
+        });
+        let (state, _dir) = route_state().await;
+        let peer = AgentId([0x44; 32]);
+        let mut events = state.broadcast_tx.subscribe();
+
+        let id = insert_transfer(
+            &state,
+            TransferDirection::Receiving,
+            TransferStatus::Pending,
+            &peer,
+        )
+        .await;
+        for _ in 0..2 {
+            let _ = file_accept_handler(State(Arc::clone(&state)), Path(id.clone())).await;
+        }
+        let got = drain_file_events(&mut events);
+        assert_eq!(event_names(&got), ["file:accepted"], "{got:?}");
+        assert_eq!(got[0].1["transfer_id"], id.as_str());
+        assert_eq!(got[0].1["direction"], "Receiving");
+        assert_eq!(got[0].1["status"], "InProgress");
+        assert_eq!(got[0].1["total_size"], 64);
+
+        let id = insert_transfer(
+            &state,
+            TransferDirection::Receiving,
+            TransferStatus::Pending,
+            &peer,
+        )
+        .await;
+        let _ = file_reject_handler(
+            State(Arc::clone(&state)),
+            Path(id),
+            Some(Json(serde_json::json!({ "reason": "not now" }))),
+        )
+        .await;
+        let got = drain_file_events(&mut events);
+        assert_eq!(event_names(&got), ["file:rejected"], "{got:?}");
+        assert_eq!(got[0].1["error"], "not now");
+
+        // The sender side: the peer rejects one offer and accepts another
+        // whose source file is gone.
+        let id = insert_transfer(
+            &state,
+            TransferDirection::Sending,
+            TransferStatus::Pending,
+            &peer,
+        )
+        .await;
+        for _ in 0..2 {
+            handle_file_reject(&state, &peer, &id, "no thanks").await;
+        }
+        let got = drain_file_events(&mut events);
+        assert_eq!(event_names(&got), ["file:rejected"], "{got:?}");
+        assert_eq!(got[0].1["direction"], "Sending");
+
+        let id = insert_transfer(
+            &state,
+            TransferDirection::Sending,
+            TransferStatus::Pending,
+            &peer,
+        )
+        .await;
+        handle_file_accept(&state, &peer, &id).await;
+        let got = drain_file_events(&mut events);
+        assert_eq!(
+            event_names(&got),
+            ["file:accepted", "file:failed"],
+            "{got:?}"
+        );
+        assert_eq!(got[1].1["status"], "Failed");
+        assert!(got[1].1["error"].is_string());
+    }
+
+    #[tokio::test]
+    async fn file_progress_is_coalesced_and_never_follows_a_terminal_state() {
+        use x0x::files::{TransferDirection, TransferStatus};
+        let (state, _dir) = route_state().await;
+        let peer = AgentId([0x45; 32]);
+        let mut events = state.broadcast_tx.subscribe();
+        let id = insert_transfer(
+            &state,
+            TransferDirection::Sending,
+            TransferStatus::InProgress,
+            &peer,
+        )
+        .await;
+
+        for sent in 1..=20u64 {
+            if let Some(t) = state.file_transfers.write().await.get_mut(&id) {
+                t.bytes_transferred = sent;
+            }
+            schedule_file_progress(&state, &id);
+        }
+        tokio::time::sleep(FILE_PROGRESS_WINDOW * 2).await;
+        let got = drain_file_events(&mut events);
+        assert_eq!(event_names(&got), ["file:progress"], "{got:?}");
+        assert_eq!(got[0].1["bytes_transferred"], 20);
+
+        schedule_file_progress(&state, &id);
+        if let Some(t) = state.file_transfers.write().await.get_mut(&id) {
+            fail_transfer(&state, t, "gone".to_string());
+            fail_transfer(&state, t, "gone again".to_string());
+        }
+        tokio::time::sleep(FILE_PROGRESS_WINDOW * 2).await;
+        let got = drain_file_events(&mut events);
+        assert_eq!(event_names(&got), ["file:failed"], "{got:?}");
+
+        let mut transfers = state.file_transfers.write().await;
+        let t = transfers.get_mut(&id).expect("transfer");
+        t.status = x0x::files::TransferStatus::Rejected;
+        fail_transfer(&state, t, "stream ended after the reject".to_string());
+        assert_eq!(t.status, x0x::files::TransferStatus::Rejected);
+        assert!(drain_file_events(&mut events).is_empty());
     }
 
     #[tokio::test]
@@ -6325,6 +6535,8 @@ mod tests {
             ),
         );
 
+        let mut sender_events = sender_state.broadcast_tx.subscribe();
+        let mut receiver_events = receiver_state.broadcast_tx.subscribe();
         let task_sender = Arc::clone(&sender_state);
         let task_tid = tid.clone();
         let task_sha = sha256.clone();
@@ -6441,6 +6653,18 @@ mod tests {
                 "Klaus received dirty archive.tar.gz".to_string(),
             )]
         );
+        for (events, direction) in [
+            (&mut sender_events, "Sending"),
+            (&mut receiver_events, "Receiving"),
+        ] {
+            let got = drain_file_events(events);
+            assert_eq!(event_names(&got), ["file:complete"], "{got:?}");
+            let data = &got[0].1;
+            assert_eq!(data["direction"], direction);
+            assert_eq!(data["sha256"], sha256);
+            assert_eq!(data["bytes_transferred"], 2048);
+            assert_eq!(data["path"].is_string(), direction == "Receiving");
+        }
 
         // Duplicate ChunkAck, duplicate Accept, and direct re-call must not fire a second outbound notification.
         handle_file_message(

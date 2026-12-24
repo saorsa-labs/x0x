@@ -8,7 +8,7 @@
 //! their deterministic unit tests. Handlers and the types named by
 //! `state::AppState` are `pub(super)`; everything else is private.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -43,7 +43,7 @@ use super::{decode_base64_payload, parse_agent_id_hex};
 #[derive(Debug, Default)]
 pub(super) struct WsOutboundStats {
     /// Topic / control / error frames dropped because the per-session outbound
-    /// queue was full. Topic data is re-obtainable via gossip; dropping is safe.
+    /// queue was full. A topic drop also latches a `resync` for that topic.
     ws_outbound_dropped: AtomicU64,
     /// Sessions closed with WS code 1013 ("try again later") because a
     /// DM/keepalive feeder hit a full outbound queue — the session reader is
@@ -470,9 +470,14 @@ enum WsOutbound {
         #[serde(skip)]
         replay_slot: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     },
-    /// Lagged request-stream notification asking the client to reconcile via REST.
+    /// Lost-frame notification asking the client to reconcile via REST.
     #[serde(rename = "resync")]
-    Resync { stream: String },
+    Resync {
+        stream: String,
+        /// Set only for [`TOPIC_RESYNC_STREAM`].
+        #[serde(skip_serializing_if = "Option::is_none")]
+        topic: Option<String>,
+    },
     #[serde(untagged)]
     Broadcast(super::sse::SseEvent),
 }
@@ -705,7 +710,7 @@ async fn session_has_active_group_membership(state: &AppState, group_id: &str) -
 //
 // Feeder policy on a Full queue, by frame class:
 //   - topic / control / error frames  → drop + count `ws_outbound_dropped`
-//     (topic data is re-obtainable via gossip; control frames are best-effort)
+//     (topic drops latch `resync`; control frames are best-effort)
 //   - request frames / file:progress  → drop + count once only
 //     `WS_CRITICAL_FRAME_RESERVE` slots are free; request drops latch `resync`
 //   - direct-message / keepalive /
@@ -972,8 +977,6 @@ fn slow_consumer_close_message() -> axum::extract::ws::Message {
     }))
 }
 
-const BROADCAST_RESYNC_STREAM: &str = "broadcast";
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResyncStream {
     DirectRequest,
@@ -990,9 +993,20 @@ impl ResyncStream {
             Self::GroupJoinRequest => super::sse::GROUP_JOIN_REQUEST_EVENT,
             Self::GrantDataChanged => super::data_read::GRANT_DATA_CHANGED_EVENT,
             Self::DirectSend => "direct_send",
-            Self::Broadcast => BROADCAST_RESYNC_STREAM,
+            Self::Broadcast => super::sse::BROADCAST_RESYNC_STREAM,
         }
     }
+}
+
+/// `stream` of a `resync` for one raw-topic subscription, named by `topic`.
+const TOPIC_RESYNC_STREAM: &str = "topic";
+
+/// Per-topic resync latches. Only a subscribed topic can be pending, so the
+/// per-session topic cap bounds both collections.
+#[derive(Default)]
+struct TopicResyncs {
+    subscribed: HashSet<String>,
+    pending: VecDeque<String>,
 }
 
 #[derive(Default)]
@@ -1007,6 +1021,7 @@ struct WsPendingResync {
     grant_data_changed_drops: AtomicU64,
     direct_send_drops: AtomicU64,
     broadcast_drops: AtomicU64,
+    topics: std::sync::Mutex<TopicResyncs>,
     notify: tokio::sync::Notify,
 }
 
@@ -1073,15 +1088,59 @@ impl WsPendingResync {
         self.notify.notify_one();
     }
 
+    fn lock_topics(&self) -> std::sync::MutexGuard<'_, TopicResyncs> {
+        self.topics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn track_topic(&self, topic: &str) {
+        self.lock_topics().subscribed.insert(topic.to_string());
+    }
+
+    fn untrack_topic(&self, topic: &str) {
+        let mut topics = self.lock_topics();
+        topics.subscribed.remove(topic);
+        topics.pending.retain(|pending| pending != topic);
+    }
+
+    fn mark_topic_lost(&self, topic: &str) {
+        {
+            let mut topics = self.lock_topics();
+            if !topics.subscribed.contains(topic)
+                || topics.pending.iter().any(|pending| pending == topic)
+            {
+                return;
+            }
+            topics.pending.push_back(topic.to_string());
+        }
+        self.notify.notify_one();
+    }
+
     fn has_pending(&self) -> bool {
         self.direct_request_pending.load(Ordering::Acquire)
             || self.group_join_request_pending.load(Ordering::Acquire)
             || self.grant_data_changed_pending.load(Ordering::Acquire)
             || self.direct_send_pending.load(Ordering::Acquire)
             || self.broadcast_pending.load(Ordering::Acquire)
+            || !self.lock_topics().pending.is_empty()
     }
 
-    fn take_next(&self) -> Option<ResyncStream> {
+    fn take_next(&self) -> Option<WsOutbound> {
+        if let Some(stream) = self.take_next_stream() {
+            return Some(WsOutbound::Resync {
+                stream: stream.as_str().to_string(),
+                topic: None,
+            });
+        }
+        let topic = self.lock_topics().pending.pop_front()?;
+        Some(WsOutbound::Resync {
+            stream: TOPIC_RESYNC_STREAM.to_string(),
+            topic: Some(topic),
+        })
+    }
+
+    fn take_next_stream(&self) -> Option<ResyncStream> {
         if self.direct_request_pending.swap(false, Ordering::AcqRel) {
             Some(ResyncStream::DirectRequest)
         } else if self
@@ -1186,9 +1245,8 @@ fn feed_request_droppable(
     outcome
 }
 
-/// Feeder policy for topic / control / error frames: on a Full outbound queue,
-/// drop the frame and increment `ws_outbound_dropped` (topic data is
-/// re-obtainable via gossip; control frames are best-effort). Never closes the
+/// Feeder policy for control / error frames: on a Full outbound queue, drop the
+/// frame and increment `ws_outbound_dropped` (best-effort). Never closes the
 /// session. Returns `true` while the channel is open (feeder should continue),
 /// `false` once it has closed (feeder should stop).
 fn feed_droppable(tx: &mpsc::Sender<WsOutbound>, msg: WsOutbound, stats: &WsOutboundStats) -> bool {
@@ -1196,6 +1254,27 @@ fn feed_droppable(tx: &mpsc::Sender<WsOutbound>, msg: WsOutbound, stats: &WsOutb
         Ok(()) => true,
         Err(mpsc::error::TrySendError::Full(_)) => {
             stats.ws_outbound_dropped.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
+
+/// [`feed_droppable`] for topic data: a drop also latches the topic's `resync`.
+fn feed_topic_droppable(
+    tx: &mpsc::Sender<WsOutbound>,
+    msg: WsOutbound,
+    stats: &WsOutboundStats,
+    pending_resync: Option<&WsPendingResync>,
+    topic: &str,
+) -> bool {
+    match tx.try_send(msg) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            stats.ws_outbound_dropped.fetch_add(1, Ordering::Relaxed);
+            if let Some(resync) = pending_resync {
+                resync.mark_topic_lost(topic);
+            }
             true
         }
         Err(mpsc::error::TrySendError::Closed(_)) => false,
@@ -1270,11 +1349,9 @@ async fn run_ws_writer<S, E>(
         let msg = if drained_since_resync >= WS_RESYNC_INTERLEAVE_INTERVAL
             && pending_resync.has_pending()
         {
-            if let Some(stream) = pending_resync.take_next() {
+            if let Some(frame) = pending_resync.take_next() {
                 drained_since_resync = 0;
-                WsOutbound::Resync {
-                    stream: stream.as_str().to_string(),
-                }
+                frame
             } else {
                 continue;
             }
@@ -1285,20 +1362,16 @@ async fn run_ws_writer<S, E>(
                     m
                 }
                 Err(mpsc::error::TryRecvError::Empty) => {
-                    if let Some(stream) = pending_resync.take_next() {
+                    if let Some(frame) = pending_resync.take_next() {
                         drained_since_resync = 0;
-                        WsOutbound::Resync {
-                            stream: stream.as_str().to_string(),
-                        }
+                        frame
                     } else {
                         let notified = pending_resync.notified();
                         tokio::pin!(notified);
                         notified.as_mut().enable();
-                        if let Some(stream) = pending_resync.take_next() {
+                        if let Some(frame) = pending_resync.take_next() {
                             drained_since_resync = 0;
-                            WsOutbound::Resync {
-                                stream: stream.as_str().to_string(),
-                            }
+                            frame
                         } else {
                             let next = tokio::select! {
                                 biased;
@@ -1312,11 +1385,9 @@ async fn run_ws_writer<S, E>(
                                         Some(m)
                                     }
                                     None => {
-                                        if let Some(stream) = pending_resync.take_next() {
+                                        if let Some(frame) = pending_resync.take_next() {
                                             drained_since_resync = 0;
-                                            Some(WsOutbound::Resync {
-                                                stream: stream.as_str().to_string(),
-                                            })
+                                            Some(frame)
                                         } else {
                                             break;
                                         }
@@ -1332,11 +1403,9 @@ async fn run_ws_writer<S, E>(
                     }
                 }
                 Err(mpsc::error::TryRecvError::Disconnected) => {
-                    if let Some(stream) = pending_resync.take_next() {
+                    if let Some(frame) = pending_resync.take_next() {
                         drained_since_resync = 0;
-                        WsOutbound::Resync {
-                            stream: stream.as_str().to_string(),
-                        }
+                        frame
                     } else {
                         break;
                     }
@@ -1715,6 +1784,7 @@ async fn feed_missed_a2a_pushes(
         if lagged {
             let resync = WsOutbound::Resync {
                 stream: super::a2a_events::A2A_RESYNC_STREAM.to_string(),
+                topic: None,
             };
             tx.send(resync).await.ok()?;
         }
@@ -1745,6 +1815,10 @@ const WS_PASSTHROUGH_EVENT_PREFIXES: &[&str] = &[
     "presence.",
     "identity.",
     "system.",
+    "harness.",
+    super::harness_supervisor::HARNESS_UNREAD_MANUAL_WAKE_EVENT,
+    "names.",
+    "key_move.",
 ];
 
 fn is_ws_passthrough_broadcast_type(event_type: &str) -> bool {
@@ -1875,6 +1949,43 @@ async fn kv_or_task_event_visible_to_session(state: &AppState, data: &serde_json
     has_identifier != has_lag_null
 }
 
+/// Owner-sync registers whose content a browser session token can read
+/// (`GET /home`, `GET /sync/devices`).
+const SESSION_READABLE_OWNER_REGISTERS: &[&str] = &["devices", "home"];
+
+fn is_session_readable_register(register: &serde_json::Value) -> bool {
+    register
+        .as_str()
+        .is_some_and(|name| SESSION_READABLE_OWNER_REGISTERS.contains(&name))
+}
+
+/// Remove from an `owner.synced` event the register names that a session token
+/// must not learn about. Other events pass through unchanged.
+pub(in crate::server) fn redact_passthrough_for_actor(
+    mut event: super::sse::SseEvent,
+    durable_owner: bool,
+) -> super::sse::SseEvent {
+    if !durable_owner && event.event_type == super::push_bridges::OWNER_SYNCED_EVENT {
+        if let Some(registers) = event
+            .data
+            .get_mut("registers")
+            .and_then(|r| r.as_array_mut())
+        {
+            registers.retain(is_session_readable_register);
+        }
+    }
+    event
+}
+
+/// An unjoined group has no local policy to check, and its card is public
+/// directory data. A group this install holds keeps the Home / OwnerCertified
+/// fence.
+async fn discovered_group_visible_to_session(state: &AppState, group_id: &str) -> bool {
+    let groups = state.named_groups.read().await;
+    super::resolve_group_entry_locked(&groups, group_id)
+        .is_none_or(|(_, info)| !super::group_access::is_home_or_owner_certified(info))
+}
+
 pub(in crate::server) async fn passthrough_broadcast_visible_to_actor(
     state: &AppState,
     event: &super::sse::SseEvent,
@@ -1887,7 +1998,12 @@ pub(in crate::server) async fn passthrough_broadcast_visible_to_actor(
     // session-readable or public namespaces, and apply the Home /
     // OwnerCertified group fence to group-scoped events.
     match event.event_type.as_str() {
-        "status" => true,
+        "status" | super::push_bridges::IDENTITY_REVOKED_EVENT => true,
+        super::push_bridges::OWNER_SYNCED_EVENT => event
+            .data
+            .get("registers")
+            .and_then(|r| r.as_array())
+            .is_some_and(|registers| registers.iter().any(is_session_readable_register)),
         t if t.starts_with("file:")
             || t.starts_with("presence.")
             || t.starts_with("direct_send.")
@@ -1904,6 +2020,9 @@ pub(in crate::server) async fn passthrough_broadcast_visible_to_actor(
             else {
                 return false;
             };
+            if t == super::push_bridges::GROUP_DISCOVERED_EVENT {
+                return discovered_group_visible_to_session(state, gid).await;
+            }
             super::sse::group_join_request_visible_to_actor(state, gid, false).await
         }
         t if t.starts_with("kv:") || t.starts_with("task:") => {
@@ -2090,6 +2209,10 @@ fn spawn_navigation_forwarder(
                             }
                             continue;
                         }
+                        super::push_bridges::IDENTITY_REVOKED_RESYNC_EVENT => WsOutbound::Resync {
+                            stream: super::push_bridges::IDENTITY_REVOKED_EVENT.to_string(),
+                            topic: None,
+                        },
                         "gui.show" => {
                             // `POST /gui/show` does not use this broadcast. It
                             // confirms a slot on the session queue first. A full
@@ -2164,7 +2287,10 @@ fn spawn_navigation_forwarder(
                             {
                                 continue;
                             }
-                            WsOutbound::Broadcast(event)
+                            WsOutbound::Broadcast(redact_passthrough_for_actor(
+                                event,
+                                durable_owner,
+                            ))
                         }
                         _ => continue,
                     };
@@ -2207,7 +2333,10 @@ fn spawn_navigation_forwarder(
                                 ResyncStream::GroupJoinRequest,
                             ) != FeedOutcome::Closed
                         }
-                        WsOutbound::Broadcast(ev) if ev.event_type == "file:request" => {
+                        WsOutbound::Broadcast(ev)
+                            if ev.event_type == "file:request"
+                                || ev.event_type == super::sse::GROUP_SECURE_MESSAGE_EVENT =>
+                        {
                             feed_request_droppable(
                                 &call_tx,
                                 out,
@@ -2717,6 +2846,17 @@ async fn handle_ws_connection(
                         let Some(msg) = maybe_msg else {
                             break;
                         };
+                        let evicted = direct_rx.take_evicted();
+                        if evicted > 0 {
+                            tracing::warn!(evicted, session_id = %sid, "[6/6 x0xd] direct WS session lost queued direct messages");
+                            let resync = WsOutbound::Resync {
+                                stream: super::sse::DIRECT_MESSAGE_RESYNC_STREAM.to_string(),
+                                topic: None,
+                            };
+                            if !feed_critical(&tx, resync, &dm_stats, &dm_slow_close, &dm_counted) {
+                                break;
+                            }
+                        }
                         if msg
                             .trust_decision
                             .is_some_and(|d| d != crate::trust::TrustDecision::Accept)
@@ -3103,7 +3243,7 @@ async fn handle_ws_command_with_dedupe(
     stats: &WsOutboundStats,
     durable_owner: bool,
     seen_join_requests: Option<&SeenJoinRequests>,
-    pending_resync: Option<&WsPendingResync>,
+    pending_resync: Option<&Arc<WsPendingResync>>,
 ) {
     let cmd: WsInbound = match serde_json::from_str(text) {
         Ok(c) => c,
@@ -3200,6 +3340,10 @@ async fn handle_ws_command_with_dedupe(
                     break;
                 };
 
+                if let Some(resync) = pending_resync {
+                    resync.track_topic(topic);
+                }
+
                 // ADR-0023 backfill-then-live: the live tap (broadcast_rx,
                 // obtained ABOVE) is established before the store query runs
                 // — the seam rule. Stored frames are fed first, then the
@@ -3269,7 +3413,13 @@ async fn handle_ws_command_with_dedupe(
                                                 .await
                                         },
                                     };
-                                    if !feed_droppable(tx, out, stats) {
+                                    if !feed_topic_droppable(
+                                        tx,
+                                        out,
+                                        stats,
+                                        pending_resync.map(Arc::as_ref),
+                                        topic,
+                                    ) {
                                         break;
                                     }
                                 }
@@ -3360,6 +3510,8 @@ async fn handle_ws_command_with_dedupe(
                 let tx_clone = tx.clone();
                 let fwd_stats = Arc::clone(&state.ws_outbound_stats);
                 let fwd_state = Arc::clone(state);
+                let fwd_resync = pending_resync.cloned();
+                let fwd_topic = topic.clone();
                 let Some(handle) = spawn_ws_task(state, async move {
                     let mut rx = broadcast_rx;
                     // Dedupe frames already delivered by backfill: drop live
@@ -3412,14 +3564,23 @@ async fn handle_ws_command_with_dedupe(
                                         }
                                     }
                                 }
-                                // Topic frames are droppable on a full queue
-                                // (re-obtainable via gossip); never close.
-                                if !feed_droppable(&tx_clone, msg, &fwd_stats) {
+                                // Topic frames are droppable on a full queue;
+                                // never close.
+                                if !feed_topic_droppable(
+                                    &tx_clone,
+                                    msg,
+                                    &fwd_stats,
+                                    fwd_resync.as_deref(),
+                                    &fwd_topic,
+                                ) {
                                     break;
                                 }
                             }
                             Err(broadcast::error::RecvError::Lagged(n)) => {
                                 tracing::warn!("WS session lagged, skipped {n} messages");
+                                if let Some(resync) = &fwd_resync {
+                                    resync.mark_topic_lost(&fwd_topic);
+                                }
                             }
                             Err(broadcast::error::RecvError::Closed) => break,
                         }
@@ -3428,6 +3589,9 @@ async fn handle_ws_command_with_dedupe(
                     // The shared subscription was recorded above. Drop this
                     // session's seat so a forwarder that shutdown will not
                     // track is not left running for it.
+                    if let Some(resync) = pending_resync {
+                        resync.untrack_topic(topic);
+                    }
                     cleanup_ws_topic_if_empty(state, topic, session_id).await;
                     break;
                 };
@@ -3479,6 +3643,9 @@ async fn handle_ws_command_with_dedupe(
                 handle.abort();
             }
             for topic in &topics_to_cleanup {
+                if let Some(resync) = pending_resync {
+                    resync.untrack_topic(topic);
+                }
                 cleanup_ws_topic_if_empty(state, topic, session_id).await;
             }
             feed_droppable(tx, WsOutbound::Unsubscribed { topics }, stats);
@@ -9113,6 +9280,274 @@ mod tests {
         Ok(())
     }
 
+    fn topic_test_frame(topic: &str, payload: &str) -> WsOutbound {
+        WsOutbound::Message {
+            topic: topic.to_string(),
+            payload: BASE64.encode(payload),
+            origin: None,
+            transport_msg_id: None,
+            quarantine: None,
+        }
+    }
+
+    async fn topic_test_channel(state: &AppState, topic: &str) -> broadcast::Sender<WsOutbound> {
+        state.ws_topics.read().await[topic].channel.clone()
+    }
+
+    #[tokio::test]
+    async fn ws_raw_topic_lag_emits_one_topic_resync_and_keeps_session() -> anyhow::Result<()> {
+        use futures_util::SinkExt as _;
+
+        let (state, _dir) = isolated_ws_test_state().await;
+        let (addr, shutdown) = spawn_test_ws_server(Arc::clone(&state), false).await;
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await?;
+        assert_eq!(next_ws_json(&mut ws).await["type"], "connected");
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::json!({ "type": "subscribe", "topics": ["lag-topic"] }).to_string(),
+        ))
+        .await?;
+        assert_eq!(next_ws_json(&mut ws).await["type"], "subscribed");
+
+        // No await inside the loop: on this single-threaded runtime the
+        // forwarder cannot run until its 256-frame receiver has overflowed.
+        let channel = topic_test_channel(&state, "lag-topic").await;
+        for i in 0..300 {
+            channel
+                .send(topic_test_frame("lag-topic", &format!("m{i}")))
+                .expect("forwarder is subscribed");
+        }
+
+        let mut resyncs = Vec::new();
+        let mut delivered = 0;
+        while resyncs.is_empty() || delivered < 256 {
+            let frame = next_ws_json(&mut ws).await;
+            match frame["type"].as_str() {
+                Some("resync") => resyncs.push(frame),
+                Some("message") => delivered += 1,
+                _ => {}
+            }
+        }
+
+        channel
+            .send(topic_test_frame("lag-topic", "after"))
+            .expect("forwarder survives the lag");
+        loop {
+            let frame = next_ws_json(&mut ws).await;
+            match frame["type"].as_str() {
+                Some("resync") => resyncs.push(frame),
+                Some("message") => {
+                    assert_eq!(frame["payload"], BASE64.encode("after"));
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            resyncs,
+            [serde_json::json!({ "type": "resync", "stream": "topic", "topic": "lag-topic" })]
+        );
+        assert_eq!(
+            state
+                .ws_outbound_stats
+                .ws_outbound_dropped
+                .load(Ordering::Relaxed),
+            0
+        );
+        let _ = shutdown.send(());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ws_raw_topic_full_queue_drops_emit_one_resync_per_topic() -> anyhow::Result<()> {
+        let (state, _dir) = isolated_ws_test_state().await;
+        register_test_session(&state, "topic-drop").await;
+        let stats = Arc::clone(&state.ws_outbound_stats);
+        let pending_resync = Arc::new(WsPendingResync::default());
+        let slow_close = tokio_util::sync::CancellationToken::new();
+        let (tx, mut rx) = mpsc::channel::<WsOutbound>(2);
+
+        let subscribe =
+            serde_json::json!({ "type": "subscribe", "topics": ["drop-a", "drop-b"] }).to_string();
+        handle_ws_command_with_dedupe(
+            &state,
+            "topic-drop",
+            &subscribe,
+            &tx,
+            &stats,
+            false,
+            None,
+            Some(&pending_resync),
+        )
+        .await;
+
+        // Nothing drains `rx` yet: the ack holds one of the two slots, so 19
+        // of these 20 frames are dropped.
+        for topic in ["drop-a", "drop-b"] {
+            let channel = topic_test_channel(&state, topic).await;
+            for i in 0..10 {
+                channel
+                    .send(topic_test_frame(topic, &format!("m{i}")))
+                    .expect("forwarder is subscribed");
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while stats.ws_outbound_dropped.load(Ordering::Relaxed) < 19 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert!(!slow_close.is_cancelled());
+        assert_eq!(stats.ws_slow_consumer_closes.load(Ordering::Relaxed), 0);
+
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut sink = GatedTestSink {
+            gate: Arc::new(std::sync::Mutex::new(GateState {
+                blocked: false,
+                waker: None,
+            })),
+            sent: Arc::clone(&sent),
+        };
+        let unsubscribe =
+            serde_json::json!({ "type": "unsubscribe", "topics": ["drop-a", "drop-b"] })
+                .to_string();
+        let writer_resync = Arc::clone(&pending_resync);
+        let writer = tokio::spawn(async move {
+            run_ws_writer(
+                &mut rx,
+                &mut sink,
+                &slow_close,
+                WS_SLOW_CLOSE_FLUSH_BUDGET,
+                &writer_resync,
+            )
+            .await;
+        });
+        let resyncs = || {
+            let mut topics: Vec<String> = sent
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|msg| match msg {
+                    axum::extract::ws::Message::Text(text) => {
+                        serde_json::from_str::<serde_json::Value>(text).ok()
+                    }
+                    _ => None,
+                })
+                .filter(|frame| frame["type"] == "resync" && frame["stream"] == "topic")
+                .map(|frame| frame["topic"].as_str().unwrap_or_default().to_string())
+                .collect();
+            topics.sort();
+            topics
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while resyncs().len() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+
+        // Ending the subscriptions drops the forwarders' senders, so the
+        // writer exits and `sent` is final.
+        handle_ws_command_with_dedupe(
+            &state,
+            "topic-drop",
+            &unsubscribe,
+            &tx,
+            &stats,
+            false,
+            None,
+            Some(&pending_resync),
+        )
+        .await;
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(10), writer).await??;
+        assert_eq!(resyncs(), ["drop-a", "drop-b"]);
+        assert_eq!(stats.ws_outbound_dropped.load(Ordering::Relaxed), 19);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ws_topic_resync_ignores_control_drops_and_clears_on_unsubscribe() -> anyhow::Result<()>
+    {
+        let (state, _dir) = isolated_ws_test_state().await;
+        register_test_session(&state, "topic-latch").await;
+        state
+            .agent
+            .history()
+            .expect("history enabled")
+            .store()
+            .insert(&crate::history::HistoryRecord {
+                msg_id: crate::history::HistoryRecord::compute_msg_id(None, b"row"),
+                scope: crate::history::Scope::Topic("latch-topic".into()),
+                author_agent: Some("ab".repeat(32)),
+                author_machine: None,
+                author_pubkey: None,
+                sent_at_ms: 1_500,
+                seen_at_ms: 1_500,
+                direction: crate::history::Direction::Inbound,
+                content_type: "text/plain".into(),
+                payload: b"row".to_vec(),
+                signed_artifact: None,
+                signature: None,
+                sig_context: None,
+                provenance: crate::history::Provenance::LocalAppDecrypt,
+                replace_key: None,
+                thread_root: None,
+                thread_parent: None,
+                ingress_sender_agent: None,
+                logical_request_id: None,
+            })?;
+        let stats = Arc::clone(&state.ws_outbound_stats);
+        let pending_resync = Arc::new(WsPendingResync::default());
+        let (tx, _rx) = mpsc::channel::<WsOutbound>(1);
+        tx.try_send(WsOutbound::Pong)?;
+
+        let run = |command: serde_json::Value| {
+            let (state, stats, tx, pending) = (&state, &stats, &tx, &pending_resync);
+            async move {
+                handle_ws_command_with_dedupe(
+                    state,
+                    "topic-latch",
+                    &command.to_string(),
+                    tx,
+                    stats,
+                    false,
+                    None,
+                    Some(pending),
+                )
+                .await;
+            }
+        };
+
+        run(serde_json::json!({ "type": "subscribe", "topics": ["latch-topic"] })).await;
+        assert_eq!(stats.ws_outbound_dropped.load(Ordering::Relaxed), 1);
+        assert!(
+            !pending_resync.has_pending(),
+            "a lost ack is not topic loss"
+        );
+        run(serde_json::json!({ "type": "unsubscribe", "topics": ["latch-topic"] })).await;
+
+        run(serde_json::json!({
+            "type": "subscribe",
+            "topics": ["latch-topic"],
+            "backfill": { "limit": 10 },
+        }))
+        .await;
+        assert!(
+            pending_resync.has_pending(),
+            "a lost backfill row is topic loss"
+        );
+
+        run(serde_json::json!({ "type": "unsubscribe", "topics": ["latch-topic"] })).await;
+        assert!(!pending_resync.has_pending());
+        pending_resync.mark_topic_lost("latch-topic");
+        assert!(
+            !pending_resync.has_pending(),
+            "an unsubscribed topic cannot latch"
+        );
+        assert!(state.ws_topics.read().await.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn ws_direct_backfill_drop_does_not_swallow_live_request_and_marks_resync() -> anyhow::Result<()>
     {
@@ -9621,6 +10056,38 @@ mod tests {
     }
 
     #[test]
+    fn owner_synced_names_only_session_readable_registers_to_a_session() {
+        let event = || super::super::sse::SseEvent {
+            event_type: "owner.synced".to_string(),
+            data: serde_json::json!({ "registers": ["devices", "home", "names", "policies"] }),
+        };
+        assert_eq!(
+            redact_passthrough_for_actor(event(), false).data["registers"],
+            serde_json::json!(["devices", "home"])
+        );
+        assert_eq!(
+            redact_passthrough_for_actor(event(), true).data,
+            event().data
+        );
+    }
+
+    #[test]
+    fn harness_names_and_key_move_events_are_forwarded_on_ws() {
+        for event_type in [
+            "harness.any",
+            "harness_unread_manual_wake",
+            "names.suggestion_received",
+            "names.changed",
+            "key_move.activated",
+            "grant.received",
+            "group.secure_message",
+            "file:progress",
+        ] {
+            assert!(is_ws_passthrough_broadcast_type(event_type), "{event_type}");
+        }
+    }
+
+    #[test]
     fn ws_passthrough_predicate_excludes_dedicated_outbound_types() {
         assert!(!is_ws_passthrough_broadcast_type(
             super::super::sse::GROUP_JOIN_REQUEST_EVENT
@@ -9719,13 +10186,28 @@ mod tests {
                         ),
                         (
                             "owner.synced",
-                            serde_json::json!({ "registers": ["devices", "names"] }),
+                            serde_json::json!({ "registers": ["names", "policies"] }),
+                        ),
+                        ("owner.synced", serde_json::json!({})),
+                        (
+                            "grant.issued",
+                            serde_json::json!({ "grant_id": "ab".repeat(32) }),
+                        ),
+                        ("names.changed", serde_json::json!({ "kinds": ["pins"] })),
+                        (
+                            "names.suggestion_received",
+                            serde_json::json!({ "label": "bob" }),
                         ),
                         (
-                            "identity.revoked",
+                            "key_move.activated",
+                            serde_json::json!({ "agent_id": "66".repeat(32) }),
+                        ),
+                        ("harness.other", serde_json::json!({})),
+                        (
+                            "group.secure_message",
                             serde_json::json!({
-                                "subject_kind": "agent",
-                                "subject": "99".repeat(32),
+                                "group_id": "ff".repeat(32),
+                                "msg_id": "11".repeat(32),
                             }),
                         ),
                         (
@@ -9847,6 +10329,28 @@ mod tests {
                     }
 
                     let visible: Vec<(&str, serde_json::Value)> = vec![
+                        (
+                            "identity.revoked",
+                            serde_json::json!({
+                                "kind": "agent",
+                                "agent_id": "99".repeat(32),
+                            }),
+                        ),
+                        (
+                            "owner.synced",
+                            serde_json::json!({ "registers": ["devices", "home"] }),
+                        ),
+                        (
+                            "group.discovered",
+                            serde_json::json!({ "group_id": "ee".repeat(32) }),
+                        ),
+                        (
+                            "group.secure_message",
+                            serde_json::json!({
+                                "group_id": pub_gid,
+                                "msg_id": "12".repeat(32),
+                            }),
+                        ),
                         (
                             "kv:changed",
                             serde_json::json!({ "store_id": null, "lagged": true }),
@@ -10059,13 +10563,6 @@ mod tests {
                             serde_json::json!({ "registers": ["names"] }),
                         ),
                         (
-                            "identity.revoked",
-                            serde_json::json!({
-                                "subject_kind": "agent",
-                                "subject": "aa".repeat(32),
-                            }),
-                        ),
-                        (
                             "kv:changed",
                             serde_json::json!({
                                 "store_id": format!("x0x/group/{home_gid}/kv/s1"),
@@ -10092,6 +10589,10 @@ mod tests {
                     }
 
                     let visible: Vec<(&str, serde_json::Value)> = vec![
+                        (
+                            "identity.revoked",
+                            serde_json::json!({ "kind": "agent", "agent_id": "aa".repeat(32) }),
+                        ),
                         (
                             "direct.request.accepted",
                             serde_json::json!({ "id": dm_id }),
@@ -10442,13 +10943,11 @@ mod tests {
                 serde_json::json!({ "family_id": 1 }),
             ),
             frame(
-                "identity.revoked",
-                serde_json::json!({ "subject_kind": "agent" }),
-            ),
-            frame(
                 "owner.synced",
-                serde_json::json!({ "registers": ["devices"] }),
+                serde_json::json!({ "registers": ["names"] }),
             ),
+            frame("names.changed", serde_json::json!({ "kinds": ["pins"] })),
+            frame("key_move.activated", serde_json::json!({})),
             frame("grant.received", serde_json::json!({ "grant_id": "g1" })),
             frame(
                 "system.revocation_status",
@@ -10471,9 +10970,18 @@ mod tests {
             ),
         ];
         let visible = [
+            frame("identity.revoked", serde_json::json!({ "kind": "agent" })),
+            frame(
+                "owner.synced",
+                serde_json::json!({ "registers": ["devices"] }),
+            ),
             frame(
                 "group.discovered",
                 serde_json::json!({ "group_id": pub_gid }),
+            ),
+            frame(
+                "group.discovered",
+                serde_json::json!({ "group_id": "ee".repeat(32) }),
             ),
             frame(
                 "kv:changed",

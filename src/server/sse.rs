@@ -27,8 +27,15 @@ pub(in crate::server) const GROUP_EPOCH_CHANGED_EVENT: &str = "group.epoch_chang
 pub(in crate::server) const GROUP_JOIN_REQUEST_OUTCOME_EVENT: &str = "group.join_request_outcome";
 pub(in crate::server) const GROUP_MEMBER_CHANGED_EVENT: &str = "group.member_changed";
 pub(in crate::server) const GROUP_UPDATED_EVENT: &str = "group.updated";
+pub(in crate::server) const GROUP_SECURE_MESSAGE_EVENT: &str = "group.secure_message";
 pub(in crate::server) const GROUP_LIFECYCLE_STREAM: &str = "group.lifecycle";
 pub(in crate::server) const RESYNC_EVENT: &str = "resync";
+/// `resync` stream for a lost event of any broadcast type.
+pub(in crate::server) const BROADCAST_RESYNC_STREAM: &str = "broadcast";
+/// `resync` stream for direct messages evicted from a slow client's queue.
+pub(in crate::server) const DIRECT_MESSAGE_RESYNC_STREAM: &str = "direct_message";
+/// `resync` stream of `GET /peers/events`.
+const PEER_LIFECYCLE_STREAM: &str = "peer-lifecycle";
 
 fn direct_request_sse_data(summary: &crate::dm_requests::DmRequestSummary) -> String {
     let mut val = serde_json::to_value(summary).unwrap_or_default();
@@ -59,6 +66,22 @@ pub(super) struct SseEvent {
     pub(super) event_type: String,
     /// Event payload (JSON value).
     pub(super) data: serde_json::Value,
+}
+
+pub(in crate::server) fn emit_broadcast(
+    state: &AppState,
+    event_type: &str,
+    data: serde_json::Value,
+) {
+    let _ = state.broadcast_tx.send(SseEvent {
+        event_type: event_type.to_string(),
+        data,
+    });
+}
+
+fn broadcast_sse_event(event: SseEvent) -> Event {
+    let data = serde_json::to_string(&event).unwrap_or_default();
+    Event::default().event(event.event_type).data(data)
 }
 
 /// Query parameters for `GET /events`.
@@ -398,8 +421,7 @@ pub(super) async fn events_sse(
         }
         grant_data_gate.finish_replay();
         for event in retained_a2a_pushes {
-            let data = serde_json::to_string(&event).unwrap_or_default();
-            yield Ok(Event::default().event(event.event_type).data(data));
+            yield Ok(broadcast_sse_event(event));
         }
         if emit_marker {
             let live_event = SseEvent {
@@ -467,6 +489,13 @@ pub(super) async fn events_sse(
                                     ));
                                 }
                                 continue;
+                            } else if event.event_type
+                                == super::push_bridges::IDENTITY_REVOKED_RESYNC_EVENT
+                            {
+                                yield Ok(resync_sse_event(
+                                    super::push_bridges::IDENTITY_REVOKED_EVENT,
+                                ));
+                                continue;
                             }
                             if !events_broadcast_visible_to_actor(&state, &event, durable_owner)
                                 .await
@@ -475,7 +504,7 @@ pub(super) async fn events_sse(
                             }
                             let Some(event) = filter_group_lifecycle_event_for_actor(
                                 &state,
-                                event,
+                                super::ws::redact_passthrough_for_actor(event, durable_owner),
                                 durable_owner,
                             )
                             .await
@@ -486,8 +515,7 @@ pub(super) async fn events_sse(
                                 event_type = %event.event_type,
                                 "[6/6 x0xd] SSE delivering event to client"
                             );
-                            let data = serde_json::to_string(&event).unwrap_or_default();
-                            yield Ok(Event::default().event(event.event_type).data(data));
+                            yield Ok(broadcast_sse_event(event));
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                             tracing::warn!(skipped, "[6/6 x0xd] SSE client lagged behind broadcast stream");
@@ -500,6 +528,7 @@ pub(super) async fn events_sse(
                             }
                             yield Ok(resync_sse_event("direct_send"));
                             yield Ok(resync_sse_event(GROUP_LIFECYCLE_STREAM));
+                            yield Ok(resync_sse_event(BROADCAST_RESYNC_STREAM));
                             let (_, status) =
                                 super::push_bridges::current_revocation_status(&state).await;
                             if durable_owner && status != last_revocation_status {
@@ -513,8 +542,7 @@ pub(super) async fn events_sse(
                             if durable_owner {
                                 yield Ok(resync_sse_event(super::a2a_events::A2A_RESYNC_STREAM));
                                 for event in a2a_pushes.catch_up(&state, None).await {
-                                    let data = serde_json::to_string(&event).unwrap_or_default();
-                                    yield Ok(Event::default().event(event.event_type).data(data));
+                                    yield Ok(broadcast_sse_event(event));
                                 }
                             }
                         }
@@ -843,6 +871,12 @@ pub(super) async fn direct_events_sse(
     let durable_owner = actor.is_some_and(|axum::extract::Extension(a)| a.is_durable_owner());
     let include_protocol = params.include_protocol && durable_owner;
     let gate_state = Arc::clone(&state);
+    let mut a2a_pushes = super::a2a_events::A2aPushCursor::default();
+    let retained_a2a_pushes = if include_protocol {
+        a2a_pushes.catch_up(&state, params.backfill).await
+    } else {
+        Vec::new()
+    };
 
     let stream = async_stream::stream! {
         // Hashes of rows actually emitted. A refused or filtered row is
@@ -887,6 +921,9 @@ pub(super) async fn direct_events_sse(
             let data = direct_request_sse_data(&summary);
             yield Ok(Event::default().event(DIRECT_REQUEST_EVENT).data(data));
         }
+        for event in retained_a2a_pushes {
+            yield Ok(broadcast_sse_event(event));
+        }
         if emit_marker {
             yield Ok(Event::default().event("live").data("{}"));
         }
@@ -900,6 +937,11 @@ pub(super) async fn direct_events_sse(
                     let Some(msg) = maybe_msg else {
                         break;
                     };
+                    let evicted = rx.take_evicted();
+                    if evicted > 0 {
+                        tracing::warn!(evicted, "[6/6 x0xd] direct SSE client lost queued direct messages");
+                        yield Ok(resync_sse_event(DIRECT_MESSAGE_RESYNC_STREAM));
+                    }
                     if msg
                         .trust_decision
                         .is_some_and(|d| d != crate::trust::TrustDecision::Accept)
@@ -948,16 +990,32 @@ pub(super) async fn direct_events_sse(
                 result = bcast_rx.recv(), if bcast_open => {
                     match result {
                         Ok(event) => {
-                            if !is_direct_broadcast_event(&event.event_type) {
+                            if super::a2a_events::is_a2a_event(&event) {
+                                if !super::a2a_events::live_a2a_event_allowed(
+                                    &gate_state,
+                                    &event,
+                                    include_protocol,
+                                )
+                                .await
+                                    || !a2a_pushes.admit_live(&event)
+                                {
+                                    continue;
+                                }
+                            } else if !is_direct_broadcast_event(&event.event_type) {
                                 continue;
                             }
-                            let data = serde_json::to_string(&event).unwrap_or_default();
-                            yield Ok(Event::default().event(event.event_type).data(data));
+                            yield Ok(broadcast_sse_event(event));
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                             tracing::warn!(skipped, "[6/6 x0xd] direct SSE client lagged behind broadcast stream");
                             yield Ok(resync_sse_event(DIRECT_REQUEST_EVENT));
                             yield Ok(resync_sse_event("direct_send"));
+                            if include_protocol {
+                                yield Ok(resync_sse_event(super::a2a_events::A2A_RESYNC_STREAM));
+                                for event in a2a_pushes.catch_up(&gate_state, None).await {
+                                    yield Ok(broadcast_sse_event(event));
+                                }
+                            }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                             bcast_open = false;
@@ -988,12 +1046,18 @@ pub(super) async fn peer_events_handler(
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "network not initialized")
             .into_response();
     };
-    let Some(mut rx) = network.subscribe_all_peer_events().await else {
+    let Some(rx) = network.subscribe_all_peer_events().await else {
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "network node not running")
             .into_response();
     };
-    let mut shutdown_rx = state.shutdown_notify.subscribe();
-    let stream = async_stream::stream! {
+    Sse::new(peer_event_stream(rx, state.shutdown_notify.subscribe())).into_response()
+}
+
+fn peer_event_stream(
+    mut rx: tokio::sync::broadcast::Receiver<(ant_quic::PeerId, ant_quic::PeerLifecycleEvent)>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> impl tokio_stream::Stream<Item = Result<Event, std::convert::Infallible>> {
+    async_stream::stream! {
         loop {
             tokio::select! {
                 _ = shutdown_rx.changed() => break,
@@ -1010,16 +1074,18 @@ pub(super) async fn peer_events_handler(
                             });
                             let data = serde_json::to_string(&payload).unwrap_or_default();
                             yield Ok::<_, std::convert::Infallible>(
-                                Event::default().event("peer-lifecycle").data(data));
+                                Event::default().event(PEER_LIFECYCLE_STREAM).data(data));
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(skipped, "[6/6 x0xd] peer events SSE client lagged");
+                            yield Ok(resync_sse_event(PEER_LIFECYCLE_STREAM));
+                        }
                     }
                 }
             }
         }
-    };
-    Sse::new(stream).into_response()
+    }
 }
 
 #[cfg(test)]
@@ -2077,6 +2143,131 @@ pub(super) mod tests {
         });
     }
 
+    #[tokio::test]
+    async fn peer_events_lag_emits_resync() {
+        let (tx, rx) = tokio::sync::broadcast::channel(2);
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        for generation in 0..5 {
+            let _ = tx.send((
+                ant_quic::PeerId([7; 32]),
+                ant_quic::PeerLifecycleEvent::Established { generation },
+            ));
+        }
+        let response = axum::response::IntoResponse::into_response(Sse::new(peer_event_stream(
+            rx,
+            shutdown_rx,
+        )));
+        let mut stream = response.into_body().into_data_stream();
+        let text = read_sse_until(&mut stream, "Established").await;
+        let resync = text
+            .find("\"stream\":\"peer-lifecycle\"")
+            .expect("resync frame");
+        assert!(resync < text.find("Established").expect("event"), "{text}");
+    }
+
+    #[test]
+    fn lost_identity_revocations_reach_events_as_a_resync() {
+        run_with_large_stack(async {
+            let (state, _dir) = isolated_test_state().await;
+            let mut events = open_events(&state, EventsParams::default()).await;
+            let _ = state.broadcast_tx.send(SseEvent {
+                event_type: crate::server::push_bridges::IDENTITY_REVOKED_RESYNC_EVENT.to_string(),
+                data: serde_json::json!({}),
+            });
+            let text = read_sse_until(&mut events, "identity.revoked").await;
+            assert!(text.contains("event: resync"), "{text}");
+            assert!(!text.contains("identity.revoked.resync"), "{text}");
+        });
+    }
+
+    async fn open_direct_events(
+        state: &Arc<AppState>,
+        durable: bool,
+        include_protocol: bool,
+    ) -> axum::body::BodyDataStream {
+        axum::response::IntoResponse::into_response(
+            direct_events_sse(
+                State(Arc::clone(state)),
+                Some(axum::extract::Extension(
+                    crate::server::rider_auth::ActorContext::Owner { durable },
+                )),
+                axum::extract::Query(DirectEventsParams {
+                    backfill: None,
+                    include_protocol,
+                }),
+            )
+            .await,
+        )
+        .into_body()
+        .into_data_stream()
+    }
+
+    #[test]
+    fn direct_events_resyncs_when_its_dm_queue_evicts() {
+        run_with_large_stack(async {
+            let (state, _dir) = isolated_test_state().await;
+            let mut stream = open_direct_events(&state, true, false).await;
+            for i in 0..8_200u32 {
+                state
+                    .agent
+                    .direct_messaging()
+                    .handle_incoming(
+                        MachineId([0xb2; 32]),
+                        AgentId([0x8a; 32]),
+                        format!("dm {i}").into_bytes(),
+                        true,
+                        Some(crate::trust::TrustDecision::Accept),
+                        None,
+                    )
+                    .await;
+            }
+            let text = read_sse_until(&mut stream, "event: direct_message").await;
+            let resync = text
+                .find("\"stream\":\"direct_message\"")
+                .expect("resync frame");
+            assert!(
+                resync < text.find("event: direct_message").expect("message"),
+                "{text}"
+            );
+        });
+    }
+
+    #[test]
+    fn direct_events_carries_a2a_only_to_an_opted_in_durable_owner() {
+        run_with_large_stack(async {
+            let (state, _dir) = isolated_test_state().await;
+            let peer = crate::identity::AgentKeypair::generate().expect("peer");
+            let push = |task: &str| {
+                crate::server::a2a_events::tests::push_from(
+                    &state.broadcast_tx,
+                    &state.a2a_tracker,
+                    &peer,
+                    task,
+                    0,
+                );
+            };
+            push("retained-task");
+            let mut opted_in = open_direct_events(&state, true, true).await;
+            let text = read_sse_until(&mut opted_in, "retained-task").await;
+            assert!(text.contains("event: a2a.push"), "{text}");
+
+            let mut plain = open_direct_events(&state, true, false).await;
+            let mut session = open_direct_events(&state, false, true).await;
+            push("live-task");
+            let _ = state.broadcast_tx.send(SseEvent {
+                event_type: super::super::routes::direct_outbox::DIRECT_SEND_EXPIRED_EVENT
+                    .to_string(),
+                data: serde_json::json!({ "marker": "end" }),
+            });
+            let text = read_sse_until(&mut opted_in, "\"marker\"").await;
+            assert_eq!(text.matches("event: a2a.push").count(), 1, "{text}");
+            for stream in [&mut plain, &mut session] {
+                let text = read_sse_until(stream, "\"marker\"").await;
+                assert!(!text.contains("a2a.push"), "{text}");
+            }
+        });
+    }
+
     #[test]
     fn direct_events_carries_direct_send_expired() {
         run_with_large_stack(async {
@@ -2140,7 +2331,13 @@ pub(super) mod tests {
             }
 
             let events_text = read_sse_until(&mut events_stream, "\"stream\":\"a2a\"").await;
-            for stream in ["direct.request", "group.join_request", "direct_send", "a2a"] {
+            for stream in [
+                "direct.request",
+                "group.join_request",
+                "direct_send",
+                "broadcast",
+                "a2a",
+            ] {
                 assert!(
                     events_text.contains(&format!("\"stream\":\"{stream}\"")),
                     "/events must resync {stream}: {events_text}"

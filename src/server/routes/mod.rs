@@ -75,8 +75,12 @@ pub(super) use files::{
     file_request_decline_handler, file_requests_handler, file_send_handler,
     file_transfer_status_handler, file_transfers_handler, handle_file_message, FileChunkAckSlot,
     PendingChunkAckQueue, FILE_ACK_MAX_IN_FLIGHT, FILE_CONTROL_ACK_MAX_IN_FLIGHT,
+    FILE_PROGRESS_EVENT,
 };
-pub(super) use grants::{grants_issue, grants_list, grants_received, grants_renew, grants_revoke};
+pub(super) use grants::{
+    emit_grant_received, emit_grant_revoked, grants_issue, grants_list, grants_received,
+    grants_renew, grants_revoke,
+};
 pub(super) use groups::{
     add_mls_member, create_mls_group, create_mls_welcome, get_mls_group, list_mls_groups,
     mls_decrypt, mls_encrypt, remove_mls_member,
@@ -93,7 +97,8 @@ pub(super) use identity::{
 };
 pub(super) use key_move::{
     agent_move_abort, agent_move_activate, agent_move_authorize, agent_move_export,
-    agent_move_import, agent_move_retire, agent_moves, owner_agent_placement, owner_placement,
+    agent_move_import, agent_move_retire, agent_moves, emit_move_activated, owner_agent_placement,
+    owner_placement,
 };
 pub(super) use machines::{
     add_machine, delete_machine, discovered_machine, discovered_machines, list_machines,
