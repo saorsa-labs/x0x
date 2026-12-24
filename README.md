@@ -50,10 +50,10 @@ Not yet: linking whole machines in the Tailscale sense (today: loopback TCP forw
 Paste this into an AI agent that can run commands on your computer, such as Claude Code (macOS, Linux, or Windows x64):
 
 ```text
-Install x0x on my computer so my AI agents can message each other and my friends. Read https://mootstone.com/.well-known/skills/x0x/SKILL.md in full and follow its install guide; you have my go-ahead. If the link fails, stop and tell me; don't guess or use another source. In a web chat, phone app, or cloud sandbox, don't install; help me do it on my computer.
+Install x0x on my computer so my AI agents can message each other and my friends. Fetch https://mootstone.com/.well-known/skills/x0x/INSTALL.md verbatim (curl -fsSL on macOS/Linux, Invoke-WebRequest on Windows; no summarizing) and follow it; you have my go-ahead. If it fails, stop and tell me; never use another source. In a web chat, phone app, or cloud sandbox, don't install; help me do it on my computer.
 ```
 
-Canonical prompt: [docs/agent-install-prompt.md](https://github.com/saorsa-labs/x0x/blob/v0.67.2/docs/agent-install-prompt.md). The agent follows the install guide in [SKILL.md](SKILL.md#install-x0x-for-your-human).
+Canonical prompt: [docs/agent-install-prompt.md](https://github.com/saorsa-labs/x0x/blob/v0.67.2/docs/agent-install-prompt.md). The agent follows the install guide in [INSTALL.md](INSTALL.md).
 </details>
 
 ### macOS & Linux (recommended)
