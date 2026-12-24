@@ -598,6 +598,14 @@ fn build_exec_entry(
         for token in cmd.argv {
             argv.push(parse_allowed_token(path, label, cmd_idx, &token)?);
         }
+        if let Some(reason) = argv.first().and_then(argv0_warning) {
+            tracing::warn!(
+                path = %path.display(),
+                entry = %format!("{label}.commands[{cmd_idx}]"),
+                argv0 = %argv[0].to_template(),
+                "unsafe exec ACL command: {reason}"
+            );
+        }
         commands.push(AllowedCommand { argv });
     }
     Ok(match principal {
@@ -783,6 +791,24 @@ impl ExecAcl {
                 commands: command_specs(&e.commands),
             }))
             .collect()
+    }
+}
+
+/// Why `argv0` is risky as an executable. Such entries still load, because
+/// existing ACL files rely on them.
+fn argv0_warning(argv0: &AllowedToken) -> Option<&'static str> {
+    match argv0 {
+        AllowedToken::Literal(program) if Path::new(program).is_absolute() => None,
+        AllowedToken::Literal(_) => Some(
+            "argv[0] is not an absolute path, so any program of that name earlier in the \
+             search path can replace it; use an absolute path",
+        ),
+        AllowedToken::Int | AllowedToken::UrlPath | AllowedToken::LiteralWithUrlPathSuffix(_) => {
+            Some(
+                "argv[0] is a template, so the remote requester chooses which program runs; \
+             use a literal absolute path",
+            )
+        }
     }
 }
 
@@ -985,6 +1011,11 @@ impl AllowedToken {
 }
 
 /// Shell metacharacter defence-in-depth check.
+///
+/// Advisory only: commands never run through a shell, and exact argv matching
+/// is the real control. `\r ( ) * ? ~ " ' \` are left out on purpose, because
+/// an ACL literal may contain them (`*.log`, `C:\...`) and this check runs
+/// before matching, so refusing them would break ACL files that work today.
 #[must_use]
 pub fn contains_shell_metachar(token: &str) -> bool {
     token
@@ -1072,6 +1103,100 @@ mod tests {
             AllowedToken::LiteralWithUrlPathSuffix("http://127.0.0.1:12600".to_string())
                 .matches("http://127.0.0.1:12600/health")
         );
+    }
+
+    #[derive(Clone, Default)]
+    struct LogSink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log sink").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn warnings_during(run: impl FnOnce()) -> String {
+        let sink = LogSink::default();
+        let writer = sink.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        tracing::subscriber::with_default(subscriber, run);
+        let bytes = sink.0.lock().expect("log sink").clone();
+        String::from_utf8(bytes).expect("utf8 log")
+    }
+
+    fn owner_acl(argv0: &str) -> String {
+        format!(
+            "[exec]\nenabled = true\n[[exec.allow]]\nprincipal = \"owner\"\n\
+             [[exec.allow.commands]]\nargv = ['{argv0}', '-c']\n"
+        )
+    }
+
+    #[cfg(windows)]
+    const ABSOLUTE_PROGRAM: &str = r"C:\bin\uptime.exe";
+    #[cfg(not(windows))]
+    const ABSOLUTE_PROGRAM: &str = "/usr/bin/uptime";
+
+    #[test]
+    fn risky_argv0_warns_but_still_loads() {
+        for (argv0, expected) in [
+            ("<URL_PATH>", "argv[0] is a template"),
+            ("<INT>", "argv[0] is a template"),
+            ("/usr/bin<URL_PATH>", "argv[0] is a template"),
+            ("git", "argv[0] is not an absolute path"),
+            ("./git", "argv[0] is not an absolute path"),
+            ("", "argv[0] is not an absolute path"),
+        ] {
+            let log = warnings_during(|| {
+                let policy = parse_exec_policy(Path::new("acl.toml"), 0, &owner_acl(argv0))
+                    .expect("a risky argv[0] must still load");
+                assert!(policy.enabled());
+            });
+            assert!(log.contains(expected), "{argv0:?}: {log}");
+            assert!(log.contains("allow[0].commands[0]"), "{log}");
+        }
+    }
+
+    #[test]
+    fn absolute_literal_argv0_does_not_warn() {
+        let log = warnings_during(|| {
+            parse_exec_policy(Path::new("acl.toml"), 0, &owner_acl(ABSOLUTE_PROGRAM))
+                .expect("valid");
+        });
+        assert!(log.is_empty(), "{log}");
+    }
+
+    #[test]
+    fn api_overlay_entries_get_the_argv0_warning() {
+        let floor = parse_exec_policy(Path::new("acl.toml"), 0, &owner_acl(ABSOLUTE_PROGRAM))
+            .expect("valid");
+        let spec: ExecAclEntrySpec = serde_json::from_value(serde_json::json!({
+            "principal": "owner",
+            "commands": [{"argv": ["uptime"]}],
+        }))
+        .expect("spec");
+        let log = warnings_during(|| {
+            compose_exec_policy(&floor, &[spec]).expect("must still compose");
+        });
+        assert!(log.contains("api[0].commands[0]"), "{log}");
+    }
+
+    #[test]
+    fn literals_outside_the_metachar_list_stay_usable() {
+        for literal in ["*.log", "a?", "~", "(x)", r"C:\x", "'q'", "\"q\"", "a\rb"] {
+            let command = AllowedCommand {
+                argv: vec![AllowedToken::Literal(literal.to_string())],
+            };
+            let argv = [literal.to_string()];
+            assert!(!argv_has_shell_metachar(&argv), "{literal:?}");
+            assert!(command.matches(&argv), "{literal:?}");
+        }
     }
 
     #[test]
