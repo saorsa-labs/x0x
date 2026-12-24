@@ -59,7 +59,7 @@ token (`Authorization: Bearer …`). The token is auto-discovered from
 | GET | `/diagnostics/groups` | `x0x diagnostics groups` | Per-group ingest counters and drop buckets |
 | GET | `/diagnostics/transport` | `x0x diagnostics transport` | Transport connection accounting: active conns, x0x peers, churn lifecycle, orphan closes, buffered bytes (#368) |
 | GET | `/diagnostics/exec` | `x0x diagnostics exec` | Remote-exec counters, warnings, ACL summary |
-| POST | `/peers/:peer_id/probe` | `x0x peer probe` | Active liveness + RTT probe (ant-quic) |
+| POST | `/peers/:peer_id/probe` | `x0x peer probe` | Active liveness + RTT probe (ant-quic); `rtt_ms` and `rtt_us` are `null` when `source` is `recent_activity` |
 | GET | `/peers/:peer_id/health` | `x0x peer health` | Connection health snapshot |
 | GET | `/peers/events` | `x0x peer events` | SSE peer-lifecycle events (Established/Replaced/Closing/Closed) |
 | GET | `/diagnostics/ack` | `x0x diagnostics ack` | ACK-v2 per-stage latency buckets and outcome counters |

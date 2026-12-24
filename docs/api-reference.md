@@ -2028,7 +2028,7 @@ or an illegal placement; `501` ceremony disabled.
 | GET | `/network/status` | `x0x network status` | NAT and connectivity diagnostics |
 | GET | `/network/bootstrap-cache` | `x0x network cache` | Bootstrap cache stats |
 | GET | `/peers/:peer_id/health` | `x0x peer health <peer_id>` | Connection health snapshot for a peer |
-| POST | `/peers/:peer_id/probe` | `x0x peer probe <peer_id>` | Active `probe_peer` liveness + RTT check |
+| POST | `/peers/:peer_id/probe` | `x0x peer probe <peer_id>` | Active `probe_peer` liveness + RTT check. `200` `{"ok":true,"rtt_ms","rtt_us","source","timeout_ms"}`. `source: "probe"`: the RTTs are measured. `source: "recent_activity"`: recent traffic already proved the peer live, no probe was sent, and `rtt_ms` and `rtt_us` are `null` (#2659) |
 | GET | `/peers/events` | `x0x peer events` | SSE stream of peer lifecycle events |
 
 ### `/network/bootstrap-cache` response
@@ -2449,7 +2449,16 @@ daemon send budget (`ack_timeout_ms = 20000`) and still receives the 504 body.
 
 Do not confuse it with `require_ack_ms`: that field is a post-send liveness
 probe of the recipient's receive pipeline and does not change how long the
-send waits for the message ACK.
+send waits for the message ACK. The probe result is the `require_ack` object in
+the `200` body:
+
+| `require_ack` | Meaning |
+|---|---|
+| `{"ok":true,"rtt_ms":<ms>,"source":"probe"}` | The probe measured this round trip |
+| `{"ok":true,"rtt_ms":null,"source":"recent_activity"}` | Recent traffic already proved the peer live, so nothing was measured (#2659). `rtt_ms` is `null`, not `0` |
+| `{"ok":true,"rtt_ms":<ms>,"source":"durable_ack","path":...}` | No direct connection to probe; the time is from send to durable ACK (#2658) |
+| `{"ok":false,"error":"no_direct_connection","path":...}` | No direct connection, and the send was not durable |
+| `{"ok":false,"error":"probe failed: ..."}` | The probe failed |
 
 ### Queue on ACK timeout (#2378, 24 h default)
 

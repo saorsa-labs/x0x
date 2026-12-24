@@ -290,12 +290,40 @@ async fn wait_for_durable_capability(fixture: &DaemonFixture, deadline: Duration
     );
 }
 
+/// A measured probe must report a finite number in every field of
+/// `rtt_fields`. When ant-quic proves liveness from recent activity it sends
+/// no probe, so each field must be present and null (#2659).
+fn assert_probe_rtt(body: &Value, rtt_fields: &[&str]) {
+    let source = body["source"].as_str();
+    for field in rtt_fields {
+        let rtt = body.get(field);
+        match source {
+            Some("probe") => {
+                let ceiling = if *field == "rtt_us" {
+                    30_000_000
+                } else {
+                    30_000
+                };
+                assert!(
+                    rtt.and_then(Value::as_u64).is_some_and(|v| v < ceiling),
+                    "measured probe lacked a finite {field}: {body}"
+                );
+            }
+            Some("recent_activity") => assert!(
+                rtt.is_some_and(Value::is_null),
+                "{field} must be null when nothing was measured: {body}"
+            ),
+            _ => panic!("unexpected probe source: {body}"),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
-// /peers/:peer_id/probe — active liveness with finite RTT
+// /peers/:peer_id/probe — active liveness
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn peer_probe_returns_finite_rtt_against_live_peer() {
+async fn peer_probe_reports_rtt_or_recent_activity_against_live_peer() {
     let _guard = peer_lifecycle_lock();
     let (alice, _bob, _alice_machine, bob_machine) = alice_and_bob_connected().await;
     wait_for_peer(&alice, &bob_machine, Duration::from_secs(15)).await;
@@ -310,15 +338,7 @@ async fn peer_probe_returns_finite_rtt_against_live_peer() {
     let body: Value = r.json().await.unwrap();
     assert_eq!(body["ok"], true, "probe ok=false: {body}");
 
-    // Either rtt_ms or rtt_us must be present and non-negative on a healthy
-    // localhost link. ant-quic returns sub-millisecond on loopback so rtt_us
-    // is the more reliable assertion.
-    let has_finite_rtt = body["rtt_ms"].as_u64().map(|v| v < 30_000).unwrap_or(false)
-        || body["rtt_us"]
-            .as_u64()
-            .map(|v| v < 30_000_000)
-            .unwrap_or(false);
-    assert!(has_finite_rtt, "probe lacked finite rtt: {body}");
+    assert_probe_rtt(&body, &["rtt_ms", "rtt_us"]);
     assert_eq!(body["timeout_ms"], 3000);
 }
 
@@ -397,12 +417,15 @@ async fn peer_events_sse_emits_established_on_new_connection() {
     let alice_token = alice.api_token().to_string();
     let alice_url = alice.url("/peers/events");
 
-    // Open the SSE in a background task; collect raw lines for 12 s.
+    // Open the SSE in a background task; collect raw lines until the event
+    // arrives. The window includes the start-up of bob, which can take tens of
+    // seconds in a debug build on a busy host.
+    const SSE_WINDOW: Duration = Duration::from_secs(90);
     let (sse_ready_tx, sse_ready_rx) = tokio::sync::oneshot::channel();
     let alice_token_clone = alice_token.clone();
     let collector = tokio::spawn(async move {
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
+            .timeout(SSE_WINDOW + Duration::from_secs(5))
             .build()
             .unwrap();
         let mut resp = client
@@ -415,7 +438,7 @@ async fn peer_events_sse_emits_established_on_new_connection() {
         let _ = sse_ready_tx.send(());
         let mut acc = String::new();
         let started = tokio::time::Instant::now();
-        while started.elapsed() < Duration::from_secs(12) {
+        while started.elapsed() < SSE_WINDOW {
             match tokio::time::timeout(Duration::from_millis(500), resp.chunk()).await {
                 Ok(Ok(Some(bytes))) => acc.push_str(&String::from_utf8_lossy(&bytes)),
                 Ok(Ok(None)) => break, // server closed
@@ -499,11 +522,11 @@ async fn peer_events_sse_emits_established_on_new_connection() {
     let captured = collector.await.unwrap();
     assert!(
         captured.contains("event: peer-lifecycle"),
-        "no peer-lifecycle frame in 12s window: {captured:?}"
+        "no peer-lifecycle frame in {SSE_WINDOW:?}: {captured:?}"
     );
     assert!(
         captured.contains("Established"),
-        "no Established transition observed in 12s window: {captured:?}"
+        "no Established transition observed in {SSE_WINDOW:?}: {captured:?}"
     );
 }
 
@@ -544,7 +567,8 @@ async fn direct_send_with_require_ack_round_trips_to_live_peer() {
     // the bundled GUI client already uses 5000. Give the probe the same
     // order of headroom the send observer gets (DURABLE_SEND_CLIENT_TIMEOUT
     // = 30 s). The assertion itself stays strict: the probe must still
-    // return ok with a finite RTT, or the test fails.
+    // return ok with a finite RTT, or say that recent activity already
+    // proved the peer live, or the test fails.
     let r = alice_client
         .post(alice.url("/direct/send"))
         .json(&serde_json::json!({
@@ -564,14 +588,7 @@ async fn direct_send_with_require_ack_round_trips_to_live_peer() {
     assert_eq!(body["ok"], true, "direct/send body: {body}");
     let ack = &body["require_ack"];
     assert_eq!(ack["ok"], true, "require_ack absent or failed: {body}");
-    let rtt_ms = ack["rtt_ms"]
-        .as_u64()
-        .or_else(|| ack["rtt_us"].as_u64().map(|us| us / 1000))
-        .expect("require_ack must include rtt_ms or rtt_us");
-    assert!(
-        rtt_ms < 30_000,
-        "require_ack rtt {rtt_ms}ms exceeds 30s ceiling"
-    );
+    assert_probe_rtt(ack, &["rtt_ms"]);
 }
 
 #[ignore = "daemon-backed direct-send over a live peer; transient connection/convergence under CI load flakes the always-on Test Suite; runs in the integration tier"]

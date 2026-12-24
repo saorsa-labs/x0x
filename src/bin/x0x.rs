@@ -2721,7 +2721,9 @@ enum DirectSub {
         /// Message payload.
         message: String,
         /// Opt-in: wait up to this many ms for a post-send liveness probe
-        /// (ant-quic 0.27.1 `probe_peer`). Response includes RTT or reason.
+        /// (ant-quic 0.27.1 `probe_peer`). Response includes RTT or reason;
+        /// `rtt_ms` is null when recent traffic already proved the peer live
+        /// (`source: "recent_activity"`).
         /// Needs a direct QUIC connection: for a gossip-only peer a durably
         /// acked send reports the send-to-ACK RTT (`source: "durable_ack"`),
         /// otherwise `error: "no_direct_connection"` (#2658).

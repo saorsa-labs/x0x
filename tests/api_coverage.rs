@@ -306,7 +306,7 @@ const COVERED: &[CoveredEndpoint] = &[
     covered!(
         Post,
         "/peers/:peer_id/probe",
-        peer_probe_returns_finite_rtt_against_live_peer
+        peer_probe_reports_rtt_or_recent_activity_against_live_peer
     ),
     covered!(
         Get,

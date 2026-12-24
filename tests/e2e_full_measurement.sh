@@ -210,7 +210,7 @@ log "Probing every pair's peer liveness (ant-quic probe_peer)..."
             [ "$MID" = "?" ] && continue
             RESP=$(api "$i" POST "/peers/$MID/probe?timeout_ms=1500" 2>/dev/null || echo '{"ok":false}')
             OK=$(echo "$RESP" | python3 -c "import sys,json; print(json.load(sys.stdin).get('ok'))" 2>/dev/null || echo "False")
-            RTT=$(echo "$RESP" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('rtt_ms', -1))" 2>/dev/null || echo "-1")
+            RTT=$(echo "$RESP" | python3 -c "import sys,json; d=json.load(sys.stdin); print(json.dumps(d.get('rtt_ms', -1)))" 2>/dev/null || echo "-1")
             [ $FIRST -eq 1 ] && FIRST=0 || printf ','
             printf '{"from":%d,"to":%d,"ok":"%s","rtt_ms":%s}' "$i" "$j" "$OK" "$RTT"
         done
