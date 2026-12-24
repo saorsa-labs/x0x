@@ -974,17 +974,10 @@ fn saved_group_members(
         })
 }
 
-/// Whether `member` is seated with a key that can be computed from public ids.
-/// `None` when the key package cannot be read.
-fn has_public_input_key(member_id: &str, gid: &str, member: &SavedMember) -> Option<bool> {
-    let package = BASE64
-        .decode(member.treekem_key_package_b64.as_deref()?)
-        .ok()?;
-    x0x_identity::mls_member::has_public_input_key(member_id, gid, &package)
-}
-
 struct GroupLeaves {
     treekem: bool,
+    /// Every id the group is known by. A key may be derived from any of them.
+    ids: Vec<String>,
     members: Option<BTreeMap<String, SavedMember>>,
 }
 
@@ -996,7 +989,35 @@ impl GroupLeaves {
             .as_str()
             .filter(|hash| treekem && !hash.is_empty())
             .and_then(|hash| saved_group_members(data_dir, gid, hash));
-        Ok(Self { treekem, members })
+        let ids = dedup_non_empty(
+            [
+                Some(gid),
+                state["mls_group_id"].as_str(),
+                state["group_id"].as_str(),
+            ]
+            .into_iter()
+            .flatten()
+            .map(str::to_string),
+        );
+        Ok(Self {
+            treekem,
+            ids,
+            members,
+        })
+    }
+
+    /// Whether `member` is seated on a key that can be computed from public
+    /// ids. `None` when its key package cannot be read.
+    fn has_public_input_key(&self, member_id: &str, member: &SavedMember) -> Option<bool> {
+        let package = BASE64
+            .decode(member.treekem_key_package_b64.as_deref()?)
+            .ok()?;
+        for id in &self.ids {
+            if x0x_identity::mls_member::has_public_input_key(member_id, id, &package)? {
+                return Some(true);
+            }
+        }
+        Some(false)
     }
 
     /// Whether the rider's seated key is, or has to be assumed to be, public.
@@ -1012,9 +1033,60 @@ impl GroupLeaves {
                 .members
                 .as_ref()
                 .and_then(|members| members.get(sub_agent_id))
-                .and_then(|member| has_public_input_key(sub_agent_id, gid, member))
+                .and_then(|member| self.has_public_input_key(sub_agent_id, member))
                 .unwrap_or_else(|| !treekem_seed_path(data_dir, label, gid).exists())
     }
+}
+
+/// What a key check could not put right. `warn` got the details.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SeatProblems {
+    /// Members still seated on a key that can be computed from public ids.
+    pub(crate) compromised: usize,
+    /// Groups with members whose keys could not be checked.
+    pub(crate) unverified: usize,
+    /// Harnesses missing from a group they belong in, or left in one they do not.
+    pub(crate) misplaced: usize,
+}
+
+impl SeatProblems {
+    fn add(&mut self, other: Self) {
+        self.compromised += other.compromised;
+        self.unverified += other.unverified;
+        self.misplaced += other.misplaced;
+    }
+
+    /// An error unless everything was checked and put right. `done` says what
+    /// the command did complete.
+    fn into_result(self, done: &str) -> Result<()> {
+        let found: Vec<String> = [
+            (self.compromised, "member(s) still have compromised keys"),
+            (
+                self.unverified,
+                "group(s) could not be fully checked for compromised keys",
+            ),
+            (
+                self.misplaced,
+                "harness seat(s) could not be added or removed",
+            ),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, what)| format!("{count} {what}"))
+        .collect();
+        if found.is_empty() {
+            return Ok(());
+        }
+        bail!("{done}, but {}; see the messages above", found.join(", "))
+    }
+}
+
+async fn daemon_agent_id(client: &DaemonClient) -> Result<String> {
+    client.get("/agent").await?["agent_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .context("GET /agent did not return agent_id")
 }
 
 /// Remove a member. One that is already gone counts as removed.
@@ -1106,32 +1178,45 @@ fn rotated_notice(label: &str, gid: &str) -> String {
     )
 }
 
-/// Rotate or remove every other member of `gid` whose key is public. Returns
-/// how many such members are still seated.
+/// Rotate or remove every member of `gid` whose key is public, except the
+/// daemon and `skip_agent_id`.
 async fn sweep_public_input_leaves(
     client: &DaemonClient,
     data_dir: &Path,
     gid: &str,
     leaves: &GroupLeaves,
-    skip_agent_id: &str,
+    skip_agent_id: Option<&str>,
     warn: &mut (dyn FnMut(String) + Send),
-) -> usize {
+) -> SeatProblems {
+    let mut problems = SeatProblems::default();
     if !leaves.treekem {
-        return 0;
+        return problems;
     }
     let Some(members) = &leaves.members else {
         warn(format!(
-            "warning: could not read the seated keys of group {gid}, so other members were not checked for compromised keys; run this on the computer that runs x0xd, with the same data directory"
+            "warning: could not read the seated keys of group {gid}, so its members were not checked for compromised keys; run this on the computer that runs x0xd, with the same data directory"
         ));
-        return 0;
+        problems.unverified = 1;
+        return problems;
+    };
+    let daemon_agent_id = match daemon_agent_id(client).await {
+        Ok(id) => id,
+        Err(err) => {
+            warn(format!(
+                "warning: the members of group {gid} were not checked for compromised keys, because x0xd did not report its agent id: {err:#}"
+            ));
+            problems.unverified = 1;
+            return problems;
+        }
     };
     let mut unreadable = 0usize;
     let mut compromised = Vec::new();
     for (id, member) in members {
-        if id == skip_agent_id || member.state != "active" {
+        if Some(id.as_str()) == skip_agent_id || *id == daemon_agent_id || member.state != "active"
+        {
             continue;
         }
-        match has_public_input_key(id, gid, member) {
+        match leaves.has_public_input_key(id, member) {
             Some(true) => compromised.push((id, member)),
             Some(false) => {}
             None => unreadable += 1,
@@ -1141,29 +1226,13 @@ async fn sweep_public_input_leaves(
         warn(format!(
             "warning: this x0xd does not hold the keys of {unreadable} member(s) of group {gid}, so they were not checked for compromised keys"
         ));
+        problems.unverified = 1;
     }
-    if compromised.is_empty() {
-        return 0;
-    }
-    let daemon_agent_id = match client.get("/agent").await {
-        Ok(info) => info["agent_id"].as_str().unwrap_or_default().to_string(),
-        Err(err) => {
-            warn(format!(
-                "security: {} member(s) of group {gid} still have compromised keys, because x0xd did not report its agent id: {err:#}",
-                compromised.len()
-            ));
-            return compromised.len();
-        }
-    };
     let local: Vec<HarnessLocalState> = local_state_harness_entries(data_dir)
         .into_iter()
         .filter(|state| state.group_id == gid || state.groups.iter().any(|g| g == gid))
         .collect();
-    let mut still_seated = 0;
     for (id, member) in compromised {
-        if *id == daemon_agent_id {
-            continue;
-        }
         let label = local
             .iter()
             .find(|state| state.sub_agent_id == *id)
@@ -1180,9 +1249,12 @@ async fn sweep_public_input_leaves(
                         warn(warning);
                     }
                 }
-                Err(err @ LeafRotationError::Removed(_)) => warn(format!("warning: {err}")),
+                Err(err @ LeafRotationError::Removed(_)) => {
+                    problems.misplaced += 1;
+                    warn(format!("warning: {err}"));
+                }
                 Err(err) => {
-                    still_seated += 1;
+                    problems.compromised += 1;
                     warn(format!("security: compromised key still in use: {err}"));
                 }
             }
@@ -1191,21 +1263,21 @@ async fn sweep_public_input_leaves(
         let name = member.display_name.as_deref().unwrap_or("unnamed");
         let reason = match label {
             Some(label) => format!("the agent key of harness {label:?} is missing or has changed. Run `x0x harness renew {label}` to add it again"),
-            None => "no harness on this computer uses it. If it is a harness on another computer, update x0x there and run `x0x harness renew <label>`".to_string(),
+            None => "no harness on this computer uses it in this group. If it is a harness on another computer, update x0x there and run `x0x harness renew <label>`".to_string(),
         };
         match delete_seat(client, gid, id).await {
             Ok(()) => warn(format!(
                 "security: removed member {name:?} ({id}) from group {gid}, because its key could be computed from public data and {reason}"
             )),
             Err(err) => {
-                still_seated += 1;
+                problems.compromised += 1;
                 warn(format!(
                     "security: member {name:?} ({id}) is still in group {gid} with a compromised key, because removing it failed: {err:#}"
                 ));
             }
         }
     }
-    still_seated
+    problems
 }
 
 /// Make the rider a member of `gid` on a key that is not public, then sweep
@@ -1262,10 +1334,10 @@ async fn seat_rider(
         ));
         let seated_on_public_key = leaves
             .as_ref()
-            .and_then(|leaves| leaves.members.as_ref()?.get(&sub_agent_id))
-            .is_some_and(|member| {
+            .and_then(|leaves| Some((leaves, leaves.members.as_ref()?.get(&sub_agent_id)?)))
+            .is_some_and(|(leaves, member)| {
                 member.state == "active"
-                    && has_public_input_key(&sub_agent_id, gid, member) == Some(true)
+                    && leaves.has_public_input_key(&sub_agent_id, member) == Some(true)
             });
         if seated_on_public_key {
             warn(format!(
@@ -1274,7 +1346,7 @@ async fn seat_rider(
         }
     }
     if let Some(leaves) = &leaves {
-        sweep_public_input_leaves(client, data_dir, gid, leaves, &sub_agent_id, warn).await;
+        sweep_public_input_leaves(client, data_dir, gid, leaves, Some(&sub_agent_id), warn).await;
     }
     Ok(())
 }
@@ -4796,16 +4868,11 @@ mod enrol_owner_tests {
                 .iter()
                 .find(|(k, _)| *k == format!("POST /groups/{gid}/members"))
                 .unwrap();
-            let member = SavedMember {
-                role: "member".to_string(),
-                state: "active".to_string(),
-                display_name: None,
-                treekem_key_package_b64: body["treekem_key_package_b64"]
-                    .as_str()
-                    .map(str::to_string),
-            };
+            let package = BASE64
+                .decode(body["treekem_key_package_b64"].as_str().unwrap())
+                .unwrap();
             assert_eq!(
-                has_public_input_key(&state.sub_agent_id, gid, &member),
+                x0x_identity::mls_member::has_public_input_key(&state.sub_agent_id, gid, &package),
                 Some(false),
                 "{gid}"
             );
@@ -5248,12 +5315,87 @@ pub(crate) async fn rekey_in_dir(
         }
         Err(err) => return Err(err.into()),
     }
-    let still_seated =
-        sweep_public_input_leaves(client, data_dir, &gid, &leaves, &state.sub_agent_id, warn).await;
+    let still_seated = sweep_public_input_leaves(
+        client,
+        data_dir,
+        &gid,
+        &leaves,
+        Some(&state.sub_agent_id),
+        warn,
+    )
+    .await
+    .compromised;
     if still_seated > 0 {
         bail!("replaced the key of harness {label:?}, but {still_seated} other member(s) of group {gid} still have compromised keys");
     }
     Ok(gid)
+}
+
+/// `x0x harness rekey --all` — replace or remove every compromised key in every
+/// TreeKEM group of this daemon.
+pub async fn rekey_all(client: &DaemonClient, instance: Option<&str>) -> Result<()> {
+    let data_dir = resolve_data_dir(instance)?;
+    let (checked, problems) =
+        rekey_all_in_dir(client, &data_dir, &mut |w| eprintln!("{w}")).await?;
+    problems.into_result(&format!("went through {checked} TreeKEM group(s)"))?;
+    match client.format() {
+        OutputFormat::Json => println!(
+            "{}",
+            serde_json::json!({ "ok": true, "groups_checked": checked })
+        ),
+        OutputFormat::Text => {
+            println!("Checked {checked} TreeKEM group(s): no compromised keys are left")
+        }
+    }
+    Ok(())
+}
+
+/// Returns how many TreeKEM groups were gone through.
+pub(crate) async fn rekey_all_in_dir(
+    client: &DaemonClient,
+    data_dir: &Path,
+    warn: &mut (dyn FnMut(String) + Send),
+) -> Result<(usize, SeatProblems)> {
+    let daemon_agent_id = daemon_agent_id(client).await?;
+    let listed = client.get("/groups").await?;
+    let groups = listed["groups"]
+        .as_array()
+        .context("GET /groups did not return groups")?;
+    let mut checked = 0;
+    let mut problems = SeatProblems::default();
+    for group in groups {
+        let gid = group["group_id"]
+            .as_str()
+            .context("GET /groups returned a group without group_id")?;
+        let leaves = match GroupLeaves::read(client, data_dir, gid).await {
+            Ok(leaves) => leaves,
+            Err(err) => {
+                warn(format!(
+                    "warning: could not check group {gid} for compromised keys: {err:#}"
+                ));
+                problems.unverified += 1;
+                continue;
+            }
+        };
+        if !leaves.treekem {
+            continue;
+        }
+        // x0xd also lists groups it only knows from an invite or a group card.
+        // It holds no keys there and cannot change the members.
+        let has_seat = match client.get(&format!("/groups/{gid}/members")).await {
+            Ok(members) => active_group_member(&members, &daemon_agent_id).is_some(),
+            Err(err) => !err.to_string().contains("(HTTP 403"),
+        };
+        if !has_seat {
+            warn(format!(
+                "note: skipped group {gid}, because this x0xd is not an active member of it"
+            ));
+            continue;
+        }
+        checked += 1;
+        problems.add(sweep_public_input_leaves(client, data_dir, gid, &leaves, None, warn).await);
+    }
+    Ok((checked, problems))
 }
 
 fn foreign_wake_master_switch_warning(
@@ -5711,8 +5853,15 @@ pub(crate) async fn remove_in_dir(
         }
         match leaves {
             Ok(leaves) => {
-                sweep_public_input_leaves(client, data_dir, &gid, &leaves, &sub_agent_id, warn)
-                    .await;
+                sweep_public_input_leaves(
+                    client,
+                    data_dir,
+                    &gid,
+                    &leaves,
+                    Some(&sub_agent_id),
+                    warn,
+                )
+                .await;
             }
             Err(err) => warn(format!(
                 "warning: could not check group {gid} for compromised keys: {err:#}"

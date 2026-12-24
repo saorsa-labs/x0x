@@ -10,6 +10,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **`x0x harness rekey --all`:** goes through every TreeKEM group of this daemon, including groups that no local harness uses any more. Local harnesses on a key that x0x 0.67.1 and older derived from public data get a new key, and other members on such a key are removed. A label and `--all` cannot be combined.
 - **Push events for state that apps had to poll:** `GET /events`, `/ws` and `/ws/direct` now carry `group.secure_message` (ids and metadata of an encrypted group message, never its text or ciphertext), `file:accepted`, `file:rejected`, `file:declined`, `file:failed` and `file:progress` (at most one per 250 ms for each transfer), `grant.issued`, `grant.renewed`, `grant.received` and `grant.revoked`, `names.suggestion_received` and `names.changed`, and `key_move.*`. Grant, names and key-move events need the durable API token. These are local API events; nothing changes on the wire.
 - **`file:complete` on the sending daemon:** the event is now sent on both sides and adds `direction`, `remote_agent_id`, `status`, `bytes_transferred` and `total_size`. Only the receiving side has `path`.
 - **Webhook selectors `call`, `file`, `kv`, `task`, `a2a`, `direct_request` and `group_lifecycle`.** `file` leaves out `file:progress`, and `a2a` leaves out stream chunks.

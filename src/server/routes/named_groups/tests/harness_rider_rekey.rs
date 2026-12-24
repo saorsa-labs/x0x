@@ -3,7 +3,8 @@
 
 use super::*;
 use crate::cli::commands::harness::{
-    enrol_rider, rekey_in_dir, remove_in_dir, EnrolAdapterOptions, EnrolWakeBudgets,
+    enrol_rider, rekey_all_in_dir, rekey_in_dir, remove_in_dir, EnrolAdapterOptions,
+    EnrolWakeBudgets, SeatProblems,
 };
 use crate::cli::{DaemonClient, OutputFormat};
 use crate::server::rider_auth::ActorContext;
@@ -30,28 +31,33 @@ fn fixed(body: serde_json::Value) -> axum::routing::MethodRouter<Arc<AppState>> 
     axum::routing::any(move || std::future::ready(Json(body.clone())))
 }
 
+async fn create_group(state: &Arc<AppState>, name: &str) -> Result<String> {
+    let created = create_named_group(
+        State(Arc::clone(state)),
+        Json(CreateGroupRequest {
+            name: name.to_string(),
+            description: String::new(),
+            display_name: None,
+            preset: Some("private_secure".to_string()),
+            policy: None,
+            tags: Vec::new(),
+        }),
+    )
+    .await
+    .into_response();
+    let (status, body) = response_json(created).await?;
+    anyhow::ensure!(status == StatusCode::CREATED, "create: {status} {body}");
+    Ok(body["group_id"].as_str().context("group_id")?.to_string())
+}
+
 impl Fixture {
     async fn new() -> Result<Self> {
         let (state, data_dir) = secure_endpoint_test_state().await?;
-        let created = create_named_group(
-            State(Arc::clone(&state)),
-            Json(CreateGroupRequest {
-                name: "harnesses".to_string(),
-                description: String::new(),
-                display_name: None,
-                preset: Some("private_secure".to_string()),
-                policy: None,
-                tags: Vec::new(),
-            }),
-        )
-        .await
-        .into_response();
-        let (status, body) = response_json(created).await?;
-        anyhow::ensure!(status == StatusCode::CREATED, "create: {status} {body}");
-        let gid = body["group_id"].as_str().context("group_id")?.to_string();
+        let gid = create_group(&state, "harnesses").await?;
 
         let daemon_hex = hex::encode(state.agent.agent_id().as_bytes());
         let app = axum::Router::new()
+            .route("/groups", axum::routing::get(list_named_groups))
             .route(
                 "/groups/:id/members",
                 axum::routing::get(get_named_group_members).post(add_named_group_member),
@@ -127,11 +133,11 @@ impl Fixture {
     }
 
     fn public_input_key(&self, agent: AgentId) -> Result<Vec<u8>> {
-        let input = format!(
-            "x0x.harness.tk|{}|{}",
-            hex::encode(agent.as_bytes()),
-            self.gid
-        );
+        Self::public_input_key_in(&self.gid, agent)
+    }
+
+    fn public_input_key_in(gid: &str, agent: AgentId) -> Result<Vec<u8>> {
+        let input = format!("x0x.harness.tk|{}|{gid}", hex::encode(agent.as_bytes()));
         let seed = *blake3::hash(input.as_bytes()).as_bytes();
         Ok(TreeKemMlsGroup::prepare_member(agent, &seed)?
             .key_package_bytes()
@@ -155,10 +161,19 @@ impl Fixture {
     /// Seat a member on its public-input key, as every x0xd did before the
     /// member route refused such keys.
     async fn seat_public_input_key(&self, agent: AgentId, name: &str) -> Result<Vec<u8>> {
-        let key_package = self.public_input_key(agent)?;
+        self.seat_public_input_key_in(&self.gid, agent, name).await
+    }
+
+    async fn seat_public_input_key_in(
+        &self,
+        gid: &str,
+        agent: AgentId,
+        name: &str,
+    ) -> Result<Vec<u8>> {
+        let key_package = Self::public_input_key_in(gid, agent)?;
         let (status, Json(body)) = add_treekem_named_group_member(
             Arc::clone(&self.state),
-            self.gid.clone(),
+            gid.to_string(),
             agent,
             AddNamedGroupMemberRequest {
                 agent_id: hex::encode(agent.as_bytes()),
@@ -188,8 +203,12 @@ impl Fixture {
     }
 
     async fn tree(&self) -> Result<Arc<tokio::sync::Mutex<TreeKemMlsGroup>>> {
+        self.tree_in(&self.gid).await
+    }
+
+    async fn tree_in(&self, gid: &str) -> Result<Arc<tokio::sync::Mutex<TreeKemMlsGroup>>> {
         let trees = self.state.treekem_groups.read().await;
-        trees.get(&self.gid).cloned().context("tree")
+        trees.get(gid).cloned().context("tree")
     }
 
     async fn has_leaf(&self, key_package: &[u8]) -> Result<bool> {
@@ -213,6 +232,15 @@ impl Fixture {
             .flatten()
             .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "seed"))
             .count()
+    }
+
+    async fn rekey_all(&self) -> Result<(usize, SeatProblems, Vec<String>)> {
+        let mut warnings = Vec::new();
+        let (checked, problems) = rekey_all_in_dir(&self.client, self.data_dir.path(), &mut |w| {
+            warnings.push(w)
+        })
+        .await?;
+        Ok((checked, problems, warnings))
     }
 
     async fn rekey(&self) -> Result<String> {
@@ -418,5 +446,120 @@ async fn harness_enrol_removes_the_public_input_leaf_of_a_replaced_agent_key() -
     );
     assert!(!fx.public_input_leaf_is_live().await?);
     assert_eq!(fx.leaf_count().await?, 2, "daemon and the new rider key");
+    Ok(())
+}
+
+#[tokio::test]
+async fn rekey_all_sweeps_groups_that_no_harness_uses() -> Result<()> {
+    let fx = Fixture::new().await?;
+    fx.enrol().await?;
+    let healthy = fx.roster_key().await?;
+
+    // The harness was enrolled in this group before it moved to `fx.gid`, and
+    // the state directory of another harness was deleted.
+    let old_gid = create_group(&fx.state, "old room").await?;
+    let moved_key = fx
+        .seat_public_input_key_in(&old_gid, fx.rider, LABEL)
+        .await?;
+    let orphan = x0x::identity::AgentKeypair::generate()?.agent_id();
+    let orphan_key = fx
+        .seat_public_input_key_in(&old_gid, orphan, "deleted")
+        .await?;
+
+    let (checked, problems, warnings) = fx.rekey_all().await?;
+    assert_eq!((checked, problems), (2, SeatProblems::default()));
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings.iter().all(|w| w.starts_with("security: removed")));
+    {
+        let tree = fx.tree_in(&old_gid).await?;
+        let tree = tree.lock().await;
+        assert!(!tree.has_key_package_leaf(&moved_key));
+        assert!(!tree.has_key_package_leaf(&orphan_key));
+        assert_eq!(tree.member_count(), 1, "the daemon keeps its seat");
+    }
+    assert_eq!(fx.roster_key().await?, healthy, "healthy keys are kept");
+
+    let (checked, problems, warnings) = fx.rekey_all().await?;
+    assert_eq!((checked, problems), (2, SeatProblems::default()));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn rekey_all_rotates_a_local_harness_and_keeps_its_role() -> Result<()> {
+    let fx = Fixture::new().await?;
+    fx.enrol().await?;
+    fx.unseat_rider().await?;
+    fx.seat_public_input_key(fx.rider, LABEL).await?;
+    fx.promote_to_admin().await?;
+
+    let (checked, problems, warnings) = fx.rekey_all().await?;
+    assert_eq!((checked, problems), (1, SeatProblems::default()));
+    assert!(
+        warnings.iter().any(|w| w.starts_with("security: replaced")),
+        "{warnings:?}"
+    );
+    assert!(!fx.public_input_leaf_is_live().await?);
+    let (package, _) = fx.roster_key().await?;
+    assert!(fx.has_leaf(&package).await?);
+    assert_eq!(fx.role().await, Some(x0x::groups::GroupRole::Admin));
+    assert_eq!(fx.leaf_count().await?, 2);
+    Ok(())
+}
+
+/// An owner-certified group is an empty placeholder in named_groups.json and
+/// complete in home-suite-groups.json.
+#[tokio::test]
+async fn rekey_all_reads_owner_certified_groups() -> Result<()> {
+    let fx = Fixture::new().await?;
+    let orphan = x0x::identity::AgentKeypair::generate()?.agent_id();
+    let orphan_key = fx.seat_public_input_key(orphan, "old").await?;
+    let named = fx.data_dir.path().join("named_groups.json");
+    let mut groups: serde_json::Value = serde_json::from_slice(&std::fs::read(&named)?)?;
+    let home = serde_json::json!({ fx.gid.clone(): groups[&fx.gid].clone() });
+    std::fs::write(
+        fx.data_dir.path().join("home-suite-groups.json"),
+        serde_json::to_vec(&home)?,
+    )?;
+    groups[&fx.gid]["members_v2"] = serde_json::json!({});
+    std::fs::write(&named, serde_json::to_vec(&groups)?)?;
+
+    let (checked, problems, _) = fx.rekey_all().await?;
+    assert_eq!((checked, problems), (1, SeatProblems::default()));
+    assert!(!fx.has_leaf(&orphan_key).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rekey_all_reports_a_group_it_cannot_verify() -> Result<()> {
+    let fx = Fixture::new().await?;
+    let bystander = x0x::identity::AgentKeypair::generate()?.agent_id();
+    let key = TreeKemMlsGroup::prepare_member(bystander, &[7; 32])?
+        .key_package_bytes()
+        .to_vec();
+    fx.add(bystander, "friend", &key).await?;
+    let unverified = SeatProblems {
+        unverified: 1,
+        ..SeatProblems::default()
+    };
+
+    let named = fx.data_dir.path().join("named_groups.json");
+    let mut groups: serde_json::Value = serde_json::from_slice(&std::fs::read(&named)?)?;
+    let member = hex::encode(bystander.as_bytes());
+    groups[&fx.gid]["members_v2"][&member]["treekem_key_package_b64"] = serde_json::Value::Null;
+    std::fs::write(&named, serde_json::to_vec(&groups)?)?;
+    let (_, problems, warnings) = fx.rekey_all().await?;
+    assert_eq!(problems, unverified);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("does not hold the keys of 1 member")),
+        "{warnings:?}"
+    );
+
+    std::fs::remove_file(&named)?;
+    let (_, problems, _) = fx.rekey_all().await?;
+    assert_eq!(problems, unverified);
+    assert!(fx.has_leaf(&key).await?, "an unreadable member is kept");
     Ok(())
 }
