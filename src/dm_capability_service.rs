@@ -56,6 +56,66 @@ const MAX_UNICAST_RESPONSES_PER_CYCLE: usize = 8;
 /// burst of concurrent strict sends from producing an advert storm.
 const MIN_TARGETED_RESPONSE_INTERVAL_SECS: u64 = 1;
 
+/// Shortest gap between two digest extensions that targeted requests cause.
+const REQUEST_DIGEST_EXTENSION_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Spaces out request-triggered digest extensions. A request inside the
+/// interval is held until it ends, not dropped: the extension is the only
+/// carrier that tells an on-demand requester about digest support (#656).
+#[derive(Debug, Default)]
+struct DigestExtensionThrottle {
+    last_request_publish: Option<tokio::time::Instant>,
+    held: bool,
+}
+
+impl DigestExtensionThrottle {
+    fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.last_request_publish
+            .map(|last| last + REQUEST_DIGEST_EXTENSION_INTERVAL)
+    }
+
+    fn held_until(&self) -> Option<tokio::time::Instant> {
+        self.held.then(|| self.deadline()).flatten()
+    }
+
+    fn admit_request(&mut self, now: tokio::time::Instant) -> bool {
+        if self.deadline().is_some_and(|deadline| now < deadline) {
+            self.held = true;
+            return false;
+        }
+        self.last_request_publish = Some(now);
+        self.held = false;
+        true
+    }
+
+    fn note_steady(&mut self) {
+        self.held = false;
+    }
+}
+
+async fn publish_digest_extension(
+    pubsub: &PubSubManager,
+    signing: &SigningContext,
+    agent_id: AgentId,
+    machine_id: MachineId,
+    caps: &DmCapabilities,
+) {
+    if let Ok(Some(ext)) = build_signed_digest_extension(signing, agent_id, machine_id, caps) {
+        match pubsub
+            .publish(
+                crate::dm_capability::DM_CAPABILITY_DIGEST_TOPIC.to_string(),
+                Bytes::from(ext),
+            )
+            .await
+        {
+            Ok(()) => {
+                crate::bandwidth_stats::bump(&crate::bandwidth_stats::stats().digest_extension_sent)
+            }
+            Err(e) => tracing::warn!("digest extension publish failed: {e}"),
+        }
+    }
+}
+
 /// Startup-burst schedule so late-joining peers catch our advert quickly.
 const STARTUP_BURST_INTERVALS_MS: &[u64] = &[5_000, 10_000, 20_000, 45_000];
 
@@ -829,6 +889,8 @@ impl CapabilityAdvertService {
             // Critical topic with no mesh peers yet (or a warm-carrier
             // listener) still gets a copy without the per-request storm.
             let mut last_steady_publish_at: Option<tokio::time::Instant> = None;
+            let mut digest_throttle = DigestExtensionThrottle::default();
+            let mut request_triggered = false;
             loop {
                 while let Ok(request) = reannounce_rx.try_recv() {
                     #[cfg(test)]
@@ -849,6 +911,7 @@ impl CapabilityAdvertService {
                 // restarts the startup burst (`burst_index_after_caps_change`);
                 // on-demand mode has no burst to restart.
                 if !advert_is_publishable(&caps_snapshot) {
+                    request_triggered = false;
                     #[cfg(test)]
                     if let Some(observer) = &observation {
                         observer.record(ServiceEvent::PendingSkip);
@@ -900,29 +963,33 @@ impl CapabilityAdvertService {
                         // fall back to v1 relay frames until the next
                         // extension window.
                         //
-                        // #656: this stays on EVERY cycle, including
-                        // request-triggered ones. A targeted refresh is
-                        // the only reliable delivery path for the digest
-                        // bit in on-demand mode (the default): a lone
-                        // node's initial-cycle extension publishes before
-                        // it has any gossip links, so the requester would
-                        // otherwise never learn the bit. Verified against
+                        // #656: request-triggered cycles carry it too. A
+                        // targeted refresh is the only reliable delivery
+                        // path for the digest bit in on-demand mode (the
+                        // default): a lone node's initial-cycle extension
+                        // publishes before it has any gossip links, so the
+                        // requester would otherwise never learn the bit.
+                        // Verified against
                         // `asymmetric_signed_capability_convergence_over_relay`.
-                        if let Ok(Some(ext)) = build_signed_digest_extension(
-                            &publisher_signing,
-                            self_agent_id,
-                            self_machine_id,
-                            &caps_snapshot,
-                        ) {
-                            if let Err(e) = publisher_pubsub
-                                .publish(
-                                    crate::dm_capability::DM_CAPABILITY_DIGEST_TOPIC.to_string(),
-                                    Bytes::from(ext),
-                                )
-                                .await
-                            {
-                                tracing::warn!("digest extension publish failed: {e}");
-                            }
+                        let extension_due = if request_triggered {
+                            digest_throttle.admit_request(tokio::time::Instant::now())
+                        } else {
+                            digest_throttle.note_steady();
+                            true
+                        };
+                        if extension_due {
+                            publish_digest_extension(
+                                &publisher_pubsub,
+                                &publisher_signing,
+                                self_agent_id,
+                                self_machine_id,
+                                &caps_snapshot,
+                            )
+                            .await;
+                        } else {
+                            crate::bandwidth_stats::bump(
+                                &crate::bandwidth_stats::stats().digest_extension_delayed,
+                            );
                         }
                         let bytes = Bytes::from(bytes);
                         // Answer the strict requester on the Critical topic
@@ -1080,11 +1147,32 @@ impl CapabilityAdvertService {
                 };
                 let publish_delay = tokio::time::sleep(next_delay);
                 tokio::pin!(publish_delay);
+                let mut woken_for_request = false;
                 loop {
+                    let digest_held_until = digest_throttle.held_until();
                     tokio::select! {
                         _ = &mut publish_delay => {
                             steady_cycle = true;
+                            request_triggered = woken_for_request;
                             break;
+                        }
+                        () = async {
+                            match digest_held_until {
+                                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            if digest_throttle.admit_request(tokio::time::Instant::now()) {
+                                let caps = publisher_caps_rx.borrow().clone();
+                                publish_digest_extension(
+                                    &publisher_pubsub,
+                                    &publisher_signing,
+                                    self_agent_id,
+                                    self_machine_id,
+                                    &caps,
+                                )
+                                .await;
+                            }
                         }
                         res = publisher_caps_rx.changed() => {
                             if res.is_ok() {
@@ -1095,6 +1183,7 @@ impl CapabilityAdvertService {
                             // fleet should see the new state immediately,
                             // not at the next timer beat.
                             steady_cycle = true;
+                            request_triggered = false;
                             break;
                         }
                         request = reannounce_rx.recv(), if requests_open => {
@@ -1118,6 +1207,7 @@ impl CapabilityAdvertService {
                                         // #656: this cycle answers on the
                                         // targeted response topic only.
                                         steady_cycle = false;
+                                        request_triggered = true;
                                         // #504: a request comes on two
                                         // carriers (Critical with the
                                         // reply-to, warm without). Wait for
@@ -1136,6 +1226,7 @@ impl CapabilityAdvertService {
                                     // limited.
                                     if earliest < publish_delay.deadline() {
                                         publish_delay.as_mut().reset(earliest);
+                                        woken_for_request = true;
                                     }
                                     tracing::debug!(
                                         "verified capability request coalesced until next eligible publish"
@@ -2222,6 +2313,100 @@ mod tests {
             steady_seen.load(std::sync::atomic::Ordering::Relaxed),
             1,
             "at most one steady advert per advert window regardless of request volume"
+        );
+
+        service.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn digest_throttle_holds_an_extra_request_until_the_interval_ends() {
+        let mut throttle = DigestExtensionThrottle::default();
+        let start = tokio::time::Instant::now();
+        assert!(throttle.admit_request(start));
+        assert_eq!(throttle.held_until(), None);
+
+        let extra = start + Duration::from_secs(1);
+        assert!(!throttle.admit_request(extra));
+        assert!(!throttle.admit_request(extra + Duration::from_secs(1)));
+        let due = start + Duration::from_secs(60);
+        assert_eq!(throttle.held_until(), Some(due));
+
+        assert!(throttle.admit_request(due), "the held extension is sent");
+        assert_eq!(throttle.held_until(), None, "and only once");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_steady_extension_serves_a_held_request_without_moving_the_interval() {
+        let mut throttle = DigestExtensionThrottle::default();
+        throttle.note_steady();
+        let start = tokio::time::Instant::now();
+        assert!(
+            throttle.admit_request(start),
+            "a startup extension must not delay the first requester"
+        );
+        assert!(!throttle.admit_request(start + Duration::from_secs(5)));
+        throttle.note_steady();
+        assert_eq!(throttle.held_until(), None);
+        assert!(!throttle.admit_request(start + Duration::from_secs(59)));
+        assert!(throttle.admit_request(start + Duration::from_secs(60)));
+    }
+
+    #[tokio::test]
+    async fn repeated_requests_get_every_answer_but_one_prompt_extension() {
+        let kp = AgentKeypair::generate().expect("keygen");
+        let signing = Arc::new(SigningContext::from_keypair(&kp));
+        let self_agent = kp.agent_id();
+        let pubsub =
+            Arc::new(PubSubManager::new(make_node().await, Arc::clone(&signing)).expect("pubsub"));
+        let (_caps_tx, caps_rx) =
+            tokio::sync::watch::channel(DmCapabilities::v2_durable_gossip_ready(vec![0xD0; 1184]));
+        let mut extensions = pubsub
+            .subscribe(crate::dm_capability::DM_CAPABILITY_DIGEST_TOPIC.to_string())
+            .await;
+        let mut responses = pubsub
+            .subscribe(DM_CAPABILITY_TARGETED_RESPONSE_TOPIC.to_string())
+            .await;
+        let service = CapabilityAdvertService::spawn(
+            Arc::clone(&pubsub),
+            signing,
+            self_agent,
+            MachineId([0x49; 32]),
+            caps_rx,
+            Arc::new(CapabilityStore::new()),
+            Duration::from_secs(ADVERT_PUBLISH_INTERVAL_SECS),
+            false,
+        )
+        .await
+        .expect("spawn on-demand service");
+        tokio::time::timeout(Duration::from_secs(3), extensions.recv())
+            .await
+            .expect("startup extension")
+            .expect("extension stream");
+
+        for _ in 0..3 {
+            publish_targeted_capability_request(&pubsub, self_agent, None)
+                .await
+                .expect("publish targeted request");
+            tokio::time::timeout(Duration::from_secs(3), responses.recv())
+                .await
+                .expect("each request is answered")
+                .expect("response stream");
+        }
+        tokio::time::timeout(Duration::from_secs(1), extensions.recv())
+            .await
+            .expect("the first request carries the extension")
+            .expect("extension stream");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), extensions.recv())
+                .await
+                .is_err(),
+            "later requests wait for the interval"
+        );
+        assert!(
+            crate::bandwidth_stats::stats()
+                .digest_extension_delayed
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= 2
         );
 
         service.abort();

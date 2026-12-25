@@ -10,6 +10,7 @@
 #   tests/leak_hunt_idle.sh [--duration-min 10] [--proof-dir proofs/leak-idle-<ts>]
 
 set -euo pipefail
+export X0X_TEST_ISOLATION=1
 
 DURATION_MIN=10
 PROOF_DIR=""

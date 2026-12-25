@@ -89,7 +89,7 @@ fn signed_test_card(
     revision: u64,
     withdrawn: bool,
 ) -> Value {
-    let now = 10_000 + revision;
+    let now = x0x::dm::now_unix_ms();
     let owner_hex = agent_hex(owner);
     let policy = x0x::groups::GroupPolicyPreset::PublicRequestSecure.to_policy();
     let mut card = GroupCard {
@@ -1688,9 +1688,7 @@ async fn withdrawn_card_supersedes_keyless_discovery_stub() {
         .send()
         .await
         .unwrap();
-    // 200 holds only because signed_test_card uses 1970 timestamps, so the
-    // cached live card has already expired before the withdrawal verdict.
-    assert_eq!(import_outsider.status(), StatusCode::OK);
+    assert_eq!(import_outsider.status(), StatusCode::CONFLICT);
 
     let state_after_outsider: Value = authed_client(&d)
         .get(d.url(&format!("/groups/{group_id}/state")))
@@ -2970,6 +2968,19 @@ async fn wp_c_491_restart_rehydrates_roster_clock_after_leave() {
         })
         .await,
         "alice never applied bob's self-leave before the restart"
+    );
+    // Alice's deferred TreeKEM rekey is a second commit after the leave. A snapshot
+    // taken between the two would differ from the state after the restart.
+    assert!(
+        wait_until(Duration::from_secs(60), || async {
+            group_state(alice, &group_id).await.is_some_and(|state| {
+                state["security_binding"]
+                    .as_str()
+                    .is_some_and(|binding| binding.starts_with("treekem:epoch=2"))
+            })
+        })
+        .await,
+        "alice never committed the rekey that follows bob's self-leave"
     );
     let pre_restart = group_state(alice, &group_id)
         .await

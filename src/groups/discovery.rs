@@ -226,6 +226,19 @@ pub struct DigestEntry {
 }
 
 impl DigestEntry {
+    /// Whether the advertised card has expired (see
+    /// [`GroupCard::is_expired_at`]). `0` states no expiry. A daemon from
+    /// before v0.68 keeps advertising expired cards; a pull for one brings
+    /// back a card that this node refuses.
+    #[must_use]
+    pub(crate) fn is_expired_at(&self, now_ms: u64) -> bool {
+        self.expires_at != 0
+            && self
+                .expires_at
+                .saturating_add(super::directory::MAX_CLOCK_SKEW_MS)
+                < now_ms
+    }
+
     /// Build a digest entry from a signed card.
     #[must_use]
     pub fn from_card(card: &GroupCard) -> Self {
@@ -448,6 +461,10 @@ impl DirectoryShardCache {
         revocations: &RevocationSet,
         floors: &DelegationFloorRegister,
     ) -> Result<CardVerdict, CardRefusal> {
+        // An expired withdrawal still removes a listing and stores nothing.
+        if !card.withdrawn && card.is_expired_at(now_ms) {
+            return Err(CardRefusal::Expired);
+        }
         let verdict_for = |cached: Option<&GroupCard>, cached_trust: Option<&CachedCardTrust>| {
             if card.withdrawn {
                 card.withdrawal_verdict_with_delegation(
@@ -664,6 +681,22 @@ impl DirectoryShardCache {
         }
         if let Some(recency) = self.recency.get_mut(&key) {
             recency.retain(|g| g != group_id);
+        }
+    }
+
+    /// Drop every expired card.
+    pub(crate) fn prune_expired(&mut self, now_ms: u64) {
+        let expired: Vec<(ShardKind, u32, String)> = self
+            .shards
+            .iter()
+            .flat_map(|(&(kind, shard), slot)| {
+                slot.values()
+                    .filter(|card| card.is_expired_at(now_ms))
+                    .map(move |card| (kind, shard, card.group_id.clone()))
+            })
+            .collect();
+        for (kind, shard, group_id) in &expired {
+            self.remove(*kind, *shard, group_id);
         }
     }
 
@@ -1043,6 +1076,30 @@ mod tests {
         let d = cache.shard_digest(ShardKind::Tag, 7);
         let ids: Vec<&str> = d.iter().map(|e| e.group_id.as_str()).collect();
         assert_eq!(ids, vec!["gA", "gB", "gC"]);
+    }
+
+    #[test]
+    fn pruning_removes_expired_live_and_withdrawn_cards_from_the_digest() {
+        let now = 100 * 60 * 60 * 1_000;
+        let allowance = crate::groups::MAX_CLOCK_SKEW_MS;
+        let mut cache = DirectoryShardCache::default();
+        for (id, withdrawn, expires_at) in [
+            ("live", false, now),
+            ("inside", false, now - allowance),
+            ("expired", false, now - allowance - 1),
+            ("deleted", true, now - allowance - 1),
+        ] {
+            let mut card = make_card(id, 1, withdrawn);
+            card.expires_at = expires_at;
+            cache.insert(ShardKind::Tag, 7, card);
+        }
+        cache.prune_expired(now);
+        let ids: Vec<String> = cache
+            .shard_digest(ShardKind::Tag, 7)
+            .into_iter()
+            .map(|entry| entry.group_id)
+            .collect();
+        assert_eq!(ids, ["inside", "live"]);
     }
 
     #[test]

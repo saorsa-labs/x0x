@@ -387,6 +387,7 @@ fn spawn_x0xd(binary: &Path, config_path: &Path, stderr_log: Option<&Path>) -> C
         .arg(config_path)
         .arg("--skip-update-check")
         .arg("--no-hard-coded-bootstrap")
+        .env("X0X_TEST_ISOLATION", "1")
         .stdout(Stdio::null());
     if let Some(path) = stderr_log {
         let file = std::fs::OpenOptions::new()

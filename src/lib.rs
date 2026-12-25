@@ -189,6 +189,7 @@ pub mod direct;
 /// recipient-specific inbox topics, dedupe, and application-layer ACKs.
 pub mod dm;
 
+mod bandwidth_stats;
 /// Mesh-wide DM capability advertisement + cache. Senders consult this
 /// store to decide whether to use the gossip DM path or fall back to
 /// raw-QUIC for a given recipient.
@@ -1075,6 +1076,8 @@ pub struct Agent {
     /// applying a new revocation (rare) and when persisting to disk.
     revocation_set: std::sync::Arc<tokio::sync::RwLock<revocation::RevocationSet>>,
     revocation_snapshot_gate: std::sync::Arc<std::sync::Mutex<RevocationSnapshotGate>>,
+    /// See [`HeartbeatCarriers`].
+    heartbeat_carriers: SharedHeartbeatCarriers,
     revocation_snapshot_wake: std::sync::Arc<tokio::sync::Notify>,
     revocation_snapshot_worker_started: std::sync::atomic::AtomicBool,
     /// ADR 0110 §1: the S4 intake queue. Every route that inserts a
@@ -4961,7 +4964,17 @@ async fn apply_legacy_revocation_records_notifying(
         // group admin's eviction removes its member row, so the evidence
         // goes away. Mark the subjects first, from every source, by the
         // same rule as the heartbeat (`SeenEvidence`).
-        SeenEvidence::gather(seen).await.mark(revocation_set).await;
+        let marked = SeenEvidence::gather(seen).await.mark(revocation_set).await;
+        // A marked subject whose record did not arrive in this batch was held
+        // back until now, so no peer has had it from this node.
+        let held_back = marked.iter().any(|subject| {
+            !newly_inserted
+                .iter()
+                .any(|record| revocation::SeenSubject::of(&record.subject) == Some(*subject))
+        });
+        if held_back {
+            revocation_set.write().await.note_local_publish();
+        }
         for record in newly_inserted {
             match &record.subject {
                 revocation::RevokedSubject::Agent(agent_id) => {
@@ -7549,10 +7562,78 @@ pub struct AgentBuilder {
 /// reads the newest name and is also published and written last.
 type OwnAnnounceOrder = std::sync::Arc<tokio::sync::Mutex<()>>;
 
-/// Heartbeats between unconditional move-activation republishes (12 × the
-/// default 600 s heartbeat = 2 h), the backstop behind the triggers of
-/// [`MoveActivationGate`].
-const MOVE_ACTIVATION_FALLBACK_TICKS: u64 = 12;
+/// Time between unconditional republishes of the revocation set and of the
+/// move activation bundles: the backstop for a node that joined or recovered
+/// in a partition.
+const HEARTBEAT_FALLBACK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(7_200);
+
+/// Whether the backstop publish is due at `now`. `slack` lets a beat that
+/// lands slightly before the interval publish, so timer drift does not put
+/// the publish off by a whole heartbeat.
+fn heartbeat_fallback_due(
+    last_full_publish: Option<std::time::Instant>,
+    now: std::time::Instant,
+    slack: std::time::Duration,
+) -> bool {
+    last_full_publish.is_none_or(|last| {
+        now.saturating_duration_since(last).saturating_add(slack) >= HEARTBEAT_FALLBACK_INTERVAL
+    })
+}
+
+/// What the heartbeat last published of the control carriers. One agent has
+/// one, shared by its periodic heartbeat, its delayed start-up announce and
+/// every off-cycle announce, so an extra announce is not a first beat.
+#[derive(Debug, Default)]
+struct HeartbeatCarriers {
+    move_activation: MoveActivationGate,
+    revocation: RevocationRepublishGate,
+}
+
+type SharedHeartbeatCarriers = std::sync::Arc<tokio::sync::Mutex<HeartbeatCarriers>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RevocationRepublish {
+    Change,
+    Fallback,
+}
+
+/// Decides when the heartbeat publishes the full revocation set again.
+#[derive(Debug, Default)]
+struct RevocationRepublishGate {
+    /// `RevocationSet::local_publish_generation` at the last full publish.
+    published_generation: u64,
+    last_full_publish: Option<std::time::Instant>,
+}
+
+impl RevocationRepublishGate {
+    fn due(
+        &self,
+        local_publish_generation: u64,
+        now: std::time::Instant,
+        slack: std::time::Duration,
+    ) -> Option<RevocationRepublish> {
+        if local_publish_generation != self.published_generation {
+            Some(RevocationRepublish::Change)
+        } else if heartbeat_fallback_due(self.last_full_publish, now, slack) {
+            Some(RevocationRepublish::Fallback)
+        } else {
+            None
+        }
+    }
+
+    /// Only a full publish is recorded, so the next beat retries a failed one.
+    fn record_outcome(
+        &mut self,
+        local_publish_generation: u64,
+        now: std::time::Instant,
+        all_sent: bool,
+    ) {
+        if all_sent {
+            self.published_generation = local_publish_generation;
+            self.last_full_publish = Some(now);
+        }
+    }
+}
 
 /// Decides when the heartbeat republishes the move activation bundles on
 /// `MOVE_ACTIVATION_TOPIC` (#1964 / PR #2103).
@@ -7561,13 +7642,14 @@ const MOVE_ACTIVATION_FALLBACK_TICKS: u64 = 12;
 /// published in full, (b) a connected peer is present that was not
 /// connected at the previous beat (a late joiner or a peer back from a
 /// partition), (c) the previous publish failed, or (d) every
-/// [`MOVE_ACTIVATION_FALLBACK_TICKS`] beats. The fingerprint is recorded
+/// [`HEARTBEAT_FALLBACK_INTERVAL`]. The fingerprint is recorded
 /// only after every bundle was published, so a failure is retried on the
 /// next beat. The peer set held is the connected set of the last beat, so
 /// it is bounded by the connection limit.
 #[derive(Debug, Default)]
 struct MoveActivationGate {
     last_published: Option<[u8; 32]>,
+    last_full_publish: Option<std::time::Instant>,
     retry_pending: bool,
     last_peers: std::collections::HashSet<[u8; 32]>,
 }
@@ -7591,7 +7673,8 @@ impl MoveActivationGate {
         &mut self,
         fingerprint: [u8; 32],
         peers: impl IntoIterator<Item = [u8; 32]>,
-        tick: u64,
+        now: std::time::Instant,
+        slack: std::time::Duration,
     ) -> bool {
         let peers: std::collections::HashSet<[u8; 32]> = peers.into_iter().collect();
         let newly_seen = peers.iter().any(|peer| !self.last_peers.contains(peer));
@@ -7599,14 +7682,15 @@ impl MoveActivationGate {
         self.last_published != Some(fingerprint)
             || newly_seen
             || self.retry_pending
-            || tick.is_multiple_of(MOVE_ACTIVATION_FALLBACK_TICKS)
+            || heartbeat_fallback_due(self.last_full_publish, now, slack)
     }
 
     /// Record a publish attempt. Only a fully successful one stores the
     /// fingerprint; a failed one makes the next beat publish again.
-    fn record_outcome(&mut self, fingerprint: [u8; 32], all_sent: bool) {
+    fn record_outcome(&mut self, fingerprint: [u8; 32], now: std::time::Instant, all_sent: bool) {
         if all_sent {
             self.last_published = Some(fingerprint);
+            self.last_full_publish = Some(now);
             self.retry_pending = false;
         } else {
             self.retry_pending = true;
@@ -7621,7 +7705,7 @@ const REVOCATION_SNAPSHOT_BOOT_GRACE: std::time::Duration = std::time::Duration:
 const REVOCATION_SNAPSHOT_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(600);
 const REVOCATION_SNAPSHOT_LRU_CAP: usize = 4_096;
 const REVOCATION_SNAPSHOT_BUCKET_BURST: u32 = 2;
-const REVOCATION_SNAPSHOT_BUCKET_REFILL: std::time::Duration = std::time::Duration::from_secs(60);
+const REVOCATION_SNAPSHOT_BUCKET_REFILL: std::time::Duration = std::time::Duration::from_secs(300);
 const REVOCATION_SNAPSHOT_MAX_BATCHES: usize = 4;
 const REVOCATION_SNAPSHOT_BATCH_PACING: std::time::Duration = std::time::Duration::from_millis(250);
 const REVOCATION_SNAPSHOT_BATCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(4);
@@ -8094,7 +8178,11 @@ where
 
     let (publish_lock, snapshot_preempt, initial_generation) = {
         let set = revocation_set.read().await;
-        (set.publish_lock(), set.snapshot_preempt(), set.generation())
+        (
+            set.publish_lock(),
+            set.snapshot_preempt(),
+            set.published_set_generation(),
+        )
     };
 
     let mut carrier_outcomes = [
@@ -8142,7 +8230,7 @@ where
     let (generation, carriers) = {
         let set = revocation_set.read().await;
         (
-            set.generation(),
+            set.published_set_generation(),
             REVOCATION_SNAPSHOT_CARRIERS.map(|topic| (topic, build_batches(&set, topic))),
         )
     };
@@ -8334,6 +8422,31 @@ where
     }
 }
 
+/// Count one finished snapshot round by outcome and, when a carrier went
+/// out, by trigger.
+fn note_snapshot_round(
+    stats: &bandwidth_stats::BandwidthStats,
+    trigger: SnapshotTrigger,
+    report: &RevocationSnapshotRoundReport,
+) {
+    bandwidth_stats::bump(if report.aborted_early {
+        &stats.snapshot_aborted
+    } else if report.any_open_carrier_sent {
+        &stats.snapshot_sent
+    } else {
+        &stats.snapshot_not_sent
+    });
+    if report.any_open_carrier_sent {
+        bandwidth_stats::bump(match trigger {
+            SnapshotTrigger::New => &stats.revocation_publish_snapshot_new,
+            SnapshotTrigger::Reconnect => &stats.revocation_publish_snapshot_reconnect,
+            SnapshotTrigger::GenerationBypass => {
+                &stats.revocation_publish_snapshot_generation_bypass
+            }
+        });
+    }
+}
+
 async fn run_revocation_snapshot_round(
     revocation_set: &tokio::sync::RwLock<revocation::RevocationSet>,
     runtime: &gossip::GossipRuntime,
@@ -8388,13 +8501,8 @@ struct HeartbeatContext {
     /// Local revocation set — piggybacked on heartbeats for partition-
     /// tolerant eventual propagation (on-change + periodic fallback).
     revocation_set: std::sync::Arc<tokio::sync::RwLock<revocation::RevocationSet>>,
-    /// Last `change_generation` the piggyback broadcast saw. Unchanged set
-    /// ⇒ skip the publish (except the periodic fallback below).
-    last_revocation_generation: std::sync::atomic::AtomicU64,
-    /// #1964: when the heartbeat republishes the move activation bundles.
-    move_activation_gate: std::sync::Mutex<MoveActivationGate>,
-    /// Heartbeat tick counter for the periodic revocation fallback.
-    heartbeat_tick: std::sync::atomic::AtomicU64,
+    /// Shared with `Agent::heartbeat_carriers`.
+    carriers: SharedHeartbeatCarriers,
     /// L3 retirement flip: publish the legacy V2 announce set only when true.
     legacy_announce: bool,
     /// ADR-0035 metering: relay/coordinator selection-skew counters.
@@ -8870,19 +8978,17 @@ impl HeartbeatContext {
             return Ok(());
         }
 
-        // Heartbeat tick for the periodic fallbacks below (tick 0 = first
-        // beat, which is always a fallback beat).
-        const REVOCATION_FALLBACK_TICKS: u64 = 12;
-        let tick = self
-            .heartbeat_tick
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let is_fallback = tick.is_multiple_of(REVOCATION_FALLBACK_TICKS);
+        // One announce at a time: an off-cycle announce that overlaps a beat
+        // must see what that beat published.
+        let mut carriers = self.carriers.lock().await;
+        let beat_at = std::time::Instant::now();
+        let slack = std::time::Duration::from_secs(self.interval_secs.min(600) / 2);
 
         // ADR-0043 §3.3: activation-bundle republication for late joiners
         // — the latest bundle alone suffices for tombstones + placement.
         // #1964 / PR #2103: no longer every heartbeat. `MoveActivationGate`
         // publishes on a change of the bundle set, when a connected peer is
-        // newly seen, after a failed publish, and every 12th beat.
+        // newly seen, after a failed publish, and every 2 h.
         {
             let serialized_bundles: Vec<Vec<u8>> = {
                 let state = self.move_state.read().await;
@@ -8902,11 +9008,9 @@ impl HeartbeatContext {
                 .map(|peer| peer.0)
                 .collect();
             let fingerprint = MoveActivationGate::fingerprint(&serialized_bundles);
-            let due = match self.move_activation_gate.lock() {
-                Ok(mut gate) => gate.publish_due(fingerprint, peers, tick),
-                // A poisoned gate fails open: publish, as before #1964.
-                Err(_) => true,
-            };
+            let due = carriers
+                .move_activation
+                .publish_due(fingerprint, peers, beat_at, slack);
             if due && !serialized_bundles.is_empty() {
                 let mut all_sent = true;
                 for bytes in serialized_bundles {
@@ -8920,9 +9024,9 @@ impl HeartbeatContext {
                         tracing::debug!("heartbeat: move activation publish failed: {e}");
                     }
                 }
-                if let Ok(mut gate) = self.move_activation_gate.lock() {
-                    gate.record_outcome(fingerprint, all_sent);
-                }
+                carriers
+                    .move_activation
+                    .record_outcome(fingerprint, beat_at, all_sent);
             }
         }
 
@@ -8935,10 +9039,12 @@ impl HeartbeatContext {
         //    grant is past its signed expiry goes. Agent, machine and
         //    binding records are never removed because of their age
         //    (#1108): an age sweep made a revoked key valid again.
-        // 2. Publish the full set only when the change_generation advanced
-        //    since our last broadcast (a record was inserted or collected).
-        // 3. Every 12th heartbeat (12 × 600 s = 2 h at the default
-        //    IDENTITY_HEARTBEAT_INTERVAL_SECS), republish regardless
+        // 2. Publish the full set only when local_publish_generation
+        //    advanced since our last broadcast. A record that gossip
+        //    delivered does not advance it: the tree already carried that
+        //    record to the peers, and a publish by every node that learned
+        //    it is an N-fold flood of the whole set.
+        // 3. Every HEARTBEAT_FALLBACK_INTERVAL, republish regardless
         //    — the partition-tolerance fallback for nodes that joined or
         //    recovered mid-partition.
         //
@@ -8959,8 +9065,7 @@ impl HeartbeatContext {
 
             // #1863: a held self-revocation of a subject this node has
             // now seen joins the published set at once.
-            let newly_seen =
-                mark_seen_revocation_subjects(&self.revocation_set, &self.revocation_seen).await;
+            mark_seen_revocation_subjects(&self.revocation_set, &self.revocation_seen).await;
             crate::identity_authority::set_revocation_stranger_self_held(
                 self.revocation_set
                     .read()
@@ -8968,15 +9073,10 @@ impl HeartbeatContext {
                     .stranger_self_revocation_count() as u64,
             );
 
-            let current_gen = self.revocation_set.read().await.generation();
-            let last_gen = self
-                .last_revocation_generation
-                .load(std::sync::atomic::Ordering::Relaxed);
-            let changed = current_gen != last_gen;
-
-            if !changed && !is_fallback && !newly_seen {
+            let current_gen = self.revocation_set.read().await.local_publish_generation();
+            let Some(trigger) = carriers.revocation.due(current_gen, beat_at, slack) else {
                 return Ok(());
-            }
+            };
 
             // ADR-0043 §7.4: ad-hoc binding tombstones ride the v2
             // topic (binding records only — the v1 batch stays
@@ -8987,13 +9087,13 @@ impl HeartbeatContext {
             // whole). The v1 batch stays byte-identical for old peers.
             let publish_lock = self.revocation_set.read().await.publish_lock();
             let _one_round = publish_lock.lock().await;
-            let carriers = {
+            let topic_batches = {
                 let set = self.revocation_set.read().await;
                 [REVOCATION_V2_TOPIC, REVOCATION_V3_TOPIC, REVOCATION_TOPIC]
                     .map(|topic| (topic, revocation_heartbeat_batches(&set, topic)))
             };
             let mut all_sent = true;
-            for (topic, encoded) in carriers {
+            for (topic, encoded) in topic_batches {
                 match encoded {
                     Ok(batches) => {
                         for bytes in batches {
@@ -9020,14 +9120,16 @@ impl HeartbeatContext {
                     }
                 }
             }
-            // A failed batch on ANY carrier leaves the generation behind,
-            // so the next heartbeat publishes the set again. An empty set
-            // also advances the tracker, so an emptied set does not
-            // re-enter on every tick.
-            if all_sent {
-                self.last_revocation_generation
-                    .store(current_gen, std::sync::atomic::Ordering::Relaxed);
-            }
+            // A failed batch on ANY carrier leaves the gate as it was, so the
+            // next heartbeat publishes the set again.
+            carriers
+                .revocation
+                .record_outcome(current_gen, beat_at, all_sent);
+            let stats = bandwidth_stats::stats();
+            bandwidth_stats::bump(match trigger {
+                RevocationRepublish::Change => &stats.revocation_publish_heartbeat_change,
+                RevocationRepublish::Fallback => &stats.revocation_publish_heartbeat_fallback,
+            });
         }
 
         Ok(())
@@ -9253,9 +9355,12 @@ impl SeenEvidence {
         }
     }
 
-    /// Mark the held strangers that this evidence shows as seen. Returns
-    /// `true` when the published set changed.
-    async fn mark(&self, revocation_set: &tokio::sync::RwLock<revocation::RevocationSet>) -> bool {
+    /// Mark the held strangers that this evidence shows as seen. Returns the
+    /// subjects whose records joined the published set.
+    async fn mark(
+        &self,
+        revocation_set: &tokio::sync::RwLock<revocation::RevocationSet>,
+    ) -> Vec<revocation::SeenSubject> {
         let strangers = revocation_set
             .read()
             .await
@@ -9276,7 +9381,10 @@ impl SeenEvidence {
             let related = related(ask_groups).await;
             seen.extend(related.into_iter().map(revocation::SeenSubject::Agent));
         }
-        !seen.is_empty() && revocation_set.write().await.mark_seen(seen)
+        if seen.is_empty() {
+            return Vec::new();
+        }
+        revocation_set.write().await.mark_seen(seen)
     }
 }
 
@@ -9328,10 +9436,15 @@ async fn mark_seen_revocation_subjects(
     if revocation_set.read().await.stranger_self_revocation_count() == 0 {
         return false;
     }
-    SeenEvidence::gather(sources)
+    let marked = SeenEvidence::gather(sources)
         .await
         .mark(revocation_set)
-        .await
+        .await;
+    if marked.is_empty() {
+        return false;
+    }
+    revocation_set.write().await.note_local_publish();
+    true
 }
 
 /// File (in the identity dir) holding ADR-0070 share-grant revocations.
@@ -21356,9 +21469,7 @@ impl Agent {
                 user_identity_consented: std::sync::Arc::clone(&self.user_identity_consented),
                 allow_local_discovery_addrs: allow_local_discovery_addresses(network.config()),
                 revocation_set: std::sync::Arc::clone(&self.revocation_set),
-                last_revocation_generation: std::sync::atomic::AtomicU64::new(0),
-                move_activation_gate: std::sync::Mutex::new(MoveActivationGate::default()),
-                heartbeat_tick: std::sync::atomic::AtomicU64::new(0),
+                carriers: std::sync::Arc::clone(&self.heartbeat_carriers),
                 verified_cert_tx: std::sync::Arc::clone(&self.verified_cert_tx),
                 discovery_event_tx: std::sync::Arc::clone(&self.discovery_event_tx),
                 machine_kem_public: self.machine_kem_public_key(),
@@ -23437,7 +23548,7 @@ impl Agent {
     ) -> error::Result<()> {
         // 1. Verify and insert (under the #926 barrier if it is a
         //    share-grant revocation).
-        let newly_revoked_machine = {
+        let (inserted, newly_revoked_machine) = {
             let _share_grant_barrier = self
                 .owner_trust
                 .share_grant_revocation_barrier(std::iter::once(&record), &self.revocation_set)
@@ -23452,12 +23563,13 @@ impl Agent {
                 // revocations (`revoke_as_owner`, self-revocation).
                 Ok(true) => {
                     self.s4_revocation_intake.note_verified(&record);
-                    match record.subject {
+                    let machine = match record.subject {
                         revocation::RevokedSubject::Machine(machine_id) => Some(machine_id),
                         _ => None,
-                    }
+                    };
+                    (true, machine)
                 }
-                Ok(false) => None,
+                Ok(false) => (false, None),
                 Err(e) => {
                     return Err(error::IdentityError::CertificateVerification(format!(
                         "revocation rejected: {e}"
@@ -23536,10 +23648,18 @@ impl Agent {
         // operator's self-revocation of this agent or machine is always
         // seen, so it is in the immediate publish. A stranger's record
         // handed over by S4 stays unpublished.
-        SeenEvidence::gather(&self.revocation_seen_sources())
+        let marked = SeenEvidence::gather(&self.revocation_seen_sources())
             .await
             .mark(&self.revocation_set)
             .await;
+        // The publish below ignores a send error, so the next heartbeat
+        // publishes the set once more.
+        {
+            let mut set = self.revocation_set.write().await;
+            if !marked.is_empty() || (inserted && set.publishes(&record)) {
+                set.note_local_publish();
+            }
+        }
 
         // 3. Evict from caches.
         self.evict_revoked_subject(&record.subject).await;
@@ -23563,6 +23683,9 @@ impl Agent {
             };
             let records = revocation_publish_records(&*self.revocation_set.read().await, topic);
             if let Ok(batches) = revocation::encode_revocation_batches(&records) {
+                if !batches.is_empty() {
+                    bandwidth_stats::bump(&bandwidth_stats::stats().revocation_publish_local);
+                }
                 for bytes in batches {
                     let _ = rt
                         .pubsub()
@@ -25690,7 +25813,7 @@ impl Agent {
                     .into_iter()
                     .map(|peer| peer.0)
                     .collect();
-                let current_gen = revocation_set.read().await.generation();
+                let current_gen = revocation_set.read().await.published_set_generation();
                 let upload_fault = network.upload_cap().fault().is_some();
                 let now = std::time::Instant::now();
 
@@ -25701,7 +25824,9 @@ impl Agent {
                     guard.poll(now, &live_peers, current_gen, upload_fault)
                 };
 
+                let stats = bandwidth_stats::stats();
                 for peer in &poll.dropped_never_admitted {
+                    bandwidth_stats::bump(&stats.snapshot_never_admitted);
                     tracing::debug!(
                         target = %hex::encode(peer),
                         skipped_reason = "never_admitted",
@@ -25709,6 +25834,7 @@ impl Agent {
                     );
                 }
                 for peer in &poll.dropped_disconnected {
+                    bandwidth_stats::bump(&stats.snapshot_disconnected);
                     tracing::debug!(
                         target = %hex::encode(peer),
                         skipped_reason = "disconnected",
@@ -25716,6 +25842,7 @@ impl Agent {
                     );
                 }
                 for peer in &poll.skipped_cooldown {
+                    bandwidth_stats::bump(&stats.snapshot_skipped_cooldown);
                     tracing::debug!(
                         target = %hex::encode(peer),
                         generation = current_gen,
@@ -25750,6 +25877,7 @@ impl Agent {
                                 .unwrap_or("none"),
                             "revocation snapshot round finished"
                         );
+                        note_snapshot_round(stats, plan.trigger, &report);
                         let done_at = std::time::Instant::now();
                         let Ok(mut guard) = gate.lock() else {
                             break;
@@ -25763,6 +25891,7 @@ impl Agent {
                         guard.next_wake_after_round(done_at)
                     }
                     SnapshotPollOutcome::SkippedUploadFault { target, next_wake } => {
+                        bandwidth_stats::bump(&stats.snapshot_upload_fault);
                         tracing::debug!(
                             target = %hex::encode(target),
                             generation = current_gen,
@@ -25772,6 +25901,7 @@ impl Agent {
                         Some(next_wake)
                     }
                     SnapshotPollOutcome::BucketEmpty { target, next_wake } => {
+                        bandwidth_stats::bump(&stats.snapshot_bucket_empty);
                         tracing::debug!(
                             target = %hex::encode(target),
                             generation = current_gen,
@@ -27031,9 +27161,7 @@ impl Agent {
             user_identity_consented: std::sync::Arc::clone(&self.user_identity_consented),
             allow_local_discovery_addrs: allow_local_discovery_addresses(network.config()),
             revocation_set: std::sync::Arc::clone(&self.revocation_set),
-            last_revocation_generation: std::sync::atomic::AtomicU64::new(0),
-            move_activation_gate: std::sync::Mutex::new(MoveActivationGate::default()),
-            heartbeat_tick: std::sync::atomic::AtomicU64::new(0),
+            carriers: std::sync::Arc::clone(&self.heartbeat_carriers),
             verified_cert_tx: std::sync::Arc::clone(&self.verified_cert_tx),
             discovery_event_tx: std::sync::Arc::clone(&self.discovery_event_tx),
             machine_kem_public: self.machine_kem_public_key(),
@@ -28536,9 +28664,7 @@ impl Agent {
             allow_local_discovery_addrs,
             selection_skew: std::sync::Arc::clone(&self.selection_skew),
             revocation_set: std::sync::Arc::clone(&self.revocation_set),
-            last_revocation_generation: std::sync::atomic::AtomicU64::new(0),
-            move_activation_gate: std::sync::Mutex::new(MoveActivationGate::default()),
-            heartbeat_tick: std::sync::atomic::AtomicU64::new(0),
+            carriers: std::sync::Arc::clone(&self.heartbeat_carriers),
             legacy_announce: self.legacy_announce,
             machine_kem_public: self.machine_kem_public_key(),
             move_state: std::sync::Arc::clone(&self.move_state),
@@ -33129,6 +33255,7 @@ impl AgentBuilder {
             same_owner_warm_dedupe: std::sync::Arc::new(std::sync::Mutex::new(
                 crate::dm_inbox::SameOwnerWarmDedupe::new(),
             )),
+            heartbeat_carriers: SharedHeartbeatCarriers::default(),
             revocation_snapshot_gate: std::sync::Arc::new(std::sync::Mutex::new(
                 RevocationSnapshotGate::new(std::time::Instant::now()),
             )),
@@ -54130,7 +54257,9 @@ mod tests {
         assert!(set
             .verify_and_insert(seen_record.clone(), None)
             .expect("insert"));
-        assert!(set.mark_seen([revocation::SeenSubject::Agent(seen.agent_id())]));
+        assert!(!set
+            .mark_seen([revocation::SeenSubject::Agent(seen.agent_id())])
+            .is_empty());
         let records = revocation_publish_records(&set, REVOCATION_TOPIC);
         let mut sent = Vec::new();
         for batch in revocation::encode_revocation_batches(&records).expect("encode") {
@@ -54150,25 +54279,38 @@ mod tests {
         assert!(revocation_publish_records(&set, "x0x.other").is_empty());
     }
 
+    /// Test clock for the heartbeat gates: `beats` heartbeats of 600 s.
+    fn beat_at(start: std::time::Instant, beats: u64) -> std::time::Instant {
+        start + std::time::Duration::from_secs(beats * 600)
+    }
+
+    const BEAT_SLACK: std::time::Duration = std::time::Duration::from_secs(300);
+
     /// #1964 / PR #2103 (B3): an unchanged bundle set with no new peer
     /// stays quiet between backstop beats; a changed set publishes.
     #[test]
     fn move_activation_gate_publishes_on_change_and_backstop_only_1964() {
+        let t0 = std::time::Instant::now();
         let mut gate = MoveActivationGate::default();
         let fp_a = MoveActivationGate::fingerprint(&[vec![1, 2, 3]]);
         let fp_b = MoveActivationGate::fingerprint(&[vec![1, 2, 4]]);
         let peers = [[7u8; 32]];
-        assert!(gate.publish_due(fp_a, peers, 0), "first beat publishes");
-        gate.record_outcome(fp_a, true);
-        for tick in 1..MOVE_ACTIVATION_FALLBACK_TICKS {
-            assert!(!gate.publish_due(fp_a, peers, tick), "quiet at tick {tick}");
+        assert!(gate.publish_due(fp_a, peers, t0, BEAT_SLACK), "first beat");
+        gate.record_outcome(fp_a, t0, true);
+        for beat in 1..12 {
+            assert!(
+                !gate.publish_due(fp_a, peers, beat_at(t0, beat), BEAT_SLACK),
+                "quiet at beat {beat}"
+            );
         }
+        let backstop = beat_at(t0, 12);
+        assert!(gate.publish_due(fp_a, peers, backstop, BEAT_SLACK));
+        gate.record_outcome(fp_a, backstop, true);
+        assert!(!gate.publish_due(fp_a, peers, beat_at(t0, 13), BEAT_SLACK));
         assert!(
-            gate.publish_due(fp_a, peers, MOVE_ACTIVATION_FALLBACK_TICKS),
-            "backstop beat publishes"
+            gate.publish_due(fp_b, peers, beat_at(t0, 13), BEAT_SLACK),
+            "a changed set publishes"
         );
-        gate.record_outcome(fp_a, true);
-        assert!(gate.publish_due(fp_b, peers, 13), "a changed set publishes");
     }
 
     /// #1964 / PR #2103 (B3): a peer connected since the previous beat
@@ -54176,19 +54318,26 @@ mod tests {
     /// the tombstones.
     #[test]
     fn move_activation_gate_publishes_when_a_peer_is_newly_seen_1964() {
+        let t0 = std::time::Instant::now();
         let mut gate = MoveActivationGate::default();
         let fp = MoveActivationGate::fingerprint(&[vec![9]]);
-        assert!(gate.publish_due(fp, [[1u8; 32]], 0));
-        gate.record_outcome(fp, true);
-        assert!(!gate.publish_due(fp, [[1u8; 32]], 1));
+        let due = |gate: &mut MoveActivationGate, peers: &[[u8; 32]], beat| {
+            let now = beat_at(t0, beat);
+            let due = gate.publish_due(fp, peers.iter().copied(), now, BEAT_SLACK);
+            if due {
+                gate.record_outcome(fp, now, true);
+            }
+            due
+        };
+        assert!(due(&mut gate, &[[1u8; 32]], 0));
+        assert!(!due(&mut gate, &[[1u8; 32]], 1));
         assert!(
-            gate.publish_due(fp, [[1u8; 32], [2u8; 32]], 2),
+            due(&mut gate, &[[1u8; 32], [2u8; 32]], 2),
             "a newly seen peer must trigger a publish"
         );
-        gate.record_outcome(fp, true);
-        assert!(!gate.publish_due(fp, [[1u8; 32], [2u8; 32]], 3));
+        assert!(!due(&mut gate, &[[1u8; 32], [2u8; 32]], 3));
         assert!(
-            !gate.publish_due(fp, [[1u8; 32]], 4),
+            !due(&mut gate, &[[1u8; 32]], 4),
             "a peer leaving is not a trigger"
         );
     }
@@ -54197,20 +54346,262 @@ mod tests {
     /// fingerprint, so the next beat publishes again.
     #[test]
     fn move_activation_gate_retries_after_a_failed_publish_1964() {
+        let t0 = std::time::Instant::now();
         let mut gate = MoveActivationGate::default();
         let fp = MoveActivationGate::fingerprint(&[vec![5]]);
-        assert!(gate.publish_due(fp, [[1u8; 32]], 0));
-        gate.record_outcome(fp, false);
+        let peers = [[1u8; 32]];
+        assert!(gate.publish_due(fp, peers, t0, BEAT_SLACK));
+        gate.record_outcome(fp, t0, false);
+        let retry = beat_at(t0, 1);
         assert!(
-            gate.publish_due(fp, [[1u8; 32]], 1),
+            gate.publish_due(fp, peers, retry, BEAT_SLACK),
             "failed publish is retried"
         );
-        gate.record_outcome(fp, true);
-        assert!(!gate.publish_due(fp, [[1u8; 32]], 2));
+        gate.record_outcome(fp, retry, true);
+        assert!(!gate.publish_due(fp, peers, beat_at(t0, 2), BEAT_SLACK));
         // A failed retry of an already-published set is also retried.
-        assert!(gate.publish_due(fp, [[1u8; 32]], 12));
-        gate.record_outcome(fp, false);
-        assert!(gate.publish_due(fp, [[1u8; 32]], 13));
+        let backstop = beat_at(t0, 13);
+        assert!(gate.publish_due(fp, peers, backstop, BEAT_SLACK));
+        gate.record_outcome(fp, backstop, false);
+        assert!(gate.publish_due(fp, peers, beat_at(t0, 14), BEAT_SLACK));
+    }
+
+    /// The backstop is 2 h of elapsed time. Off-cycle announces share the
+    /// gate, so they neither publish the set again nor move the backstop.
+    #[test]
+    fn revocation_republish_gate_keeps_a_two_hour_fallback_across_extra_beats() {
+        let t0 = std::time::Instant::now();
+        let mut gate = RevocationRepublishGate::default();
+        assert_eq!(
+            gate.due(0, t0, BEAT_SLACK),
+            Some(RevocationRepublish::Fallback),
+            "the first beat publishes"
+        );
+        gate.record_outcome(0, t0, true);
+        for beat in 1..12 {
+            for extra in [0, 20, 40] {
+                let now = beat_at(t0, beat) + std::time::Duration::from_secs(extra);
+                assert_eq!(gate.due(0, now, BEAT_SLACK), None, "beat {beat} + {extra}s");
+            }
+        }
+        // The timer beat may land just before the full interval.
+        let early = beat_at(t0, 12) - std::time::Duration::from_secs(3);
+        assert_eq!(
+            gate.due(0, early, BEAT_SLACK),
+            Some(RevocationRepublish::Fallback)
+        );
+    }
+
+    #[test]
+    fn revocation_republish_gate_publishes_once_per_change_and_retries_a_failure() {
+        let t0 = std::time::Instant::now();
+        let mut gate = RevocationRepublishGate::default();
+        gate.record_outcome(0, t0, true);
+        let first = beat_at(t0, 1);
+        assert_eq!(
+            gate.due(1, first, BEAT_SLACK),
+            Some(RevocationRepublish::Change)
+        );
+        gate.record_outcome(1, first, false);
+        let second = beat_at(t0, 2);
+        assert_eq!(
+            gate.due(1, second, BEAT_SLACK),
+            Some(RevocationRepublish::Change),
+            "a failed publish is retried"
+        );
+        gate.record_outcome(1, second, true);
+        assert_eq!(gate.due(1, beat_at(t0, 3), BEAT_SLACK), None);
+    }
+
+    /// A revocation learned from gossip does not make this node flood its
+    /// set, and a peer that reconnects inside its cooldown still gets it.
+    #[tokio::test]
+    async fn a_gossip_learned_revocation_is_not_echoed_but_reaches_a_reconnecting_peer() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (set, intake, sources, contacts, discovery, machines) = ingest_1863_fixture(dir.path());
+        let known = identity::AgentKeypair::generate().expect("known");
+        let older = identity::AgentKeypair::generate().expect("older");
+        contacts
+            .write()
+            .await
+            .set_trust(&known.agent_id(), contacts::TrustLevel::Known);
+
+        let t0 = std::time::Instant::now();
+        let peer = test_machine_id(1);
+        let mut snapshots = RevocationSnapshotGate::new(t0);
+        snapshots.arm_cooldown(peer, t0, set.read().await.published_set_generation());
+
+        let ingest = |kp: &identity::AgentKeypair| {
+            apply_legacy_revocation_records(
+                vec![self_revocation_at(kp, 1_000)],
+                std::collections::HashMap::new(),
+                &set,
+                &intake,
+                Some(dir.path().to_path_buf()),
+                &sources,
+                &discovery,
+                &machines,
+                None,
+            )
+        };
+
+        // A stranger's record is withheld: neither counter moves.
+        ingest(&older).await;
+        assert_eq!(set.read().await.published_set_generation(), 0);
+        assert_eq!(set.read().await.local_publish_generation(), 0);
+
+        ingest(&known).await;
+        let published = set.read().await.published_set_generation();
+        assert_eq!(published, 1, "the record joined the published set");
+        assert_eq!(
+            set.read().await.local_publish_generation(),
+            0,
+            "no heartbeat republish for a record that gossip delivered"
+        );
+        assert_eq!(
+            snapshots.classify_cooldown(peer, t0 + std::time::Duration::from_secs(5), published),
+            Some(SnapshotTrigger::GenerationBypass)
+        );
+
+        // The older withheld record becomes publishable while another record
+        // is ingested. No peer had it from this node, so it is published.
+        contacts
+            .write()
+            .await
+            .set_trust(&older.agent_id(), contacts::TrustLevel::Known);
+        ingest(&identity::AgentKeypair::generate().expect("third")).await;
+        assert_eq!(set.read().await.local_publish_generation(), 1);
+        assert_eq!(set.read().await.published_set_generation(), 2);
+    }
+
+    /// The local author publishes its own revocation again at the next beat,
+    /// because the immediate publish ignores a send error. A handed-over
+    /// record of a stranger stays withheld and moves nothing.
+    #[tokio::test]
+    async fn a_local_revocation_is_confirmed_by_the_next_heartbeat() {
+        let dir = tempfile::tempdir().expect("dir");
+        let agent = Agent::builder()
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .with_identity_dir(dir.path())
+            .build()
+            .await
+            .expect("agent");
+        let stranger = identity::AgentKeypair::generate().expect("stranger");
+        agent
+            .ingest_eviction_handoff_revocation(self_revocation_at(&stranger, 1_000), None)
+            .await
+            .expect("handoff");
+        let set = agent.revocation_set();
+        assert_eq!(set.read().await.local_publish_generation(), 0);
+        assert_eq!(set.read().await.published_set_generation(), 0);
+
+        agent.revoke_own_machine(None).await.expect("revoke");
+        assert_eq!(set.read().await.local_publish_generation(), 1);
+        assert_eq!(set.read().await.published_set_generation(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_local_share_grant_revocation_is_confirmed_by_the_next_heartbeat() {
+        let dir = tempfile::tempdir().expect("dir");
+        let agent = Agent::builder()
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .with_agent_cert_path(dir.path().join("agent.cert"))
+            .with_user_key(identity::UserKeypair::generate().expect("owner"))
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .with_identity_dir(dir.path())
+            .build()
+            .await
+            .expect("agent");
+        let set = agent.revocation_set();
+        let t0 = std::time::Instant::now();
+        let mut gate = RevocationRepublishGate::default();
+        gate.record_outcome(set.read().await.local_publish_generation(), t0, true);
+
+        agent
+            .revoke_share_grant([7; 32], None)
+            .await
+            .expect("revoke");
+        let generation = set.read().await.local_publish_generation();
+        assert_eq!(generation, 1);
+        assert_eq!(set.read().await.published_set_generation(), 1);
+        let next = beat_at(t0, 1);
+        assert_eq!(
+            gate.due(generation, next, BEAT_SLACK),
+            Some(RevocationRepublish::Change)
+        );
+        gate.record_outcome(generation, next, true);
+
+        agent
+            .revoke_share_grant([7; 32], None)
+            .await
+            .expect("retry");
+        let generation = set.read().await.local_publish_generation();
+        assert_eq!(generation, 1, "a retry adds no record");
+        assert_eq!(gate.due(generation, beat_at(t0, 2), BEAT_SLACK), None);
+    }
+
+    #[tokio::test]
+    async fn a_directly_pushed_grant_revocation_is_not_echoed() {
+        let dir = tempfile::tempdir().expect("dir");
+        let owner = identity::UserKeypair::generate().expect("owner");
+        let now = Agent::unix_timestamp_secs();
+        let record = revocation::RevocationRecord::sign(
+            revocation::RevokedSubject::ShareGrant(revocation::ShareGrantRevocation {
+                grant_id: [3; 32],
+                owner: owner.user_id(),
+                grant_expiry: now + 3_600,
+            }),
+            owner.public_key(),
+            owner.secret_key(),
+            now,
+            None,
+        )
+        .expect("sign");
+        let set = tokio::sync::RwLock::new(revocation::RevocationSet::new());
+        let (_, _, sources, ..) = ingest_1863_fixture(dir.path());
+        assert!(
+            ingest_share_grant_revocation_records(
+                &sources.owner_trust,
+                &set,
+                Some(dir.path()),
+                vec![record],
+            )
+            .await
+        );
+        assert_eq!(set.read().await.published_set_generation(), 1);
+        assert_eq!(set.read().await.local_publish_generation(), 0);
+    }
+
+    #[test]
+    fn snapshot_rounds_are_counted_by_outcome_and_trigger() {
+        let stats = bandwidth_stats::BandwidthStats::default();
+        let report = |sent, aborted| RevocationSnapshotRoundReport {
+            generation: 1,
+            total_batches: 1,
+            any_open_carrier_sent: sent,
+            aborted_early: aborted,
+            abort_reason: None,
+            carrier_outcomes: [("", ""); 3],
+        };
+        note_snapshot_round(
+            &stats,
+            SnapshotTrigger::GenerationBypass,
+            &report(true, false),
+        );
+        note_snapshot_round(&stats, SnapshotTrigger::New, &report(false, false));
+        note_snapshot_round(&stats, SnapshotTrigger::New, &report(false, true));
+        let json = stats.to_json();
+        assert_eq!(json["revocation_snapshots"]["sent"], 1);
+        assert_eq!(json["revocation_snapshots"]["not_sent"], 1);
+        assert_eq!(json["revocation_snapshots"]["aborted"], 1);
+        assert_eq!(
+            json["revocation_publishes"]["snapshot_generation_bypass"],
+            1
+        );
+        assert_eq!(json["revocation_publishes"]["snapshot_new"], 0);
     }
 
     /// #1867: the heartbeat sends one empty-set statement for each topic
@@ -54260,7 +54651,9 @@ mod tests {
         let owner = identity::AgentKeypair::generate().expect("keypair");
         let record = self_revocation_at(&owner, 1_000);
         assert!(held.verify_and_insert(record, None).expect("insert"));
-        assert!(held.mark_seen([revocation::SeenSubject::Agent(owner.agent_id())]));
+        assert!(!held
+            .mark_seen([revocation::SeenSubject::Agent(owner.agent_id())])
+            .is_empty());
         let records = revocation_publish_records(&held, REVOCATION_TOPIC);
         assert_eq!(records.len(), 1);
         assert_eq!(
@@ -54421,6 +54814,21 @@ mod tests {
             };
             assert_eq!(retry_plan.trigger, SnapshotTrigger::New);
         }
+    }
+
+    #[test]
+    fn revocation_snapshot_bucket_refills_one_token_every_five_minutes() {
+        use std::time::Duration;
+        assert_eq!(REVOCATION_SNAPSHOT_COOLDOWN, Duration::from_secs(600));
+        let start = std::time::Instant::now();
+        let mut gate = RevocationSnapshotGate::new(start);
+        gate.tokens = 0;
+        gate.refill_bucket(start + Duration::from_secs(299));
+        assert_eq!(gate.tokens, 0);
+        gate.refill_bucket(start + Duration::from_secs(300));
+        assert_eq!(gate.tokens, 1);
+        gate.refill_bucket(start + Duration::from_secs(600));
+        assert_eq!(gate.tokens, REVOCATION_SNAPSHOT_BUCKET_BURST);
     }
 
     #[test]
@@ -54634,7 +55042,9 @@ mod tests {
         let owner = identity::AgentKeypair::generate().expect("agent");
         let v1_rec = self_revocation_at(&owner, 1_000);
         assert!(populated.verify_and_insert(v1_rec, None).expect("v1"));
-        assert!(populated.mark_seen([revocation::SeenSubject::Agent(owner.agent_id())]));
+        assert!(!populated
+            .mark_seen([revocation::SeenSubject::Agent(owner.agent_id())])
+            .is_empty());
 
         let user = identity::UserKeypair::generate().expect("user");
         let v3_rec = revocation::RevocationRecord::sign(
@@ -54753,7 +55163,9 @@ mod tests {
                     s
                 };
                 assert!(set.verify_and_insert(v1_rec.clone(), None).expect("v1"));
-                assert!(set.mark_seen([revocation::SeenSubject::Agent(agent.agent_id())]));
+                assert!(!set
+                    .mark_seen([revocation::SeenSubject::Agent(agent.agent_id())])
+                    .is_empty());
                 assert!(set
                     .verify_and_insert(v2_rec.clone(), Some(&cert))
                     .expect("v2"));
@@ -54819,10 +55231,13 @@ mod tests {
         assert!(sender_set
             .verify_and_insert(rec.clone(), None)
             .expect("insert"));
-        assert!(sender_set.mark_seen([revocation::SeenSubject::Agent(owner.agent_id())]));
+        assert!(!sender_set
+            .mark_seen([revocation::SeenSubject::Agent(owner.agent_id())])
+            .is_empty());
 
         let generation_before = sender_set.generation();
-        assert!(generation_before > 0);
+        let published_before = sender_set.published_set_generation();
+        assert!(published_before > 0);
         let sender_lock = std::sync::Arc::new(tokio::sync::RwLock::new(sender_set));
         let entered_first = std::sync::Arc::new(tokio::sync::Notify::new());
         let release_first = std::sync::Arc::new(tokio::sync::Notify::new());
@@ -54910,7 +55325,7 @@ mod tests {
             generation_before,
             "snapshot must not mutate RevocationSet generation"
         );
-        assert_eq!(report.generation, generation_before);
+        assert_eq!(report.generation, published_before);
 
         // No #1857 round reset on the receiver when the same snapshot round arrives twice:
         // receiver holds a quarantined carrier with an extra record so the candidate stays held
@@ -55018,7 +55433,9 @@ mod tests {
         assert!(nonempty_source
             .verify_and_insert(rec.clone(), None)
             .expect("insert"));
-        assert!(nonempty_source.mark_seen([revocation::SeenSubject::Agent(subject.agent_id())]));
+        assert!(!nonempty_source
+            .mark_seen([revocation::SeenSubject::Agent(subject.agent_id())])
+            .is_empty());
         let nonempty_lock = tokio::sync::RwLock::new(nonempty_source);
         let nonempty_batches = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let nonempty_ref = std::sync::Arc::clone(&nonempty_batches);
@@ -55092,7 +55509,9 @@ mod tests {
             .verify_and_insert(stranger_rec.clone(), None)
             .expect("s"));
         assert!(set.verify_and_insert(seen_rec.clone(), None).expect("k"));
-        assert!(set.mark_seen([revocation::SeenSubject::Agent(seen.agent_id())]));
+        assert!(!set
+            .mark_seen([revocation::SeenSubject::Agent(seen.agent_id())])
+            .is_empty());
 
         let set_lock = tokio::sync::RwLock::new(set);
         let v1_sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -55812,12 +56231,11 @@ mod tests {
                 assert!(guard.verify_and_insert(sign(kp), None).expect("insert"));
             }
         }
-        assert!(
-            SeenEvidence::gather(&seen_sources_1863(&contacts, None))
-                .await
-                .mark(&set)
-                .await
-        );
+        assert!(!SeenEvidence::gather(&seen_sources_1863(&contacts, None))
+            .await
+            .mark(&set)
+            .await
+            .is_empty());
         let guard = set.read().await;
         let published: Vec<_> = guard
             .published_records()

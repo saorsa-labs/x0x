@@ -17673,8 +17673,9 @@ mod tests {
         Ok(())
     }
 
-    /// [`armed_fixture`], with a `PublicDirectory` policy: a published
-    /// card of the group reaches the discovery caches.
+    /// [`armed_fixture`], with a `PublicDirectory` policy and a delegation
+    /// for this node: a published card of the group reaches the discovery
+    /// caches.
     async fn listable_armed_fixture(
         state: &Arc<AppState>,
     ) -> anyhow::Result<(
@@ -17699,11 +17700,19 @@ mod tests {
         );
         info.add_member(
             local.clone(),
-            x0x::groups::GroupRole::Member,
+            x0x::groups::GroupRole::Admin,
             Some(admin_hex),
             None,
         );
         info.seal_commit(&admin, 1_000)?;
+        info.card_delegation = Some(x0x::groups::CardDelegation::mint(
+            &admin,
+            info.stable_group_id(),
+            &local,
+            info.state_revision,
+            now_ms(),
+            x0x::groups::DEFAULT_DELEGATION_VALIDITY_MS,
+        )?);
         let key = info.mls_group_id.clone();
         state
             .named_groups
