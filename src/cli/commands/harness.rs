@@ -5651,12 +5651,12 @@ pub async fn foreign_wake(
     Ok(())
 }
 
-/// Parses `on` or `off` for `x0x harness auto-wake`.
+/// Parses `on` or `off` for `x0x harness auto-wake` (case-insensitive, trimmed).
 pub fn parse_auto_wake_cli(raw: &str) -> Result<bool> {
-    match raw {
+    match raw.trim().to_ascii_lowercase().as_str() {
         "on" => Ok(true),
         "off" => Ok(false),
-        other => anyhow::bail!("invalid auto-wake value {other:?}: expected 'on' or 'off'"),
+        _ => anyhow::bail!("invalid auto-wake value {raw:?}: expected 'on' or 'off'"),
     }
 }
 
@@ -5681,6 +5681,21 @@ pub async fn auto_wake(client: &DaemonClient, label: &str, enabled: bool) -> Res
         .context("POST /owner/harnesses failed")?;
     crate::cli::print_value(client.format(), &resp);
     Ok(())
+}
+
+#[cfg(test)]
+mod auto_wake_tests {
+    use super::parse_auto_wake_cli;
+
+    #[test]
+    fn parse_auto_wake_cli_accepts_on_off_case_insensitive() {
+        assert!(parse_auto_wake_cli("on").unwrap());
+        assert!(parse_auto_wake_cli(" ON ").unwrap());
+        assert!(!parse_auto_wake_cli("off").unwrap());
+        assert!(!parse_auto_wake_cli("OFF\n").unwrap());
+        assert!(parse_auto_wake_cli("yes").is_err());
+        assert!(parse_auto_wake_cli("").is_err());
+    }
 }
 
 /// Owner-facing text for the daemon's `foreign_wake_blocked` field.
