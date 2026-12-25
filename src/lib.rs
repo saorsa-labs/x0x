@@ -113,6 +113,7 @@ pub mod key_move;
 
 pub mod names;
 
+pub mod connect_requests;
 pub mod dm_requests;
 /// ADR-0041 Tier-1 cross-machine owner-state sync (owner-signed versioned
 /// records over `SyncV1` streams between the owner's enrolled machines).
