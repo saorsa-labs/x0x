@@ -6,10 +6,12 @@ All notable changes to this project will be documented in this file.
 
 ### Security
 
+- **x0xd refuses TreeKEM keys that can be computed from public ids:** a daemon no longer seats a member on the key that `x0x` 0.67.1 and older derived for harness riders, so an old CLI cannot put a compromised key back into a group. `POST /groups/:id/members` and the approval of a join request answer `422`; an inviter ignores such a join and the invite stays usable. Commits that another admin signed, catch-up and replay are applied as before, so rosters still converge. Update `x0x` on the member's computer to 0.67.2 or later. No wire change.
 - **Browser session tokens can no longer revoke the daemon's own agent:** `POST /identity/revoke` with only `agent_id` accepted a session token, and the revocation is permanent. Every form of the route now requires the durable API token and answers 403 to a session token before it checks any field. `x0x identity revoke` is unchanged: it uses the durable token.
 
 ### Added
 
+- **`x0x harness rekey --all`:** goes through every TreeKEM group of this daemon, including groups that no local harness uses any more. Local harnesses on a key that x0x 0.67.1 and older derived from public data get a new key, and other members on such a key are removed. A label and `--all` cannot be combined.
 - **Push events for state that apps had to poll:** `GET /events`, `/ws` and `/ws/direct` now carry `group.secure_message` (ids and metadata of an encrypted group message, never its text or ciphertext), `file:accepted`, `file:rejected`, `file:declined`, `file:failed` and `file:progress` (at most one per 250 ms for each transfer), `grant.issued`, `grant.renewed`, `grant.received` and `grant.revoked`, `names.suggestion_received` and `names.changed`, and `key_move.*`. Grant, names and key-move events need the durable API token. These are local API events; nothing changes on the wire.
 - **`file:complete` on the sending daemon:** the event is now sent on both sides and adds `direction`, `remote_agent_id`, `status`, `bytes_transferred` and `total_size`. Only the receiving side has `path`.
 - **Webhook selectors `call`, `file`, `kv`, `task`, `a2a`, `direct_request` and `group_lifecycle`.** `file` leaves out `file:progress`, and `a2a` leaves out stream chunks.
@@ -23,6 +25,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **A failed group add in `x0x harness enrol` looked like success (#2672):** when the harness could not be added to its group, `enrol` and `renew` printed a warning and exited 0. They now exit 1. The add is still skipped when the harness is already an active member.
 - **Lost events are now reported:** `/events` sends a `broadcast` resync when it lags, as `/ws` does; `/peers/events` sends `peer-lifecycle`; `/direct/events` and `/ws/direct` send `direct_message` when the daemon drops queued DMs; lost revocations send `identity.revoked`. Webhook sinks get a `broadcast.resync`, `direct_request.resync` or `dm.resync` item.
 - **WebSocket clients are told about lost topic messages:** when a `/ws` session loses frames of a subscribed topic, it gets `{"type":"resync","stream":"topic","topic":"<topic>"}`, at most one pending per topic. Read `GET /history?scope=topic:<topic>` again.
 - **`harness_unread_manual_wake` reaches webhooks and the GUI:** the webhook `harness` selector and the GUI matched only `harness.*`.
@@ -35,11 +38,15 @@ The `x0x stop --for-good`, `x0x autostart`, `x0x start` and `x0x user-id adopt` 
 
 ### Changed
 
+- **Strict exit codes for `x0x harness enrol`, `renew`, `grant-group`, `rekey` and `remove`:** these commands now exit 1 when a compromised key stays in a group, when the keys of all members could not be checked, or when the harness could not be added to or removed from a group. Before, they printed a warning and exited 0. `enrol`, `renew`, `grant-group` and `remove` still do their own work and print their result. Scripts that relied on exit 0 will now see the failure, for example with `--api` to another computer, where the keys cannot be read. See [Harness group keys](docs/skill/stores.md#harness-group-keys-x0x-harness-rekey).
 - **MCP `2026-07-28` push events, monotonic `/rider/events` cursors, and scope-gated CRDT `task:changed` (0.68, #2812):** `x0x mcp` now serves protocol revisions `2024-11-05`, `2025-11-25`, and `2026-07-28` over stdio, with per-request version selection in `_meta` and `server/discover`. `2026-07-28` clients can use the MCP Events extension (`io.modelcontextprotocol/events`, SEP-3415, push-only `delivery: ["push"]`, refusing `events/poll` and webhooks; no `io.modelcontextprotocol/tasks` or Streamable HTTP): `events/list` advertises `x0x.rider_dm`, `x0x.owner_dm`, and `x0x.group_message`, plus `x0x.direct_send` when the rider token holds `dm:send` and `x0x.task_changed` when it holds `tasks:read`/`tasks:write`. Legacy `2024-11-05`/`2025-11-25` push (`notifications/resources/updated` and `notifications/message`) stays intact and now also forwards `direct_send.*` (metadata only, replay-deduplicated), `resync`, and `task:changed`. `GET /rider/events` replaces its non-monotonic SSE `id:` with an opaque monotonic cursor (`r1:<high_water>:<seq>`), accepts optional `?cursor=`, and streams metadata-only `task:changed` (`{list_id, origins}`) gated live on `tasks:read`/`tasks:write` plus granted group membership (still requiring `inbox:read`; personal and ungranted lists are never emitted; mid-stream scope/group revocation stops delivery immediately). `GET /rider/inbox` adds `oldest_retained`, and `events/stream` emits an opaque monotonic cursor (`v1:<high_water>:<seq>`), reconciles late-verified rows across reconnects, and maps `resync`, `resync_required`, CRDT `lagged: true`, and unprovable gaps to `truncated: true`. Local-only; no wire change.
 - **The embedded GUI and the example apps use push, not polling:** the GUI's timed re-reads after a DM send are gone, and `x0x-drop`, `x0x-board`, `x0x-network` and `x0x-swarm` read state on connect, on a push event and on `resync`.
 
 ### Documentation
 
+- **Branch protection:** [docs/cicd.md](docs/cicd.md) now says that the `main` ruleset has an admin bypass actor, which is never used.
+- **crates.io is current:** README, SKILL.md, the library guides and the GitHub release notes no longer say that crates.io publishing is paused; `cargo install x0x` gets the current release.
+- **Harness group keys:** [docs/skill/stores.md](docs/skill/stores.md#harness-group-keys-x0x-harness-rekey) and [docs/api-reference.md](docs/api-reference.md#harness-group-keys-x0x-harness-rekey) describe `x0x harness rekey`, `--all` and the exit codes.
 - **MCP server guide:** [docs/mcp.md](docs/mcp.md) covers client configuration, protocol versions, tools, push events and security for `x0x mcp`.
 
 ## [0.67.2] - 2026-12-23

@@ -171,11 +171,9 @@ Control characters in a printed path are replaced, so the path stays on one
 line. When the CLI cannot read the path, it prints "Cannot tell" only if
 this CLI is older than the applied version. The hint (`CLI_REINSTALL_HINT` in
 `crates/x0x-release/src/lib.rs`) instructs the operator to reinstall only the
-`x0x` CLI binary. Because crates.io publishing is paused
-([#2365](https://github.com/saorsa-labs/x0x/issues/2365)), build the release tag
-from source (swap `<tag>` for the target tag from
-[Releases](https://github.com/saorsa-labs/x0x/releases)) rather than relying on
-the legacy crates.io string still emitted in code:
+`x0x` CLI binary from crates.io. To get one specific release instead, build its
+tag from source (swap `<tag>` for the target tag from
+[Releases](https://github.com/saorsa-labs/x0x/releases)):
 
 ```bash
 cargo install --git https://github.com/saorsa-labs/x0x --tag <tag> --locked --bin x0x --force x0x

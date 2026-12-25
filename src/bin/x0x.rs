@@ -1302,7 +1302,16 @@ enum HarnessSub {
         ttl_days: u64,
     },
     /// Replace a harness's encryption key in its TreeKEM group (removes it and adds it back).
-    Rekey { label: String },
+    ///
+    /// With --all, go through every TreeKEM group of this daemon instead, and replace or
+    /// remove only the keys that x0x 0.67.1 and older derived from public data.
+    Rekey {
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        label: Option<String>,
+        /// Check every TreeKEM group of this daemon, not only the group of one harness.
+        #[arg(long)]
+        all: bool,
+    },
     /// Unregister a harness from x0xd's supervisor, revoke its rider token family and remove it from its group.
     Remove { label: String },
     /// List harnesses registered with x0xd's bundled wake supervisor (owner token).
@@ -5947,7 +5956,10 @@ async fn run(
                 )
                 .await
             }
-            HarnessSub::Rekey { label } => commands::harness::rekey(&client, name, &label).await,
+            HarnessSub::Rekey { label, all: _ } => match label {
+                Some(label) => commands::harness::rekey(&client, name, &label).await,
+                None => commands::harness::rekey_all(&client, name).await,
+            },
             HarnessSub::GrantGroup {
                 label,
                 invite,
@@ -7021,6 +7033,25 @@ mod tests {
     ));
     upgrade_now_cli_regression_tests!();
     use super::*;
+
+    #[test]
+    fn harness_rekey_takes_a_label_or_all() {
+        for args in [&["claude"][..], &["--all"]] {
+            let args = ["x0x", "harness", "rekey"].iter().chain(args);
+            assert!(Cli::try_parse_from(args).is_ok());
+        }
+        for (args, expected) in [
+            (&[][..], clap::error::ErrorKind::MissingRequiredArgument),
+            (
+                &["claude", "--all"],
+                clap::error::ErrorKind::ArgumentConflict,
+            ),
+        ] {
+            let args = ["x0x", "harness", "rekey"].iter().chain(args);
+            let kind = Cli::try_parse_from(args).err().map(|err| err.kind());
+            assert_eq!(kind, Some(expected));
+        }
+    }
 
     // #1107: `--withdraw-consent` cannot be combined with `--include-user`.
     #[test]

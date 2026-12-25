@@ -139,7 +139,7 @@ Flags: `--name <NAME>` (named instance), `--no-start` (install without starting)
 **Option B: Python installer** — [`scripts/install.py`](https://github.com/saorsa-labs/x0x/blob/main/scripts/install.py) installs `SKILL.md` and `x0xd` with pinned GPG verification (requires `gpg`) and does not start the daemon.
 
 **Option C: from source** — `cargo build --release --bin x0xd --bin x0x` (requires Rust).
-**Option D: as a Rust library** — add `x0x = { git = "https://github.com/saorsa-labs/x0x", tag = "<tag>" }` from [Releases](https://github.com/saorsa-labs/x0x/releases) (crates.io publishing is paused; no daemon needed).
+**Option D: as a Rust library** — add the `x0x` crate from [crates.io](https://crates.io/crates/x0x) (no daemon needed).
 <!-- END GENERATED: install -->
 
 ### 1.2 Start or attach to a daemon
@@ -236,6 +236,7 @@ Connect local AI harnesses via one `x0xd` daemon (`x0x setup` auto-enrols `claud
 x0x setup                                              # --new-owner / --recover (TTY) / --yes (§2.1)
 x0x harness enrol <label> [--adapter <name>]           # keypair, rider token, room, supervisor
 x0x harness events --as claude                         # live push: SSE stream of the harness inbox
+x0x harness rekey <label>|--all                        # replace exposed group keys
 x0x harness who                                        # local enrolled harnesses & peers.json (use GET /rider/directory for cross-machine)
 x0x harness wakes [--limit 50] [--json]                # read-only log of headless wakes (works with x0xd stopped)
 x0x harness send --as claude antigravity "Review PR"   # room post (unacked gossip, lost if away >~1 min)
