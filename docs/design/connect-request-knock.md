@@ -36,22 +36,24 @@ ConnectRequest {
   from_agent_id:  AgentId,           // required (ML-DSA-65 identity)
   to_agent_id:    AgentId,           // required (clicked node; delivery + replay binding)
   to_user_id:     Option<UserId>,    // optional; set only if target has a verified owner cert
-  card:           SignedAgentCard,   // sender's signed card
+  card_link:      String,            // sender's signed AgentCard as a compact v3 link
   note:           Option<String>,    // <= 280 chars, plain text, no links/previews
-  created_at:     u64,
-  expires_at:     u64,               // default 7 days (REQUEST_TTL_MS)
-  signature:      MlDsa65Sig,        // covers every other field including to_agent_id
+  created_at:     u64,               // Unix seconds
+  expires_at:     u64,               // Unix seconds; at most 7 days after created_at (CONNECT_REQUEST_TTL_SECS)
+  public_key:     MlDsa65PublicKey,  // sender's key, base64 in JSON; SHA-256 must equal from_agent_id
+  signature:      MlDsa65Sig,        // base64 in JSON; covers every other field including to_agent_id
 }
 ```
 
 - **`to_agent_id` is always required:** binds the signature to one recipient (preventing cross-target replay) and avoids v1 `user_id`-only fan-out or leaking which agents share an owner.
 - **`to_user_id` is optional:** lets UIs distinguish **"Contact owner"** (when the target has a verified owner cert) from **"Request this agent"** (when it does not), and lets the recipient verify it matches its own owner.
+- **`card_link` must be a compact v3 link** (`AgentCard::to_link_v3()`): the default JSON card link of a DM-ready agent is too large for the 24 KiB cap, because its ML-KEM-768 key is encoded as a JSON number array. The sender gets an error when it builds a knock with any other link form or a knock over the cap, and the recipient drops a knock with any other link form.
 
 ### Security, Anti-Spam & Sybil Invariants
 
 | Control | Starting Value / Rule |
 |---|---|
-| **Total wire size** | **24 KiB**, rejected *before* parsing (base64 ML-DSA-65 key/sig + signed `AgentCard` link) |
+| **Total wire size** | **24 KiB**, rejected *before* parsing (base64 ML-DSA-65 key/sig + signed compact v3 `AgentCard` link) |
 | **Note** | **<= 280 chars**, plain text, control/bidi chars stripped, never rendered with link previews |
 | **Isolation** | Stored in a dedicated pending queue — **never** enters the DM inbox, DM event stream, or AI harness prompts |
 | **Check order** | Size → block list / reject suppression / unverified toggle → global rate limit → signature verify → **only then** charge per-sender quota (prevents forged IDs burning quotas) |
@@ -89,11 +91,11 @@ Two clean choices to finalize during review:
 1. **Default for unverified knocks:** Accept by default on **personal nodes** (small reserved quota, visible toggle), and default **off** on headless nodes?
 2. **Default accept grant:** Issue a **DM-only `ShareGrant`** by default (narrowest blast radius), keeping full `Trusted` as an explicit secondary option?
 3. **API shape:** Extend `/direct/requests` with `kind: "connect"` or add dedicated `/connect/requests` routes?
-4. **Card-size budget:** Confirm the exact byte budget needed for a real ML-DSA-65 signed `AgentCard` + `AgentCertificate` (adjust 8 KiB cap if needed).
+4. **Card-size budget:** A knock with a signed, DM-ready `AgentCard` (compact v3 link) and a full-length note fits the 24 KiB cap. Confirm the budget again if an `AgentCertificate` or group invites are added to the knock.
 
 ## Validation Plan (for Follow-up Implementation PR)
 
-- Reject oversized (> 8 KiB) and invalid-signature / wrong-`to_agent_id` knocks *before* charging per-sender quotas.
+- Reject oversized (> 24 KiB) and invalid-signature / wrong-`to_agent_id` knocks *before* charging per-sender quotas.
 - Verify invalid owner certs are dropped, missing owner certs land in the unverified quota with `"Unverified"` status, and valid owner certs land in the verified quota.
 - Verify queue isolation: knocks never appear in the DM inbox, history, or AI harness wake streams.
 - Verify silent drop/reject/queue-full emits zero wire frames and suppresses repeats for 30 days on reject.

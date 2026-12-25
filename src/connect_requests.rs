@@ -13,6 +13,7 @@ use ant_quic::crypto::raw_public_keys::pqc::{
 use ant_quic::MlDsaPublicKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use x0x_identity::card_wire::{decode_card_link_payload, DecodedCardPayload};
 
 use crate::groups::card::AgentCard;
 use crate::identity::{AgentId, AgentKeypair, UserId};
@@ -20,7 +21,8 @@ use crate::identity::{AgentId, AgentKeypair, UserId};
 /// Wire version for [`ConnectRequest`].
 pub const CONNECT_REQUEST_VERSION: u8 = 1;
 /// Hard pre-parse cap on serialized [`ConnectRequest`] bytes.
-/// Sized to fit base64 ML-DSA-65 key (2,604 B) + sig (4,412 B) + signed AgentCard link.
+/// Sized to fit base64 ML-DSA-65 key (2,604 B) + sig (4,412 B) + signed compact v3
+/// `AgentCard` link. The JSON link form of a DM-ready card does not fit.
 pub const MAX_CONNECT_REQUEST_BYTES: usize = 24 * 1024;
 /// Maximum plain-text characters allowed in an intro note.
 pub const MAX_CONNECT_NOTE_CHARS: usize = 280;
@@ -108,6 +110,7 @@ pub struct ConnectRequest {
     pub to_agent_id: [u8; 32],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_user_id: Option<[u8; 32]>,
+    /// Sender's signed card as a compact v3 link ([`AgentCard::to_link_v3`]).
     pub card_link: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -146,8 +149,25 @@ pub fn sanitize_note(raw: &str) -> String {
         .to_string()
 }
 
+fn decode_v3_card_link(link: &str) -> Result<AgentCard, ConnectRequestError> {
+    match decode_card_link_payload(link) {
+        Ok(DecodedCardPayload::V3(wire)) => {
+            AgentCard::try_from(*wire).map_err(|_| ConnectRequestError::InvalidCard)
+        }
+        Ok(DecodedCardPayload::Json(_)) | Err(_) => Err(ConnectRequestError::InvalidCard),
+    }
+}
+
 impl ConnectRequest {
     /// Creates and signs a new [`ConnectRequest`] bound to `to_agent_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConnectRequestError::InvalidCard`] if `card_link` is not a compact
+    /// v3 link, [`ConnectRequestError::NoteTooLong`] if the sanitized note exceeds
+    /// [`MAX_CONNECT_NOTE_CHARS`], [`ConnectRequestError::Oversized`] if the
+    /// serialized request exceeds [`MAX_CONNECT_REQUEST_BYTES`], and
+    /// [`ConnectRequestError::InvalidSignature`] if signing fails.
     pub fn sign_new(
         keypair: &AgentKeypair,
         request_id: [u8; 32],
@@ -164,6 +184,7 @@ impl ConnectRequest {
         {
             return Err(ConnectRequestError::NoteTooLong);
         }
+        decode_v3_card_link(&card_link)?;
 
         let pk = keypair.public_key();
         let pk_bytes = pk.as_bytes().to_vec();
@@ -187,6 +208,11 @@ impl ConnectRequest {
         let sig = sign_with_ml_dsa(keypair.secret_key(), &digest)
             .map_err(|_| ConnectRequestError::InvalidSignature)?;
         req.signature = sig.as_bytes().to_vec();
+
+        let wire = serde_json::to_vec(&req).map_err(|_| ConnectRequestError::Malformed)?;
+        if wire.len() > MAX_CONNECT_REQUEST_BYTES {
+            return Err(ConnectRequestError::Oversized);
+        }
         Ok(req)
     }
 
@@ -235,7 +261,8 @@ impl ConnectRequest {
     }
 
     /// Verifies version, TTL/clock bounds, recipient and optional owner binding,
-    /// note safety/length, sender key match, ML-DSA-65 signature, and signed `AgentCard`.
+    /// note safety/length, sender key match, ML-DSA-65 signature, and signed
+    /// `AgentCard` carried as a compact v3 link.
     pub fn verify(
         &self,
         expected_recipient: AgentId,
@@ -285,8 +312,7 @@ impl ConnectRequest {
         verify_with_ml_dsa(&pk, &digest, &sig)
             .map_err(|_| ConnectRequestError::InvalidSignature)?;
 
-        let card =
-            AgentCard::from_link(&self.card_link).map_err(|_| ConnectRequestError::InvalidCard)?;
+        let card = decode_v3_card_link(&self.card_link)?;
         if card.signature.is_none() {
             return Err(ConnectRequestError::InvalidCard);
         }
@@ -536,6 +562,8 @@ impl ConnectRequestQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dm::DmCapabilities;
+    use crate::groups::card::CardGroup;
 
     fn make_card_link(kp: &AgentKeypair, now: u64, signed: bool) -> String {
         let mut card = AgentCard::new("Alice".to_string(), &kp.agent_id(), &hex::encode([7u8; 32]));
@@ -543,7 +571,34 @@ mod tests {
         if signed {
             card.sign(kp).expect("sign card");
         }
-        card.to_link()
+        card.to_link_v3().expect("v3 link")
+    }
+
+    fn dm_ready_card(kp: &AgentKeypair, now: u64) -> AgentCard {
+        let mut card = AgentCard::new(
+            "Alice's laptop".to_string(),
+            &kp.agent_id(),
+            &hex::encode([0xa7u8; 32]),
+        );
+        card.created_at = now;
+        card.user_id = Some(hex::encode([0xc9u8; 32]));
+        card.owner_name = Some("Alice Example".to_string());
+        card.addresses = vec![
+            "203.0.113.10:5483".to_string(),
+            "192.168.100.200:5483".to_string(),
+            "[2001:db8:1234:5678:9abc:def0:1234:5678]:5483".to_string(),
+        ];
+        let kem_public_key = (0..1184usize).map(|i| (i % 256) as u8).collect();
+        card.dm_capabilities = Some(DmCapabilities::v1_gossip_ready(kem_public_key));
+        card.sign(kp).expect("sign card");
+        card
+    }
+
+    fn resign(req: &mut ConnectRequest, kp: &AgentKeypair) {
+        req.signature = sign_with_ml_dsa(kp.secret_key(), &req.signable_digest())
+            .expect("sign")
+            .as_bytes()
+            .to_vec();
     }
 
     fn make_req(
@@ -565,14 +620,18 @@ mod tests {
         let recipient = AgentKeypair::generate().expect("recipient");
         let owner = UserId([9u8; 32]);
         let now = 1_700_000_000;
-        let req = make_req(
+        let sent_card = dm_ready_card(&sender, now);
+        let note = "\u{1f980}".repeat(MAX_CONNECT_NOTE_CHARS);
+        let req = ConnectRequest::sign_new(
             &sender,
+            [0xff; 32],
             recipient.agent_id(),
             Some(owner),
-            Some("Hi, let's connect!"),
-            1,
+            sent_card.to_link_v3().expect("v3 link"),
+            Some(&note),
             now,
-        );
+        )
+        .expect("sign request");
         let wire = serde_json::to_vec(&req).expect("encode json");
         assert!(
             wire.len() <= MAX_CONNECT_REQUEST_BYTES,
@@ -585,7 +644,77 @@ mod tests {
             .verify(recipient.agent_id(), Some(owner), now + 10)
             .expect("valid");
         assert_eq!(card.agent_id, hex::encode(sender.agent_id().0));
-        assert_eq!(decoded.note.as_deref(), Some("Hi, let's connect!"));
+        assert_eq!(card.user_id, sent_card.user_id);
+        assert_eq!(card.owner_name, sent_card.owner_name);
+        assert_eq!(card.addresses, sent_card.addresses);
+        let kem = |c: &AgentCard| c.dm_capabilities.as_ref().map(|d| d.kem_public_key.clone());
+        assert_eq!(kem(&card).map(|k| k.len()), Some(1184));
+        assert_eq!(kem(&card), kem(&sent_card));
+        assert_eq!(decoded.note.as_deref(), Some(note.as_str()));
+    }
+
+    #[test]
+    fn json_card_link_is_rejected_by_sign_new_and_verify() {
+        let sender = AgentKeypair::generate().expect("sender");
+        let recipient = AgentKeypair::generate().expect("recipient");
+        let now = 1_700_000_000;
+        let card = dm_ready_card(&sender, now);
+        let sign = |link: String| {
+            ConnectRequest::sign_new(
+                &sender,
+                [1; 32],
+                recipient.agent_id(),
+                None,
+                link,
+                None,
+                now,
+            )
+        };
+
+        for link in [
+            card.to_link(),
+            format!(" \n{}\n", card.to_link()),
+            "not a card link".to_string(),
+        ] {
+            assert_eq!(sign(link.clone()), Err(ConnectRequestError::InvalidCard));
+
+            let mut req = make_req(&sender, recipient.agent_id(), None, None, 2, now);
+            req.card_link = link;
+            resign(&mut req, &sender);
+            assert_eq!(
+                req.verify(recipient.agent_id(), None, now + 1),
+                Err(ConnectRequestError::InvalidCard)
+            );
+        }
+
+        let padded = format!(" \n{}\n", card.to_link_v3().expect("v3 link"));
+        let req = sign(padded).expect("surrounding whitespace is ignored");
+        assert!(req.verify(recipient.agent_id(), None, now + 1).is_ok());
+    }
+
+    #[test]
+    fn sign_new_reports_oversized_request() {
+        let sender = AgentKeypair::generate().expect("sender");
+        let recipient = AgentKeypair::generate().expect("recipient");
+        let now = 1_700_000_000;
+        let mut card = dm_ready_card(&sender, now);
+        card.groups.push(CardGroup {
+            name: "Large group".to_string(),
+            invite_link: format!("x0x://invite/{}", "A".repeat(MAX_CONNECT_REQUEST_BYTES)),
+        });
+        card.sign(&sender).expect("sign card");
+        assert_eq!(
+            ConnectRequest::sign_new(
+                &sender,
+                [1; 32],
+                recipient.agent_id(),
+                None,
+                card.to_link_v3().expect("v3 link"),
+                None,
+                now,
+            ),
+            Err(ConnectRequestError::Oversized)
+        );
     }
 
     #[test]
