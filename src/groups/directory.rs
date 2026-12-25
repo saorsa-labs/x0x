@@ -73,6 +73,8 @@ pub enum CardRefusal {
     /// The card's delegation proof was missing or failed verification when a
     /// valid delegation was required to admit the card.
     Delegation,
+    /// The card had already expired when it arrived.
+    Expired,
 }
 
 impl CardRefusal {
@@ -84,6 +86,7 @@ impl CardRefusal {
             Self::RevisionStep => "revision_step",
             Self::Authority => "authority",
             Self::Delegation => "delegation",
+            Self::Expired => "expired",
         }
     }
 }
@@ -190,7 +193,10 @@ impl CardVerdict {
         }
     }
 
-    fn refused(refusal: CardRefusal, delegation_failure: Option<DelegationFailure>) -> Self {
+    pub(crate) fn refused(
+        refusal: CardRefusal,
+        delegation_failure: Option<DelegationFailure>,
+    ) -> Self {
         Self {
             replacement: CardReplacement::Refused(refusal),
             admitted_trust: None,
@@ -206,6 +212,7 @@ impl CardVerdict {
                 .delegation_failure
                 .map(DelegationFailure::as_detail)
                 .unwrap_or("delegation_invalid"),
+            CardReplacement::Refused(CardRefusal::Expired) => "card_expired",
             CardReplacement::Refused(CardRefusal::RevisionStep) => "revision_step",
             CardReplacement::Refused(CardRefusal::RevisionCeiling) => "revision_ceiling",
             CardReplacement::Refused(CardRefusal::Authority)
@@ -1472,6 +1479,13 @@ impl GroupCard {
             self.issued_at
                 .saturating_add(Self::default_ttl_secs().saturating_mul(1_000))
         }
+    }
+
+    /// Whether the card is past its expiry by more than the clock allowance.
+    /// Such a card is not admitted, advertised, served or listed.
+    #[must_use]
+    pub(crate) fn is_expired_at(&self, now_ms: u64) -> bool {
+        self.expiry_millis().saturating_add(MAX_CLOCK_SKEW_MS) < now_ms
     }
 
     /// Decide whether this card can take the place of `cached`, the live

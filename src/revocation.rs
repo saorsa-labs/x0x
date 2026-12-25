@@ -762,6 +762,14 @@ pub struct RevocationSet {
     /// their last full broadcast (the on-change piggyback gate), avoiding
     /// a full `all_records` comparison per heartbeat.
     change_generation: u64,
+    /// Advances when a record enters any carrier's published set, however
+    /// this node learned it. The on-connect snapshot gate compares it.
+    published_set_generation: u64,
+    /// Advances only when this node owes the mesh a publish of its own: a
+    /// local revocation, or an older withheld record that is now published.
+    /// The heartbeat compares it, so a record learned from gossip is not
+    /// flooded again by every node that hears it.
+    local_publish_generation: u64,
     /// Carriers whose files were present but could not be decoded (#1116).
     /// Bits: v1 = 1, v2 = 2, v3 = 4. Not serialized. Membership stays
     /// closed until each pending carrier is resynced from the group.
@@ -2580,9 +2588,11 @@ impl RevocationSet {
             .drain()
             .map(|(_, persisted)| persisted)
             .collect();
+        let published_set_generation = self.published_set_generation;
         for persisted in remaining {
             self.insert_verified(persisted);
         }
+        self.published_set_generation = published_set_generation;
         if !self.revocation_resync_required() {
             self.revoked_machine_links_by_agent.retain(|_, machines| {
                 machines.retain(|machine, _| self.revoked_machines.contains(machine));
@@ -2595,11 +2605,35 @@ impl RevocationSet {
     }
 
     /// Monotonic generation counter — changes on every insert or collection.
-    /// The heartbeat piggyback compares generations: unchanged set ⇒ skip
-    /// the publish (except the periodic fallback).
+    /// Publishers do not use it: see `published_set_generation` and
+    /// `local_publish_generation`.
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.change_generation
+    }
+
+    /// Advances when a record enters a published set, from any source. A
+    /// peer that last got a snapshot at an older value is owed a new one.
+    #[must_use]
+    pub(crate) fn published_set_generation(&self) -> u64 {
+        self.published_set_generation
+    }
+
+    /// Advances when the heartbeat must publish the full set again.
+    #[must_use]
+    pub(crate) fn local_publish_generation(&self) -> u64 {
+        self.local_publish_generation
+    }
+
+    /// Make the next heartbeat publish the full set.
+    pub(crate) fn note_local_publish(&mut self) {
+        self.local_publish_generation = self.local_publish_generation.saturating_add(1);
+    }
+
+    /// Whether this node holds `record` and publishes it on its carrier.
+    #[must_use]
+    pub(crate) fn publishes(&self, record: &RevocationRecord) -> bool {
+        self.contains_hash(&record.record_hash()) && !self.is_stranger_self_revocation(record)
     }
 
     /// Remove the records whose revoked credential is dead. Returns the
@@ -2706,8 +2740,12 @@ impl RevocationSet {
                 *entry = (*entry).max(grant.grant_expiry);
             }
         }
+        let withheld = self.is_stranger_self_revocation(&persisted.record);
         self.admit(persisted);
         self.change_generation = self.change_generation.saturating_add(1);
+        if !withheld {
+            self.published_set_generation = self.published_set_generation.saturating_add(1);
+        }
         self.notify_change();
         true
     }
@@ -2782,24 +2820,26 @@ impl RevocationSet {
     /// Mark subjects as seen (#1863). A held self-revocation of a marked
     /// subject is published from now on. Only a subject with a held
     /// self-revocation is kept, so the marks never outgrow the records.
-    /// Returns `true` when the published set changed.
-    pub(crate) fn mark_seen(&mut self, subjects: impl IntoIterator<Item = SeenSubject>) -> bool {
+    /// Returns the subjects whose records joined the published set.
+    pub(crate) fn mark_seen(
+        &mut self,
+        subjects: impl IntoIterator<Item = SeenSubject>,
+    ) -> Vec<SeenSubject> {
         let strangers: HashSet<SeenSubject> = self
             .stranger_self_revocation_subjects()
             .into_iter()
             .collect();
-        let mut changed = false;
+        let mut marked = Vec::new();
         for subject in subjects {
-            if strangers.contains(&subject) {
-                changed |= self.seen_subjects.insert(subject);
+            if strangers.contains(&subject) && self.seen_subjects.insert(subject) {
+                marked.push(subject);
             }
         }
-        if changed {
-            // The published set changed: the heartbeat publishes on a new
-            // generation, also when a mark lands between two heartbeats.
+        if !marked.is_empty() {
             self.change_generation = self.change_generation.saturating_add(1);
+            self.published_set_generation = self.published_set_generation.saturating_add(1);
         }
-        changed
+        marked
     }
 
     /// All held records of every subject kind (order unspecified), for
@@ -3023,6 +3063,7 @@ impl RevocationSet {
     pub fn merge_v3(&mut self, other: Self) {
         self.absorb_quarantine(&other);
         let mut changed = false;
+        let mut admitted = false;
         for (key, expiry) in other.revoked_share_grants {
             let entry = self.revoked_share_grants.entry(key).or_insert(0);
             if *entry < expiry {
@@ -3034,11 +3075,15 @@ impl RevocationSet {
             let record_for_event = self.event_tx.is_some().then(|| persisted.record.clone());
             if self.admit(persisted) {
                 changed = true;
+                admitted = true;
                 self.emit_revoked(record_for_event);
             }
         }
         if changed {
             self.change_generation = self.change_generation.saturating_add(1);
+            if admitted {
+                self.published_set_generation = self.published_set_generation.saturating_add(1);
+            }
             self.notify_change();
         }
     }
@@ -7098,7 +7143,8 @@ mod tests {
             assert!(published_hashes(&set).is_empty());
             let generation = set.generation();
             assert!(
-                set.mark_seen([SeenSubject::Agent(agent.agent_id())]),
+                !set.mark_seen([SeenSubject::Agent(agent.agent_id())])
+                    .is_empty(),
                 "marking a held stranger changes the published set"
             );
             assert!(
@@ -7111,9 +7157,70 @@ mod tests {
             );
             assert_eq!(set.stranger_self_revocation_count(), 0);
             assert!(
-                !set.mark_seen([SeenSubject::Agent(agent.agent_id())]),
+                set.mark_seen([SeenSubject::Agent(agent.agent_id())])
+                    .is_empty(),
                 "a second mark changes nothing"
             );
+        }
+
+        /// Only a record that enters the published set moves the snapshot
+        /// counter, and no change made here moves the heartbeat counter.
+        #[test]
+        fn published_set_generation_moves_only_when_a_record_joins_the_set() {
+            let agent = AgentKeypair::generate().expect("agent");
+            let owner = UserKeypair::generate().expect("owner");
+            let now = 1_000;
+            let grant = |id: u8, grant_expiry| {
+                RevocationRecord::sign(
+                    RevokedSubject::ShareGrant(ShareGrantRevocation {
+                        grant_id: [id; 32],
+                        owner: owner.user_id(),
+                        grant_expiry,
+                    }),
+                    owner.public_key(),
+                    owner.secret_key(),
+                    now,
+                    None,
+                )
+                .expect("sign")
+            };
+            let mut set = RevocationSet::new();
+            assert!(set
+                .verify_and_insert(self_revocation(&agent), None)
+                .expect("insert"));
+            assert_eq!(set.published_set_generation(), 0, "withheld");
+            assert_eq!(
+                set.mark_seen([SeenSubject::Agent(agent.agent_id())]),
+                vec![SeenSubject::Agent(agent.agent_id())]
+            );
+            assert_eq!(set.published_set_generation(), 1);
+
+            let mut other = RevocationSet::new();
+            assert!(other.verify_and_insert(grant(1, 2_000), None).expect("v3"));
+            set.merge_v3(other.clone());
+            assert_eq!(set.published_set_generation(), 2);
+            set.merge_v3(other);
+            assert_eq!(set.published_set_generation(), 2, "nothing new");
+            assert!(set.verify_and_insert(grant(2, 9_000), None).expect("v3"));
+            assert_eq!(set.published_set_generation(), 3);
+
+            let raw = set.generation();
+            assert_eq!(
+                set.collect_dead_records(2_000 + 2 * SHARE_GRANT_REVOCATION_GC_SLACK_SECS),
+                1
+            );
+            set.reset_bundle_retired(&[]);
+            assert_eq!(
+                set.take_records_where(|record, _| matches!(
+                    record.subject,
+                    RevokedSubject::ShareGrant(_)
+                ))
+                .len(),
+                1
+            );
+            assert!(set.generation() > raw);
+            assert_eq!(set.published_set_generation(), 3);
+            assert_eq!(set.local_publish_generation(), 0);
         }
 
         /// A mark for a subject with no held record is not kept, so the
@@ -7122,7 +7229,9 @@ mod tests {
         fn a_mark_without_a_held_record_is_not_kept() {
             let agent = AgentKeypair::generate().expect("agent");
             let mut set = RevocationSet::new();
-            assert!(!set.mark_seen([SeenSubject::Agent(agent.agent_id())]));
+            assert!(set
+                .mark_seen([SeenSubject::Agent(agent.agent_id())])
+                .is_empty());
             assert!(set.seen_subjects.is_empty());
         }
 

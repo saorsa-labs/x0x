@@ -113,7 +113,7 @@ async fn test_presence_config_defaults() -> Result<(), Box<dyn std::error::Error
 
     let pw = agent.presence_system().unwrap();
     let config = pw.config();
-    assert_eq!(config.beacon_interval_secs, 30);
+    assert_eq!(config.beacon_interval_secs, 60);
     assert_eq!(config.foaf_default_ttl, 2);
     assert_eq!(config.foaf_timeout_ms, 5000);
     assert!(config.enable_beacons);

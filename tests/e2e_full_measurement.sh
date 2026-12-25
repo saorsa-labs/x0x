@@ -85,7 +85,10 @@ trap cleanup EXIT
 # Launch daemons. By default we disable the hard-coded bootstrap set so
 # cross-traffic to the live global mesh does not pollute local-only proofs.
 # For live NAT / relay runs, pass --use-hard-coded-bootstrap or
-# USE_HARD_CODED_BOOTSTRAP=1.
+# USE_HARD_CODED_BOOTSTRAP=1. Local runs also get a private plane: mDNS forms
+# the cluster, and on the production plane it would admit a live x0xd.
+CONFIG_PATH="$PROOF_DIR/config.toml"
+printf 'network_id = "x0x.measure-%s"\n' "$$" > "$CONFIG_PATH"
 for i in $(seq 1 "$NODES"); do
     INSTANCE="measure-$i"
     PORT=$((12800 + i))
@@ -102,7 +105,7 @@ for i in $(seq 1 "$NODES"); do
         --api-port "$PORT"
     )
     if [ "$USE_HARD_CODED_BOOTSTRAP" != "1" ]; then
-        DAEMON_ARGS+=(--no-hard-coded-bootstrap)
+        DAEMON_ARGS+=(--no-hard-coded-bootstrap --config "$CONFIG_PATH")
     fi
     "$BIN" \
         "${DAEMON_ARGS[@]}" \

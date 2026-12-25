@@ -395,7 +395,7 @@ const RETAINED_IMAGE_REPAIR_RETRY_AFTER: std::time::Duration = KEY_GAP_REPAIR_RE
 
 /// Spacing between `StateDigestBeacon` publications (#1117, #2502). The
 /// beacon piggybacks on the requester's existing liveness tick (no separate
-/// timer), matching the presence beacon default (30 s).
+/// timer).
 const DIGEST_BEACON_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Idle back-off schedule (seconds) for plain `AccessPolicy::Signed` owner

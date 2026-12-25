@@ -939,7 +939,7 @@ async fn run_owner_sync_bridge(
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::server) mod tests {
     use super::*;
     use axum::extract::{Path, Query, State};
     use axum::http::StatusCode;
@@ -1978,7 +1978,7 @@ mod tests {
         });
     }
 
-    fn synthetic_peer(seed: u8) -> DiscoveredAgent {
+    pub(in crate::server) fn synthetic_peer(seed: u8) -> DiscoveredAgent {
         let now = unix_now_secs();
         DiscoveredAgent {
             self_name: None,
@@ -2452,7 +2452,10 @@ mod tests {
         });
     }
 
-    async fn loopback_agent(dir: &std::path::Path, network_id: &str) -> crate::Agent {
+    pub(in crate::server) async fn loopback_agent(
+        dir: &std::path::Path,
+        network_id: &str,
+    ) -> crate::Agent {
         loopback_agent_builder(dir, network_id)
             .with_peer_cache_disabled()
             .build()

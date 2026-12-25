@@ -716,6 +716,7 @@ fn spawn_with_api_addr(name: &str, data_dir: &std::path::Path, api_address: &str
         .arg("--config")
         .arg(&cfg)
         .arg("--skip-update-check")
+        .env("X0X_TEST_ISOLATION", "1")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()

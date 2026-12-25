@@ -766,6 +766,25 @@ fn caps_churn_diagnostics(
     })
 }
 
+/// The `bandwidth` object of `GET /diagnostics/gossip`.
+async fn bandwidth_diagnostics(
+    state: &AppState,
+    outbound_by_topic_named: &serde_json::Value,
+) -> serde_json::Value {
+    let mut bandwidth = crate::bandwidth_stats::stats().to_json();
+    bandwidth["outbound_bytes_by_class"] = serde_json::json!(
+        crate::bandwidth_stats::outbound_bytes_by_class(outbound_by_topic_named)
+    );
+    bandwidth["spaces"] = super::named_groups::space_card_gauges(state).await;
+    bandwidth["bootstrap_outbox"]["pending"] = state
+        .public_group_bootstrap_outbox
+        .read()
+        .await
+        .len()
+        .into();
+    bandwidth
+}
+
 /// GET /diagnostics/gossip — PubSub drop-detection counters.
 ///
 /// The delta between stages proves per-daemon 100% delivery (or surfaces
@@ -882,6 +901,7 @@ pub(in crate::server) async fn gossip_diagnostics(
                     .unwrap_or_else(|_| serde_json::json!({})),
                     &egress["outbound_by_topic_named"],
                 ),
+                "bandwidth": bandwidth_diagnostics(&state, &egress["outbound_by_topic_named"]).await,
                 "relay_fanout": state.agent.gossip_relay_fanout().unwrap_or_default(),
                 "dispatcher": state.agent.gossip_dispatch_stats(),
                 "inner_envelope_verify": x0x::gossip::inner_verify_stats(),

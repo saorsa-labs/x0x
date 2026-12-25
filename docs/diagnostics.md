@@ -322,6 +322,24 @@ counts capability adverts and digest extensions that were dropped by the
 freshness pre-check (#674) without an ML-DSA-65 verify because the store
 already held state at least as new.
 
+## Bandwidth counters
+
+`GET /diagnostics/gossip` has a `bandwidth` object with the scheduled traffic
+that this daemon starts itself. The counters are local, start at zero with the
+daemon and are never sent to a peer.
+
+| Field | Meaning |
+|---|---|
+| `outbound_bytes_by_class` | Sum of the `outbound_by_topic_named` rows for each class: `capabilities`, `identity`, `rendezvous`, `revocation`, `space_cards`, `direct_messages`, `key_move` and `other`. Presence beacons have no topic; `pubsub_stages.outbound_by_kind` counts them. |
+| `revocation_publishes` | Times the revocation set was published, by trigger: `local`, `heartbeat_change`, `heartbeat_fallback` (2 h), `snapshot_new`, `snapshot_reconnect`, `snapshot_generation_bypass`. |
+| `revocation_snapshots` | Results of the on-connect snapshots: `sent`, `not_sent`, `aborted`, `skipped_cooldown`, `bucket_empty`, `upload_fault`, `never_admitted`, `disconnected`. |
+| `space_cards.published` | Public Space cards signed and published here as `owner` or `delegated_admin`. |
+| `space_cards.withheld` | Cards not published because this agent is an `undelegated_admin`, `member` or `non_member`, or because the Space was deleted more than 48 h ago (`withdrawn_cutoff`). |
+| `space_cards.refused_expired` | Received cards refused because they had expired. |
+| `spaces` | Gauges: `withdrawn` Spaces held locally, `withdrawn_past_cutoff` that are no longer announced, `expired_cards_cached`. |
+| `bootstrap_outbox` | `pending` obligations, `retries` sent, and `reconnect_retries` brought forward because the member returned. |
+| `capability_digest_extension` | `sent`, and `delayed` by the limit of one request-triggered extension per 60 s. |
+
 ## Per-kind efficiency counters (#1170 / Track E M1)
 
 `GET /diagnostics/gossip` exposes `per_kind` for bus pressure, local delivery,

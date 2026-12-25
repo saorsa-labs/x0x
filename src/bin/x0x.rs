@@ -1289,6 +1289,12 @@ enum HarnessSub {
         #[arg(value_name = "text-only|off")]
         profile: String,
     },
+    /// Enable or disable automatic waking for a registered harness (`on` or `off`).
+    AutoWake {
+        label: String,
+        #[arg(value_name = "on|off")]
+        state: String,
+    },
     /// Owner-signed renewal for a revoked or envelope-exhausted harness.
     Renew {
         label: String,
@@ -4557,6 +4563,7 @@ async fn run(
             // Owner-authenticated harness subcommands fall through to DaemonClient below.
             HarnessSub::Enrol { .. }
             | HarnessSub::ForeignWake { .. }
+            | HarnessSub::AutoWake { .. }
             | HarnessSub::Renew { .. }
             | HarnessSub::Rekey { .. }
             | HarnessSub::GrantGroup { .. }
@@ -6142,6 +6149,10 @@ async fn run(
                         )
                     })?;
                 commands::harness::foreign_wake(&client, &label, parsed).await
+            }
+            HarnessSub::AutoWake { label, state } => {
+                let enabled = commands::harness::parse_auto_wake_cli(&state)?;
+                commands::harness::auto_wake(&client, &label, enabled).await
             }
             HarnessSub::Renew {
                 label,

@@ -1003,8 +1003,8 @@ check_json "studio1 CLI: tasks list" "$R" "task_lists"
 echo -e "\n${CYAN}[14/18] Presence & FOAF Discovery${NC}"
 
 # Wait for presence beacons to propagate
-echo "  Waiting 35s for presence beacons..."
-sleep 35
+echo "  Waiting 65s for presence beacons..."
+sleep 65
 
 # Presence online list
 R=$(s1_curl /presence/online); check_json "studio1 presence online" "$R" "agents"

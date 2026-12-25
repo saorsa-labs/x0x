@@ -1908,12 +1908,49 @@ fn default_max_peers_per_ip() -> u32 {
     3
 }
 
+fn dial_allowed(addr: &SocketAddr, isolated: bool) -> bool {
+    !isolated || !crate::is_globally_routable(addr.ip())
+}
+
+fn without_isolated_addrs(mut addrs: Vec<SocketAddr>, isolated: bool) -> Vec<SocketAddr> {
+    addrs.retain(|addr| dial_allowed(addr, isolated));
+    addrs
+}
+
 /// Quick check whether the host can bind an IPv6 socket.
 ///
 /// Returns `false` if IPv6 is not available (e.g., containers, VMs,
 /// or hosts with `net.ipv6.conf.all.disable_ipv6 = 1`).
 fn check_ipv6_available() -> bool {
     std::net::UdpSocket::bind("[::1]:0").is_ok()
+}
+
+/// Whether this process must stay off the deployed mesh: a unit-test build, or
+/// `X0X_TEST_ISOLATION=1`, which the nextest wrapper and the daemon test
+/// harness set for the daemons they start. `X0X_TEST_LIVE_MESH=1` lifts it for
+/// a test whose purpose is to reach real nodes.
+fn test_isolation_active() -> bool {
+    let set = |name: &str| std::env::var_os(name).is_some_and(|value| value == "1");
+    (cfg!(test) || set("X0X_TEST_ISOLATION")) && !set("X0X_TEST_LIVE_MESH")
+}
+
+impl NetworkConfig {
+    /// mDNS with no private plane finds any live daemon on the LAN, this
+    /// host's own included, and connects to it.
+    fn mdns_allowed(&self, isolated: bool) -> bool {
+        let private_plane = self
+            .network_id
+            .as_deref()
+            .is_some_and(|id| id != crate::server::PROD_PLANE_ID);
+        self.mdns_enabled && (!isolated || private_plane)
+    }
+
+    fn known_peers(&self, isolated: bool) -> impl Iterator<Item = SocketAddr> + '_ {
+        self.bootstrap_nodes
+            .iter()
+            .copied()
+            .filter(move |addr| dial_allowed(addr, isolated))
+    }
 }
 
 impl Default for NetworkConfig {
@@ -3863,8 +3900,9 @@ impl NetworkNode {
             builder = builder.bind_addr(bind_addr);
         }
 
-        for peer_addr in &config.bootstrap_nodes {
-            builder = builder.known_peer(*peer_addr);
+        let isolated = test_isolation_active();
+        for peer_addr in config.known_peers(isolated) {
+            builder = builder.known_peer(peer_addr);
         }
 
         // The exact pair retained for PubSub must also identify the QUIC node.
@@ -3874,13 +3912,13 @@ impl NetworkNode {
         // port-mapping toggle so operators on networks without IGD support
         // (or with policy against it) can disable it via `NetworkConfig`
         // (and downstream via the daemon's config TOML / CLI flag).
-        builder = builder.port_mapping_enabled(config.port_mapping_enabled);
+        builder = builder.port_mapping_enabled(config.port_mapping_enabled && !isolated);
 
         // #417/#462: mirror ant-quic's mDNS toggle so embedders and tests
         // can keep co-located nodes from discovering each other via the
         // shared mDNS service and auto-connecting beneath x0x's policy
         // gates.
-        builder = builder.mdns_enabled(config.mdns_enabled);
+        builder = builder.mdns_enabled(config.mdns_allowed(isolated));
         builder = builder.relay_service_enabled(config.relay_service_enabled);
         builder = builder.relay_forward_mode(config.relay_forward_mode);
         builder = builder.auto_migrate(config.auto_migrate);
@@ -6028,6 +6066,12 @@ impl NetworkNode {
             )));
         }
         let node = self.require_node().await?;
+        if node.quic().is_some() && !dial_allowed(&addr, test_isolation_active()) {
+            return Err(NetworkError::ConnectionFailed(format!(
+                "test isolation: dial to public address {addr} refused ({origin}); \
+                 X0X_TEST_LIVE_MESH=1 allows it"
+            )));
+        }
         let family = if addr.is_ipv4() { "v4" } else { "v6" };
         tracing::debug!(
             target: "x0x::connect",
@@ -6655,6 +6699,7 @@ impl NetworkNode {
         let Some(quic) = node.quic() else {
             return node.connect_peer_with_addrs(peer_id, addrs).await;
         };
+        let addrs = without_isolated_addrs(addrs, test_isolation_active());
         if quic.is_connected(&peer_id).await {
             if let Some(existing) = quic
                 .connected_peers()
@@ -6729,6 +6774,7 @@ impl NetworkNode {
                 node.connect_peer_with_addrs(peer_id, addrs).await
             };
         };
+        let addrs = without_isolated_addrs(addrs, test_isolation_active());
         let connected = quic.connected_peers().await;
         if quic.is_connected(&peer_id).await {
             if let Some(existing) = connected.iter().find(|conn| conn.peer_id == peer_id) {
@@ -12714,6 +12760,49 @@ mod tests {
             1,
             "an admitted inbound peer must enter the connection pool"
         );
+    }
+
+    #[test]
+    fn a_test_build_keeps_the_default_config_off_the_live_mesh() {
+        assert!(test_isolation_active());
+        let config = NetworkConfig::default();
+        assert_eq!(config.known_peers(true).count(), 0);
+        assert_eq!(
+            config.known_peers(false).count(),
+            config.bootstrap_nodes.len()
+        );
+        assert!(!config.mdns_allowed(true));
+        assert!(config.mdns_allowed(false));
+
+        let on_plane = |id: &str| NetworkConfig {
+            network_id: Some(id.to_string()),
+            bootstrap_nodes: vec!["127.0.0.1:5483".parse().unwrap()],
+            ..NetworkConfig::default()
+        };
+        assert!(!on_plane(crate::server::PROD_PLANE_ID).mdns_allowed(true));
+        assert!(on_plane("x0x.test").mdns_allowed(true));
+        assert_eq!(on_plane("x0x.test").known_peers(true).count(), 1);
+
+        let seed: SocketAddr = DEFAULT_BOOTSTRAP_PEERS[0].parse().unwrap();
+        let loopback: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        assert_eq!(
+            without_isolated_addrs(vec![seed, loopback], true),
+            [loopback]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_test_build_refuses_to_dial_a_seed() {
+        let node = NetworkNode::new(test_network_config(), None, None)
+            .await
+            .unwrap();
+        for seed in DEFAULT_BOOTSTRAP_PEERS {
+            let error = node
+                .connect_addr(seed.parse().unwrap())
+                .await
+                .expect_err("the dial must be refused");
+            assert!(error.to_string().contains("test isolation"), "{error}");
+        }
     }
 
     #[tokio::test]

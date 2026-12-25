@@ -124,6 +124,7 @@ local_pair_setup() {
         local port="${LOCAL_PORTS[$((i-1))]}"
         log "Launching local daemon $i on port $port"
         X0X_IDENTITY_DIR="$id_dir" \
+            X0X_TEST_ISOLATION=1 \
             "$bin" --name "$instance" --api-port "$port" --no-hard-coded-bootstrap \
             > "$PROOF_DIR/local-node-$i/x0xd.log" 2>&1 &
         LOCAL_DAEMON_PIDS+=($!)

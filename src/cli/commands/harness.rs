@@ -5651,6 +5651,53 @@ pub async fn foreign_wake(
     Ok(())
 }
 
+/// Parses `on` or `off` for `x0x harness auto-wake` (case-insensitive, trimmed).
+pub fn parse_auto_wake_cli(raw: &str) -> Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => anyhow::bail!("invalid auto-wake value {raw:?}: expected 'on' or 'off'"),
+    }
+}
+
+/// `x0x harness auto-wake <label> <on|off>` — toggle automatic waking for a registered harness.
+pub async fn auto_wake(client: &DaemonClient, label: &str, enabled: bool) -> Result<()> {
+    validate_label(label)?;
+    let listed = client.get("/owner/harnesses").await?;
+    let mut entry = listed["harnesses"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|h| h["label"].as_str() == Some(label)))
+        .cloned()
+        .with_context(|| format!("unknown harness label {label:?}"))?;
+    if let Some(obj) = entry.as_object_mut() {
+        obj.remove("last_wake_error");
+        obj.remove("foreign_wake_supported");
+        obj.remove("foreign_wake_blocked");
+        obj.insert("auto_wake".to_string(), serde_json::Value::Bool(enabled));
+    }
+    let resp = client
+        .post("/owner/harnesses", &entry)
+        .await
+        .context("POST /owner/harnesses failed")?;
+    crate::cli::print_value(client.format(), &resp);
+    Ok(())
+}
+
+#[cfg(test)]
+mod auto_wake_tests {
+    use super::parse_auto_wake_cli;
+
+    #[test]
+    fn parse_auto_wake_cli_accepts_on_off_case_insensitive() {
+        assert!(parse_auto_wake_cli("on").unwrap());
+        assert!(parse_auto_wake_cli(" ON ").unwrap());
+        assert!(!parse_auto_wake_cli("off").unwrap());
+        assert!(!parse_auto_wake_cli("OFF\n").unwrap());
+        assert!(parse_auto_wake_cli("yes").is_err());
+        assert!(parse_auto_wake_cli("").is_err());
+    }
+}
+
 /// Owner-facing text for the daemon's `foreign_wake_blocked` field.
 fn foreign_wake_blocked_warning(blocked: &serde_json::Value) -> Option<String> {
     let expected = blocked.get("expected_version")?.as_str()?;
