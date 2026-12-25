@@ -337,6 +337,36 @@ jobs:
           df -h
           du -sh target "${HOME}/.cargo/registry" 2>/dev/null || true
 
+  # W3-H idle-step code is behind `tokio_unstable`, and the plain Clippy Lint
+  # in ci.yml does not build it (#1245, #1654). scripts/train/ci-local.sh runs
+  # this pass before a train merges.
+  clippy-tokio-unstable:
+    name: Clippy Lint (tokio_unstable)
+    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust 1.95.0
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+          components: clippy
+
+      - name: Restore cargo registry
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+
+      - name: Run clippy under tokio_unstable
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        env:
+          RUSTFLAGS: --cfg tokio_unstable
+
   signing-path-100k:
     name: Signing path 100k acceptance
     if: github.event_name != 'workflow_dispatch' || inputs.only == 'all'

@@ -51,15 +51,22 @@ def main():
         if arguments:
             raise RuntimeError('record accepts no runtime arguments')
         record(scratch)
-    elif mode == 'run':
+    elif mode in ('run', 'list'):
         # The caller is isolated-runtime.py. Require its admitted environment
         # before invoking nextest discovery; no host fallback or compilation.
         status = Path('/proc/self/status').read_text()
         if 'NoNewPrivs:\t1' not in status or os.geteuid() == 0:
             raise RuntimeError('nextest reuse requires admitted unprivileged runtime')
         verify(scratch)
-        os.execvp('cargo', ['cargo', 'nextest', 'run', '--binaries-metadata',
-            str(scratch / 'binaries.json'), '--cargo-metadata', str(scratch / 'cargo.json'), *arguments])
+        reuse = ['--binaries-metadata', str(scratch / 'binaries.json'),
+                 '--cargo-metadata', str(scratch / 'cargo.json')]
+        if mode == 'list':
+            # A file, not stdout: the isolated runtime prints there too.
+            with (scratch / 'tests.json').open('wb') as output:
+                subprocess.run(['cargo', 'nextest', 'list', *reuse,
+                    '--message-format', 'json', *arguments], stdout=output, check=True)
+            return
+        os.execvp('cargo', ['cargo', 'nextest', 'run', *reuse, *arguments])
     else:
         raise RuntimeError(f'unknown mode: {mode}')
 
