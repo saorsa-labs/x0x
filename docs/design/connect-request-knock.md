@@ -51,7 +51,7 @@ ConnectRequest {
 
 | Control | Starting Value / Rule |
 |---|---|
-| **Total wire size** | **8 KiB**, rejected *before* parsing (verify a real signed card + certs fit) |
+| **Total wire size** | **24 KiB**, rejected *before* parsing (base64 ML-DSA-65 key/sig + signed `AgentCard` link) |
 | **Note** | **<= 280 chars**, plain text, control/bidi chars stripped, never rendered with link previews |
 | **Isolation** | Stored in a dedicated pending queue — **never** enters the DM inbox, DM event stream, or AI harness prompts |
 | **Check order** | Size → block list → cheap connection rate limit → signature verify → **only then** charge per-sender quota (prevents forged IDs burning quotas) |

@@ -20,24 +20,49 @@ use crate::identity::{AgentId, AgentKeypair, UserId};
 /// Wire version for [`ConnectRequest`].
 pub const CONNECT_REQUEST_VERSION: u8 = 1;
 /// Hard pre-parse cap on serialized [`ConnectRequest`] bytes.
-pub const MAX_CONNECT_REQUEST_BYTES: usize = 8 * 1024;
+/// Sized to fit base64 ML-DSA-65 key (2,604 B) + sig (4,412 B) + signed AgentCard link.
+pub const MAX_CONNECT_REQUEST_BYTES: usize = 24 * 1024;
 /// Maximum plain-text characters allowed in an intro note.
 pub const MAX_CONNECT_NOTE_CHARS: usize = 280;
+/// Maximum accepted forward clock skew on `created_at` (5 minutes).
+pub const MAX_CLOCK_SKEW_SECS: u64 = 300;
 /// Default request lifetime (7 days, matching `dm_requests`).
 pub const CONNECT_REQUEST_TTL_SECS: u64 = 7 * 24 * 3600;
 /// Silent repeat-suppression window after a recipient rejects a sender (30 days).
 pub const REJECT_SUPPRESSION_SECS: u64 = 30 * 24 * 3600;
 /// Maximum queued requests per recipient in total.
 pub const MAX_PENDING_TOTAL: usize = 100;
-/// Reserved slots for owner-verified senders.
-pub const MAX_PENDING_VERIFIED: usize = 80;
-/// Reserved slots for unverified (no owner cert) senders.
+/// Reserved ceiling for owner-verified senders (intentionally lets verified knocks
+/// evict unverified entries when `verified + unverified == MAX_PENDING_TOTAL`).
+pub const MAX_PENDING_VERIFIED: usize = 90;
+/// Reserved ceiling for unverified (no owner cert) senders.
 pub const MAX_PENDING_UNVERIFIED: usize = 20;
 /// Maximum accepted knocks per verified sender per 24 hours.
 pub const MAX_PER_SENDER_PER_DAY: usize = 3;
+/// Pre-verify global rate limit per 60-second window (prevents ML-DSA-65 CPU DoS).
+pub const MAX_GLOBAL_PER_MINUTE: usize = 120;
+/// Bounded cap on tracked sender rate-limit entries (matches `dm_requests`).
+pub const MAX_TRACKED_SENDERS: usize = 4_096;
 
 const SIGNATURE_DOMAIN: &[u8] = b"x0x-connect-request-v1";
 const DAY_SECS: u64 = 24 * 3600;
+const MINUTE_SECS: u64 = 60;
+
+mod serde_b64 {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        let raw = String::deserialize(d)?;
+        STANDARD
+            .decode(raw.as_bytes())
+            .map_err(serde::de::Error::custom)
+    }
+}
 
 /// Verification tier for a queued [`ConnectRequest`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,8 +81,11 @@ pub enum ConnectRequestError {
     Malformed,
     UnsupportedVersion(u8),
     Expired,
+    InvalidTimestamps,
     WrongRecipient,
+    WrongOwner,
     NoteTooLong,
+    UnsafeNoteChars,
     InvalidPublicKey,
     SenderMismatch,
     InvalidSignature,
@@ -78,20 +106,33 @@ pub struct ConnectRequest {
     pub note: Option<String>,
     pub created_at: u64,
     pub expires_at: u64,
+    #[serde(with = "serde_b64")]
     pub public_key: Vec<u8>,
+    #[serde(with = "serde_b64")]
     pub signature: Vec<u8>,
 }
 
-/// Strips control and bidirectional override characters and trims whitespace.
+fn is_unsafe_note_char(c: char) -> bool {
+    c.is_control()
+        || ('\u{200b}'..='\u{200f}').contains(&c)
+        || ('\u{2028}'..='\u{202e}').contains(&c)
+        || ('\u{2066}'..='\u{2069}').contains(&c)
+        || c == '\u{061c}'
+        || c == '\u{feff}'
+}
+
+/// Replaces line breaks/tabs with spaces, drops control/BiDi/BOM characters, and trims.
 #[must_use]
 pub fn sanitize_note(raw: &str) -> String {
     raw.chars()
-        .filter(|&c| {
-            let ctrl = c.is_control();
-            let bidi = ('\u{200b}'..='\u{200f}').contains(&c)
-                || ('\u{2028}'..='\u{202e}').contains(&c)
-                || ('\u{2066}'..='\u{2069}').contains(&c);
-            !ctrl && !bidi
+        .filter_map(|c| {
+            if matches!(c, '\n' | '\r' | '\t') {
+                Some(' ')
+            } else if is_unsafe_note_char(c) {
+                None
+            } else {
+                Some(c)
+            }
         })
         .collect::<String>()
         .trim()
@@ -186,11 +227,12 @@ impl ConnectRequest {
         arr
     }
 
-    /// Verifies version, expiry, recipient binding, note bounds, sender key match,
-    /// ML-DSA-65 signature, and embedded signed `AgentCard`.
+    /// Verifies version, TTL/clock bounds, recipient and optional owner binding,
+    /// note safety/length, sender key match, ML-DSA-65 signature, and signed `AgentCard`.
     pub fn verify(
         &self,
         expected_recipient: AgentId,
+        expected_owner: Option<UserId>,
         now_secs: u64,
     ) -> Result<AgentCard, ConnectRequestError> {
         if self.version != CONNECT_REQUEST_VERSION {
@@ -199,15 +241,28 @@ impl ConnectRequest {
         if self.to_agent_id != expected_recipient.0 {
             return Err(ConnectRequestError::WrongRecipient);
         }
-        if self.expires_at <= now_secs || self.expires_at < self.created_at {
+        if let Some(target_owner) = self.to_user_id {
+            match expected_owner {
+                Some(owner) if owner.0 == target_owner => {}
+                _ => return Err(ConnectRequestError::WrongOwner),
+            }
+        }
+        if self.created_at > now_secs.saturating_add(MAX_CLOCK_SKEW_SECS)
+            || self.expires_at < self.created_at
+            || self.expires_at.saturating_sub(self.created_at) > CONNECT_REQUEST_TTL_SECS
+        {
+            return Err(ConnectRequestError::InvalidTimestamps);
+        }
+        if self.expires_at <= now_secs {
             return Err(ConnectRequestError::Expired);
         }
-        if self
-            .note
-            .as_ref()
-            .is_some_and(|n| n.chars().count() > MAX_CONNECT_NOTE_CHARS)
-        {
-            return Err(ConnectRequestError::NoteTooLong);
+        if let Some(note) = &self.note {
+            if note.chars().count() > MAX_CONNECT_NOTE_CHARS {
+                return Err(ConnectRequestError::NoteTooLong);
+            }
+            if note.chars().any(is_unsafe_note_char) {
+                return Err(ConnectRequestError::UnsafeNoteChars);
+            }
         }
 
         let pk = MlDsaPublicKey::from_bytes(&self.public_key)
@@ -225,10 +280,11 @@ impl ConnectRequest {
 
         let card =
             AgentCard::from_link(&self.card_link).map_err(|_| ConnectRequestError::InvalidCard)?;
-        if card.signature.is_some() {
-            card.verify_signature()
-                .map_err(|_| ConnectRequestError::InvalidCard)?;
+        if card.signature.is_none() {
+            return Err(ConnectRequestError::InvalidCard);
         }
+        card.verify_signature()
+            .map_err(|_| ConnectRequestError::InvalidCard)?;
         if card.agent_id != hex::encode(self.from_agent_id) {
             return Err(ConnectRequestError::InvalidCard);
         }
@@ -251,13 +307,16 @@ pub enum QueueOutcome {
     ReplacedExisting,
     DroppedBlocked,
     DroppedSuppressed,
+    DroppedUnverifiedDisabled,
     DroppedRateLimited,
+    DroppedGlobalRateLimited,
     DroppedQueueFull,
     RejectedInvalid(ConnectRequestError),
 }
 
-/// Isolated pending queue enforcing split verified/unverified quotas,
-/// 1-pending-per-sender replacement, post-verification daily rate limits,
+/// Isolated pending queue enforcing pre-verify global rate limiting, bounded
+/// post-verify per-sender daily quotas, split verified/unverified caps with
+/// oldest-expiring unverified eviction, 1-pending-per-sender replacement,
 /// 30-day silent reject suppression, and permanent blocking.
 #[derive(Debug, Default)]
 pub struct ConnectRequestQueue {
@@ -265,6 +324,7 @@ pub struct ConnectRequestQueue {
     blocked: HashSet<[u8; 32]>,
     suppressed_until: BTreeMap<[u8; 32], u64>,
     sender_hits: BTreeMap<[u8; 32], Vec<u64>>,
+    global_hits: Vec<u64>,
     allow_unverified: bool,
 }
 
@@ -280,11 +340,12 @@ impl ConnectRequestQueue {
     }
 
     /// Processes a raw serialized knock in strict cheap-first order:
-    /// size → parse → block → suppress → verify signature/card → rate limit → quota.
+    /// size → parse → global rate limit → block → suppress → verify → quota → queue.
     pub fn ingest(
         &mut self,
         bytes: &[u8],
         recipient: AgentId,
+        expected_owner: Option<UserId>,
         tier: SenderTier,
         now_secs: u64,
     ) -> QueueOutcome {
@@ -292,19 +353,27 @@ impl ConnectRequestQueue {
             Ok(r) => r,
             Err(e) => return QueueOutcome::RejectedInvalid(e),
         };
-        self.ingest_decoded(req, recipient, tier, now_secs)
+        self.ingest_decoded(req, recipient, expected_owner, tier, now_secs)
     }
 
     /// Processes a decoded knock. Charges per-sender rate limits only *after*
-    /// signature verification so forged sender IDs cannot burn quotas.
+    /// signature verification and admission checks so forged or dropped knocks
+    /// cannot burn quotas or grow `sender_hits`.
     pub fn ingest_decoded(
         &mut self,
         req: ConnectRequest,
         recipient: AgentId,
+        expected_owner: Option<UserId>,
         tier: SenderTier,
         now_secs: u64,
     ) -> QueueOutcome {
         self.prune_expired(now_secs);
+
+        // Cheap pre-verify global rate limit protects ML-DSA-65 verification CPU.
+        if self.global_hits.len() >= MAX_GLOBAL_PER_MINUTE {
+            return QueueOutcome::DroppedGlobalRateLimited;
+        }
+        self.global_hits.push(now_secs);
 
         if self.blocked.contains(&req.from_agent_id) {
             return QueueOutcome::DroppedBlocked;
@@ -315,63 +384,74 @@ impl ConnectRequestQueue {
             }
         }
         if tier == SenderTier::Unverified && !self.allow_unverified {
-            return QueueOutcome::DroppedQueueFull;
+            return QueueOutcome::DroppedUnverifiedDisabled;
         }
 
-        let card = match req.verify(recipient, now_secs) {
+        let card = match req.verify(recipient, expected_owner, now_secs) {
             Ok(c) => c,
             Err(e) => return QueueOutcome::RejectedInvalid(e),
         };
 
-        // Charge per-sender daily rate limit only after cryptographic verification.
-        let hits = self.sender_hits.entry(req.from_agent_id).or_default();
-        hits.retain(|&t| now_secs.saturating_sub(t) < DAY_SECS);
-        if hits.len() >= MAX_PER_SENDER_PER_DAY {
-            return QueueOutcome::DroppedRateLimited;
-        }
-        hits.push(now_secs);
-
         let sender = req.from_agent_id;
-        if self.pending.contains_key(&sender) {
-            self.pending.insert(
-                sender,
-                PendingConnectRequest {
-                    request: req,
-                    card,
-                    tier,
-                },
-            );
-            return QueueOutcome::ReplacedExisting;
+        if let Some(hits) = self.sender_hits.get(&sender) {
+            let active = hits
+                .iter()
+                .filter(|&&t| now_secs.saturating_sub(t) < DAY_SECS)
+                .count();
+            if active >= MAX_PER_SENDER_PER_DAY {
+                return QueueOutcome::DroppedRateLimited;
+            }
         }
 
-        let (verified_count, unverified_count) = self.tier_counts();
-        let total = verified_count + unverified_count;
-        match tier {
-            SenderTier::Unverified => {
-                if unverified_count >= MAX_PENDING_UNVERIFIED || total >= MAX_PENDING_TOTAL {
-                    return QueueOutcome::DroppedQueueFull;
-                }
-            }
-            SenderTier::VerifiedOwner => {
-                if verified_count >= MAX_PENDING_VERIFIED {
-                    return QueueOutcome::DroppedQueueFull;
-                }
-                if total >= MAX_PENDING_TOTAL {
-                    // Preserve room for owner-verified knocks by evicting one unverified entry.
-                    if let Some(evict) = self
-                        .pending
-                        .iter()
-                        .find(|(_, v)| v.tier == SenderTier::Unverified)
-                        .map(|(k, _)| *k)
-                    {
-                        self.pending.remove(&evict);
-                    } else {
+        let is_replace = self.pending.contains_key(&sender);
+        let mut evict_key: Option<[u8; 32]> = None;
+        if !is_replace {
+            let (verified_count, unverified_count) = self.tier_counts();
+            let total = verified_count + unverified_count;
+            match tier {
+                SenderTier::Unverified => {
+                    if unverified_count >= MAX_PENDING_UNVERIFIED || total >= MAX_PENDING_TOTAL {
                         return QueueOutcome::DroppedQueueFull;
+                    }
+                }
+                SenderTier::VerifiedOwner => {
+                    if verified_count >= MAX_PENDING_VERIFIED {
+                        return QueueOutcome::DroppedQueueFull;
+                    }
+                    if total >= MAX_PENDING_TOTAL {
+                        evict_key = self
+                            .pending
+                            .iter()
+                            .filter(|(_, v)| v.tier == SenderTier::Unverified)
+                            .min_by_key(|(_, v)| v.request.expires_at)
+                            .map(|(k, _)| *k);
+                        if evict_key.is_none() {
+                            return QueueOutcome::DroppedQueueFull;
+                        }
                     }
                 }
             }
         }
 
+        // Charge bounded per-sender daily quota only after admission succeeds.
+        if !self.sender_hits.contains_key(&sender) && self.sender_hits.len() >= MAX_TRACKED_SENDERS
+        {
+            if let Some(oldest) = self
+                .sender_hits
+                .iter()
+                .min_by_key(|(_, hits)| hits.last().copied().unwrap_or(0))
+                .map(|(k, _)| *k)
+            {
+                self.sender_hits.remove(&oldest);
+            }
+        }
+        let hits = self.sender_hits.entry(sender).or_default();
+        hits.retain(|&t| now_secs.saturating_sub(t) < DAY_SECS);
+        hits.push(now_secs);
+
+        if let Some(k) = evict_key {
+            self.pending.remove(&k);
+        }
         self.pending.insert(
             sender,
             PendingConnectRequest {
@@ -380,14 +460,24 @@ impl ConnectRequestQueue {
                 tier,
             },
         );
-        QueueOutcome::Queued
+        if is_replace {
+            QueueOutcome::ReplacedExisting
+        } else {
+            QueueOutcome::Queued
+        }
     }
 
-    /// Removes expired pending entries and stale suppression timestamps.
+    /// Removes expired pending entries, stale suppressions, and empty/expired rate-limit rows.
     pub fn prune_expired(&mut self, now_secs: u64) {
         self.pending.retain(|_, p| p.request.expires_at > now_secs);
         self.suppressed_until
             .retain(|_, &mut until| until > now_secs);
+        self.global_hits
+            .retain(|&t| now_secs.saturating_sub(t) < MINUTE_SECS);
+        self.sender_hits.retain(|_, hits| {
+            hits.retain(|&t| now_secs.saturating_sub(t) < DAY_SECS);
+            !hits.is_empty()
+        });
     }
 
     /// Explicitly accepts a pending request, removing it and returning its card.
@@ -434,101 +524,167 @@ impl ConnectRequestQueue {
 mod tests {
     use super::*;
 
-    fn make_card_link(kp: &AgentKeypair, now: u64) -> String {
+    fn make_card_link(kp: &AgentKeypair, now: u64, signed: bool) -> String {
         let mut card = AgentCard::new("Alice".to_string(), &kp.agent_id(), &hex::encode([7u8; 32]));
         card.created_at = now;
-        card.sign(kp).expect("sign card");
+        if signed {
+            card.sign(kp).expect("sign card");
+        }
         card.to_link()
     }
 
     fn make_req(
         sender: &AgentKeypair,
         recipient: AgentId,
+        to_user: Option<UserId>,
         note: Option<&str>,
         req_id: u8,
         now: u64,
     ) -> ConnectRequest {
-        let link = make_card_link(sender, now);
-        ConnectRequest::sign_new(sender, [req_id; 32], recipient, None, link, note, now)
+        let link = make_card_link(sender, now, true);
+        ConnectRequest::sign_new(sender, [req_id; 32], recipient, to_user, link, note, now)
             .expect("sign request")
     }
 
     #[test]
-    fn roundtrip_sign_and_verify() {
+    fn wire_json_roundtrip_fits_cap_and_verifies() {
         let sender = AgentKeypair::generate().expect("sender");
         let recipient = AgentKeypair::generate().expect("recipient");
+        let owner = UserId([9u8; 32]);
         let now = 1_700_000_000;
         let req = make_req(
             &sender,
             recipient.agent_id(),
+            Some(owner),
             Some("Hi, let's connect!"),
             1,
             now,
         );
-        let card = req.verify(recipient.agent_id(), now + 10).expect("valid");
+        let wire = serde_json::to_vec(&req).expect("encode json");
+        assert!(
+            wire.len() <= MAX_CONNECT_REQUEST_BYTES,
+            "wire bytes {} exceeded cap {}",
+            wire.len(),
+            MAX_CONNECT_REQUEST_BYTES
+        );
+        let decoded = ConnectRequest::decode_checked(&wire).expect("decode within cap");
+        let card = decoded
+            .verify(recipient.agent_id(), Some(owner), now + 10)
+            .expect("valid");
         assert_eq!(card.agent_id, hex::encode(sender.agent_id().0));
-        assert_eq!(req.note.as_deref(), Some("Hi, let's connect!"));
+        assert_eq!(decoded.note.as_deref(), Some("Hi, let's connect!"));
     }
 
     #[test]
-    fn rejects_wrong_recipient_and_oversized_wire_bytes() {
-        let sender = AgentKeypair::generate().expect("sender");
-        let target_a = AgentKeypair::generate().expect("target a");
-        let target_b = AgentKeypair::generate().expect("target b");
-        let now = 1_700_000_000;
-        let req = make_req(&sender, target_a.agent_id(), Some("hello"), 2, now);
-        assert_eq!(
-            req.verify(target_b.agent_id(), now + 1),
-            Err(ConnectRequestError::WrongRecipient)
-        );
-        let too_big = vec![b' '; MAX_CONNECT_REQUEST_BYTES + 1];
-        assert_eq!(
-            ConnectRequest::decode_checked(&too_big),
-            Err(ConnectRequestError::Oversized)
-        );
-    }
-
-    #[test]
-    fn rejects_expired_and_tampered_note() {
+    fn rejects_unsigned_card_and_wrong_owner() {
         let sender = AgentKeypair::generate().expect("sender");
         let recipient = AgentKeypair::generate().expect("recipient");
         let now = 1_700_000_000;
-        let mut req = make_req(&sender, recipient.agent_id(), Some("original"), 3, now);
+
+        let unsigned_link = make_card_link(&sender, now, false);
+        let bad_card_req = ConnectRequest::sign_new(
+            &sender,
+            [1; 32],
+            recipient.agent_id(),
+            None,
+            unsigned_link,
+            Some("hi"),
+            now,
+        )
+        .expect("sign");
         assert_eq!(
-            req.verify(recipient.agent_id(), req.expires_at),
-            Err(ConnectRequestError::Expired)
+            bad_card_req.verify(recipient.agent_id(), None, now + 1),
+            Err(ConnectRequestError::InvalidCard)
         );
-        req.note = Some("tampered".to_string());
+
+        let owner_a = UserId([1u8; 32]);
+        let owner_b = UserId([2u8; 32]);
+        let req = make_req(&sender, recipient.agent_id(), Some(owner_a), None, 2, now);
         assert_eq!(
-            req.verify(recipient.agent_id(), now + 1),
-            Err(ConnectRequestError::InvalidSignature)
+            req.verify(recipient.agent_id(), Some(owner_b), now + 1),
+            Err(ConnectRequestError::WrongOwner)
+        );
+        assert_eq!(
+            req.verify(recipient.agent_id(), None, now + 1),
+            Err(ConnectRequestError::WrongOwner)
         );
     }
 
     #[test]
-    fn sanitizes_control_and_bidi_chars_in_note() {
-        assert_eq!(sanitize_note("hi\u{202e}\n\tthere\u{200b}!"), "hithere!");
-    }
-
-    #[test]
-    fn invalid_signature_does_not_burn_sender_quota() {
+    fn rejects_unsafe_note_chars_and_unbounded_expiry() {
         let sender = AgentKeypair::generate().expect("sender");
         let recipient = AgentKeypair::generate().expect("recipient");
         let now = 1_700_000_000;
-        let mut q = ConnectRequestQueue::new(true);
+
+        let mut raw = make_req(&sender, recipient.agent_id(), None, None, 3, now);
+        raw.note = Some("hi\u{202e}spoof".to_string());
+        raw.signature = sign_with_ml_dsa(sender.secret_key(), &raw.signable_digest())
+            .expect("sign")
+            .as_bytes()
+            .to_vec();
+        assert_eq!(
+            raw.verify(recipient.agent_id(), None, now + 1),
+            Err(ConnectRequestError::UnsafeNoteChars)
+        );
+
+        let mut forever = make_req(&sender, recipient.agent_id(), None, None, 4, now);
+        forever.expires_at = u64::MAX;
+        forever.signature = sign_with_ml_dsa(sender.secret_key(), &forever.signable_digest())
+            .expect("sign")
+            .as_bytes()
+            .to_vec();
+        assert_eq!(
+            forever.verify(recipient.agent_id(), None, now + 1),
+            Err(ConnectRequestError::InvalidTimestamps)
+        );
+    }
+
+    #[test]
+    fn sanitizes_control_bidi_and_bom_chars() {
+        assert_eq!(
+            sanitize_note("hi\u{202e}\n\tthere\u{200b}\u{feff}!"),
+            "hi  there!"
+        );
+    }
+
+    #[test]
+    fn invalid_signature_does_not_burn_sender_quota_and_unverified_toggle_works() {
+        let sender = AgentKeypair::generate().expect("sender");
+        let recipient = AgentKeypair::generate().expect("recipient");
+        let now = 1_700_000_000;
+        let mut q = ConnectRequestQueue::new(false);
+
+        let u = make_req(&sender, recipient.agent_id(), None, Some("hi"), 1, now);
+        assert_eq!(
+            q.ingest_decoded(u, recipient.agent_id(), None, SenderTier::Unverified, now),
+            QueueOutcome::DroppedUnverifiedDisabled
+        );
 
         for i in 0..5u8 {
-            let mut bad = make_req(&sender, recipient.agent_id(), Some("spoof"), i, now);
+            let mut bad = make_req(&sender, recipient.agent_id(), None, Some("spoof"), i, now);
             bad.note = Some("forged".to_string());
             assert!(matches!(
-                q.ingest_decoded(bad, recipient.agent_id(), SenderTier::VerifiedOwner, now),
+                q.ingest_decoded(
+                    bad,
+                    recipient.agent_id(),
+                    None,
+                    SenderTier::VerifiedOwner,
+                    now
+                ),
                 QueueOutcome::RejectedInvalid(ConnectRequestError::InvalidSignature)
             ));
         }
+        assert!(q.sender_hits.is_empty());
 
-        let good = make_req(&sender, recipient.agent_id(), Some("real"), 9, now);
+        let good = make_req(&sender, recipient.agent_id(), None, Some("real"), 9, now);
         assert_eq!(
-            q.ingest_decoded(good, recipient.agent_id(), SenderTier::VerifiedOwner, now),
+            q.ingest_decoded(
+                good,
+                recipient.agent_id(),
+                None,
+                SenderTier::VerifiedOwner,
+                now
+            ),
             QueueOutcome::Queued
         );
     }
@@ -540,26 +696,64 @@ mod tests {
         let now = 1_700_000_000;
         let mut q = ConnectRequestQueue::new(true);
 
-        let r1 = make_req(&sender, recipient.agent_id(), Some("one"), 1, now);
-        let r2 = make_req(&sender, recipient.agent_id(), Some("two"), 2, now + 1);
-        let r3 = make_req(&sender, recipient.agent_id(), Some("three"), 3, now + 2);
-        let r4 = make_req(&sender, recipient.agent_id(), Some("four"), 4, now + 3);
+        let r1 = make_req(&sender, recipient.agent_id(), None, Some("one"), 1, now);
+        let r2 = make_req(&sender, recipient.agent_id(), None, Some("two"), 2, now + 1);
+        let r3 = make_req(
+            &sender,
+            recipient.agent_id(),
+            None,
+            Some("three"),
+            3,
+            now + 2,
+        );
+        let r4 = make_req(
+            &sender,
+            recipient.agent_id(),
+            None,
+            Some("four"),
+            4,
+            now + 3,
+        );
 
         assert_eq!(
-            q.ingest_decoded(r1, recipient.agent_id(), SenderTier::VerifiedOwner, now),
+            q.ingest_decoded(
+                r1,
+                recipient.agent_id(),
+                None,
+                SenderTier::VerifiedOwner,
+                now
+            ),
             QueueOutcome::Queued
         );
         assert_eq!(
-            q.ingest_decoded(r2, recipient.agent_id(), SenderTier::VerifiedOwner, now + 1),
+            q.ingest_decoded(
+                r2,
+                recipient.agent_id(),
+                None,
+                SenderTier::VerifiedOwner,
+                now + 1
+            ),
             QueueOutcome::ReplacedExisting
         );
         assert_eq!(q.list().len(), 1);
         assert_eq!(
-            q.ingest_decoded(r3, recipient.agent_id(), SenderTier::VerifiedOwner, now + 2),
+            q.ingest_decoded(
+                r3,
+                recipient.agent_id(),
+                None,
+                SenderTier::VerifiedOwner,
+                now + 2
+            ),
             QueueOutcome::ReplacedExisting
         );
         assert_eq!(
-            q.ingest_decoded(r4, recipient.agent_id(), SenderTier::VerifiedOwner, now + 3),
+            q.ingest_decoded(
+                r4,
+                recipient.agent_id(),
+                None,
+                SenderTier::VerifiedOwner,
+                now + 3
+            ),
             QueueOutcome::DroppedRateLimited
         );
 
@@ -568,6 +762,7 @@ mod tests {
         let later = make_req(
             &sender,
             recipient.agent_id(),
+            None,
             Some("again"),
             5,
             now + DAY_SECS + 20,
@@ -576,6 +771,7 @@ mod tests {
             q.ingest_decoded(
                 later,
                 recipient.agent_id(),
+                None,
                 SenderTier::VerifiedOwner,
                 now + DAY_SECS + 20
             ),
@@ -584,32 +780,80 @@ mod tests {
     }
 
     #[test]
-    fn verified_knock_evicts_unverified_when_queue_full() {
+    fn verified_knock_evicts_soonest_expiring_unverified_when_total_full() {
         let recipient = AgentKeypair::generate().expect("recipient");
         let now = 1_700_000_000;
         let mut q = ConnectRequestQueue::new(true);
 
-        for i in 0..MAX_PENDING_UNVERIFIED {
+        // Fill 20 unverified slots (first one expires earliest).
+        let first_unverified = AgentKeypair::generate().expect("u0");
+        let r0 = make_req(&first_unverified, recipient.agent_id(), None, None, 0, now);
+        assert_eq!(
+            q.ingest_decoded(r0, recipient.agent_id(), None, SenderTier::Unverified, now),
+            QueueOutcome::Queued
+        );
+        for i in 1..MAX_PENDING_UNVERIFIED {
             let s = AgentKeypair::generate().expect("u");
-            let r = make_req(&s, recipient.agent_id(), None, i as u8, now);
+            let r = make_req(
+                &s,
+                recipient.agent_id(),
+                None,
+                None,
+                i as u8,
+                now + i as u64,
+            );
             assert_eq!(
-                q.ingest_decoded(r, recipient.agent_id(), SenderTier::Unverified, now),
+                q.ingest_decoded(
+                    r,
+                    recipient.agent_id(),
+                    None,
+                    SenderTier::Unverified,
+                    now + i as u64
+                ),
                 QueueOutcome::Queued
             );
         }
-        let extra = AgentKeypair::generate().expect("extra");
-        let r_extra = make_req(&extra, recipient.agent_id(), None, 99, now);
-        assert_eq!(
-            q.ingest_decoded(r_extra, recipient.agent_id(), SenderTier::Unverified, now),
-            QueueOutcome::DroppedQueueFull
-        );
 
-        let v = AgentKeypair::generate().expect("verified");
-        let r_v = make_req(&v, recipient.agent_id(), Some("hi"), 100, now);
+        // Fill remaining 80 slots with verified knocks (queue now at MAX_PENDING_TOTAL = 100).
+        let fill_t = now + 100;
+        for i in 0..(MAX_PENDING_TOTAL - MAX_PENDING_UNVERIFIED) {
+            let s = AgentKeypair::generate().expect("v");
+            let r = make_req(&s, recipient.agent_id(), None, None, i as u8, fill_t);
+            assert_eq!(
+                q.ingest_decoded(
+                    r,
+                    recipient.agent_id(),
+                    None,
+                    SenderTier::VerifiedOwner,
+                    fill_t
+                ),
+                QueueOutcome::Queued
+            );
+        }
+        assert_eq!(q.list().len(), MAX_PENDING_TOTAL);
+
+        // Next verified knock evicts the soonest-expiring unverified entry (`first_unverified`).
+        let newcomer = AgentKeypair::generate().expect("newcomer");
+        let r_new = make_req(
+            &newcomer,
+            recipient.agent_id(),
+            None,
+            Some("hi"),
+            200,
+            fill_t + 1,
+        );
         assert_eq!(
-            q.ingest_decoded(r_v, recipient.agent_id(), SenderTier::VerifiedOwner, now),
+            q.ingest_decoded(
+                r_new,
+                recipient.agent_id(),
+                None,
+                SenderTier::VerifiedOwner,
+                fill_t + 1
+            ),
             QueueOutcome::Queued
         );
-        assert!(q.accept(&v.agent_id().0).is_some());
+        assert_eq!(q.list().len(), MAX_PENDING_TOTAL);
+        assert!(q.accept(&first_unverified.agent_id().0).is_none());
+        assert!(q.accept(&newcomer.agent_id().0).is_some());
     }
 }
