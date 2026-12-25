@@ -231,8 +231,7 @@ jobs:
           df -h /
 
       # `--build-jobs 2` bounds a cold build. No memory cap here: rustc needs
-      # the swap. `ci-hosted` sets debug = 0 and integration.yml shares it, so
-      # only this build raises it, for file and line in test backtraces.
+      # the swap.
       - name: Build library unit tests once
         id: build
         env:
