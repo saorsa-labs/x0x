@@ -240,8 +240,7 @@ jobs:
         run: |
           bash scripts/ci/run-with-resources.sh -- \
             bash scripts/ci/nextest-isolated.sh --locked --workspace --all-features --lib \
-            --build-jobs 2 --cargo-profile ci-hosted \
-            --config 'profile.ci-hosted.debug="line-tables-only"' --
+            --build-jobs 2 --cargo-profile ci-hosted --
           echo "scratch=$(cat "$X0X_PREPARED_SCRATCH_FILE")" >> "$GITHUB_OUTPUT"
 
       # The full list, from the same filter as the shards. `Test Suite`

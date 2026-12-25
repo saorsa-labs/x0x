@@ -51,7 +51,7 @@ compiler or test error.
 - `ci.yml` runs only what fits a hosted runner. The required check `Test Suite` covers the x0x library unit
   tests (`--all-features --lib`) in the isolated namespace, with `--no-fail-fast`. It is split into jobs:
   - `Test Suite build` builds the tests once with the `ci-hosted` Cargo profile (x0x at `opt-level = 0` with
-    256 codegen units; this job sets debuginfo to `line-tables-only`) and 12 GB of swap. It lists the full
+    256 codegen units, `debug = 0`) and 12 GB of swap. It lists the full
     test set, then packs the binaries and custody files (`scripts/ci/nextest-shards.py`).
   - `Test Suite shard (1/3)` to `(3/3)` restore that build to the same absolute paths and run one
     `--partition slice:M/3` each. Tests embed `CARGO_MANIFEST_DIR`, so the paths must match.
