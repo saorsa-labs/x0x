@@ -52,6 +52,11 @@ pub const MAX_GLOBAL_PER_MINUTE: usize = 120;
 /// one knock each. Refusing new senders instead would let such a flood lock out
 /// every genuine new contact.
 pub const MAX_TRACKED_SENDERS: usize = 4_096;
+/// Bounded cap on remembered `(sender, request_id)` pairs of admitted knocks.
+///
+/// At the cap a new pair evicts the one that expires soonest, which has the
+/// shortest time left in which it could be replayed.
+pub const MAX_SEEN_REQUESTS: usize = 4_096;
 
 const SIGNATURE_DOMAIN: &[u8] = b"x0x-connect-request-v1";
 const DAY_SECS: u64 = 24 * 3600;
@@ -341,6 +346,10 @@ pub enum QueueOutcome {
     DroppedBlocked,
     DroppedSuppressed,
     DroppedUnverifiedDisabled,
+    /// A knock with this sender and `request_id` was already admitted.
+    DroppedReplay,
+    /// `created_at` is not strictly newer than the sender's pending knock.
+    DroppedStale,
     DroppedRateLimited,
     DroppedGlobalRateLimited,
     DroppedQueueFull,
@@ -349,8 +358,9 @@ pub enum QueueOutcome {
 
 /// Isolated pending queue enforcing pre-verify global rate limiting, bounded
 /// post-verify per-sender daily quotas, split verified/unverified caps with
-/// oldest-expiring unverified eviction, 1-pending-per-sender replacement,
-/// 30-day silent reject suppression, and permanent blocking.
+/// oldest-expiring unverified eviction, 1-pending-per-sender replacement by
+/// strictly newer knocks, replay drops until expiry, 30-day silent reject
+/// suppression, and permanent blocking.
 #[derive(Debug, Default)]
 pub struct ConnectRequestQueue {
     pending: BTreeMap<[u8; 32], PendingConnectRequest>,
@@ -358,6 +368,8 @@ pub struct ConnectRequestQueue {
     suppressed_until: BTreeMap<[u8; 32], u64>,
     sender_hits: BTreeMap<[u8; 32], Vec<u64>>,
     global_hits: Vec<u64>,
+    /// `(sender, request_id)` of each admitted knock, mapped to its `expires_at`.
+    seen: BTreeMap<([u8; 32], [u8; 32]), u64>,
     allow_unverified: bool,
 }
 
@@ -373,8 +385,8 @@ impl ConnectRequestQueue {
     }
 
     /// Processes a raw serialized knock in strict cheap-first order:
-    /// size → parse → block → suppress → unverified toggle → global rate limit →
-    /// verify → quota → queue.
+    /// size → parse → block → suppress → unverified toggle → replay → stale →
+    /// global rate limit → verify → quota → queue.
     pub fn ingest(
         &mut self,
         bytes: &[u8],
@@ -415,6 +427,20 @@ impl ConnectRequestQueue {
             return QueueOutcome::DroppedUnverifiedDisabled;
         }
 
+        let sender = req.from_agent_id;
+        let seen_key = (sender, req.request_id);
+        // These two drops trust unverified fields safely: they record nothing, and
+        // a genuine knock with the same fields would be dropped as well. `seen`
+        // holds only ids whose signature verified, so a forged id cannot get in.
+        if self.seen.contains_key(&seen_key) {
+            return QueueOutcome::DroppedReplay;
+        }
+        if let Some(pending) = self.pending.get(&sender) {
+            if req.created_at <= pending.request.created_at {
+                return QueueOutcome::DroppedStale;
+            }
+        }
+
         // Charged after the drops above: they cost no verification CPU, so they
         // must not use up the budget genuine knocks need.
         if self.global_hits.len() >= MAX_GLOBAL_PER_MINUTE {
@@ -427,7 +453,6 @@ impl ConnectRequestQueue {
             Err(e) => return QueueOutcome::RejectedInvalid(e),
         };
 
-        let sender = req.from_agent_id;
         if let Some(hits) = self.sender_hits.get(&sender) {
             let active = hits
                 .iter()
@@ -470,6 +495,7 @@ impl ConnectRequestQueue {
 
         // Charge bounded per-sender daily quota only after admission succeeds.
         self.record_sender_hit(sender, now_secs);
+        self.record_seen(seen_key, req.expires_at);
 
         if let Some(k) = evict_key {
             self.pending.remove(&k);
@@ -506,9 +532,27 @@ impl ConnectRequestQueue {
         self.sender_hits.entry(sender).or_default().push(now_secs);
     }
 
-    /// Removes expired pending entries, stale suppressions, and empty/expired rate-limit rows.
+    /// Remembers an admitted knock until `expires_at`, evicting the
+    /// soonest-expiring pair when at the cap.
+    fn record_seen(&mut self, key: ([u8; 32], [u8; 32]), expires_at: u64) {
+        if self.seen.len() >= MAX_SEEN_REQUESTS {
+            let evict = self
+                .seen
+                .iter()
+                .min_by_key(|(_, &expires_at)| expires_at)
+                .map(|(k, _)| *k);
+            if let Some(k) = evict {
+                self.seen.remove(&k);
+            }
+        }
+        self.seen.insert(key, expires_at);
+    }
+
+    /// Removes expired pending entries and seen ids, stale suppressions, and
+    /// empty/expired rate-limit rows.
     pub fn prune_expired(&mut self, now_secs: u64) {
         self.pending.retain(|_, p| p.request.expires_at > now_secs);
+        self.seen.retain(|_, &mut expires_at| expires_at > now_secs);
         self.suppressed_until
             .retain(|_, &mut until| until > now_secs);
         self.global_hits
@@ -520,6 +564,7 @@ impl ConnectRequestQueue {
     }
 
     /// Explicitly accepts a pending request, removing it and returning its card.
+    /// The knock stays remembered until it expires, so a replay cannot re-queue it.
     pub fn accept(&mut self, sender_agent_id: &[u8; 32]) -> Option<PendingConnectRequest> {
         self.pending.remove(sender_agent_id)
     }
@@ -1087,13 +1132,20 @@ mod tests {
         };
         assert_eq!(knock(&mut q, 0, now), QueueOutcome::Queued);
         for i in 1..MAX_PER_SENDER_PER_DAY {
-            assert_eq!(knock(&mut q, i as u8, now), QueueOutcome::ReplacedExisting);
+            assert_eq!(
+                knock(&mut q, i as u8, now + i as u64),
+                QueueOutcome::ReplacedExisting
+            );
         }
+        let later = now + MAX_PER_SENDER_PER_DAY as u64;
         for i in 0..MAX_TRACKED_SENDERS * 2 {
-            q.record_sender_hit(synthetic_id(i), now + 1);
+            q.record_sender_hit(synthetic_id(i), later);
         }
         assert_eq!(q.sender_hits.len(), MAX_TRACKED_SENDERS);
-        assert_eq!(knock(&mut q, 9, now + 2), QueueOutcome::DroppedRateLimited);
+        assert_eq!(
+            knock(&mut q, 9, later + 1),
+            QueueOutcome::DroppedRateLimited
+        );
     }
 
     #[test]
@@ -1136,7 +1188,15 @@ mod tests {
         assert!(q.global_hits.is_empty());
 
         let good = make_req(&genuine, recipient.agent_id(), None, Some("real"), 2, now);
-        let mut forged = good.clone();
+        let newer = make_req(
+            &genuine,
+            recipient.agent_id(),
+            None,
+            Some("newer"),
+            3,
+            now + 1,
+        );
+        let mut forged = newer.clone();
         forged.note = Some("forged".to_string());
         let mut send = |req: &ConnectRequest, at: u64| {
             q.ingest_decoded(
@@ -1154,10 +1214,161 @@ mod tests {
                 QueueOutcome::RejectedInvalid(ConnectRequestError::InvalidSignature)
             );
         }
-        assert_eq!(send(&good, now), QueueOutcome::DroppedGlobalRateLimited);
+        assert_eq!(send(&newer, now), QueueOutcome::DroppedGlobalRateLimited);
         assert_eq!(
-            send(&good, now + MINUTE_SECS),
+            send(&newer, now + MINUTE_SECS),
             QueueOutcome::ReplacedExisting
         );
+    }
+
+    #[test]
+    fn duplicate_replay_charges_neither_sender_limit_nor_global_budget() {
+        let sender = AgentKeypair::generate().expect("sender");
+        let recipient = AgentKeypair::generate().expect("recipient");
+        let now = 1_700_000_000;
+        let mut q = ConnectRequestQueue::new(true);
+        let mut send = |req: &ConnectRequest, at: u64| {
+            let outcome = q.ingest_decoded(
+                req.clone(),
+                recipient.agent_id(),
+                None,
+                SenderTier::VerifiedOwner,
+                at,
+            );
+            let charged = q.sender_hits.get(&sender.agent_id().0).map_or(0, Vec::len);
+            // (outcome, sender hits, global hits, seen ids)
+            (outcome, charged, q.global_hits.len(), q.seen.len())
+        };
+
+        // A forged copy arriving first must not make the genuine knock look seen.
+        let first = make_req(&sender, recipient.agent_id(), None, Some("one"), 1, now);
+        let mut forged = first.clone();
+        forged.note = Some("forged".to_string());
+        assert_eq!(
+            send(&forged, now),
+            (
+                QueueOutcome::RejectedInvalid(ConnectRequestError::InvalidSignature),
+                0,
+                1,
+                0
+            )
+        );
+        assert_eq!(send(&first, now), (QueueOutcome::Queued, 1, 2, 1));
+        for _ in 0..=MAX_GLOBAL_PER_MINUTE {
+            assert_eq!(send(&first, now), (QueueOutcome::DroppedReplay, 1, 2, 1));
+        }
+
+        let second = make_req(&sender, recipient.agent_id(), None, None, 2, now + 1);
+        assert_eq!(
+            send(&second, now + 1),
+            (QueueOutcome::ReplacedExisting, 2, 3, 2)
+        );
+        assert_eq!(
+            send(&first, now + 1),
+            (QueueOutcome::DroppedReplay, 2, 3, 2)
+        );
+    }
+
+    #[test]
+    fn older_or_equal_created_at_does_not_replace_pending_knock() {
+        let sender = AgentKeypair::generate().expect("sender");
+        let recipient = AgentKeypair::generate().expect("recipient");
+        let now = 1_700_000_000;
+        let mut q = ConnectRequestQueue::new(true);
+        let mut send = |req_id: u8, created_at: u64| {
+            let req = make_req(
+                &sender,
+                recipient.agent_id(),
+                None,
+                None,
+                req_id,
+                created_at,
+            );
+            let outcome = q.ingest_decoded(
+                req,
+                recipient.agent_id(),
+                None,
+                SenderTier::VerifiedOwner,
+                now,
+            );
+            let charged = q.sender_hits.get(&sender.agent_id().0).map_or(0, Vec::len);
+            let pending: Vec<u8> = q.list().iter().map(|p| p.request.request_id[0]).collect();
+            (outcome, charged, pending)
+        };
+
+        assert_eq!(send(1, now), (QueueOutcome::Queued, 1, vec![1]));
+        assert_eq!(send(2, now - 1), (QueueOutcome::DroppedStale, 1, vec![1]));
+        assert_eq!(send(3, now), (QueueOutcome::DroppedStale, 1, vec![1]));
+        assert_eq!(
+            send(4, now + 1),
+            (QueueOutcome::ReplacedExisting, 2, vec![4])
+        );
+    }
+
+    #[test]
+    fn accepted_knock_replay_is_not_requeued() {
+        let sender = AgentKeypair::generate().expect("sender");
+        let recipient = AgentKeypair::generate().expect("recipient");
+        let now = 1_700_000_000;
+        let mut q = ConnectRequestQueue::new(true);
+        let req = make_req(&sender, recipient.agent_id(), None, None, 1, now);
+        let expires_at = req.expires_at;
+        let send = |q: &mut ConnectRequestQueue, at: u64| {
+            q.ingest_decoded(
+                req.clone(),
+                recipient.agent_id(),
+                None,
+                SenderTier::VerifiedOwner,
+                at,
+            )
+        };
+
+        assert_eq!(send(&mut q, now), QueueOutcome::Queued);
+        assert!(q.accept(&sender.agent_id().0).is_some());
+        for at in [now + 1, now + DAY_SECS, expires_at - 1] {
+            assert_eq!(send(&mut q, at), QueueOutcome::DroppedReplay);
+            assert!(q.list().is_empty());
+        }
+        assert_eq!(
+            send(&mut q, expires_at),
+            QueueOutcome::RejectedInvalid(ConnectRequestError::Expired)
+        );
+        assert!(q.seen.is_empty());
+
+        let fresh = make_req(&sender, recipient.agent_id(), None, None, 2, expires_at);
+        assert_eq!(
+            q.ingest_decoded(
+                fresh,
+                recipient.agent_id(),
+                None,
+                SenderTier::VerifiedOwner,
+                expires_at
+            ),
+            QueueOutcome::Queued
+        );
+    }
+
+    #[test]
+    fn seen_ids_are_bounded_evict_soonest_expiring_and_are_pruned() {
+        let now = 1_700_000_000;
+        let mut q = ConnectRequestQueue::new(true);
+        let key = |n: usize| ([1u8; 32], synthetic_id(n));
+        // Ids descend as expiry advances, so map order cannot stand in for expiry.
+        for i in 0..MAX_SEEN_REQUESTS {
+            q.record_seen(key(MAX_SEEN_REQUESTS - i), now + 1 + i as u64);
+        }
+        assert_eq!(q.seen.len(), MAX_SEEN_REQUESTS);
+
+        let last_expiry = now + 1 + MAX_SEEN_REQUESTS as u64;
+        q.record_seen(key(MAX_SEEN_REQUESTS + 1), last_expiry);
+        assert_eq!(q.seen.len(), MAX_SEEN_REQUESTS);
+        assert!(!q.seen.contains_key(&key(MAX_SEEN_REQUESTS)));
+        assert!(q.seen.contains_key(&key(MAX_SEEN_REQUESTS - 1)));
+        assert!(q.seen.contains_key(&key(MAX_SEEN_REQUESTS + 1)));
+
+        q.prune_expired(last_expiry - 1);
+        assert_eq!(q.seen.len(), 1);
+        q.prune_expired(last_expiry);
+        assert!(q.seen.is_empty());
     }
 }

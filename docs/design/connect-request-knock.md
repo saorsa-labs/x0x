@@ -32,7 +32,7 @@ Keep `ConnectRequest` strictly separate from the DM inbox and from AI harness pr
 ```text
 ConnectRequest {
   version:        u8,
-  request_id:     [u8; 32],
+  request_id:     [u8; 32],          // unique per knock; the recipient admits each (sender, request_id) once
   from_agent_id:  AgentId,           // required (ML-DSA-65 identity)
   to_agent_id:    AgentId,           // required (clicked node; delivery + replay binding)
   to_user_id:     Option<UserId>,    // optional; set only if target has a verified owner cert
@@ -56,9 +56,10 @@ ConnectRequest {
 | **Total wire size** | **24 KiB**, rejected *before* parsing (base64 ML-DSA-65 key/sig + signed compact v3 `AgentCard` link) |
 | **Note** | **<= 280 chars**, plain text, control/bidi chars stripped, never rendered with link previews |
 | **Isolation** | Stored in a dedicated pending queue — **never** enters the DM inbox, DM event stream, or AI harness prompts |
-| **Check order** | Size → block list / reject suppression / unverified toggle → global rate limit → signature verify → **only then** charge per-sender quota (prevents forged IDs burning quotas) |
-| **Pending cap** | **1 pending request per sender** (a newer one replaces the older pending entry) |
-| **Rate limits** | **3 per day per sender**, plus per-owner and global caps. The global cap (**120 per minute**) counts only knocks that reach signature verification; blocked, suppressed and disabled-unverified knocks do not use it. At most **4,096 senders** are tracked; at the cap a new sender evicts the one with the fewest knocks in the last day, least recently accepted first |
+| **Check order** | Size → block list / reject suppression / unverified toggle → replay → stale `created_at` → global rate limit → signature verify → **only then** charge per-sender quota (prevents forged IDs burning quotas) and record the `request_id` as seen |
+| **Pending cap** | **1 pending request per sender** (a knock replaces the pending entry only if its `created_at` is strictly newer; otherwise it is dropped and charges no limit) |
+| **Replay** | Each admitted `(from_agent_id, request_id)` is remembered until that knock's `expires_at`, also after it is replaced, evicted, accepted or rejected. A repeat is dropped before it charges the per-sender or global limit. An id is recorded only after the signature verifies and the knock is admitted, so a forged knock cannot suppress a genuine one. A knock dropped by a limit or a full queue is not recorded and can be sent again. At most **4,096 ids** are kept; at the cap a new id evicts the one that expires soonest, and a replay of an evicted id is then treated as a new knock |
+| **Rate limits** | **3 per day per sender**, plus per-owner and global caps. The global cap (**120 per minute**) counts only knocks that reach signature verification; blocked, suppressed, disabled-unverified, replayed and stale knocks do not use it. At most **4,096 senders** are tracked; at the cap a new sender evicts the one with the fewest knocks in the last day, least recently accepted first |
 | **Split queue** | **100 entries max, 7-day expiry**, with **separate reserved space** for owner-verified vs. unverified senders; when full, drop new unverified entries first |
 | **No oracle** | Sender always sees **`Sent`**. Reject, block, and queue-full are silent on the wire (matching `DELETE /direct/requests/:id`) |
 | **Owner cert handling** | Valid cert → `"Verified owner"` badge + normal quota; missing cert → `"Unverified"` label + small reserved quota; **invalid cert → dropped immediately** |
@@ -70,6 +71,7 @@ ConnectRequest {
   2. Grants the **narrowest useful access** by default (e.g., a `dm`-scoped `ShareGrant` for **that agent only** — *not* full `Trusted`, and *not* all agents of that owner unless explicitly chosen).
   3. Sends the **recipient's signed `AgentCard` back** *only* on Accept (never on knock receipt, avoiding identity/card harvesting).
   4. Reuses the existing v2 `Ack(Accepted)` late-ACK path from `T-late-ack-on-request-accept` so the sender learns it was approved.
+  5. Keeps the knock's `request_id` remembered until `expires_at`, so a replay does not return it to the queue.
 - **Reject / Ignore:** silent on the wire; suppresses repeats from that sender for **~30 days**.
 - **Block:** silent on the wire; adds `from_agent_id` to the permanent block list (separate action).
 
@@ -97,6 +99,7 @@ Two clean choices to finalize during review:
 
 - Reject oversized (> 24 KiB) and invalid-signature / wrong-`to_agent_id` knocks *before* charging per-sender quotas.
 - Verify invalid owner certs are dropped, missing owner certs land in the unverified quota with `"Unverified"` status, and valid owner certs land in the verified quota.
+- Verify a replayed knock is dropped without charging the per-sender or global limit, including after Accept, and that a knock with an older or equal `created_at` does not replace the pending one.
 - Verify queue isolation: knocks never appear in the DM inbox, history, or AI harness wake streams.
 - Verify silent drop/reject/queue-full emits zero wire frames and suppresses repeats for 30 days on reject.
 - Verify Accept imports the card, issues the scoped DM grant (single agent by default), returns the recipient's card only after accept, and notifies the sender via the late v2 ACK path.
