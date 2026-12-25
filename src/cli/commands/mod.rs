@@ -33,6 +33,7 @@ pub mod messaging;
 pub mod names;
 pub mod network;
 pub mod onboard;
+pub mod owner_unlink;
 pub mod presence;
 pub mod purge;
 pub mod recovery_io;

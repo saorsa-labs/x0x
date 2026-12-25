@@ -684,6 +684,8 @@ pub(super) fn requires_durable_owner(method: &Method, path: &str) -> bool {
             matches!(
                 path,
                 "/agent/sign"
+                    // #2416: creating the owner user id is an owner act.
+                    | "/agent/user-id"
                     | "/exec/run"
                     | "/exec/cancel"
                     | "/shutdown"

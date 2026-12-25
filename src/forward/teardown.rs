@@ -54,6 +54,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_util::io::InspectReader;
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -86,6 +87,33 @@ pub(crate) const REAUTH_PASS_BUDGET: Duration = Duration::from_secs(5);
 /// alone must not tear down a live stream; the pass retries until a fresh
 /// verdict or [`REAUTH_PASS_BUDGET`] (engineer ruling RC7 / #1488).
 const REAUTH_BUSY_BACKOFF: Duration = Duration::from_millis(25);
+
+/// Optional time bounds on a bridged tunnel; `None` is no bound. Without
+/// them an allowed peer can park idle connections and hold its admission
+/// slots for as long as it stays connected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BridgeLimits {
+    /// Longest gap with no bytes read from either side.
+    pub(crate) idle: Option<Duration>,
+    /// Longest total life, however active the tunnel is.
+    pub(crate) lifetime: Option<Duration>,
+}
+
+impl BridgeLimits {
+    pub(crate) const OFF: Self = Self {
+        idle: None,
+        lifetime: None,
+    };
+}
+
+/// Sleep until `from + bound`. Never completes when there is no bound, or
+/// when the deadline is too far away to represent.
+async fn sleep_past(from: tokio::time::Instant, bound: Option<Duration>) {
+    match bound.and_then(|bound| from.checked_add(bound)) {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
 
 /// The authority a live stream holds (ADR-0074 §4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -788,19 +816,21 @@ pub(crate) fn spawn_reauth_loop(
 
 /// Copy both directions between a local socket's halves and a peer
 /// stream's halves until both close (#961 half-close semantics), or until
-/// `cancel` fires or a copy/shutdown errors.
+/// `cancel` fires, a copy/shutdown errors, or a bound in `limits` passes.
+/// Bytes read from either side restart the idle timer for the whole bridge.
 ///
-/// Returns `true` when cancelled or when either direction fails (the caller
-/// resets both halves — ADR-0074 teardown bound for remote reauth). Returns
-/// `false` when both directions complete cleanly. A clean EOF on one side
-/// still finishes that writer and lets the other direction keep flowing
-/// until it also completes or errors.
+/// Returns `true` when cancelled, timed out, or when either direction fails
+/// (the caller resets both halves — ADR-0074 teardown bound for remote
+/// reauth). Returns `false` when both directions complete cleanly. A clean
+/// EOF on one side still finishes that writer and lets the other direction
+/// keep flowing until it also completes or errors.
 pub(crate) async fn bridge_io<TR, TW, QR, QS>(
     tcp_read: &mut TR,
     tcp_write: &mut TW,
     recv: &mut QR,
     send: &mut QS,
     cancel: &CancellationToken,
+    limits: BridgeLimits,
 ) -> bool
 where
     TR: AsyncRead + Unpin,
@@ -809,17 +839,43 @@ where
     QS: AsyncWrite + Unpin,
 {
     use tokio::io::AsyncWriteExt;
+    let started = tokio::time::Instant::now();
+    let last_read_ms = AtomicU64::new(0);
+    let touch = |_: &[u8]| {
+        let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        last_read_ms.store(elapsed, Ordering::Relaxed);
+    };
+    let mut tcp_read = InspectReader::new(tcp_read, touch);
+    let mut recv = InspectReader::new(recv, touch);
     let to_stream = async move {
-        tokio::io::copy(tcp_read, send).await?;
+        tokio::io::copy(&mut tcp_read, send).await?;
         // `SendStream::poll_shutdown` is `finish()`: queues a FIN; the
         // connection retransmits buffered data even after drop.
         send.shutdown().await?;
         Ok::<(), std::io::Error>(())
     };
     let from_stream = async move {
-        tokio::io::copy(recv, tcp_write).await?;
+        tokio::io::copy(&mut recv, tcp_write).await?;
         tcp_write.shutdown().await?;
         Ok::<(), std::io::Error>(())
+    };
+    let idle = async {
+        loop {
+            let seen_ms = last_read_ms.load(Ordering::Relaxed);
+            sleep_past(started + Duration::from_millis(seen_ms), limits.idle).await;
+            if last_read_ms.load(Ordering::Relaxed) == seen_ms {
+                break;
+            }
+        }
+    };
+    let timed_out = |outcome: &'static str| {
+        tracing::info!(
+            target: "x0x::forward",
+            outcome,
+            age_secs = started.elapsed().as_secs(),
+            "forward tunnel reached a time bound: resetting both ends"
+        );
+        true
     };
     tokio::select! {
         biased;
@@ -830,6 +886,10 @@ where
             // Ok = both halves clean; Err = copy/shutdown failed → tear down.
             result.is_err()
         }
+        // Polled after the copies, so bytes that are already readable count
+        // as activity before the idle deadline is checked.
+        () = idle => timed_out("idle_timeout"),
+        () = sleep_past(started, limits.lifetime) => timed_out("lifetime_exceeded"),
     }
 }
 

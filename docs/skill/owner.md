@@ -133,6 +133,8 @@ x0x owner lose-device <MACHINE_ID>   # POST /owner/devices/:machine_id/lose (dur
 
 Each of your agents with a placement record stops working from that machine (the answer lists the others in `agents_without_placement`); an agent pinned to it is revoked with its rider tokens; the machine leaves your device set. A rider token that was on the lost device still works on its issuing daemon: `x0x owner riders revoke <TOKEN_ID>` there. A roaming agent keeps its identity: if its key was on the lost device, also run `x0x owner agents revoke <AGENT_ID>`. The machine key is not revoked, and an agent you certify later is not covered (run it again). **If the lost device held your `user.key`, the thief holds your owner identity:** lose-device does not help, and x0x has no owner-key rotation. Create a new owner identity and tell your contacts.
 
+**Leaving the owner on this machine:** `x0x owner unlink` (add `--yes` in scripts) stops the daemon through launchd, systemd or the logon task, moves `user.key`, `owner.json` and `agent.cert` into `unlinked-<time>/` in the identity directory, and starts the daemon again with no owner. `agent.key` and `machine.key` stay. Do not delete `user.key` by hand: the daemon then refuses to start and the service manager restarts it without end. Afterwards run the `x0x owner lose-device <MACHINE_ID>` line it prints on another of your devices.
+
 ### 3.4 Durable token vs session token — and issue #446
 
 - **Durable API token** (`<data_dir>/api-token`) — full control plane including owner acts. Keep it secret; never in a URL.

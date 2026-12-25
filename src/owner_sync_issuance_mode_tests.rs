@@ -356,7 +356,8 @@ async fn same_second_statements_converge_on_the_tier1_winner() {
     let ra = mode_record(&a).await.expect("a's statement");
     let rb = mode_record(&b).await.expect("b's statement");
     assert_eq!((ra.clock.version, rb.clock.version), (100, 100));
-    let winner = if OwnerSyncStore::classify(&ra, &rb) == MergeOutcome::Accepted {
+    let winner = if OwnerSyncStore::classify(&ra, &rb).expect("classify") == MergeOutcome::Accepted
+    {
         ra
     } else {
         rb

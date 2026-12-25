@@ -628,7 +628,7 @@ pub(crate) fn check_no_symlink_under_home(home: &Path, target: &Path) -> Result<
     Ok(true)
 }
 
-pub(super) fn format_utc_timestamp(secs: u64) -> String {
+pub(crate) fn format_utc_timestamp(secs: u64) -> String {
     let (days, rem) = ((secs / 86_400) as i64 + 719_468, secs % 86_400);
     let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
     let doe = days - era * 146_097;

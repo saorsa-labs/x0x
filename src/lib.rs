@@ -1087,6 +1087,8 @@ pub struct Agent {
     /// Identity-scoped directory.  When `Some`, revocations.bin is saved here
     /// instead of `~/.x0x/`.
     identity_dir: Option<std::path::PathBuf>,
+    /// Explicit user (owner) key path from the builder (#2416), if any.
+    user_key_path: Option<std::path::PathBuf>,
     /// Cancellation token driving deterministic teardown of all long-lived
     /// Agent background loops (identity/network-event/direct listeners and the
     /// presence broadcast-peer refresh). Cancelling it makes every token-aware
@@ -9774,8 +9776,8 @@ pub(crate) async fn ingest_share_grant_revocation_records(
     identity_dir: Option<&std::path::Path>,
     records: Vec<revocation::RevocationRecord>,
 ) -> bool {
-    // 6a (ADR 0080 §4 / D139): verify and insert in memory FIRST. The only
-    // signature verify runs here, before any outbox ordering, so a forged or
+    // 6a (ADR 0080 §4 / D139): verify and insert in memory FIRST. The
+    // signature verify runs before any outbox ordering, so a forged or
     // duplicate record never holds or waits on the #926 send gate, and a new
     // record is in force the moment the insert returns.
     let mut inserted = false;
@@ -10229,6 +10231,29 @@ async fn evaluate_raw_direct_post_phase_a_trust(
     (decision, false)
 }
 
+/// Why Agent::bind_owner_live failed (#2416). Keeps an identity refusal
+/// (409 at the API) apart from a storage/serialization failure (500 at
+/// the API).
+#[derive(Debug)]
+pub enum BindOwnerLiveError {
+    /// The identity refused the binding (different owner, or the
+    /// certificate does not bind this agent to that owner).
+    Refused(identity::LiveOwnerBindRefusal),
+    /// The user key could not be copied for the live slot.
+    Storage(error::IdentityError),
+}
+
+impl std::fmt::Display for BindOwnerLiveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(refusal) => write!(f, "live owner bind refused: {refusal:?}"),
+            Self::Storage(e) => write!(f, "live owner bind failed: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for BindOwnerLiveError {}
+
 impl Agent {
     /// The DM allow ladder for one `(agent, machine)` pair, as the raw-QUIC
     /// listener runs it after its early drops: a same-owner agent (owner
@@ -10593,7 +10618,6 @@ async fn dispatch_raw_direct_after_gates_with_policy(
     let is_relayed_envelope = policy.is_some_and(|gate| {
         is_raw_relayed_dm_envelope(&data, gate.local_agent_id, dm::now_unix_ms())
     });
-    let mut is_stranger_file_offer = false;
     if let Some(gate) = policy {
         if matches!(
             trust_decision,
@@ -10671,94 +10695,90 @@ async fn dispatch_raw_direct_after_gates_with_policy(
             } else {
                 None
             };
-            if verified && verified_owner.is_none() && files::is_strict_file_offer(&data) {
-                is_stranger_file_offer = true;
-            } else {
-                if let (Some(sender_user_id), Some(requests)) = (verified_owner, gate.dm_requests) {
-                    if data.len() <= dm_requests::MAX_REQUEST_PAYLOAD_BYTES {
-                        // Raw QUIC carries no wire request_id; assign a fresh id per
-                        // stream delivery so identical messages are not collapsed.
-                        let mut request_id = [0u8; 16];
-                        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut request_id);
-                        let content_type =
-                            match if route_outcome == dm_inbox::TypedRouteOutcome::RejectedPrefix {
-                                history::classify::classify_ordinary_dm_payload(&data)
-                            } else {
-                                history::classify::classify_dm_payload(&data)
-                            } {
-                                history::classify::DmPayloadClass::Durable(ct) => ct.to_string(),
-                                history::classify::DmPayloadClass::Ephemeral => {
-                                    "application/octet-stream".to_string()
-                                }
-                            };
-                        let sender_pubkey = {
-                            let cache = gate.discovery_cache.read().await;
-                            cache
-                                .get(&sender)
-                                .map(|entry| entry.agent_public_key.clone())
-                                .unwrap_or_default()
+            if let (Some(sender_user_id), Some(requests)) = (verified_owner, gate.dm_requests) {
+                if data.len() <= dm_requests::MAX_REQUEST_PAYLOAD_BYTES {
+                    // Raw QUIC carries no wire request_id; assign a fresh id per
+                    // stream delivery so identical messages are not collapsed.
+                    let mut request_id = [0u8; 16];
+                    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut request_id);
+                    let content_type =
+                        match if route_outcome == dm_inbox::TypedRouteOutcome::RejectedPrefix {
+                            history::classify::classify_ordinary_dm_payload(&data)
+                        } else {
+                            history::classify::classify_dm_payload(&data)
+                        } {
+                            history::classify::DmPayloadClass::Durable(ct) => ct.to_string(),
+                            history::classify::DmPayloadClass::Ephemeral => {
+                                "application/octet-stream".to_string()
+                            }
                         };
-                        let now_ms = dm::now_unix_ms();
-                        let new_req = dm_requests::NewDmRequest {
-                            request_id,
-                            sender_agent_id: hex::encode(sender.as_bytes()),
-                            sender_machine_id: hex::encode(machine_id.as_bytes()),
-                            sender_user_id: hex::encode(sender_user_id.as_bytes()),
-                            origin_authenticated: true,
-                            sender_pubkey,
-                            payload: data,
-                            content_type,
-                            received_at_ms: now_ms,
-                            protocol_version: 0,
-                        };
-                        match requests.enqueue_async(new_req, now_ms).await {
-                            Ok(
-                                dm_requests::EnqueueOutcome::Inserted(_)
-                                | dm_requests::EnqueueOutcome::Duplicate(_),
-                            ) => {
-                                dm.record_incoming_queued_request();
-                                tracing::debug!(
-                                    target: "x0x::direct",
-                                    stage = "recv_queued_pending_approval",
-                                    sender = %network::hex_prefix(&sender.0, 4),
-                                    "raw direct message from verified non-trusted sender queued"
-                                );
-                                return route_outcome;
-                            }
-                            Ok(dm_requests::EnqueueOutcome::DroppedAtCap) => {
-                                dm.record_incoming_queue_dropped_cap();
-                                tracing::debug!(
-                                    target: "x0x::direct",
-                                    stage = "recv_queue_dropped_at_cap",
-                                    sender = %network::hex_prefix(&sender.0, 4),
-                                    "raw direct message dropped silently: requests queue at cap"
-                                );
-                                return route_outcome;
-                            }
-                            Ok(dm_requests::EnqueueOutcome::PayloadTooLarge) => {}
-                            Err(err) => {
-                                tracing::warn!(
-                                    target: "x0x::direct",
-                                    stage = "recv_queue_write_failed",
-                                    sender = %network::hex_prefix(&sender.0, 4),
-                                    error = %err,
-                                    "raw direct message queue write failed; dropped"
-                                );
-                                return route_outcome;
-                            }
+                    let sender_pubkey = {
+                        let cache = gate.discovery_cache.read().await;
+                        cache
+                            .get(&sender)
+                            .map(|entry| entry.agent_public_key.clone())
+                            .unwrap_or_default()
+                    };
+                    let now_ms = dm::now_unix_ms();
+                    let new_req = dm_requests::NewDmRequest {
+                        request_id,
+                        sender_agent_id: hex::encode(sender.as_bytes()),
+                        sender_machine_id: hex::encode(machine_id.as_bytes()),
+                        sender_user_id: hex::encode(sender_user_id.as_bytes()),
+                        origin_authenticated: true,
+                        sender_pubkey,
+                        payload: data,
+                        content_type,
+                        received_at_ms: now_ms,
+                        protocol_version: 0,
+                    };
+                    match requests.enqueue_async(new_req, now_ms).await {
+                        Ok(
+                            dm_requests::EnqueueOutcome::Inserted(_)
+                            | dm_requests::EnqueueOutcome::Duplicate(_),
+                        ) => {
+                            dm.record_incoming_queued_request();
+                            tracing::debug!(
+                                target: "x0x::direct",
+                                stage = "recv_queued_pending_approval",
+                                sender = %network::hex_prefix(&sender.0, 4),
+                                "raw direct message from verified non-trusted sender queued"
+                            );
+                            return route_outcome;
+                        }
+                        Ok(dm_requests::EnqueueOutcome::DroppedAtCap) => {
+                            dm.record_incoming_queue_dropped_cap();
+                            tracing::debug!(
+                                target: "x0x::direct",
+                                stage = "recv_queue_dropped_at_cap",
+                                sender = %network::hex_prefix(&sender.0, 4),
+                                "raw direct message dropped silently: requests queue at cap"
+                            );
+                            return route_outcome;
+                        }
+                        Ok(dm_requests::EnqueueOutcome::PayloadTooLarge) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                target: "x0x::direct",
+                                stage = "recv_queue_write_failed",
+                                sender = %network::hex_prefix(&sender.0, 4),
+                                error = %err,
+                                "raw direct message queue write failed; dropped"
+                            );
+                            return route_outcome;
                         }
                     }
                 }
-                dm.record_incoming_trust_rejected(sender);
-                tracing::debug!(
-                    target: "x0x::direct",
-                    stage = "recv_rejected_unverified_sender",
-                    sender = %network::hex_prefix(&sender.0, 4),
-                    verified,
-                    "raw direct message from non-trusted sender without verified owner cert refused"
-                );
-                return route_outcome;
             }
+            dm.record_incoming_trust_rejected(sender);
+            tracing::debug!(
+                target: "x0x::direct",
+                stage = "recv_rejected_unverified_sender",
+                sender = %network::hex_prefix(&sender.0, 4),
+                verified,
+                "raw direct message from non-trusted sender without verified owner cert refused"
+            );
+            return route_outcome;
         }
     }
 
@@ -10794,7 +10814,7 @@ async fn dispatch_raw_direct_after_gates_with_policy(
             observed_origin,
             None,
             None,
-            is_stranger_file_offer,
+            false,
         )
         .await;
 
@@ -11456,6 +11476,66 @@ impl Agent {
     #[must_use]
     pub fn agent_certificate(&self) -> Option<&identity::AgentCertificate> {
         self.identity.agent_certificate()
+    }
+
+    /// Path of the user (owner) key this agent loads, resolved as the
+    /// builder resolves it (#2416): explicit user key path, else the
+    /// identity directory, else the default x0x home.
+    #[must_use]
+    pub fn user_key_storage_path(&self) -> Option<std::path::PathBuf> {
+        if let Some(path) = &self.user_key_path {
+            return Some(path.clone());
+        }
+        self.identity_dir
+            .clone()
+            .or_else(storage::x0x_home_dir)
+            .map(|dir| dir.join("user.key"))
+    }
+
+    /// Path of this agent's certificate file (#2416): the explicit
+    /// certificate path, else the identity directory, else the default
+    /// x0x home.
+    #[must_use]
+    pub fn agent_certificate_storage_path(&self) -> Option<std::path::PathBuf> {
+        if let Some(path) = &self.agent_cert_path {
+            return Some(path.clone());
+        }
+        self.identity_dir
+            .clone()
+            .or_else(storage::x0x_home_dir)
+            .map(|dir| dir.join("agent.cert"))
+    }
+
+    /// Bind an owner live (#2416, POST /agent/user-id): install the user
+    /// key and this agent's certificate in the running identity without a
+    /// restart, and point the announce-blob certificate pair at them.
+    /// When the same owner is already bound but its certificate in use is
+    /// missing or does not verify, the supplied certificate is installed
+    /// live instead. The caller persists both files first.
+    ///
+    /// # Errors
+    /// The refusal from the identity, or a storage error when the user key
+    /// cannot be cloned for the live slot.
+    pub fn bind_owner_live(
+        &self,
+        user_keypair: &identity::UserKeypair,
+        certificate: identity::AgentCertificate,
+    ) -> Result<bool, BindOwnerLiveError> {
+        let copy = storage::serialize_user_keypair(user_keypair)
+            .and_then(|bytes| storage::deserialize_user_keypair(&bytes))
+            .map_err(BindOwnerLiveError::Storage)?;
+        let installed = self
+            .identity
+            .bind_owner_live(copy, certificate.clone())
+            .map_err(BindOwnerLiveError::Refused)?;
+        if installed {
+            *self
+                .own_cert_pair
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                (self.identity.disclosed_user_id(), Some(certificate));
+        }
+        Ok(installed)
     }
 
     /// Adopt a verified renewal of this daemon's OWN agent certificate
@@ -32493,10 +32573,10 @@ impl AgentBuilder {
         // legitimate opt-out.
         let user_keypair = if let Some(kp) = self.user_keypair {
             Some(kp)
-        } else if let Some(path) = self.user_key_path {
+        } else if let Some(ref path) = self.user_key_path {
             // Custom path: load if exists, otherwise None (don't auto-generate)
-            let loaded = storage::load_user_keypair_from(&path).await;
-            key_unless_missing(&path, loaded).await?
+            let loaded = storage::load_user_keypair_from(path).await;
+            key_unless_missing(path, loaded).await?
         } else if let Ok(dir) = storage::x0x_dir().await {
             let path = dir.join(x0x_identity::storage::USER_KEY_FILE);
             let loaded = storage::load_user_keypair_from(&path).await;
@@ -33333,6 +33413,7 @@ impl AgentBuilder {
             revocation_set,
             s4_revocation_intake,
             identity_dir: self.identity_dir,
+            user_key_path: self.user_key_path.clone(),
             shutdown_token: tokio_util::sync::CancellationToken::new(),
             tracked_tasks: std::sync::Arc::new(std::sync::Mutex::new(TrackedTasks {
                 closed: false,
@@ -40357,11 +40438,10 @@ mod tests {
             Some(&gate),
         )
         .await;
-        let delivered_offer = generic
-            .try_recv()
-            .expect("verified stranger FileOffer must reach listener");
-        assert_eq!(delivered_offer.payload, offer);
-        assert!(delivered_offer.stranger_file_offer);
+        assert!(
+            generic.try_recv().is_none(),
+            "ownerless stranger FileOffer must be refused (#2476)"
+        );
 
         for (label, data, verified) in [
             (
@@ -41667,11 +41747,10 @@ mod tests {
                 Some(&gate),
             )
             .await;
-            let delivered = generic
-                .try_recv()
-                .expect("ownerless polyglot offer delivered as stranger_file_offer");
-            assert_eq!(delivered.payload, *polyglot);
-            assert!(delivered.stranger_file_offer);
+            assert!(
+                generic.try_recv().is_none(),
+                "ownerless polyglot offer must be refused (#2476)"
+            );
         }
         assert_eq!(dm_requests.count(dm::now_unix_ms()).expect("count"), 0);
 

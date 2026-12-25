@@ -65,12 +65,6 @@ async fn apply_rename_on_authority(
     key: &str,
     new_name: &str,
 ) -> anyhow::Result<NamedGroupMetadataEvent> {
-    authority
-        .named_group_test_recorders
-        .publish_bytes
-        .lock()
-        .expect("publish_bytes")
-        .clear();
     let response = update_named_group(
         State(Arc::clone(authority)),
         axum::extract::Extension(crate::server::rider_auth::ActorContext::Owner { durable: true }),
@@ -83,15 +77,19 @@ async fn apply_rename_on_authority(
     .await
     .into_response();
     anyhow::ensure!(response.status() == StatusCode::OK, "authority rename ok");
-    let (_, bytes) = authority
-        .named_group_test_recorders
-        .publish_bytes
-        .lock()
-        .expect("publish_bytes")
-        .pop()
-        .ok_or_else(|| anyhow::anyhow!("missing published rename bytes"))?;
-    let event: NamedGroupMetadataEvent = serde_json::from_slice(&bytes)?;
-    Ok(event)
+    // #2499: a hidden group's rename is not gossiped; the catch-up log keeps it.
+    let logs = authority.treekem_event_log.read().await;
+    logs.values()
+        .flatten()
+        .find(|event| {
+            matches!(
+                event,
+                NamedGroupMetadataEvent::GroupMetadataUpdated { name: Some(name), .. }
+                    if name == new_name
+            )
+        })
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("rename missing from the catch-up log"))
 }
 
 async fn serve_one_catchup_page(

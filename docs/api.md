@@ -33,6 +33,7 @@ token (`Authorization: Bearer …`). The token is auto-discovered from
 | GET | `/agent` | `x0x agent` | Local agent identity |
 | POST | `/announce` | `x0x announce` | Re-announce identity to network |
 | GET | `/agent/user-id` | `x0x agent user-id` | Configured user ID (if any) |
+| POST | `/agent/user-id` | `x0x user-id create` (when the daemon is running) | #2416: localhost-only, durable-token-only. Create or import (`from_seed`) the owner user id and load the user key live. `requires_restart: true` means that owner sync did not start with this daemon: `/sync/devices`, `/sync/devices/enroll` and `/owner/machines` answer `409` until x0xd restarts. Optional body `from_seed`, `human_name`, `publish_in_announces` (default `false`). `201` created, `200` existing owner returned unchanged (idempotent; no rotation). Errors: `400 invalid_seed`/`invalid_human_name`/`rotation_not_supported`, `401`, `403 durable_token_required`/`localhost_only`, `409 owner_identity_mismatch`/`owner_store_corrupt`, `423 owner_lock_busy`, `500 persistence_failed` |
 | GET | `/agent/card` | `x0x agent card` | Shareable identity card |
 | GET | `/introduction` | `x0x agent introduction` | Trust-scoped introduction card |
 | POST | `/agent/card/import` | `x0x agent import` | Import identity card into contacts |
@@ -58,7 +59,7 @@ token (`Authorization: Bearer …`). The token is auto-discovered from
 | GET | `/diagnostics/groups` | `x0x diagnostics groups` | Per-group ingest counters and drop buckets |
 | GET | `/diagnostics/transport` | `x0x diagnostics transport` | Transport connection accounting: active conns, x0x peers, churn lifecycle, orphan closes, buffered bytes (#368) |
 | GET | `/diagnostics/exec` | `x0x diagnostics exec` | Remote-exec counters, warnings, ACL summary |
-| POST | `/peers/:peer_id/probe` | `x0x peer probe` | Active liveness + RTT probe (ant-quic) |
+| POST | `/peers/:peer_id/probe` | `x0x peer probe` | Active liveness + RTT probe (ant-quic); `rtt_ms` and `rtt_us` are `null` when `source` is `recent_activity` |
 | GET | `/peers/:peer_id/health` | `x0x peer health` | Connection health snapshot |
 | GET | `/peers/events` | `x0x peer events` | SSE peer-lifecycle events (Established/Replaced/Closing/Closed) |
 | GET | `/diagnostics/ack` | `x0x diagnostics ack` | ACK-v2 per-stage latency buckets and outcome counters |

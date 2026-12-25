@@ -1188,6 +1188,13 @@ const PINNED_MANUAL_BODY_ENDPOINTS: &[(&str, &str, &[&str])] = &[
     // ADR 0116 §4: raw Bytes, decoded by parse_retain_body so every refusal
     // is a 400 (axum's Json would answer 415/422).
     ("POST", "/history/retain", &["budget_ms", "max_rows"]),
+    // #2416: raw Bytes, an empty body takes the defaults, any other body
+    // must parse strictly as CreateUserIdRequest (create_agent_user_id)
+    (
+        "POST",
+        "/agent/user-id",
+        &["from_seed", "human_name", "publish_in_announces"],
+    ),
     // parse_optional_json over raw Bytes (announce_identity)
     (
         "POST",
@@ -1237,6 +1244,10 @@ const PINNED_MANUAL_BODY_ENDPOINTS: &[(&str, &str, &[&str])] = &[
 ];
 
 const API_ONLY_FIELDS: &[(&str, &str, &str)] = &[
+    // #2416: POST /agent/user-id honours these, but `x0x user-id create`
+    // has no flag for either; they are REST-only.
+    ("POST", "/agent/user-id", "human_name"),
+    ("POST", "/agent/user-id", "publish_in_announces"),
     ("PATCH", "/task-lists/:id/tasks/:tid", "to_agent"),
     ("POST", "/owner/harnesses", "wake_delay_secs"),
     (
@@ -1369,6 +1380,17 @@ fn api_only_fields_are_handler_fields_unreachable_from_the_cli() {
             .and_then(|(_, handler)| extractors.get(handler.rsplit("::").next().unwrap_or(handler)))
             .and_then(|extracted| match extracted {
                 Extracted::Struct(location, name) => structs.get(name).map(|f| (location, f)),
+                // #2416: POST /agent/user-id parses raw `Bytes` strictly as
+                // `CreateUserIdRequest` (empty body = defaults), so its
+                // request struct is that named struct, read from the body.
+                Extracted::None
+                    if ep.method.to_string().to_uppercase() == "POST"
+                        && ep.path == "/agent/user-id" =>
+                {
+                    structs
+                        .get("CreateUserIdRequest")
+                        .map(|f| (&FieldLocation::Body, f))
+                }
                 _ => None,
             });
         let surfaces: Vec<(Vec<String>, HelpSurface)> = tokenize_cli_name(ep.cli_name)

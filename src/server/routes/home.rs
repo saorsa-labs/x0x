@@ -4596,7 +4596,7 @@ pub(in crate::server::routes) mod tests {
         // The version vector now ADVERTISES the HomePointer kind — an
         // empty vector from this peer is henceforth genuine proof it
         // holds no Home.
-        let vector = sync.store().version_vector().await;
+        let vector = sync.store().version_vector().await.expect("vector");
         assert!(vector.iter().any(|kv| {
             kv.kind == crate::owner_sync::SyncKind::HomePointer && !kv.entries.is_empty()
         }));

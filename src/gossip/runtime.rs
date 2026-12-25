@@ -27,6 +27,14 @@ const PUBSUB_WORKER_SCALE_UP_AVG_DISPATCH_MS: f64 = 1_000.0;
 const PUBSUB_WORKER_SCALE_UP_TIMEOUT_RATE: f64 = 0.10;
 const PUBSUB_WORKER_PER_PEER_TIMEOUT_BUDGET: f64 = 0.30;
 const PUBSUB_WORKER_SCALE_DOWN_AVG_DISPATCH_MS: f64 = 200.0;
+/// #2456: a handler still running after this long is waiting on a peer, not
+/// working. saorsa-gossip serves an IWANT or anti-entropy digest one reply at
+/// a time inside the handler, each reply bounded by its own per-peer send
+/// timeout (up to 10 s), so one slow requester holds the worker until
+/// `PUBSUB_MESSAGE_HANDLE_TIMEOUT` ends the handler.
+const PUBSUB_WORKER_STALL_THRESHOLD: Duration = Duration::from_secs(2);
+/// #2456: workers beyond `PUBSUB_WORKER_MAX` that run only as stall cover.
+const PUBSUB_WORKER_STALL_SPARES: usize = 16;
 
 const PRESENCE_MESSAGE_HANDLE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const PUBSUB_MESSAGE_HANDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -191,6 +199,8 @@ pub struct GossipDispatchStats {
     bulk_queue: DispatchQueueStats,
     pubsub_workers: AtomicU64,
     membership_workers: AtomicU64,
+    pubsub_stalled_workers: AtomicUsize,
+    pubsub_stall_covers: AtomicU64,
 }
 
 /// JSON-friendly snapshot of [`GossipDispatchStats`].
@@ -204,6 +214,11 @@ pub struct GossipDispatchStatsSnapshot {
     pub pubsub_workers: u64,
     /// Fixed number of concurrent membership workers draining recv_membership_rx.
     pub membership_workers: u64,
+    /// PubSub handlers running past the stall threshold right now (#2456);
+    /// each is covered by one extra worker.
+    pub pubsub_stalled_workers: u64,
+    /// PubSub handlers that ever ran past the stall threshold (#2456).
+    pub pubsub_stall_covers: u64,
 }
 
 /// JSON-friendly snapshot of per-stream receive queue depths.
@@ -245,6 +260,10 @@ impl GossipDispatchStats {
             },
             pubsub_workers: self.pubsub_workers.load(Ordering::Relaxed),
             membership_workers: self.membership_workers.load(Ordering::Relaxed),
+            pubsub_stalled_workers: usize_to_u64(
+                self.pubsub_stalled_workers.load(Ordering::Relaxed),
+            ),
+            pubsub_stall_covers: self.pubsub_stall_covers.load(Ordering::Relaxed),
         }
     }
 }
@@ -288,6 +307,102 @@ impl std::fmt::Debug for GossipRuntime {
     }
 }
 
+/// #2456: how many dispatcher workers may drain the PubSub queue: the
+/// supervisor's target plus one for each stalled handler, so a stall does
+/// not cost the queue a worker.
+fn active_pubsub_workers(target: usize, stalled: usize) -> usize {
+    target
+        .saturating_add(stalled)
+        .min(PUBSUB_WORKER_MAX + PUBSUB_WORKER_STALL_SPARES)
+}
+
+struct StallCover<'a> {
+    stalled: &'a AtomicUsize,
+}
+
+impl Drop for StallCover<'_> {
+    fn drop(&mut self) {
+        self.stalled.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// #2456: run `handler` under `timeout`. Once it has run for
+/// `stall_threshold` it counts as stalled until it ends, and a parked worker
+/// is woken to cover it.
+async fn run_with_stall_cover(
+    handler: impl std::future::Future<Output = ()>,
+    dispatch_stats: &GossipDispatchStats,
+    worker_notify: &Notify,
+    stall_threshold: Duration,
+    timeout: Duration,
+) -> Result<(), tokio::time::error::Elapsed> {
+    tokio::pin!(handler);
+    if tokio::time::timeout(stall_threshold, &mut handler)
+        .await
+        .is_ok()
+    {
+        return Ok(());
+    }
+    dispatch_stats
+        .pubsub_stalled_workers
+        .fetch_add(1, Ordering::AcqRel);
+    let _cover = StallCover {
+        stalled: &dispatch_stats.pubsub_stalled_workers,
+    };
+    dispatch_stats
+        .pubsub_stall_covers
+        .fetch_add(1, Ordering::Relaxed);
+    worker_notify.notify_waiters();
+    tokio::time::timeout(timeout.saturating_sub(stall_threshold), &mut handler).await
+}
+
+async fn wait_for_active_pubsub_slot(
+    worker_id: usize,
+    target_count: &AtomicUsize,
+    dispatch_stats: &GossipDispatchStats,
+    worker_notify: &Notify,
+    park_poll_interval: Duration,
+) -> usize {
+    loop {
+        let mut worker_count = active_pubsub_workers(
+            target_count.load(Ordering::Relaxed),
+            dispatch_stats
+                .pubsub_stalled_workers
+                .load(Ordering::Acquire),
+        );
+        if worker_id < worker_count {
+            return worker_count;
+        }
+
+        // Register before re-reading: notify_waiters stores no permit, so a
+        // stall or scale-up racing with parking would otherwise wait until
+        // the poll interval. Keeping this inside the park branch leaves
+        // active workers lock-free.
+        let notified = worker_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        worker_count = active_pubsub_workers(
+            target_count.load(Ordering::Relaxed),
+            dispatch_stats
+                .pubsub_stalled_workers
+                .load(Ordering::Acquire),
+        );
+        if worker_id < worker_count {
+            return worker_count;
+        }
+
+        tracing::debug!(
+            worker_id,
+            worker_count,
+            "X0X-0009 PubSub dispatcher worker parked above target"
+        );
+        tokio::select! {
+            _ = &mut notified => {}
+            _ = tokio::time::sleep(park_poll_interval) => {}
+        }
+    }
+}
+
 async fn run_pubsub_dispatcher(
     worker_id: usize,
     target_count: Arc<AtomicUsize>,
@@ -298,19 +413,14 @@ async fn run_pubsub_dispatcher(
 ) {
     let mut timeout_warns = TimeoutWarnLimiter::new(DISPATCH_TIMEOUT_WARN_WINDOW);
     loop {
-        let worker_count = target_count.load(Ordering::Relaxed);
-        if worker_id >= worker_count {
-            tracing::debug!(
-                worker_id,
-                worker_count,
-                "X0X-0009 PubSub dispatcher worker parked above target"
-            );
-            tokio::select! {
-                _ = worker_notify.notified() => {}
-                _ = tokio::time::sleep(PUBSUB_WORKER_PARK_POLL_INTERVAL) => {}
-            }
-            continue;
-        }
+        let worker_count = wait_for_active_pubsub_slot(
+            worker_id,
+            &target_count,
+            &dispatch_stats,
+            &worker_notify,
+            PUBSUB_WORKER_PARK_POLL_INTERVAL,
+        )
+        .await;
         match network.receive_pubsub_message_with_session().await {
             Ok((peer, data, session)) => {
                 let session = match session {
@@ -341,9 +451,12 @@ async fn run_pubsub_dispatcher(
                     worker_count,
                     "[2/6 runtime] dispatching gossip message"
                 );
-                match tokio::time::timeout(
-                    PUBSUB_MESSAGE_HANDLE_TIMEOUT,
+                match run_with_stall_cover(
                     pubsub.handle_incoming(peer, session, data),
+                    &dispatch_stats,
+                    &worker_notify,
+                    PUBSUB_WORKER_STALL_THRESHOLD,
+                    PUBSUB_MESSAGE_HANDLE_TIMEOUT,
                 )
                 .await
                 {
@@ -948,8 +1061,9 @@ impl GossipRuntime {
             .store(usize_to_u64(pubsub_worker_count), Ordering::Relaxed);
         let target_count = Arc::new(AtomicUsize::new(pubsub_worker_count));
         let worker_notify = Arc::new(Notify::new());
-        let mut pubsub_handles = Vec::with_capacity(PUBSUB_WORKER_MAX + 1);
-        for worker_id in 0..PUBSUB_WORKER_MAX {
+        let pubsub_worker_tasks = PUBSUB_WORKER_MAX + PUBSUB_WORKER_STALL_SPARES;
+        let mut pubsub_handles = Vec::with_capacity(pubsub_worker_tasks + 1);
+        for worker_id in 0..pubsub_worker_tasks {
             pubsub_handles.push(tokio::spawn(run_pubsub_dispatcher(
                 worker_id,
                 Arc::clone(&target_count),
@@ -1141,6 +1255,269 @@ mod tests {
         let due: Vec<u64> = (1..=12).filter(|t| keepalive_swim_ping_due(*t)).collect();
         assert_eq!(due, vec![4, 8, 12]);
         assert_eq!(KEEPALIVE_SWIM_PING_TICK_STRIDE * 15, 60);
+    }
+
+    #[test]
+    fn issue2456_a_stalled_handler_does_not_cost_the_queue_a_worker() {
+        assert_eq!(active_pubsub_workers(8, 0), 8);
+        assert_eq!(
+            active_pubsub_workers(8, 3),
+            11,
+            "three stalled handlers are covered by three parked workers"
+        );
+        assert_eq!(
+            active_pubsub_workers(PUBSUB_WORKER_MAX, 27),
+            PUBSUB_WORKER_MAX + PUBSUB_WORKER_STALL_SPARES,
+            "cover is bounded by the spare tasks"
+        );
+        assert_eq!(
+            active_pubsub_workers(usize::MAX, usize::MAX),
+            PUBSUB_WORKER_MAX + PUBSUB_WORKER_STALL_SPARES
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn issue2456_stalled_handler_wakes_a_cover_worker_until_it_ends() {
+        let stats = Arc::new(GossipDispatchStats::new(8));
+        let notify = Arc::new(Notify::new());
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let cover_woken = {
+            let notify = Arc::clone(&notify);
+            tokio::spawn(async move { notify.notified().await })
+        };
+        let handler = {
+            let stats = Arc::clone(&stats);
+            let notify = Arc::clone(&notify);
+            tokio::spawn(async move {
+                run_with_stall_cover(
+                    async move {
+                        let _ = released.await;
+                    },
+                    &stats,
+                    &notify,
+                    PUBSUB_WORKER_STALL_THRESHOLD,
+                    PUBSUB_MESSAGE_HANDLE_TIMEOUT,
+                )
+                .await
+            })
+        };
+
+        tokio::time::sleep(PUBSUB_WORKER_STALL_THRESHOLD / 2).await;
+        assert_eq!(stats.snapshot().pubsub_stalled_workers, 0);
+        assert!(!cover_woken.is_finished());
+
+        tokio::time::sleep(PUBSUB_WORKER_STALL_THRESHOLD).await;
+        assert_eq!(
+            stats.snapshot().pubsub_stalled_workers,
+            1,
+            "a handler past the stall threshold must be counted while it runs"
+        );
+        cover_woken
+            .await
+            .expect("a parked worker is woken to cover");
+
+        release.send(()).expect("handler still running");
+        assert!(handler.await.expect("handler task").is_ok());
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.pubsub_stalled_workers, 0);
+        assert_eq!(snapshot.pubsub_stall_covers, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn issue2456_stall_cover_keeps_the_handler_timeout_and_releases_on_expiry() {
+        let stats = GossipDispatchStats::new(8);
+        let notify = Notify::new();
+        let started = tokio::time::Instant::now();
+
+        let outcome = run_with_stall_cover(
+            std::future::pending::<()>(),
+            &stats,
+            &notify,
+            PUBSUB_WORKER_STALL_THRESHOLD,
+            PUBSUB_MESSAGE_HANDLE_TIMEOUT,
+        )
+        .await;
+
+        assert!(
+            outcome.is_err(),
+            "the handler timeout still ends the handler"
+        );
+        assert_eq!(started.elapsed(), PUBSUB_MESSAGE_HANDLE_TIMEOUT);
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.pubsub_stalled_workers, 0);
+        assert_eq!(snapshot.pubsub_stall_covers, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn issue2456_aborting_a_stalled_handler_releases_its_count() {
+        let stats = Arc::new(GossipDispatchStats::new(8));
+        let notify = Arc::new(Notify::new());
+        let task = {
+            let stats = Arc::clone(&stats);
+            let notify = Arc::clone(&notify);
+            tokio::spawn(async move {
+                run_with_stall_cover(
+                    std::future::pending::<()>(),
+                    &stats,
+                    &notify,
+                    PUBSUB_WORKER_STALL_THRESHOLD,
+                    PUBSUB_MESSAGE_HANDLE_TIMEOUT,
+                )
+                .await
+            })
+        };
+
+        tokio::time::sleep(PUBSUB_WORKER_STALL_THRESHOLD + Duration::from_millis(1)).await;
+        assert_eq!(stats.snapshot().pubsub_stalled_workers, 1);
+
+        task.abort();
+        let joined = task.await;
+        assert!(joined.is_err_and(|error| error.is_cancelled()));
+        let snapshot = stats.snapshot();
+        assert_eq!(
+            snapshot.pubsub_stalled_workers, 0,
+            "aborting a stalled handler must release its stall count"
+        );
+        assert_eq!(snapshot.pubsub_stall_covers, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn issue2456_a_prompt_handler_is_never_counted_as_stalled() {
+        let stats = GossipDispatchStats::new(8);
+        let notify = Notify::new();
+
+        let outcome = run_with_stall_cover(
+            tokio::time::sleep(PUBSUB_WORKER_STALL_THRESHOLD / 2),
+            &stats,
+            &notify,
+            PUBSUB_WORKER_STALL_THRESHOLD,
+            PUBSUB_MESSAGE_HANDLE_TIMEOUT,
+        )
+        .await;
+
+        assert!(outcome.is_ok());
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.pubsub_stalled_workers, 0);
+        assert_eq!(snapshot.pubsub_stall_covers, 0);
+    }
+
+    #[tokio::test]
+    async fn issue2456_pubsub_active_worker_does_not_touch_worker_notify() {
+        let target = AtomicUsize::new(1);
+        let stats = GossipDispatchStats::new(1);
+        let notify = Notify::new();
+
+        notify.notify_one();
+        let active =
+            wait_for_active_pubsub_slot(0, &target, &stats, &notify, Duration::from_secs(60)).await;
+        assert_eq!(active, 1);
+
+        let probe = notify.notified();
+        tokio::pin!(probe);
+        assert!(
+            probe.as_mut().enable(),
+            "active worker fast path must not touch worker_notify"
+        );
+
+        stats.pubsub_stalled_workers.store(1, Ordering::Release);
+        notify.notify_one();
+        let active_cover =
+            wait_for_active_pubsub_slot(1, &target, &stats, &notify, Duration::from_secs(60)).await;
+        assert_eq!(active_cover, 2);
+
+        let probe = notify.notified();
+        tokio::pin!(probe);
+        assert!(
+            probe.as_mut().enable(),
+            "active stall-cover worker must not touch worker_notify"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn issue2456_pubsub_parked_worker_wakes_immediately_on_stall_cover() {
+        let target = Arc::new(AtomicUsize::new(1));
+        let stats = Arc::new(GossipDispatchStats::new(1));
+        let notify = Arc::new(Notify::new());
+        let park_poll_interval = Duration::from_secs(60);
+
+        let cover_worker = {
+            let target = Arc::clone(&target);
+            let stats = Arc::clone(&stats);
+            let notify = Arc::clone(&notify);
+            tokio::spawn(async move {
+                wait_for_active_pubsub_slot(1, &target, &stats, &notify, park_poll_interval).await
+            })
+        };
+
+        tokio::task::yield_now().await;
+        assert!(!cover_worker.is_finished());
+
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let started = tokio::time::Instant::now();
+        let handler = {
+            let stats = Arc::clone(&stats);
+            let notify = Arc::clone(&notify);
+            tokio::spawn(async move {
+                run_with_stall_cover(
+                    async move {
+                        let _ = released.await;
+                    },
+                    &stats,
+                    &notify,
+                    PUBSUB_WORKER_STALL_THRESHOLD,
+                    PUBSUB_MESSAGE_HANDLE_TIMEOUT,
+                )
+                .await
+            })
+        };
+
+        tokio::time::sleep(PUBSUB_WORKER_STALL_THRESHOLD / 2).await;
+        assert!(!cover_worker.is_finished());
+
+        assert_eq!(cover_worker.await.expect("cover worker"), 2);
+        assert_eq!(started.elapsed(), PUBSUB_WORKER_STALL_THRESHOLD);
+
+        release.send(()).expect("handler still running");
+        assert!(handler.await.expect("handler").is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn issue2456_pubsub_stall_cover_no_lost_wakeup_under_concurrent_park() {
+        let target = Arc::new(AtomicUsize::new(1));
+        let stats = Arc::new(GossipDispatchStats::new(1));
+        let notify = Arc::new(Notify::new());
+
+        for iter in 0..200 {
+            stats.pubsub_stalled_workers.store(0, Ordering::Release);
+            let worker = {
+                let target = Arc::clone(&target);
+                let stats = Arc::clone(&stats);
+                let notify = Arc::clone(&notify);
+                tokio::spawn(async move {
+                    wait_for_active_pubsub_slot(
+                        1,
+                        &target,
+                        &stats,
+                        &notify,
+                        Duration::from_secs(30),
+                    )
+                    .await
+                })
+            };
+
+            if iter % 2 == 1 {
+                tokio::task::yield_now().await;
+            }
+
+            stats.pubsub_stalled_workers.fetch_add(1, Ordering::AcqRel);
+            notify.notify_waiters();
+
+            let result = tokio::time::timeout(Duration::from_secs(5), worker).await;
+            assert!(
+                matches!(result, Ok(Ok(2))),
+                "iteration {iter}: expected immediate stall-cover wakeup, got {result:?}"
+            );
+        }
     }
 
     #[test]

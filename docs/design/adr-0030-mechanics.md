@@ -20,9 +20,10 @@ Key implementation facts (verified on the branch, 2026-08-13):
   signed capability adverts on `x0x/caps/v1`, and a targeted refresh
   protocol.
 - Receiver ordering under v2: per-logical-request lock → replay-cache
-  binding check → durable-history lookup → dispatch → **history commit
-  awaited** → ACK. Commit failure withholds the ACK
-  (`src/dm_inbox.rs:1157-1608`).
+  binding check → durable-history lookup → **history commit awaited** →
+  dispatch → ACK. Commit failure withholds the ACK and dispatches nothing
+  (`InboxPipeline::handle_payload_durable_with_busy`). Until #2742 dispatch
+  preceded the commit; `dm-over-gossip.md` has the stop-point table.
 - Owner decision 2026-12-17 (#2733): durable v2 **never re-emits a
   committed DM live after restart** (`dm-over-gossip.md`). When the
   memory-only replay cache is cold, `DurableLogicalRequestLookup::Exact`
@@ -44,6 +45,10 @@ Required before any slice merges; the full matrix before the 0.38 tag:
 - 0.37→new: unchanged v1 delivery both message classes (DM + group).
 - Restart + same `logical_id`/`request_id`: exactly one durable history
   row (`Exact` re-ACK), no live re-emit.
+- Receiver stopped before the commit, then retry: exactly one live
+  dispatch in total (#2742).
+- v1 retry after a receiver restart, row present: `Accepted`, no second
+  dispatch (#2742).
 - Reused `logical_id` with different bytes: 409 `idempotency_conflict`.
 - Consent bootstrap: stranger refused; Known + remove/re-add installs;
   outbox survives sender restart; obligation cleared only by

@@ -134,15 +134,15 @@ pub(crate) fn adapter_name<'a>(entry: &AdapterEntry<'a>) -> &'a str {
 /// Enrol-time cross-owner default policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EnrolDefault {
-    /// Any adapter with a verified text-only spec defaults to `(true, TextOnly)`.
-    OnWhenSpecPresent,
+    /// Each adapter gets its [`x0x_api::harness::cross_owner_default`].
+    PerAdapter,
     /// Only `"claude"` defaults to `(true, TextOnly)`.
     #[cfg_attr(not(test), allow(dead_code))]
     OnlyClaude,
 }
 
-/// Binding 0.65 enrol default policy (`OnWhenSpecPresent`).
-pub(crate) const CROSS_OWNER_ENROL_DEFAULT: EnrolDefault = EnrolDefault::OnWhenSpecPresent;
+/// Enrol default policy used by the daemon.
+pub(crate) const CROSS_OWNER_ENROL_DEFAULT: EnrolDefault = EnrolDefault::PerAdapter;
 
 /// Enrol-time cross-owner default `(allow_foreign_wake, foreign_wake_profile)` for `adapter`.
 pub(crate) fn default_cross_owner(adapter: &str) -> (bool, ForeignWakeProfile) {
@@ -154,10 +154,10 @@ pub(crate) fn default_cross_owner_with(
     adapter: &str,
     policy: EnrolDefault,
 ) -> (bool, ForeignWakeProfile) {
-    let (has_spec, profile) = x0x_api::harness::cross_owner_default(adapter);
+    let (default_on, profile) = x0x_api::harness::cross_owner_default(adapter);
     match policy {
-        EnrolDefault::OnWhenSpecPresent => (has_spec, profile),
-        EnrolDefault::OnlyClaude if adapter == "claude" && has_spec => (true, profile),
+        EnrolDefault::PerAdapter => (default_on, profile),
+        EnrolDefault::OnlyClaude if adapter == "claude" && default_on => (true, profile),
         EnrolDefault::OnlyClaude => (false, ForeignWakeProfile::Off),
     }
 }

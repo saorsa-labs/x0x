@@ -1,5 +1,8 @@
-//! Gives `x0x user-id adopt` the checks for a running x0xd.
+//! Gives the CLI the checks for a running x0xd (`x0x user-id adopt`,
+//! `x0x owner unlink`) and the launchd operations of `x0x owner unlink`.
 
+#[cfg(target_os = "macos")]
+use crate::cli::commands::owner_unlink::{register_launchd_hooks, LaunchdHooks};
 use crate::cli::commands::user_id::{register_daemon_probes, DaemonProbes};
 use crate::lifecycle::service;
 use crate::server::InstanceLock;
@@ -9,6 +12,11 @@ pub(crate) fn register() {
         supervisor_would_respawn: service::supervisor_would_respawn,
         live_pid: service::live_instance_x0xd_pid,
         instance_lock_held: InstanceLock::is_held,
+    });
+    #[cfg(target_os = "macos")]
+    register_launchd_hooks(LaunchdHooks {
+        stop: service::unlink_stop_launchd_job,
+        start: service::unlink_start_launchd_job,
     });
 }
 
@@ -70,6 +78,29 @@ mod tests {
             .to_string();
         assert!(err.contains("`x0x stop`"), "{err}");
         assert_eq!(fixture.owner_bytes(), before);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unlink_waits_for_a_silent_x0xd_that_holds_the_instance_lock() {
+        use crate::cli::commands::owner_unlink::stop_daemon_with;
+
+        let dir = tempfile::tempdir().unwrap();
+        let probes = unsupervised_probes();
+        let never_asked = || async { anyhow::bail!("a silent x0xd cannot be asked") };
+        let holder = open_lock_file(&dir.path().join("instance.lock")).unwrap();
+        assert!(try_lock_exclusive(&holder).unwrap());
+        assert_eq!((probes.live_pid)(dir.path()), None);
+
+        let err = stop_daemon_with(dir.path(), &probes, 3, never_asked)
+            .await
+            .expect_err("a held instance lock means that x0xd still runs")
+            .to_string();
+        assert!(err.contains("still uses"), "{err}");
+
+        drop(holder);
+        stop_daemon_with(dir.path(), &probes, 3, never_asked)
+            .await
+            .expect("the lock is free");
     }
 
     #[tokio::test]

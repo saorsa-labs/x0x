@@ -1500,6 +1500,11 @@ async fn serve_with_options_inner(
     ));
     connect_diagnostics.attach_reconnector(agent.reconnect_diagnostics());
     let forward_service = if connect_policy.enabled() {
+        if let Some(warning) =
+            x0x::forward::legacy_forward_v1_deprecation_warning(config.forward.require_attestation)
+        {
+            tracing::warn!(target: "x0x::forward", "{warning}");
+        }
         let fs = match x0x::forward::ForwardService::new(
             Arc::clone(&agent),
             Arc::new(connect_policy.clone()),
@@ -1508,7 +1513,7 @@ async fn serve_with_options_inner(
         )
         .context("failed to register forwarder stream acceptors")
         {
-            Ok(service) => Arc::new(service),
+            Ok(service) => Arc::new(service.with_tunnel_limits(&config.forward)),
             Err(primary) => {
                 return Err(finish_startup_error(
                     &exec_service,
@@ -1604,7 +1609,7 @@ async fn serve_with_options_inner(
         let service =
             match x0x::owner_sync::OwnerSyncService::new(Arc::clone(&agent), &config.data_dir)
                 .await
-                .context("failed to register SyncV1 stream acceptor")
+                .context("failed to start owner sync")
             {
                 Ok(service) => service,
                 Err(primary) => {
@@ -4852,6 +4857,10 @@ fn build_api_router(state: &Arc<AppState>) -> Router {
         .route("/users/:user_id/agents", get(agents_by_user_handler))
         .route("/users/:user_id/machines", get(machines_by_user_handler))
         .route("/agent/user-id", get(agent_user_id_handler))
+        .route(
+            "/agent/user-id",
+            post(routes::identity::create_agent_user_id),
+        )
         .route("/contacts", get(list_contacts))
         .route("/contacts", post(add_contact))
         .route("/contacts/trust", post(quick_trust))

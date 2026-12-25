@@ -816,7 +816,15 @@ async fn bridge_stops_on_teardown_and_ends_normally_otherwise() {
         tokio::spawn(async move {
             let (mut tcp_read, mut tcp_write) = tokio::io::split(tcp_side);
             let (mut recv, mut send) = tokio::io::split(quic_side);
-            bridge_io(&mut tcp_read, &mut tcp_write, &mut recv, &mut send, &cancel).await
+            bridge_io(
+                &mut tcp_read,
+                &mut tcp_write,
+                &mut recv,
+                &mut send,
+                &cancel,
+                BridgeLimits::OFF,
+            )
+            .await
         })
     };
     app.write_all(b"ping").await.unwrap();
@@ -839,11 +847,160 @@ async fn bridge_stops_on_teardown_and_ends_normally_otherwise() {
     let (mut recv, mut send) = tokio::io::split(quic_side);
     let torn_down = tokio::time::timeout(
         Duration::from_secs(1),
-        bridge_io(&mut tcp_read, &mut tcp_write, &mut recv, &mut send, &cancel),
+        bridge_io(
+            &mut tcp_read,
+            &mut tcp_write,
+            &mut recv,
+            &mut send,
+            &cancel,
+            BridgeLimits::OFF,
+        ),
     )
     .await
     .expect("bridge did not end when both sides closed");
     assert!(!torn_down);
+}
+
+/// WHY: traffic in either direction must keep a tunnel up past the idle
+/// bound, and the idle bound must run from the last byte, not from the start.
+#[tokio::test(start_paused = true)]
+async fn bridge_idle_timer_restarts_on_traffic_in_either_direction() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let limits = BridgeLimits {
+        idle: Some(Duration::from_secs(60)),
+        lifetime: Some(Duration::from_secs(3600)),
+    };
+    let (mut app, tcp_side) = tokio::io::duplex(1024);
+    let (mut peer, quic_side) = tokio::io::duplex(1024);
+    let started = Instant::now();
+    let bridge = tokio::spawn(async move {
+        let (mut tcp_read, mut tcp_write) = tokio::io::split(tcp_side);
+        let (mut recv, mut send) = tokio::io::split(quic_side);
+        let cancel = CancellationToken::new();
+        let reset = bridge_io(
+            &mut tcp_read,
+            &mut tcp_write,
+            &mut recv,
+            &mut send,
+            &cancel,
+            limits,
+        )
+        .await;
+        (reset, started.elapsed())
+    });
+    let mut buf = [0u8; 1];
+    for round in 0..6 {
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        let (from, to) = if round % 2 == 0 {
+            (&mut app, &mut peer)
+        } else {
+            (&mut peer, &mut app)
+        };
+        from.write_all(b"x").await.unwrap();
+        to.read_exact(&mut buf).await.unwrap();
+    }
+    let (reset, lived) = bridge.await.unwrap();
+    assert!(reset, "an idle tunnel is reset, not finished cleanly");
+    assert!(
+        lived >= Duration::from_secs(299) && lived <= Duration::from_secs(301),
+        "last byte at 240 s plus 60 s idle, got {lived:?}"
+    );
+}
+
+/// WHY: both bounds are opt-in. With the default limits an idle tunnel must
+/// outlive any bound an operator could have expected, and still carry bytes.
+#[tokio::test(start_paused = true)]
+async fn bridge_with_default_limits_is_never_reset_for_time() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (mut app, tcp_side) = tokio::io::duplex(1024);
+    let (mut peer, quic_side) = tokio::io::duplex(1024);
+    let bridge = tokio::spawn(async move {
+        let (mut tcp_read, mut tcp_write) = tokio::io::split(tcp_side);
+        let (mut recv, mut send) = tokio::io::split(quic_side);
+        let cancel = CancellationToken::new();
+        bridge_io(
+            &mut tcp_read,
+            &mut tcp_write,
+            &mut recv,
+            &mut send,
+            &cancel,
+            super::super::ForwardConfig::default().bridge_limits(),
+        )
+        .await
+    });
+    let mut buf = [0u8; 1];
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_secs(7 * 24 * 60 * 60)).await;
+        assert!(!bridge.is_finished(), "no time bound by default");
+        app.write_all(b"x").await.unwrap();
+        peer.read_exact(&mut buf).await.unwrap();
+    }
+    drop((app, peer));
+    let reset = tokio::time::timeout(Duration::from_secs(1), bridge)
+        .await
+        .expect("bridge ends when both sides close")
+        .unwrap();
+    assert!(!reset, "a clean close is not a reset");
+}
+
+/// WHY: a limit too large to represent as a deadline must act as no limit,
+/// not panic the tunnel task.
+#[tokio::test(start_paused = true)]
+async fn bridge_limit_overflow_acts_as_off() {
+    let started = tokio::time::Instant::now();
+    let past = sleep_past(started, Some(Duration::MAX));
+    assert!(tokio::time::timeout(Duration::from_secs(60), past)
+        .await
+        .is_err());
+}
+
+/// WHY: the lifetime bound must hold even for a tunnel that never goes idle.
+#[tokio::test(start_paused = true)]
+async fn bridge_lifetime_closes_an_active_tunnel() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let limits = BridgeLimits {
+        idle: Some(Duration::from_secs(60)),
+        lifetime: Some(Duration::from_secs(300)),
+    };
+    let (mut app, tcp_side) = tokio::io::duplex(1024);
+    let (mut peer, quic_side) = tokio::io::duplex(1024);
+    let started = Instant::now();
+    let bridge = tokio::spawn(async move {
+        let (mut tcp_read, mut tcp_write) = tokio::io::split(tcp_side);
+        let (mut recv, mut send) = tokio::io::split(quic_side);
+        let cancel = CancellationToken::new();
+        let reset = bridge_io(
+            &mut tcp_read,
+            &mut tcp_write,
+            &mut recv,
+            &mut send,
+            &cancel,
+            limits,
+        )
+        .await;
+        (reset, started.elapsed())
+    });
+    let traffic = async {
+        let mut buf = [0u8; 1];
+        loop {
+            tokio::time::sleep(Duration::from_secs(7)).await;
+            if app.write_all(b"x").await.is_err() || peer.read_exact(&mut buf).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    let (reset, lived) = tokio::select! {
+        result = bridge => result.unwrap(),
+        () = traffic => unreachable!("traffic never ends"),
+    };
+    assert!(reset);
+    assert!(
+        lived >= Duration::from_secs(300) && lived <= Duration::from_secs(301),
+        "closed at the lifetime bound, got {lived:?}"
+    );
 }
 
 /// WHY (Codex P2 / RC6): a peer reauth reset ends the QUIC-recv copy with an
@@ -875,7 +1032,15 @@ async fn bridge_io_quic_recv_error_tears_down_idle_tcp() {
     let bridge = {
         let cancel = cancel.clone();
         tokio::spawn(async move {
-            bridge_io(&mut tcp_read, &mut tcp_write, &mut recv, &mut send, &cancel).await
+            bridge_io(
+                &mut tcp_read,
+                &mut tcp_write,
+                &mut recv,
+                &mut send,
+                &cancel,
+                BridgeLimits::OFF,
+            )
+            .await
         })
     };
 

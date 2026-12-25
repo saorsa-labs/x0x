@@ -342,8 +342,6 @@ pub(crate) static BUILTIN_PROFILES: &[BuiltinProfile] = &[
     // Lockdown: omp.help:31 (--mode=text), omp.help:43 (--no-session), omp.help:68 (--no-title),
     // omp.help:49 (--no-lsp), omp.help:45 (--no-tools -> only --tools, no MCP/LSP/extensions),
     // omp.help:51,250-256 (--tools=read,grep,glob read-only allowlist), omp.help:34 (-p).
-    // Cross-owner refused: a live probe of 19.6.1 with `--no-tools` expanded an `@/abs/path` mention
-    // into the prompt.
     BuiltinProfile {
         name: "omp",
         bin: "omp",
@@ -364,7 +362,39 @@ pub(crate) static BUILTIN_PROFILES: &[BuiltinProfile] = &[
         prompt: StaticPromptInput::Argv { flag: "-p" },
         reply: StaticReplySource::Stdout,
         session_marker_env: &[],
-        foreign_text_only: None,
+        // Cross-owner text-only (#2382), verified against omp 19.6.1 with a local
+        // mock model endpoint: `--no-tools` alone offered the model no tools
+        // (default: read, bash, edit, eval, glob, grep, task, wait, todo,
+        // web_search, write), also with HOME/cwd extensions and a config
+        // tools.enabled list. `--no-tools` still sent a planted
+        // `~/.omp/agent/AGENTS.md` to the model, so `--no-context-files`,
+        // `--no-skills` and `--no-rules` are added (omp.help:61,65,66).
+        // Credentials are read from `HOME/.omp`; HOME is in the base env.
+        // Off by default at enrol: omp expands an `@/abs/path` mention even with
+        // `--no-tools`. The prompt builder escapes `@`, but omp's other prompt
+        // syntax is unchecked, so the owner must opt in.
+        foreign_text_only: Some(ForeignTextOnlySpec {
+            tools_off_flags: &[
+                "--mode=text",
+                "--no-session",
+                "--no-title",
+                "--no-lsp",
+                "--no-tools",
+                "--no-skills",
+                "--no-rules",
+                "--no-context-files",
+            ],
+            auth_env_vars: &[],
+            config_dir_env: None,
+            isolate_home: false,
+            config_files: &[],
+            config_path_flags: &[],
+            config_file_env: &[],
+            version_pin: Some(ForeignVersionPin {
+                expected_version: "19.6.1",
+                version_flag: "--version",
+            }),
+        }),
     },
     // Lockdown: codex.help:10 (exec), codex-exec.help:53-56 (--sandbox read-only),
     // codex-exec.help:81 (--skip-git-repo-check), codex-exec.help:84 (--ephemeral),

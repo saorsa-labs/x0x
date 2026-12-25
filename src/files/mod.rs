@@ -5,8 +5,10 @@
 //! inbound DM gate as other user-facing DMs: offers from a `Blocked`
 //! contact (or failing pin/revocation) are dropped, and offers from
 //! senders not admitted as `Trusted`, same-owner, or `Dm` grant holders
-//! are queued in `/direct/requests` or refused. Any admitted offer waits
-//! as pending, and no bytes move until the receiver accepts it.
+//! follow the DM rule (#2476): senders with a verified owner certificate are
+//! queued in `/direct/requests` for local approval, and senders without one
+//! are refused, even when the agent identity itself is verified. Any admitted
+//! offer waits as pending, and no bytes move until the receiver accepts it.
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -1096,5 +1098,46 @@ mod tests {
         assert!(!is_file_message_payload(&genuine_refusal));
         assert!(!is_file_message_payload(&genuine_catchup));
         assert!(!is_file_message_payload(b"not json"));
+    }
+
+    /// #2476 items 1 and 3: the file-offer trust docs must describe the DM
+    /// rule. Non-admitted offers from senders with a verified owner
+    /// certificate wait in /direct/requests; senders without one are refused.
+    #[test]
+    fn issue2476_file_offer_trust_docs_describe_ownerless_refusal() {
+        let module_src = include_str!("mod.rs");
+        // Only the module documentation, not this test module (whose comments
+        // and assertions use the same words).
+        let module_doc = module_src
+            .split_once("#[cfg(test)]")
+            .map_or(module_src, |(doc, _)| doc);
+        let primer = include_str!("../../docs/primers/trust.md");
+        for (name, text) in [
+            ("src/files/mod.rs", module_doc),
+            ("docs/primers/trust.md", primer),
+        ] {
+            assert!(
+                !text.contains("/files/requests"),
+                "{name} must not send ownerless strangers to a queue (#2476)"
+            );
+            assert!(
+                text.contains("/direct/requests")
+                    && text.contains("verified owner certificate")
+                    && text.contains("without one"),
+                "{name} must describe the owner-certificate split (#2476)"
+            );
+            let refusal = text
+                .split_once("without one")
+                .map(|(_, rest)| rest.replace("\n//!", "").trim_start().to_string())
+                .unwrap_or_default();
+            assert!(
+                refusal.starts_with("are refused"),
+                "{name} must say offers from ownerless strangers are refused (#2476): {refusal:.60}"
+            );
+            assert!(
+                !text.contains(concat!("are queued in `/direct/requests`", " or refused")),
+                "{name} still carries the stale pre-#2755 file-offer wording (#2476)"
+            );
+        }
     }
 }

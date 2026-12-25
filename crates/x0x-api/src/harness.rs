@@ -11,7 +11,12 @@ pub const ALLOWED_HARNESS_BINS: [&str; 10] = [
 pub const CUSTOM_PROFILES_DIR: &str = "harness-profiles";
 
 /// Built-in adapters that have a verified, tested cross-owner text-only spec.
-pub const FOREIGN_TEXT_ONLY_ADAPTERS: &[&str] = &["claude", "pi"];
+pub const FOREIGN_TEXT_ONLY_ADAPTERS: &[&str] = &["claude", "pi", "omp"];
+
+/// Adapters whose new enrols get cross-owner text-only wake without asking.
+///
+/// `omp` has a verified spec but is not listed: its owner must opt in.
+pub const FOREIGN_WAKE_DEFAULT_ON_ADAPTERS: &[&str] = &["claude", "pi"];
 
 /// Default per-harness hourly wake cap.
 pub const DEFAULT_MAX_WAKES_PER_HOUR: usize = 40;
@@ -64,7 +69,7 @@ pub const RIDER_INBOX_MAX_LIMIT: usize = 100;
 pub const RIDER_INBOX_DEFAULT_LIMIT: usize = 50;
 
 /// Bare harness executable names that currently support text-only foreign wake (#2382).
-pub const FOREIGN_WAKE_SUPPORTED_BINS: [&str; 2] = ["claude", "pi"];
+pub const FOREIGN_WAKE_SUPPORTED_BINS: [&str; 3] = ["claude", "pi", "omp"];
 
 /// Returns whether `bin` currently supports text-only cross-user foreign wake (#2382).
 pub fn foreign_wake_supported_for_bin(bin: &str) -> bool {
@@ -175,11 +180,8 @@ impl ForeignSenderWakeOverride {
 
 /// Default `(allow_foreign_wake, foreign_wake_profile)` for a harness executable.
 ///
-/// Policy decision Q2-A (decided 16 Dec 2026): any profile with a
-/// verified, tested text-only spec is open to cross-owner wake by default
-/// (`(true, ForeignWakeProfile::TextOnly)` for `claude` and `pi`);
-/// profiles without a verified spec default to `(false, ForeignWakeProfile::Off)`
-/// and fail closed.
+/// See [`cross_owner_default`]; an unknown executable is
+/// `(false, ForeignWakeProfile::Off)`.
 pub fn default_foreign_wake_for_bin(bin: &str) -> (bool, ForeignWakeProfile) {
     match infer_adapter_for_bin(bin) {
         Some(adapter) => cross_owner_default(adapter),
@@ -217,11 +219,11 @@ pub fn infer_adapter_for_bin(bin: &str) -> Option<&'static str> {
 
 /// Enrol-time cross-owner default `(allow_foreign_wake, foreign_wake_profile)` for `adapter`.
 ///
-/// Policy decision Q2-A (decided 16 Dec 2026): any adapter in
-/// [`FOREIGN_TEXT_ONLY_ADAPTERS`] defaults to `(true, ForeignWakeProfile::TextOnly)`;
-/// all others fail closed to `(false, ForeignWakeProfile::Off)`.
+/// Any adapter in [`FOREIGN_WAKE_DEFAULT_ON_ADAPTERS`] defaults to
+/// `(true, ForeignWakeProfile::TextOnly)`; all others, including `omp`, default
+/// to `(false, ForeignWakeProfile::Off)`.
 pub fn cross_owner_default(adapter: &str) -> (bool, ForeignWakeProfile) {
-    if FOREIGN_TEXT_ONLY_ADAPTERS.contains(&adapter) {
+    if FOREIGN_WAKE_DEFAULT_ON_ADAPTERS.contains(&adapter) {
         (true, ForeignWakeProfile::TextOnly)
     } else {
         (false, ForeignWakeProfile::Off)
@@ -302,7 +304,7 @@ pub const BUILTIN_ADAPTERS: &[BuiltinAdapterInfo] = &[
         bin: "omp",
         infer_from_bin: true,
         verification: BuiltinAdapterVerification::Verified { version: "19.6.1" },
-        has_foreign_text_only: false,
+        has_foreign_text_only: true,
     },
     BuiltinAdapterInfo {
         name: "codex",
@@ -496,14 +498,14 @@ mod tests {
 
     #[test]
     fn foreign_wake_supported_for_bin_matches_allowlist() {
-        for supported in ["claude", "pi"] {
+        for supported in ["claude", "pi", "omp"] {
             assert!(
                 foreign_wake_supported_for_bin(supported),
                 "{supported} should report foreign wake support"
             );
         }
         for unsupported in [
-            "gemini", "grok", "omp", "agy", "codex", "droid", "amp", "cursor", "", "sh",
+            "gemini", "grok", "agy", "codex", "droid", "amp", "cursor", "", "sh",
         ] {
             assert!(
                 !foreign_wake_supported_for_bin(unsupported),
@@ -636,7 +638,7 @@ mod tests {
     }
 
     #[test]
-    fn default_foreign_wake_for_bin_enables_verified_specs_only() {
+    fn default_foreign_wake_for_bin_enables_claude_and_pi_only() {
         for bin in ["claude", "pi"] {
             assert_eq!(
                 default_foreign_wake_for_bin(bin),
@@ -645,7 +647,7 @@ mod tests {
             );
         }
         for bin in ALLOWED_HARNESS_BINS {
-            if !FOREIGN_WAKE_SUPPORTED_BINS.contains(&bin) {
+            if !["claude", "pi"].contains(&bin) {
                 assert_eq!(
                     default_foreign_wake_for_bin(bin),
                     (false, ForeignWakeProfile::Off),
@@ -698,7 +700,7 @@ mod tests {
     }
 
     #[test]
-    fn cross_owner_default_enables_verified_specs_only() {
+    fn cross_owner_default_enables_claude_and_pi_only() {
         for adapter in ["claude", "pi"] {
             assert_eq!(
                 cross_owner_default(adapter),

@@ -596,20 +596,30 @@ impl VersionedRecord {
     }
 
     /// The canonical bytes of this record (self-shaped).
-    fn canonical_bytes(&self) -> Vec<u8> {
-        let value_bytes = bincode::serialize(&self.value).unwrap_or_default();
-        Self::canonical_message(&self.kind, &self.key, &self.clock, &value_bytes)
+    fn canonical_bytes(&self) -> Result<Vec<u8>, SyncError> {
+        let value_bytes = bincode::serialize(&self.value)
+            .map_err(|e| SyncError::BadSignature(format!("value encode: {e}")))?;
+        Ok(Self::canonical_message(
+            &self.kind,
+            &self.key,
+            &self.clock,
+            &value_bytes,
+        ))
     }
 
     /// BLAKE3 over the canonical bytes plus the signature — the
     /// deterministic equal-clock tie-break. Two peers holding different
     /// records under the same clock agree on the greater hash.
-    #[must_use]
-    pub fn record_hash(&self) -> [u8; 32] {
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError::BadSignature`] when the value has no canonical encoding,
+    /// for example because it holds a variant this node does not know.
+    pub fn record_hash(&self) -> Result<[u8; 32], SyncError> {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(&self.canonical_bytes());
+        hasher.update(&self.canonical_bytes()?);
         hasher.update(&self.signature);
-        *hasher.finalize().as_bytes()
+        Ok(*hasher.finalize().as_bytes())
     }
 
     /// Sign a fresh record with the owner key.
@@ -1414,11 +1424,18 @@ pub struct OwnerSyncStore {
     last_session_error_class: tokio::sync::RwLock<BTreeMap<[u8; 32], &'static str>>,
 }
 
+const CORRUPT_STATE_HINT: &str = "to recover, stop x0xd and restore this file from a backup, \
+     or move it out of the sync directory and restart to sync again from your other devices \
+     (this drops the rollback protection the file held, so check the enrolled devices afterwards)";
+
+const UNREADABLE_STATE_HINT: &str = "to recover, check that the user running x0xd can read and \
+     write this file and that the disk is healthy, then restart";
+
 /// The key of a pending apply (`OwnerSyncStore::pending_apply`).
 type PendingKey = (SyncKind, String, [u8; 32]);
 
-fn pending_key(record: &VersionedRecord) -> PendingKey {
-    (record.kind, record.key.clone(), record.record_hash())
+fn pending_key(record: &VersionedRecord) -> Result<PendingKey, SyncError> {
+    Ok((record.kind, record.key.clone(), record.record_hash()?))
 }
 
 /// The names of a profile save (`OwnerSyncStore::note_profile_save`). A
@@ -1606,7 +1623,8 @@ impl OwnerSyncStore {
             let path = dir.join(file);
             crate::profile::make_durable(&path).await.map_err(|e| {
                 SyncError::Io(format!(
-                    "cannot make sync state file {} durable: {e} — refusing to start",
+                    "cannot open or flush sync state file {}: {e} — refusing to start; \
+                     {UNREADABLE_STATE_HINT}",
                     path.display()
                 ))
             })?;
@@ -1646,9 +1664,10 @@ impl OwnerSyncStore {
             .chain(persisted_user_trust_records.records)
         {
             let key = (record.kind, record.key.clone());
-            let wins = records
-                .get(&key)
-                .is_none_or(|stored| Self::classify(&record, stored) == MergeOutcome::Accepted);
+            let wins = match records.get(&key) {
+                Some(stored) => Self::classify(&record, stored)? == MergeOutcome::Accepted,
+                None => true,
+            };
             if wins {
                 records.insert(key, record);
             }
@@ -1695,8 +1714,8 @@ impl OwnerSyncStore {
                 applies: pending_apply
                     .applies
                     .into_iter()
-                    .map(|p| (pending_key(&p.record), p))
-                    .collect(),
+                    .map(|p| Ok((pending_key(&p.record)?, p)))
+                    .collect::<Result<_, SyncError>>()?,
                 epoch: 0,
             })),
             write_custody: Arc::new(tokio::sync::RwLock::new(false)),
@@ -1738,13 +1757,15 @@ impl OwnerSyncStore {
         match tokio::fs::read(path).await {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
                 SyncError::Io(format!(
-                    "corrupt sync state file {}: {e} — refusing to start with an empty store",
+                    "corrupt sync state file {}: {e} — refusing to start with an empty store; \
+                     {CORRUPT_STATE_HINT}",
                     path.display()
                 ))
             }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
             Err(e) => Err(SyncError::Io(format!(
-                "unreadable sync state file {}: {e}",
+                "unreadable sync state file {}: {e} — refusing to start with an empty store; \
+                 {UNREADABLE_STATE_HINT}",
                 path.display()
             ))),
         }
@@ -3065,7 +3086,12 @@ impl OwnerSyncStore {
                 target.update(&[*kind as u8]);
                 target.update(&(key.len() as u64).to_le_bytes());
                 target.update(key.as_bytes());
-                target.update(&record.record_hash());
+                // A digest only has to change when the register does; the
+                // signature still identifies a record that cannot be hashed.
+                match record.record_hash() {
+                    Ok(hash) => target.update(&hash),
+                    Err(_) => target.update(&record.signature),
+                };
             }
         }
 
@@ -3087,20 +3113,27 @@ impl OwnerSyncStore {
     /// (idempotent supersede); any difference under the same clock —
     /// value OR signature-only — makes the greater hash the deterministic
     /// winner on every peer (review R5 finding 1).
-    fn classify(record: &VersionedRecord, stored: &VersionedRecord) -> MergeOutcome {
+    ///
+    /// # Errors
+    ///
+    /// See [`VersionedRecord::record_hash`].
+    fn classify(
+        record: &VersionedRecord,
+        stored: &VersionedRecord,
+    ) -> Result<MergeOutcome, SyncError> {
         if record.clock.beats(&stored.clock) {
-            return MergeOutcome::Accepted;
+            return Ok(MergeOutcome::Accepted);
         }
         if record.clock == stored.clock {
             // Signature-only differences (the same writer double-signing
             // identical content) MUST also converge to one canonical
             // record — deciding by value equality would leave replicas
             // holding different records under the same clock forever.
-            if record.record_hash() > stored.record_hash() {
-                return MergeOutcome::Accepted;
+            if record.record_hash()? > stored.record_hash()? {
+                return Ok(MergeOutcome::Accepted);
             }
         }
-        MergeOutcome::Superseded
+        Ok(MergeOutcome::Superseded)
     }
 
     /// Commit a verified batch atomically (review R2 finding 4): all
@@ -3291,7 +3324,8 @@ impl OwnerSyncStore {
             // surfaced, never silently merged (review R2 finding 3,
             // extended in R5 to signature-only differences).
             if let Some(existing) = stored {
-                if existing.clock == record.clock && existing.record_hash() != record.record_hash()
+                if existing.clock == record.clock
+                    && existing.record_hash()? != record.record_hash()?
                 {
                     outcome.equivocations += 1;
                     let values_differ = existing.value != record.value;
@@ -3304,7 +3338,10 @@ impl OwnerSyncStore {
                     );
                 }
             }
-            match stored.map(|existing| Self::classify(&record, existing)) {
+            match stored
+                .map(|existing| Self::classify(&record, existing))
+                .transpose()?
+            {
                 None | Some(MergeOutcome::Accepted) => {
                     touched.insert(key.clone());
                     next.insert(key, record.clone());
@@ -3502,7 +3539,7 @@ impl OwnerSyncStore {
         for record in names {
             let entry = next
                 .applies
-                .entry(pending_key(record))
+                .entry(pending_key(record)?)
                 .or_insert_with(|| PendingApply {
                     record: (*record).clone(),
                     saved_in: Vec::new(),
@@ -3532,10 +3569,11 @@ impl OwnerSyncStore {
     fn is_winner(
         records: &BTreeMap<(SyncKind, String), VersionedRecord>,
         record: &VersionedRecord,
-    ) -> bool {
-        records
-            .get(&(record.kind, record.key.clone()))
-            .is_some_and(|stored| stored.record_hash() == record.record_hash())
+    ) -> Result<bool, SyncError> {
+        match records.get(&(record.kind, record.key.clone())) {
+            Some(stored) => Ok(stored.record_hash()? == record.record_hash()?),
+            None => Ok(false),
+        }
     }
 
     /// Write the owed records of `next` durably to `APPLY_PENDING_FILE`,
@@ -3610,9 +3648,9 @@ impl OwnerSyncStore {
         pending
             .into_iter()
             .map(|r| {
-                let winner = records
-                    .get(&(r.kind, r.key.clone()))
-                    .is_some_and(|stored| stored.record_hash() == r.record_hash());
+                // On an error the record is not applied here, and
+                // `discharge_applies` refuses to retire it.
+                let winner = Self::is_winner(&records, &r).unwrap_or(false);
                 (r, winner)
             })
             .collect()
@@ -3623,9 +3661,9 @@ impl OwnerSyncStore {
     pub(crate) async fn owes_any(&self, records: &[(VersionedRecord, bool)]) -> bool {
         let pending = self.pending_apply.lock().await;
         records.iter().any(|(record, _)| {
-            pending
-                .applies
-                .get(&pending_key(record))
+            pending_key(record)
+                .ok()
+                .and_then(|key| pending.applies.get(&key))
                 .is_some_and(|entry| !entry.discharged)
         })
     }
@@ -3660,7 +3698,7 @@ impl OwnerSyncStore {
         let mut next = pending.clone();
         let mut changed = next.applies.values().any(|p| p.discharged);
         for (record, _) in folded.iter().filter(|(_, applied)| *applied) {
-            if let Some(entry) = next.applies.get_mut(&pending_key(record)) {
+            if let Some(entry) = next.applies.get_mut(&pending_key(record)?) {
                 if !entry.discharged && !entry.saved_in.contains(&saved) {
                     entry.saved_in.push(saved.clone());
                     changed = true;
@@ -3705,10 +3743,10 @@ impl OwnerSyncStore {
         let mut pending = Arc::clone(&self.pending_apply).lock_owned().await;
         let mut retired = false;
         for (record, applied) in done {
-            if !applied && Self::is_winner(&records, record) {
+            if !applied && Self::is_winner(&records, record)? {
                 continue;
             }
-            if let Some(entry) = pending.applies.get_mut(&pending_key(record)) {
+            if let Some(entry) = pending.applies.get_mut(&pending_key(record)?) {
                 if !entry.discharged {
                     entry.discharged = true;
                     retired = true;
@@ -3946,7 +3984,9 @@ impl OwnerSyncStore {
                 .applies
                 .values()
                 .filter(|p| !p.discharged)
-                .any(|p| Self::is_winner(&records, &p.record));
+                .map(|p| Self::is_winner(&records, &p.record))
+                .collect::<Result<Vec<_>, _>>()?
+                .contains(&true);
             if owed {
                 // The next pass applies the owed names first.
                 return Ok(());
@@ -4014,11 +4054,10 @@ impl OwnerSyncStore {
             .map_err(|e| SyncError::BadSignature(format!("mint: {e}")))?;
         let records = Arc::clone(&self.records).write_owned().await;
         let slot = (SyncKind::IssuanceMode, key.to_string());
-        if records
-            .get(&slot)
-            .is_some_and(|stored| Self::classify(&record, stored) != MergeOutcome::Accepted)
-        {
-            return Ok(false);
+        if let Some(stored) = records.get(&slot) {
+            if Self::classify(&record, stored)? != MergeOutcome::Accepted {
+                return Ok(false);
+            }
         }
         let mut next = records.clone();
         next.insert(slot, record);
@@ -4287,29 +4326,40 @@ impl OwnerSyncStore {
     }
 
     /// The per-kind version table (with record hashes) for the handshake.
-    pub async fn version_vector(&self) -> Vec<KindVersions> {
+    ///
+    /// # Errors
+    ///
+    /// See [`VersionedRecord::record_hash`].
+    pub async fn version_vector(&self) -> Result<Vec<KindVersions>, SyncError> {
         let records = self.records.read().await;
         let mut by_kind: BTreeMap<SyncKind, Vec<(String, RecordClock, [u8; 32])>> = BTreeMap::new();
         for ((kind, key), record) in records.iter() {
             by_kind.entry(*kind).or_default().push((
                 key.clone(),
                 record.clock,
-                record.record_hash(),
+                record.record_hash()?,
             ));
         }
-        SyncKind::ALL
+        Ok(SyncKind::ALL
             .into_iter()
             .map(|kind| KindVersions {
                 kind,
                 entries: by_kind.remove(&kind).unwrap_or_default(),
             })
-            .collect()
+            .collect())
     }
 
     /// Records the peer is missing or would accept under the full conflict
     /// rule (`beats`, or equal clock with a greater record hash — so the
     /// deterministic equal-clock winner always ships; review R2 finding 3).
-    pub async fn records_for_peer(&self, peer_vector: &[KindVersions]) -> Vec<VersionedRecord> {
+    ///
+    /// # Errors
+    ///
+    /// See [`VersionedRecord::record_hash`].
+    pub async fn records_for_peer(
+        &self,
+        peer_vector: &[KindVersions],
+    ) -> Result<Vec<VersionedRecord>, SyncError> {
         struct PeerEntry {
             clock: RecordClock,
             hash: [u8; 32],
@@ -4329,19 +4379,20 @@ impl OwnerSyncStore {
             })
             .collect();
         let records = self.records.read().await;
-        records
-            .iter()
-            .filter(
-                |((kind, key), record)| match peer_entries.get(&(*kind, key.clone())) {
-                    None => true,
-                    Some(peer) => {
-                        record.clock.beats(&peer.clock)
-                            || (record.clock == peer.clock && record.record_hash() > peer.hash)
-                    }
-                },
-            )
-            .map(|(_, record)| record.clone())
-            .collect()
+        let mut to_ship = Vec::new();
+        for ((kind, key), record) in records.iter() {
+            let ship = match peer_entries.get(&(*kind, key.clone())) {
+                None => true,
+                Some(peer) => {
+                    record.clock.beats(&peer.clock)
+                        || (record.clock == peer.clock && record.record_hash()? > peer.hash)
+                }
+            };
+            if ship {
+                to_ship.push(record.clone());
+            }
+        }
+        Ok(to_ship)
     }
 
     /// Record the outcome of a session with `machine`.
@@ -5091,12 +5142,16 @@ where
         .map(|o| {
             o.accepted
                 .iter()
-                .map(VersionedRecord::record_hash)
+                .filter_map(|record| record.record_hash().ok())
                 .collect()
         })
         .unwrap_or_default();
     for (record, winner) in store.pending_applies().await {
-        if winner && !accepted.contains(&record.record_hash()) {
+        if winner
+            && record
+                .record_hash()
+                .is_ok_and(|hash| !accepted.contains(&hash))
+        {
             on_accept(&record);
         }
     }
@@ -5271,7 +5326,7 @@ where
     // the rest of the stage, version-vector pages included.
     // A protocol-2 session never sends a kind protocol 2 does not know
     // (#1107): a protocol-2 node cannot decode it and would abort.
-    let mut local_vector = store.version_vector().await;
+    let mut local_vector = store.version_vector().await?;
     local_vector.retain(|kv| kv.kind.carried_at(protocol));
     write_paged_vector(send, &local_vector, &admission).await?;
     let peer_vector =
@@ -5284,7 +5339,7 @@ where
     // bounded pages, ending with Done ("finished shipping"). Done is sent
     // BEFORE reading the peer's records — both sides' reads must be able
     // to complete independently of their own send state.
-    let mut to_ship = store.records_for_peer(&peer_vector).await;
+    let mut to_ship = store.records_for_peer(&peer_vector).await?;
     to_ship.retain(|record| record.kind.carried_at(protocol));
     summary.shipped = to_ship.len();
     write_paged_records(send, &to_ship, &admission).await?;
@@ -8108,6 +8163,131 @@ mod tests {
         assert!(OwnerSyncStore::load(dir.path()).await.is_err());
     }
 
+    /// WHY: x0xd does not start on a damaged state file, so the error must
+    /// name the file and the way out. Only absence is a fresh start.
+    #[tokio::test]
+    async fn load_error_names_the_damaged_file_and_the_recovery_step() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        OwnerSyncStore::load(dir.path())
+            .await
+            .expect("missing files are a fresh start");
+
+        for file in [
+            RECORDS_FILE,
+            ENROLLMENT_RECORDS_FILE,
+            MODE_RECORDS_FILE,
+            HARNESS_DIRECTORY_RECORDS_FILE,
+            USER_TRUST_RECORDS_FILE,
+            DEVICES_FILE,
+            APPLY_PENDING_FILE,
+            TOMBSTONES_FILE,
+        ] {
+            let path = dir.path().join(SYNC_DIR).join(file);
+            for damage in [b"{not json".as_slice(), b"".as_slice()] {
+                std::fs::write(&path, damage).expect("damage");
+                let err = OwnerSyncStore::load(dir.path())
+                    .await
+                    .err()
+                    .expect("a corrupt file refuses the start")
+                    .to_string();
+                assert!(err.contains("corrupt sync state file"), "{err}");
+                assert!(err.contains(&path.display().to_string()), "{err}");
+                assert!(err.contains(CORRUPT_STATE_HINT), "{err}");
+                assert_eq!(
+                    std::fs::read(&path).expect("read"),
+                    damage,
+                    "the damaged file is left as it was"
+                );
+            }
+            std::fs::remove_file(&path).expect("remove");
+        }
+        OwnerSyncStore::load(dir.path())
+            .await
+            .expect("the hint works: without the file the store loads");
+    }
+
+    /// A file that cannot be read is reported as unreadable, not as corrupt
+    /// and not as missing. A symlink loop fails for any user, root included.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn load_error_separates_unreadable_from_corrupt() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let path = dir.path().join(SYNC_DIR).join(DEVICES_FILE);
+        std::fs::create_dir_all(dir.path().join(SYNC_DIR)).expect("sync dir");
+        std::os::unix::fs::symlink(&path, &path).expect("symlink loop");
+        for err in [
+            OwnerSyncStore::load(dir.path()).await.err(),
+            OwnerSyncStore::load_json::<PersistedDevices>(&path)
+                .await
+                .err(),
+        ] {
+            let err = err.expect("unreadable refuses the start").to_string();
+            assert!(err.contains(&path.display().to_string()), "{err}");
+            assert!(err.contains(UNREADABLE_STATE_HINT), "{err}");
+            assert!(!err.contains("corrupt"), "{err}");
+        }
+    }
+
+    /// WHY: a value with no canonical encoding must never be signed, hashed
+    /// or ranked as if it were empty. A policy variant from a newer node is
+    /// such a value.
+    #[tokio::test]
+    async fn an_unencodable_value_is_an_error_not_an_empty_value() {
+        let owner = owner_kp(9);
+        let mut value = SyncValue::HomePointer {
+            group_id: "g".into(),
+            policy: GroupPolicy::default(),
+            roster: Vec::new(),
+            primary_agent: "a".into(),
+            provisioned_at_ms: 1,
+        };
+        let known =
+            VersionedRecord::sign(SyncKind::HomePointer, "g", &value, clock(1, 1, 1), &owner)
+                .expect("sign");
+        known.canonical_bytes().expect("a known value encodes");
+
+        let SyncValue::HomePointer { policy, .. } = &mut value else {
+            panic!("not a home pointer");
+        };
+        policy.discoverability = crate::groups::policy::GroupDiscoverability::Unknown;
+        VersionedRecord::sign(SyncKind::HomePointer, "g", &value, clock(1, 1, 1), &owner)
+            .expect_err("never signed");
+        let unknown = VersionedRecord {
+            value,
+            ..known.clone()
+        };
+        assert!(matches!(
+            unknown.canonical_bytes(),
+            Err(SyncError::BadSignature(_))
+        ));
+        assert!(unknown.record_hash().is_err());
+        assert!(unknown.verify().is_err());
+        assert!(OwnerSyncStore::classify(&known, &unknown).is_err());
+        assert!(OwnerSyncStore::classify(&unknown, &known).is_err());
+
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let store = OwnerSyncStore::load(dir.path()).await.expect("store");
+        let peer = [KindVersions {
+            kind: SyncKind::HomePointer,
+            entries: vec![(
+                "g".into(),
+                known.clock,
+                known.record_hash().expect("record hash"),
+            )],
+        }];
+        store
+            .records
+            .write()
+            .await
+            .insert((SyncKind::HomePointer, "g".into()), unknown);
+        assert!(store.version_vector().await.is_err());
+        assert!(store.records_for_peer(&peer).await.is_err());
+        store
+            .commit_batch(vec![known], &owner.user_id())
+            .await
+            .expect_err("a commit cannot rank against it");
+    }
+
     #[tokio::test]
     async fn equal_clock_equivocation_converges_by_hash() {
         // WHY: review R2 finding 3 — two different records with the SAME
@@ -8117,12 +8297,16 @@ mod tests {
         let key = "shared";
         let a = sign_names(key, "content-a", clock(4, 500, 1), &owner);
         let b = sign_names(key, "content-b", clock(4, 500, 1), &owner);
-        assert_ne!(a.record_hash(), b.record_hash());
-        let (winner, loser) = if a.record_hash() > b.record_hash() {
-            (&a, &b)
-        } else {
-            (&b, &a)
-        };
+        assert_ne!(
+            a.record_hash().expect("record hash"),
+            b.record_hash().expect("record hash")
+        );
+        let (winner, loser) =
+            if a.record_hash().expect("record hash") > b.record_hash().expect("record hash") {
+                (&a, &b)
+            } else {
+                (&b, &a)
+            };
 
         // Two stores, OPPOSITE arrival orders.
         let dir1 = tempfile::tempdir().expect("tmpdir");
@@ -8147,7 +8331,10 @@ mod tests {
             let snapshot = store.records_snapshot().await;
             assert_eq!(snapshot.len(), 1);
             assert_eq!(snapshot[0].value, winner.value, "hash winner everywhere");
-            assert_eq!(snapshot[0].record_hash(), winner.record_hash());
+            assert_eq!(
+                snapshot[0].record_hash().expect("record hash"),
+                winner.record_hash().expect("record hash")
+            );
         }
         let _ = loser;
     }
@@ -10754,11 +10941,13 @@ mod r5_tests {
         .unwrap();
         assert_eq!(first.value, second.value);
         assert_ne!(
-            first.record_hash(),
-            second.record_hash(),
+            first.record_hash().expect("record hash"),
+            second.record_hash().expect("record hash"),
             "randomized ML-DSA signatures must produce different record hashes"
         );
-        let canonical = if first.record_hash() > second.record_hash() {
+        let canonical = if first.record_hash().expect("record hash")
+            > second.record_hash().expect("record hash")
+        {
             &first
         } else {
             &second
@@ -10787,8 +10976,8 @@ mod r5_tests {
             let snapshot = store.records_snapshot().await;
             assert_eq!(snapshot.len(), 1);
             assert_eq!(
-                snapshot[0].record_hash(),
-                canonical.record_hash(),
+                snapshot[0].record_hash().expect("record hash"),
+                canonical.record_hash().expect("record hash"),
                 "signature-only equal-clock divergence converges to the canonical record"
             );
         }
@@ -14725,8 +14914,11 @@ mod issue_1055_tests {
                 .expect("load kept pending");
         assert_eq!(kept_pending.applies.len(), 1);
         assert_eq!(
-            kept_pending.applies[0].record.record_hash(),
-            current_pending.record_hash()
+            kept_pending.applies[0]
+                .record
+                .record_hash()
+                .expect("record hash"),
+            current_pending.record_hash().expect("record hash")
         );
     }
 

@@ -46,11 +46,13 @@
 //! pushes to it and gossip stays its only carrier.
 //!
 //! The handler stops at the first
-//! failure — decode, subject, stale, known-record (no verify), rate
-//! limit — then hands the one record to the SAME ingest as the v3 gossip
-//! carrier (`crate::ingest_share_grant_revocation_records`): one verify
-//! path, one revocation barrier, one store. A push can arrive before the
-//! grant DM it revokes; the stored revocation then refuses the late grant
+//! failure — decode, subject, stale, known-record (no verify), owner
+//! signature, rate limit — then hands the one record to the SAME ingest as
+//! the v3 gossip carrier (`crate::ingest_share_grant_revocation_records`):
+//! one revocation barrier, one store. The rate limit comes after the
+//! signature so that forged records cannot use up the quota of real ones.
+//! A push can arrive before the grant DM it revokes; the stored revocation
+//! then refuses the late grant
 //! ([`crate::share_grant::handle_share_grant_dm_checked`]).
 
 use std::collections::HashMap;
@@ -80,6 +82,11 @@ pub const GRANT_REVOCATION_PUSH_SEND_RETRIES: u8 = 2;
 /// gossip still carries the record.
 pub const MAX_PENDING_PUSHES: usize = 1024;
 
+/// At most this many of [`MAX_PENDING_PUSHES`] may wait for the capability
+/// of a peer at a time. A wait lasts up to [`UNKNOWN_CAPABILITY_WAIT`]; the
+/// rest of the bound stays free for peers known to be capable.
+pub const MAX_PENDING_UNKNOWN_CAPABILITY_PUSHES: usize = MAX_PENDING_PUSHES / 4;
+
 /// How long a push waits for a current verified advert from a peer of
 /// unknown capability, after one targeted refresh (one ADR 0093 advert
 /// period).
@@ -106,6 +113,8 @@ pub enum PushDrop {
     Stale,
     /// The record's hash is already in the set (verified when it entered).
     Duplicate,
+    /// Not signed by the grant owner's key.
+    BadSignature,
     /// Over the per-sender or total rate limit.
     RateLimited,
 }
@@ -119,6 +128,7 @@ impl PushDrop {
             Self::WrongSubject => "wrong_subject",
             Self::Stale => "stale",
             Self::Duplicate => "duplicate",
+            Self::BadSignature => "bad_signature",
             Self::RateLimited => "rate_limited",
         }
     }
@@ -128,13 +138,13 @@ impl PushDrop {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PushOutcome {
     /// The record reached the shared v3 ingest. `inserted` is false when
-    /// the ingest's own verify refused it (counted with the forged-v3
-    /// counter there) or a concurrent carrier inserted it first.
+    /// the ingest refused it (for example a `revoked_at` too far in the
+    /// future) or a concurrent carrier inserted it first.
     Ingested {
         /// A new record entered the set (and was persisted).
         inserted: bool,
     },
-    /// Dropped before the ingest; no verify ran.
+    /// Dropped before the ingest.
     Dropped(PushDrop),
 }
 
@@ -187,7 +197,7 @@ pub fn decode_grant_revocation_push(payload: &[u8]) -> Result<RevocationRecord, 
     }
 }
 
-/// Receiver-side sliding-minute rate limiter (step 5 of the handler).
+/// Receiver-side sliding-minute rate limiter (step 6 of the handler).
 #[derive(Debug)]
 pub struct PushRateLimiter {
     window_started: std::time::Instant,
@@ -234,8 +244,8 @@ impl PushRateLimiter {
 
 /// Handle one received push (the typed route's handler).
 ///
-/// Steps 1 to 5 use no signature verify; the shared ingest does the only
-/// verify (the owner's signature over the record's canonical bytes).
+/// Steps 1 to 4 are cheap and use no signature verify. The shared ingest
+/// verifies again under its lock; the rate limit bounds that second verify.
 pub(crate) async fn handle_grant_revocation_push(
     owner_trust: &crate::owner_trust::OwnerTrust,
     revocation_set: &tokio::sync::RwLock<RevocationSet>,
@@ -265,7 +275,11 @@ pub(crate) async fn handle_grant_revocation_push(
     {
         return PushOutcome::Dropped(PushDrop::Duplicate);
     }
-    // 5: rate limit, keyed by the sending agent (which gives no authority).
+    // 5: the owner's signature.
+    if record.verify_authority(None).is_err() {
+        return PushOutcome::Dropped(PushDrop::BadSignature);
+    }
+    // 6: rate limit, keyed by the sending agent (which gives no authority).
     if !limiter
         .lock()
         .await
@@ -273,7 +287,7 @@ pub(crate) async fn handle_grant_revocation_push(
     {
         return PushOutcome::Dropped(PushDrop::RateLimited);
     }
-    // 6: the shared v3 ingest — barrier, one verify, insert, persist.
+    // 7: the shared v3 ingest — verify, insert, barrier, persist.
     let inserted = crate::ingest_share_grant_revocation_records(
         owner_trust,
         revocation_set,
@@ -295,40 +309,67 @@ pub struct GrantRevocationPushReport {
     pub scheduled: usize,
     /// Recipients whose current verified advert lacks the bit.
     pub skipped_not_capable: usize,
-    /// Pushes skipped because [`MAX_PENDING_PUSHES`] was reached.
+    /// Pushes skipped because [`MAX_PENDING_PUSHES`] or
+    /// [`MAX_PENDING_UNKNOWN_CAPABILITY_PUSHES`] was reached.
     pub skipped_bound: usize,
 }
 
-/// In-memory pending-push count (ADR 0080 §3: at most
-/// [`MAX_PENDING_PUSHES`], a restart drops them all).
-static PENDING_PUSHES: AtomicUsize = AtomicUsize::new(0);
+/// In-memory pending-push counts (ADR 0080 §3; a restart drops them all).
+struct PendingPushes {
+    total: AtomicUsize,
+    unknown_capability: AtomicUsize,
+}
 
-/// RAII slot in the pending-push bound.
-struct PendingSlot;
+static PENDING_PUSHES: PendingPushes = PendingPushes::new();
 
-impl PendingSlot {
-    fn try_take() -> Option<Self> {
-        let mut current = PENDING_PUSHES.load(Ordering::Relaxed);
-        loop {
-            if current >= MAX_PENDING_PUSHES {
-                return None;
-            }
-            match PENDING_PUSHES.compare_exchange(
-                current,
-                current + 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return Some(Self),
-                Err(seen) => current = seen,
-            }
+impl PendingPushes {
+    const fn new() -> Self {
+        Self {
+            total: AtomicUsize::new(0),
+            unknown_capability: AtomicUsize::new(0),
         }
+    }
+
+    fn try_take(&'static self, known_capable: bool) -> Option<PendingSlot> {
+        let capability_wait = if known_capable {
+            None
+        } else {
+            Some(CountedSlot::try_take(
+                &self.unknown_capability,
+                MAX_PENDING_UNKNOWN_CAPABILITY_PUSHES,
+            )?)
+        };
+        Some(PendingSlot {
+            _total: CountedSlot::try_take(&self.total, MAX_PENDING_PUSHES)?,
+            capability_wait,
+        })
     }
 }
 
-impl Drop for PendingSlot {
+/// The slots one pending push holds.
+struct PendingSlot {
+    _total: CountedSlot,
+    /// Held until the peer is known to be capable.
+    capability_wait: Option<CountedSlot>,
+}
+
+/// RAII slot in one bounded count.
+struct CountedSlot(&'static AtomicUsize);
+
+impl CountedSlot {
+    fn try_take(count: &'static AtomicUsize, max: usize) -> Option<Self> {
+        count
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                (current < max).then_some(current + 1)
+            })
+            .ok()
+            .map(|_| Self(count))
+    }
+}
+
+impl Drop for CountedSlot {
     fn drop(&mut self) {
-        PENDING_PUSHES.fetch_sub(1, Ordering::Relaxed);
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -387,6 +428,15 @@ pub(crate) async fn schedule_share_grant_revocation_push(
     record: &RevocationRecord,
     grant: &crate::share_grant::ShareGrant,
 ) -> GrantRevocationPushReport {
+    schedule_within(&PENDING_PUSHES, agent, record, grant).await
+}
+
+async fn schedule_within(
+    pending: &'static PendingPushes,
+    agent: &std::sync::Arc<crate::Agent>,
+    record: &RevocationRecord,
+    grant: &crate::share_grant::ShareGrant,
+) -> GrantRevocationPushReport {
     let mut report = GrantRevocationPushReport::default();
     let payload = match encode_grant_revocation_push(record) {
         Ok(payload) => payload,
@@ -405,17 +455,15 @@ pub(crate) async fn schedule_share_grant_revocation_push(
         {
             Some(false) => report.skipped_not_capable += 1,
             known => {
-                let Some(slot) = PendingSlot::try_take() else {
+                let Some(slot) = pending.try_take(known == Some(true)) else {
                     report.skipped_bound += 1;
                     continue;
                 };
                 report.scheduled += 1;
                 let agent = std::sync::Arc::clone(agent);
                 let payload = payload.clone();
-                let known_capable = known == Some(true);
                 tokio::spawn(async move {
-                    let _slot = slot;
-                    push_grant_revocation_to(&agent, recipient, payload, known_capable).await;
+                    push_grant_revocation_to(&agent, recipient, payload, slot).await;
                 });
             }
         }
@@ -430,10 +478,10 @@ async fn push_grant_revocation_to(
     agent: &crate::Agent,
     recipient: AgentId,
     payload: Vec<u8>,
-    known_capable: bool,
+    mut slot: PendingSlot,
 ) {
     let bit = crate::dm::CapabilityRegistry::GRANT_REVOCATION_PUSH_V1;
-    if !known_capable {
+    if slot.capability_wait.is_some() {
         agent.refresh_application_capability(recipient, bit).await;
         let deadline = tokio::time::Instant::now() + UNKNOWN_CAPABILITY_WAIT;
         loop {
@@ -461,6 +509,7 @@ async fn push_grant_revocation_to(
                 }
             }
         }
+        slot.capability_wait = None;
     }
     let config = revocation_push_send_config();
     let sent = send_push_with_local_retries(|attempt| {

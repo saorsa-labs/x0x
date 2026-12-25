@@ -926,6 +926,55 @@ fn adapter_wire_login_shell_probe_passes_bin_positionally() {
     assert_eq!(parsed, Some(bin));
 }
 
+/// WHY: omp has a cross-owner spec, but a new enrol must not open it. Only
+/// the owner's explicit fields may, and going back to defaults closes it.
+#[tokio::test]
+async fn adapter_wire_omp_cross_owner_needs_explicit_opt_in() {
+    let (state, _dir) = crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+        .await
+        .expect("test state");
+    let both = serde_json::json!({
+        "allow_foreign_wake": true,
+        "foreign_wake_profile": "text_only",
+    });
+    for (extra, allow, profile) in [
+        (serde_json::json!({}), false, "off"),
+        (
+            serde_json::json!({ "allow_foreign_wake": true }),
+            true,
+            "off",
+        ),
+        (both, true, "text_only"),
+        (serde_json::json!({}), false, "off"),
+    ] {
+        let mut req = serde_json::json!({
+            "label": "omp",
+            "sub_agent_id": "99".repeat(32),
+            "group_id": "g1",
+            "bin": "omp",
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            req[key] = value.clone();
+        }
+        let (status, Json(body)) = owner_harnesses_register(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(ActorContext::Owner { durable: true }),
+            Json(serde_json::from_value(req).unwrap()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{extra} body={body}");
+        assert_eq!(body["harness"]["allow_foreign_wake"], allow, "{extra}");
+        assert_eq!(body["harness"]["foreign_wake_profile"], profile, "{extra}");
+
+        let entry: LocalHarnessEntry = serde_json::from_value(body["harness"].clone()).unwrap();
+        let gate = crate::harness_adapter::cross_owner_gate(
+            &crate::harness_adapter::AdapterEntry::from(&entry),
+            &test_auth_witness(),
+        );
+        assert_eq!(gate.is_ok(), allow && profile == "text_only", "{extra}");
+    }
+}
+
 #[tokio::test]
 async fn adapter_wire_register_accepts_text_only_only_with_verified_spec() {
     let (state, _dir) = crate::server::routes::named_groups::tests::secure_endpoint_test_state()
@@ -933,7 +982,7 @@ async fn adapter_wire_register_accepts_text_only_only_with_verified_spec() {
         .expect("test state");
     let durable = ActorContext::Owner { durable: true };
 
-    for bin in ["claude", "pi"] {
+    for bin in ["claude", "pi", "omp"] {
         let req: RegisterHarnessRequest = serde_json::from_value(serde_json::json!({
             "label": format!("ok-{bin}"),
             "sub_agent_id": "99".repeat(32),
@@ -955,7 +1004,6 @@ async fn adapter_wire_register_accepts_text_only_only_with_verified_spec() {
     for (bin, adapter) in [
         ("gemini", None),
         ("grok", None),
-        ("omp", None),
         ("agy", None),
         ("codex", None),
         ("droid", None),

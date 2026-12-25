@@ -533,6 +533,34 @@ impl DaemonClient {
         self.handle_response(resp).await
     }
 
+    /// Send a POST with a JSON body and return the HTTP status together
+    /// with the parsed body, without turning a non-2xx status into an
+    /// error (#2416: the caller decides on a typed status, e.g. a 404/405
+    /// from an older daemon).
+    pub async fn post_with_status<T: Serialize + ?Sized>(
+        &self,
+        path: &str,
+        body: &T,
+    ) -> Result<(u16, serde_json::Value)> {
+        if self.dump {
+            let value = serde_json::to_value(body).context("dump: serialize body")?;
+            return Ok((200, self.emit_dump("POST", path, Some(value))?));
+        }
+        let resp = self
+            .post_request(path, body)
+            .send()
+            .await
+            .context("request failed")?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await.context("failed to read response body")?;
+        let parsed = if text.trim().is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({ "error": text }))
+        };
+        Ok((status, parsed))
+    }
+
     /// Send a POST with a JSON body and a per-request timeout (overrides the
     /// client default).
     pub async fn post_with_timeout<T: Serialize + ?Sized>(

@@ -368,13 +368,36 @@ order, per ADR 0030 §1:
    where the memory-only replay cache does not. A row binding different bytes
    is a conflict and is refused with the same `IdempotencyConflict` outcome
    step 2 uses — the guarantee must not change because the receiver restarted.
-4. **Dispatch** to the application.
-5. **`record_committed` awaited** — the SQLite transaction must return
+4. **`record_committed` awaited** — the SQLite transaction must return
    `Inserted | Duplicate`, i.e. exactly one durable row for this logical
    request.
+5. **Dispatch** to the application, only when step 4 returned `Inserted`.
+   `Duplicate` means the row already existed, so the request is
+   acknowledged from it without a live frame.
 6. **ACK**, stamped with the semantics actually honoured.
 
-Steps 5→6 are the whole point: **the ACK exists only because the commit
+The commit precedes dispatch (#2742). Before that change dispatch came
+first, so a receiver that stopped between the two had delivered a request
+with no row, and the sender's retry was dispatched a second time. The stop
+points are now:
+
+| Receiver stops | Durable row | Live frame | Sender's retry |
+|---|---|---|---|
+| Before step 4 returns, commit not written | none | none | Normal first delivery: commit, dispatch, ACK |
+| Before step 4 returns, commit written | one | none | Step 3 `Exact`: ACK from the row, no live frame |
+| Between steps 4 and 5 | one | none | Step 3 `Exact`: ACK from the row, no live frame |
+| Between steps 5 and 6 | one | one | Step 3 `Exact`: ACK from the row, no second frame |
+
+Rows two and three are the remaining boundary. The message is in history
+and is acknowledged as committed, but no subscriber received a live frame.
+Subscribers are in-process queues and connections to this process, so none
+of them outlives the stop. A consumer recovers the message the same way it
+recovers anything else it missed while disconnected, see "No live re-emit
+after commit" below. Closing this boundary needs a durable "not yet
+dispatched" marker, and a marker brings back a duplicate window between the
+dispatch and the marker update.
+
+Steps 4→6 are the whole point: **the ACK exists only because the commit
 succeeded.** Commit error, backpressured writer, unavailable history, lost
 lock, or an unpublishable replay completion each **withhold** the ACK. None
 of them may fall back to a v1 ACK — a withheld ACK costs the sender a
@@ -405,10 +428,15 @@ record" proof that `record_committed` gives the generic path.
 
 **Opting in is a promise.** Routes registered with
 `with_durable_typed_payload_route` may back a v2 ACK; routes registered with
-`with_typed_payload_route` may not, and a v2 envelope reaching one is
-withheld under its own trace stage. This daemon does not certify durability
-for a handler that never promised it — that withholding is **stated policy,
-not an oversight**. A route that resolves its completion optimistically,
+`with_typed_payload_route` may not. A v2 envelope that reaches one is not
+handled, and is answered with the refusal ACK
+`AckSemanticsUnavailable { reason: "typed_route_not_durable" }` under its own
+trace stage (#2618). The sender maps it to
+`409 recipient_ack_semantics_unavailable`; before v0.68 the ACK was withheld
+and the sender waited for its timeout (504). With `silent_reject` set, the
+refusal is still withheld. This daemon does not certify durability for a
+handler that never promised it — that is **stated policy, not an oversight**.
+A route that resolves its completion optimistically,
 before its store commit, converts a durable receipt into a lie; the honest
 failure is to drop the sender, which withholds.
 
@@ -548,6 +576,18 @@ Any envelope whose key is already in the recent-deliveries cache is:
   delivery).
 - Re-ACKed with the original `DmAckOutcome` so a retrying sender
   still learns the outcome.
+
+The cache is memory-only. The v1 receive path therefore also reads durable
+history before it dispatches an accepted ordinary DM (#2742): a row under
+the same `(ingress_sender_agent, logical_request_id)` with the same bytes
+means the request was delivered before a restart or a cache eviction, so it
+is re-ACKed `Accepted` and not dispatched. A failed read, or a row with
+other bytes, delivers as before, because v1 has no conflict refusal and
+never withholds on history. The check has nothing to match when the first
+delivery left no row: the best-effort row was still queued when the
+receiver was killed, `dm_recording = "ephemeral"`, history is off, or the
+payload is a typed or protocol frame that never enters DM history. Those
+cases still depend on this cache alone.
 
 ### Recent-deliveries cache
 

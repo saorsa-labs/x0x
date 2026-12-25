@@ -5527,8 +5527,8 @@ async function sendDm(){
   if(body.require_ack_ms&&resp&&resp.require_ack){
     const a=resp.require_ack;
     if(a.ok){
-      const rtt=(a.rtt_ms!=null)?(a.rtt_ms+'ms'):((a.rtt_us!=null)?(a.rtt_us+'µs'):'?');
-      toast('Delivered — peer ACK '+rtt,'info');
+      const rtt=(a.rtt_ms!=null)?(' '+a.rtt_ms+'ms'):((a.rtt_us!=null)?(' '+a.rtt_us+'µs'):'');
+      toast('Delivered — peer ACK'+rtt,'info');
     }else{
       toast('Delivery unconfirmed: '+(a.error||a.reason||'no ACK'),'warning');
     }

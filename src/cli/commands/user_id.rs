@@ -46,7 +46,7 @@ fn resolve_daemon_data_dir_in(
     })
 }
 
-fn resolve_daemon_data_dir(name: Option<&str>) -> PathBuf {
+pub(crate) fn resolve_daemon_data_dir(name: Option<&str>) -> PathBuf {
     resolve_daemon_data_dir_in(
         dirs::config_dir().as_deref(),
         dirs::data_dir().as_deref(),
@@ -98,6 +98,23 @@ pub fn post_create_notice(
         "Created user identity keypair at {key}\n\
          Back up {key} now. It is your owner key, and x0x cannot recover it if it is lost.\n\
          {next}"
+    )
+}
+
+/// What to do after a running x0xd created or returned the owner through
+/// `POST /agent/user-id`. The key is live, but owner sync starts only at
+/// start-up, so owner commands stay `409` until a restart.
+pub fn live_create_notice(instance: Option<&str>, restart_required: bool) -> String {
+    if !restart_required {
+        return "x0xd loaded the user key live; no restart is needed.".to_string();
+    }
+    let sel = instance
+        .map(|name| format!(" --name {name}"))
+        .unwrap_or_default();
+    format!(
+        "x0xd loaded the user key live, but owner sync, device enrolment and \
+         `x0x{sel} owner machines` start only after a restart: `x0x{sel} stop`, \
+         then `x0x{sel} start`."
     )
 }
 
@@ -255,7 +272,7 @@ pub(crate) fn resolve_sync_data_dir_in(
 /// meaningfully past that without a hung filesystem).
 const ROTATE_LOCK_STALE_AFTER_SECS: u64 = 60;
 
-struct RotateLock {
+pub(crate) struct RotateLock {
     path: std::path::PathBuf,
     released: bool,
 }
@@ -267,7 +284,7 @@ impl RotateLock {
     /// # Errors
     /// Returns an error when the lock is held by a live process, or the
     /// filesystem refuses the lock file.
-    async fn acquire(key_path: &std::path::Path) -> Result<Self> {
+    pub(crate) async fn acquire(key_path: &std::path::Path) -> Result<Self> {
         // `<key-file-name>.ownerlock` (sibling of the key; NOT
         // with_extension — that would rename user.key to user.ownerlock).
         let path = key_path.with_file_name(format!(
@@ -597,6 +614,37 @@ pub async fn create_from_seed_stdin_with_data_dir(
     .await
 }
 
+/// Read the 64-hex seed for the online --from-seed-stdin path (#2416)
+/// without writing anything, so the caller can send it to the running
+/// daemon's POST /agent/user-id and reuse the same value for the local
+/// fallback write if that daemon is older (404/405).
+pub fn read_seed_hex_once(prompter: &mut dyn SecretPrompter) -> Result<Zeroizing<String>> {
+    harden_process_memory();
+    prompter.read_seed_hex()
+}
+
+/// Local create from an already-read 64-hex seed (#2416 fallback when the
+/// running daemon has no POST /agent/user-id). Same writes as
+/// --from-seed-stdin without rotation.
+pub async fn create_from_seed_hex_with_data_dir(
+    output: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    seed_hex: &str,
+) -> Result<(PathBuf, Option<QuarantineReport>)> {
+    let keypair = derive_keypair_from_hex_seed(seed_hex)?;
+    let (path, sync_data_dir) = resolve_target_and_sync_dir(output, data_dir)?;
+    write_keypair_with_data_dir(
+        path,
+        sync_data_dir,
+        &keypair,
+        KeySource::Seed,
+        false,
+        false,
+        false,
+    )
+    .await
+}
+
 /// Write a pre-derived owner keypair under `RotateLock` and update `owner.json` (`key_source`).
 pub(crate) async fn write_keypair_with_data_dir(
     path: PathBuf,
@@ -753,6 +801,220 @@ pub(crate) async fn write_keypair_with_data_dir(
         .with_context(|| format!("failed to write owner profile to {}", owner_path.display()))?;
 
     Ok((path, quarantined))
+}
+
+/// Outcome of ensure_owner_live: the owner key the daemon should use.
+pub struct EnsuredOwner {
+    /// The owner keypair now on disk.
+    pub keypair: UserKeypair,
+    /// Path of the user key file.
+    pub path: PathBuf,
+    /// True when this call wrote a new key; false when an owner already
+    /// existed and was returned unchanged (idempotent).
+    pub created: bool,
+    /// The rotate lock, still held. The caller (POST /agent/user-id) keeps
+    /// it until the agent certificate is persisted and the owner is bound
+    /// live, so a concurrent CLI rotate cannot slip in between (#2416).
+    #[allow(dead_code)] // held for its Drop: released after the live bind
+    rotate_lock: RotateLock,
+}
+
+/// Why ensure_owner_live did not produce an owner key.
+#[derive(Debug)]
+pub enum EnsureOwnerError {
+    /// The seed is not 64 hex chars encoding 32 bytes.
+    InvalidSeed(String),
+    /// A user id already exists and the seed names a different owner.
+    IdentityMismatch {
+        /// The existing owner.
+        existing: String,
+        /// The owner the seed derives.
+        requested: String,
+    },
+    /// owner.json or user.key is unreadable, or the two disagree, or the
+    /// recorded owner key is missing.
+    StoreCorrupt(String),
+    /// Another create/rotate holds the rotate lock.
+    LockBusy(String),
+    /// Writing the key or owner record failed.
+    Persistence(String),
+}
+
+/// Create the install's owner key, or return the existing one (#2416,
+/// POST /agent/user-id). Never overwrites or rotates: when user.key or
+/// owner.json already records an owner, that owner is returned. Uses the
+/// same rotate lock and atomic writes as the CLI create path.
+///
+/// With no seed and no existing key, a fresh random owner key is generated.
+///
+/// # Errors
+/// See EnsureOwnerError.
+///
+/// bound_owner: the owner the running daemon is already bound to (its
+/// live user key, or the issuer of a certificate-only device's agent
+/// certificate). When set and this call would create a NEW owner (no key
+/// and no owner record on disk), only a seed deriving that same owner is
+/// accepted; anything else is refused before anything is written.
+pub async fn ensure_owner_live(
+    key_path: PathBuf,
+    from_seed_hex: Option<&str>,
+    bound_owner: Option<x0x_identity::identity::UserId>,
+) -> std::result::Result<EnsuredOwner, EnsureOwnerError> {
+    let seeded = match from_seed_hex {
+        Some(hex_seed) => Some(
+            derive_keypair_from_hex_seed(hex_seed)
+                .map_err(|e| EnsureOwnerError::InvalidSeed(e.to_string()))?,
+        ),
+        None => None,
+    };
+    let _rotate_lock = match RotateLock::acquire(&key_path).await {
+        Ok(lock) => lock,
+        Err(e) => {
+            let msg = e.to_string();
+            // Only a lock held by another create/rotate is "busy"; other
+            // failures (permissions, I/O) are persistence errors even if a
+            // lock file happens to exist.
+            if msg.contains("in progress") {
+                return Err(EnsureOwnerError::LockBusy(msg));
+            }
+            return Err(EnsureOwnerError::Persistence(msg));
+        }
+    };
+
+    let owner_path = OwnerProfile::path_for_key(&key_path);
+    let existing_owner = OwnerProfile::load_from(&owner_path).await.map_err(|e| {
+        EnsureOwnerError::StoreCorrupt(format!(
+            "owner profile at {} is unreadable: {e}",
+            owner_path.display()
+        ))
+    })?;
+    let key_exists = tokio::fs::try_exists(&key_path).await.map_err(|e| {
+        EnsureOwnerError::StoreCorrupt(format!(
+            "cannot determine whether the user key exists at {}: {e}",
+            key_path.display()
+        ))
+    })?;
+
+    if key_exists {
+        let existing = load_user_keypair_from(&key_path).await.map_err(|e| {
+            EnsureOwnerError::StoreCorrupt(format!(
+                "existing user key at {} is unreadable: {e}",
+                key_path.display()
+            ))
+        })?;
+        let existing_id = hex::encode(existing.user_id().as_bytes());
+        if let Some(owner) = &existing_owner {
+            if owner.user_id != existing_id {
+                return Err(EnsureOwnerError::StoreCorrupt(format!(
+                    "owner profile records {} but the user key is {}",
+                    short_id(&owner.user_id),
+                    short_id(&existing_id)
+                )));
+            }
+        }
+        if let Some(seeded) = &seeded {
+            let requested = hex::encode(seeded.user_id().as_bytes());
+            if requested != existing_id {
+                return Err(EnsureOwnerError::IdentityMismatch {
+                    existing: existing_id,
+                    requested,
+                });
+            }
+        }
+        if existing_owner.is_none() {
+            // Pre-ADR-0036 install: record the resident owner, as the
+            // daemon does at start-up.
+            let owner = OwnerProfile {
+                user_id: existing_id,
+                human_name: None,
+                key_source: None,
+            };
+            owner.save_to(&owner_path).await.map_err(|e| {
+                EnsureOwnerError::Persistence(format!(
+                    "failed to write owner profile to {}: {e}",
+                    owner_path.display()
+                ))
+            })?;
+        }
+        return Ok(EnsuredOwner {
+            keypair: existing,
+            path: key_path,
+            created: false,
+            rotate_lock: _rotate_lock,
+        });
+    }
+
+    if let Some(owner) = &existing_owner {
+        // The recorded owner's key is missing: restoring it needs the seed
+        // of that same owner. Anything else would install a different owner.
+        match &seeded {
+            Some(seeded) if hex::encode(seeded.user_id().as_bytes()) == owner.user_id => {}
+            Some(seeded) => {
+                return Err(EnsureOwnerError::IdentityMismatch {
+                    existing: owner.user_id.clone(),
+                    requested: hex::encode(seeded.user_id().as_bytes()),
+                });
+            }
+            None => {
+                return Err(EnsureOwnerError::StoreCorrupt(format!(
+                    "install is owned by {} but the user key is missing at {}",
+                    short_id(&owner.user_id),
+                    key_path.display()
+                )));
+            }
+        }
+    }
+
+    if let Some(bound) = bound_owner {
+        let bound_hex = hex::encode(bound.as_bytes());
+        match &seeded {
+            Some(seeded) if hex::encode(seeded.user_id().as_bytes()) == bound_hex => {}
+            other => {
+                return Err(EnsureOwnerError::IdentityMismatch {
+                    existing: bound_hex,
+                    requested: other
+                        .as_ref()
+                        .map(|kp| hex::encode(kp.user_id().as_bytes()))
+                        .unwrap_or_else(|| "a new random owner".to_string()),
+                });
+            }
+        }
+    }
+
+    let (keypair, source) = match seeded {
+        Some(kp) => (kp, KeySource::Seed),
+        None => (
+            UserKeypair::generate().map_err(|e| {
+                EnsureOwnerError::Persistence(format!("key generation failed: {e}"))
+            })?,
+            KeySource::Random,
+        ),
+    };
+    save_user_keypair_to(&keypair, &key_path)
+        .await
+        .map_err(|e| {
+            EnsureOwnerError::Persistence(format!(
+                "failed to write user keypair to {}: {e}",
+                key_path.display()
+            ))
+        })?;
+    let owner = OwnerProfile {
+        user_id: hex::encode(keypair.user_id().as_bytes()),
+        human_name: existing_owner.and_then(|o| o.human_name),
+        key_source: Some(source.owner_profile_tag().to_string()),
+    };
+    owner.save_to(&owner_path).await.map_err(|e| {
+        EnsureOwnerError::Persistence(format!(
+            "failed to write owner profile to {}: {e}",
+            owner_path.display()
+        ))
+    })?;
+    Ok(EnsuredOwner {
+        keypair,
+        path: key_path,
+        created: true,
+        rotate_lock: _rotate_lock,
+    })
 }
 
 /// Report produced by `x0x user-id inspect`.
@@ -956,12 +1218,15 @@ pub(crate) fn registered_daemon_probes() -> Option<DaemonProbes> {
     DAEMON_PROBES.get().copied()
 }
 
-/// Without the checks, adopt cannot know that x0xd is stopped, so it refuses.
-fn require_daemon_probes(probes: Option<DaemonProbes>) -> Result<DaemonProbes> {
-    probes.context(
-        "cannot adopt user identity: the checks for a running x0xd are not registered in this \
-         process",
-    )
+/// Without the checks, a command that changes the owner cannot know that x0xd
+/// is stopped, so it refuses.
+pub(crate) fn require_daemon_probes(
+    probes: Option<DaemonProbes>,
+    action: &str,
+) -> Result<DaemonProbes> {
+    probes.with_context(|| {
+        format!("cannot {action}: the checks for a running x0xd are not registered in this process")
+    })
 }
 
 /// x0xd reads the owner key at start-up only. A live process counts even
@@ -974,13 +1239,25 @@ pub(crate) fn adopt_blocker(
     if (probes.supervisor_would_respawn)(name, data_dir) {
         Some(AdoptBlocker::Supervised)
     } else if (probes.live_pid)(data_dir).is_some()
-        || daemon_listening_at_port_file(&data_dir.join("api.port"))
+        || daemon_listening_in_data_dir(data_dir)
         || instance_lock_blocks_adopt(data_dir, probes)
     {
         Some(AdoptBlocker::Unsupervised)
     } else {
         None
     }
+}
+
+/// Whether an x0xd uses `data_dir`, listening or not. A lock that cannot be
+/// checked counts as held.
+pub(crate) fn daemon_alive(data_dir: &Path, probes: &DaemonProbes) -> bool {
+    (probes.live_pid)(data_dir).is_some()
+        || daemon_listening_in_data_dir(data_dir)
+        || (probes.instance_lock_held)(data_dir).unwrap_or(true)
+}
+
+pub(crate) fn daemon_listening_in_data_dir(data_dir: &Path) -> bool {
+    daemon_listening_at_port_file(&data_dir.join("api.port"))
 }
 
 /// The kernel lock also reveals a holder that the pid check cannot: on
@@ -1020,7 +1297,7 @@ pub async fn adopt(
     instance: Option<&str>,
     yes: bool,
 ) -> Result<AdoptReport> {
-    let probes = require_daemon_probes(registered_daemon_probes())?;
+    let probes = require_daemon_probes(registered_daemon_probes(), "adopt user identity")?;
     let target_key_path = match instance {
         Some(name) => instance_user_key_path(name)?,
         None => default_user_key_path()?,
@@ -1641,6 +1918,19 @@ mod tests {
         assert!(notice.contains("`x0x stop`, then `x0x start`"), "{notice}");
     }
 
+    #[test]
+    fn live_create_notice_names_the_restart_only_when_required() {
+        let notice = live_create_notice(Some("alice"), true);
+        assert!(
+            notice.contains("`x0x --name alice stop`, then `x0x --name alice start`"),
+            "{notice}"
+        );
+        assert!(notice.contains("owner sync"), "{notice}");
+        let live = live_create_notice(None, false);
+        assert!(live.contains("no restart is needed"), "{live}");
+        assert!(!live.contains("x0x stop"), "{live}");
+    }
+
     /// With no daemon running, the notice says the next start
     /// loads the key and does not ask for a stop.
     #[test]
@@ -1912,7 +2202,7 @@ mod tests {
 
     #[test]
     fn adopt_refuses_without_registered_probes() {
-        let err = require_daemon_probes(None)
+        let err = require_daemon_probes(None, "adopt user identity")
             .err()
             .expect("missing probes must block adopt")
             .to_string();

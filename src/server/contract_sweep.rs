@@ -1,7 +1,7 @@
 #![cfg(test)]
 //! In-process API contract sweep with an independent per-route auth table.
 //!
-//! Covers all 262 routes in `x0x_api::api::ENDPOINTS` plus the 6 non-registry
+//! Covers all 263 routes in `x0x_api::api::ENDPOINTS` plus the 6 non-registry
 //! routes (`/gui/`, `/.well-known/agent-card.json`, and `/v1/*`) through the
 //! real `build_api_router` via `tower::ServiceExt::oneshot`.
 
@@ -237,6 +237,7 @@ const AUTH_TABLE: &[RouteContract] = &[
     std_route(ApiMethod::Get, "/agent"),
     std_route(ApiMethod::Post, "/announce"),
     std_route(ApiMethod::Get, "/agent/user-id"),
+    dur_mw(ApiMethod::Post, "/agent/user-id"),
     std_route(ApiMethod::Get, "/agent/card"),
     std_route(ApiMethod::Get, "/introduction"),
     std_route(ApiMethod::Get, "/onboard"),
@@ -1077,9 +1078,9 @@ fn auth_table_covers_registry_and_non_registry_routes_and_matches_middleware_pre
         registry_keys.union(&non_registry_keys).cloned().collect();
     assert_eq!(
         table_keys, expected_all,
-        "AUTH_TABLE must match ENDPOINTS (262) + non-registry (6) = 268 routes exactly"
+        "AUTH_TABLE must match ENDPOINTS (263) + non-registry (6) = 269 routes exactly"
     );
-    assert_eq!(AUTH_TABLE.len(), 268);
+    assert_eq!(AUTH_TABLE.len(), 269);
 
     let sessions = auth::SessionStore::new(
         auth::SESSION_TOKEN_TTL,
