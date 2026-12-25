@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 
 use super::apply::AutoApplyUpgrader;
-use super::manifest::ReleaseManifest;
+use super::manifest::{ReleaseManifest, SCHEMA_VERSION};
 use super::monitor::MAX_MANIFEST_AGE_SECS;
 use super::UpgradeError;
 
@@ -54,6 +54,19 @@ async fn signed_manifest_eligibility_on_apply_path() {
                 "apply: {wire}"
             );
         }
+    }
+    for schema_version in [0, SCHEMA_VERSION + 1, u32::MAX] {
+        let mut wire = base.clone();
+        wire["schema_version"] = json!(schema_version);
+        let manifest: ReleaseManifest = serde_json::from_value(wire).unwrap();
+        let expected = format!("unsupported manifest schema_version {schema_version} ");
+        let result = AutoApplyUpgrader::new("x0xd")
+            .apply_upgrade_from_manifest(&manifest)
+            .await;
+        assert!(
+            matches!(&result, Err(UpgradeError::InvalidManifest(reason)) if reason.starts_with(&expected)),
+            "schema {schema_version}: {result:?}"
+        );
     }
 }
 

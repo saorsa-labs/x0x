@@ -888,6 +888,9 @@ enum Commands {
     Subscribe {
         /// Topic name.
         topic: String,
+        /// Which publishers to accept: `trusted-only` (default) or `anyone`.
+        #[arg(long, value_name = "POLICY", value_parser = ["trusted-only", "trusted_only", "anyone"])]
+        publishers: Option<String>,
     },
     /// Unsubscribe from a topic by subscription ID.
     Unsubscribe {
@@ -2167,6 +2170,10 @@ enum UserIdSub {
         /// daemon start (existing certs bind to the previous owner).
         #[arg(long)]
         rotate_owner: bool,
+        /// With `--rotate-owner`, confirm overwriting an on-disk `user.key`
+        /// that does not match this install's recorded owner or cannot be read.
+        #[arg(long, requires = "rotate_owner")]
+        force: bool,
     },
     /// Read and validate a user identity file (no daemon needed).
     /// Defaults to ~/.x0x/user.key.
@@ -4013,6 +4020,7 @@ async fn run(
                 from_seed,
                 from_seed_stdin,
                 rotate_owner,
+                force,
             } => {
                 // Issue #456: honor the global `--name <instance>`
                 // selector — write the key into that named instance's
@@ -4055,6 +4063,7 @@ async fn run(
                             output,
                             data_dir,
                             *rotate_owner,
+                            *force,
                             &mut tty_secret,
                         )
                         .await?,
@@ -4081,6 +4090,7 @@ async fn run(
                             data_dir,
                             from_seed.as_deref(),
                             *rotate_owner,
+                            *force,
                         )
                         .await?,
                     )
@@ -4917,7 +4927,9 @@ async fn run(
         Commands::Publish { topic, payload } => {
             commands::messaging::publish(&client, &topic, &payload).await
         }
-        Commands::Subscribe { topic } => commands::messaging::subscribe(&client, &topic).await,
+        Commands::Subscribe { topic, publishers } => {
+            commands::messaging::subscribe(&client, &topic, publishers.as_deref()).await
+        }
         Commands::Unsubscribe { id } => commands::messaging::unsubscribe(&client, &id).await,
         Commands::Events { backfill } => commands::messaging::events(&client, backfill).await,
         Commands::Exec {
@@ -9159,5 +9171,68 @@ mod tests {
                 "`x0x group invite` must not accept --web"
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod issue2473_subscribe_publishers_cli_tests {
+    use super::*;
+
+    fn publishers_of(args: &[&str]) -> Option<String> {
+        let cli = Cli::try_parse_from(args).expect("parse");
+        match cli.command {
+            Commands::Subscribe { publishers, .. } => publishers,
+            _ => panic!("expected subscribe"),
+        }
+    }
+
+    #[test]
+    fn subscribe_publishers_flag_accepts_documented_values() {
+        assert_eq!(publishers_of(&["x0x", "subscribe", "news"]), None);
+        for value in ["trusted-only", "trusted_only", "anyone"] {
+            assert_eq!(
+                publishers_of(&["x0x", "subscribe", "news", "--publishers", value]).as_deref(),
+                Some(value)
+            );
+        }
+        assert!(
+            Cli::try_parse_from(["x0x", "subscribe", "news", "--publishers", "everyone"]).is_err()
+        );
+    }
+
+    #[test]
+    fn user_id_create_force_flag_requires_rotate_owner() -> anyhow::Result<()> {
+        let both = Cli::try_parse_from(["x0x", "user-id", "create", "--rotate-owner", "--force"])?;
+        match both.command {
+            Commands::UserId {
+                sub:
+                    UserIdSub::Create {
+                        rotate_owner: true,
+                        force: true,
+                        ..
+                    },
+            } => {}
+            _ => anyhow::bail!("expected UserIdSub::Create with rotate_owner and force"),
+        }
+
+        let rotate_only = Cli::try_parse_from(["x0x", "user-id", "create", "--rotate-owner"])?;
+        match rotate_only.command {
+            Commands::UserId {
+                sub:
+                    UserIdSub::Create {
+                        rotate_owner: true,
+                        force: false,
+                        ..
+                    },
+            } => {}
+            _ => anyhow::bail!("expected UserIdSub::Create with rotate_owner only"),
+        }
+
+        let force_only = Cli::try_parse_from(["x0x", "user-id", "create", "--force"]);
+        match force_only {
+            Err(e) => assert_eq!(e.kind(), clap::error::ErrorKind::MissingRequiredArgument),
+            Ok(_) => anyhow::bail!("--force must require --rotate-owner"),
+        }
+        Ok(())
     }
 }

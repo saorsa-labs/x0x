@@ -704,6 +704,11 @@ pub(in crate::server) async fn streams_diagnostics(
         .as_ref()
         .map(x0x::socks::SocksService::denied_count)
         .unwrap_or(0);
+    let socks_auth_failures = state
+        .socks_service
+        .as_ref()
+        .map(x0x::socks::SocksService::auth_failure_count)
+        .unwrap_or(0);
     (
         StatusCode::OK,
         Json(serde_json::json!({
@@ -711,6 +716,7 @@ pub(in crate::server) async fn streams_diagnostics(
             "connect_failed": connect_failed,
             "machine_mismatch": machine_mismatch,
             "socks_denied": socks_denied,
+            "socks_auth_failures": socks_auth_failures,
             "connect": state.connect_diagnostics.snapshot(),
         })),
     )

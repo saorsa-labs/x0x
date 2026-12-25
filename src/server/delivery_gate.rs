@@ -25,12 +25,20 @@ async fn revocation_resync_required(state: &AppState) -> bool {
     false
 }
 
+fn warn_unreadable_author(author_hex: &str, error: &str) {
+    tracing::warn!(
+        author = ?author_hex,
+        %error,
+        "stored delivery refused: sender id is unreadable"
+    );
+}
+
 /// True when live pubsub delivery would drop this sender.
 ///
 /// The check matches `decode_for_delivery`: a revocation resync hold, the
 /// revocation set, then the contact store's revoked keys, then `Blocked`. An
-/// author hex that does not decode to an agent id returns false (unless
-/// revocation resync is required).
+/// author hex that does not decode to an agent id is refused, because no
+/// revocation or block can be checked against it.
 pub(in crate::server) async fn stored_sender_delivery_refused(
     state: &AppState,
     author_hex: &str,
@@ -38,8 +46,12 @@ pub(in crate::server) async fn stored_sender_delivery_refused(
     if revocation_resync_required(state).await {
         return true;
     }
-    let Ok(agent) = parse_agent_id_hex(author_hex) else {
-        return false;
+    let agent = match parse_agent_id_hex(author_hex) {
+        Ok(agent) => agent,
+        Err(error) => {
+            warn_unreadable_author(author_hex, &error);
+            return true;
+        }
     };
     if state
         .agent
@@ -70,8 +82,8 @@ pub(in crate::server) async fn stored_sender_delivery_refused(
 /// Agent refusal matches pubsub delivery. A parsed `author_machine` is also
 /// refused when that machine is revoked, or when the agent–machine binding
 /// is revoked. That matches live DM delivery (`inbound_peer_revoked` and
-/// the ADR-0043 pairing gate). A missing or unparseable id is not a refusal
-/// by itself.
+/// the ADR-0043 pairing gate). An unparseable author is refused. A missing
+/// author, or a missing or unparseable machine, is not a refusal by itself.
 pub(in crate::server) async fn stored_dm_delivery_refused(
     state: &AppState,
     author_hex: Option<&str>,
@@ -124,15 +136,18 @@ pub(in crate::server) enum DeliveryDecision {
 }
 
 /// Evaluate whether a stored history row may be delivered, keeping a
-/// temporary `revocation_resync_required()` hold distinct from refusal.
+/// temporary `revocation_resync_required()` hold distinct from refusal. An
+/// author that is present but unparseable is refused.
 pub(in crate::server) async fn history_record_delivery_decision(
     state: &AppState,
     record: &HistoryRecord,
 ) -> DeliveryDecision {
-    let author_agent = record
+    let parsed_author = record
         .author_agent
         .as_deref()
-        .and_then(|hex| parse_agent_id_hex(hex).ok());
+        .map(parse_agent_id_hex)
+        .transpose();
+    let author_agent = parsed_author.as_ref().ok().copied().flatten();
     let author_machine = if matches!(record.scope, Scope::Dm(_)) {
         record
             .author_machine
@@ -148,6 +163,10 @@ pub(in crate::server) async fn history_record_delivery_decision(
         if revoked.revocation_resync_required() {
             tracing::debug!("stored delivery held: revocation state requires resync");
             return DeliveryDecision::ResyncHold;
+        }
+        if let Err(error) = &parsed_author {
+            warn_unreadable_author(record.author_agent.as_deref().unwrap_or(""), error);
+            return DeliveryDecision::Refuse;
         }
         if let Some(agent) = author_agent {
             if revoked.is_agent_revoked(&agent) {

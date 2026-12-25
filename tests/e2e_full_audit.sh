@@ -1473,7 +1473,8 @@ A_SUB=$(post /subscribe "{\"topic\":\"$SWARM_TOPIC\"}")
 A_SUB_ID=$(fld "$A_SUB" "subscription_id")
 B_SUB=$(bpst /subscribe "{\"topic\":\"$SWARM_TOPIC\"}")
 B_SUB_ID=$(fld "$B_SUB" "subscription_id")
-C_SUB=$(cpst /subscribe "{\"topic\":\"$SWARM_TOPIC\"}")
+# Charlie has no trust in alice: opt out of the trusted-only default (#2473).
+C_SUB=$(cpst /subscribe "{\"topic\":\"$SWARM_TOPIC\",\"publishers\":\"anyone\"}")
 C_SUB_ID=$(fld "$C_SUB" "subscription_id")
 chk "$A_SUB" "subscription_id" "alice subscribes swarm topic"
 chk "$B_SUB" "subscription_id" "bob subscribes swarm topic"

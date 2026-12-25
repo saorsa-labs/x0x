@@ -12,8 +12,6 @@ use crate::revocation::{
     RevocationSet, REVOCATIONS_FILE_MAGIC, REVOCATIONS_FILE_MAGIC_V2, REVOCATIONS_FILE_MAGIC_V3,
 };
 use serde::{Deserialize, Serialize};
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(test))]
@@ -84,22 +82,6 @@ mod w3h_fs {
         }
     }
 
-    pub async fn create_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
-        if inline() {
-            std::fs::create_dir_all(path)
-        } else {
-            tokio::fs::create_dir_all(path).await
-        }
-    }
-
-    pub async fn remove_dir(path: impl AsRef<Path>) -> io::Result<()> {
-        if inline() {
-            std::fs::remove_dir(path)
-        } else {
-            tokio::fs::remove_dir(path).await
-        }
-    }
-
     pub async fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
         if inline() {
             std::fs::rename(from, to)
@@ -108,63 +90,7 @@ mod w3h_fs {
         }
     }
 
-    pub async fn set_permissions(
-        path: impl AsRef<Path>,
-        perms: std::fs::Permissions,
-    ) -> io::Result<()> {
-        if inline() {
-            std::fs::set_permissions(path, perms)
-        } else {
-            tokio::fs::set_permissions(path, perms).await
-        }
-    }
-
     pub use tokio::fs::read_dir;
-
-    /// File handle that uses `std::fs` inline under the W3-H shim so durable
-    /// create/write/sync do not schedule on the blocking pool (#1245).
-    pub struct File {
-        inner: FileInner,
-    }
-
-    enum FileInner {
-        Std(std::fs::File),
-        Tokio(tokio::fs::File),
-    }
-
-    impl File {
-        pub async fn create(path: impl AsRef<Path>) -> io::Result<Self> {
-            if inline() {
-                Ok(Self {
-                    inner: FileInner::Std(std::fs::File::create(path)?),
-                })
-            } else {
-                Ok(Self {
-                    inner: FileInner::Tokio(tokio::fs::File::create(path).await?),
-                })
-            }
-        }
-
-        pub async fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
-            match &mut self.inner {
-                FileInner::Std(file) => {
-                    use std::io::Write;
-                    file.write_all(buf)
-                }
-                FileInner::Tokio(file) => {
-                    use tokio::io::AsyncWriteExt;
-                    file.write_all(buf).await
-                }
-            }
-        }
-
-        pub async fn sync_all(&self) -> io::Result<()> {
-            match &self.inner {
-                FileInner::Std(file) => file.sync_all(),
-                FileInner::Tokio(file) => file.sync_all().await,
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -310,50 +236,8 @@ async fn write_private_file(path: &Path, bytes: Vec<u8>) -> Result<()> {
     }
     #[cfg(test)]
     {
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)
-            .await
-            .map_err(IdentityError::from)?;
-
-        let file_name = path.file_name().ok_or_else(|| {
-            IdentityError::from(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "invalid path: missing file name",
-            ))
-        })?;
-        let unique = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = parent.join(format!(
-            ".{}.{}.{}.tmp",
-            file_name.to_string_lossy(),
-            std::process::id(),
-            unique
-        ));
-
-        fs::write(&tmp_path, bytes)
-            .await
-            .map_err(IdentityError::from)?;
-
-        #[cfg(unix)]
-        {
-            let mut perms = fs::metadata(&tmp_path)
-                .await
-                .map_err(IdentityError::from)?
-                .permissions();
-            perms.set_mode(0o600);
-            fs::set_permissions(&tmp_path, perms)
-                .await
-                .map_err(IdentityError::from)?;
-        }
-
-        if let Err(err) = fs::rename(&tmp_path, path).await {
-            let _ = fs::remove_file(&tmp_path).await;
-            return Err(IdentityError::from(err));
-        }
-
-        Ok(())
+        // Keep test builds inline on std::fs so W3-H paused-clock runs never stall on spawn_blocking.
+        x0x_identity::secret_file::write_secret_file(path, &bytes).map_err(IdentityError::from)
     }
 }
 
@@ -1136,8 +1020,7 @@ pub(crate) async fn rebuild_v3_preserving_durable(
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
     {
-        fs::create_dir_all(parent)
-            .await
+        x0x_identity::secret_file::ensure_secret_dir(parent)
             .map_err(DurableWriteError::BeforeRename)?;
     }
     let mut lock_path = path.as_os_str().to_owned();
@@ -1261,17 +1144,11 @@ async fn write_private_bytes_durable_guarded_after_rename(
     _revocation_guard: Option<RevocationWriteGuard>,
     on_renamed: impl FnOnce() + Send,
 ) -> std::result::Result<(), DurableWriteError> {
-    // Production uses tokio::fs::File + AsyncWriteExt; test builds use
-    // w3h_fs::File's inherent write_all (inline under the shim).
-    #[cfg(not(test))]
-    use tokio::io::AsyncWriteExt;
-
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)
-        .await
+    x0x_identity::secret_file::ensure_secret_dir(parent)
         .map_err(DurableWriteError::BeforeRename)?;
 
     let file_name = path.file_name().ok_or_else(|| {
@@ -1288,31 +1165,10 @@ async fn write_private_bytes_durable_guarded_after_rename(
         unique
     ));
 
-    let mut file = fs::File::create(&tmp_path)
-        .await
-        .map_err(DurableWriteError::BeforeRename)?;
-    if let Err(err) = file.write_all(&bytes).await {
-        let _ = fs::remove_file(&tmp_path).await;
+    // Durable point 1: stage at mode 0600 and fsync before the rename
+    // (`write_staged_secret_file` runs inline under W3-H and on spawn_blocking otherwise).
+    if let Err(err) = crate::secret_file::write_staged_secret_file(&tmp_path, &bytes).await {
         return Err(DurableWriteError::BeforeRename(err));
-    }
-    // Durable point 1: the journal bytes reach stable storage BEFORE the
-    // rename makes them visible.
-    if let Err(err) = file.sync_all().await {
-        let _ = fs::remove_file(&tmp_path).await;
-        return Err(DurableWriteError::BeforeRename(err));
-    }
-    drop(file);
-
-    #[cfg(unix)]
-    {
-        let mut perms = fs::metadata(&tmp_path)
-            .await
-            .map_err(DurableWriteError::BeforeRename)?
-            .permissions();
-        perms.set_mode(0o600);
-        fs::set_permissions(&tmp_path, perms)
-            .await
-            .map_err(DurableWriteError::BeforeRename)?;
     }
 
     #[cfg(test)]
@@ -1939,14 +1795,51 @@ pub(crate) async fn clear_user_disclosure_consent(path: &Path) -> Result<()> {
 /// # Errors
 /// [`IdentityError::Storage`] when the write or the sync fails.
 pub(crate) async fn void_user_disclosure_consent(path: &Path) -> Result<()> {
-    fs::write(path, b"").await.map_err(IdentityError::from)?;
-    // The record is 0600 already; this covers a file that some other
-    // process created with a wider mode.
-    #[cfg(unix)]
-    fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .await
-        .map_err(IdentityError::from)?;
-    sync_path(path, false).await.map_err(IdentityError::from)
+    match crate::secret_file::write_secret_file(path, b"").await {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            // A 0500 directory blocks temp creation/rename but still lets the
+            // owner truncate an existing regular file in place (never follow symlinks).
+            let path = path.to_path_buf();
+            crate::secret_file::run_blocking(move || {
+                match std::fs::symlink_metadata(&path) {
+                    Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!(
+                                "refusing to truncate non-regular consent file: {}",
+                                path.display()
+                            ),
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(err);
+                    }
+                    Err(meta_err) => return Err(meta_err),
+                }
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true).truncate(true).create(false);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.custom_flags(libc::O_NOFOLLOW);
+                }
+                let file = options.open(&path)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mut perms = file.metadata()?.permissions();
+                    perms.set_mode(0o600);
+                    file.set_permissions(perms)?;
+                }
+                file.sync_all()
+            })
+            .await
+            .map_err(IdentityError::from)
+        }
+        Err(err) => Err(IdentityError::from(err)),
+    }
 }
 
 /// Default path for the revocation set file.
@@ -2675,10 +2568,28 @@ pub async fn save_private_bytes_to(path: &std::path::Path, bytes: Vec<u8>) -> Re
     }
 }
 
+/// Durably store an imported agent key: the file, its name in `imported/`,
+/// and the name of `imported/` itself, which the first import creates.
+pub(crate) async fn save_imported_agent_key(path: &Path, bytes: Vec<u8>) -> Result<()> {
+    write_private_bytes_durable(path, bytes).await?;
+    if let Some(identity_dir) = path
+        .parent()
+        .and_then(Path::parent)
+        .filter(|dir| !dir.as_os_str().is_empty())
+    {
+        sync_path(identity_dir, true)
+            .await
+            .map_err(IdentityError::from)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::identity::{AgentKeypair, MachineKeypair};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     async fn quarantine_files(dir: &Path, stem: &str) -> Vec<std::path::PathBuf> {
         let mut found = Vec::new();
@@ -3464,7 +3375,7 @@ mod tests {
                     .unwrap()
                     >= first
             );
-            fs::remove_dir(&path).await.unwrap();
+            std::fs::remove_dir(&path).unwrap();
             save_private_bytes_to(&path, bytes).await.unwrap();
             let states = revocation_store_states().lock().await;
             assert!(states[&path].unreadable.is_none());
@@ -3603,48 +3514,13 @@ mod tests {
     #[cfg(unix)]
     async fn save_agent_keypair_to_path(kp: &AgentKeypair, path: &Path) -> Result<()> {
         let bytes = serialize_agent_keypair(kp)?;
-        let parent = path.parent().unwrap();
-        fs::create_dir_all(parent)
-            .await
-            .map_err(IdentityError::from)?;
-        fs::write(path, bytes).await.map_err(IdentityError::from)?;
-
-        // Apply restrictive permissions (mirrors production code)
-        let mut perms = fs::metadata(path)
-            .await
-            .map_err(IdentityError::from)?
-            .permissions();
-        perms.set_mode(0o600);
-        fs::set_permissions(path, perms)
-            .await
-            .map_err(IdentityError::from)?;
-
-        Ok(())
+        write_private_file(path, bytes).await
     }
 
     // Helper functions for testing (since the main functions use ~/.x0x)
     async fn save_machine_keypair_to_path(kp: &MachineKeypair, path: &Path) -> Result<()> {
         let bytes = serialize_machine_keypair(kp)?;
-        let parent = path.parent().unwrap();
-        fs::create_dir_all(parent)
-            .await
-            .map_err(IdentityError::from)?;
-        fs::write(path, bytes).await.map_err(IdentityError::from)?;
-
-        // Apply restrictive permissions (mirrors production code path)
-        #[cfg(unix)]
-        {
-            let mut perms = fs::metadata(path)
-                .await
-                .map_err(IdentityError::from)?
-                .permissions();
-            perms.set_mode(0o600);
-            fs::set_permissions(path, perms)
-                .await
-                .map_err(IdentityError::from)?;
-        }
-
-        Ok(())
+        write_private_file(path, bytes).await
     }
 
     async fn load_machine_keypair_from_path(path: &Path) -> Result<MachineKeypair> {
@@ -3957,23 +3833,6 @@ mod tests {
         );
     }
 
-    /// Restores `W3H_SHIM_ACTIVE` on drop so an early return / panic cannot
-    /// leak the env into another test in the same process.
-    struct W3hShimEnvGuard;
-    impl W3hShimEnvGuard {
-        fn arm() -> Self {
-            // SAFETY: test-only env mutation; Drop restores.
-            std::env::set_var("W3H_SHIM_ACTIVE", "1");
-            Self
-        }
-    }
-    impl Drop for W3hShimEnvGuard {
-        fn drop(&mut self) {
-            // SAFETY: paired with [`W3hShimEnvGuard::arm`].
-            std::env::remove_var("W3H_SHIM_ACTIVE");
-        }
-    }
-
     /// #1245: with the W3-H shim env set, durable create/write/sync must
     /// run inline on the current-thread runtime so an occupied blocking
     /// pool worker cannot stall the write (same-instant wakeup cause).
@@ -3981,13 +3840,13 @@ mod tests {
     /// paused auto-advance, so a virtual sleep cannot detect the stall.
     #[test]
     fn write_private_bytes_durable_is_inline_when_shim_env_set() {
+        let _shim_env = crate::w3h_inline::W3hShimEnvGuard::arm();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .max_blocking_threads(1)
             .build()
             .expect("current-thread runtime");
         rt.block_on(async {
-            let _shim_env = W3hShimEnvGuard::arm();
             let (lock_tx, lock_rx) = std::sync::mpsc::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel();
             let blocker = tokio::task::spawn_blocking(move || {
@@ -4191,6 +4050,60 @@ mod tests {
                 .await
                 .expect("consent void, including the file fsync");
             assert_eq!(std::fs::read(&path).expect("read voided record").len(), 0);
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn void_user_disclosure_consent_fallback_refuses_symlink_in_0500_dir() {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let dir = tempfile::tempdir().expect("tempdir");
+
+            let target = dir.path().join("target.bin");
+            std::fs::write(&target, b"keep-target").expect("seed target");
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod target");
+
+            let ro_dir = dir.path().join("ro");
+            std::fs::create_dir(&ro_dir).expect("mkdir ro");
+            let link = ro_dir.join(USER_CONSENT_FILE);
+            symlink(&target, &link).expect("symlink consent");
+            let regular = ro_dir.join("regular-consent.bin");
+            std::fs::write(&regular, b"consented-bytes").expect("seed regular");
+            std::fs::set_permissions(&regular, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod regular");
+
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o500))
+                .expect("chmod 0500");
+            let link_res = void_user_disclosure_consent(&link).await;
+            let regular_res = void_user_disclosure_consent(&regular).await;
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o700))
+                .expect("restore 0700");
+
+            assert!(link_res.is_err(), "symlink fallback must fail closed");
+            assert!(std::fs::symlink_metadata(&link)
+                .expect("lstat link")
+                .file_type()
+                .is_symlink());
+            assert_eq!(std::fs::read(&target).expect("target"), b"keep-target");
+            assert_eq!(
+                std::fs::symlink_metadata(&target)
+                    .expect("target meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o644
+            );
+
+            regular_res.expect("regular file in 0500 dir voids in place");
+            assert_eq!(std::fs::read(&regular).expect("read voided"), b"");
+            assert_eq!(
+                std::fs::symlink_metadata(&regular)
+                    .expect("regular meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
         }
 
         #[tokio::test]

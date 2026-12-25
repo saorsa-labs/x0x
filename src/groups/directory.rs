@@ -1125,7 +1125,8 @@ impl DelegationFloorRegister {
                     let aside = path.with_file_name(format!("{file_name}.corrupt.{now_ms}"));
                     // Preserve the corrupt bytes atomically before touching `path` so
                     // a crash or write failure never leaves `path` missing (fail-open).
-                    if let Err(backup_err) = crate::profile::write_atomically(&aside, &bytes).await
+                    if let Err(backup_err) =
+                        crate::secret_file::write_secret_file(&aside, &bytes).await
                     {
                         tracing::error!(
                             path = %path.display(),
@@ -1186,10 +1187,7 @@ impl DelegationFloorRegister {
         let bytes = self
             .to_json_bytes()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        crate::profile::write_atomically(path, &bytes).await
+        crate::secret_file::write_secret_file(path, &bytes).await
     }
 }
 

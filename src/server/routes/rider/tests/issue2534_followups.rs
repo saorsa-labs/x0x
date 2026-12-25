@@ -339,13 +339,18 @@ impl Local {
             .unwrap();
     }
 
-    async fn inbox(&self, rider: &LocalRider) -> Vec<serde_json::Value> {
+    async fn inbox_page(
+        &self,
+        rider: &LocalRider,
+        after_id: Option<u64>,
+        limit: Option<usize>,
+    ) -> serde_json::Value {
         let resp = rider_inbox(
             State(Arc::clone(&self.state)),
             axum::extract::Extension(rider.actor.clone()),
             Query(RiderInboxParams {
-                after_id: None,
-                limit: None,
+                after_id,
+                limit,
                 scope: None,
                 include_acked: None,
             }),
@@ -355,7 +360,11 @@ impl Local {
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    async fn inbox(&self, rider: &LocalRider) -> Vec<serde_json::Value> {
+        let body = self.inbox_page(rider, None, None).await;
         body["items"].as_array().cloned().unwrap()
     }
 
@@ -3106,4 +3115,396 @@ async fn real_daemon_inbox_wait_limit_one_handles_self_echo_in_normal_and_peek_m
     assert!(local.state.rider_inbox.get_cursor(&rider.sub_hex).unwrap() >= 2);
 
     let _ = shutdown_tx.send(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rider_inbox_pages_2500_group_rows_ascending_without_skip() {
+    let local = Local::new().await;
+    let group_id = "catchup-group-2500".to_string();
+    let rider = local.rider_with_groups(vec![group_id.clone()]).await;
+    let store = Arc::clone(local.state.agent.history().unwrap().store());
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+
+    let mut expected_ids = Vec::with_capacity(2_500);
+    for i in 0..2_500_u64 {
+        let body = format!("group-msg-{i:04}");
+        let rec = x0x::history::HistoryRecord {
+            msg_id: x0x::history::HistoryRecord::compute_epoch_msg_id(
+                &group_id,
+                i,
+                body.as_bytes(),
+            ),
+            scope: Scope::Group(group_id.clone()),
+            author_agent: None,
+            author_machine: None,
+            author_pubkey: None,
+            sent_at_ms: now_ms,
+            seen_at_ms: now_ms,
+            direction: x0x::history::Direction::Inbound,
+            content_type: "text/plain".to_string(),
+            payload: body.into_bytes(),
+            signed_artifact: None,
+            signature: None,
+            sig_context: None,
+            provenance: x0x::history::Provenance::LocalAppDecrypt,
+            replace_key: None,
+            thread_root: None,
+            thread_parent: None,
+            ingress_sender_agent: None,
+            logical_request_id: None,
+        };
+        store.insert(&rec).unwrap();
+        let inserted = store.get_by_msg_id(rec.msg_id).unwrap().unwrap();
+        expected_ids.push(row_id_u64(inserted.id));
+    }
+
+    let mut received_ids = Vec::with_capacity(2_500);
+    let mut received_bodies = Vec::with_capacity(2_500);
+    let mut page_count = 0usize;
+    loop {
+        page_count += 1;
+        assert!(page_count <= 30, "pagination did not terminate");
+        let page = local.inbox_page(&rider, None, Some(100)).await;
+        assert_eq!(page["resync_required"], false, "{page}");
+        let items = page["items"].as_array().unwrap();
+        for item in items {
+            received_ids.push(item["id"].as_u64().unwrap());
+            let raw = BASE64.decode(item["body_b64"].as_str().unwrap()).unwrap();
+            received_bodies.push(String::from_utf8(raw).unwrap());
+        }
+        let ack_target = items
+            .iter()
+            .filter_map(|it| it["id"].as_u64())
+            .max()
+            .unwrap_or_else(|| page["next_after_id"].as_u64().unwrap());
+        if ack_target > 0 {
+            local.ack_up_to(&rider, ack_target).await;
+        }
+        if !page["has_more"].as_bool().unwrap() {
+            break;
+        }
+    }
+
+    assert_eq!(received_ids, expected_ids);
+    let expected_bodies: Vec<String> = (0..2_500_u64)
+        .map(|i| format!("group-msg-{i:04}"))
+        .collect();
+    assert_eq!(received_bodies, expected_bodies);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rider_inbox_dm_only_pages_past_2000_unrelated_dms_without_skip() {
+    let local = Local::new().await;
+    let rider = local.rider().await;
+    let own = local.same_owner_daemon().await;
+    let store = Arc::clone(local.state.agent.history().unwrap().store());
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+    let own_machine_hex = hex::encode(own.machine.as_bytes());
+    let sender_sub = AgentKeypair::generate().unwrap();
+    let provenance = rider_provenance_for(
+        &local.owner,
+        &sender_sub,
+        &own.hex(),
+        &format!("dm:{}", rider.sub_hex),
+        &[],
+    );
+
+    let insert_matching_dm = |tag: &str| {
+        let env = RiderDmEnvelope {
+            version: RIDER_DM_ENVELOPE_VERSION,
+            content_type: RIDER_DM_CONTENT_TYPE.to_string(),
+            target_sub_agent_id: rider.sub_hex.clone(),
+            body: tag.to_string(),
+            rider_provenance: provenance.clone(),
+            sent_at_ms: None,
+        };
+        let payload = serde_json::to_vec(&env).unwrap();
+        let rec = x0x::history::HistoryRecord {
+            msg_id: x0x::history::HistoryRecord::compute_msg_id(None, &payload),
+            scope: Scope::Dm(own.hex()),
+            author_agent: Some(own.hex()),
+            author_machine: Some(own_machine_hex.clone()),
+            author_pubkey: None,
+            sent_at_ms: now_ms,
+            seen_at_ms: now_ms,
+            direction: x0x::history::Direction::Inbound,
+            content_type: "application/octet-stream".to_string(),
+            payload,
+            signed_artifact: None,
+            signature: None,
+            sig_context: None,
+            provenance: x0x::history::Provenance::VerifiedEnvelope,
+            replace_key: None,
+            thread_root: None,
+            thread_parent: None,
+            ingress_sender_agent: None,
+            logical_request_id: None,
+        };
+        store.insert(&rec).unwrap();
+    };
+
+    let mut expected_bodies = Vec::new();
+    for i in 0..5 {
+        let tag = format!("dm-early-{i:02}");
+        insert_matching_dm(&tag);
+        expected_bodies.push(tag);
+    }
+
+    let other_peer = "ab".repeat(32);
+    for i in 0..2_050 {
+        let payload = format!("unrelated-dm-{i:04}").into_bytes();
+        let rec = x0x::history::HistoryRecord {
+            msg_id: x0x::history::HistoryRecord::compute_msg_id(None, &payload),
+            scope: Scope::Dm(other_peer.clone()),
+            author_agent: Some(other_peer.clone()),
+            author_machine: None,
+            author_pubkey: None,
+            sent_at_ms: now_ms,
+            seen_at_ms: now_ms,
+            direction: x0x::history::Direction::Inbound,
+            content_type: "text/plain".to_string(),
+            payload,
+            signed_artifact: None,
+            signature: None,
+            sig_context: None,
+            provenance: x0x::history::Provenance::VerifiedEnvelope,
+            replace_key: None,
+            thread_root: None,
+            thread_parent: None,
+            ingress_sender_agent: None,
+            logical_request_id: None,
+        };
+        store.insert(&rec).unwrap();
+    }
+
+    for i in 0..10 {
+        let tag = format!("dm-late-{i:02}");
+        insert_matching_dm(&tag);
+        expected_bodies.push(tag);
+    }
+
+    let mut received_bodies = Vec::new();
+    let mut received_ids = Vec::new();
+    let mut saw_empty_budget_page = false;
+    let mut page_count = 0usize;
+    loop {
+        page_count += 1;
+        assert!(page_count <= 20, "DM pagination did not terminate");
+        let page = local.inbox_page(&rider, None, Some(10)).await;
+        let cursor = page["cursor"].as_u64().unwrap();
+        let has_more = page["has_more"].as_bool().unwrap();
+        let next_after_id = page["next_after_id"].as_u64().unwrap();
+        let items = page["items"].as_array().unwrap();
+        if items.is_empty() && has_more {
+            assert!(
+                next_after_id > cursor,
+                "empty budget page must advance next_after_id ({next_after_id} > {cursor})"
+            );
+            saw_empty_budget_page = true;
+            local.ack_up_to(&rider, next_after_id).await;
+        } else {
+            let mut max_id = 0u64;
+            for item in items {
+                let id = item["id"].as_u64().unwrap();
+                max_id = max_id.max(id);
+                received_ids.push(id);
+                let raw = BASE64.decode(item["body_b64"].as_str().unwrap()).unwrap();
+                received_bodies.push(String::from_utf8(raw).unwrap());
+            }
+            if max_id > 0 {
+                local.ack_up_to(&rider, max_id).await;
+            }
+        }
+        if !has_more {
+            break;
+        }
+    }
+
+    assert!(saw_empty_budget_page);
+    assert_eq!(received_bodies, expected_bodies);
+    assert!(received_ids.windows(2).all(|w| w[0] < w[1]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rider_inbox_dm_only_sets_resync_required_when_oldest_evicted() {
+    let local = Local::new().await;
+    let rider = local.rider().await;
+    let own = local.same_owner_daemon().await;
+    let store = Arc::clone(local.state.agent.history().unwrap().store());
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+    let own_machine_hex = hex::encode(own.machine.as_bytes());
+    let sender_sub = AgentKeypair::generate().unwrap();
+    let provenance = rider_provenance_for(
+        &local.owner,
+        &sender_sub,
+        &own.hex(),
+        &format!("dm:{}", rider.sub_hex),
+        &[],
+    );
+
+    let insert_dm = |peer_scope: &str, body: &str| -> u64 {
+        let env = RiderDmEnvelope {
+            version: RIDER_DM_ENVELOPE_VERSION,
+            content_type: RIDER_DM_CONTENT_TYPE.to_string(),
+            target_sub_agent_id: rider.sub_hex.clone(),
+            body: body.to_string(),
+            rider_provenance: provenance.clone(),
+            sent_at_ms: None,
+        };
+        let payload = serde_json::to_vec(&env).unwrap();
+        let rec = x0x::history::HistoryRecord {
+            msg_id: x0x::history::HistoryRecord::compute_msg_id(None, &payload),
+            scope: Scope::Dm(peer_scope.to_string()),
+            author_agent: Some(own.hex()),
+            author_machine: Some(own_machine_hex.clone()),
+            author_pubkey: None,
+            sent_at_ms: now_ms,
+            seen_at_ms: now_ms,
+            direction: x0x::history::Direction::Inbound,
+            content_type: "application/octet-stream".to_string(),
+            payload,
+            signed_artifact: None,
+            signature: None,
+            sig_context: None,
+            provenance: x0x::history::Provenance::VerifiedEnvelope,
+            replace_key: None,
+            thread_root: None,
+            thread_parent: None,
+            ingress_sender_agent: None,
+            logical_request_id: None,
+        };
+        store.insert(&rec).unwrap();
+        row_id_u64(store.get_by_msg_id(rec.msg_id).unwrap().unwrap().id)
+    };
+
+    let peer_evict = "11".repeat(32);
+    let peer_keep = own.hex();
+    let id1 = insert_dm(&peer_evict, "evict-1");
+    let _id2 = insert_dm(&peer_evict, "evict-2");
+    let id3 = insert_dm(&peer_keep, "keep-3");
+
+    let before = local.inbox_page(&rider, None, Some(100)).await;
+    assert_eq!(before["resync_required"], false, "{before}");
+    local.ack_up_to(&rider, id1).await;
+
+    // Purge peer_evict so oldest retained DM becomes id3 > cursor + 1.
+    assert_eq!(store.purge(&Scope::Dm(peer_evict)).unwrap(), 2);
+    let after = local.inbox_page(&rider, None, Some(100)).await;
+    assert_eq!(
+        after["resync_required"], true,
+        "oldest={id3}, cursor={id1}: {after}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rider_inbox_delivers_new_row_after_max_row_deleted_by_replace_or_remove() {
+    let local = Local::new().await;
+    let group_id = "g-rowid-guard".to_string();
+    let rider = local.rider_with_groups(vec![group_id.clone()]).await;
+    let store = Arc::clone(local.state.agent.history().unwrap().store());
+    let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+
+    let mut r1 = x0x::history::HistoryRecord {
+        msg_id: x0x::history::HistoryRecord::compute_epoch_msg_id(&group_id, 1, b"slot-v1"),
+        scope: Scope::Group(group_id.clone()),
+        author_agent: None,
+        author_machine: None,
+        author_pubkey: None,
+        sent_at_ms: now_ms,
+        seen_at_ms: now_ms,
+        direction: x0x::history::Direction::Inbound,
+        content_type: "text/plain".to_string(),
+        payload: b"slot-v1".to_vec(),
+        signed_artifact: None,
+        signature: None,
+        sig_context: None,
+        provenance: x0x::history::Provenance::LocalAppDecrypt,
+        replace_key: Some("slot:rider-max".to_string()),
+        thread_root: None,
+        thread_parent: None,
+        ingress_sender_agent: None,
+        logical_request_id: None,
+    };
+    store.insert(&r1).unwrap();
+    let page1 = local.inbox_page(&rider, None, Some(100)).await;
+    assert_eq!(bodies(page1["items"].as_array().unwrap()), vec!["slot-v1"]);
+    let id1 = page1["items"][0]["id"].as_u64().unwrap();
+    local.ack_up_to(&rider, id1).await;
+
+    // Replace max row: new row must get id > id1 and be delivered.
+    r1.msg_id = x0x::history::HistoryRecord::compute_epoch_msg_id(&group_id, 2, b"slot-v2");
+    r1.sent_at_ms = now_ms + 1_000;
+    r1.seen_at_ms = now_ms + 1_000;
+    r1.payload = b"slot-v2".to_vec();
+    store.insert(&r1).unwrap();
+    let page2 = local.inbox_page(&rider, None, Some(100)).await;
+    assert_eq!(bodies(page2["items"].as_array().unwrap()), vec!["slot-v2"]);
+    let id2 = page2["items"][0]["id"].as_u64().unwrap();
+    assert!(id2 > id1);
+    local.ack_up_to(&rider, id2).await;
+
+    // Insert queued outbound DM at max id, remove it, then insert a new group row.
+    let req_id = [0x42_u8; 16];
+    let dm_payload = b"queued-dm-to-remove".to_vec();
+    let dm_rec = x0x::history::HistoryRecord {
+        msg_id: x0x::history::HistoryRecord::compute_local_send_msg_id(&req_id, &dm_payload),
+        scope: Scope::Dm("22".repeat(32)),
+        author_agent: Some(local.hex()),
+        author_machine: None,
+        author_pubkey: None,
+        sent_at_ms: now_ms + 2_000,
+        seen_at_ms: now_ms + 2_000,
+        direction: x0x::history::Direction::Outbound,
+        content_type: "text/plain".to_string(),
+        payload: dm_payload,
+        signed_artifact: None,
+        signature: None,
+        sig_context: None,
+        provenance: x0x::history::Provenance::LocalSend,
+        replace_key: None,
+        thread_root: None,
+        thread_parent: None,
+        ingress_sender_agent: None,
+        logical_request_id: None,
+    };
+    store
+        .insert_outbound_dm(&dm_rec, req_id, x0x::history::OutboundDmWrite::Queue)
+        .unwrap();
+    let dm_id = row_id_u64(store.get_by_msg_id(dm_rec.msg_id).unwrap().unwrap().id);
+    assert!(dm_id > id2);
+    assert_eq!(store.remove_outbound_dm(dm_rec.msg_id).unwrap(), 1);
+
+    let r3 = x0x::history::HistoryRecord {
+        msg_id: x0x::history::HistoryRecord::compute_epoch_msg_id(
+            &group_id,
+            3,
+            b"after-removed-dm",
+        ),
+        scope: Scope::Group(group_id),
+        author_agent: None,
+        author_machine: None,
+        author_pubkey: None,
+        sent_at_ms: now_ms + 3_000,
+        seen_at_ms: now_ms + 3_000,
+        direction: x0x::history::Direction::Inbound,
+        content_type: "text/plain".to_string(),
+        payload: b"after-removed-dm".to_vec(),
+        signed_artifact: None,
+        signature: None,
+        sig_context: None,
+        provenance: x0x::history::Provenance::LocalAppDecrypt,
+        replace_key: None,
+        thread_root: None,
+        thread_parent: None,
+        ingress_sender_agent: None,
+        logical_request_id: None,
+    };
+    store.insert(&r3).unwrap();
+    let page3 = local.inbox_page(&rider, None, Some(100)).await;
+    assert_eq!(
+        bodies(page3["items"].as_array().unwrap()),
+        vec!["after-removed-dm"]
+    );
+    let id3 = page3["items"][0]["id"].as_u64().unwrap();
+    assert!(id3 > dm_id);
 }

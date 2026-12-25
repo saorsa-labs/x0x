@@ -1584,7 +1584,7 @@ impl OwnerSyncStore {
     /// file exists but cannot be read or parsed.
     pub async fn load(data_dir: &Path) -> Result<Self, SyncError> {
         let dir = data_dir.join(SYNC_DIR);
-        tokio::fs::create_dir_all(&dir).await.map_err(|e| {
+        crate::secret_file::ensure_secret_dir(&dir).map_err(|e| {
             SyncError::Io(format!("failed to create sync dir {}: {e}", dir.display()))
         })?;
         // #1545: a write can stop after its rename and before its
@@ -1786,25 +1786,13 @@ impl OwnerSyncStore {
     }
 
     /// Write `bytes` to a unique temp file next to `path` and fsync it.
-    /// Returns the temp path; on error the temp file is removed.
+    /// Returns the temp path; on error `write_staged_secret_file` cleans up any file it created.
     async fn stage_file(path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
-        use tokio::io::AsyncWriteExt as _;
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = path.with_extension(format!("tmp-{}-{unique}", std::process::id()));
-        let staged = async {
-            let mut file = tokio::fs::File::create(&tmp).await?;
-            file.write_all(bytes).await?;
-            file.sync_all().await
-        }
-        .await;
-        match staged {
-            Ok(()) => Ok(tmp),
-            Err(e) => {
-                let _ = tokio::fs::remove_file(&tmp).await;
-                Err(e)
-            }
-        }
+        crate::secret_file::write_staged_secret_file(&tmp, bytes).await?;
+        Ok(tmp)
     }
 
     /// fsync the renamed file `path` and its parent directory, so the new

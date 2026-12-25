@@ -205,7 +205,7 @@ All IDs are 32-byte SHA-256 hashes of ML-DSA-65 public keys:
 
 - **Machine** (automatic) — hardware-pinned, QUIC auth. `~/.x0x/machine.key`
 - **Agent** (portable) — moves between machines. `~/.x0x/agent.key`
-- **Human / OWNER** (opt-in) — `~/.x0x/user.key`. An install with an active user key is **owned** by that `UserId`; the owner key signs `AgentCertificate`s binding agents to the human. One owner per install — replacing it requires `x0x user-id create --rotate-owner`.
+- **Human / OWNER** (opt-in) — `~/.x0x/user.key`. An install with an active user key is **owned** by that `UserId`; the owner key signs `AgentCertificate`s binding agents to the human. One owner per install — replacing it requires `x0x user-id create --rotate-owner` (`--force` if foreign/unreadable).
 
 ```bash
 x0x user-id create --phrase        # human runs in their own terminal: new phrase-backed owner key (local, no daemon)

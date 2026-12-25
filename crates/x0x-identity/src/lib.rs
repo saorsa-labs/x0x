@@ -10,6 +10,7 @@ pub mod mls_member;
 pub mod profile;
 pub mod recovery;
 pub mod rider;
+pub mod secret_file;
 pub mod storage;
 
 pub use error::{KeyError, Result};

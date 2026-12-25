@@ -759,7 +759,7 @@ mod tests {
         );
 
         // Review r2 H6: the binding form of /identity/revoke is an
-        // owner-key signing oracle — a read-only browser SESSION token
+        // owner-key signing oracle — a browser SESSION token
         // (Owner { durable: false }) must get 403, and an unbounded
         // epoch must be refused even for the durable owner.
         {

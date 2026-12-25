@@ -347,8 +347,10 @@ impl KvSecureContext for PublicGroupKvContext {
             if signed_revision == state.state_revision {
                 return;
             }
+            let offer_one_rev = signed_revision.saturating_add(1) == state.state_revision;
+            let pull_multi_rev = signed_revision > state.state_revision.saturating_add(1);
             if !state.valid
-                || signed_revision.saturating_add(1) != state.state_revision
+                || (!offer_one_rev && !pull_multi_rev)
                 || !state.writers.contains_key(author)
             {
                 return;
@@ -1438,6 +1440,51 @@ mod tests {
             super::SKEW_NOTICE_LIMIT,
             "a full notice cache refuses a new author and keeps the first live notice"
         );
+    }
+
+    #[test]
+    fn skew_notice_admits_multi_revision_local_lag_for_catchup_pull() {
+        let owner = AgentId([9; 32]);
+        let writer = AgentId([0x21; 32]);
+        let stranger = AgentId([0xee; 32]);
+        let mut group = GroupInfo::new(
+            "skew-pull".to_string(),
+            String::new(),
+            owner,
+            "skew-pull".to_string(),
+        );
+        group.migrate_from_v1();
+        group.policy.confidentiality = GroupConfidentiality::SignedPublic;
+        group.add_member(
+            hex::encode(writer.as_bytes()),
+            GroupRole::Member,
+            Some(hex::encode(owner.as_bytes())),
+            None,
+        );
+        group.state_revision = 5;
+        let ctx = PublicGroupKvContext::from_group(&group).expect("public context");
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_hook = std::sync::Arc::clone(&seen);
+        ctx.set_revision_skew_hook(std::sync::Arc::new(move |skew| {
+            seen_hook.lock().unwrap().push((
+                skew.signed_revision,
+                skew.local_revision,
+                skew.author,
+            ));
+        }));
+
+        // Ignored: same rev, 1-rev local lag (handled by normal delivery), >1-rev peer lag, stranger.
+        ctx.note_public_revision_skew(5, &writer);
+        ctx.note_public_revision_skew(6, &writer);
+        ctx.note_public_revision_skew(3, &writer);
+        ctx.note_public_revision_skew(8, &stranger);
+        assert!(seen.lock().unwrap().is_empty());
+
+        // Admitted: #1105 1-rev peer lag (4 vs 5) and #2415 >=2-rev local lag (8 vs 5).
+        ctx.note_public_revision_skew(4, &writer);
+        ctx.note_public_revision_skew(8, &writer);
+        assert_eq!(*seen.lock().unwrap(), vec![(4, 5, writer), (8, 5, writer)]);
     }
 
     #[test]

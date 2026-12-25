@@ -659,9 +659,13 @@ impl ExecService {
             // This loop is a pure timer — it never self-terminates, so the
             // token is the ONLY thing that stops it. Without this arm it leaked
             // for the lifetime of the process.
-            tokio::select! {
-                _ = tokio::time::sleep(SESSION_IDLE_SCAN_INTERVAL) => {}
-                _ = self.cancellation_token.cancelled() => break,
+            let stopping = tokio::select! {
+                _ = tokio::time::sleep(SESSION_IDLE_SCAN_INTERVAL) => false,
+                _ = self.cancellation_token.cancelled() => true,
+            };
+            self.audit.flush_suppressed_denials().await;
+            if stopping {
+                break;
             }
             let sessions: Vec<(ExecRequestId, ActiveServerSession)> = {
                 let active = self.active_servers.lock().await;
@@ -1232,6 +1236,11 @@ impl ExecService {
         self.audit
             .denial(request_id, to, machine_id, argv, reason)
             .await;
+        // An unverified `to` is only claimed, so a reply would let a forged
+        // request make this daemon message the impersonated agent.
+        if reason == DenialReason::UnverifiedSender {
+            return;
+        }
         let frame = ExecFrame::Exit {
             request_id,
             code: None,
@@ -2912,6 +2921,82 @@ mod tests {
             .await;
 
         assert_single_denial(&service, DenialReason::UnverifiedSender).await;
+    }
+
+    /// The request claims this daemon's own agent id, so a reply would take
+    /// the offline loopback path and be counted.
+    async fn replies_sent_for(verified: bool) -> u64 {
+        let service = test_service().await;
+        let inbound = || DmTypedPayload {
+            sender: service.agent.agent_id(),
+            ..inbound_payload(verified, Some(TrustDecision::AcceptWithFlag))
+        };
+        let argv = vec!["echo".to_string()];
+        service
+            .spawn_request_handler(
+                inbound(),
+                ExecRequestId([57; 16]),
+                argv.clone(),
+                None,
+                1_000,
+                None,
+            )
+            .await;
+        Arc::clone(&service)
+            .handle_request(inbound(), ExecRequestId([58; 16]), argv, None, 1_000, None)
+            .await;
+        assert_eq!(
+            service.diagnostics_snapshot().await.totals.requests_denied,
+            2
+        );
+        service
+            .agent
+            .direct_messaging()
+            .diagnostics_snapshot()
+            .stats
+            .outgoing_send_total
+    }
+
+    #[tokio::test]
+    async fn unverified_denial_is_counted_but_not_answered() {
+        assert_eq!(replies_sent_for(false).await, 0);
+        assert_eq!(
+            replies_sent_for(true).await,
+            2,
+            "a verified but untrusted sender still gets its denial"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_flushes_the_suppressed_denial_count() {
+        let (service, dir) =
+            enabled_test_service(test_acl(AgentId([1; 32]), MachineId([2; 32]))).await;
+        for _ in 0..50 {
+            service
+                .deny(
+                    AgentId([3; 32]),
+                    MachineId([4; 32]),
+                    ExecRequestId([59; 16]),
+                    &["x".to_string()],
+                    DenialReason::UnverifiedSender,
+                )
+                .await;
+        }
+        service.cancellation_token.cancel();
+        Arc::clone(&service).run_session_idle_loop().await;
+
+        let log = std::fs::read_to_string(dir.path().join("audit.jsonl")).expect("audit log");
+        let last: serde_json::Value =
+            serde_json::from_str(log.lines().last().expect("a line")).expect("json");
+        assert_eq!(last["event"], "denials_suppressed");
+        assert_eq!(last["reason"], "unverified_sender");
+        let totals = service.diagnostics_snapshot().await.totals;
+        assert_eq!(totals.requests_denied, 50);
+        assert_eq!(last["count"], totals.audit_denials_suppressed);
+        assert_eq!(
+            log.lines().count() as u64 - 1 + totals.audit_denials_suppressed,
+            50
+        );
     }
 
     #[tokio::test]

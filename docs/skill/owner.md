@@ -55,7 +55,7 @@ Then, on the seating device:
 - read the joining device's agent id there with `x0x agent` (it must be a different agent);
 - use the **durable** `api-token` from the canonical device's data dir ([Operations](operations.md)), not a session token.
 
-`x0x home seat` mints an invite and nothing more: it does not copy keys, enroll machines, issue certificates, or deliver the invite. Owner keys are never auto-generated or auto-rotated — replacing one is the explicit `x0x user-id create --rotate-owner` ([SKILL.md](../../SKILL.md) §2).
+`x0x home seat` mints an invite and nothing more: it does not copy keys, enroll machines, issue certificates, or deliver the invite. Owner keys are never auto-generated or auto-rotated — replacing one is the explicit `x0x user-id create --rotate-owner` (`--force` if foreign/unreadable; [SKILL.md](../../SKILL.md) §2).
 
 ```bash
 # On the CANONICAL device, as the human, with the DURABLE token (not a session token):

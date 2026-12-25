@@ -615,6 +615,7 @@ fn doctor_fallback_without_x0xd() {
             "connectivity": {"detail": unreachable, "status": "fail"},
             "key_health": skipped,
             "ok": false,
+            "secret_files": {"detail": "not created yet, the daemon has not run once", "status": "ok"},
             "store_integrity": skipped,
             "upgrade": skipped,
         })
@@ -630,7 +631,7 @@ fn doctor_fallback_without_x0xd() {
     let prefix = format!(
         "Running diagnostics...\n\nConnectivity: FAIL — {unreachable}\nKey health: FAIL — skipped: daemon unreachable\nStore integrity: FAIL — skipped: daemon unreachable\nUpgrade: FAIL — skipped: daemon unreachable\n"
     );
-    let suffix = "\n\nDiagnostics complete with failures.\n";
+    let suffix = "\nSecret files: OK — not created yet, the daemon has not run once\n\nDiagnostics complete with failures.\n";
     let supervisor_line = stdout
         .strip_prefix(&prefix)
         .and_then(|rest| rest.strip_suffix(suffix))
@@ -662,6 +663,7 @@ fn doctor_fallback_without_x0xd() {
             "connectivity": {"detail": default_unreachable, "status": "fail"},
             "key_health": skipped,
             "ok": false,
+            "secret_files": {"detail": "not created yet, the daemon has not run once", "status": "ok"},
             "store_integrity": skipped,
             "upgrade": skipped,
         })

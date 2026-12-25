@@ -18,11 +18,42 @@ pub(crate) fn shim_active() -> bool {
     }
 }
 
+/// Serializes tests that toggle `W3H_SHIM_ACTIVE` and restores the previous
+/// value on drop.
+#[cfg(test)]
+pub(crate) struct W3hShimEnvGuard {
+    prev: Option<std::ffi::OsString>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl W3hShimEnvGuard {
+    pub(crate) fn arm() -> Self {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let lock = LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = std::env::var_os("W3H_SHIM_ACTIVE");
+        std::env::set_var("W3H_SHIM_ACTIVE", "1");
+        Self { prev, _lock: lock }
+    }
+}
+
+#[cfg(test)]
+impl Drop for W3hShimEnvGuard {
+    fn drop(&mut self) {
+        match self.prev.take() {
+            Some(val) => std::env::set_var("W3H_SHIM_ACTIVE", val),
+            None => std::env::remove_var("W3H_SHIM_ACTIVE"),
+        }
+    }
+}
+
 #[cfg(not(test))]
 pub(crate) mod fs {
     pub use tokio::fs::{
-        create_dir_all, metadata, read, read_dir, read_to_string, remove_file, rename,
-        set_permissions, try_exists, write, File, OpenOptions,
+        create_dir_all, metadata, read, read_dir, read_to_string, remove_file, rename, try_exists,
+        write, File,
     };
 }
 
@@ -199,94 +230,11 @@ pub(crate) mod fs {
             })
         }
 
-        pub async fn create(path: impl AsRef<Path>) -> io::Result<Self> {
-            if shim_active() {
-                return Ok(Self {
-                    inner: FileInner::Std(std::fs::File::create(path)?),
-                });
-            }
-            Ok(Self {
-                inner: FileInner::Tokio(tokio::fs::File::create(path).await?),
-            })
-        }
-
-        pub async fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
-            match &mut self.inner {
-                FileInner::Std(file) => {
-                    use std::io::Write;
-                    file.write_all(buf)
-                }
-                FileInner::Tokio(file) => {
-                    use tokio::io::AsyncWriteExt;
-                    file.write_all(buf).await
-                }
-            }
-        }
-
         pub async fn sync_all(&self) -> io::Result<()> {
             match &self.inner {
                 FileInner::Std(file) => file.sync_all(),
                 FileInner::Tokio(file) => file.sync_all().await,
             }
-        }
-    }
-
-    #[derive(Clone, Debug)]
-    pub struct OpenOptions {
-        write: bool,
-        create_new: bool,
-        #[cfg(unix)]
-        mode: Option<u32>,
-    }
-
-    impl OpenOptions {
-        pub fn new() -> Self {
-            Self {
-                write: false,
-                create_new: false,
-                #[cfg(unix)]
-                mode: None,
-            }
-        }
-
-        pub fn write(&mut self, write: bool) -> &mut Self {
-            self.write = write;
-            self
-        }
-
-        pub fn create_new(&mut self, create_new: bool) -> &mut Self {
-            self.create_new = create_new;
-            self
-        }
-
-        #[cfg(unix)]
-        pub fn mode(&mut self, mode: u32) -> &mut Self {
-            self.mode = Some(mode);
-            self
-        }
-
-        pub async fn open(&self, path: impl AsRef<Path>) -> io::Result<File> {
-            if shim_active() {
-                let mut options = std::fs::OpenOptions::new();
-                options.write(self.write).create_new(self.create_new);
-                #[cfg(unix)]
-                if let Some(mode) = self.mode {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(mode);
-                }
-                return Ok(File {
-                    inner: FileInner::Std(options.open(path)?),
-                });
-            }
-            let mut options = tokio::fs::OpenOptions::new();
-            options.write(self.write).create_new(self.create_new);
-            #[cfg(unix)]
-            if let Some(mode) = self.mode {
-                options.mode(mode);
-            }
-            Ok(File {
-                inner: FileInner::Tokio(options.open(path).await?),
-            })
         }
     }
 }

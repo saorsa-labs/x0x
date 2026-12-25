@@ -27,6 +27,8 @@ A device may run with an owner-signed `agent.cert` and without `user.key`. That 
 
 Private keys, `api-token`, `dm_requests.db`, `direct_send_outbox.db`, `sticky-capabilities.json`, `data-watches.json`, `capability-adverts.bin`, and local journals are written atomically (temp file, `fsync`, rename) with Unix `0600` owner-only permissions. `x0xd` does not encrypt local files at rest in the application layer; local confidentiality depends on operating-system user isolation and disk encryption.
 
+Local message storage is unencrypted on disk. By default, `history.db` keeps messages within the `[history]` size limit (`max_bytes`, 1 GiB by default, evicted oldest first) and an optional age limit (`max_age_days`, off by default); pending DM requests expire after 7 days (`dm_requests.db`); the sender outbox retries for up to 24 hours (`direct_send_outbox.db`); and received files in `transfers/` stay on disk until you delete them. On macOS and Linux, `x0xd` sets the data directory and `transfers/` to `0700` and local message, history, transfer, wake-state, and exec audit files to `0600`, tightening existing files when the daemon starts; on Windows, it relies on per-user profile permissions. Enable full-disk encryption (FileVault, BitLocker, or LUKS) to protect data at rest. Deleting messages or files removes them from active storage, but does not securely erase them on SSDs, copy-on-write filesystems (such as APFS or Btrfs), filesystem snapshots, or backups.
+
 ## 3. What Is Authenticated vs. What Is Not
 
 Possession of a network connection, a topic subscription, or a display name never grants authority. Different layers prove different facts:
