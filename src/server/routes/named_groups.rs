@@ -63562,6 +63562,7 @@ pub(in crate::server) mod tests {
                 auth::SESSION_TOKEN_TTL,
                 std::time::Duration::from_secs(auth::DEFAULT_GUI_IDLE_TIMEOUT_MINUTES * 60),
             ),
+            pairings: crate::server::pairing::PairingStore::default(),
             rider_tokens: tokio::sync::Mutex::new(
                 crate::server::rider_auth::RiderTokenStore::load(
                     data_dir.join(crate::server::rider_auth::RIDER_TOKENS_FILE),

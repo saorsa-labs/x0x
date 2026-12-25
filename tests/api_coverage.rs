@@ -61,6 +61,9 @@ const COVERED: &[CoveredEndpoint] = &[
         daemon_api_auth_session_refresh
     ),
     covered!(Post, "/auth/session/revoke", daemon_api_auth_session_revoke),
+    covered!(Post, "/auth/pair", gui_pairing_start_claim_approve),
+    covered!(Post, "/auth/pair/claim", gui_pairing_start_claim_approve),
+    covered!(Post, "/auth/pair/approve", gui_pairing_start_claim_approve),
     // ── ADR-0043 agent key-move ceremony + placement ledger ────────────
     covered!(Post, "/agent/move", move_routes_wired),
     covered!(Post, "/agent/move/export", move_routes_wired),
@@ -1024,6 +1027,10 @@ const COVERAGE_MARKER_SOURCES: &[(&str, &str)] = &[
         include_str!("connectivity_test.rs"),
     ),
     ("tests/gui_smoke.rs", include_str!("gui_smoke.rs")),
+    (
+        "src/server/pairing.rs",
+        include_str!("../src/server/pairing.rs"),
+    ),
     ("tests/ws_integration.rs", include_str!("ws_integration.rs")),
     ("tests/e2e_full_audit.sh", include_str!("e2e_full_audit.sh")),
     (

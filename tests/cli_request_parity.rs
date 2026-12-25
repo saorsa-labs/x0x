@@ -850,6 +850,7 @@ fn every_request_field_is_exposed_by_the_cli() {
 const SERVER_SOURCES: &[&str] = &[
     "src/server/mod.rs",
     "src/server/auth.rs",
+    "src/server/pairing.rs",
     "src/server/delegations.rs",
     "src/server/harness_supervisor.rs",
     "src/server/data_read.rs",
@@ -1227,6 +1228,8 @@ const PINNED_MANUAL_BODY_ENDPOINTS: &[(&str, &str, &[&str])] = &[
     ),
     // Request body read to bytes; an empty body is a background refresh
     // (refresh_session).
+    ("POST", "/auth/pair/approve", &["code"]),
+    ("POST", "/auth/pair/claim", &["pairing_id"]),
     ("POST", "/auth/session/refresh", &["idle_ms"]),
     // #2384: raw Bytes, an empty body is a dry run, any other body must
     // parse strictly (prune_contacts)

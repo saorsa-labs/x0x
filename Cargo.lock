@@ -5478,6 +5478,7 @@ name = "x0x-client"
 version = "0.67.2"
 dependencies = [
  "anyhow",
+ "bytes",
  "dirs",
  "http 1.5.0",
  "reqwest",

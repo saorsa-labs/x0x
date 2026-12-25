@@ -2221,6 +2221,8 @@ pub(super) struct AppState {
     /// Short-lived browser session tokens (#127 / WS1.6). The only tokens
     /// accepted via `?token=` query strings on WS/SSE endpoints.
     pub(super) sessions: SessionStore,
+    /// Pending six-digit browser pairings (#2438). In memory only.
+    pub(super) pairings: super::pairing::PairingStore,
     /// ADR-0039 rider-token store: scoped sub-agent bearer tokens
     /// (hashed at rest, persisted in `rider-tokens.json`). Consulted by
     /// the auth middleware on every request after the owner-token
