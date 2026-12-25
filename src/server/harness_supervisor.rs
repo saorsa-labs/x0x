@@ -1944,6 +1944,7 @@ impl HarnessRegistry {
             }
         }
         let wake_state_path = wake_state_path_for(&path);
+        crate::fs_private::ensure_private_file(&wake_state_path);
         let loaded = load_wake_state(&wake_state_path, unix_now_secs()).await;
         let mut registry = Self {
             path,
@@ -2053,7 +2054,7 @@ impl HarnessRegistry {
         };
         let bytes = serde_json::to_vec_pretty(&file)
             .map_err(|e| std::io::Error::other(format!("serialize harnesses: {e}")))?;
-        crate::profile::write_atomically(&self.path, &bytes).await
+        crate::secret_file::write_secret_file(&self.path, &bytes).await
     }
 
     fn wake_state_write_lock(&self) -> Arc<Mutex<()>> {
@@ -2945,12 +2946,7 @@ fn check_window_limit(
 }
 
 async fn write_wake_state_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = tokio::fs::create_dir_all(parent).await;
-        }
-    }
-    crate::profile::write_atomically(path, bytes).await
+    crate::secret_file::write_secret_file(path, bytes).await
 }
 
 async fn persist_wake_state_unlocked(
@@ -20870,5 +20866,51 @@ mod tests {
 
         state.shutdown_started.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wake_state_file_is_created_and_tightened_to_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let harnesses_path = dir.path().join("harnesses.json");
+        let wake_path = wake_state_path_for(&harnesses_path);
+
+        write_wake_state_bytes(&wake_path, br#"{"cursor":1}"#)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&wake_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        std::fs::set_permissions(&wake_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _loaded = HarnessRegistry::load(harnesses_path.clone()).await;
+        assert_eq!(
+            std::fs::symlink_metadata(&wake_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        std::fs::set_permissions(&wake_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_wake_state_bytes(&wake_path, br#"{"cursor":2}"#)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&wake_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
     }
 }

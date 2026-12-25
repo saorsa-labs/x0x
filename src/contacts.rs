@@ -841,15 +841,7 @@ impl ContactStore {
         let json = serde_json::to_string_pretty(&file)
             .map_err(|e| std::io::Error::other(format!("serialize: {e}")))?;
 
-        // Ensure parent directory exists
-        if let Some(parent) = self.storage_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        // Atomic write via temp file
-        let tmp = self.storage_path.with_extension("tmp");
-        std::fs::write(&tmp, &json)?;
-        std::fs::rename(&tmp, &self.storage_path)?;
+        x0x_identity::secret_file::write_secret_file(&self.storage_path, json.as_bytes())?;
         Ok(())
     }
 
@@ -1686,5 +1678,47 @@ mod tests {
             written.get("interactions").is_none() && written.get("announce_prune_done").is_none(),
             "a store with nothing to record keeps the old file shape: {written}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_contact_store_writes_contacts_json_with_0600_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let nested_dir = dir.path().join("store");
+        let path = nested_dir.join("contacts.json");
+
+        let mut store = ContactStore::new(path.clone());
+        let id = test_agent_id();
+        store.set_trust(&id, TrustLevel::Trusted);
+        store.save().expect("save fresh contacts.json");
+
+        let dir_mode = std::fs::metadata(&nested_dir)
+            .expect("dir meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "newly created parent dir must be 0700");
+        let file_mode = std::fs::metadata(&path)
+            .expect("file meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600, "contacts.json must be 0600");
+
+        // Overwriting a pre-existing 0644 contacts.json must tighten it to 0600.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("seed 0644");
+        store.set_trust(&id, TrustLevel::Known);
+        store.save().expect("overwrite contacts.json");
+        let updated_mode = std::fs::metadata(&path)
+            .expect("updated meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            updated_mode, 0o600,
+            "overwritten contacts.json must be 0600"
+        );
+        assert_eq!(ContactStore::new(path).trust_level(&id), TrustLevel::Known);
     }
 }

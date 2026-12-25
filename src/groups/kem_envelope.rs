@@ -90,29 +90,12 @@ impl AgentKemKeypair {
             }
             return Ok(kp);
         }
-        if let Some(parent) = path.parent() {
-            crate::w3h_inline::fs::create_dir_all(parent)
-                .await
-                .map_err(IdentityError::from)?;
-        }
         let kp = Self::generate()?;
         let bytes = bincode::serialize(&kp)
             .map_err(|e| IdentityError::Serialization(format!("ML-KEM save: {e}")))?;
-        crate::w3h_inline::fs::write(path, bytes)
+        crate::secret_file::write_secret_file(path, &bytes)
             .await
             .map_err(IdentityError::from)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = crate::w3h_inline::fs::metadata(path)
-                .await
-                .map_err(IdentityError::from)?
-                .permissions();
-            perms.set_mode(0o600);
-            crate::w3h_inline::fs::set_permissions(path, perms)
-                .await
-                .map_err(IdentityError::from)?;
-        }
         Ok(kp)
     }
 
@@ -396,6 +379,21 @@ mod tests {
         let result = AgentKemKeypair::load_or_generate(&path).await;
         assert!(result.is_err(), "corrupted file should fail");
     }
+
+    #[tokio::test]
+    async fn machine_kem_key_is_written_private_with_no_temp_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("machine-kem.key");
+        AgentKemKeypair::load_or_generate(&path).await.unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
     #[test]
     fn roundtrip_seal_open_bytes() {
         let kp = AgentKemKeypair::generate().expect("generate");

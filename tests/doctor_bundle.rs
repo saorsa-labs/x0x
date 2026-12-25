@@ -314,6 +314,7 @@ fn assert_bundle_shape(label: &str, bytes: &[u8]) {
         "store_integrity",
         "upgrade",
         "supervisor",
+        "secret_files",
     ] {
         assert!(
             doctor[check]["status"].is_string(),

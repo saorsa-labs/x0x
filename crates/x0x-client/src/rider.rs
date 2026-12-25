@@ -1,4 +1,3 @@
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -95,27 +94,34 @@ pub fn harness_dir(data_dir: &Path, label: &str) -> PathBuf {
 }
 
 pub fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
-    }
-    let tmp = path.with_extension("tmp");
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    x0x_identity::secret_file::write_secret_file(path, bytes)
+        .with_context(|| format!("write secret file {}", path.display()))?;
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(&tmp)?.write_all(bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    }
-    std::fs::rename(&tmp, path)?;
+    tighten_existing_harness_dir(path);
     Ok(())
+}
+
+#[cfg(unix)]
+fn tighten_existing_harness_dir(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if !path
+        .components()
+        .any(|component| component.as_os_str() == "harnesses")
+    {
+        return;
+    }
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return;
+    };
+    let Ok(meta) = std::fs::symlink_metadata(parent) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
+    if meta.permissions().mode() & 0o077 != 0 {
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
 }
 
 pub fn load_local_state(data_dir: &Path, label: &str) -> Result<HarnessLocalState> {
@@ -615,6 +621,61 @@ mod tests {
         assert_eq!(rc.state.token_id, 2);
         assert_eq!(rc.state.refresh_seq, 1);
         assert_eq!(rc.token, "tok-v2");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_harness_dir_is_tightened_to_0700_and_others_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("temp dir");
+
+        let label_dir = harness_dir(dir.path(), "claude");
+        std::fs::create_dir_all(&label_dir).expect("create harness dir");
+        std::fs::set_permissions(&label_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 0755 harness dir");
+
+        let outside = dir.path().join("other");
+        std::fs::create_dir(&outside).expect("create outside dir");
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 0755 outside dir");
+
+        let outside_file = outside.join("note.txt");
+        write_secret_file(&outside_file, b"note").expect("write outside");
+        assert_eq!(
+            std::fs::metadata(&outside)
+                .expect("outside meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::metadata(&outside_file)
+                .expect("outside file meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        save_local_state(dir.path(), &sample_state("claude", 1, 0)).expect("save state");
+        assert_eq!(
+            std::fs::metadata(&label_dir)
+                .expect("harness dir meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let state_path = label_dir.join("state.json");
+        assert_eq!(
+            std::fs::metadata(&state_path)
+                .expect("state meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
     }
 
     #[test]

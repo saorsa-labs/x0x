@@ -518,6 +518,10 @@ impl EventType {
                     Self::GroupMessage => {
                         schema["properties"]["fork_quarantined_at_ingest"] =
                             json!({ "type": "boolean" });
+                        schema["properties"]["sender_standing"] = json!({
+                            "type": "string",
+                            "enum": ["same_owner", "trusted", "grant", "allowed_human", "stranger"],
+                        });
                     }
                     Self::DirectSend | Self::TaskChanged => {}
                 }

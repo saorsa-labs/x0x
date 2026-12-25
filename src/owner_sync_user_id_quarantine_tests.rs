@@ -28,6 +28,7 @@ async fn rotate_owner_quarantines_foreign_sync_state_and_preserves_new_owner_enr
         Some(data_dir.clone()),
         Some(SEED_A),
         false,
+        false,
     )
     .await
     .unwrap();
@@ -61,10 +62,15 @@ async fn rotate_owner_quarantines_foreign_sync_state_and_preserves_new_owner_enr
         .unwrap();
     drop(store);
 
-    let (_, quarantined) =
-        create_with_data_dir(Some(key_path), Some(data_dir.clone()), Some(SEED_B), true)
-            .await
-            .unwrap();
+    let (_, quarantined) = create_with_data_dir(
+        Some(key_path),
+        Some(data_dir.clone()),
+        Some(SEED_B),
+        true,
+        false,
+    )
+    .await
+    .unwrap();
     let summary = quarantined.expect("rotate returns summary");
     assert_eq!(summary.records_moved, 1);
     assert_eq!(summary.enrollments_moved, 0);
@@ -93,6 +99,7 @@ async fn adopt_existing_and_source_key_and_refuses_when_daemon_running_or_unconf
         Some(key_path.clone()),
         Some(data_dir.clone()),
         Some(SEED_A),
+        false,
         false,
     )
     .await
@@ -341,6 +348,7 @@ async fn rotate_owner_with_name_and_x0x_home_quarantines_daemon_data_dir() {
         Some(unnamed_data_dir.clone()),
         Some(SEED_A),
         false,
+        false,
     )
     .await
     .unwrap();
@@ -348,6 +356,7 @@ async fn rotate_owner_with_name_and_x0x_home_quarantines_daemon_data_dir() {
         Some(alice_key.clone()),
         Some(alice_data_dir.clone()),
         Some(SEED_A),
+        false,
         false,
     )
     .await
@@ -386,6 +395,7 @@ async fn rotate_owner_with_name_and_x0x_home_quarantines_daemon_data_dir() {
         Some(unnamed_data_dir.clone()),
         Some(SEED_B),
         true,
+        false,
     )
     .await
     .unwrap();
@@ -394,6 +404,7 @@ async fn rotate_owner_with_name_and_x0x_home_quarantines_daemon_data_dir() {
         Some(alice_data_dir.clone()),
         Some(SEED_B),
         true,
+        false,
     )
     .await
     .unwrap();

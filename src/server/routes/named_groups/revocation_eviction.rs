@@ -5279,10 +5279,6 @@ pub(super) async fn write_bytes_durably(
     bytes: &[u8],
     temp_txid: Option<&[u8; 16]>,
 ) -> std::io::Result<()> {
-    // Production `tokio::fs::File::write_all` is a trait method. The test
-    // wrapper's `write_all` is inherent.
-    #[cfg(not(test))]
-    use tokio::io::AsyncWriteExt;
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -5305,18 +5301,8 @@ pub(super) async fn write_bytes_durably(
         }
     };
     let temp = path.with_file_name(format!("{file_name}.tmp-{suffix}"));
-    let write = async {
-        let mut options = crate::w3h_inline::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let mut file = options.open(&temp).await?;
-        file.write_all(bytes).await?;
-        file.sync_all().await?;
-        drop(file);
-        crate::w3h_inline::fs::rename(&temp, path).await
-    };
-    if let Err(error) = write.await {
+    crate::secret_file::write_staged_secret_file(&temp, bytes).await?;
+    if let Err(error) = crate::w3h_inline::fs::rename(&temp, path).await {
         let _ = crate::w3h_inline::fs::remove_file(&temp).await;
         return Err(error);
     }

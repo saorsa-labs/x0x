@@ -125,7 +125,8 @@ async fn subscribe(node: &AgentInstance, topic: &str) -> Ws {
     .expect("WebSocket connect deadline")
     .expect("authenticated WebSocket connection");
     ws.send(Message::Text(
-        json!({"type": "subscribe", "topics": [topic]}).to_string(),
+        // Alice is a stranger to Bob: opt out of the trusted-only default (#2473).
+        json!({"type": "subscribe", "topics": [topic], "publishers": "anyone"}).to_string(),
     ))
     .await
     .expect("send WebSocket subscription");

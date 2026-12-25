@@ -239,13 +239,114 @@ fn row_id_u64(id: i64) -> u64 {
 const MAX_VETOES_PER_CALLER_PER_HOUR: usize = 10;
 const MAX_SCAN_PAGES_PER_SCOPE: usize = 20;
 
+struct CandidateBatch {
+    rows: Vec<StoredRecord>,
+    oldest: Option<u64>,
+    batch_max_id: u64,
+    all_visible_max_id: u64,
+    global_frontier: Option<u64>,
+    has_more: bool,
+    dm_budget_spent: bool,
+}
+
+struct DmScanResult {
+    oldest: Option<u64>,
+    frontier: Option<u64>,
+    budget_spent: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_dm_source(
+    store: &x0x::history::Store,
+    scope: Option<&Scope>,
+    scope_kind: Option<i64>,
+    after_i64: i64,
+    floor_ms: i64,
+    per_scope_limit: Option<usize>,
+    sub_agent_id: &str,
+    local_daemon_hex: &str,
+    local_owner_user_hex: Option<&str>,
+    known_rider_subs: &HashSet<String>,
+    collected: &mut Vec<StoredRecord>,
+    err_prefix: &str,
+) -> Result<DmScanResult, String> {
+    let oldest = store
+        .min_id(scope, scope_kind, Some(floor_ms))
+        .map_err(|e| format!("{err_prefix} min_id: {e}"))?
+        .map(row_id_u64);
+    let mut scan_after = after_i64;
+    let mut matched_in_source = 0usize;
+    let mut frontier: Option<u64> = None;
+    let mut budget_spent = false;
+
+    for page_idx in 0..MAX_SCAN_PAGES_PER_SCOPE {
+        let rows = store
+            .query_after(
+                scope,
+                scope_kind,
+                scan_after,
+                Some(floor_ms),
+                RIDER_HISTORY_MAX_LIMIT,
+            )
+            .map_err(|e| format!("{err_prefix}: {e}"))?;
+        let Some(page_last_raw) = rows.last().map(|r| r.id) else {
+            break;
+        };
+        let reached_end = rows.len() < RIDER_HISTORY_MAX_LIMIT;
+        let page_last_u64 = row_id_u64(page_last_raw);
+        let mut stopped_early_at: Option<u64> = None;
+
+        for row in rows {
+            let row_u64 = row_id_u64(row.id);
+            match parse_and_verify_inbox_dm_envelope_classified(
+                &row,
+                sub_agent_id,
+                local_daemon_hex,
+                local_owner_user_hex,
+                known_rider_subs,
+            ) {
+                Ok(_) => {
+                    collected.push(row);
+                    matched_in_source += 1;
+                    if per_scope_limit.is_some_and(|cap| matched_in_source >= cap) {
+                        stopped_early_at = Some(row_u64);
+                        break;
+                    }
+                }
+                Err(reason) => log_rider_dm_hidden(&row, reason),
+            }
+        }
+
+        if let Some(stop_id) = stopped_early_at {
+            if !(reached_end && stop_id == page_last_u64) {
+                frontier = Some(stop_id);
+            }
+            break;
+        }
+        if reached_end {
+            break;
+        }
+        scan_after = page_last_raw;
+        if page_idx + 1 == MAX_SCAN_PAGES_PER_SCOPE {
+            frontier = Some(page_last_u64);
+            budget_spent = true;
+        }
+    }
+
+    Ok(DmScanResult {
+        oldest,
+        frontier,
+        budget_spent,
+    })
+}
+
 async fn collect_candidate_rows_for_rider(
     state: &AppState,
     record: &RiderTokenRecord,
     after_id: u64,
     limit: Option<usize>,
     scope_filter: Option<&str>,
-) -> Result<(Vec<StoredRecord>, Option<u64>, u64, u64), String> {
+) -> Result<CandidateBatch, String> {
     let Some(history) = state.agent.history() else {
         return Err("history store disabled".to_string());
     };
@@ -291,116 +392,159 @@ async fn collect_candidate_rows_for_rider(
     let local_owner_for_task = local_owner_user_hex.clone();
     let store = Arc::clone(history.store());
     let per_scope_limit = limit.map(|l| l.clamp(1, RIDER_HISTORY_MAX_LIMIT));
+    let after_i64 = i64::try_from(after_id).unwrap_or(i64::MAX);
 
     tokio::task::spawn_blocking(move || {
         let mut collected: Vec<StoredRecord> = Vec::new();
         let mut oldest: Option<u64> = None;
+        let mut non_exhausted_frontiers: Vec<u64> = Vec::new();
+        let mut dm_budget_spent = false;
+
+        let mut merge_oldest = |candidate: Option<u64>| {
+            if let Some(id) = candidate {
+                oldest = Some(oldest.map_or(id, |cur| cur.min(id)));
+            }
+        };
 
         for scope in scopes {
-            let is_dm_scope = matches!(scope, Scope::Dm(_));
-            let mut before_id: Option<i64> = None;
-            for _ in 0..MAX_SCAN_PAGES_PER_SCOPE {
-                let q = HistoryQuery {
-                    scope: Some(scope.clone()),
-                    scope_kind: None,
-                    since_ms: Some(floor_ms),
-                    until_ms: None,
-                    limit: RIDER_HISTORY_MAX_LIMIT,
-                    before_id,
-                };
-                let rows = store.query(&q).map_err(|e| format!("history query: {e}"))?;
-                if rows.is_empty() {
-                    break;
+            if matches!(scope, Scope::Dm(_)) {
+                let res = scan_dm_source(
+                    &store,
+                    Some(&scope),
+                    None,
+                    after_i64,
+                    floor_ms,
+                    per_scope_limit,
+                    &sub_agent_id,
+                    &local_daemon_for_task,
+                    local_owner_for_task.as_deref(),
+                    &known_rider_subs,
+                    &mut collected,
+                    "history query",
+                )?;
+                merge_oldest(res.oldest);
+                if let Some(f) = res.frontier {
+                    non_exhausted_frontiers.push(f);
                 }
-                let reached_end = rows.len() < RIDER_HISTORY_MAX_LIMIT;
-                let page_last_id = rows.last().map(|r| r.id);
-                if let Some(last_raw) = page_last_id {
-                    let last_u64 = row_id_u64(last_raw);
+                dm_budget_spent |= res.budget_spent;
+                continue;
+            }
+
+            let scope_min = store
+                .min_id(Some(&scope), None, Some(floor_ms))
+                .map_err(|e| format!("history min_id: {e}"))?
+                .map(row_id_u64);
+            merge_oldest(scope_min);
+
+            if let Some(cap) = per_scope_limit {
+                let mut rows = store
+                    .query_after(Some(&scope), None, after_i64, Some(floor_ms), cap + 1)
+                    .map_err(|e| format!("history query: {e}"))?;
+                if rows.len() > cap {
+                    rows.truncate(cap);
+                    if let Some(last) = rows.last() {
+                        non_exhausted_frontiers.push(row_id_u64(last.id));
+                    }
+                }
+                collected.extend(rows);
+            } else {
+                let mut scan_after = after_i64;
+                for page_idx in 0..MAX_SCAN_PAGES_PER_SCOPE {
+                    let rows = store
+                        .query_after(
+                            Some(&scope),
+                            None,
+                            scan_after,
+                            Some(floor_ms),
+                            RIDER_HISTORY_MAX_LIMIT,
+                        )
+                        .map_err(|e| format!("history query: {e}"))?;
+                    let Some(page_last_raw) = rows.last().map(|r| r.id) else {
+                        break;
+                    };
+                    let reached_end = rows.len() < RIDER_HISTORY_MAX_LIMIT;
+                    collected.extend(rows);
                     if reached_end {
-                        oldest = Some(oldest.map_or(last_u64, |cur| cur.min(last_u64)));
+                        break;
+                    }
+                    scan_after = page_last_raw;
+                    if page_idx + 1 == MAX_SCAN_PAGES_PER_SCOPE {
+                        non_exhausted_frontiers.push(row_id_u64(page_last_raw));
                     }
                 }
-                let mut hit_after = false;
-                for row in rows {
-                    if row_id_u64(row.id) <= after_id {
-                        hit_after = true;
-                        continue;
-                    }
-                    if is_dm_scope {
-                        match parse_and_verify_inbox_dm_envelope_classified(
-                            &row,
-                            &sub_agent_id,
-                            &local_daemon_for_task,
-                            local_owner_for_task.as_deref(),
-                            &known_rider_subs,
-                        ) {
-                            Ok(_) => collected.push(row),
-                            Err(reason) => log_rider_dm_hidden(&row, reason),
-                        }
-                    } else {
-                        collected.push(row);
-                    }
-                }
-                if reached_end || hit_after {
-                    break;
-                }
-                before_id = page_last_id;
             }
         }
 
         if dm_allowed {
-            let mut before_id: Option<i64> = None;
-            for _ in 0..MAX_SCAN_PAGES_PER_SCOPE {
-                let q = HistoryQuery {
-                    scope: None,
-                    scope_kind: Some(Scope::Dm(String::new()).kind()),
-                    since_ms: Some(floor_ms),
-                    until_ms: None,
-                    limit: RIDER_HISTORY_MAX_LIMIT,
-                    before_id,
-                };
-                let rows = store
-                    .query(&q)
-                    .map_err(|e| format!("dm history query: {e}"))?;
-                if rows.is_empty() {
-                    break;
-                }
-                let reached_end = rows.len() < RIDER_HISTORY_MAX_LIMIT;
-                let page_last_id = rows.last().map(|r| r.id);
-                let mut hit_after = false;
-                for row in rows {
-                    if row_id_u64(row.id) <= after_id {
-                        hit_after = true;
-                        continue;
-                    }
-                    match parse_and_verify_inbox_dm_envelope_classified(
-                        &row,
-                        &sub_agent_id,
-                        &local_daemon_for_task,
-                        local_owner_for_task.as_deref(),
-                        &known_rider_subs,
-                    ) {
-                        Ok(_) => collected.push(row),
-                        Err(reason) => log_rider_dm_hidden(&row, reason),
-                    }
-                }
-                if reached_end || hit_after {
-                    break;
-                }
-                before_id = page_last_id;
+            let res = scan_dm_source(
+                &store,
+                None,
+                Some(Scope::Dm(String::new()).kind()),
+                after_i64,
+                floor_ms,
+                per_scope_limit,
+                &sub_agent_id,
+                &local_daemon_for_task,
+                local_owner_for_task.as_deref(),
+                &known_rider_subs,
+                &mut collected,
+                "dm history query",
+            )?;
+            merge_oldest(res.oldest);
+            if let Some(f) = res.frontier {
+                non_exhausted_frontiers.push(f);
             }
+            dm_budget_spent |= res.budget_spent;
         }
+
+        let mut global_frontier: Option<u64> = non_exhausted_frontiers.into_iter().min();
+        let any_source_not_exhausted = global_frontier.is_some();
 
         collected.sort_by_key(|r| r.id);
         collected.dedup_by_key(|r| r.id);
+
+        let mut truncated = false;
+        if let Some(f) = global_frontier {
+            let before_len = collected.len();
+            collected.retain(|r| row_id_u64(r.id) <= f);
+            if collected.len() < before_len {
+                truncated = true;
+            }
+        }
+
         let all_visible_max_id = collected.last().map(|r| row_id_u64(r.id)).unwrap_or(0);
         if let Some(cap) = per_scope_limit {
             if collected.len() > cap {
                 collected.truncate(cap);
+                truncated = true;
+                if let Some(last) = collected.last() {
+                    let last_u64 = row_id_u64(last.id);
+                    global_frontier = Some(global_frontier.map_or(last_u64, |f| f.min(last_u64)));
+                }
             }
         }
-        let batch_max_id = collected.last().map(|r| row_id_u64(r.id)).unwrap_or(0);
-        Ok::<_, String>((collected, oldest, batch_max_id, all_visible_max_id))
+
+        let has_more = any_source_not_exhausted || truncated;
+        let batch_max_id = collected
+            .last()
+            .map(|r| row_id_u64(r.id))
+            .unwrap_or_else(|| {
+                if dm_budget_spent {
+                    global_frontier.unwrap_or(0)
+                } else {
+                    0
+                }
+            });
+
+        Ok::<_, String>(CandidateBatch {
+            rows: collected,
+            oldest,
+            batch_max_id,
+            all_visible_max_id,
+            global_frontier,
+            has_more,
+            dm_budget_spent,
+        })
     })
     .await
     .map_err(|e| format!("join history query: {e}"))?
@@ -731,7 +875,10 @@ struct RiderVisibleScan {
     rows: Vec<StoredRecord>,
     oldest_seen: Option<u64>,
     batch_max_id: u64,
+    #[cfg_attr(not(test), expect(dead_code))]
     all_visible_max_id: u64,
+    global_frontier: Option<u64>,
+    has_more: bool,
     deferred: Vec<PendingUnverifiedRow>,
     held_back: bool,
 }
@@ -796,23 +943,30 @@ async fn scan_visible_rows_for_rider(
     if take_injected_scan_failure(&record.sub_agent_id) {
         return Err("injected transient history query failure".to_string());
     }
-    let (raw_rows, oldest_seen, raw_batch_max_id, all_visible_max_id) =
+    let candidate =
         collect_candidate_rows_for_rider(state, record, after_id, Some(limit), scope_filter)
             .await?;
-    let (rows, batch_max_id, deferred) =
-        filter_visible_rows_for_rider_with_deferred(state, record, raw_rows, raw_batch_max_id)
-            .await;
-    let held_back = batch_max_id < raw_batch_max_id;
+    let (rows, batch_max_id, deferred) = filter_visible_rows_for_rider_with_deferred(
+        state,
+        record,
+        candidate.rows,
+        candidate.batch_max_id,
+    )
+    .await;
+    let held_back = batch_max_id < candidate.batch_max_id;
     Ok(RiderVisibleScan {
         rows,
-        oldest_seen,
+        oldest_seen: candidate.oldest,
         batch_max_id,
-        all_visible_max_id,
+        all_visible_max_id: candidate.all_visible_max_id,
+        global_frontier: candidate.global_frontier,
+        has_more: candidate.has_more || held_back,
         deferred,
         held_back,
     })
 }
 
+#[cfg(test)]
 async fn visible_rows_for_rider(
     state: &AppState,
     record: &RiderTokenRecord,
@@ -1466,9 +1620,12 @@ async fn latest_visible_id_for_rider(
     record: &RiderTokenRecord,
     after_id: u64,
 ) -> Result<u64, String> {
-    let (raw_rows, _, batch_max_id, _) =
-        collect_candidate_rows_for_rider(state, record, after_id, None, None).await?;
-    let (filtered, _) = filter_visible_rows_for_rider(state, record, raw_rows, batch_max_id).await;
+    let candidate = collect_candidate_rows_for_rider(state, record, after_id, None, None).await?;
+    if candidate.rows.is_empty() && candidate.dm_budget_spent {
+        return Ok(candidate.global_frontier.unwrap_or(after_id).max(after_id));
+    }
+    let (filtered, _) =
+        filter_visible_rows_for_rider(state, record, candidate.rows, candidate.batch_max_id).await;
     Ok(filtered
         .last()
         .map(|r| row_id_u64(r.id))
@@ -1952,6 +2109,26 @@ async fn serialize_inbox_row(
             map.insert("fork_quarantined_at_ingest".to_string(), true.into());
         }
     }
+    // #2475: tag group rows with the sender's standing relative to this rider.
+    if matches!(&r.scope, Scope::Group(_)) {
+        // A rider id that does not parse, or a row with no resolvable
+        // sender, is tagged stranger (fail closed).
+        let standing = match (
+            parse_agent_id_hex(rider_sub_agent_id),
+            crate::server::sender_standing::group_row_sender(r),
+        ) {
+            (Ok(target), Some(sender)) => {
+                crate::server::sender_standing::sender_standing(state, &sender, Some(&target)).await
+            }
+            _ => crate::server::sender_standing::SenderStanding::Stranger,
+        };
+        if let Some(map) = obj.as_object_mut() {
+            map.insert(
+                "sender_standing".to_string(),
+                serde_json::Value::String(standing.as_str().to_string()),
+            );
+        }
+    }
     obj
 }
 
@@ -2029,20 +2206,31 @@ pub(in crate::server) async fn rider_inbox(
         .unwrap_or(RIDER_HISTORY_MAX_LIMIT)
         .clamp(1, RIDER_HISTORY_MAX_LIMIT);
 
-    let (mut rows, oldest_retained, _, _) =
-        match visible_rows_for_rider(&state, &record, after_id, limit, params.scope.as_deref())
-            .await
-        {
-            Ok(v) => v,
-            Err(msg) => {
-                let status = if msg.contains("not granted") {
-                    StatusCode::FORBIDDEN
-                } else {
-                    StatusCode::BAD_REQUEST
-                };
-                return api_error(status, msg).into_response();
-            }
-        };
+    let scan = match scan_visible_rows_for_rider(
+        &state,
+        &record,
+        after_id,
+        limit,
+        params.scope.as_deref(),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(msg) => {
+            let status = if msg.contains("not granted") {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return api_error(status, msg).into_response();
+        }
+    };
+
+    let mut rows = scan.rows;
+    let oldest_retained = scan.oldest_seen;
+    let global_frontier = scan.global_frontier;
+    let held_back = scan.held_back;
+    let mut has_more = scan.has_more;
 
     let held_set: HashSet<u64> = held_unread.iter().copied().collect();
     if !include_acked {
@@ -2095,7 +2283,7 @@ pub(in crate::server) async fn rider_inbox(
         cursor > 0 && oldest_retained.is_some_and(|old| old > cursor.saturating_add(1));
 
     let mut items = Vec::with_capacity(rows.len().min(limit));
-    for row in &rows {
+    for (idx, row) in rows.iter().enumerate() {
         let mut item = serialize_inbox_row(&state, row, &sub_agent_id, cursor, &acked_ids).await;
         let msg_id_acked = item["msg_id"]
             .as_str()
@@ -2108,9 +2296,25 @@ pub(in crate::server) async fn rider_inbox(
         }
         items.push(item);
         if items.len() >= limit {
+            has_more |= idx + 1 < rows.len();
             break;
         }
     }
+
+    let last_item_id = items.last().and_then(|it| it["id"].as_u64());
+    let next_after_id = if let Some(id) = last_item_id {
+        id
+    } else if held_back {
+        after_id
+    } else if has_more {
+        global_frontier.unwrap_or(after_id).max(after_id)
+    } else {
+        after_id
+    };
+    let next_after_id = match global_frontier {
+        Some(f) if !held_back => next_after_id.min(f.max(after_id)),
+        _ => next_after_id,
+    };
 
     (
         StatusCode::OK,
@@ -2120,6 +2324,8 @@ pub(in crate::server) async fn rider_inbox(
             "cursor": cursor,
             "oldest_retained": oldest_retained,
             "resync_required": resync_required,
+            "has_more": has_more,
+            "next_after_id": next_after_id,
             "count": items.len(),
             "items": items,
         })),
@@ -2444,7 +2650,7 @@ pub(in crate::server) async fn rider_events_sse(
                 high_water = high_water.max(scan.batch_max_id);
                 more_pages_pending = !held_back
                     && high_water > prev_high_water
-                    && scan.all_visible_max_id > high_water;
+                    && scan.has_more;
                 for row in scan.rows {
                     let row_hw = row_id_u64(row.id);
                     let payload = serialize_inbox_row(
@@ -2744,7 +2950,7 @@ pub(in crate::server) async fn rider_events_sse(
                         high_water = high_water.max(scan.batch_max_id);
                         more_pages_pending = !held_back
                             && high_water > prev_high_water
-                            && scan.all_visible_max_id > high_water;
+                            && scan.has_more;
                         if !pending_unverified.is_empty() {
                             let matching_authors: HashSet<String> = scan
                                 .rows
@@ -6932,5 +7138,107 @@ mod tests {
             assert_eq!(c, (id_c, 11));
             assert!(c > (id_c, 10));
         }
+    }
+
+    #[tokio::test]
+    async fn issue2475_rider_events_carry_sender_standing() {
+        use futures::StreamExt as _;
+
+        let owner_kp = x0x::identity::UserKeypair::generate().unwrap();
+        let (state, _dir) = owner_certified_test_state(&owner_kp).await.unwrap();
+        let local_daemon_hex = hex::encode(state.agent.agent_id().as_bytes());
+        let sub_kp = x0x::identity::AgentKeypair::generate().unwrap();
+        let sub_hex = hex::encode(sub_kp.agent_id().as_bytes());
+        let group_id = "g-events-standing";
+        let (_tok, record) = state
+            .rider_tokens
+            .lock()
+            .await
+            .issue(
+                sub_hex.clone(),
+                vec![group_id.to_string()],
+                Some("events-standing-rider".to_string()),
+                3_600,
+                "00".repeat(32),
+                None,
+                None,
+                unix_now_secs(),
+                vec!["inbox:read".to_string()],
+            )
+            .await
+            .expect("issue rider token");
+        let actor = rider_actor_from_record(&record);
+
+        // A locally decrypted secure-group envelope authored by the local
+        // daemon: tagged same_owner.
+        let env = crate::server::routes::named_groups::SecureGroupMessageEnvelope {
+            version: 1,
+            content_type: crate::server::routes::named_groups::SECURE_GROUP_MSG_CONTENT_TYPE
+                .to_string(),
+            body: "events standing row".to_string(),
+            mentions: Vec::new(),
+            sender_daemon_id: local_daemon_hex.clone(),
+            sent_at_ms: 42,
+            rider_provenance: None,
+        };
+        let payload = serde_json::to_vec(&env).unwrap();
+        let rec = x0x::history::HistoryRecord {
+            msg_id: x0x::history::HistoryRecord::compute_msg_id(None, &payload),
+            scope: Scope::Group(group_id.to_string()),
+            author_agent: Some(local_daemon_hex.clone()),
+            author_machine: None,
+            author_pubkey: None,
+            sent_at_ms: i64::try_from(unix_now_secs() * 1_000).unwrap(),
+            seen_at_ms: i64::try_from(unix_now_secs() * 1_000).unwrap(),
+            direction: x0x::history::Direction::Inbound,
+            content_type: "text/plain".to_string(),
+            payload,
+            signed_artifact: None,
+            signature: None,
+            sig_context: None,
+            provenance: x0x::history::Provenance::LocalAppDecrypt,
+            replace_key: None,
+            thread_root: None,
+            thread_parent: None,
+            ingress_sender_agent: None,
+            logical_request_id: None,
+        };
+        state
+            .agent
+            .history()
+            .expect("history enabled")
+            .record_committed(rec)
+            .await
+            .unwrap();
+
+        let resp = rider_events_sse(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(actor),
+            Query(RiderEventsParams {
+                after_id: Some(0),
+                cursor: None,
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut stream = resp.into_body().into_data_stream();
+        let mut text = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !(text.contains("event: inbox") && text.contains("\n\n")) {
+            let next = tokio::time::timeout_at(deadline, stream.next())
+                .await
+                .expect("timed out waiting for rider event");
+            let Some(chunk) = next else { break };
+            text.push_str(&String::from_utf8_lossy(&chunk.expect("sse chunk")));
+        }
+        assert!(text.contains("event: inbox"), "{text}");
+        let data_line = text
+            .lines()
+            .find(|l| l.starts_with("data:"))
+            .expect("sse data line");
+        let event: serde_json::Value =
+            serde_json::from_str(data_line.trim_start_matches("data:").trim()).unwrap();
+        assert_eq!(event["scope"], format!("group:{group_id}"), "{event}");
+        assert_eq!(event["sender_standing"], "same_owner", "{event}");
     }
 }

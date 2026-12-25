@@ -130,9 +130,9 @@ impl ActorContext {
 
     /// `true` only for the durable API token — the authority required
     /// for owner-admin acts (`/owner/agents/issue`, the rider-token
-    /// lifecycle, agent revocation). Session bearers are read-only
-    /// principals (review fix: no privilege amplification from a
-    /// 10-minute browser token).
+    /// lifecycle, agent revocation). Session bearers are refused here
+    /// (review fix: no privilege amplification from a 10-minute browser
+    /// token), but they are not read-only on other owner routes.
     pub(super) fn is_durable_owner(&self) -> bool {
         matches!(self, ActorContext::Owner { durable: true })
     }
@@ -793,7 +793,7 @@ impl RiderTokenStore {
         };
         let bytes = serde_json::to_vec_pretty(&file)
             .map_err(|e| std::io::Error::other(format!("serialize rider tokens: {e}")))?;
-        crate::profile::write_atomically(&self.path, &bytes).await
+        crate::secret_file::write_secret_file(&self.path, &bytes).await
     }
 
     /// Issue a new rider token. Returns the one-time secret (shown to

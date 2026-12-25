@@ -2,6 +2,10 @@
 //!
 //! Wraps a KvStore in `Arc<RwLock<>>` for concurrent access and
 //! synchronizes it via gossip pub/sub delta propagation.
+//!
+//! On-disk snapshots are not encrypted: they hold decrypted keys, values, and
+//! metadata even for encrypted stores. At-rest confidentiality relies only on
+//! owner-only permissions, set on Unix: `0600` files in a `0700` directory.
 
 use crate::gossip::wire::{decode_delta, encode_delta};
 use crate::gossip::PubSubManager;
@@ -4038,9 +4042,10 @@ impl KvStoreSync {
                     Ok((peer_id, delta)) => {
                         let merged = {
                             let mut s = store.write().await;
-                            // Pass sender identity for access control enforcement.
-                            // The gossip V2 wire format includes a verified AgentId.
-                            let writer = msg.sender.as_ref();
+                            // `sender` is only a claim until the envelope
+                            // signature verifies. An unverified delta merges
+                            // as anonymous, so it holds no write authority.
+                            let writer = msg.sender.as_ref().filter(|_| msg.verified);
                             match s.merge_delta_with_outcome(&delta, peer_id, writer) {
                                 Ok(MergeOutcome::Rejected(_)) => false,
                                 Ok(MergeOutcome::SubsumedCheckpoint) => {
@@ -6117,9 +6122,44 @@ async fn persist_snapshot(
     result
 }
 
+/// Create the snapshot directory `0700`, and remove group/other access from
+/// one that already exists.
+///
+/// Owner bits are left alone: a directory the operator made read-only must
+/// keep failing the persist. A failed chmod (for example, a directory owned
+/// by another user) is only logged, because the `0600` snapshot files are
+/// already private.
+#[cfg(unix)]
+fn prepare_snapshot_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let mut perms = std::fs::metadata(dir)?.permissions();
+    if perms.mode() & 0o077 != 0 {
+        perms.set_mode(perms.mode() & !0o077);
+        if let Err(e) = std::fs::set_permissions(dir, perms) {
+            tracing::warn!(
+                "could not restrict kv snapshot dir {} to its owner: {e}",
+                dir.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn prepare_snapshot_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)
+}
+
 /// Durable atomic file write: unique temp file in the same directory,
 /// fsync, rename over the destination, then (Unix) fsync the parent
 /// directory so the rename itself survives power loss.
+///
+/// Snapshots hold plaintext store contents, so on Unix the temp file is
+/// `0600` from creation and the rename carries that mode to the destination.
 ///
 /// Platform note: on non-Unix targets the parent-directory fsync is skipped
 /// (std cannot fsync a directory handle there); the rename is still atomic,
@@ -6128,16 +6168,11 @@ async fn persist_snapshot(
 /// scope.
 fn write_snapshot_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        prepare_snapshot_dir(parent)?;
     }
     let n = SNAPSHOT_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp.{}.{n}", std::process::id()));
-    {
-        use std::io::Write;
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
+    crate::secret_file::write_staged_secret_file_sync(&tmp, bytes)?;
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
@@ -6788,6 +6823,130 @@ mod tests {
             !restored.is_authorized(&agent(1)),
             "restored reserved replica is fail-closed, even for its owner"
         );
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    #[cfg(unix)]
+    fn chmod(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn encrypted_snapshot_is_created_owner_only() {
+        let root = tempfile::tempdir().expect("tmpdir");
+        let dir = root.path().join("state").join("kv");
+        let path = dir.join("enc.bin");
+        let store = KvStore::new_encrypted_unchecked(
+            store_id(7),
+            "enc".to_string(),
+            agent(1),
+            vec![1, 2, 3],
+        );
+        write_snapshot_atomic(&path, &encode_snapshot(&store).expect("encode")).expect("write");
+
+        assert_eq!(mode_of(&path), 0o600);
+        assert_eq!(mode_of(&dir), 0o700);
+        assert_eq!(mode_of(&root.path().join("state")), 0o700);
+        assert_eq!(
+            std::fs::read_dir(&dir).expect("read dir").count(),
+            1,
+            "no temp file is left behind"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_write_tightens_existing_dir_and_file() {
+        let root = tempfile::tempdir().expect("tmpdir");
+        let dir = root.path().join("kv");
+        std::fs::create_dir(&dir).expect("mkdir");
+        let path = dir.join("snap.bin");
+        std::fs::write(&path, b"old").expect("old snapshot");
+        chmod(&path, 0o644);
+        chmod(&dir, 0o755);
+
+        write_snapshot_atomic(&path, b"new").expect("write");
+
+        assert_eq!(std::fs::read(&path).expect("read"), b"new");
+        assert_eq!(mode_of(&path), 0o600);
+        assert_eq!(mode_of(&dir), 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_dir_hardening_does_not_grant_owner_write() {
+        let root = tempfile::tempdir().expect("tmpdir");
+        let dir = root.path().join("kv");
+        std::fs::create_dir(&dir).expect("mkdir");
+        chmod(&dir, 0o555);
+
+        prepare_snapshot_dir(&dir).expect("prepare");
+
+        assert_eq!(mode_of(&dir), 0o500);
+        chmod(&dir, 0o700);
+    }
+
+    /// The pubsub guard normally drops unverified messages, so this injects
+    /// past it to prove the listener does not rely on that guard alone.
+    #[tokio::test]
+    async fn unverified_plaintext_delta_cannot_spoof_the_owner() {
+        let topic = "kv-unverified-writer";
+        let (sync, pubsub) = make_sync_with_pubsub(topic, AccessPolicy::Signed).await;
+        sync.start().await.expect("start");
+
+        let message = |key: &str, verified: bool| {
+            let mut delta = KvStoreDelta::new(1);
+            delta.added.insert(
+                key.to_string(),
+                (
+                    KvEntry::new(key.to_string(), b"v".to_vec(), "text/plain".to_string()),
+                    (peer(2), 1),
+                ),
+            );
+            crate::gossip::PubSubMessage {
+                topic: topic.to_string(),
+                payload: encode_delta(peer(2), &delta).expect("encode").into(),
+                sender: Some(agent(1)),
+                sender_public_key: None,
+                verified,
+                trust_level: None,
+                raw_envelope: None,
+            }
+        };
+        assert_eq!(
+            pubsub.deliver_unguarded_for_test(message("spoofed", false)),
+            1
+        );
+        // Same channel, so this merge proves the spoofed delta was handled.
+        assert_eq!(
+            pubsub.deliver_unguarded_for_test(message("genuine", true)),
+            1
+        );
+        tokio::time::timeout(Duration::from_secs(5), sync.wait_receive_merged_for_test())
+            .await
+            .expect("the verified owner delta merges");
+
+        // A merged spoof would also have fired the notify above; wait for the
+        // second message before checking that the first was refused.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while sync.read().await.get("genuine").is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the verified owner delta is applied");
+        assert!(sync.read().await.get("spoofed").is_none());
     }
 
     /// Construct an isolated network node (mirrors the helper in

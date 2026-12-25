@@ -1388,7 +1388,7 @@ function wsConnect(){
     if(ws!==sock)return;
     S.set('connected',true);
     advertiseGuiVisibility();
-    wsSubs.forEach(t=>wsSend({type:'subscribe',topics:[t]}));
+    wsSubs.forEach(t=>wsSend({type:'subscribe',topics:[t],publishers:'anyone'}));
     // The first open catches up too: events sent between the startup fetches
     // and this open are not replayed.
     catchUpAfterWsOpen();
@@ -1405,7 +1405,8 @@ function wsConnect(){
   ws.onmessage=e=>{if(ws!==sock)return;try{handleWsMsg(JSON.parse(e.data))}catch(e){}};
 }
 function wsSend(obj){if(ws&&ws.readyState===1)ws.send(JSON.stringify(obj))}
-function wsSub(topic){wsSubs.add(topic);wsSend({type:'subscribe',topics:[topic]})}
+// Space chat shows every verified member, not only trusted contacts (#2473).
+function wsSub(topic){wsSubs.add(topic);wsSend({type:'subscribe',topics:[topic],publishers:'anyone'})}
 function wsUnsub(topic){if(!wsSubs.delete(topic))return;wsSend({type:'unsubscribe',topics:[topic]})}
 function wsPub(topic,obj){wsSend({type:'publish',topic,payload:b64e(obj)})}
 function b64e(o){return btoa(unescape(encodeURIComponent(JSON.stringify(o))))}

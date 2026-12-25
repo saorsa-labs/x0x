@@ -140,6 +140,7 @@ mandate_grace_days = 60               # >= 1 (0 refuses startup)
 # fast_window_ms = 5000               # batch_window_ms = 60000
 # max_per_hour = 6                    # max_per_day = 60
 # body_mode = "full"                  # or "metadata"; max_text_chars = 2000
+# include_local_riders = false          # true: deliver owner-rider group:<gid> chat with local_rider:true and rider_agent_id (omitted otherwise); owner self-posts and rider-authored DMs, mentions, and topic posts stay suppressed; filter own rider replies by rider_agent_id
 ```
 
 ```

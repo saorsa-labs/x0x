@@ -118,6 +118,17 @@ Every target is validated at **load time** — a bad target is a hard error that
 4. **IPv4-mapped IPv6** (`[::ffff:127.0.0.1]:22`) is rejected with an actionable message: write it as `127.0.0.1:PORT`.
 5. **Pair and grant targets stay exact host:port.** `principal = "owner"` may use an inclusive loopback port range (`127.0.0.1:8000-8999` or `[::1]:8000-8999`). No CIDR anywhere. Use multiple entries for multiple exact targets.
 
+## Load-time warnings
+
+These findings never refuse a policy. `x0xd` logs each one, and lists it in `acl_warnings` in `GET /diagnostics/connect`, at startup, on reload and after an API edit:
+
+- An owner port range covers more than 1,024 ports.
+- A target or range, in any entry, includes this daemon's own REST API or SOCKS port. The match is on the port number only, whatever the loopback address.
+- On Unix, the ACL file is group- or world-writable.
+- On Unix, the ACL file is reached through a symlink, at any path component, owned by a user other than root or the daemon's user.
+
+`x0xd --check` does not report them.
+
 ## Security model
 
 - The gate evaluates checks in this order: unverified sender → trust rejected → connect disabled → target not loopback (runtime defense-in-depth) → pair not in ACL → target not in entry. An unverified or untrusted peer learns nothing about whether connect is enabled or which targets exist.
@@ -197,6 +208,7 @@ Returns the [`ConnectDiagnosticsSnapshot`](../src/connect/diagnostics.rs):
     "target_entry_count": 0,
     "disabled_reason": "acl_missing"
   },
+  "acl_warnings": [],
   "reconnect": {
     "attempts": 0,
     "successes": 0,
@@ -214,14 +226,21 @@ Returns the [`ConnectDiagnosticsSnapshot`](../src/connect/diagnostics.rs):
       }
     },
     "peers_tracked": 0,
-    "in_flight": 0
+    "in_flight": 0,
+    "bounded_redial": {
+      "attempts": 0,
+      "successes": 0,
+      "superseded": 0
+    }
   }
 }
 ```
 
+`acl_summary.loaded_from` shows the daemon user's home directory as `~`. `acl_warnings` lists the [load-time warnings](#load-time-warnings) for the ACL in force.
+
 When connect is enabled, `acl_summary.enabled` is `true`, the entry counts are populated, and `disabled_reason` is absent. The `streams_allowed` / `streams_denied` counters increment on each authorized or denied forward.
 
-The `reconnect` block tracks bounded background redials for transport-dropped contacts and recent outbound DM peers:
+The `reconnect` block tracks bounded background redials for transport-dropped contacts and recent outbound DM peers, plus immediate post-disconnect bounded redial counters:
 
 | Field | Meaning |
 |-------|---------|
@@ -232,6 +251,9 @@ The `reconnect` block tracks bounded background redials for transport-dropped co
 | `path_used.established` | Success counts by established transport path (`direct`, `hole_punch`, `relay`, `coordinated`) |
 | `peers_tracked` | Disconnected peers currently tracked in the backoff table |
 | `in_flight` | Redial attempts currently executing |
+| `bounded_redial.attempts` | Outbound dials started by the immediate post-disconnect bounded redial (`schedule_reconnect`); does not add to `reconnect.attempts` |
+| `bounded_redial.successes` | Bounded-redial dials that returned a connection to the target peer; a bootstrap-cache dial also returns one when the peer is already connected; does not add to `reconnect.successes` |
+| `bounded_redial.superseded` | Bounded-redial dials stopped before they returned (one-sided repair claim, redial task aborted because the peer connected, or daemon shutdown); counted as neither success nor failure |
 
 The `denial_breakdown` map is keyed by `ConnectDenialReason` in `snake_case`:
 
@@ -281,7 +303,9 @@ Authentication is RFC 1929 username/password. The password is the daemon API tok
 
 The listener accepts CONNECT only, to `<64-hex-agent-id>.x0x:port`. A denial from the peer connect gate is SOCKS `0x02`, and the target receives zero bytes.
 
-`GET /streams` includes `socks_denied`, the count of those connect-gate denials.
+`GET /streams` includes `socks_denied`, the count of those connect-gate denials. It also includes `socks_auth_failures`, the count of failed SOCKS logins and refused methods.
+
+When the daemon stops, it closes live SOCKS tunnels.
 
 ```toml
 [socks]

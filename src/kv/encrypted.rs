@@ -34,6 +34,11 @@
 //!   records, and a removed member (no new secret) is cut off after the
 //!   group rekeys. Stale pre-rekey records are rejected, not applied.
 //!
+//! None of this protects data at rest: a persisted replica is a plaintext
+//! snapshot of the decrypted store. Local confidentiality relies on owner-only
+//! file permissions (`0600` snapshots in a `0700` directory on Unix; see
+//! `kv::sync`).
+//!
 //! The AEAD choice is XChaCha20-Poly1305 with a fresh random 192-bit nonce
 //! per record (the design doc's stated preference): no persisted counter is
 //! needed and the birthday bound is unreachable at store-record volumes.

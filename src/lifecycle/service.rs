@@ -2410,6 +2410,14 @@ pub(crate) struct DoctorCheck {
 }
 
 impl DoctorCheck {
+    fn ok(detail: impl Into<String>) -> Self {
+        Self {
+            status: DoctorCheckStatus::Ok,
+            detail: detail.into(),
+            evidence: None,
+        }
+    }
+
     pub(crate) fn ok_with(detail: impl Into<String>, evidence: serde_json::Value) -> Self {
         Self {
             status: DoctorCheckStatus::Ok,
@@ -2447,8 +2455,9 @@ impl DoctorCheck {
 ///
 /// Fields are the four local health signals named by #1167 — connectivity,
 /// key health, store integrity and upgrade state — plus the additive
-/// `supervisor` check (#2696). `ok` is false when any check is `fail`;
-/// warnings alone keep `ok` true (exit zero).
+/// `supervisor` check (#2696) and the advisory `secret_files` permission
+/// check. `ok` is false when any check is `fail`; `secret_files` never fails,
+/// and warnings alone keep `ok` true (exit zero).
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct DoctorReport {
     pub(crate) ok: bool,
@@ -2457,6 +2466,7 @@ pub(crate) struct DoctorReport {
     pub(crate) store_integrity: DoctorCheck,
     pub(crate) upgrade: DoctorCheck,
     pub(crate) supervisor: DoctorCheck,
+    pub(crate) secret_files: DoctorCheck,
 }
 
 impl DoctorReport {
@@ -2466,6 +2476,7 @@ impl DoctorReport {
         store_integrity: DoctorCheck,
         upgrade: DoctorCheck,
         supervisor: DoctorCheck,
+        secret_files: DoctorCheck,
     ) -> Self {
         let ok = ![
             &connectivity,
@@ -2483,6 +2494,7 @@ impl DoctorReport {
             store_integrity,
             upgrade,
             supervisor,
+            secret_files,
         }
     }
 
@@ -2521,6 +2533,7 @@ pub(crate) async fn collect_doctor_report(
     };
     let supervisor =
         crate::lifecycle::supervisor::supervisor_check_async(client.instance_dir()).await;
+    let secret_files = check_secret_files(client.instance_dir());
 
     DoctorReport::from_checks(
         connectivity,
@@ -2528,6 +2541,7 @@ pub(crate) async fn collect_doctor_report(
         store_integrity,
         upgrade,
         supervisor,
+        secret_files,
     )
 }
 
@@ -3049,6 +3063,94 @@ pub(crate) fn failed_attempt(diagnostics: &serde_json::Value) -> Option<String> 
     ))
 }
 
+#[cfg(any(test, not(unix)))]
+fn check_secret_files_non_unix() -> DoctorCheck {
+    DoctorCheck::ok("skipped: permission bits are not used on this platform")
+}
+
+/// Advisory check for Unix permission modes on local secret files and
+/// directories.
+///
+/// Never returns `Fail` and never alters the overall `x0x doctor` exit status.
+/// Missing or not-yet-populated directories report `Ok`, symlinks are reported
+/// without following them, and non-Unix platforms return a no-op `Ok`.
+pub(crate) fn check_secret_files(data_dir: Option<&Path>) -> DoctorCheck {
+    #[cfg(not(unix))]
+    {
+        let _ = data_dir;
+        check_secret_files_non_unix()
+    }
+    #[cfg(unix)]
+    {
+        let Some(data_dir) = data_dir else {
+            return DoctorCheck::ok("skipped: no local data directory to check");
+        };
+        let identity_dir =
+            crate::secret_file_inventory::resolve_default_identity_dir_for_data_dir(data_dir);
+        check_secret_files_in(data_dir, identity_dir.as_deref())
+    }
+}
+
+#[cfg(unix)]
+fn check_secret_files_in(data_dir: &Path, identity_dir: Option<&Path>) -> DoctorCheck {
+    use crate::secret_file_inventory::{format_shell_path, scan_secret_inventory, SecretEntryKind};
+
+    let scan = scan_secret_inventory(data_dir, identity_dir);
+    let mut findings = Vec::new();
+    let mut file_count = 0usize;
+
+    for entry in &scan.entries {
+        match entry.kind {
+            SecretEntryKind::Symlink => {
+                findings.push(format!("symlink (not followed): {}", entry.path.display()));
+            }
+            SecretEntryKind::Directory => {
+                if entry.mode & 0o077 != 0 {
+                    findings.push(format!("chmod 700 {}", format_shell_path(&entry.path)));
+                }
+            }
+            SecretEntryKind::File => {
+                file_count += 1;
+                if entry.mode & 0o077 != 0 {
+                    findings.push(format!("chmod 600 {}", format_shell_path(&entry.path)));
+                }
+            }
+        }
+    }
+
+    for (path, err) in &scan.read_errors {
+        findings.push(format!("cannot inspect {}: {err}", path.display()));
+    }
+
+    findings.sort();
+    findings.dedup();
+
+    if !findings.is_empty() {
+        const PREVIEW_LIMIT: usize = 8;
+        let shown = findings.len().min(PREVIEW_LIMIT);
+        let mut detail = format!(
+            "secret file permission issues found: {}",
+            findings[..shown].join("; ")
+        );
+        if findings.len() > PREVIEW_LIMIT {
+            detail = format!("{detail}; and {} more", findings.len() - PREVIEW_LIMIT);
+        }
+        return DoctorCheck::warn(
+            detail,
+            Some(serde_json::json!({
+                "issues": findings,
+                "issue_count": findings.len(),
+            })),
+        );
+    }
+
+    if (!scan.data_dir_present && !scan.identity_dir_present) || file_count == 0 {
+        DoctorCheck::ok("not created yet, the daemon has not run once")
+    } else {
+        DoctorCheck::ok("secret files and directories are owner-only")
+    }
+}
+
 fn write_doctor_text(report: &DoctorReport, out: &mut dyn Write) -> Result<()> {
     writeln!(out, "Running diagnostics...\n")?;
     for (name, check) in [
@@ -3057,6 +3159,7 @@ fn write_doctor_text(report: &DoctorReport, out: &mut dyn Write) -> Result<()> {
         ("Store integrity", &report.store_integrity),
         ("Upgrade", &report.upgrade),
         ("Supervisor", &report.supervisor),
+        ("Secret files", &report.secret_files),
     ] {
         let label = match check.status {
             DoctorCheckStatus::Ok => "OK",
@@ -3074,9 +3177,10 @@ fn write_doctor_text(report: &DoctorReport, out: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
-/// Five-check summary when the daemon cannot be addressed at all
-/// (named instance with no `api.port`, or equivalent discovery failure):
-/// the four daemon checks fail while `supervisor` stays non-failing.
+/// Summary when the daemon cannot be addressed at all (named instance with
+/// no `api.port`, or equivalent discovery failure): the four daemon checks
+/// fail while `supervisor` and `secret_files` stay non-failing. The caller
+/// that resolves the local data directory populates `secret_files`.
 pub(crate) fn unreachable_doctor_report(detail: impl Into<String>) -> DoctorReport {
     let detail = detail.into();
     DoctorReport::from_checks(
@@ -3085,6 +3189,7 @@ pub(crate) fn unreachable_doctor_report(detail: impl Into<String>) -> DoctorRepo
         DoctorCheck::fail("skipped: daemon unreachable"),
         DoctorCheck::fail("skipped: daemon unreachable"),
         crate::lifecycle::supervisor::supervisor_check(None),
+        DoctorCheck::ok("skipped: data directory not checked"),
     )
 }
 
@@ -3185,12 +3290,10 @@ pub(crate) fn doctor_unreachable_with_key_path(
     if let Some(check) = key_path.and_then(|path| down_key_health_check(path, name)) {
         report.key_health = check;
     }
-    let instance_dir = dirs::data_dir().map(|data| match name {
-        Some(name) => data.join(format!("x0x-{name}")),
-        None => data.join("x0x"),
-    });
+    let instance_dir = crate::secret_file_inventory::resolve_instance_data_dir(name);
     report.upgrade = down_upgrade_check(instance_dir.as_deref());
     report.supervisor = crate::lifecycle::supervisor::supervisor_check(instance_dir.as_deref());
+    report.secret_files = check_secret_files(instance_dir.as_deref());
     let bundle_err = (|| -> Result<()> {
         if let Some(target) = resolve_doctor_bundle_path(bundle)? {
             write_doctor_bundle(serde_json::json!({ "error": detail }), &report, &target)?;
@@ -3204,7 +3307,7 @@ pub(crate) fn doctor_unreachable_with_key_path(
 /// `x0x doctor` — run diagnostics against the daemon.
 ///
 /// With `--json`, prints one summary object (connectivity, key health, store
-/// integrity, upgrade, supervisor). Exits non-zero when any check is `fail`. With
+/// integrity, upgrade, supervisor, secret files). Exits non-zero when any check is `fail`. With
 /// `--bundle` (#1354), writes the redacted diagnostic bundle before the
 /// summary; a bundle write failure is an error but never empties stdout.
 pub async fn doctor(client: &DaemonClient, bundle: Option<Option<&Path>>) -> Result<()> {
@@ -4219,6 +4322,72 @@ fn job_data_dir(
     })
 }
 
+/// `Some(true)` when `loginctl show-user <user> -p Linger` says `Linger=yes`,
+/// `Some(false)` for `Linger=no`, and `None` when the answer is missing or
+/// not understood (#2695).
+#[cfg(any(test, target_os = "linux"))]
+fn parse_loginctl_linger(stdout: &str) -> Option<bool> {
+    stdout.lines().find_map(|line| match line.trim() {
+        "Linger=yes" => Some(true),
+        "Linger=no" => Some(false),
+        _ => None,
+    })
+}
+
+/// The one-line warning printed by Linux `x0x autostart` when systemd linger
+/// is off for `user`: the user service stops at logout. It only tells the
+/// user how to turn linger on; x0x never runs `loginctl enable-linger`
+/// itself, because that is a system-level change (#2695).
+#[cfg(any(test, target_os = "linux"))]
+fn linger_logout_warning(user: &str, linger: Option<bool>) -> Option<String> {
+    if linger != Some(false) || user.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Note: systemd linger is off for {user}, so the x0x user service stops when you log out. \
+         To keep it running after logout, run: loginctl enable-linger {user}"
+    ))
+}
+
+/// The current login name (`id -un`, else `USER`, else `LOGNAME`).
+#[cfg(target_os = "linux")]
+fn current_login_name() -> Option<String> {
+    let from_id = system_command("id")
+        .arg("-un")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string());
+    from_id
+        .into_iter()
+        .chain(
+            ["USER", "LOGNAME"]
+                .into_iter()
+                .filter_map(|key| std::env::var(key).ok()),
+        )
+        .map(|name| name.trim().to_string())
+        .find(|name| !name.is_empty())
+}
+
+/// After Linux `autostart` enables the user unit, warn when linger is off.
+/// Best effort: a missing or failing `loginctl` prints nothing and never
+/// fails autostart (#2695).
+#[cfg(target_os = "linux")]
+fn warn_if_linux_linger_off() {
+    let Some(user) = current_login_name() else {
+        return;
+    };
+    let linger = system_command("loginctl")
+        .args(["show-user", user.as_str(), "-p", "Linger"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| parse_loginctl_linger(&String::from_utf8_lossy(&out.stdout)));
+    if let Some(message) = linger_logout_warning(&user, linger) {
+        println!("{message}");
+    }
+}
+
 /// `x0x autostart` — configure daemon to start on boot. With `launcher`
 /// (macOS, opt-in while the launcher is dormant) the launchd job runs the
 /// stable launcher installed next to x0xd, with its trial authority (#1379).
@@ -4272,6 +4441,8 @@ pub async fn autostart(name: Option<&str>, launcher: bool, cli: Option<&Path>) -
         println!("  systemctl --user start x0xd");
         println!("  systemctl --user status x0xd");
         println!("  systemctl --user stop x0xd");
+        // #2695: a user unit stops at logout unless linger is on; warn only.
+        warn_if_linux_linger_off();
     }
 
     #[cfg(target_os = "macos")]
@@ -6037,6 +6208,73 @@ fn find_x0xd() -> Result<std::path::PathBuf> {
 }
 
 #[cfg(test)]
+mod linux_linger_warning_tests {
+    use super::*;
+
+    #[test]
+    fn parses_linger_yes_no_and_unknown() {
+        assert_eq!(parse_loginctl_linger("Linger=yes\n"), Some(true));
+        assert_eq!(parse_loginctl_linger("Linger=no\n"), Some(false));
+        assert_eq!(parse_loginctl_linger("  Linger=no  "), Some(false));
+        assert_eq!(parse_loginctl_linger("Linger=maybe\n"), None);
+        assert_eq!(parse_loginctl_linger(""), None);
+        assert_eq!(
+            parse_loginctl_linger("Failed to get user: No such process"),
+            None
+        );
+    }
+
+    #[test]
+    fn linger_no_warns_and_names_enable_linger() {
+        let msg = linger_logout_warning("alice", parse_loginctl_linger("Linger=no\n"))
+            .expect("linger off warns");
+        assert!(msg.contains("stops when you log out"), "{msg}");
+        assert!(msg.contains("loginctl enable-linger alice"), "{msg}");
+        assert!(!msg.contains('\n'), "one line: {msg}");
+    }
+
+    #[test]
+    fn linger_yes_or_unreadable_is_silent() {
+        assert!(linger_logout_warning("alice", parse_loginctl_linger("Linger=yes\n")).is_none());
+        assert!(linger_logout_warning("alice", parse_loginctl_linger("")).is_none());
+        assert!(linger_logout_warning("alice", None).is_none());
+        assert!(linger_logout_warning("", Some(false)).is_none());
+    }
+
+    #[test]
+    fn linux_autostart_warns_about_linger_but_never_enables_it() {
+        let source = include_str!("service.rs");
+        let linux_branch = source
+            .split("let unit_path = unit_dir.join(\"x0xd.service\");")
+            .nth(1)
+            .and_then(|rest| rest.split("#[cfg(target_os = \"macos\")]").next())
+            .unwrap_or_default();
+        assert!(linux_branch.contains("warn_if_linux_linger_off();"));
+        let helper = source
+            .split("fn warn_if_linux_linger_off() {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .unwrap_or_default();
+        assert!(helper.contains("\"loginctl\""));
+        assert!(helper.contains("\"show-user\""));
+        assert!(
+            !helper.contains("enable-linger"),
+            "autostart must not turn linger on itself"
+        );
+        // enable-linger appears only inside the warning text.
+        let executed = source
+            .lines()
+            .filter(|line| line.contains("enable-linger"))
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .filter(|line| !line.contains("run: loginctl enable-linger"))
+            .filter(|line| !line.contains("contains("))
+            .filter(|line| !line.contains("assert"))
+            .count();
+        assert_eq!(executed, 0, "enable-linger must never be executed");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -6274,6 +6512,7 @@ mod tests {
                 "x0xd.service is crash-looping; Fix: x0x stop",
                 Some(serde_json::json!({ "checked": true, "n_restarts": 3 })),
             ),
+            DoctorCheck::ok("no secret files need a tighter mode"),
         );
         assert!(report.ok);
         let parsed = assert_doctor_json_stdout(&report, true);
@@ -6560,6 +6799,7 @@ mod tests {
                     "connectivity",
                     "key_health",
                     "ok",
+                    "secret_files",
                     "store_integrity",
                     "supervisor",
                     "upgrade"
@@ -8334,8 +8574,16 @@ mod tests {
         // through launcher_refusal_check; this proves it does not scan the
         // whole directory.
         let key_canary = format!("secret-machine-key-{:016x}", 0xdeadbeef_cafebabe_u64);
-        std::fs::write(instance_dir.join("machine.key"), key_canary.as_bytes())
-            .expect("write key canary");
+        let key_path = instance_dir.join("machine.key");
+        std::fs::write(&key_path, key_canary.as_bytes()).expect("write key canary");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&instance_dir, std::fs::Permissions::from_mode(0o700))
+                .expect("tighten instance dir");
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))
+                .expect("tighten key canary");
+        }
 
         // Write the bundle by calling the real function. Use a fixed path
         // inside the instance dir so it stays within the test's sandbox.
@@ -11265,6 +11513,306 @@ mod tests {
             StartConfigHandover::Skip
         );
         Ok(())
+    }
+
+    #[test]
+    fn secret_files_missing_and_empty_data_dir_are_ok_informational() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("never-created");
+        let missing_check = check_secret_files(Some(&missing));
+        assert_eq!(missing_check.status, DoctorCheckStatus::Ok);
+
+        let empty = dir.path().join("empty-data");
+        std::fs::create_dir(&empty).expect("create empty data dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700");
+        }
+        let empty_check = check_secret_files(Some(&empty));
+        assert_eq!(empty_check.status, DoctorCheckStatus::Ok);
+
+        let none_check = check_secret_files(None);
+        assert_eq!(none_check.status, DoctorCheckStatus::Ok);
+
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                missing_check.detail,
+                "not created yet, the daemon has not run once"
+            );
+            assert_eq!(
+                empty_check.detail,
+                "not created yet, the daemon has not run once"
+            );
+            assert!(
+                none_check.detail.contains("skipped"),
+                "{}",
+                none_check.detail
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_files_owner_only_files_and_dirs_are_ok() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("x0x");
+        let identity = dir.path().join(".x0x");
+
+        for d in [
+            data.clone(),
+            data.join("identity"),
+            data.join("harnesses"),
+            data.join("harnesses").join("claude"),
+            data.join("sync"),
+            data.join("treekem"),
+            identity.clone(),
+        ] {
+            std::fs::create_dir_all(&d).expect("mkdir");
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700");
+        }
+
+        for (file, mode) in [
+            (data.join("api-token"), 0o600),
+            (data.join("contacts.json"), 0o600),
+            (data.join("history.db"), 0o600),
+            (data.join("history.db-wal"), 0o600),
+            (data.join("history.db-shm"), 0o600),
+            (data.join("sticky-capabilities.json"), 0o400),
+            (data.join("harnesses").join("peers.json"), 0o600),
+            (
+                data.join("harnesses").join("claude").join("rider.token"),
+                0o600,
+            ),
+            (data.join("sync").join("records.json"), 0o600),
+            (data.join("treekem").join("group.snap"), 0o600),
+            (identity.join("user.key"), 0o600),
+            (data.join("daemon.log"), 0o644),
+        ] {
+            std::fs::write(&file, b"payload").expect("write");
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode))
+                .expect("chmod file");
+        }
+
+        let check = check_secret_files_in(&data, Some(&identity));
+        assert_eq!(check.status, DoctorCheckStatus::Ok, "{}", check.detail);
+        assert!(!check.detail.contains("chmod"), "{}", check.detail);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_files_loose_file_warns_with_chmod_and_never_reads_contents() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("x0x");
+        std::fs::create_dir(&data).expect("mkdir data");
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700");
+
+        let token_canary = "CANARY-API-TOKEN-NEVER-LEAK";
+        let contacts_canary = "CANARY-CONTACTS-NEVER-LEAK";
+        let wal_canary = "CANARY-WAL-NEVER-LEAK";
+        let owner_canary = "CANARY-OWNER-NEVER-LEAK";
+
+        let token = data.join("api-token");
+        let contacts = data.join("contacts.json");
+        let wal = data.join("history.db-wal");
+        let owner = data.join("owner.json");
+
+        std::fs::write(&token, token_canary.as_bytes()).expect("write token");
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 0644 token");
+
+        std::fs::write(&contacts, contacts_canary.as_bytes()).expect("write contacts");
+        std::fs::set_permissions(&contacts, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 0644 contacts");
+
+        std::fs::write(&wal, wal_canary.as_bytes()).expect("write wal");
+        std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o640))
+            .expect("chmod 0640 wal");
+
+        // Owner cannot read `0044`, proving the scanner inspects metadata only.
+        std::fs::write(&owner, owner_canary.as_bytes()).expect("write owner");
+        std::fs::set_permissions(&owner, std::fs::Permissions::from_mode(0o044))
+            .expect("chmod 0044 owner");
+
+        let check = check_secret_files_in(&data, None);
+        // Restore owner write/read before TempDir cleanup.
+        let _ = std::fs::set_permissions(&owner, std::fs::Permissions::from_mode(0o600));
+
+        assert_eq!(check.status, DoctorCheckStatus::Warn, "{}", check.detail);
+        for file in [&token, &contacts, &wal, &owner] {
+            let expected = format!(
+                "chmod 600 {}",
+                crate::secret_file_inventory::format_shell_path(file)
+            );
+            assert!(
+                check.detail.contains(&expected),
+                "detail missing {expected}: {}",
+                check.detail
+            );
+        }
+
+        let serialized = serde_json::to_string(&check).expect("serialize check");
+        for canary in [token_canary, contacts_canary, wal_canary, owner_canary] {
+            assert!(!serialized.contains(canary), "leaked canary {canary}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_files_loose_directories_warn_with_chmod_700() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("x0x");
+        let identity = dir.path().join(".x0x");
+        let harnesses = data.join("harnesses");
+        let sync = data.join("sync");
+        let treekem = data.join("treekem");
+
+        for d in [&data, &identity, &harnesses, &sync, &treekem] {
+            std::fs::create_dir_all(d).expect("mkdir");
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod 0755");
+        }
+
+        let check = check_secret_files_in(&data, Some(&identity));
+        assert_eq!(check.status, DoctorCheckStatus::Warn, "{}", check.detail);
+        for d in [&data, &identity, &harnesses, &sync, &treekem] {
+            let expected = format!(
+                "chmod 700 {}",
+                crate::secret_file_inventory::format_shell_path(d)
+            );
+            assert!(
+                check.detail.contains(&expected),
+                "detail missing {expected}: {}",
+                check.detail
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_files_symlinks_are_reported_and_not_followed() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("x0x");
+        std::fs::create_dir(&data).expect("mkdir data");
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700");
+
+        let outside_canary = "CANARY-OUTSIDE-SYMLINK-TARGET";
+        let outside_file = dir.path().join("outside-secret.txt");
+        std::fs::write(&outside_file, outside_canary.as_bytes()).expect("write outside");
+        std::fs::set_permissions(&outside_file, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod outside");
+
+        let outside_dir = dir.path().join("outside-dir");
+        std::fs::create_dir(&outside_dir).expect("mkdir outside dir");
+        std::fs::set_permissions(&outside_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod outside dir");
+        let outside_child = outside_dir.join("records.json");
+        std::fs::write(&outside_child, b"outside-sync").expect("write outside child");
+        std::fs::set_permissions(&outside_child, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod outside child");
+
+        let file_link = data.join("api-token");
+        let dir_link = data.join("sync");
+        let dangling_link = data.join("contacts.json");
+        symlink(&outside_file, &file_link).expect("symlink file");
+        symlink(&outside_dir, &dir_link).expect("symlink dir");
+        symlink(dir.path().join("does-not-exist"), &dangling_link).expect("symlink dangling");
+
+        let check = check_secret_files_in(&data, None);
+        assert_eq!(check.status, DoctorCheckStatus::Warn, "{}", check.detail);
+        assert!(
+            !check.detail.contains("chmod "),
+            "must never suggest chmod on symlinks: {}",
+            check.detail
+        );
+        for link in [&file_link, &dir_link, &dangling_link] {
+            let expected = format!("symlink (not followed): {}", link.display());
+            assert!(
+                check.detail.contains(&expected),
+                "missing symlink report {expected}: {}",
+                check.detail
+            );
+        }
+        assert!(!check.detail.contains(&outside_file.display().to_string()));
+        assert!(!check.detail.contains(&outside_child.display().to_string()));
+        assert!(!check.detail.contains(outside_canary));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_files_warn_never_fails_doctor_and_is_included_in_report_and_bundle() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("x0x");
+        std::fs::create_dir(&data).expect("mkdir data");
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700");
+
+        let secret_canary = "CANARY-BUNDLE-SECRET-VALUE";
+        let token = data.join("api-token");
+        std::fs::write(&token, secret_canary.as_bytes()).expect("write token");
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 0644");
+
+        let secret_check = check_secret_files_in(&data, None);
+        assert_eq!(secret_check.status, DoctorCheckStatus::Warn);
+
+        let report = DoctorReport::from_checks(
+            DoctorCheck::ok("healthy, 1 peers"),
+            DoctorCheck::ok("agent_id=abc"),
+            DoctorCheck::ok("0 store(s) readable"),
+            DoctorCheck::ok("up to date (0.1.0)"),
+            DoctorCheck::ok("no supervisor problem"),
+            secret_check,
+        );
+        assert!(report.ok, "secret_files warning must not fail doctor");
+
+        let json_val = assert_doctor_json_stdout(&report, true);
+        assert_eq!(json_val["secret_files"]["status"], "warn");
+        assert!(
+            json_val["secret_files"]["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("chmod 600")),
+            "{json_val}"
+        );
+
+        let mut text_out = Vec::new();
+        finish_doctor_write(crate::cli::OutputFormat::Text, &report, &mut text_out)
+            .expect("text write exits zero");
+        let text = String::from_utf8(text_out).expect("utf-8");
+        assert!(text.contains("Secret files: WARN"), "{text}");
+
+        let bundle = doctor_bundle_value(serde_json::json!({ "status": "healthy" }), &report)
+            .expect("bundle value");
+        assert_eq!(bundle["doctor"]["ok"], true);
+        assert_eq!(bundle["doctor"]["secret_files"]["status"], "warn");
+        let bundle_str = serde_json::to_string(&bundle).expect("serialize bundle");
+        assert!(!bundle_str.contains(secret_canary));
+    }
+
+    #[test]
+    fn secret_files_non_unix_path_is_ok_skipped() {
+        let check = check_secret_files_non_unix();
+        assert_eq!(check.status, DoctorCheckStatus::Ok);
+        assert!(
+            check.detail.contains("skipped"),
+            "expected skipped detail, got: {}",
+            check.detail
+        );
     }
 }
 

@@ -34,6 +34,21 @@ fn gui_html_is_valid() {
 /// Closes the historical parity gap `Send + receive-ACK / GUI` by proving
 /// the composer (a) renders the checkbox and (b) wires it to
 /// `require_ack_ms` on the `/direct/send` body.
+/// #2473: topic subscriptions default to trusted publishers. The GUI shows
+/// chat from every group member, so each of its subscribe frames opts out.
+#[test]
+fn gui_topic_subscriptions_accept_any_verified_publisher() {
+    let html = x0x_gui::INDEX_HTML;
+    let frames: Vec<&str> = html
+        .lines()
+        .filter(|line| line.contains("wsSend({type:'subscribe'"))
+        .collect();
+    assert_eq!(frames.len(), 2, "{frames:?}");
+    for frame in frames {
+        assert!(frame.contains("publishers:'anyone'"), "{frame}");
+    }
+}
+
 #[test]
 fn gui_dm_composer_exposes_require_ack_toggle() {
     let html = x0x_gui::INDEX_HTML;
