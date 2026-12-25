@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Accept direct messages without trusting the sender (#2877):** `POST /contacts/:agent_id/dm-allow` (`x0x contacts allow-dm`) stores a local, unsigned record that delivers one agent's direct messages. It needs no `user.key` and no earlier message, so two daemons without an owner can start a conversation. `DELETE` on the same path (`x0x contacts revoke-dm`) removes it, and `POST /direct/requests/:id/accept` takes `allow_dm: true` (`--allow-dm`). The record does not change contact trust and gives no pubsub, rider-target, exec, connect or call rights. It is bound to the agent's verified owner, if it has one, and a block or revocation deletes it. `GET /contacts` gains `dm_allowed` and `dm_standing`.
+
 ## [0.68.0] - 2026-12-25
 
 ### Breaking and behaviour changes

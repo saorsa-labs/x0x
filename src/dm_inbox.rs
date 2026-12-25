@@ -10,6 +10,7 @@ use crate::dm::{
     EnvelopeBuilder, InFlightAcks, RecentDeliveryCache, DM_PROTOCOL_DURABLE_ACK, DM_PROTOCOL_V1,
     DM_PROTOCOL_VERSION, MAX_ENVELOPE_BYTES,
 };
+use crate::dm_admission::{DmAcceptReason, DmAdmission};
 use crate::error::{NetworkError, NetworkResult};
 use crate::gossip::{PubSubManager, PubSubMessage, SigningContext, Subscription};
 use crate::groups::kem_envelope::AgentKemKeypair;
@@ -4624,9 +4625,10 @@ impl InboxPipeline {
                 .is_some_and(|validator| validator(payload))
     }
 
-    /// Exempt Trusted/pinned contacts, Known contacts, cached same-owner peers,
-    /// and active protected group co-members / issued-grant parties from the
-    /// stranger pre-decrypt rate limit. Grant holders without a contact or
+    /// Exempt Trusted/pinned contacts, Known contacts, agents with a local
+    /// DM-allow record, cached same-owner peers, and active protected group
+    /// co-members / issued-grant parties from the stranger pre-decrypt rate
+    /// limit. Grant holders without a contact or
     /// cached relationship still spend a stranger token pre-decrypt and resolve
     /// to `Accept` post-decrypt so pre-decrypt never blocks on an async grant scan.
     async fn is_pre_decrypt_rate_limit_exempt(
@@ -4641,7 +4643,14 @@ impl InboxPipeline {
         ) {
             return true;
         }
-        if is_relationship_peer_in(&self.authenticated_machine_bindings, *sender_agent_id).await {
+        if self
+            .contacts
+            .read()
+            .await
+            .dm_allow(sender_agent_id)
+            .is_some()
+            || is_relationship_peer_in(&self.authenticated_machine_bindings, *sender_agent_id).await
+        {
             return true;
         }
         if let (Some(owner_trust), Some(discovery_cache)) =
@@ -4660,15 +4669,15 @@ impl InboxPipeline {
     }
 
     /// Post-decrypt allowlist evaluation: same-owner, `Trusted` / pinned-match,
-    /// or current issued `Dm` `ShareGrant`. Returns `(decision, evidence_busy)`;
-    /// when `evidence_busy` is `true`, `decision` is the fresh non-`Accept`
+    /// current issued `Dm` `ShareGrant`, or a local DM-allow record. When the
+    /// result is `evidence_busy`, its decision is the fresh non-`Accept`
     /// contact-store base decision (never a stale Phase-A `Accept`).
     async fn evaluate_post_decrypt_trust(
         &self,
         sender_agent_id: &AgentId,
         sender_machine_id: &MachineId,
         origin_authenticated: bool,
-    ) -> (TrustDecision, bool) {
+    ) -> DmAdmission {
         let base = {
             let store = self.contacts.read().await;
             TrustEvaluator::new(&store).evaluate(&TrustContext {
@@ -4676,15 +4685,14 @@ impl InboxPipeline {
                 machine_id: sender_machine_id,
             })
         };
-        if matches!(
-            base,
-            TrustDecision::Accept
-                | TrustDecision::RejectBlocked
-                | TrustDecision::RejectMachineMismatch
-        ) {
-            return (base, false);
+        match base {
+            TrustDecision::Accept => return DmAdmission::accepted(DmAcceptReason::Trusted),
+            TrustDecision::RejectBlocked | TrustDecision::RejectMachineMismatch => {
+                return DmAdmission::not_accepted(base);
+            }
+            TrustDecision::Unknown | TrustDecision::AcceptWithFlag => {}
         }
-        let mut decision = if let (Some(owner_trust), Some(discovery_cache)) =
+        let decision = if let (Some(owner_trust), Some(discovery_cache)) =
             (&self.owner_trust, &self.discovery_cache)
         {
             match owner_trust
@@ -4698,89 +4706,96 @@ impl InboxPipeline {
                 )
                 .await
             {
-                crate::owner_trust::NonblockingEval::Done(pair) => pair.decision,
+                crate::owner_trust::NonblockingEval::Done(pair) => {
+                    if pair.owner_trusted && pair.decision == TrustDecision::Accept {
+                        return DmAdmission::accepted(DmAcceptReason::SameOwner);
+                    }
+                    pair.decision
+                }
                 crate::owner_trust::NonblockingEval::Busy => {
-                    let non_accept_base = if base == TrustDecision::Accept {
-                        TrustDecision::Unknown
-                    } else {
-                        base
-                    };
-                    return (non_accept_base, true);
+                    return DmAdmission::busy(base);
                 }
             }
         } else {
             base
         };
-        if matches!(
-            decision,
-            TrustDecision::RejectBlocked | TrustDecision::RejectMachineMismatch
-        ) {
-            return (decision, false);
+        match decision {
+            TrustDecision::Accept => return DmAdmission::accepted(DmAcceptReason::Trusted),
+            TrustDecision::RejectBlocked | TrustDecision::RejectMachineMismatch => {
+                return DmAdmission::not_accepted(decision);
+            }
+            TrustDecision::Unknown | TrustDecision::AcceptWithFlag => {}
         }
-        if matches!(
-            decision,
-            TrustDecision::Unknown | TrustDecision::AcceptWithFlag
-        ) {
-            if let (Some(owner_trust), Some(discovery_cache)) =
-                (&self.owner_trust, &self.discovery_cache)
+        if let (Some(owner_trust), Some(discovery_cache)) =
+            (&self.owner_trust, &self.discovery_cache)
+        {
+            match owner_trust
+                .is_same_owner_certified_dm_eval(
+                    discovery_cache,
+                    &self.revocation_set,
+                    sender_agent_id,
+                    sender_machine_id,
+                    origin_authenticated,
+                )
+                .await
             {
-                match owner_trust
-                    .is_same_owner_certified_dm_eval(
-                        discovery_cache,
-                        &self.revocation_set,
-                        sender_agent_id,
-                        sender_machine_id,
-                        origin_authenticated,
-                    )
-                    .await
-                {
-                    crate::owner_trust::NonblockingEval::Done(true) => {
-                        let fresh = {
-                            let store = self.contacts.read().await;
-                            TrustEvaluator::new(&store).evaluate(&TrustContext {
-                                agent_id: sender_agent_id,
-                                machine_id: sender_machine_id,
-                            })
-                        };
-                        if matches!(
-                            fresh,
-                            TrustDecision::RejectBlocked | TrustDecision::RejectMachineMismatch
-                        ) {
-                            return (fresh, false);
-                        }
-                        decision = TrustDecision::Accept;
+                crate::owner_trust::NonblockingEval::Done(true) => {
+                    let fresh = {
+                        let store = self.contacts.read().await;
+                        TrustEvaluator::new(&store).evaluate(&TrustContext {
+                            agent_id: sender_agent_id,
+                            machine_id: sender_machine_id,
+                        })
+                    };
+                    if matches!(
+                        fresh,
+                        TrustDecision::RejectBlocked | TrustDecision::RejectMachineMismatch
+                    ) {
+                        return DmAdmission::not_accepted(fresh);
                     }
-                    crate::owner_trust::NonblockingEval::Done(false) => {}
-                    crate::owner_trust::NonblockingEval::Busy => {
-                        let non_accept_base = if base == TrustDecision::Accept {
-                            TrustDecision::Unknown
-                        } else {
-                            base
-                        };
-                        return (non_accept_base, true);
-                    }
+                    return DmAdmission::accepted(DmAcceptReason::SameOwner);
+                }
+                crate::owner_trust::NonblockingEval::Done(false) => {}
+                crate::owner_trust::NonblockingEval::Busy => {
+                    return DmAdmission::busy(base);
                 }
             }
         }
-        if matches!(
-            decision,
-            TrustDecision::Unknown | TrustDecision::AcceptWithFlag
-        ) {
-            if let Some(gate) = &self.share_grant_gate {
-                if gate
-                    .dm_allowed(
-                        &self.contacts,
-                        &self.revocation_set,
-                        sender_agent_id,
-                        sender_machine_id,
-                    )
-                    .await
-                {
-                    decision = TrustDecision::Accept;
-                }
+        if let Some(gate) = &self.share_grant_gate {
+            if gate
+                .dm_allowed(
+                    &self.contacts,
+                    &self.revocation_set,
+                    sender_agent_id,
+                    sender_machine_id,
+                )
+                .await
+            {
+                return DmAdmission::accepted(DmAcceptReason::ShareGrant);
             }
         }
-        (decision, false)
+        if let (Some(owner_trust), Some(discovery_cache)) =
+            (&self.owner_trust, &self.discovery_cache)
+        {
+            match owner_trust
+                .local_dm_allow_eval(
+                    &self.contacts,
+                    discovery_cache,
+                    &self.revocation_set,
+                    sender_agent_id,
+                    sender_machine_id,
+                    origin_authenticated,
+                )
+                .await
+            {
+                crate::owner_trust::NonblockingEval::Done(true) => {
+                    return DmAdmission::local_dm_allow(decision);
+                }
+                crate::owner_trust::NonblockingEval::Done(false) => {}
+                crate::owner_trust::NonblockingEval::Busy => return DmAdmission::busy(decision),
+            }
+        }
+        DmAdmission::not_accepted(decision)
     }
 
     async fn try_verified_sender_owner(
@@ -5074,9 +5089,14 @@ impl InboxPipeline {
                 .await;
         }
 
-        let (decision, evidence_busy) = self
+        let admission = self
             .evaluate_post_decrypt_trust(&sender_agent_id, &sender_machine_id, origin_authenticated)
             .await;
+        let DmAdmission {
+            decision,
+            evidence_busy,
+            ..
+        } = admission;
         if !evidence_busy
             && matches!(
                 decision,
@@ -5187,8 +5207,7 @@ impl InboxPipeline {
                 .handle_payload_durable_with_busy(
                     envelope,
                     plaintext.payload,
-                    decision,
-                    evidence_busy,
+                    admission,
                     sender_machine_id,
                     origin_authenticated,
                     sender_pubkey,
@@ -5365,7 +5384,7 @@ impl InboxPipeline {
                 machine_id: sender_machine_id,
                 payload: plaintext.payload.clone(),
                 verified: origin_authenticated,
-                trust_decision: Some(decision),
+                trust_decision: Some(admission.beyond_dm()),
                 received_at_unix_ms: now_unix_ms(),
                 request_id: envelope.request_id,
                 completion: None,
@@ -5514,8 +5533,10 @@ impl InboxPipeline {
         self.handle_payload_durable_with_busy(
             envelope,
             application_payload,
-            decision,
-            false,
+            match decision {
+                TrustDecision::Accept => DmAdmission::accepted(DmAcceptReason::Trusted),
+                other => DmAdmission::not_accepted(other),
+            },
             sender_machine_id,
             origin_authenticated,
             sender_pubkey,
@@ -5529,18 +5550,17 @@ impl InboxPipeline {
         &self,
         envelope: DmEnvelope,
         application_payload: Vec<u8>,
-        decision: TrustDecision,
-        evidence_busy: bool,
+        admission: DmAdmission,
         sender_machine_id: MachineId,
         origin_authenticated: bool,
         sender_pubkey: Vec<u8>,
         ack_legacy_bus: bool,
     ) -> DurableAckDecision {
-        let decision = if evidence_busy && decision == TrustDecision::Accept {
-            TrustDecision::Unknown
-        } else {
-            decision
-        };
+        let DmAdmission {
+            decision,
+            evidence_busy,
+            ..
+        } = admission;
         let sender_agent_id = AgentId(envelope.sender_agent_id);
         let request_id = envelope.request_id;
         let dedupe = envelope.dedupe_key();
@@ -5735,7 +5755,7 @@ impl InboxPipeline {
                     origin_authenticated,
                     request_id,
                     application_payload,
-                    Some(decision),
+                    Some(admission.beyond_dm()),
                 )
                 .await;
             let completion = match decision {
@@ -11572,6 +11592,74 @@ pub(crate) mod tests {
         );
     }
 
+    /// #2877: a local DM-allow record admits a stranger's gossip DM on a daemon
+    /// without an owner. A revoked machine and a block win.
+    #[tokio::test]
+    async fn issue2877_local_dm_allow_admits_until_revoked_or_blocked() {
+        let sender = test_keypair();
+        let machine = MachineKeypair::generate().expect("machine");
+        let mut harness = make_inbox_harness(&sender, None, None).await;
+        harness.pipeline.owner_trust = Some(crate::owner_trust::OwnerTrust::new(
+            None,
+            Arc::clone(&harness.pipeline.authenticated_machine_bindings),
+        ));
+        harness.pipeline.discovery_cache =
+            Some(Arc::new(RwLock::new(std::collections::HashMap::new())));
+        {
+            let mut contacts = harness.pipeline.contacts.write().await;
+            contacts.remove(&sender.agent_id());
+            contacts.allow_dm(&sender.agent_id(), None).expect("allow");
+        }
+
+        let message = attested_payload_message_at(
+            &harness,
+            &sender,
+            &machine,
+            0xE6,
+            now_unix_ms().saturating_add(5_000),
+        );
+        harness
+            .pipeline
+            .handle_incoming(message, false, crate::dm::DmAckIngress::Subscription)
+            .await;
+        let delivered = tokio::time::timeout(Duration::from_secs(2), harness.receiver.recv())
+            .await
+            .expect("the allowed DM must be delivered")
+            .expect("delivery stream closed");
+        assert_eq!(delivered.trust_decision, Some(TrustDecision::Accept));
+
+        let admission = harness
+            .pipeline
+            .evaluate_post_decrypt_trust(&sender.agent_id(), &machine.machine_id(), true)
+            .await;
+        assert_eq!(admission.reason, Some(DmAcceptReason::LocalDmAllow));
+        assert_eq!(admission.beyond_dm(), TrustDecision::Unknown);
+        let unproven = harness
+            .pipeline
+            .evaluate_post_decrypt_trust(&sender.agent_id(), &MachineId([0x5c; 32]), false)
+            .await;
+        assert_eq!(unproven, DmAdmission::not_accepted(TrustDecision::Unknown));
+
+        insert_machine_revocation(&harness, &machine).await;
+        let revoked = harness
+            .pipeline
+            .evaluate_post_decrypt_trust(&sender.agent_id(), &machine.machine_id(), true)
+            .await;
+        assert_eq!(revoked, DmAdmission::not_accepted(TrustDecision::Unknown));
+
+        harness
+            .pipeline
+            .contacts
+            .write()
+            .await
+            .set_trust(&sender.agent_id(), TrustLevel::Blocked);
+        let blocked = harness
+            .pipeline
+            .evaluate_post_decrypt_trust(&sender.agent_id(), &machine.machine_id(), true)
+            .await;
+        assert_eq!(blocked.decision, TrustDecision::RejectBlocked);
+    }
+
     /// An unattested ACK from a sender with a revoked machine must not
     /// resolve a waiter. A counter staying at zero is not that proof.
     #[tokio::test]
@@ -15136,8 +15224,7 @@ pub(crate) mod tests {
             .handle_payload_durable_with_busy(
                 envelope.clone(),
                 b"busy then ok".to_vec(),
-                TrustDecision::Accept,
-                true,
+                DmAdmission::busy(TrustDecision::Unknown),
                 machine,
                 true,
                 sender.public_key().as_bytes().to_vec(),
@@ -17887,8 +17974,7 @@ pub(crate) mod tests {
             .handle_payload_durable_with_busy(
                 env,
                 b"stale-accept-clamped".to_vec(),
-                TrustDecision::Accept,
-                true,
+                DmAdmission::busy(TrustDecision::Unknown),
                 sender_machine.machine_id(),
                 true,
                 sender.public_key().0.to_vec(),

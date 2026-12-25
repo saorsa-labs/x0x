@@ -391,6 +391,16 @@ const COVERED: &[CoveredEndpoint] = &[
         "/contacts/:agent_id/revocations",
         daemon_api_list_revocations
     ),
+    covered!(
+        Post,
+        "/contacts/:agent_id/dm-allow",
+        dm_allow_routes_work_without_a_user_key
+    ),
+    covered!(
+        Delete,
+        "/contacts/:agent_id/dm-allow",
+        dm_allow_routes_work_without_a_user_key
+    ),
     // ── Machines ────────────────────────────────────────────────────────
     covered!(Get, "/contacts/:agent_id/machines", "machines GET"),
     covered!(Post, "/contacts/:agent_id/machines", daemon_api_add_machine),

@@ -2318,6 +2318,11 @@ pub(in crate::server) struct AcceptDirectRequestBody {
     /// Defaults to `false` when omitted.
     #[serde(default)]
     trust_sender: Option<bool>,
+    /// Accept future DMs from the sender without trusting it: store a local
+    /// DM-allow record bound to the owner this request was held under. Cannot
+    /// be combined with `trust_sender: true`.
+    #[serde(default)]
+    allow_dm: bool,
     /// Accept and replay all queued requests from the same sender (oldest first).
     #[serde(default)]
     accept_all_from_sender: bool,
@@ -2511,7 +2516,7 @@ async fn revert_promotion_if_still_trusted(
         PreviousContactTrust::Absent => {
             let unchanged_placeholder = contacts.get(sender).is_some_and(|c| {
                 c.label.is_none() && c.machines.is_empty() && c.dm_capabilities.is_none()
-            });
+            }) && contacts.dm_allow(sender).is_none();
             if unchanged_placeholder {
                 contacts.remove(sender);
             } else {
@@ -2796,6 +2801,117 @@ pub(super) async fn release_queued_dms_for_trusted_sender(
     outcome.accepted_ids.len()
 }
 
+/// Accept the queued DM requests that `sender_agent_id`'s new DM-allow record
+/// admits. A request held under another owner than the record's stays queued.
+pub(super) async fn release_queued_dms_for_dm_allow(
+    state: &Arc<AppState>,
+    sender_agent_id: x0x::identity::AgentId,
+) -> usize {
+    let Some(record) = state.contacts.read().await.dm_allow(&sender_agent_id) else {
+        return 0;
+    };
+    let now_ms = now_unix_ms();
+    let store = Arc::clone(&state.dm_requests);
+    let queued = crate::history::run_blocking(move || {
+        store.list_for_sender_oldest_first(&hex::encode(sender_agent_id.0), now_ms)
+    })
+    .await;
+    let queued = match queued {
+        Ok(Ok(entries)) => entries,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "cannot read queued dm_requests for a DM-allow");
+            return 0;
+        }
+        Err(error) => {
+            tracing::warn!(%error, "cannot read queued dm_requests for a DM-allow");
+            return 0;
+        }
+    };
+    let mut admitted = Vec::new();
+    for entry in queued {
+        let Ok(machine) = parse_machine_id_hex(&entry.sender_machine_id) else {
+            continue;
+        };
+        let owner_matches = record
+            .owner
+            .is_none_or(|owner| hex::encode(owner.0) == entry.sender_user_id);
+        if owner_matches
+            && state
+                .agent
+                .owner_trust()
+                .local_dm_allow_eval(
+                    &state.contacts,
+                    state.agent.identity_discovery_cache().as_ref(),
+                    state.agent.revocation_set().as_ref(),
+                    &sender_agent_id,
+                    &machine,
+                    entry.origin_authenticated,
+                )
+                .await
+                == crate::owner_trust::NonblockingEval::Done(true)
+        {
+            admitted.push(entry.id);
+        }
+    }
+    if admitted.is_empty() {
+        return 0;
+    }
+    let store = Arc::clone(&state.dm_requests);
+    let claimed = crate::history::run_blocking(move || {
+        let mut claimed = Vec::with_capacity(admitted.len());
+        for id in admitted {
+            match store.take_by_id(&id, now_ms) {
+                Ok(Some(entry)) => claimed.push(entry),
+                Ok(None) => {}
+                // What is already claimed is out of the store and must still
+                // be delivered; the rest stays queued.
+                Err(error) => {
+                    tracing::warn!(%error, "cannot claim a queued dm_request for a DM-allow");
+                    break;
+                }
+            }
+        }
+        claimed
+    })
+    .await;
+    let claimed = match claimed {
+        Ok(claimed) => claimed,
+        Err(error) => {
+            tracing::warn!(%error, "cannot claim queued dm_requests for a DM-allow");
+            return 0;
+        }
+    };
+    let outcome = accept_claimed_requests(state, claimed, None).await;
+    if !outcome.failed_entries.is_empty() {
+        tracing::warn!(
+            accepted = outcome.accepted_ids.len(),
+            failed = outcome.failed_entries.len(),
+            "some queued dm_requests could not be released on a DM-allow and remain queued"
+        );
+    }
+    outcome.accepted_ids.len()
+}
+
+/// Put claimed requests back in the queue after `allow_dm` could not be
+/// stored, and answer the caller. Nothing was delivered.
+async fn refuse_allow_dm(
+    state: &AppState,
+    entries: Vec<x0x::dm_requests::DmRequestEntry>,
+    error: &x0x::contacts::DmAllowError,
+) -> axum::response::Response {
+    for entry in entries {
+        restore_claimed_request(Arc::clone(&state.dm_requests), entry, "allow_dm_failed").await;
+    }
+    match error {
+        x0x::contacts::DmAllowError::Blocked => {
+            api_error(StatusCode::CONFLICT, BLOCKED_SENDER_ACCEPT_ERROR).into_response()
+        }
+        x0x::contacts::DmAllowError::Storage(_) => {
+            api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
+        }
+    }
+}
+
 async fn grant_admits_queued_entry(
     state: &Arc<AppState>,
     grant: &x0x::share_grant::ShareGrant,
@@ -3015,9 +3131,10 @@ pub(in crate::server) async fn release_queued_dms_for_grant(
 }
 
 /// `POST /direct/requests/:id/accept` — approve a pending DM request,
-/// optionally promoting the sender to `Contact::Trusted`, committing the
-/// payload to `history.db`, and fanning it out to live DM subscribers
-/// (durable owner token only).
+/// optionally promoting the sender to `Contact::Trusted` or allowing its
+/// future DMs without trust (`allow_dm`), committing the payload to
+/// `history.db`, and fanning it out to live DM subscribers (durable owner
+/// token only).
 pub(in crate::server) async fn direct_requests_accept(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(actor): axum::extract::Extension<
@@ -3043,6 +3160,13 @@ pub(in crate::server) async fn direct_requests_accept(
     };
     let id = id.to_ascii_lowercase();
     let trust_sender = req.trust_sender.unwrap_or(false);
+    if trust_sender && req.allow_dm {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "allow_dm and trust_sender cannot both be true: a Trusted sender's DMs are already accepted",
+        )
+        .into_response();
+    }
     let now_ms = now_unix_ms();
 
     let store = Arc::clone(&state.dm_requests);
@@ -3090,6 +3214,22 @@ pub(in crate::server) async fn direct_requests_accept(
     if state.contacts.read().await.trust_level(&sender_agent_id) == TrustLevel::Blocked {
         return api_error(StatusCode::CONFLICT, BLOCKED_SENDER_ACCEPT_ERROR).into_response();
     }
+    let allow_owner = if req.allow_dm {
+        let owner = hex::decode(&peeked.sender_user_id)
+            .ok()
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+            .map(x0x::identity::UserId);
+        if owner.is_none() {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "stored request carries invalid sender_user_id",
+            )
+            .into_response();
+        }
+        owner
+    } else {
+        None
+    };
 
     // Atomically claim and remove the pending row(s) before replaying so
     // concurrent accept calls cannot double-deliver to SSE/WS/webhooks.
@@ -3131,8 +3271,36 @@ pub(in crate::server) async fn direct_requests_accept(
         }
     };
 
+    // Stored before the replay: the sender can answer the late ACK at once,
+    // and that message must find the record.
+    let allow = if let Some(owner) = allow_owner {
+        let stored = state
+            .contacts
+            .write()
+            .await
+            .allow_dm(&sender_agent_id, Some(owner));
+        match stored {
+            Ok(allow) => Some(allow),
+            Err(error) => return refuse_allow_dm(&state, entries, &error).await,
+        }
+    } else {
+        None
+    };
+
     let outcome =
         accept_claimed_requests(&state, entries, trust_sender.then_some(sender_agent_id)).await;
+
+    let dm_allowed = allow.is_some() && !outcome.accepted_ids.is_empty();
+    if let Some((written, previous)) = allow.filter(|_| !dm_allowed) {
+        if let Err(error) = state
+            .contacts
+            .write()
+            .await
+            .undo_allow_dm(&written, previous)
+        {
+            tracing::warn!(%error, "cannot save the removal of a DM-allow after a failed accept");
+        }
+    }
 
     if !outcome.accepted_ids.is_empty() {
         let _ = state.broadcast_tx.send(crate::server::sse::SseEvent {
@@ -3143,6 +3311,7 @@ pub(in crate::server) async fn direct_requests_accept(
                 "accepted_count": outcome.accepted_ids.len(),
                 "sender_agent_id": target.sender_agent_id,
                 "trusted_sender": outcome.promoted_sender,
+                "dm_allowed": dm_allowed,
             }),
         });
     }
@@ -3176,6 +3345,7 @@ pub(in crate::server) async fn direct_requests_accept(
                 "failed": outcome.failed_entries,
                 "sender_agent_id": target.sender_agent_id,
                 "trusted_sender": outcome.promoted_sender,
+                "dm_allowed": dm_allowed,
             })),
         )
             .into_response();
@@ -3189,6 +3359,7 @@ pub(in crate::server) async fn direct_requests_accept(
             "accepted_count": outcome.accepted_ids.len(),
             "sender_agent_id": target.sender_agent_id,
             "trusted_sender": outcome.promoted_sender,
+            "dm_allowed": dm_allowed,
         })),
     )
         .into_response()
@@ -5667,6 +5838,93 @@ mod tests {
             .query(&x0x::history::HistoryQuery::default())
             .expect("query history");
         assert_eq!(history_rows.len(), 1);
+    }
+
+    async fn accept_with(
+        state: &Arc<AppState>,
+        id: &str,
+        body: &'static [u8],
+    ) -> (StatusCode, serde_json::Value) {
+        let resp = direct_requests_accept(
+            State(Arc::clone(state)),
+            axum::extract::Extension(crate::server::rider_auth::ActorContext::Owner {
+                durable: true,
+            }),
+            axum::extract::Path(id.to_string()),
+            axum::body::Bytes::from_static(body),
+        )
+        .await;
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        (status, serde_json::from_slice(&bytes).expect("json"))
+    }
+
+    #[tokio::test]
+    async fn accept_allow_dm_stores_a_record_bound_to_the_request_owner() {
+        let (state, _dir) = super::super::named_groups::tests::secure_endpoint_test_state()
+            .await
+            .expect("test state");
+        let sender = x0x::identity::AgentKeypair::generate().expect("sender");
+        let id = enqueue_test_dm_request(&state, &sender, 0xD1, b"allow me");
+
+        let (status, body) =
+            accept_with(&state, &id, br#"{"allow_dm":true,"trust_sender":true}"#).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            state
+                .dm_requests
+                .get(&id, now_unix_ms())
+                .expect("get")
+                .is_some(),
+            "a refused accept leaves the request queued"
+        );
+        assert!(!state.contacts.read().await.contains(&sender.agent_id()));
+
+        let (status, body) =
+            accept_with(&state, &id, br#"{"allow_dm":true,"trust_sender":false}"#).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["trusted_sender"], false);
+        assert_eq!(body["dm_allowed"], true);
+        let contacts = state.contacts.read().await;
+        assert_eq!(
+            contacts.trust_level(&sender.agent_id()),
+            TrustLevel::Unknown
+        );
+        assert_eq!(
+            contacts.dm_allow(&sender.agent_id()).expect("record").owner,
+            Some(x0x::identity::UserId([0x66; 32]))
+        );
+    }
+
+    #[tokio::test]
+    async fn accept_without_allow_dm_or_of_a_blocked_sender_stores_no_record() {
+        let (state, _dir) = super::super::named_groups::tests::secure_endpoint_test_state()
+            .await
+            .expect("test state");
+        let sender = x0x::identity::AgentKeypair::generate().expect("sender");
+        let id = enqueue_test_dm_request(&state, &sender, 0xD2, b"once");
+        let (status, body) = accept_with(&state, &id, b"").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["dm_allowed"], false);
+        assert_eq!(
+            state.contacts.read().await.dm_allow(&sender.agent_id()),
+            None
+        );
+
+        let id = enqueue_test_dm_request(&state, &sender, 0xD3, b"blocked");
+        state
+            .contacts
+            .write()
+            .await
+            .set_trust(&sender.agent_id(), TrustLevel::Blocked);
+        let (status, body) = accept_with(&state, &id, br#"{"allow_dm":true}"#).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(
+            state.contacts.read().await.trust_level(&sender.agent_id()),
+            TrustLevel::Blocked
+        );
     }
 
     #[tokio::test]

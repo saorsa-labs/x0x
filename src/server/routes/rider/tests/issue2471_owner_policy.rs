@@ -339,6 +339,7 @@ impl Local {
             plumbing_validator: None,
             file_continuation: None,
             evidence_busy,
+            typed_route_decision: None,
         };
         crate::dispatch_raw_direct_after_gates_with_policy(
             agent.direct_messaging(),
@@ -1166,6 +1167,24 @@ async fn owner_allow_policy_admits_trusted_same_owner_and_dm_grant_targets() {
         not_allowed,
         "a grant without the Dm capability does not admit DMs"
     );
+
+    // #2877: a local DM-allow record admits inbound DMs only.
+    for remote in [&grant_holder, &exec_only] {
+        let mut contacts = local.state.contacts.write().await;
+        contacts.allow_dm(&remote.id(), None).unwrap();
+    }
+    let inbound = local
+        .state
+        .agent
+        .dm_allow_decision(&exec_only.id(), &exec_only.machine, true)
+        .await;
+    assert_eq!(inbound, (x0x::trust::TrustDecision::Accept, false));
+    assert_eq!(
+        local.refusal(&exec_only).await,
+        not_allowed,
+        "a DM-allowed sender is not a rider target"
+    );
+    assert_eq!(local.refusal(&grant_holder).await, None);
 }
 
 /// A restart empties the authenticated bindings. The evidence store keeps the

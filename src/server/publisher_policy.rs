@@ -118,6 +118,9 @@ pub(super) async fn stored_publisher_allowed(
 ///    ([`crate::owner_trust::OwnerTrust::try_authority_machine`]): a pinned
 ///    contact, an agent of the same owner, or an active share-grant holder.
 ///
+/// A local DM-allow record does not make a trusted publisher: it covers direct
+/// messages only (#2877).
+///
 /// Everything else is refused (fail closed), including a sender whose
 /// machine no authority store names and an evidence store that stays busy.
 /// Revoked and `Blocked` senders are already refused by gossip delivery;
@@ -182,12 +185,12 @@ pub(super) async fn publisher_is_trusted(state: &AppState, sender: &AgentId) -> 
             let Some(machine) = machine else {
                 return false;
             };
-            let (decision, busy) = state
+            let admission = state
                 .agent
                 .dm_allow_decision_nonblocking(sender, &machine)
                 .await;
-            if !busy {
-                return decision == TrustDecision::Accept;
+            if !admission.evidence_busy {
+                return admission.beyond_dm() == TrustDecision::Accept;
             }
         }
         let now = tokio::time::Instant::now();
@@ -572,6 +575,70 @@ mod tests {
             !local.trusted(&exec_only.id()).await,
             "an Exec-only grant does not make a publisher trusted"
         );
+    }
+
+    /// #2877: a local DM-allow record is not a publisher grant, and does not
+    /// take away the trust that a ShareGrant, the owner or a contact gives.
+    #[tokio::test]
+    async fn local_dm_allow_neither_gives_nor_removes_publisher_trust() {
+        let local = Local::new().await;
+        let other_user = UserKeypair::generate().unwrap();
+        let dm_only = Remote::new();
+        let holder = Remote::new();
+        let same_owner = Remote::new();
+        let contact = Remote::new();
+        for (remote, owner) in [
+            (&dm_only, &other_user),
+            (&holder, &other_user),
+            (&same_owner, &local.owner),
+            (&contact, &other_user),
+        ] {
+            local.announce(remote, Some(owner)).await;
+            local.bind(remote).await;
+        }
+        local.enroll(&same_owner).await;
+        local.set_trust(&contact, TrustLevel::Trusted).await;
+        let grants = crate::share_grant::ShareGrantStore::in_memory(
+            local.state.agent.agent_id(),
+            Some(local.owner.user_id()),
+        );
+        let now = now_secs();
+        let grant = crate::share_grant::ShareGrant::sign(
+            &local.owner,
+            [0x43; 32],
+            crate::share_grant::Grantee::Agent(holder.id()),
+            vec![local.state.agent.agent_id()],
+            vec![crate::share_grant::ShareCap::Dm],
+            now.saturating_sub(10),
+            now + 3_600,
+        )
+        .unwrap();
+        grants.accept(grant, now).await.unwrap();
+        local
+            .state
+            .agent
+            .owner_trust()
+            .install_share_grant_store(Arc::new(grants));
+
+        for remote in [&dm_only, &holder, &same_owner, &contact] {
+            local
+                .state
+                .contacts
+                .write()
+                .await
+                .allow_dm(&remote.id(), None)
+                .unwrap();
+        }
+        let admission = local
+            .state
+            .agent
+            .dm_allow_decision_nonblocking(&dm_only.id(), &dm_only.machine)
+            .await;
+        assert_eq!(admission.decision, TrustDecision::Accept, "control");
+        assert!(!local.trusted(&dm_only.id()).await, "DM-only sender");
+        assert!(local.trusted(&holder.id()).await, "ShareGrant holder");
+        assert!(local.trusted(&same_owner.id()).await, "same owner");
+        assert!(local.trusted(&contact.id()).await, "Trusted contact");
     }
 
     /// Grok audit High #1: a `Trusted` contact is not accepted blindly. It

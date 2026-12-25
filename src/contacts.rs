@@ -28,7 +28,7 @@
 //! one from it. An announcement refreshes the machine records of an agent
 //! that is already a contact.
 
-use crate::identity::{AgentId, MachineId};
+use crate::identity::{AgentId, MachineId, UserId};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -235,6 +235,36 @@ struct InteractionRecord {
     at: u64,
 }
 
+/// A local decision to accept direct messages from one agent.
+///
+/// It is unsigned and never leaves this daemon, so it works without a
+/// `user.key`. It admits direct messages only: the contact's trust level does
+/// not change, and [`crate::trust::TrustEvaluator`] does not read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DmAllowRecord {
+    /// The agent whose direct messages are accepted.
+    pub agent_id: AgentId,
+    /// The verified owner of the agent when it was allowed. The record has no
+    /// effect while the agent's verified owner is anyone else, or cannot be
+    /// verified. `None` when the agent had no verified owner: the record then
+    /// names the agent key alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<UserId>,
+    /// Unix timestamp when the agent was allowed.
+    pub allowed_at: u64,
+}
+
+/// Why [`ContactStore::allow_dm`] stored nothing.
+#[derive(Debug, thiserror::Error)]
+pub enum DmAllowError {
+    /// The contact is `Blocked` or its key is revoked.
+    #[error("the agent is blocked or revoked")]
+    Blocked,
+    /// The contacts file could not be written.
+    #[error("cannot save the contacts file: {0}")]
+    Storage(#[from] std::io::Error),
+}
+
 /// Shortest time between two saves that only an identity announcement caused.
 const ANNOUNCE_SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -253,6 +283,8 @@ pub struct ContactStore {
     /// Contacts whose label the local user set. A label without an entry may
     /// be a name the peer chose, for example from an imported card.
     local_labels: HashSet<[u8; 32]>,
+    /// Local DM-allow records. Never holds a blocked or revoked agent.
+    dm_allows: HashMap<[u8; 32], DmAllowRecord>,
     /// Whether the one-time removal of announce-created contacts has run.
     announce_prune_done: bool,
     storage_path: PathBuf,
@@ -274,6 +306,8 @@ struct ContactsFile {
     interactions: Vec<InteractionRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     local_labels: Vec<AgentId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    dm_allows: Vec<DmAllowRecord>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     announce_prune_done: bool,
 }
@@ -297,6 +331,7 @@ impl ContactStore {
             revocations: Vec::new(),
             interactions: HashMap::new(),
             local_labels: HashSet::new(),
+            dm_allows: HashMap::new(),
             announce_prune_done: false,
             storage_path,
             change_notify: None,
@@ -344,6 +379,9 @@ impl ContactStore {
         } else {
             self.local_labels.remove(&contact.agent_id.0);
         }
+        if contact.trust_level == TrustLevel::Blocked {
+            self.dm_allows.remove(&contact.agent_id.0);
+        }
         self.contacts.insert(contact.agent_id.0, contact);
         let _ = self.save();
     }
@@ -369,9 +407,112 @@ impl ContactStore {
         if result.is_some() {
             self.interactions.remove(&agent_id.0);
             self.local_labels.remove(&agent_id.0);
+            self.dm_allows.remove(&agent_id.0);
             let _ = self.save();
         }
         result
+    }
+
+    /// Accept direct messages from `agent_id`, bound to its verified `owner`.
+    ///
+    /// Creates an `Unknown` contact when there is none, and replaces an
+    /// earlier record. Returns the new record and the one it replaced.
+    ///
+    /// # Errors
+    ///
+    /// [`DmAllowError::Blocked`] for a blocked or revoked agent, and
+    /// [`DmAllowError::Storage`] when the record cannot be saved. Neither
+    /// changes the store.
+    pub fn allow_dm(
+        &mut self,
+        agent_id: &AgentId,
+        owner: Option<UserId>,
+    ) -> Result<(DmAllowRecord, Option<DmAllowRecord>), DmAllowError> {
+        if self.is_blocked(agent_id) || self.is_revoked(agent_id) {
+            return Err(DmAllowError::Blocked);
+        }
+        let now = now_secs();
+        let created = !self.contains(agent_id);
+        if created {
+            self.contacts.insert(
+                agent_id.0,
+                Contact {
+                    agent_id: *agent_id,
+                    trust_level: TrustLevel::Unknown,
+                    label: None,
+                    added_at: now,
+                    last_seen: None,
+                    identity_type: IdentityType::default(),
+                    machines: Vec::new(),
+                    dm_capabilities: None,
+                },
+            );
+        }
+        let record = DmAllowRecord {
+            agent_id: *agent_id,
+            owner,
+            allowed_at: now,
+        };
+        let previous = self.dm_allows.insert(agent_id.0, record);
+        if let Err(error) = self.save() {
+            self.restore_dm_allow(agent_id, previous);
+            if created {
+                self.contacts.remove(&agent_id.0);
+            }
+            return Err(error.into());
+        }
+        Ok((record, previous))
+    }
+
+    /// Undo [`Self::allow_dm`]: put `previous` back if `written` is still the
+    /// stored record. A later change, such as a block, stays.
+    ///
+    /// # Errors
+    ///
+    /// When the contacts file cannot be written.
+    pub fn undo_allow_dm(
+        &mut self,
+        written: &DmAllowRecord,
+        previous: Option<DmAllowRecord>,
+    ) -> std::io::Result<()> {
+        if self.dm_allow(&written.agent_id) != Some(*written) {
+            return Ok(());
+        }
+        self.restore_dm_allow(&written.agent_id, previous);
+        self.save()
+    }
+
+    fn restore_dm_allow(&mut self, agent_id: &AgentId, previous: Option<DmAllowRecord>) {
+        match previous {
+            Some(previous) => self.dm_allows.insert(agent_id.0, previous),
+            None => self.dm_allows.remove(&agent_id.0),
+        };
+    }
+
+    /// Remove the DM-allow record of `agent_id`. Returns whether there was one.
+    ///
+    /// # Errors
+    ///
+    /// When the contacts file cannot be written. The record is then gone from
+    /// memory but comes back at the next start.
+    pub fn remove_dm_allow(&mut self, agent_id: &AgentId) -> std::io::Result<bool> {
+        let removed = self.dm_allows.remove(&agent_id.0).is_some();
+        if removed {
+            self.save()?;
+        }
+        Ok(removed)
+    }
+
+    /// The DM-allow record of `agent_id`; never one for a blocked or revoked
+    /// agent.
+    ///
+    /// The record alone admits nothing: its owner binding must still hold.
+    #[must_use]
+    pub fn dm_allow(&self, agent_id: &AgentId) -> Option<DmAllowRecord> {
+        if self.is_blocked(agent_id) || self.is_revoked(agent_id) {
+            return None;
+        }
+        self.dm_allows.get(&agent_id.0).copied()
     }
 
     /// Set the trust level for an existing contact, or create a new entry.
@@ -395,6 +536,9 @@ impl ContactStore {
             dm_capabilities: None,
         });
         entry.trust_level = effective_trust;
+        if effective_trust == TrustLevel::Blocked {
+            self.dm_allows.remove(&agent_id.0);
+        }
         // When elevating trust to Known or Trusted, auto-upgrade identity_type
         // from the default Anonymous so the UI doesn't show a contradictory state.
         if matches!(effective_trust, TrustLevel::Known | TrustLevel::Trusted)
@@ -602,8 +746,9 @@ impl ContactStore {
     /// Whether `contact` holds nothing that the owner or a direct message
     /// put there: trust `Unknown`, no label, an identity type that was never
     /// changed, no pinned or labelled machine, no imported card, no
-    /// revocation and no recorded interaction. A daemon older than #2384
-    /// left such a contact for every agent that announced itself.
+    /// revocation, no recorded interaction and no DM-allow record. A daemon
+    /// older than #2384 left such a contact for every agent that announced
+    /// itself.
     fn is_prune_candidate(&self, contact: &Contact, min_age_secs: Option<u64>, now: u64) -> bool {
         contact.trust_level == TrustLevel::Unknown
             && contact.label.is_none()
@@ -615,6 +760,7 @@ impl ContactStore {
                 .all(|machine| !machine.pinned && machine.label.is_none())
             && !self.revoked_keys.contains(&contact.agent_id.0)
             && !self.interactions.contains_key(&contact.agent_id.0)
+            && !self.dm_allows.contains_key(&contact.agent_id.0)
             && min_age_secs.is_none_or(|age| now.saturating_sub(contact.added_at) >= age)
     }
 
@@ -836,6 +982,7 @@ impl ContactStore {
                 })
                 .collect(),
             local_labels: self.local_labels.iter().copied().map(AgentId).collect(),
+            dm_allows: self.dm_allows.values().copied().collect(),
             announce_prune_done: self.announce_prune_done,
         };
         let json = serde_json::to_string_pretty(&file)
@@ -864,6 +1011,11 @@ impl ContactStore {
             self.interactions.insert(record.agent_id.0, record.at);
         }
         self.local_labels = file.local_labels.into_iter().map(|agent| agent.0).collect();
+        self.dm_allows = file
+            .dm_allows
+            .into_iter()
+            .map(|record| (record.agent_id.0, record))
+            .collect();
         self.announce_prune_done = file.announce_prune_done;
         Ok(())
     }
@@ -969,6 +1121,108 @@ mod tests {
 
         store.set_trust(&id, TrustLevel::Blocked);
         assert!(store.is_blocked(&id));
+    }
+
+    #[test]
+    fn dm_allow_persists_and_keeps_an_unknown_contact() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let path = dir.path().join("contacts.json");
+        let owner = UserId([7; 32]);
+        let id = test_agent_id();
+        let mut store = ContactStore::new(path.clone());
+        let (record, previous) = store.allow_dm(&id, Some(owner)).expect("allow");
+        assert_eq!(previous, None);
+        assert_eq!(store.trust_level(&id), TrustLevel::Unknown);
+
+        let mut store = ContactStore::new(path.clone());
+        assert_eq!(store.dm_allow(&id), Some(record));
+        assert!(store.prune_candidates(None).is_empty());
+
+        assert!(store.remove_dm_allow(&id).expect("remove"));
+        assert!(!store.remove_dm_allow(&id).expect("remove again"));
+        assert_eq!(ContactStore::new(path).dm_allow(&id), None);
+    }
+
+    #[test]
+    fn block_revoke_and_removal_clear_a_dm_allow() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let path = dir.path().join("contacts.json");
+        let mut store = ContactStore::new(path.clone());
+
+        let blocked = test_agent_id();
+        store.allow_dm(&blocked, None).expect("allow");
+        store.set_trust(&blocked, TrustLevel::Blocked);
+        assert!(matches!(
+            store.allow_dm(&blocked, None),
+            Err(DmAllowError::Blocked)
+        ));
+        store.set_trust(&blocked, TrustLevel::Unknown);
+        assert_eq!(
+            store.dm_allow(&blocked),
+            None,
+            "an unblock restores nothing"
+        );
+
+        let replaced = test_agent_id();
+        store.allow_dm(&replaced, None).expect("allow");
+        let mut contact = store.get(&replaced).expect("contact").clone();
+        contact.trust_level = TrustLevel::Blocked;
+        store.add(contact);
+        store.set_trust(&replaced, TrustLevel::Unknown);
+        assert_eq!(store.dm_allow(&replaced), None);
+
+        let revoked = test_agent_id();
+        store.allow_dm(&revoked, None).expect("allow");
+        store.revoke(&revoked, "compromised");
+        assert_eq!(store.dm_allow(&revoked), None);
+        assert!(matches!(
+            store.allow_dm(&revoked, None),
+            Err(DmAllowError::Blocked)
+        ));
+
+        let removed = test_agent_id();
+        store.allow_dm(&removed, None).expect("allow");
+        store.remove(&removed);
+        store.set_trust(&removed, TrustLevel::Unknown);
+        assert_eq!(store.dm_allow(&removed), None);
+
+        let reloaded = ContactStore::new(path);
+        for id in [blocked, replaced, revoked, removed] {
+            assert_eq!(reloaded.dm_allow(&id), None);
+        }
+    }
+
+    #[test]
+    fn undo_allow_dm_restores_the_earlier_record_unless_it_changed() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let mut store = ContactStore::new(dir.path().join("contacts.json"));
+        let id = test_agent_id();
+        let (first, none) = store.allow_dm(&id, None).expect("allow");
+        let (second, previous) = store.allow_dm(&id, Some(UserId([8; 32]))).expect("allow");
+        assert_eq!(previous, Some(first));
+        store.undo_allow_dm(&second, previous).expect("undo");
+        assert_eq!(store.dm_allow(&id), Some(first));
+
+        store.set_trust(&id, TrustLevel::Blocked);
+        store.undo_allow_dm(&first, none).expect("undo");
+        store.set_trust(&id, TrustLevel::Unknown);
+        assert_eq!(store.dm_allow(&id), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn allow_dm_that_cannot_be_saved_changes_nothing() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let path = dir.path().join("contacts.json");
+        std::fs::create_dir(&path).expect("a directory where the file goes");
+        let mut store = ContactStore::new(path);
+        let id = test_agent_id();
+        assert!(matches!(
+            store.allow_dm(&id, None),
+            Err(DmAllowError::Storage(_))
+        ));
+        assert_eq!(store.dm_allow(&id), None);
+        assert!(!store.contains(&id));
     }
 
     #[test]

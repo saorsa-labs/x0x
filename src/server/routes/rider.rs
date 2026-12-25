@@ -3869,7 +3869,9 @@ async fn received_dm_grant_allows_outbound(
 /// [`RECEIVED_DM_GRANT_ALLOWS_OUTBOUND`] is enabled — an active, unrevoked,
 /// received `Dm` ShareGrant whose verified grantor is a Known or Trusted
 /// contact, owns `target`, and whose scope covers `target` (covering its riders
-/// too, while blocked or revoked `target_sub_agent` still denies). Every other
+/// too, while blocked or revoked `target_sub_agent` still denies). A local
+/// DM-allow record lets `target` write to the owner, and does not let riders
+/// write to `target` (#2877). Every other
 /// target is refused with `403` and a reason. Returns the admitted target
 /// machine when an authority store names one, so `rider_dm_send` binds
 /// delivery to that machine.
@@ -3931,10 +3933,12 @@ async fn require_owner_allows_dm_with_policy(
                     return Err(target_blocked_error("the target daemon is revoked"));
                 }
             }
-            let (mut decision, mut evidence_busy) = state
+            let admission = state
                 .agent
                 .dm_allow_decision_nonblocking(target, &machine)
                 .await;
+            let mut decision = admission.beyond_dm();
+            let mut evidence_busy = admission.evidence_busy;
             if allow_received_grant
                 && !evidence_busy
                 && matches!(

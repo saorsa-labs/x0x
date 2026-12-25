@@ -56,8 +56,8 @@ pub(super) use connect::{
     connect_diagnostics_handler, forward_add, forward_list, forward_remove, streams_diagnostics,
 };
 pub(super) use contacts::{
-    add_contact, delete_contact, list_contacts, list_revocations, prune_contacts, quick_trust,
-    revoke_contact, update_contact,
+    add_contact, allow_contact_dm, delete_contact, list_contacts, list_revocations, prune_contacts,
+    quick_trust, revoke_contact, revoke_contact_dm, update_contact,
 };
 pub(super) use direct::{
     connect_agent, connect_machine, direct_cancel, direct_connections, direct_message_send_config,

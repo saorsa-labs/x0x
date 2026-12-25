@@ -287,6 +287,7 @@ impl Local {
             plumbing_validator: None,
             file_continuation: None,
             evidence_busy,
+            typed_route_decision: None,
         };
         crate::dispatch_raw_direct_after_gates_with_policy(
             agent.direct_messaging(),

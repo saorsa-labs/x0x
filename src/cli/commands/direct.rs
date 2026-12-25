@@ -690,13 +690,32 @@ pub async fn requests_list(
 pub(crate) fn accept_untrusted_next_step(resp: &serde_json::Value) -> Option<&'static str> {
     if resp.get("ok").and_then(|v| v.as_bool()) == Some(true)
         && resp.get("trusted_sender").and_then(|v| v.as_bool()) == Some(false)
+        && resp.get("dm_allowed").and_then(|v| v.as_bool()) != Some(true)
     {
         Some(
-            "future DMs from this sender will queue; to receive them directly: x0x direct requests accept <id> --trust-sender true, or x0x grant dm --user <uid>",
+            "future DMs from this sender will queue; to receive them directly: x0x direct requests accept <id> --allow-dm (DMs only) or --trust-sender true, or x0x grant dm --user <uid>",
         )
     } else {
         None
     }
+}
+
+/// `allow_dm` is sent only when set: a 0.68 daemon refuses unknown fields.
+fn requests_accept_body(
+    trust_sender: Option<bool>,
+    allow_dm: bool,
+    accept_all_from_sender: bool,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "accept_all_from_sender": accept_all_from_sender,
+    });
+    if let Some(trust) = trust_sender {
+        body["trust_sender"] = serde_json::json!(trust);
+    }
+    if allow_dm {
+        body["allow_dm"] = serde_json::json!(true);
+    }
+    body
 }
 
 /// `x0x direct requests accept` — POST /direct/requests/:id/accept
@@ -704,15 +723,11 @@ pub async fn requests_accept(
     client: &DaemonClient,
     id: &str,
     trust_sender: Option<bool>,
+    allow_dm: bool,
     accept_all_from_sender: bool,
 ) -> Result<()> {
     client.ensure_running().await?;
-    let mut body = serde_json::json!({
-        "accept_all_from_sender": accept_all_from_sender,
-    });
-    if let Some(trust) = trust_sender {
-        body["trust_sender"] = serde_json::json!(trust);
-    }
+    let body = requests_accept_body(trust_sender, allow_dm, accept_all_from_sender);
     let resp = client
         .post(&format!("/direct/requests/{id}/accept"), &body)
         .await?;
@@ -1727,7 +1742,7 @@ mod tests {
         assert_eq!(
             accept_untrusted_next_step(&untrusted),
             Some(
-                "future DMs from this sender will queue; to receive them directly: x0x direct requests accept <id> --trust-sender true, or x0x grant dm --user <uid>",
+                "future DMs from this sender will queue; to receive them directly: x0x direct requests accept <id> --allow-dm (DMs only) or --trust-sender true, or x0x grant dm --user <uid>",
             )
         );
 
@@ -1749,6 +1764,28 @@ mod tests {
         assert_eq!(accept_untrusted_next_step(&missing), None);
     }
 
+    #[test]
+    fn requests_accept_body_omits_allow_dm_when_false() {
+        assert_eq!(
+            requests_accept_body(None, false, false),
+            serde_json::json!({ "accept_all_from_sender": false })
+        );
+        assert_eq!(
+            requests_accept_body(Some(false), true, true),
+            serde_json::json!({
+                "accept_all_from_sender": true,
+                "trust_sender": false,
+                "allow_dm": true,
+            })
+        );
+        let allowed = serde_json::json!({
+            "ok": true,
+            "trusted_sender": false,
+            "dm_allowed": true,
+        });
+        assert_eq!(accept_untrusted_next_step(&allowed), None);
+    }
+
     #[tokio::test]
     async fn requests_accept_handles_default_and_explicit_trust_sender() {
         let mock_untrusted = serde_json::json!({
@@ -1759,11 +1796,13 @@ mod tests {
         });
         let (url, _shutdown) = start_mock_server(mock_untrusted).await;
         let client = DaemonClient::new(None, Some(&url), OutputFormat::Text).unwrap();
-        assert!(requests_accept(&client, &"11".repeat(16), None, false)
-            .await
-            .is_ok());
         assert!(
-            requests_accept(&client, &"11".repeat(16), Some(false), false)
+            requests_accept(&client, &"11".repeat(16), None, false, false)
+                .await
+                .is_ok()
+        );
+        assert!(
+            requests_accept(&client, &"11".repeat(16), Some(false), false, false)
                 .await
                 .is_ok()
         );
@@ -1778,7 +1817,7 @@ mod tests {
         let client_trusted =
             DaemonClient::new(None, Some(&url_trusted), OutputFormat::Text).unwrap();
         assert!(
-            requests_accept(&client_trusted, &"11".repeat(16), Some(true), false)
+            requests_accept(&client_trusted, &"11".repeat(16), Some(true), false, false)
                 .await
                 .is_ok()
         );

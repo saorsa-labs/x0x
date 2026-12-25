@@ -1362,3 +1362,162 @@ async fn revoked_sender_or_machine_does_not_release_on_trust() {
         hex::encode(revoked_machine_kp.machine_id().0)
     );
 }
+
+/// #2877: neither daemon needs a `user.key`, and the peer need not have
+/// written first.
+#[tokio::test]
+async fn dm_allow_routes_work_without_a_user_key() {
+    let daemon = Daemon::new().await;
+    assert!(daemon.state.agent.user_id().is_none());
+    let router = crate::server::build_api_router(&daemon.state);
+    let peer = AgentKeypair::generate().unwrap();
+    let machine = machine_id();
+    let uri = format!("/contacts/{}/dm-allow", hex::encode(peer.agent_id().0));
+
+    let session = mint_session_token(&router).await;
+    for method in ["POST", "DELETE"] {
+        let (status, body) = api_json(&router, method, &uri, &session, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method}: {body}");
+    }
+    assert!(daemon.contact(&peer.agent_id()).await.is_none());
+
+    let (status, body) = api_json(&router, "POST", &uri, "test-token", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["dm_allowed"], true);
+    assert_eq!(body["dm_standing"], "dm_allow");
+    assert!(body["owner_user_id"].is_null());
+
+    let admitted = daemon
+        .state
+        .agent
+        .dm_allow_decision(&peer.agent_id(), &machine, true)
+        .await;
+    assert_eq!(admitted, (TrustDecision::Accept, false));
+
+    let (_, list) = api_json(&router, "GET", "/contacts", "test-token", None).await;
+    let entry = &list["contacts"][0];
+    assert_eq!(entry["trust_level"], "unknown");
+    assert_eq!(entry["dm_allowed"], true);
+    assert_eq!(entry["dm_standing"], "dm_allow");
+
+    let (status, body) = api_json(&router, "DELETE", &uri, "test-token", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["removed"], true);
+    assert_eq!(body["dm_standing"], "none");
+    let refused = daemon
+        .state
+        .agent
+        .dm_allow_decision(&peer.agent_id(), &machine, true)
+        .await;
+    assert_eq!(refused, (TrustDecision::Unknown, false));
+}
+
+#[tokio::test]
+async fn dm_allow_is_refused_for_a_blocked_contact_and_cleared_by_block_and_revoke() {
+    let daemon = Daemon::new().await;
+    let router = crate::server::build_api_router(&daemon.state);
+    let own = hex::encode(daemon.state.agent.agent_id().0);
+    let (status, _) = api_json(
+        &router,
+        "POST",
+        &format!("/contacts/{own}/dm-allow"),
+        "test-token",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    for (clear, body, standing) in [
+        (
+            "PATCH",
+            serde_json::json!({ "trust_level": "blocked" }),
+            "blocked",
+        ),
+        ("POST", serde_json::json!({ "reason": "lost" }), "revoked"),
+    ] {
+        let peer = agent_id();
+        let contact = format!("/contacts/{}", hex::encode(peer.0));
+        let allow = format!("{contact}/dm-allow");
+        let (status, reply) = api_json(&router, "POST", &allow, "test-token", None).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let uri = if clear == "POST" {
+            format!("{contact}/revoke")
+        } else {
+            contact
+        };
+        let (status, reply) = api_json(&router, clear, &uri, "test-token", Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(daemon.state.contacts.read().await.dm_allow(&peer), None);
+
+        let (status, reply) = api_json(&router, "POST", &allow, "test-token", None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+        let (_, list) = api_json(&router, "GET", "/contacts", "test-token", None).await;
+        let peer_hex = hex::encode(peer.0);
+        let entry = list["contacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["agent_id"] == peer_hex.as_str())
+            .unwrap();
+        assert_eq!(entry["dm_allowed"], false);
+        assert_eq!(entry["dm_standing"], standing);
+    }
+}
+
+#[tokio::test]
+async fn dm_allow_binds_the_verified_owner_and_reports_a_lapse() {
+    let daemon = Daemon::new().await;
+    let router = crate::server::build_api_router(&daemon.state);
+    let peer = AgentKeypair::generate().unwrap();
+    let machine = machine_id();
+    let owner = crate::identity::UserKeypair::generate().unwrap();
+    let certify = |user: &crate::identity::UserKeypair| {
+        crate::identity::AgentCertificate::issue(user, &peer).unwrap()
+    };
+    daemon.discover(peer.agent_id(), machine).await;
+    let cache = daemon.state.agent.identity_discovery_cache();
+    cache
+        .write()
+        .await
+        .get_mut(&peer.agent_id())
+        .unwrap()
+        .agent_certificate = Some(certify(&owner));
+
+    let uri = format!("/contacts/{}/dm-allow", hex::encode(peer.agent_id().0));
+    let (status, body) = api_json(&router, "POST", &uri, "test-token", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["owner_user_id"], hex::encode(owner.user_id().0));
+    assert_eq!(body["dm_standing"], "dm_allow");
+
+    let other = crate::identity::UserKeypair::generate().unwrap();
+    cache
+        .write()
+        .await
+        .get_mut(&peer.agent_id())
+        .unwrap()
+        .agent_certificate = Some(certify(&other));
+    let (_, list) = api_json(&router, "GET", "/contacts", "test-token", None).await;
+    assert_eq!(list["contacts"][0]["dm_allowed"], false);
+    assert_eq!(list["contacts"][0]["dm_standing"], "dm_allow_inactive");
+}
+
+#[tokio::test]
+async fn dm_allow_releases_the_queued_requests_of_the_sender() {
+    let daemon = Daemon::new().await;
+    let router = crate::server::build_api_router(&daemon.state);
+    let mut live = daemon.state.agent.subscribe_direct();
+    let sender = AgentKeypair::generate().unwrap();
+    enqueue_queued_dm(
+        &daemon,
+        &sender,
+        machine_id(),
+        [0x71; 16],
+        b"held",
+        x0x::dm::now_unix_ms(),
+    );
+    let uri = format!("/contacts/{}/dm-allow", hex::encode(sender.agent_id().0));
+    let (status, body) = api_json(&router, "POST", &uri, "test-token", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["released_queued_dms"], 1);
+    assert_eq!(live.try_recv().unwrap().payload, b"held");
+}
