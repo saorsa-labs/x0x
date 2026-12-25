@@ -11,9 +11,11 @@
 //! The tag is derived at read time from local trust state and never stored
 //! or sent on the wire.
 
+use super::publisher_policy::{EVIDENCE_POLL, EVIDENCE_WAIT};
 use super::state::AppState;
 use crate::history::{HistoryRecord, Provenance, Scope};
 use crate::identity::AgentId;
+use crate::owner_trust::NonblockingEval;
 
 /// Standing of a group message sender relative to the local owner, in
 /// priority order (the first matching level wins).
@@ -229,9 +231,84 @@ fn contact_standing(
     )
 }
 
+/// Whether `machine`, or the binding of `daemon` or `sub` to it, is revoked.
+fn machine_refused(
+    revoked: &crate::revocation::RevocationSet,
+    daemon: &AgentId,
+    sub: Option<&AgentId>,
+    machine: &crate::identity::MachineId,
+) -> bool {
+    revoked.is_machine_revoked(machine)
+        || revoked.is_binding_revoked(daemon, machine)
+        || sub.is_some_and(|sub| revoked.is_binding_revoked(sub, machine))
+}
+
+/// The machine an authority store names for `agent`, waiting a bounded time
+/// for an evidence store that is still loading after a start. `Busy` when it
+/// stays busy.
+async fn authority_machine(
+    owner_trust: &crate::owner_trust::OwnerTrust,
+    agent: &AgentId,
+) -> NonblockingEval<Option<crate::identity::MachineId>> {
+    let deadline = tokio::time::Instant::now() + EVIDENCE_WAIT;
+    loop {
+        let machine = owner_trust.try_authority_machine(agent).await;
+        let now = tokio::time::Instant::now();
+        if matches!(machine, NonblockingEval::Done(_)) || now >= deadline {
+            return machine;
+        }
+        tokio::time::sleep(EVIDENCE_POLL.min(deadline.saturating_duration_since(now))).await;
+    }
+}
+
+/// Standing when no authority store names a machine for `daemon`.
+///
+/// A restart empties the authenticated bindings, and the evidence store does
+/// not keep peers that are only contacts (ADR 0089). The machine records in
+/// `contacts.json` do survive. They are not authority, so they can only keep
+/// the owner's own `Trusted` decision, never give `same_owner` or `grant`,
+/// and every recorded machine must pass the revocation and pin checks that
+/// the live machine would. A contact with no machine record stays a stranger.
+async fn standing_from_contact_records(
+    contacts: &tokio::sync::RwLock<crate::contacts::ContactStore>,
+    revoked: &tokio::sync::RwLock<crate::revocation::RevocationSet>,
+    daemon: &AgentId,
+    sub: Option<&AgentId>,
+) -> SenderStanding {
+    let author = sub.unwrap_or(daemon);
+    let machines: Vec<crate::identity::MachineId> = {
+        let contacts = contacts.read().await;
+        let machines: Vec<_> = contacts
+            .machines(daemon)
+            .iter()
+            .map(|record| record.machine_id)
+            .collect();
+        let trusted = !machines.is_empty()
+            && machines.iter().all(|machine| {
+                let (daemon_refused, _) = contact_standing(&contacts, daemon, Some(machine));
+                let (_, author_trusted) = contact_standing(&contacts, author, Some(machine));
+                !daemon_refused && author_trusted
+            });
+        if !trusted {
+            return SenderStanding::Stranger;
+        }
+        machines
+    };
+    let revoked = revoked.read().await;
+    if machines
+        .iter()
+        .any(|machine| machine_refused(&revoked, daemon, sub, machine))
+    {
+        return SenderStanding::Stranger;
+    }
+    SenderStanding::Trusted
+}
+
 /// Standing of `sender` as seen by `target` (a rider sub-agent, or the local
 /// daemon for owner reads). Fails closed to `stranger` whenever evidence is
-/// unavailable, busy, revoked, blocked, or pin-mismatched.
+/// unavailable, busy, revoked, blocked, or pin-mismatched. The one exception
+/// is a `Trusted` contact that no authority store names a machine for: see
+/// [`standing_from_contact_records`].
 pub(in crate::server) async fn sender_standing(
     state: &AppState,
     sender: &GroupRowSender,
@@ -255,6 +332,10 @@ pub(in crate::server) async fn sender_standing(
         None => None,
     };
 
+    let owner_trust = state.agent.owner_trust();
+    // Resolved first: it can wait, and the checks below must be current.
+    let machine = authority_machine(owner_trust, &daemon).await;
+
     let revoked_set = state.agent.revocation_set();
     {
         let r = revoked_set.read().await;
@@ -268,24 +349,26 @@ pub(in crate::server) async fn sender_standing(
 
     let contacts_lock = state.agent.contacts();
     let cache = state.agent.identity_discovery_cache();
-    let owner_trust = state.agent.owner_trust();
 
-    let machine = match owner_trust.try_authority_machine(&daemon).await {
-        crate::owner_trust::NonblockingEval::Done(machine) => machine,
-        crate::owner_trust::NonblockingEval::Busy => None,
-    };
-    // Without the sender's machine, machine and binding revocation cannot be
-    // checked, so no raised standing is granted.
-    let Some(machine) = machine else {
-        return SenderStanding::Stranger;
+    // Without any machine for the sender, machine and binding revocation
+    // cannot be checked, so no raised standing is granted.
+    let machine = match machine {
+        NonblockingEval::Done(Some(machine)) => machine,
+        NonblockingEval::Done(None) => {
+            return standing_from_contact_records(
+                contacts_lock.as_ref(),
+                revoked_set.as_ref(),
+                &daemon,
+                sub.as_ref(),
+            )
+            .await;
+        }
+        NonblockingEval::Busy => return SenderStanding::Stranger,
     };
     let machine = Some(machine);
     if let Some(machine) = machine.as_ref() {
         let r = revoked_set.read().await;
-        if r.is_machine_revoked(machine)
-            || r.is_binding_revoked(&daemon, machine)
-            || sub.is_some_and(|s| r.is_binding_revoked(&s, machine))
-        {
+        if machine_refused(&r, &daemon, sub.as_ref(), machine) {
             return SenderStanding::Stranger;
         }
     }
@@ -312,7 +395,7 @@ pub(in crate::server) async fn sender_standing(
     // Same owner: owner trust of the signing daemon, as the wake path decides.
     let mut same_owner = false;
     if let Some(machine) = machine.as_ref() {
-        if let crate::owner_trust::NonblockingEval::Done(pair) = owner_trust
+        if let NonblockingEval::Done(pair) = owner_trust
             .evaluate_pair_nonblocking(
                 contacts_lock.as_ref(),
                 cache.as_ref(),
@@ -335,7 +418,7 @@ pub(in crate::server) async fn sender_standing(
     let mut grant = false;
     // No grant target (a rider whose id does not parse) means no grant match.
     if let (Some(target), Some(machine)) = (target, machine.as_ref()) {
-        if let crate::owner_trust::NonblockingEval::Done(eval) = owner_trust
+        if let NonblockingEval::Done(eval) = owner_trust
             .grant_access_for_agent_nonblocking(
                 contacts_lock.as_ref(),
                 cache.as_ref(),
@@ -1287,5 +1370,273 @@ mod issue2475_tests {
         // The other daemon posting for itself holds no grant.
         let item = tag_one(&rig, signed_row(&other, "plain", false)).await;
         assert_eq!(item["sender_standing"], "stranger");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Standing after a daemon restart: a fresh `Agent` and `AppState` over the
+// same data directory, before any announcement arrives.
+
+#[cfg(test)]
+mod restart_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use crate::contacts::{IdentityType, MachineRecord, TrustLevel};
+    use crate::identity::{AgentCertificate, AgentKeypair, MachineId, MachineKeypair, UserKeypair};
+    use crate::revocation::{AgentMachineBinding, RevocationRecord, RevokedSubject};
+    use crate::server::routes::named_groups::tests::secure_endpoint_test_state_at;
+    use axum::response::IntoResponse as _;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    struct Peer {
+        agent: AgentKeypair,
+        machine: MachineKeypair,
+    }
+
+    impl Peer {
+        fn new() -> Self {
+            Self {
+                agent: AgentKeypair::generate().unwrap(),
+                machine: MachineKeypair::generate().unwrap(),
+            }
+        }
+
+        fn id(&self) -> AgentId {
+            self.agent.agent_id()
+        }
+
+        fn machine_id(&self) -> MachineId {
+            self.machine.machine_id()
+        }
+    }
+
+    /// Start a daemon state on `dir`. Every call reads the identity and
+    /// `contacts.json` from disk, so a second call is a restart.
+    async fn start(dir: &Path) -> Arc<AppState> {
+        let agent = Arc::new(
+            crate::Agent::builder()
+                .with_identity_dir(dir)
+                .with_machine_key(dir.join("machine.key"))
+                .with_agent_key_path(dir.join("agent.key"))
+                .with_agent_cert_path(dir.join("agent.cert"))
+                .with_peer_cache_disabled()
+                .with_contact_store_path(dir.join("contacts.json"))
+                .build()
+                .await
+                .unwrap(),
+        );
+        secure_endpoint_test_state_at(dir, agent).await.unwrap()
+    }
+
+    /// Import the peer's signed card as `Trusted` through the REST handler.
+    async fn import_trusted(state: &Arc<AppState>, peer: &Peer) {
+        let mut card = crate::groups::card::AgentCard::new(
+            "Peer".to_string(),
+            &peer.id(),
+            &hex::encode(peer.machine_id().as_bytes()),
+        );
+        card.sign(&peer.agent).unwrap();
+        let req = serde_json::from_value(serde_json::json!({
+            "card": card.to_link(),
+            "trust_level": "trusted",
+        }))
+        .unwrap();
+        let response = crate::server::routes::import_agent_card(
+            axum::extract::State(Arc::clone(state)),
+            None,
+            axum::Json(req),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+    }
+
+    async fn standing_of(state: &AppState, peer: &Peer, sub: Option<&AgentId>) -> SenderStanding {
+        let sender = GroupRowSender {
+            daemon_hex: hex::encode(peer.id().as_bytes()),
+            sub_hex: sub.map(|sub| hex::encode(sub.as_bytes())),
+            unverified: false,
+        };
+        sender_standing(state, &sender, Some(&state.agent.agent_id())).await
+    }
+
+    async fn standing(state: &AppState, peer: &Peer) -> SenderStanding {
+        standing_of(state, peer, None).await
+    }
+
+    /// Import `peers`, check that each is `trusted`, and restart.
+    async fn restarted_with(dir: &Path, peers: &[&Peer]) -> Arc<AppState> {
+        let state = start(dir).await;
+        let local = state.agent.agent_id();
+        for peer in peers {
+            import_trusted(&state, peer).await;
+            assert_eq!(standing(&state, peer).await, SenderStanding::Trusted);
+        }
+        state.agent.shutdown().await;
+        drop(state);
+
+        let state = start(dir).await;
+        assert_eq!(state.agent.agent_id(), local, "same daemon identity");
+        for peer in peers {
+            assert!(
+                matches!(
+                    state
+                        .agent
+                        .owner_trust()
+                        .try_authority_machine(&peer.id())
+                        .await,
+                    NonblockingEval::Done(None)
+                ),
+                "no authority store names the peer's machine after the restart"
+            );
+        }
+        state
+    }
+
+    #[tokio::test]
+    async fn sender_standing_of_an_imported_trusted_contact_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let peer = Peer::new();
+        let state = restarted_with(dir.path(), &[&peer]).await;
+        assert_eq!(standing(&state, &peer).await, SenderStanding::Trusted);
+
+        // A pin to the recorded machine agrees with the record.
+        assert!(state
+            .contacts
+            .write()
+            .await
+            .pin_machine(&peer.id(), &peer.machine_id()));
+        assert_eq!(standing(&state, &peer).await, SenderStanding::Trusted);
+
+        // Strangers stay strangers, on their own or as a rider of the
+        // trusted daemon, and so does a contact that is only `Known`.
+        assert_eq!(
+            standing(&state, &Peer::new()).await,
+            SenderStanding::Stranger
+        );
+        let rider = AgentKeypair::generate().unwrap().agent_id();
+        assert_eq!(
+            standing_of(&state, &peer, Some(&rider)).await,
+            SenderStanding::Stranger
+        );
+        state
+            .contacts
+            .write()
+            .await
+            .set_trust(&peer.id(), TrustLevel::Known);
+        assert_eq!(standing(&state, &peer).await, SenderStanding::Stranger);
+    }
+
+    #[tokio::test]
+    async fn sender_standing_after_restart_fails_closed_on_block_and_pin_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = Peer::new();
+        let mismatched = Peer::new();
+        let pinned_to_none = Peer::new();
+        let state = restarted_with(dir.path(), &[&blocked, &mismatched, &pinned_to_none]).await;
+        {
+            let other = MachineKeypair::generate().unwrap().machine_id();
+            let mut contacts = state.contacts.write().await;
+            contacts.set_trust(&blocked.id(), TrustLevel::Blocked);
+            contacts.add_machine(&mismatched.id(), MachineRecord::new(other, None));
+            assert!(contacts.pin_machine(&mismatched.id(), &other));
+            contacts.set_identity_type(&pinned_to_none.id(), IdentityType::Pinned);
+        }
+        for peer in [&blocked, &mismatched, &pinned_to_none] {
+            assert_eq!(standing(&state, peer).await, SenderStanding::Stranger);
+        }
+    }
+
+    #[tokio::test]
+    async fn sender_standing_after_restart_fails_closed_on_revocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent_revoked = Peer::new();
+        let machine_revoked = Peer::new();
+        let binding_revoked = Peer::new();
+        let state = restarted_with(
+            dir.path(),
+            &[&agent_revoked, &machine_revoked, &binding_revoked],
+        )
+        .await;
+
+        let now = now_unix_secs();
+        let owner = UserKeypair::generate().unwrap();
+        let cert = AgentCertificate::issue(&owner, &binding_revoked.agent).unwrap();
+        let agent_record = RevocationRecord::sign(
+            RevokedSubject::Agent(agent_revoked.id()),
+            agent_revoked.agent.public_key(),
+            agent_revoked.agent.secret_key(),
+            now,
+            None,
+        )
+        .unwrap();
+        let machine_record = RevocationRecord::sign(
+            RevokedSubject::Machine(machine_revoked.machine_id()),
+            machine_revoked.machine.public_key(),
+            machine_revoked.machine.secret_key(),
+            now,
+            None,
+        )
+        .unwrap();
+        let binding_record = RevocationRecord::sign(
+            RevokedSubject::AgentMachineBinding(AgentMachineBinding {
+                agent: binding_revoked.id(),
+                machine: binding_revoked.machine_id(),
+                move_epoch: 1,
+            }),
+            owner.public_key(),
+            owner.secret_key(),
+            now,
+            None,
+        )
+        .unwrap();
+        {
+            let revoked = state.agent.revocation_set();
+            let mut revoked = revoked.write().await;
+            revoked.verify_and_insert(agent_record, None).unwrap();
+            revoked.verify_and_insert(machine_record, None).unwrap();
+            revoked
+                .verify_and_insert(binding_record, Some(&cert))
+                .unwrap();
+        }
+        for peer in [&agent_revoked, &machine_revoked, &binding_revoked] {
+            assert_eq!(standing(&state, peer).await, SenderStanding::Stranger);
+        }
+    }
+
+    /// The evidence store is still loading right after a start. The standing
+    /// waits for it, and is `stranger` when it stays busy.
+    #[tokio::test]
+    async fn sender_standing_waits_for_the_evidence_store_to_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let peer = Peer::new();
+        let state = restarted_with(dir.path(), &[&peer]).await;
+        let policy = Arc::new(crate::peer_evidence::RuntimePolicy::new(
+            state.agent.agent_id(),
+            state.agent.owner_trust().clone(),
+            state.agent.revocation_set(),
+        ));
+        let evidence_dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            crate::peer_evidence::PeerEvidenceStore::open(
+                evidence_dir.path(),
+                crate::peer_evidence::EvidenceConfig::default(),
+                policy,
+                crate::dm::now_unix_ms(),
+            )
+            .unwrap(),
+        );
+        let (runtime, ready) = crate::peer_evidence::EvidenceRuntime::loading_store_for_test(store);
+        state.agent.owner_trust().install_evidence(&runtime);
+
+        assert_eq!(standing(&state, &peer).await, SenderStanding::Stranger);
+
+        let (standing, ()) = tokio::join!(standing(&state, &peer), async {
+            tokio::time::sleep(EVIDENCE_POLL).await;
+            ready.cancel();
+        });
+        assert_eq!(standing, SenderStanding::Trusted);
     }
 }

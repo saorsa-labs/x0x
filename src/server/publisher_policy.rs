@@ -22,9 +22,9 @@ use crate::trust::TrustDecision;
 
 /// How long a trusted-publisher check waits for a busy evidence store
 /// before it fails closed.
-const EVIDENCE_WAIT: Duration = Duration::from_millis(1500);
+pub(super) const EVIDENCE_WAIT: Duration = Duration::from_millis(1500);
 /// Poll interval while the evidence store is busy.
-const EVIDENCE_POLL: Duration = Duration::from_millis(50);
+pub(super) const EVIDENCE_POLL: Duration = Duration::from_millis(50);
 
 /// Which publishers an agent-facing topic subscription accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
