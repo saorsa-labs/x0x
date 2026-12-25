@@ -5651,6 +5651,38 @@ pub async fn foreign_wake(
     Ok(())
 }
 
+/// Parses `on` or `off` for `x0x harness auto-wake`.
+pub fn parse_auto_wake_cli(raw: &str) -> Result<bool> {
+    match raw {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        other => anyhow::bail!("invalid auto-wake value {other:?}: expected 'on' or 'off'"),
+    }
+}
+
+/// `x0x harness auto-wake <label> <on|off>` — toggle automatic waking for a registered harness.
+pub async fn auto_wake(client: &DaemonClient, label: &str, enabled: bool) -> Result<()> {
+    validate_label(label)?;
+    let listed = client.get("/owner/harnesses").await?;
+    let mut entry = listed["harnesses"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|h| h["label"].as_str() == Some(label)))
+        .cloned()
+        .with_context(|| format!("unknown harness label {label:?}"))?;
+    if let Some(obj) = entry.as_object_mut() {
+        obj.remove("last_wake_error");
+        obj.remove("foreign_wake_supported");
+        obj.remove("foreign_wake_blocked");
+        obj.insert("auto_wake".to_string(), serde_json::Value::Bool(enabled));
+    }
+    let resp = client
+        .post("/owner/harnesses", &entry)
+        .await
+        .context("POST /owner/harnesses failed")?;
+    crate::cli::print_value(client.format(), &resp);
+    Ok(())
+}
+
 /// Owner-facing text for the daemon's `foreign_wake_blocked` field.
 fn foreign_wake_blocked_warning(blocked: &serde_json::Value) -> Option<String> {
     let expected = blocked.get("expected_version")?.as_str()?;
