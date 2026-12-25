@@ -39,9 +39,16 @@ pub const MAX_PENDING_VERIFIED: usize = 90;
 pub const MAX_PENDING_UNVERIFIED: usize = 20;
 /// Maximum accepted knocks per verified sender per 24 hours.
 pub const MAX_PER_SENDER_PER_DAY: usize = 3;
-/// Pre-verify global rate limit per 60-second window (prevents ML-DSA-65 CPU DoS).
+/// Global limit on knocks reaching signature verification per 60-second window
+/// (prevents ML-DSA-65 CPU DoS).
 pub const MAX_GLOBAL_PER_MINUTE: usize = 120;
 /// Bounded cap on tracked sender rate-limit entries (matches `dm_requests`).
+///
+/// A new sender arriving at the cap evicts the one with the fewest knocks in the
+/// last day, breaking ties by least recent knock. Resetting a used-up daily limit
+/// therefore takes a full daily allowance from every other tracked identity, not
+/// one knock each. Refusing new senders instead would let such a flood lock out
+/// every genuine new contact.
 pub const MAX_TRACKED_SENDERS: usize = 4_096;
 
 const SIGNATURE_DOMAIN: &[u8] = b"x0x-connect-request-v1";
@@ -340,7 +347,8 @@ impl ConnectRequestQueue {
     }
 
     /// Processes a raw serialized knock in strict cheap-first order:
-    /// size → parse → global rate limit → block → suppress → verify → quota → queue.
+    /// size → parse → block → suppress → unverified toggle → global rate limit →
+    /// verify → quota → queue.
     pub fn ingest(
         &mut self,
         bytes: &[u8],
@@ -369,12 +377,6 @@ impl ConnectRequestQueue {
     ) -> QueueOutcome {
         self.prune_expired(now_secs);
 
-        // Cheap pre-verify global rate limit protects ML-DSA-65 verification CPU.
-        if self.global_hits.len() >= MAX_GLOBAL_PER_MINUTE {
-            return QueueOutcome::DroppedGlobalRateLimited;
-        }
-        self.global_hits.push(now_secs);
-
         if self.blocked.contains(&req.from_agent_id) {
             return QueueOutcome::DroppedBlocked;
         }
@@ -386,6 +388,13 @@ impl ConnectRequestQueue {
         if tier == SenderTier::Unverified && !self.allow_unverified {
             return QueueOutcome::DroppedUnverifiedDisabled;
         }
+
+        // Charged after the drops above: they cost no verification CPU, so they
+        // must not use up the budget genuine knocks need.
+        if self.global_hits.len() >= MAX_GLOBAL_PER_MINUTE {
+            return QueueOutcome::DroppedGlobalRateLimited;
+        }
+        self.global_hits.push(now_secs);
 
         let card = match req.verify(recipient, expected_owner, now_secs) {
             Ok(c) => c,
@@ -434,20 +443,7 @@ impl ConnectRequestQueue {
         }
 
         // Charge bounded per-sender daily quota only after admission succeeds.
-        if !self.sender_hits.contains_key(&sender) && self.sender_hits.len() >= MAX_TRACKED_SENDERS
-        {
-            if let Some(oldest) = self
-                .sender_hits
-                .iter()
-                .min_by_key(|(_, hits)| hits.last().copied().unwrap_or(0))
-                .map(|(k, _)| *k)
-            {
-                self.sender_hits.remove(&oldest);
-            }
-        }
-        let hits = self.sender_hits.entry(sender).or_default();
-        hits.retain(|&t| now_secs.saturating_sub(t) < DAY_SECS);
-        hits.push(now_secs);
+        self.record_sender_hit(sender, now_secs);
 
         if let Some(k) = evict_key {
             self.pending.remove(&k);
@@ -465,6 +461,23 @@ impl ConnectRequestQueue {
         } else {
             QueueOutcome::Queued
         }
+    }
+
+    /// Records an accepted knock, evicting a tracked sender when at the cap.
+    /// Expects [`Self::prune_expired`] to have run for `now_secs`.
+    fn record_sender_hit(&mut self, sender: [u8; 32], now_secs: u64) {
+        if !self.sender_hits.contains_key(&sender) && self.sender_hits.len() >= MAX_TRACKED_SENDERS
+        {
+            let evict = self
+                .sender_hits
+                .iter()
+                .min_by_key(|(_, hits)| (hits.len(), hits.last().copied()))
+                .map(|(k, _)| *k);
+            if let Some(k) = evict {
+                self.sender_hits.remove(&k);
+            }
+        }
+        self.sender_hits.entry(sender).or_default().push(now_secs);
     }
 
     /// Removes expired pending entries, stale suppressions, and empty/expired rate-limit rows.
@@ -855,5 +868,167 @@ mod tests {
         assert_eq!(q.list().len(), MAX_PENDING_TOTAL);
         assert!(q.accept(&first_unverified.agent_id().0).is_none());
         assert!(q.accept(&newcomer.agent_id().0).is_some());
+    }
+
+    fn synthetic_id(n: usize) -> [u8; 32] {
+        let mut id = [0u8; 32];
+        id[..8].copy_from_slice(&(n as u64).to_be_bytes());
+        id
+    }
+
+    #[test]
+    fn sender_tracking_is_bounded_and_pruned_after_a_day() {
+        let recipient = AgentKeypair::generate().expect("recipient");
+        let now = 1_700_000_000;
+        let mut q = ConnectRequestQueue::new(true);
+        for i in 0..MAX_TRACKED_SENDERS + 50 {
+            q.record_sender_hit(synthetic_id(i), now);
+            assert!(q.sender_hits.len() <= MAX_TRACKED_SENDERS);
+        }
+        assert_eq!(q.sender_hits.len(), MAX_TRACKED_SENDERS);
+
+        let forger = AgentKeypair::generate().expect("forger");
+        let mut forged = make_req(&forger, recipient.agent_id(), None, Some("real"), 1, now);
+        forged.note = Some("forged".to_string());
+        let before = q.sender_hits.clone();
+        assert_eq!(
+            q.ingest_decoded(
+                forged,
+                recipient.agent_id(),
+                None,
+                SenderTier::VerifiedOwner,
+                now + 1
+            ),
+            QueueOutcome::RejectedInvalid(ConnectRequestError::InvalidSignature)
+        );
+        assert_eq!(q.sender_hits, before);
+
+        let sender = AgentKeypair::generate().expect("sender");
+        let req = make_req(&sender, recipient.agent_id(), None, None, 2, now + 1);
+        assert_eq!(
+            q.ingest_decoded(
+                req,
+                recipient.agent_id(),
+                None,
+                SenderTier::VerifiedOwner,
+                now + 1
+            ),
+            QueueOutcome::Queued
+        );
+        assert_eq!(q.sender_hits.len(), MAX_TRACKED_SENDERS);
+        assert!(q.sender_hits.contains_key(&sender.agent_id().0));
+
+        q.prune_expired(now + DAY_SECS);
+        assert_eq!(q.sender_hits.len(), 1);
+        q.prune_expired(now + 1 + DAY_SECS);
+        assert!(q.sender_hits.is_empty());
+    }
+
+    #[test]
+    fn sender_eviction_breaks_ties_by_least_recent_knock() {
+        let now = 1_700_000_000;
+        let mut q = ConnectRequestQueue::new(true);
+        // Ids descend as time advances, so map order cannot stand in for recency.
+        for i in 0..MAX_TRACKED_SENDERS {
+            q.record_sender_hit(synthetic_id(MAX_TRACKED_SENDERS - i), now + i as u64);
+        }
+        q.record_sender_hit([0xff; 32], now + MAX_TRACKED_SENDERS as u64);
+        assert_eq!(q.sender_hits.len(), MAX_TRACKED_SENDERS);
+        assert!(!q
+            .sender_hits
+            .contains_key(&synthetic_id(MAX_TRACKED_SENDERS)));
+        assert!(q.sender_hits.contains_key(&synthetic_id(1)));
+    }
+
+    #[test]
+    fn single_knock_flood_does_not_reset_a_used_up_daily_limit() {
+        let limited = AgentKeypair::generate().expect("limited");
+        let recipient = AgentKeypair::generate().expect("recipient");
+        let now = 1_700_000_000;
+        let mut q = ConnectRequestQueue::new(true);
+        let knock = |q: &mut ConnectRequestQueue, req_id: u8, at: u64| {
+            let req = make_req(&limited, recipient.agent_id(), None, None, req_id, at);
+            q.ingest_decoded(
+                req,
+                recipient.agent_id(),
+                None,
+                SenderTier::VerifiedOwner,
+                at,
+            )
+        };
+        assert_eq!(knock(&mut q, 0, now), QueueOutcome::Queued);
+        for i in 1..MAX_PER_SENDER_PER_DAY {
+            assert_eq!(knock(&mut q, i as u8, now), QueueOutcome::ReplacedExisting);
+        }
+        for i in 0..MAX_TRACKED_SENDERS * 2 {
+            q.record_sender_hit(synthetic_id(i), now + 1);
+        }
+        assert_eq!(q.sender_hits.len(), MAX_TRACKED_SENDERS);
+        assert_eq!(knock(&mut q, 9, now + 2), QueueOutcome::DroppedRateLimited);
+    }
+
+    #[test]
+    fn global_limit_bounds_verification_but_ignores_cheap_drops() {
+        let recipient = AgentKeypair::generate().expect("recipient");
+        let blocked = AgentKeypair::generate().expect("blocked");
+        let suppressed = AgentKeypair::generate().expect("suppressed");
+        let unverified = AgentKeypair::generate().expect("unverified");
+        let genuine = AgentKeypair::generate().expect("genuine");
+        let now = 1_700_000_000;
+        let mut q = ConnectRequestQueue::new(false);
+        q.block(&blocked.agent_id().0);
+        q.reject(&suppressed.agent_id().0, now);
+
+        for (kp, tier, expected) in [
+            (
+                &blocked,
+                SenderTier::VerifiedOwner,
+                QueueOutcome::DroppedBlocked,
+            ),
+            (
+                &suppressed,
+                SenderTier::VerifiedOwner,
+                QueueOutcome::DroppedSuppressed,
+            ),
+            (
+                &unverified,
+                SenderTier::Unverified,
+                QueueOutcome::DroppedUnverifiedDisabled,
+            ),
+        ] {
+            let req = make_req(kp, recipient.agent_id(), None, None, 1, now);
+            for _ in 0..=MAX_GLOBAL_PER_MINUTE {
+                assert_eq!(
+                    q.ingest_decoded(req.clone(), recipient.agent_id(), None, tier, now),
+                    expected
+                );
+            }
+        }
+        assert!(q.global_hits.is_empty());
+
+        let good = make_req(&genuine, recipient.agent_id(), None, Some("real"), 2, now);
+        let mut forged = good.clone();
+        forged.note = Some("forged".to_string());
+        let mut send = |req: &ConnectRequest, at: u64| {
+            q.ingest_decoded(
+                req.clone(),
+                recipient.agent_id(),
+                None,
+                SenderTier::VerifiedOwner,
+                at,
+            )
+        };
+        assert_eq!(send(&good, now), QueueOutcome::Queued);
+        for _ in 1..MAX_GLOBAL_PER_MINUTE {
+            assert_eq!(
+                send(&forged, now),
+                QueueOutcome::RejectedInvalid(ConnectRequestError::InvalidSignature)
+            );
+        }
+        assert_eq!(send(&good, now), QueueOutcome::DroppedGlobalRateLimited);
+        assert_eq!(
+            send(&good, now + MINUTE_SECS),
+            QueueOutcome::ReplacedExisting
+        );
     }
 }

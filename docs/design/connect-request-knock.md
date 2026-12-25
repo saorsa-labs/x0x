@@ -54,9 +54,9 @@ ConnectRequest {
 | **Total wire size** | **24 KiB**, rejected *before* parsing (base64 ML-DSA-65 key/sig + signed `AgentCard` link) |
 | **Note** | **<= 280 chars**, plain text, control/bidi chars stripped, never rendered with link previews |
 | **Isolation** | Stored in a dedicated pending queue — **never** enters the DM inbox, DM event stream, or AI harness prompts |
-| **Check order** | Size → block list → cheap connection rate limit → signature verify → **only then** charge per-sender quota (prevents forged IDs burning quotas) |
+| **Check order** | Size → block list / reject suppression / unverified toggle → global rate limit → signature verify → **only then** charge per-sender quota (prevents forged IDs burning quotas) |
 | **Pending cap** | **1 pending request per sender** (a newer one replaces the older pending entry) |
-| **Rate limits** | **3 per day per sender**, plus per-owner and global caps |
+| **Rate limits** | **3 per day per sender**, plus per-owner and global caps. The global cap (**120 per minute**) counts only knocks that reach signature verification; blocked, suppressed and disabled-unverified knocks do not use it. At most **4,096 senders** are tracked; at the cap a new sender evicts the one with the fewest knocks in the last day, least recently accepted first |
 | **Split queue** | **100 entries max, 7-day expiry**, with **separate reserved space** for owner-verified vs. unverified senders; when full, drop new unverified entries first |
 | **No oracle** | Sender always sees **`Sent`**. Reject, block, and queue-full are silent on the wire (matching `DELETE /direct/requests/:id`) |
 | **Owner cert handling** | Valid cert → `"Verified owner"` badge + normal quota; missing cert → `"Unverified"` label + small reserved quota; **invalid cert → dropped immediately** |
