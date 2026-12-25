@@ -842,6 +842,11 @@ enum Commands {
         #[command(subcommand)]
         sub: HistorySub,
     },
+    /// Approve the six-digit pairing code shown in a web app tab (#2438).
+    Approve {
+        /// The six-digit code shown in the browser tab.
+        code: String,
+    },
     /// Session-token management (#127 / WS1.6).
     Auth {
         #[command(subcommand)]
@@ -2366,8 +2371,17 @@ enum AuthSub {
         #[arg(long)]
         idle_ms: Option<u64>,
     },
-    /// End the session whose token is passed via `X0X_API_TOKEN`.
+    /// End the session whose token is passed via X0X_API_TOKEN.
     Revoke,
+    /// Start a six-digit browser pairing and print the code and pairing id (#2438).
+    #[command(hide = true)]
+    Pair,
+    /// Wait for and collect a browser pairing by its pairing id (#2438).
+    #[command(hide = true)]
+    PairClaim {
+        /// The pairing id returned by the pairing start.
+        pairing_id: String,
+    },
 }
 
 /// Sub-actions for pending stranger file transfer requests (`x0x file-requests`).
@@ -4813,10 +4827,15 @@ async fn run(
             } => commands::history::retain(&client, max_rows, budget_ms).await,
             HistorySub::Purge { scope } => commands::history::purge(&client, &scope).await,
         },
+        Commands::Approve { code } => commands::auth::approve(&client, &code).await,
         Commands::Auth { sub } => match sub {
             AuthSub::Session => commands::auth::session(&client).await,
             AuthSub::Refresh { idle_ms } => commands::auth::refresh(&client, idle_ms).await,
             AuthSub::Revoke => commands::auth::revoke(&client).await,
+            AuthSub::Pair => commands::auth::pair(&client).await,
+            AuthSub::PairClaim { pairing_id } => {
+                commands::auth::pair_claim(&client, &pairing_id).await
+            }
         },
         Commands::Find { words } => commands::find::find(&client, &words).await,
         Commands::Connect { words } => commands::connect::connect(&client, &words).await,

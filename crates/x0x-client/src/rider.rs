@@ -7,7 +7,7 @@ use x0x_api::harness::{RIDER_INBOX_DEFAULT_LIMIT, RIDER_INBOX_MAX_LIMIT};
 use x0x_identity::identity::AgentKeypair;
 use x0x_identity::rider::sign_rider_delegation_v2;
 
-use crate::daemon::{build_http_client, DaemonClient};
+use crate::http::{build_http_client, resolve_base_url, DIRECT_SEND_TIMEOUT};
 
 const REFRESH_LEAD_SECS: u64 = 7 * 86_400;
 const DEFAULT_TTL_DAYS: u64 = 30;
@@ -16,7 +16,7 @@ const RIDER_DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 fn rider_post_timeout(path: &str) -> Duration {
     let endpoint = path.split_once('?').map_or(path, |(ep, _)| ep);
     if endpoint == "/rider/dm/send" {
-        crate::daemon::DIRECT_SEND_TIMEOUT
+        DIRECT_SEND_TIMEOUT
     } else {
         RIDER_DEFAULT_TIMEOUT
     }
@@ -86,7 +86,7 @@ pub fn resolve_daemon_base_url(
     api_override: Option<&str>,
 ) -> Result<String> {
     let data_dir = dirs::data_dir().context("cannot determine data directory")?;
-    DaemonClient::resolve_base_url(instance, api_override, &data_dir)
+    resolve_base_url(instance, api_override, &data_dir)
 }
 
 pub fn harness_dir(data_dir: &Path, label: &str) -> PathBuf {
@@ -880,13 +880,10 @@ mod tests {
 
     #[tokio::test]
     async fn rider_dm_send_uses_direct_send_timeout_and_accepts_202_queued() {
-        assert_eq!(
-            rider_post_timeout("/rider/dm/send"),
-            crate::daemon::DIRECT_SEND_TIMEOUT
-        );
+        assert_eq!(rider_post_timeout("/rider/dm/send"), DIRECT_SEND_TIMEOUT);
         assert_eq!(
             rider_post_timeout("/rider/dm/send?x=1"),
-            crate::daemon::DIRECT_SEND_TIMEOUT
+            DIRECT_SEND_TIMEOUT
         );
         assert_eq!(
             rider_post_timeout("/rider/inbox/ack"),

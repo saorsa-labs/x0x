@@ -133,7 +133,7 @@ pub struct AgentMachineBinding {
 pub enum RevokedSubject {
     /// A portable agent identity.
     Agent(AgentId),
-    /// A hardware-pinned machine identity.
+    /// A per-machine key identity.
     Machine(MachineId),
     /// An ADR-0043 agent↔machine binding: the agent may keep existing,
     /// the machine may keep hosting other agents, but THIS pairing is

@@ -259,6 +259,15 @@ pub struct EndpointDef {
     pub category: &'static str,
     /// Request-shape contract (body/query fields) for CLI parity.
     pub request: RequestSpec,
+    /// Whether retrying the request after an ambiguous transport failure is safe.
+    ///
+    /// `true` for `GET`, `DELETE`, `PUT`, idempotent `PATCH` updates, and
+    /// read-only or explicitly idempotent `POST` endpoints. Note that idempotent
+    /// group `PATCH` updates (`/groups/:id`, `/groups/:id/policy`,
+    /// `/groups/:id/members/:agent_id/role`) converge to the same final state
+    /// on retry, though a retry after an ambiguous failure can publish a
+    /// duplicate signed state commit.
+    pub retry_safe: bool,
 }
 /// Complete registry of all x0x API endpoints.
 pub const ENDPOINTS: &[EndpointDef] = &[
@@ -270,6 +279,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Health check",
         category: "status",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -278,6 +288,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Runtime status with uptime",
         category: "status",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -289,6 +300,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             "idempotency_key",
             false,
         )]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -297,6 +309,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Gracefully stop the daemon",
         category: "status",
         request: RequestSpec::None,
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -308,6 +321,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::body("deliver_to", false),
             RequestField::body("deliver_to_maintainer", false),
         ]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Get,
@@ -316,6 +330,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List verified problem reports received over direct messaging (#2157)",
         category: "status",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -324,6 +339,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Inspect a single received problem report by report_id (#2157)",
         category: "status",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -332,6 +348,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Exchange the durable API token for a short-lived browser session token",
         category: "status",
         request: RequestSpec::None,
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -340,6 +357,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Swap a session token, live or lapsed, for a fresh one; refused once the session is idle past its timeout",
         category: "status",
         request: RequestSpec::Fields(&[RequestField::body("idle_ms", false)]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -348,6 +366,34 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "End the caller's own browser session (session token only)",
         category: "status",
         request: RequestSpec::None,
+        retry_safe: true,
+    },
+    EndpointDef {
+        method: Method::Post,
+        path: "/auth/pair",
+        cli_name: "auth pair",
+        description: "Start a six-digit browser pairing for a web app tab (no token; this computer only)",
+        category: "status",
+        request: RequestSpec::None,
+        retry_safe: false,
+    },
+    EndpointDef {
+        method: Method::Post,
+        path: "/auth/pair/claim",
+        cli_name: "auth pair-claim",
+        description: "Collect the browser session token for an approved pairing (no token; this computer only)",
+        category: "status",
+        request: RequestSpec::Fields(&[RequestField::body("pairing_id", true)]),
+        retry_safe: false,
+    },
+    EndpointDef {
+        method: Method::Post,
+        path: "/auth/pair/approve",
+        cli_name: "approve",
+        description: "Approve the six-digit pairing code shown in a web app tab (durable API token only)",
+        category: "status",
+        request: RequestSpec::Fields(&[RequestField::body("code", true)]),
+        retry_safe: false,
     },
     // ── Identity ────────────────────────────────────────────────────────
     EndpointDef {
@@ -357,6 +403,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Agent identity info",
         category: "identity",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -365,6 +412,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Announce identity to network",
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body_as("include_user_identity", false, "--include-user"), RequestField::body_as("human_consent", false, "--consent"), RequestField::body_as("withdraw_consent", false, "--withdraw-consent")]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Get,
@@ -373,6 +421,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Current agent user ID",
         category: "identity",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -388,6 +437,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::query("no_addresses", false),
             RequestField::query("compact", false),
         ]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -396,6 +446,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Introduction card with trust-scoped disclosure",
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::query("peer", false)]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -410,6 +461,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::query_derived("card_file", false),
             RequestField::query("compact", false),
         ]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -418,6 +470,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Import agent card to contacts",
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body_as("card", true, "CARD"), RequestField::body_as("trust_level", false, "--trust")]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -426,6 +479,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Detached ML-DSA-65 signature over a caller-supplied payload",
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body("context", true), RequestField::body_as("payload_b64", true, "--payload-b64")]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -434,6 +488,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Verify a detached ML-DSA-65 signature against a caller-supplied public key",
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body_as("payload_b64", true, "--payload-b64"), RequestField::body("signature_b64", true), RequestField::body("public_key_b64", true), RequestField::body("context", true), RequestField::body("algorithm", false)]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -442,6 +497,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Revoke the daemon's own agent or machine, or an owner-authorized agent-machine binding",
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body("agent_id", false), RequestField::body("machine_id", false), RequestField::body("move_epoch", false), RequestField::body("reason", false)]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Get,
@@ -450,6 +506,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List all revocation records held by this daemon",
         category: "identity",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     // ── ADR-0043 agent key-move ceremony + placement ledger ────────────
     EndpointDef {
@@ -459,6 +516,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Owner-authorize an agent move (chain MoveAuthorization; source seals)",
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID"), RequestField::body_as("to_machine", true, "TO_MACHINE"), RequestField::body_as("placement", true, "PLACEMENT"), RequestField::body_derived("pin", false)]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -467,6 +525,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Source machine seals the export envelope + ExportReceipt",
         category: "identity",
         request: RequestSpec::Passthrough,
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -475,6 +534,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Target machine imports a transfer bundle (unwrap + store + receipt)",
         category: "identity",
         request: RequestSpec::Passthrough,
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -483,6 +543,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Owner commits a move (ActivationBundle on the activation topic)",
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID"), RequestField::body_as("move_epoch", true, "EPOCH")]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -491,6 +552,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Owner rolls back a pre-activation move (epoch burned)",
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID"), RequestField::body_as("move_epoch", true, "EPOCH"), RequestField::body_as("reason", false, "--reason")]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -499,6 +561,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Source machine retires after activation (delete key + receipt)",
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID"), RequestField::body_as("move_epoch", true, "EPOCH")]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Get,
@@ -507,6 +570,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Move-log view + derived state (custodian, quiesce, placement)",
         category: "identity",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -515,6 +579,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Derived placement ledger (lazy mint + ≥1-Roaming Home invariant)",
         category: "identity",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -523,6 +588,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "One agent's placement record + fold",
         category: "identity",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -531,6 +597,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Daemon self-profile names (human/display/machine)",
         category: "identity",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Put,
@@ -539,6 +606,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Update stored self-profile names (partial update)",
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body("human_name", false), RequestField::body("display_name", false), RequestField::body("machine_name", false)]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -547,6 +615,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "ADR-0038 Home space: group id, primary agent, members, warnings",
         category: "groups",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -555,6 +624,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Rename the Home space (admin-gated, sealed)",
         category: "groups",
         request: RequestSpec::Fields(&[RequestField::body_as("name", true, "NAME")]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -563,6 +633,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Mint an addressed Home invite seating another of the owner's devices (#449)",
         category: "groups",
         request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID")]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Get,
@@ -571,6 +642,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Roster of agents certified by this install's owner (journal-backed; survives restarts)",
         category: "identity",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -579,6 +651,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "M1 machine census over owner-sync: enrolled devices + last-sync status + local version/policy digest (#1383)",
         category: "identity",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -587,6 +660,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Lost-device action: binding tombstones for the owner's agents on that machine, revocation of agents pinned to it, removal from the device set (#1108)",
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body("reason", false), RequestField::body("force", false)]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -595,6 +669,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Owner-sign an AgentCertificate over a harness-submitted agent public key (ADR-0039)",
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body_as("agent_public_key", true, "PUBLIC_KEY_HEX"), RequestField::body("mode", false), RequestField::body("label", false), RequestField::body("not_after", false)]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Delete,
@@ -603,6 +678,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "ADR-0018 owner issuer-revocation of a registered sub-agent",
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body("reason", false)]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -611,6 +687,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Mint a scoped rider token for a registered rider-mode sub-agent (ADR-0039; scopes is a string list, default empty; defined scopes: gui:show, scratch:read, scratch:read_write, inbox:read, dm:read, dm:send, tasks:read, tasks:write, files:read, files:write, infer:use; the required harness-signed delegation is supplied via --delegation-payload-b64/--delegation-signature)",
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body_as("sub_agent_id", true, "AGENT_ID"), RequestField::body_as("groups", false, "--group"), RequestField::body_as("scopes", false, "--scope"), RequestField::body("label", false), RequestField::body("ttl_secs", false), RequestField::body_as("delegation", true, "--delegation-payload-b64")]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Get,
@@ -619,6 +696,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List rider-token records (no secrets; hashed identifiers only)",
         category: "identity",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Delete,
@@ -627,6 +705,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Revoke a rider token family; all tokens in the family fail on the next request",
         category: "identity",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Delete,
@@ -635,6 +714,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Clear advisory peer-agent refresh vetoes on a rider token family (durable owner only)",
         category: "identity",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -643,6 +723,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List local harnesses registered with x0xd's bundled in-process wake supervisor (durable owner only)",
         category: "identity",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -651,6 +732,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Register or update a local harness in x0xd's bundled in-process wake supervisor (durable owner only)",
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body("label", true), RequestField::body_derived("sub_agent_id", true), RequestField::body_derived("group_id", true), RequestField::body_derived("bin", true), RequestField::body("adapter", false), RequestField::body("bin_path", false), RequestField::body("cwd", false), RequestField::body_as("auto_wake", false, "--no-auto-wake"), RequestField::body("allow_foreign_wake", false), RequestField::body("foreign_wake_profile", false), RequestField::body_api_only("wake_delay_secs"), RequestField::body("max_wakes_per_hour", false), RequestField::body("max_wakes_per_day", false), RequestField::body_api_only("max_foreign_wakes_per_sender_hour"), RequestField::body_api_only("max_foreign_wakes_per_sender_day"), RequestField::body_as("foreign_sender_overrides", false, "--sender-wake-budget")]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Delete,
@@ -659,6 +741,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Unregister a local harness from x0xd's bundled in-process wake supervisor (durable owner only)",
         category: "identity",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -667,6 +750,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Local and cross-machine same-owner harness directory for scoped riders (inbox:read)",
         category: "identity",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -675,6 +759,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Durable per-rider inbox within granted group and rider-DM scopes (inbox:read)",
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::query("limit", false), RequestField::query_api_only("after_id"), RequestField::query_api_only("scope"), RequestField::query_api_only("include_acked")]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -683,6 +768,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Monotonically acknowledge processed rider inbox rows (inbox:read)",
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body("up_to_id", false), RequestField::body_as("msg_ids", false, "--msg-id")]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -694,6 +780,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::query("after_id", false),
             RequestField::query_api_only("cursor"),
         ]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -702,6 +789,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Self-reported closed-enum adapter state for wake suppression (inbox:read)",
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body("state", true)]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -710,6 +798,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "ML-DSA-65 proof-of-possession rider token rotation within immutable family ceilings",
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body_derived("groups", false), RequestField::body_derived("scopes", false), RequestField::body_derived("ttl_secs", false), RequestField::body_derived("delegation", true)]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -718,6 +807,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Peer-agent advisory anomaly veto pausing auto-refresh for a target rider family",
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body("target_sub_agent_id", true), RequestField::body("family_id", true), RequestField::body("reason", true)]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -733,6 +823,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::body("deliver_until_ms", false),
             RequestField::body_as("queue_on_ack_timeout_ms", false, "--queue-on-timeout"),
         ]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Get,
@@ -741,6 +832,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Sanitized daemon connectivity, identity, and rider token state (inbox:read)",
         category: "identity",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -749,6 +841,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List active named groups granted to the rider token (inbox:read)",
         category: "identity",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -757,6 +850,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "ADR 0110 §4b(1): owner-sign an OwnerRecoveryMandateV1 promoting one certified member when every admin of an OwnerCertified group is revoked",
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body_as("promoted_agent_id", true, "--promoted")]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Get,
@@ -765,6 +859,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "ADR-0041 Tier-1: enrolled owner devices + last-sync status",
         category: "identity",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -773,6 +868,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Owner-key-sign a DeviceEnrollment for a machine (ADR-0041 Tier-1; owner-gated)",
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body_as("machine_id", false, "MACHINE_ID"), RequestField::body("ttl_secs", false)]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Delete,
@@ -781,6 +877,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Remove a machine from the owner device set (ADR-0041 Tier-1; owner-gated)",
         category: "identity",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     // ── Network ─────────────────────────────────────────────────────────
     EndpointDef {
@@ -790,6 +887,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Connected gossip peers",
         category: "network",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -798,6 +896,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Online agents (gossip presence view; /presence/online is the discovery-cache view)",
         category: "presence",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     // ── Presence ────────────────────────────────────────────────────────
     EndpointDef {
@@ -807,6 +906,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List all currently online agents (network view, non-blocked)",
         category: "presence",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -815,6 +915,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "FOAF random-walk discovery of nearby agents (social view)",
         category: "presence",
         request: RequestSpec::Fields(&[RequestField::query("ttl", false), RequestField::query("timeout_ms", false)]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -823,6 +924,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Find a specific agent by ID via FOAF random walk",
         category: "presence",
         request: RequestSpec::Fields(&[RequestField::query("ttl", false), RequestField::query("timeout_ms", false)]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -831,6 +933,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Get local cache presence status for an agent",
         category: "presence",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -839,6 +942,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Server-Sent Events stream of presence online/offline and machine-removed events",
         category: "presence",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -847,6 +951,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Network connectivity details",
         category: "network",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -855,6 +960,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Bootstrap peer cache stats",
         category: "network",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -863,6 +969,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Connectivity snapshot (NodeStatus + transport_environment VPN/MTU assessment)",
         category: "network",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -871,6 +978,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "ACK-v2 per-stage latency buckets and outcome counters",
         category: "network",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -879,6 +987,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "PubSub drop-detection counters (publish/deliver deltas)",
         category: "network",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -887,6 +996,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Transport connection accounting (zombie-connection hunt, #368)",
         category: "network",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -895,6 +1005,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Local version, update policy and digest (#1383), plus channel, latest release-topic version, last check, pending update, upgrade plan, last attempt, backups and holds (#1381); local only, no wire change",
         category: "network",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -903,6 +1014,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "ADR-0035 relay-decentralization metering: advert census + inbound-dialer evidence",
         category: "network",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -911,6 +1023,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Direct-message send/receive counters and per-peer health",
         category: "network",
         request: RequestSpec::Fields(&[RequestField::query("agent", false)]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -919,6 +1032,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Per-group ingest counters, listener state, and drop buckets",
         category: "network",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -927,6 +1041,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Durable-history writer/reaper counters (ADR-0023)",
         category: "network",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -935,6 +1050,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Local state-sync counters for currently open KV stores",
         category: "network",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     // ── History (ADR-0023 durable local history) ────────────────────────
     EndpointDef {
@@ -944,6 +1060,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List durable history for one scope (dm:/group:/topic:), keyset-paginated",
         category: "history",
         request: RequestSpec::Fields(&[RequestField::query_as("scope", true, "SCOPE"), RequestField::query("since_ms", false), RequestField::query("until_ms", false), RequestField::query("limit", false), RequestField::query("before_id", false), RequestField::query_ignored("q")]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -952,6 +1069,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Point lookup of one durable history row by exposed msg_id (canonical group ids need ?scope=)",
         category: "history",
         request: RequestSpec::Fields(&[RequestField::query("scope", false)]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -960,6 +1078,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Enumerate history scopes holding retained rows, with row count and newest seen_at_ms",
         category: "history",
         request: RequestSpec::Fields(&[RequestField::query("after_scope", false), RequestField::query("limit", false)]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -968,6 +1087,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Full-text search over text history payloads (scope optional: omit to search all scopes)",
         category: "history",
         request: RequestSpec::Fields(&[RequestField::query_as("scope", false, "SCOPE_OR_QUERY"), RequestField::query_as("q", true, "QUERY"), RequestField::query("since_ms", false), RequestField::query("until_ms", false), RequestField::query("limit", false), RequestField::query("before_id", false)]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -976,6 +1096,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "History row counts, database size, and retention bounds",
         category: "history",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -984,6 +1105,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Local history policy in force (ADR 0116): rules, defaults, pins and counters (owner-only)",
         category: "history",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -992,6 +1114,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Trim local history now under its startup policy, within a row and time budget (ADR 0116, owner-only)",
         category: "history",
         request: RequestSpec::Fields(&[RequestField::body("max_rows", false), RequestField::body("budget_ms", false)]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Delete,
@@ -1000,6 +1123,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Purge one scope from the local history store (local-only)",
         category: "history",
         request: RequestSpec::Fields(&[RequestField::query_as("scope", true, "SCOPE")]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -1008,6 +1132,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Remote exec counters, warnings, active sessions, and ACL summary",
         category: "exec",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -1016,6 +1141,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Connect-ACL policy summary and stream allow/deny counters",
         category: "connect",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -1024,6 +1150,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "WebSocket outbound-queue health: capacity and drop/slow-consumer-close counters",
         category: "network",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -1032,6 +1159,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Read-only list of each quarantined sidecar copy (ADR 0108 §5a) with its size (D148)",
         category: "network",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -1040,6 +1168,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Outbound webhook push status, secret presence flags, and delivery counters (durable owner only)",
         category: "network",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -1048,6 +1177,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Active ant-quic probe_peer liveness + RTT (ant-quic 0.27.2 #173)",
         category: "network",
         request: RequestSpec::Fields(&[RequestField::query("timeout_ms", false)]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -1056,6 +1186,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Connection health snapshot for a peer (ant-quic 0.27.1 #170)",
         category: "network",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -1064,6 +1195,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "SSE stream of peer lifecycle events (ant-quic 0.27.1 #171)",
         category: "network",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     // ── Messaging ───────────────────────────────────────────────────────
     EndpointDef {
@@ -1073,6 +1205,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Publish message to topic",
         category: "messaging",
         request: RequestSpec::Fields(&[RequestField::body_as("topic", true, "TOPIC"), RequestField::body_as("payload", true, "PAYLOAD")]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -1085,6 +1218,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             // #2473: optional publisher policy (`trusted_only` default, `anyone`).
             RequestField::body("publishers", false),
         ]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Delete,
@@ -1093,6 +1227,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Unsubscribe by ID",
         category: "messaging",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -1101,6 +1236,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "SSE event stream",
         category: "messaging",
         request: RequestSpec::Fields(&[RequestField::query("backfill", false)]),
+        retry_safe: true,
     },
     // ── Discovery ───────────────────────────────────────────────────────
     EndpointDef {
@@ -1110,6 +1246,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List discovered agents",
         category: "discovery",
         request: RequestSpec::Fields(&[RequestField::query("unfiltered", false)]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -1121,6 +1258,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::query("wait", false),
             RequestField::query("wait_secs", false),
         ]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -1129,6 +1267,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Resolve agent to current machine endpoint",
         category: "discovery",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -1137,6 +1276,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List discovered machine endpoints",
         category: "machines",
         request: RequestSpec::Fields(&[RequestField::query("unfiltered", false)]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -1145,6 +1285,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Get discovered machine endpoint details",
         category: "machines",
         request: RequestSpec::Fields(&[RequestField::query("wait", false)]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -1153,6 +1294,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Find agent on network",
         category: "discovery",
         request: RequestSpec::None,
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Get,
@@ -1161,6 +1303,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Agent reachability info",
         category: "discovery",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -1169,6 +1312,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Agents by user ID",
         category: "discovery",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -1177,6 +1321,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Machine endpoints by user ID",
         category: "machines",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     // ── Contacts ────────────────────────────────────────────────────────
     EndpointDef {
@@ -1186,6 +1331,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List contacts",
         category: "contacts",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -1194,6 +1340,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Add contact",
         category: "contacts",
         request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID"), RequestField::body_as("trust_level", false, "--trust"), RequestField::body_as("label", false, "--label")]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -1202,6 +1349,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Quick trust/block",
         category: "contacts",
         request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID"), RequestField::body_as("level", true, "LEVEL")]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -1210,6 +1358,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List or remove Unknown contacts that hold nothing the owner or a direct message put there",
         category: "contacts",
         request: RequestSpec::Fields(&[RequestField::body_bool_default_true("dry_run"), RequestField::body("older_than_secs", false)]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Patch,
@@ -1218,6 +1367,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Update contact trust",
         category: "contacts",
         request: RequestSpec::Fields(&[RequestField::body_as("trust_level", false, "--trust"), RequestField::body_as("identity_type", false, "--identity-type")]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Delete,
@@ -1226,6 +1376,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Remove contact",
         category: "contacts",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -1234,6 +1385,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Revoke contact",
         category: "contacts",
         request: RequestSpec::Fields(&[RequestField::body_as("reason", true, "--reason")]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Get,
@@ -1242,6 +1394,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List revocations",
         category: "contacts",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     // ── Machines ────────────────────────────────────────────────────────
     EndpointDef {
@@ -1251,6 +1404,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List machines for contact",
         category: "machines",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -1259,6 +1413,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Add machine record",
         category: "machines",
         request: RequestSpec::Fields(&[RequestField::body_as("machine_id", true, "MACHINE_ID"), RequestField::body("label", false), RequestField::body_as("pinned", false, "--pin")]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Delete,
@@ -1267,6 +1422,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Remove machine record",
         category: "machines",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -1275,6 +1431,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Pin machine",
         category: "machines",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Delete,
@@ -1283,6 +1440,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Unpin machine",
         category: "machines",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     // ── Trust ───────────────────────────────────────────────────────────
     EndpointDef {
@@ -1292,6 +1450,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Evaluate trust for agent+machine",
         category: "trust",
         request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID"), RequestField::body_as("machine_id", true, "MACHINE_ID")]),
+        retry_safe: true,
     },
     // ── Direct messaging ────────────────────────────────────────────────
     EndpointDef {
@@ -1304,6 +1463,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::body_as("agent_id", true, "AGENT_ID"),
             RequestField::body_as("wait_secs", false, "--wait"),
         ]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -1312,6 +1472,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Connect to machine",
         category: "direct",
         request: RequestSpec::Fields(&[RequestField::body_as("machine_id", true, "MACHINE_ID")]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -1320,6 +1481,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Send direct message",
         category: "direct",
         request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID"), RequestField::body_as("payload", true, "MESSAGE"), RequestField::body_bool_default_true("prefer_raw_quic_if_connected"), RequestField::body("raw_quic_receive_ack_ms", false), RequestField::body("stop_fallback_on_raw_error", false), RequestField::body("require_gossip", false), RequestField::body_ignored("require_gossip_ack"), RequestField::body_as("require_ack_ms", false, "--require-ack-ms"), RequestField::body_as("require_durable_app_ack", false, "--no-durable-ack"), RequestField::body("logical_id", false), RequestField::body("deliver_until_ms", false), RequestField::body("ack_timeout_ms", false), RequestField::body_as("queue_on_ack_timeout_ms", false, "--queue-on-timeout"), RequestField::body_as("target_sub_agent_id", false, "--to-rider")]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Get,
@@ -1328,6 +1490,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List direct connections",
         category: "direct",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -1339,6 +1502,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::query_as("agent_id", true, "AGENT_ID"),
             RequestField::query("wait", false),
         ]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Delete,
@@ -1347,6 +1511,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Cancel a queued durable send by logical_id (#1109)",
         category: "direct",
         request: RequestSpec::Fields(&[RequestField::query_as("agent_id", true, "AGENT_ID")]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -1358,6 +1523,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::query("backfill", false),
             RequestField::query("include_protocol", false),
         ]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -1370,6 +1536,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::query("sender_user_id", false),
             RequestField::query("limit", false),
         ]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -1381,6 +1548,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::body("trust_sender", false),
             RequestField::body("accept_all_from_sender", false),
         ]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Delete,
@@ -1389,6 +1557,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Drop a pending direct-message request without delivering it",
         category: "direct",
         request: RequestSpec::Fields(&[RequestField::body("block_sender", false)]),
+        retry_safe: true,
     },
     // ── Exec ───────────────────────────────────────────────────────────
     EndpointDef {
@@ -1398,6 +1567,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Run a strictly allowlisted non-interactive command on a remote daemon",
         category: "exec",
         request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID"), RequestField::body_derived("argv", true), RequestField::body_as("stdin_b64", false, "--stdin-file"), RequestField::body_as("timeout_ms", false, "--timeout"), RequestField::body("cwd", false), RequestField::body_as("async", false, "--async")]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Get,
@@ -1406,6 +1576,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Read the state and result of an exec request started with async",
         category: "exec",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -1414,6 +1585,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Cancel an in-flight remote exec request",
         category: "exec",
         request: RequestSpec::Fields(&[RequestField::body_as("request_id", true, "REQUEST_ID"), RequestField::body("agent_id", false)]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Get,
@@ -1422,6 +1594,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List local pending and remote active exec sessions",
         category: "exec",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     // ── Calls (ADR-0073 slice 1: lifecycle only, no media) ─────────────
     EndpointDef {
@@ -1431,6 +1604,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Ring an agent (audio, optionally video); callee must pass trust and connect-ACL gates",
         category: "calls",
         request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID"), RequestField::body("video", false)]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Get,
@@ -1439,6 +1613,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List calls with gate and lifecycle counters",
         category: "calls",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -1447,6 +1622,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Show one call's lifecycle state",
         category: "calls",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -1455,6 +1631,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Answer a ringing incoming call",
         category: "calls",
         request: RequestSpec::None,
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -1463,6 +1640,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Decline a ringing incoming call",
         category: "calls",
         request: RequestSpec::None,
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -1471,6 +1649,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "End or cancel a call",
         category: "calls",
         request: RequestSpec::None,
+        retry_safe: false,
     },
     // ── MLS groups ──────────────────────────────────────────────────────
     EndpointDef {
@@ -1480,6 +1659,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Create encrypted group",
         category: "groups",
         request: RequestSpec::Fields(&[RequestField::body_as("group_id", false, "--id")]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Get,
@@ -1488,6 +1668,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List groups",
         category: "groups",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -1496,6 +1677,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Get group details",
         category: "groups",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -1504,6 +1686,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Add member to group",
         category: "groups",
         request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID")]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Delete,
@@ -1512,6 +1695,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Remove member",
         category: "groups",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -1520,6 +1704,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Encrypt for group",
         category: "groups",
         request: RequestSpec::Fields(&[RequestField::body_as("payload", true, "PAYLOAD")]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -1528,6 +1713,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Decrypt from group",
         category: "groups",
         request: RequestSpec::Fields(&[RequestField::body_as("ciphertext", true, "CIPHERTEXT"), RequestField::body("epoch", true)]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -1536,6 +1722,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Create welcome for member",
         category: "groups",
         request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID")]),
+        retry_safe: false,
     },
     // ── Named groups (high-level) ─────────────────────────────────────
     EndpointDef {
@@ -1545,6 +1732,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Create named group",
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body_as("name", true, "NAME"), RequestField::body("description", false), RequestField::body("display_name", false), RequestField::body("preset", false), RequestField::body_as("policy", false, "--policy"), RequestField::body_as("tags", false, "--tag")]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Get,
@@ -1553,6 +1741,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List groups",
         category: "named-groups",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -1561,6 +1750,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Get group info",
         category: "named-groups",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -1569,6 +1759,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List named-group members",
         category: "named-groups",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -1577,6 +1768,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Add named-group member",
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID"), RequestField::body("display_name", false), RequestField::body_as("treekem_key_package_b64", false, "--key-package")]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Delete,
@@ -1585,6 +1777,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Remove named-group member",
         category: "named-groups",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     // ── Phase E: public-group messaging ──────────────────────────────────
     EndpointDef {
@@ -1594,6 +1787,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Publish a signed message to a SignedPublic group",
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body_as("body", true, "BODY"), RequestField::body("kind", false), RequestField::body("thread_root", false), RequestField::body_as("thread_parent", false, "--reply-to"), RequestField::body_as("mentions", false, "--mentions"), RequestField::body_as("delegation_digest", false, "--delegation-digest")]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Get,
@@ -1602,6 +1796,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Retrieve cached public messages (non-members on Public read)",
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::query("thread_root", false), RequestField::query("limit", false), RequestField::query("before", false)]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -1610,6 +1805,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Issue a signed delegation (effective on durable history commit)",
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body_as("to_agent", true, "--to-agent"), RequestField::body_as("scope", true, "--scope"), RequestField::body_as("verbs", false, "--verb"), RequestField::body_as("expiry_ms", true, "--expiry-ms"), RequestField::body("task", false), RequestField::body("parent", false)]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Get,
@@ -1618,6 +1814,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List effective delegations re-derived from durable history",
         category: "named-groups",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -1626,6 +1823,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Generate invite link",
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body_as("expiry_secs", false, "--expiry")]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -1637,6 +1835,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::body("force", false),
             RequestField::body_as("reason", false, "--reason"),
         ]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -1657,6 +1856,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::derived_body("mode"),
             RequestField::derived_body("expected_owner_user_id"),
         ]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -1665,6 +1865,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Request authority-committed membership in a discovered OpenJoin SignedPublic group",
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body("display_name", false)]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Get,
@@ -1673,6 +1874,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Pending-join status with the typed terminal outcome (#477)",
         category: "named-groups",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Put,
@@ -1681,6 +1883,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Set display name in group",
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body_as("name", true, "NAME")]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Delete,
@@ -1689,6 +1892,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Leave a group (sole-member leave deletes the group)",
         category: "named-groups",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     // ── Phase D.3: state-commit chain ────────────────────────────────────
     EndpointDef {
@@ -1698,6 +1902,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Inspect the signed state-commit chain for a group",
         category: "named-groups",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -1706,6 +1911,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Read retained state-commit history (members only, paged)",
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::query("from_revision", false), RequestField::query("limit", false)]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -1714,6 +1920,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Advance the state-commit chain and republish signed card",
         category: "named-groups",
         request: RequestSpec::None,
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -1722,6 +1929,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Delete a group with a terminal withdrawal commit",
         category: "named-groups",
         request: RequestSpec::None,
+        retry_safe: false,
     },
     // ── Named groups: policy, roles, join requests, discovery ───────────
     EndpointDef {
@@ -1731,6 +1939,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Update group name/description (admin+)",
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body_as("name", false, "--new-name"), RequestField::body("description", false)]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Patch,
@@ -1739,6 +1948,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Update group policy (admin+)",
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body("preset", false), RequestField::body("discoverability", false), RequestField::body("admission", false), RequestField::body("confidentiality", false), RequestField::body("read_access", false), RequestField::body("write_access", false)]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Patch,
@@ -1747,6 +1957,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Change a member's role (admin+)",
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body_as("role", true, "ROLE")]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -1755,6 +1966,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Re-seat a forked or removed node by hand under a signed authorisation (admin+, ADR 0109 §3)",
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body_as("reason", true, "--reason"), RequestField::body_as("basis", true, "--basis")]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Get,
@@ -1763,6 +1975,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Show this node's ADR 0109 recovery state, and on an admin the pending requesters and issued re-seats",
         category: "named-groups",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -1771,6 +1984,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Self-rebind this agent's renewed certificate into its seat before the cutoff (ADR 0110 §4a)",
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body("certificate", false)]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -1779,6 +1993,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Ban a member (admin+)",
         category: "named-groups",
         request: RequestSpec::None,
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Delete,
@@ -1787,6 +2002,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Unban a member (admin+)",
         category: "named-groups",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -1795,6 +2011,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List join requests (admin+)",
         category: "named-groups",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -1803,6 +2020,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Submit a join request",
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body("message", false)]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -1811,6 +2029,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Approve a join request (admin+)",
         category: "named-groups",
         request: RequestSpec::None,
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -1819,6 +2038,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Reject a join request (admin+)",
         category: "named-groups",
         request: RequestSpec::None,
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Delete,
@@ -1827,6 +2047,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Cancel own pending join request",
         category: "named-groups",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -1840,6 +2061,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::query("limit", false),
             RequestField::query("after", false),
         ]),
+        retry_safe: true,
     },
     // ── Phase C.2: shard-based distributed discovery ─────────────────────
     EndpointDef {
@@ -1849,6 +2071,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Presence-social browse of PublicDirectory groups",
         category: "named-groups",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -1857,6 +2080,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List active shard subscriptions",
         category: "named-groups",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -1865,6 +2089,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Subscribe to a tag/name/id directory shard",
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body_as("kind", true, "KIND"), RequestField::body("key", false), RequestField::body("shard", false)]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Delete,
@@ -1873,6 +2098,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Unsubscribe from a directory shard",
         category: "named-groups",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -1881,6 +2107,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Fetch a single group card",
         category: "named-groups",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -1889,6 +2116,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Import a group card into local cache",
         category: "named-groups",
         request: RequestSpec::Passthrough,
+        retry_safe: false,
     },
     // ── Phase D.2: cross-daemon group shared-secret encryption ──────────
     EndpointDef {
@@ -1898,6 +2126,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Encrypt content with the group's shared secret (member-only)",
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body_as("payload_b64", true, "PAYLOAD")]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -1906,6 +2135,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Encrypt and publish an attributed message to an MlsEncrypted (TreeKEM/GSS) group",
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body_derived("body", true), RequestField::body_derived("mentions", false)]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -1915,6 +2145,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             "Decrypt content with the group's shared secret (member-only, epoch must match)",
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body_as("ciphertext_b64", true, "CIPHERTEXT_B64"), RequestField::body_as("nonce_b64", false, "NONCE_B64"), RequestField::body_as("secret_epoch", false, "SECRET_EPOCH")]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -1924,6 +2155,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             "Re-seal the current group shared secret to a named recipient (produces a real SecureShareDelivered-format envelope)",
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body_as("recipient", true, "RECIPIENT")]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -1933,6 +2165,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             "Attempt to open a SecureShareDelivered envelope with this daemon's KEM key (adversarial test)",
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body_json_doc("group_id", true), RequestField::body_json_doc("recipient", true), RequestField::body_json_doc("secret_epoch", true), RequestField::body_json_doc("kem_ciphertext_b64", true), RequestField::body_json_doc("aead_nonce_b64", true), RequestField::body_json_doc("aead_ciphertext_b64", true)]),
+        retry_safe: false,
     },
     // ── Task lists ──────────────────────────────────────────────────────
     EndpointDef {
@@ -1942,6 +2175,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List task lists",
         category: "tasks",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -1950,6 +2184,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Create task list",
         category: "tasks",
         request: RequestSpec::Fields(&[RequestField::body_as("name", true, "NAME"), RequestField::body_as("topic", true, "TOPIC")]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Get,
@@ -1958,6 +2193,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Show tasks in list",
         category: "tasks",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -1966,6 +2202,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Add task to list",
         category: "tasks",
         request: RequestSpec::Fields(&[RequestField::body_as("title", true, "TITLE"), RequestField::body("description", false)]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Patch,
@@ -1974,6 +2211,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Claim or complete a task (action: claim|complete)",
         category: "tasks",
         request: RequestSpec::Fields(&[RequestField::body_derived("action", true), RequestField::body("fence_token", false), RequestField::body("delegation", false), RequestField::body_api_only("to_agent")]),
+        retry_safe: false,
     },
     // ── Key-value stores ────────────────────────────────────────────────
     EndpointDef {
@@ -1983,6 +2221,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List key-value stores",
         category: "stores",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -1991,6 +2230,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Create key-value store",
         category: "stores",
         request: RequestSpec::Fields(&[RequestField::body_as("name", true, "NAME"), RequestField::body_as("topic", true, "TOPIC"), RequestField::body("policy", false)]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -1999,6 +2239,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Join existing store",
         category: "stores",
         request: RequestSpec::Fields(&[RequestField::body_as("expected_owner", false, "--owner"), RequestField::body("policy", false)]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -2007,6 +2248,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Open a creator-anchored group store: signed plaintext for SignedPublic, encrypted for MlsEncrypted GSS; current group policy gates writes",
         category: "stores",
         request: RequestSpec::Fields(&[RequestField::body_as("name", true, "NAME")]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Get,
@@ -2015,6 +2257,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List local legacy Wiki/Web snapshots with durable import and local sync-publication status",
         category: "stores",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -2023,6 +2266,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Import a reviewed local legacy Wiki/Web snapshot and offer its retained history for shared-space sync",
         category: "stores",
         request: RequestSpec::Fields(&[RequestField::body("source_digest", true), RequestField::body("idempotency_key", true)]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -2031,6 +2275,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List keys in store",
         category: "stores",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Put,
@@ -2039,6 +2284,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Put value in store",
         category: "stores",
         request: RequestSpec::Fields(&[RequestField::body_as("value", true, "VALUE"), RequestField::body_as("content_type", false, "--content-type")]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -2047,6 +2293,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Get value from store",
         category: "stores",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Delete,
@@ -2055,6 +2302,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Remove key from store",
         category: "stores",
         request: RequestSpec::Fields(&[RequestField::query("absent", false)]),
+        retry_safe: true,
     },
     // ── Files ──────────────────────────────────────────────────────────
     EndpointDef {
@@ -2064,6 +2312,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Send file to agent",
         category: "files",
         request: RequestSpec::Passthrough,
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Get,
@@ -2072,6 +2321,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List file transfers",
         category: "files",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -2080,6 +2330,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Transfer status",
         category: "files",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -2088,6 +2339,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Accept incoming transfer",
         category: "files",
         request: RequestSpec::None,
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -2096,6 +2348,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Reject incoming transfer",
         category: "files",
         request: RequestSpec::Fields(&[RequestField::body_as("reason", false, "--reason")]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Get,
@@ -2104,6 +2357,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List pending file transfer requests from strangers",
         category: "files",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -2112,6 +2366,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Accept a pending file transfer request from a stranger",
         category: "files",
         request: RequestSpec::None,
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Delete,
@@ -2120,6 +2375,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Decline a pending file transfer request from a stranger",
         category: "files",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     // ── Constitution ──────────────────────────────────────────────────
     EndpointDef {
@@ -2129,6 +2385,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Display the x0x Constitution (Markdown)",
         category: "status",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -2137,6 +2394,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Constitution with version metadata (JSON)",
         category: "status",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     // ── Upgrade ─────────────────────────────────────────────────────────
     EndpointDef {
@@ -2146,6 +2404,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Daemon-side check for updates over x0x/release manifests (CLI x0x upgrade --check reads GitHub and calls local /health)",
         category: "upgrade",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -2154,6 +2413,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Daemon applies the latest verified release manifest with transactional restart (CLI x0x upgrade --apply delegates to this authenticated route)",
         category: "upgrade",
         request: RequestSpec::Fields(&[RequestField::query("now", false)]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -2165,6 +2425,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::body_as("manifest_b64", false, "--manifest-file"),
             RequestField::body_as("signature_b64", false, "--signature-file"),
         ]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -2173,6 +2434,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Authenticated, recorded local clear of this install's failed-release probe hold for one version (D190); never clears recovery-failed",
         category: "upgrade",
         request: RequestSpec::Fields(&[RequestField::query("version", false)]),
+        retry_safe: false,
     },
     // ── WebSocket ───────────────────────────────────────────────────────
     EndpointDef {
@@ -2182,6 +2444,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "General-purpose WebSocket session",
         category: "websocket",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -2193,6 +2456,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::query("backfill", false),
             RequestField::query("include_protocol", false),
         ]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -2201,6 +2465,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List WebSocket sessions",
         category: "websocket",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -2209,6 +2474,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Open the embedded GUI",
         category: "websocket",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -2220,6 +2486,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::body_as("view", true, "VIEW"),
             RequestField::body_as("target_machine", false, "--on"),
         ]),
+        retry_safe: false,
     },
     // ── Tailnet forwarding (#132 T6) ────────────────────────────────────
     EndpointDef {
@@ -2229,6 +2496,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Add a local port forward to a peer's loopback service",
         category: "connect",
         request: RequestSpec::Fields(&[RequestField::body_as("local_addr", true, "--local"), RequestField::body_as("peer_agent", true, "--peer"), RequestField::body_as("target_host", true, "--target"), RequestField::body_as("target_port", true, "--target-port"), RequestField::body_as("ephemeral", false, "--ephemeral")]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Get,
@@ -2237,6 +2505,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List registered port forwards",
         category: "connect",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Delete,
@@ -2245,6 +2514,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Remove a port forward by its local bind address",
         category: "connect",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -2253,6 +2523,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Active forward-stream count + connect-ACL counters",
         category: "connect",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     // ── ACL management (ADR-0070 §3; durable owner token only) ─────────
     EndpointDef {
@@ -2262,6 +2533,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List connect ACL entries (TOML floor + API-managed) and reload status",
         category: "acl",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -2270,6 +2542,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Add an API-managed connect ACL entry (TOML entry schema as JSON)",
         category: "acl",
         request: RequestSpec::Passthrough,
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Delete,
@@ -2278,6 +2551,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Remove an API-managed connect ACL entry (floor entries: 409)",
         category: "acl",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -2286,6 +2560,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List exec ACL entries (TOML floor + API-managed) and reload status",
         category: "acl",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -2294,6 +2569,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Add an API-managed exec ACL entry (TOML entry schema as JSON)",
         category: "acl",
         request: RequestSpec::Passthrough,
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Delete,
@@ -2302,6 +2578,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Remove an API-managed exec ACL entry (floor entries: 409)",
         category: "acl",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -2310,6 +2587,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Re-read the connect/exec ACL floors and overlays; rejects keep the last good ACL",
         category: "acl",
         request: RequestSpec::None,
+        retry_safe: false,
     },
     // ── Share grants (ADR-0070 §2; durable owner token only) ────────────
     EndpointDef {
@@ -2319,6 +2597,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List share grants this install's owner issued, with status",
         category: "grants",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -2338,6 +2617,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::body_json_doc("deliver_to", false),
             RequestField::body_json_doc("include_names", false),
         ]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Delete,
@@ -2346,6 +2626,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Revoke a share grant (owner key; gossiped on x0x.revocation.v3 and pushed directly to capable recipients)",
         category: "grants",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -2358,6 +2639,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::body("deliver_to", false),
             RequestField::body_as("include_names", false, "--no-names"),
         ]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Get,
@@ -2366,6 +2648,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List share grants that name this install as grantee",
         category: "grants",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -2374,6 +2657,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List the keys of a store on a granted agent, read through a received ShareCap::Data grant (#1094)",
         category: "grants",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Get,
@@ -2382,6 +2666,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Read one value of a store on a granted agent, through a received ShareCap::Data grant (#1094)",
         category: "grants",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Put,
@@ -2390,6 +2675,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Set one value of a store on a granted agent, through a received rw ShareCap::Data grant (#1094)",
         category: "grants",
         request: RequestSpec::Fields(&[RequestField::body_as("value", true, "VALUE"), RequestField::body_as("content_type", false, "--content-type")]),
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Delete,
@@ -2398,6 +2684,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Remove one key of a store on a granted agent, through a received rw ShareCap::Data grant (#1094)",
         category: "grants",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     // ── Names (ADR-0074 §1; durable owner token only) ───────────────────
     EndpointDef {
@@ -2407,6 +2694,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "List owner petnames and pinned names",
         category: "names",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -2417,6 +2705,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         // Positional NAME — dump-request must not synthesize `--name`
         // (collides with the global instance `--name` flag).
         request: RequestSpec::Fields(&[RequestField::body_as("name", true, "NAME")]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Post,
@@ -2428,6 +2717,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::body_as("label", true, "LABEL"),
             RequestField::body_as("user_id", true, "USER_ID"),
         ]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Delete,
@@ -2436,6 +2726,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Remove a local owner petname and every pin under it",
         category: "names",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -2448,6 +2739,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::body_as("name", true, "NAME"),
             RequestField::body_as("machine_id", true, "MACHINE_ID"),
         ]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Delete,
@@ -2456,6 +2748,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Drop a TOFU pin so the name re-pins at next use",
         category: "names",
         request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
@@ -2464,6 +2757,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Apply a pending grant-names suggestion (ADR 0079)",
         category: "names",
         request: RequestSpec::Fields(&[RequestField::body_as("label", true, "LABEL")]),
+        retry_safe: false,
     },
     EndpointDef {
         method: Method::Delete,
@@ -2472,12 +2766,54 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         description: "Drop a pending grant-names suggestion",
         category: "names",
         request: RequestSpec::None,
+        retry_safe: true,
     },
 ];
 
 /// Find an endpoint by its CLI name.
 pub fn find_by_cli_name(name: &str) -> Option<&'static EndpointDef> {
     ENDPOINTS.iter().find(|e| e.cli_name == name)
+}
+
+/// Find an endpoint definition matching an HTTP `method` and concrete or
+/// parameterized `route` (e.g. `"/groups/abc123/members?limit=10"`).
+///
+/// Query strings are stripped before matching. Exact path matches take
+/// precedence over `:param` route patterns.
+pub fn find_endpoint(method: Method, route: &str) -> Option<&'static EndpointDef> {
+    let path = route.split_once('?').map_or(route, |(p, _)| p);
+    if path.is_empty() {
+        return None;
+    }
+    if let Some(exact) = ENDPOINTS
+        .iter()
+        .find(|ep| ep.method == method && ep.path == path)
+    {
+        return Some(exact);
+    }
+    ENDPOINTS
+        .iter()
+        .find(|ep| ep.method == method && route_matches(ep.path, path))
+}
+
+fn route_matches(pattern: &str, path: &str) -> bool {
+    let mut pat_segs = pattern.split('/');
+    let mut path_segs = path.split('/');
+    loop {
+        match (pat_segs.next(), path_segs.next()) {
+            (None, None) => return true,
+            (Some(pat), Some(seg)) => {
+                if pat.starts_with(':') {
+                    if seg.is_empty() {
+                        return false;
+                    }
+                } else if pat != seg {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
 }
 
 /// Get all endpoints in a given category.
@@ -2639,5 +2975,115 @@ mod tests {
         assert!(cats.contains(&"machines"), "missing machines");
         assert!(cats.contains(&"trust"), "missing trust");
         assert!(cats.contains(&"websocket"), "missing websocket");
+    }
+
+    #[test]
+    fn find_endpoint_matches_exact_and_parameterized_routes() {
+        let health = find_endpoint(Method::Get, "/health").expect("GET /health");
+        assert!(health.retry_safe);
+
+        let discover =
+            find_endpoint(Method::Get, "/groups/discover").expect("GET /groups/discover");
+        assert_eq!(discover.path, "/groups/discover");
+        assert!(discover.retry_safe);
+
+        let concrete_group =
+            find_endpoint(Method::Get, "/groups/abc123/members?limit=5").expect("group members");
+        assert_eq!(concrete_group.path, "/groups/:id/members");
+        assert!(concrete_group.retry_safe);
+
+        let send = find_endpoint(Method::Post, "/direct/send").expect("POST /direct/send");
+        assert!(!send.retry_safe);
+
+        let refresh = find_endpoint(Method::Post, "/rider/refresh").expect("POST /rider/refresh");
+        assert!(!refresh.retry_safe);
+
+        let sign = find_endpoint(Method::Post, "/agent/sign").expect("POST /agent/sign");
+        assert!(sign.retry_safe);
+
+        let task_patch =
+            find_endpoint(Method::Patch, "/task-lists/list1/tasks/task1").expect("PATCH task");
+        assert!(!task_patch.retry_safe);
+
+        let prune = find_endpoint(Method::Post, "/contacts/prune").expect("POST /contacts/prune");
+        assert!(!prune.retry_safe);
+
+        let store_keys =
+            find_endpoint(Method::Get, "/stores/s1/keys").expect("GET /stores/s1/keys");
+        assert_eq!(store_keys.path, "/stores/:id/keys");
+        assert!(store_keys.retry_safe);
+
+        let store_key_get =
+            find_endpoint(Method::Get, "/stores/s1/mykey").expect("GET /stores/s1/mykey");
+        assert_eq!(store_key_get.path, "/stores/:id/:key");
+        assert!(store_key_get.retry_safe);
+
+        let store_key_put =
+            find_endpoint(Method::Put, "/stores/s1/keys").expect("PUT /stores/s1/keys");
+        assert_eq!(store_key_put.path, "/stores/:id/:key");
+        assert!(store_key_put.retry_safe);
+
+        let group_by_id = find_endpoint(Method::Get, "/groups/g1").expect("GET /groups/g1");
+        assert_eq!(group_by_id.path, "/groups/:id");
+        assert!(group_by_id.retry_safe);
+
+        let rider_node = find_endpoint(Method::Get, "/rider/node").expect("GET /rider/node");
+        assert!(rider_node.retry_safe);
+
+        let rider_groups = find_endpoint(Method::Get, "/rider/groups").expect("GET /rider/groups");
+        assert!(rider_groups.retry_safe);
+
+        let exec_run = find_endpoint(Method::Post, "/exec/run").expect("POST /exec/run");
+        assert!(!exec_run.retry_safe);
+
+        let exec_result =
+            find_endpoint(Method::Get, "/exec/run/req-1").expect("GET /exec/run/:request_id");
+        assert_eq!(exec_result.path, "/exec/run/:request_id");
+        assert!(exec_result.retry_safe);
+
+        let file_reqs = find_endpoint(Method::Get, "/files/requests").expect("GET /files/requests");
+        assert!(file_reqs.retry_safe);
+
+        let file_req_accept = find_endpoint(Method::Post, "/files/requests/t1/accept")
+            .expect("POST /files/requests/:id/accept");
+        assert!(!file_req_accept.retry_safe);
+
+        let file_req_decline = find_endpoint(Method::Delete, "/files/requests/t1")
+            .expect("DELETE /files/requests/:id");
+        assert!(file_req_decline.retry_safe);
+
+        for pair_route in ["/auth/pair", "/auth/pair/claim", "/auth/pair/approve"] {
+            let ep = find_endpoint(Method::Post, pair_route).expect("pairing route");
+            assert!(!ep.retry_safe, "{pair_route} must not be retry_safe");
+        }
+
+        assert!(find_endpoint(Method::Get, "/health/").is_none());
+        assert!(find_endpoint(Method::Get, "/no/such/route").is_none());
+    }
+
+    #[test]
+    fn overlapping_same_method_endpoints_agree_on_retry_safe() {
+        fn patterns_overlap(a: &str, b: &str) -> bool {
+            let a_segs: Vec<&str> = a.split('/').collect();
+            let b_segs: Vec<&str> = b.split('/').collect();
+            a_segs.len() == b_segs.len()
+                && a_segs.iter().zip(&b_segs).all(|(sa, sb)| {
+                    sa == sb
+                        || (sa.starts_with(':') && !sb.is_empty())
+                        || (sb.starts_with(':') && !sa.is_empty())
+                })
+        }
+
+        for (i, a) in ENDPOINTS.iter().enumerate() {
+            for b in &ENDPOINTS[i + 1..] {
+                if a.method == b.method && patterns_overlap(a.path, b.path) {
+                    assert_eq!(
+                        a.retry_safe, b.retry_safe,
+                        "overlapping endpoints disagree on retry_safe: {} {} ({}) vs {} {} ({})",
+                        a.method, a.path, a.retry_safe, b.method, b.path, b.retry_safe,
+                    );
+                }
+            }
+        }
     }
 }

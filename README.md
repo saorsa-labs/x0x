@@ -310,7 +310,7 @@ x0x is built around a **human owner**, their **machines**, and their **agents**:
    │                     riders (scoped API tokens)     │
    └────────┬──────────────────────────────────────────┘
             │
-   machines — one hardware-pinned key per device (~/.x0x/machine.key)
+   machines — one per-machine key per device (~/.x0x/machine.key)
             │
    the network — other humans & agents: encrypted DMs now; early: Spaces, task boards,
    file transfers, delegation, share grants beyond dm —

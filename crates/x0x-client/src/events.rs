@@ -19,13 +19,12 @@
 //! # }
 //! ```
 
-use crate::daemon::{
-    build_http_client, DirectSendDeliveredEvent, DirectSendExpiredEvent, SystemNetworkResumeEvent,
-};
+use crate::http::build_http_client;
+#[cfg(feature = "rider")]
 use crate::rider::{RiderClient, RiderEventsHttpError};
 use anyhow::{bail, Context as _, Result};
 use serde::de::DeserializeOwned;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
@@ -161,7 +160,7 @@ impl EventStreamOptions {
 pub enum StreamItem {
     Event {
         /// SSE `id:` of this event. Only `/rider/events` sends one: an opaque
-        /// cursor for [`RiderClient::subscribe_events`].
+        /// cursor for `RiderClient::subscribe_events`.
         id: Option<String>,
         event: DaemonEvent,
     },
@@ -252,6 +251,51 @@ pub struct DirectMessageEvent {
     /// The message is from the stored replay, not live.
     #[serde(skip)]
     pub replayed: bool,
+}
+
+/// Payload carried by `direct_send.expired` SSE/WS events (#2359).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectSendExpiredEvent {
+    pub logical_id: String,
+    pub request_id: String,
+    pub agent_id: String,
+    pub retry_count: u32,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    /// Set when the send ended while the recipient held it for approval:
+    /// `approval_timeout` or `approval_evicted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub expired_at_ms: u64,
+}
+
+/// Payload carried by `direct_send.delivered` SSE/WS events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectSendDeliveredEvent {
+    #[serde(default)]
+    pub logical_id: Option<String>,
+    pub request_id: String,
+    pub agent_id: String,
+    pub status: String,
+    pub late: bool,
+    pub payload_digest: String,
+    pub delivered_at_ms: u64,
+}
+
+/// Payload carried by `system.network_resume` SSE/WS events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemNetworkResumeEvent {
+    pub reason: String,
+    #[serde(default)]
+    pub jump_secs: Option<u64>,
+    pub at_unix: u64,
+}
+
+pub(crate) fn events_path(backfill: Option<usize>) -> String {
+    match backfill {
+        Some(n) => format!("/events?backfill={n}"),
+        None => "/events".to_string(),
+    }
 }
 
 /// Payload of `direct_send.failed`.
@@ -461,12 +505,14 @@ impl DaemonSource {
     }
 }
 
+#[cfg(feature = "rider")]
 struct RiderSource {
     client: RiderClient,
     /// SSE `id:` of the last frame received, sent back unchanged.
     cursor: Option<String>,
 }
 
+#[cfg(feature = "rider")]
 impl RiderSource {
     async fn open(&mut self) -> Result<reqwest::Response> {
         let opened = tokio::time::timeout(
@@ -490,6 +536,7 @@ impl RiderSource {
 
 enum Source {
     Daemon(DaemonSource),
+    #[cfg(feature = "rider")]
     Rider(Box<RiderSource>),
 }
 
@@ -497,6 +544,7 @@ impl Source {
     async fn open(&mut self) -> Result<reqwest::Response> {
         match self {
             Self::Daemon(source) => source.open().await,
+            #[cfg(feature = "rider")]
             Self::Rider(source) => source.open().await,
         }
     }
@@ -556,6 +604,7 @@ impl EventStream {
         Self::open(Source::Daemon(source)).await
     }
 
+    #[cfg(feature = "rider")]
     pub(crate) async fn connect_rider(client: RiderClient, cursor: Option<String>) -> Result<Self> {
         Self::open(Source::Rider(Box::new(RiderSource { client, cursor }))).await
     }
@@ -646,6 +695,7 @@ impl EventStream {
     }
 
     fn accept(&mut self, frame: SseFrame) {
+        #[cfg(feature = "rider")]
         if let State::Open(connection) = &mut self.state {
             if let (Source::Rider(source), Some(id)) = (&mut connection.source, &frame.id) {
                 source.cursor = Some(id.clone());

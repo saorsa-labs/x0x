@@ -10,18 +10,29 @@ homepage = "https://saorsalabs.com"
 documentation = "https://docs.rs/x0x-client"
 authors = ["Saorsa Labs Ltd"]
 
+[features]
+default = []
+cli = ["dep:anyhow", "dep:tracing"]
+rider = ["dep:anyhow", "dep:tracing", "dep:x0x-identity"]
+mock = []
+
 [dependencies]
-anyhow = "1.0"
+anyhow = { version = "1.0", optional = true }
+bytes = "1.11"
 dirs = "5.0"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1", features = ["time"] }
-tracing = "0.1"
+tracing = { version = "0.1", optional = true }
 x0x-api = { path = "../x0x-api", version = "=0.67.2" }
-x0x-identity = { path = "../x0x-identity", version = "=0.67.2" }
+x0x-identity = { path = "../x0x-identity", version = "=0.67.2", optional = true }
 
 [dev-dependencies]
 http = "1"
 tempfile = "3.14"
 tokio = { version = "1", features = ["full", "test-util"] }
+
+[[test]]
+name = "event_stream"
+required-features = ["cli", "rider"]

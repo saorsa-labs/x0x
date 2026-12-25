@@ -47,3 +47,43 @@ pub async fn revoke(client: &DaemonClient) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(&r)?);
     Ok(())
 }
+
+/// `x0x approve <code>` — POST /auth/pair/approve (#2438).
+///
+/// Approves the six-digit pairing code shown in a web app tab that has no
+/// browser session. The tab then receives a short-lived browser session
+/// token; the durable API token stays on this computer.
+pub async fn approve(client: &DaemonClient, code: &str) -> Result<()> {
+    let r = client
+        .post(
+            "/auth/pair/approve",
+            &serde_json::json!({ "code": code.trim() }),
+        )
+        .await?;
+    if r.get("approved").and_then(serde_json::Value::as_bool) == Some(true) {
+        println!("Approved. The browser tab will connect in a moment.");
+    } else {
+        println!("{}", serde_json::to_string_pretty(&r)?);
+    }
+    Ok(())
+}
+
+/// `x0x auth pair` — POST /auth/pair (#2438). Hidden helper for the web app
+/// pairing flow; normally the browser tab starts the pairing itself.
+pub async fn pair(client: &DaemonClient) -> Result<()> {
+    let r = client.post_empty("/auth/pair").await?;
+    println!("{}", serde_json::to_string_pretty(&r)?);
+    Ok(())
+}
+
+/// `x0x auth pair-claim <pairing_id>` — POST /auth/pair/claim (#2438).
+pub async fn pair_claim(client: &DaemonClient, pairing_id: &str) -> Result<()> {
+    let r = client
+        .post(
+            "/auth/pair/claim",
+            &serde_json::json!({ "pairing_id": pairing_id }),
+        )
+        .await?;
+    println!("{}", serde_json::to_string_pretty(&r)?);
+    Ok(())
+}
