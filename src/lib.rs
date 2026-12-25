@@ -54270,6 +54270,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_local_share_grant_revocation_is_confirmed_by_the_next_heartbeat() {
+        let dir = tempfile::tempdir().expect("dir");
+        let agent = Agent::builder()
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .with_agent_cert_path(dir.path().join("agent.cert"))
+            .with_user_key(identity::UserKeypair::generate().expect("owner"))
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .with_identity_dir(dir.path())
+            .build()
+            .await
+            .expect("agent");
+        let set = agent.revocation_set();
+        let t0 = std::time::Instant::now();
+        let mut gate = RevocationRepublishGate::default();
+        gate.record_outcome(set.read().await.local_publish_generation(), t0, true);
+
+        agent
+            .revoke_share_grant([7; 32], None)
+            .await
+            .expect("revoke");
+        let generation = set.read().await.local_publish_generation();
+        assert_eq!(generation, 1);
+        assert_eq!(set.read().await.published_set_generation(), 1);
+        let next = beat_at(t0, 1);
+        assert_eq!(
+            gate.due(generation, next, BEAT_SLACK),
+            Some(RevocationRepublish::Change)
+        );
+        gate.record_outcome(generation, next, true);
+
+        agent
+            .revoke_share_grant([7; 32], None)
+            .await
+            .expect("retry");
+        let generation = set.read().await.local_publish_generation();
+        assert_eq!(generation, 1, "a retry adds no record");
+        assert_eq!(gate.due(generation, beat_at(t0, 2), BEAT_SLACK), None);
+    }
+
+    #[tokio::test]
     async fn a_directly_pushed_grant_revocation_is_not_echoed() {
         let dir = tempfile::tempdir().expect("dir");
         let owner = identity::UserKeypair::generate().expect("owner");
