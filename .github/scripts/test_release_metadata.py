@@ -126,7 +126,7 @@ def promoted_job_needs_violations(text):
         'publish-promoted-release.yml')
 
 
-VERSION_FILES = ['Cargo.toml', 'SKILL.md', 'docs/agent-install-prompt.md',
+VERSION_FILES = ['Cargo.toml', 'SKILL.md', 'INSTALL.md',
                  'docs/agent-install-procedure.md',
                  'docs/manifests/install-facts.json', 'README.md']
 
@@ -139,7 +139,7 @@ class ReleaseCardTests(unittest.TestCase):
         for name in [VALIDATOR, WORKFLOW, PROMOTED_WORKFLOW, CARD,
                      Path('Cargo.toml'), Path('SKILL.md'),
                      Path('scripts/bump-version.sh'),
-                     Path('docs/agent-install-prompt.md'),
+                     Path('INSTALL.md'),
                      Path('docs/agent-install-procedure.md'),
                      Path('docs/manifests/install-facts.json'),
                      Path('docs/AGENT_CARD.md'),
@@ -230,8 +230,10 @@ class ReleaseCardTests(unittest.TestCase):
             '"version": "' + self.version + '"', '"version": "9.8.7"', 1))
         self.assertEqual(self.validate(tag='9.8.7').returncode, 0)
         self.assertEqual(self.validate(tag='9.8.6').returncode, 1)
-        prompt_text = (self.root / 'docs/agent-install-prompt.md').read_text(encoding='utf-8')
-        self.assertIn('blob/v9.8.7/SKILL.md#install-x0x-for-your-human', prompt_text)
+        install_md_text = (self.root / 'INSTALL.md').read_text(encoding='utf-8')
+        for asset in ('install.sh', 'install.ps1'):
+            self.assertIn('releases/download/v9.8.7/' + asset, install_md_text)
+        self.assertNotIn('v' + self.version, install_md_text)
         procedure_text = (self.root / 'docs/agent-install-procedure.md').read_text(encoding='utf-8')
         self.assertIn('X0X_RELEASE: v9.8.7', procedure_text)
         self.assertIn('x0x 9.8.7', procedure_text)

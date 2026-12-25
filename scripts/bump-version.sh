@@ -4,10 +4,10 @@
 # checks, in one shot, so a release can never fail because one copy was
 # forgotten (the recurring SKILL.md drift that broke the 0.22.1 and 0.23.0
 # tags). Cargo.toml's [package] version, SKILL.md's frontmatter and installer
-# pins, install-facts.json, the static agent card, the agent install docs, and
-# README.md's agent-install-prompt link all MUST agree with the release tag.
-# Always bump via this script (or `just bump-version`) instead of
-# hand-editing these files.
+# pins, INSTALL.md's installer pins, install-facts.json, the static agent card,
+# the agent install procedure, and README.md's agent-install-prompt link all
+# MUST agree with the release tag. Always bump via this script (or
+# `just bump-version`) instead of hand-editing these files.
 #
 # Usage: scripts/bump-version.sh <X.Y.Z>
 #
@@ -104,12 +104,16 @@ updated, count = re.subn(
 if count != 1:
     raise SystemExit("Cannot safely update version in SKILL.md")
 
-# SKILL.md's generated install block is rendered from install-facts.json, so
-# both files must move together or sync-install-manifests.py --check fails.
+# INSTALL.md and SKILL.md's generated blocks are rendered from
+# install-facts.json, so all three files must move together or
+# sync-install-manifests.py --check fails.
 facts_path = Path("docs/manifests/install-facts.json")
 facts_text = facts_path.read_bytes().decode("utf-8")
+install_md_path = Path("INSTALL.md")
+install_md_text = install_md_path.read_bytes().decode("utf-8")
 for pin_path, pin_text, assets in (
     (skill_path, updated, ("install.sh", "install.sh.sha256", "install.ps1")),
+    (install_md_path, install_md_text, ("install.sh", "install.ps1")),
     (facts_path, facts_text, ("install.sh",)),
 ):
     for asset in assets:
@@ -121,16 +125,6 @@ for pin_path, pin_text, assets in (
         if count < 1:
             raise SystemExit(f"Cannot safely update {asset} release pin in {pin_path}")
     replacements[pin_path] = pin_text
-
-prompt_path = Path("docs/agent-install-prompt.md")
-prompt_text, count = re.subn(
-    r"(blob/v)[0-9]+\.[0-9]+\.[0-9]+(/SKILL\.md#install-x0x-for-your-human)",
-    rf"\g<1>{version}\g<2>",
-    prompt_path.read_bytes().decode("utf-8"),
-)
-if count != 1:
-    raise SystemExit("Cannot safely update SKILL.md link in docs/agent-install-prompt.md")
-replacements[prompt_path] = prompt_text
 
 procedure_path = Path("docs/agent-install-procedure.md")
 procedure_text = procedure_path.read_bytes().decode("utf-8")
@@ -202,7 +196,7 @@ grep -m1 '^version = ' Cargo.toml | sed 's/^/  Cargo.toml  /'
 grep -m1 '^version:'   SKILL.md   | sed 's/^/  SKILL.md    /'
 python3 -c 'import json; print("  agent.json  version:", json.load(open(".well-known/agent.json"))["version"])'
 grep -om1 'releases/download/v[^/]*/install\.sh' SKILL.md | sed 's/^/  installer   /'
-grep -om1 'blob/v[^/]*/SKILL\.md' docs/agent-install-prompt.md | sed 's/^/  prompt      /'
+grep -om1 'releases/download/v[^/]*/install\.sh' INSTALL.md | sed 's/^/  INSTALL.md  /'
 grep -m1 '^X0X_RELEASE:' docs/agent-install-procedure.md | sed 's/^/  procedure   /'
 grep -om1 'blob/v[^/]*/docs/agent-install-prompt\.md' README.md | sed 's/^/  README.md   /'
 

@@ -1,6 +1,6 @@
 # x0x guided install: test procedure
 
-**Developers and QA only.** For a person's install, follow "Install x0x for your human" in [SKILL.md](../SKILL.md) instead. This longer procedure asks before each stage and supports a local test copy ([install-local-test.md](install-local-test.md)).
+**Developers and QA only.** For a person's install, follow [INSTALL.md](../INSTALL.md) instead. This longer procedure asks before each stage and supports a local test copy ([install-local-test.md](install-local-test.md)).
 
 You are an AI coding agent (for example Claude Code, Gemini CLI or Antigravity) testing an x0x install on this computer. Follow this file from top to bottom. Do not skip or add steps.
 
