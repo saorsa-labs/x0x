@@ -50,6 +50,7 @@ pub(crate) fn is_server_internal_plumbing_payload_for_test(payload: &[u8]) -> bo
 }
 mod a2a_events;
 mod sse;
+mod standing_cache;
 mod state;
 mod sticky_capabilities;
 mod stored_adverts;

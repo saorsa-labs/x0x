@@ -29,6 +29,7 @@ use crate::server::routes::direct_outbox::{
     now_unix_ms, outcome_key, prune_outcome_keys, OutcomeKey,
 };
 use crate::server::sse::SseEvent;
+use crate::server::standing_cache::StandingCache;
 use crate::server::state::AppState;
 use crate::server::{
     api_error, api_error_with_reason, forbidden, parse_agent_id_hex, parse_machine_id_hex,
@@ -1932,6 +1933,7 @@ async fn serialize_inbox_row(
     rider_sub_agent_id: &str,
     cursor: u64,
     acked_ids: &HashSet<String>,
+    standing_cache: &mut StandingCache,
 ) -> serde_json::Value {
     let r = &row.record;
     let group_msg = match &r.scope {
@@ -2118,7 +2120,9 @@ async fn serialize_inbox_row(
             crate::server::sender_standing::group_row_sender(r),
         ) {
             (Ok(target), Some(sender)) => {
-                crate::server::sender_standing::sender_standing(state, &sender, Some(&target)).await
+                standing_cache
+                    .sender_standing(state, &sender, Some(&target))
+                    .await
             }
             _ => crate::server::sender_standing::SenderStanding::Stranger,
         };
@@ -2283,8 +2287,17 @@ pub(in crate::server) async fn rider_inbox(
         cursor > 0 && oldest_retained.is_some_and(|old| old > cursor.saturating_add(1));
 
     let mut items = Vec::with_capacity(rows.len().min(limit));
+    let mut standing = StandingCache::default();
     for (idx, row) in rows.iter().enumerate() {
-        let mut item = serialize_inbox_row(&state, row, &sub_agent_id, cursor, &acked_ids).await;
+        let mut item = serialize_inbox_row(
+            &state,
+            row,
+            &sub_agent_id,
+            cursor,
+            &acked_ids,
+            &mut standing,
+        )
+        .await;
         let msg_id_acked = item["msg_id"]
             .as_str()
             .is_some_and(|mid| acked_ids.contains(mid));
@@ -2651,6 +2664,7 @@ pub(in crate::server) async fn rider_events_sse(
                 more_pages_pending = !held_back
                     && high_water > prev_high_water
                     && scan.has_more;
+                let mut standing = StandingCache::default();
                 for row in scan.rows {
                     let row_hw = row_id_u64(row.id);
                     let payload = serialize_inbox_row(
@@ -2659,6 +2673,7 @@ pub(in crate::server) async fn rider_events_sse(
                         &sub_agent_id,
                         initial_cursor,
                         &acked,
+                        &mut standing,
                     )
                     .await;
                     let data = serde_json::to_string(&payload).unwrap_or_default();
@@ -3032,6 +3047,8 @@ pub(in crate::server) async fn rider_events_sse(
                         &sub_agent_id,
                         cursor,
                         &acked,
+                        // Live rows: a revocation must show on the next one.
+                        &mut StandingCache::default(),
                     ).await;
                     let data = serde_json::to_string(&payload).unwrap_or_default();
                     let cursor_id =
@@ -6499,7 +6516,15 @@ mod tests {
                 .as_deref(),
             Some("Peer Chosen")
         );
-        let item_after_import = serialize_inbox_row(&state, &row, &target_sub_hex, 0, &acked).await;
+        let item_after_import = serialize_inbox_row(
+            &state,
+            &row,
+            &target_sub_hex,
+            0,
+            &acked,
+            &mut StandingCache::default(),
+        )
+        .await;
         assert!(
             item_after_import.get("sender_local_label").is_none(),
             "card display_name must not populate sender_local_label: {item_after_import}"
@@ -6521,8 +6546,15 @@ mod tests {
             .await
             .unwrap();
 
-        let item_without_local_label =
-            serialize_inbox_row(&state, &row, &target_sub_hex, 0, &acked).await;
+        let item_without_local_label = serialize_inbox_row(
+            &state,
+            &row,
+            &target_sub_hex,
+            0,
+            &acked,
+            &mut StandingCache::default(),
+        )
+        .await;
         assert_eq!(item_without_local_label["same_owner"], false);
         assert!(
             item_without_local_label.get("owner_provenance").is_none(),
@@ -6564,8 +6596,15 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CREATED);
         import_card().await;
-        let item_with_local_label =
-            serialize_inbox_row(&state, &row, &target_sub_hex, 0, &acked).await;
+        let item_with_local_label = serialize_inbox_row(
+            &state,
+            &row,
+            &target_sub_hex,
+            0,
+            &acked,
+            &mut StandingCache::default(),
+        )
+        .await;
         assert_eq!(item_with_local_label["sender_local_label"], "Alice Mac");
         assert_eq!(
             item_with_local_label["sender_self_reported_name"],
@@ -7138,6 +7177,88 @@ mod tests {
             assert_eq!(c, (id_c, 11));
             assert!(c > (id_c, 10));
         }
+    }
+
+    #[tokio::test]
+    async fn rider_inbox_rows_of_one_page_share_the_sender_standing() {
+        let owner_kp = x0x::identity::UserKeypair::generate().unwrap();
+        let (state, _dir) = owner_certified_test_state(&owner_kp).await.unwrap();
+        let sender = x0x::identity::AgentKeypair::generate().unwrap();
+        let sender_id = sender.agent_id();
+        let machine = x0x::identity::MachineKeypair::generate()
+            .unwrap()
+            .machine_id();
+        {
+            let mut contacts = state.contacts.write().await;
+            contacts.set_trust(&sender_id, x0x::contacts::TrustLevel::Trusted);
+            contacts.add_machine(&sender_id, x0x::contacts::MachineRecord::new(machine, None));
+        }
+        let msg = x0x::groups::GroupPublicMessage::sign(
+            "g1".to_string(),
+            "00".repeat(32),
+            1,
+            &sender,
+            None,
+            x0x::groups::GroupPublicMessageKind::Chat,
+            "hello".to_string(),
+            42,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let artifact = serde_json::to_vec(&msg).unwrap();
+        let payload = msg.body.as_bytes().to_vec();
+        let row = StoredRecord {
+            id: 1,
+            record: x0x::history::HistoryRecord {
+                msg_id: x0x::history::HistoryRecord::compute_msg_id(Some(&artifact), &payload),
+                scope: Scope::Group("g1".to_string()),
+                author_agent: Some(hex::encode(sender_id.as_bytes())),
+                author_machine: None,
+                author_pubkey: None,
+                sent_at_ms: 42,
+                seen_at_ms: 42,
+                direction: x0x::history::Direction::Inbound,
+                content_type: "text/plain".to_string(),
+                payload,
+                signed_artifact: Some(artifact),
+                signature: None,
+                sig_context: None,
+                provenance: x0x::history::Provenance::VerifiedEnvelope,
+                replace_key: None,
+                thread_root: None,
+                thread_parent: None,
+                ingress_sender_agent: None,
+                logical_request_id: None,
+            },
+        };
+        let rider = "dd".repeat(32);
+        let acked = HashSet::new();
+        let mut page = StandingCache::default();
+        tokio::time::pause();
+
+        let first = serialize_inbox_row(&state, &row, &rider, 0, &acked, &mut page).await;
+        assert_eq!(first["sender_standing"], "trusted", "{first}");
+
+        // A trust change is the probe: a reused answer does not see it.
+        state
+            .contacts
+            .write()
+            .await
+            .set_trust(&sender_id, x0x::contacts::TrustLevel::Known);
+        let same_page = serialize_inbox_row(&state, &row, &rider, 0, &acked, &mut page).await;
+        assert_eq!(same_page["sender_standing"], "trusted", "{same_page}");
+        let next_page = serialize_inbox_row(
+            &state,
+            &row,
+            &rider,
+            0,
+            &acked,
+            &mut StandingCache::default(),
+        )
+        .await;
+        assert_eq!(next_page["sender_standing"], "stranger", "{next_page}");
     }
 
     #[tokio::test]

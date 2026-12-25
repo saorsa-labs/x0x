@@ -11,11 +11,15 @@
 //! The tag is derived at read time from local trust state and never stored
 //! or sent on the wire.
 
-use super::publisher_policy::{EVIDENCE_POLL, EVIDENCE_WAIT};
+use super::publisher_policy::EVIDENCE_POLL;
+#[cfg(test)]
+use super::publisher_policy::EVIDENCE_WAIT;
+use super::standing_cache::{Evaluated, StandingCache};
 use super::state::AppState;
 use crate::history::{HistoryRecord, Provenance, Scope};
 use crate::identity::AgentId;
 use crate::owner_trust::NonblockingEval;
+use std::time::Duration;
 
 /// Standing of a group message sender relative to the local owner, in
 /// priority order (the first matching level wins).
@@ -243,14 +247,15 @@ fn machine_refused(
         || sub.is_some_and(|sub| revoked.is_binding_revoked(sub, machine))
 }
 
-/// The machine an authority store names for `agent`, waiting a bounded time
+/// The machine an authority store names for `agent`, waiting at most `wait`
 /// for an evidence store that is still loading after a start. `Busy` when it
 /// stays busy.
 async fn authority_machine(
     owner_trust: &crate::owner_trust::OwnerTrust,
     agent: &AgentId,
+    wait: Duration,
 ) -> NonblockingEval<Option<crate::identity::MachineId>> {
-    let deadline = tokio::time::Instant::now() + EVIDENCE_WAIT;
+    let deadline = tokio::time::Instant::now() + wait;
     loop {
         let machine = owner_trust.try_authority_machine(agent).await;
         let now = tokio::time::Instant::now();
@@ -309,41 +314,46 @@ async fn standing_from_contact_records(
 /// unavailable, busy, revoked, blocked, or pin-mismatched. The one exception
 /// is a `Trusted` contact that no authority store names a machine for: see
 /// [`standing_from_contact_records`].
-pub(in crate::server) async fn sender_standing(
+///
+/// Waits at most `wait` for an evidence store that is still loading. The
+/// result is [`Evaluated::Transient`] when a busy read or a pending revocation
+/// resync may have lowered it.
+pub(in crate::server) async fn evaluate_sender_standing(
     state: &AppState,
     sender: &GroupRowSender,
     target: Option<&AgentId>,
-) -> SenderStanding {
+    wait: Duration,
+) -> Evaluated<SenderStanding> {
     if sender.unverified {
-        return SenderStanding::Stranger;
+        return Evaluated::Definitive(SenderStanding::Stranger);
     }
     let local_hex = hex::encode(state.agent.agent_id().as_bytes());
     if sender.daemon_hex == local_hex {
-        return SenderStanding::SameOwner;
+        return Evaluated::Definitive(SenderStanding::SameOwner);
     }
     let Ok(daemon) = super::parse_agent_id_hex(&sender.daemon_hex) else {
-        return SenderStanding::Stranger;
+        return Evaluated::Definitive(SenderStanding::Stranger);
     };
     let sub = match sender.sub_hex.as_deref().filter(|s| !s.is_empty()) {
         Some(hex) => match super::parse_agent_id_hex(hex) {
             Ok(id) => Some(id),
-            Err(_) => return SenderStanding::Stranger,
+            Err(_) => return Evaluated::Definitive(SenderStanding::Stranger),
         },
         None => None,
     };
 
     let owner_trust = state.agent.owner_trust();
     // Resolved first: it can wait, and the checks below must be current.
-    let machine = authority_machine(owner_trust, &daemon).await;
+    let machine = authority_machine(owner_trust, &daemon, wait).await;
 
     let revoked_set = state.agent.revocation_set();
     {
         let r = revoked_set.read().await;
-        if r.revocation_resync_required()
-            || r.is_agent_revoked(&daemon)
-            || sub.is_some_and(|s| r.is_agent_revoked(&s))
-        {
-            return SenderStanding::Stranger;
+        if r.revocation_resync_required() {
+            return Evaluated::Transient(SenderStanding::Stranger);
+        }
+        if r.is_agent_revoked(&daemon) || sub.is_some_and(|s| r.is_agent_revoked(&s)) {
+            return Evaluated::Definitive(SenderStanding::Stranger);
         }
     }
 
@@ -355,21 +365,23 @@ pub(in crate::server) async fn sender_standing(
     let machine = match machine {
         NonblockingEval::Done(Some(machine)) => machine,
         NonblockingEval::Done(None) => {
-            return standing_from_contact_records(
-                contacts_lock.as_ref(),
-                revoked_set.as_ref(),
-                &daemon,
-                sub.as_ref(),
-            )
-            .await;
+            return Evaluated::Definitive(
+                standing_from_contact_records(
+                    contacts_lock.as_ref(),
+                    revoked_set.as_ref(),
+                    &daemon,
+                    sub.as_ref(),
+                )
+                .await,
+            );
         }
-        NonblockingEval::Busy => return SenderStanding::Stranger,
+        NonblockingEval::Busy => return Evaluated::Transient(SenderStanding::Stranger),
     };
     let machine = Some(machine);
     if let Some(machine) = machine.as_ref() {
         let r = revoked_set.read().await;
         if machine_refused(&r, &daemon, sub.as_ref(), machine) {
-            return SenderStanding::Stranger;
+            return Evaluated::Definitive(SenderStanding::Stranger);
         }
     }
 
@@ -381,7 +393,7 @@ pub(in crate::server) async fn sender_standing(
             .map(|s| contact_standing(&contacts, &s, machine.as_ref()))
             .unwrap_or((false, false));
         if daemon_refused || sub_refused {
-            return SenderStanding::Stranger;
+            return Evaluated::Definitive(SenderStanding::Stranger);
         }
         // A rider post is judged by the rider that posted it: a stranger
         // rider must not inherit `trusted` from the daemon that relayed it.
@@ -394,8 +406,9 @@ pub(in crate::server) async fn sender_standing(
 
     // Same owner: owner trust of the signing daemon, as the wake path decides.
     let mut same_owner = false;
+    let mut busy = false;
     if let Some(machine) = machine.as_ref() {
-        if let NonblockingEval::Done(pair) = owner_trust
+        match owner_trust
             .evaluate_pair_nonblocking(
                 contacts_lock.as_ref(),
                 cache.as_ref(),
@@ -405,20 +418,21 @@ pub(in crate::server) async fn sender_standing(
             )
             .await
         {
-            same_owner = pair.owner_trusted;
+            NonblockingEval::Done(pair) => same_owner = pair.owner_trusted,
+            NonblockingEval::Busy => busy = true,
         }
     }
     if same_owner {
-        return SenderStanding::SameOwner;
+        return Evaluated::Definitive(SenderStanding::SameOwner);
     }
     if trusted {
-        return SenderStanding::Trusted;
+        return Evaluated::new(SenderStanding::Trusted, busy);
     }
 
     let mut grant = false;
     // No grant target (a rider whose id does not parse) means no grant match.
     if let (Some(target), Some(machine)) = (target, machine.as_ref()) {
-        if let NonblockingEval::Done(eval) = owner_trust
+        match owner_trust
             .grant_access_for_agent_nonblocking(
                 contacts_lock.as_ref(),
                 cache.as_ref(),
@@ -430,7 +444,8 @@ pub(in crate::server) async fn sender_standing(
             )
             .await
         {
-            grant = eval.access.dm;
+            NonblockingEval::Done(eval) => grant = eval.access.dm,
+            NonblockingEval::Busy => busy = true,
         }
     }
     // #2475: a rider post is judged by the rider that posted it. The grant
@@ -439,22 +454,44 @@ pub(in crate::server) async fn sender_standing(
     // daemon's grant. Keep `grant` only when a DM grant names the rider.
     if grant {
         if let (Some(sub), Some(target)) = (sub.as_ref(), target) {
-            grant = rider_holds_dm_grant(state, sub, target).await;
+            match rider_holds_dm_grant(state, sub, target).await {
+                NonblockingEval::Done(held) => grant = held,
+                NonblockingEval::Busy => {
+                    grant = false;
+                    busy = true;
+                }
+            }
         }
     }
     // `allowed_human` waits on the per-human allow list (#2472).
-    SenderStanding::classify(false, false, grant, false)
+    Evaluated::new(SenderStanding::classify(false, false, grant, false), busy)
+}
+
+/// One evaluation outside any page.
+#[cfg(test)]
+async fn sender_standing(
+    state: &AppState,
+    sender: &GroupRowSender,
+    target: Option<&AgentId>,
+) -> SenderStanding {
+    evaluate_sender_standing(state, sender, target, EVIDENCE_WAIT)
+        .await
+        .into_inner()
 }
 
 /// Whether an active DM `ShareGrant` issued by the local owner and covering
 /// `target` names `sub` as grantee, either directly (`Grantee::Agent`) or
-/// through the owner that certified `sub` (`Grantee::User`). Fails closed
-/// when the store is missing, a read is busy, or the rider's certificate is
-/// unavailable.
-async fn rider_holds_dm_grant(state: &AppState, sub: &AgentId, target: &AgentId) -> bool {
+/// through the owner that certified `sub` (`Grantee::User`). `false` when the
+/// store is missing or the rider's certificate is unavailable, `Busy` when the
+/// store read is contended or a revocation resync is pending.
+async fn rider_holds_dm_grant(
+    state: &AppState,
+    sub: &AgentId,
+    target: &AgentId,
+) -> NonblockingEval<bool> {
     let owner_trust = state.agent.owner_trust();
     let Some(store) = owner_trust.share_grant_store() else {
-        return false;
+        return NonblockingEval::Done(false);
     };
     let now = now_unix_secs();
     let deadline = tokio::time::Instant::now() + crate::share_grant::EVIDENCE_READ_BUDGET;
@@ -462,13 +499,13 @@ async fn rider_holds_dm_grant(state: &AppState, sub: &AgentId, target: &AgentId)
         .candidates_for_agent_before(*target, now, deadline)
         .await
     else {
-        return false;
+        return NonblockingEval::Busy;
     };
     let revoked_set = state.agent.revocation_set();
     let live: Vec<crate::share_grant::ShareGrant> = {
         let revoked = revoked_set.read().await;
         if revoked.revocation_resync_required() {
-            return false;
+            return NonblockingEval::Busy;
         }
         candidates
             .into_iter()
@@ -492,12 +529,12 @@ async fn rider_holds_dm_grant(state: &AppState, sub: &AgentId, target: &AgentId)
     } else {
         None
     };
-    live.iter().any(|g| match g.grantee {
+    NonblockingEval::Done(live.iter().any(|g| match g.grantee {
         crate::share_grant::Grantee::Agent(agent) => agent == *sub,
         crate::share_grant::Grantee::User(user) => sub_cert.as_ref().is_some_and(|cert| {
             crate::owner_trust::certificate_chains_to_owner(&user, sub, cert, false, now)
         }),
-    })
+    }))
 }
 
 /// Grant target for a read: the reading rider's sub-agent, or the local
@@ -513,28 +550,6 @@ pub(in crate::server) fn target_for_actor(
             super::parse_agent_id_hex(sub_agent_id).ok()
         }
         super::rider_auth::ActorContext::Owner { .. } => Some(state.agent.agent_id()),
-    }
-}
-
-/// Per-response cache so a page with many rows from one sender evaluates it once.
-#[derive(Default)]
-pub(in crate::server) struct StandingCache {
-    seen: std::collections::HashMap<GroupRowSender, SenderStanding>,
-}
-
-impl StandingCache {
-    pub(in crate::server) async fn get(
-        &mut self,
-        state: &AppState,
-        sender: &GroupRowSender,
-        target: Option<&AgentId>,
-    ) -> SenderStanding {
-        if let Some(standing) = self.seen.get(sender) {
-            return *standing;
-        }
-        let standing = sender_standing(state, sender, target).await;
-        self.seen.insert(sender.clone(), standing);
-        standing
     }
 }
 
@@ -562,7 +577,7 @@ pub(in crate::server) async fn tag_history_rows(
             continue;
         }
         let standing = match group_row_sender(&row.record) {
-            Some(sender) => cache.get(state, &sender, target).await,
+            Some(sender) => cache.sender_standing(state, &sender, target).await,
             None => SenderStanding::Stranger,
         };
         insert_standing(item, standing);
@@ -607,7 +622,7 @@ pub(in crate::server) async fn tag_public_messages(
         {
             Some(msg) => {
                 let sender = public_message_sender(msg);
-                cache.get(state, &sender, target).await
+                cache.sender_standing(state, &sender, target).await
             }
             None => SenderStanding::Stranger,
         };
@@ -1370,6 +1385,160 @@ mod issue2475_tests {
         // The other daemon posting for itself holds no grant.
         let item = tag_one(&rig, signed_row(&other, "plain", false)).await;
         assert_eq!(item["sender_standing"], "stranger");
+    }
+
+    fn daemon_sender(peer: &Peer) -> GroupRowSender {
+        GroupRowSender {
+            daemon_hex: peer.daemon_hex.clone(),
+            sub_hex: None,
+            unverified: false,
+        }
+    }
+
+    /// Install an evidence store that stays busy until the token is cancelled.
+    /// The runtime is held weakly, so the caller keeps it alive.
+    fn install_loading_evidence(
+        rig: &Rig,
+        dir: &std::path::Path,
+    ) -> (
+        Arc<crate::peer_evidence::EvidenceRuntime>,
+        tokio_util::sync::CancellationToken,
+    ) {
+        let owner_trust = rig.state.agent.owner_trust();
+        let policy = Arc::new(crate::peer_evidence::RuntimePolicy::new(
+            rig.state.agent.agent_id(),
+            owner_trust.clone(),
+            rig.state.agent.revocation_set(),
+        ));
+        policy.set_groups(Arc::new(|_| Some(true)));
+        let store = Arc::new(
+            crate::peer_evidence::PeerEvidenceStore::open(
+                dir,
+                crate::peer_evidence::EvidenceConfig::default(),
+                policy,
+                crate::dm::now_unix_ms(),
+            )
+            .unwrap(),
+        );
+        let (runtime, ready) = crate::peer_evidence::EvidenceRuntime::loading_store_for_test(store);
+        owner_trust.install_evidence(&runtime);
+        (runtime, ready)
+    }
+
+    #[tokio::test]
+    async fn standing_cache_keeps_domains_and_readers_apart() {
+        let rig = Rig::new().await;
+        let rider = rig.peer().daemon_id;
+        let local = rig.state.agent.agent_id();
+
+        // A DM grant that covers only the rider: grant for that rider, nothing
+        // for the local daemon, and no trust as a topic publisher.
+        let peer = rig.peer();
+        rig.announce_and_bind(&peer).await;
+        let now = now_secs();
+        let grant = ShareGrant::sign(
+            &rig.owner,
+            [0x4d; 32],
+            Grantee::Agent(peer.daemon_id),
+            vec![rider],
+            vec![ShareCap::Dm],
+            now.saturating_sub(10),
+            now + 3_600,
+        )
+        .unwrap();
+        rig.grants.accept(grant, now).await.unwrap();
+
+        let mut cache = StandingCache::default();
+        let sender = daemon_sender(&peer);
+        assert_eq!(
+            cache
+                .sender_standing(&rig.state, &sender, Some(&rider))
+                .await,
+            SenderStanding::Grant
+        );
+        assert!(
+            !cache
+                .publisher_is_trusted(&rig.state, &peer.daemon_id)
+                .await,
+            "a DM-only standing must not answer the publisher question"
+        );
+        assert_eq!(
+            cache
+                .sender_standing(&rig.state, &sender, Some(&local))
+                .await,
+            SenderStanding::Stranger,
+            "another reader's grant must not be reused"
+        );
+
+        // The other way round: a Trusted contact with no known machine is a
+        // trusted publisher and still a stranger as a group sender.
+        let contact = rig.peer();
+        rig.set_trust(contact.daemon_id, TrustLevel::Trusted).await;
+        assert!(
+            cache
+                .publisher_is_trusted(&rig.state, &contact.daemon_id)
+                .await
+        );
+        assert_eq!(
+            cache
+                .sender_standing(&rig.state, &daemon_sender(&contact), Some(&local))
+                .await,
+            SenderStanding::Stranger
+        );
+    }
+
+    #[tokio::test]
+    async fn standing_cache_retries_a_sender_whose_evidence_was_busy() {
+        let rig = Rig::new().await;
+        let peer = rig.peer();
+        rig.set_trust(peer.daemon_id, TrustLevel::Trusted).await;
+        rig.state.agent.contacts().write().await.add_machine(
+            &peer.daemon_id,
+            crate::contacts::MachineRecord::new(peer.machine_id, None),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let (_runtime, ready) = install_loading_evidence(&rig, dir.path());
+        let local = rig.state.agent.agent_id();
+        let sender = daemon_sender(&peer);
+        let mut cache = StandingCache::default();
+        tokio::time::pause();
+
+        assert_eq!(
+            cache
+                .sender_standing(&rig.state, &sender, Some(&local))
+                .await,
+            SenderStanding::Stranger
+        );
+        assert!(
+            !cache
+                .publisher_is_trusted(&rig.state, &peer.daemon_id)
+                .await
+        );
+
+        // The page has used up its wait: more rows do not wait again.
+        let started = tokio::time::Instant::now();
+        for _ in 0..20 {
+            assert_eq!(
+                cache
+                    .sender_standing(&rig.state, &sender, Some(&local))
+                    .await,
+                SenderStanding::Stranger
+            );
+        }
+        assert!(started.elapsed() < EVIDENCE_WAIT);
+
+        ready.cancel();
+        assert_eq!(
+            cache
+                .sender_standing(&rig.state, &sender, Some(&local))
+                .await,
+            SenderStanding::Trusted
+        );
+        assert!(
+            cache
+                .publisher_is_trusted(&rig.state, &peer.daemon_id)
+                .await
+        );
     }
 }
 
