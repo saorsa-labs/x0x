@@ -1138,6 +1138,7 @@ fn adr0066_exhaustiveness_fixture_fails_on_an_unclassified_route() {
         description: "a route a future slice adds without classifying it",
         category: "named-groups",
         request: RequestSpec::None,
+        retry_safe: false,
     };
     assert!(
         is_candidate(newcomer.path),

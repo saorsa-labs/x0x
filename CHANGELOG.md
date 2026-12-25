@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Breaking and behaviour changes
+
+- **Typed `x0x-client` 0.65 public SDK surface and `EndpointDef.retry_safe` (#2509, #2524) — BREAKING (crate default features & `EndpointDef`):**
+  - Adds non-wire `retry_safe: bool` to `x0x_api::api::EndpointDef` (and `find_endpoint`) across all registry endpoints (`GET`, `DELETE`, `PUT`, idempotent `PATCH`, and read-only/idempotent `POST` routes).
+  - Gates `DaemonClient` (plus `NewerOperation`, `OutputFormat`, `print_value`, `direct_send_timeout_for`, `DIRECT_SEND_ACK_TIMEOUT_CLI_TIMEOUT`) behind feature `cli`, `RiderClient` behind feature `rider`, and `build_http_client` / `EventStream` behind `cli` or `rider`, with `default = []` (removing `anyhow` from the default `x0x-client` dependency graph; external callers of `DaemonClient`/`RiderClient` must enable `features = ["cli"]` and/or `["rider"]`, while `x0x` enables both).
+  - Adds the typed SDK surface in `crates/x0x-client`: `BoxFuture`, `Client` (redacted `Debug`, no total timeout, 5 s connect timeout, loopback `no_proxy`, strict `for_instance` / `for_instance_in` with no silent `127.0.0.1:12700` fallback), `Instance`, `ApiPath`, `encode_path_segment`, `Query` (including validated `Query::Verbatim`), `RequestOptions`, `Response`, `RawEventStream` (keeping `EventStream` as the typed auto-reconnecting push stream, also reachable via `Client::subscribe_events`), `HistoryQuery`, `HistoryPage`, `SessionPass`, `#[non_exhaustive] Error`, `retry_safe`, dyn-compatible `X0xApi` (plus `Arc<T>` impl), and `#[cfg(feature = "mock")] MockClient`. No wire change.
+
 ### Security
 
 - **x0xd refuses TreeKEM keys that can be computed from public ids:** a daemon no longer seats a member on the key that `x0x` 0.67.1 and older derived for harness riders, so an old CLI cannot put a compromised key back into a group. `POST /groups/:id/members` and the approval of a join request answer `422`; an inviter ignores such a join and the invite stays usable. Commits that another admin signed, catch-up and replay are applied as before, so rosters still converge. Update `x0x` on the member's computer to 0.67.2 or later. No wire change.
