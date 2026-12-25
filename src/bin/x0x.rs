@@ -905,8 +905,10 @@ enum Commands {
     /// Run a command:   `x0x exec <agent_id> -- <argv...>`
     /// List sessions:   `x0x exec sessions`
     /// Cancel a request: `x0x exec cancel <request_id>` (or `--cancel <id>`)
+    /// Run detached:    `x0x exec <agent_id> --async -- <argv...>`
+    /// Read its result: `x0x exec result <request_id>`
     ///
-    /// Note: `sessions` and `cancel` are reserved sub-actions. They never
+    /// Note: `sessions`, `cancel` and `result` are reserved sub-actions. They never
     /// collide with a real target because agent IDs are 64-char hex strings.
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Exec {
@@ -926,10 +928,14 @@ enum Commands {
         /// Cancel an in-flight request id.
         #[arg(long)]
         cancel: Option<String>,
+        /// Return a request id at once and run detached. The daemon pushes
+        /// `exec.completed` on `x0x events` when it ends.
+        #[arg(long = "async")]
+        detached: bool,
         /// Command argv. Use `--` before argv to preserve flags.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         argv: Vec<String>,
-        /// `sessions` / `cancel` sub-actions.
+        /// `sessions` / `cancel` / `result` sub-actions.
         #[command(subcommand)]
         sub: Option<ExecSub>,
     },
@@ -1296,7 +1302,16 @@ enum HarnessSub {
         ttl_days: u64,
     },
     /// Replace a harness's encryption key in its TreeKEM group (removes it and adds it back).
-    Rekey { label: String },
+    ///
+    /// With --all, go through every TreeKEM group of this daemon instead, and replace or
+    /// remove only the keys that x0x 0.67.1 and older derived from public data.
+    Rekey {
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        label: Option<String>,
+        /// Check every TreeKEM group of this daemon, not only the group of one harness.
+        #[arg(long)]
+        all: bool,
+    },
     /// Unregister a harness from x0xd's supervisor, revoke its rider token family and remove it from its group.
     Remove { label: String },
     /// List harnesses registered with x0xd's bundled wake supervisor (owner token).
@@ -2373,14 +2388,13 @@ enum IdentitySub {
     ///
     /// With one id, only this daemon's own agent or own machine is
     /// supported. The daemon signs with that key; it cannot revoke another
-    /// agent or machine through this form. Revoking the own machine needs
-    /// the durable API token and cannot be undone. For a registered
-    /// sub-agent, use `x0x owner agents revoke <AGENT_ID>`. For a lost
-    /// device, use `x0x owner lose-device <MACHINE_ID>`. Both ids plus
-    /// --move-epoch select an owner-signed binding revocation and require
-    /// the durable API token. A machine revocation does not cut a device
-    /// that still holds the agent key off TreeKEM group content; revoke
-    /// the agent or remove the member for that (#1929).
+    /// agent or machine through this form. The revocation cannot be undone.
+    /// For a registered sub-agent, use `x0x owner agents revoke <AGENT_ID>`.
+    /// For a lost device, use `x0x owner lose-device <MACHINE_ID>`. Both ids
+    /// plus --move-epoch select an owner-signed binding revocation. Every
+    /// form requires the durable API token. A machine revocation does not cut
+    /// a device that still holds the agent key off TreeKEM group content;
+    /// revoke the agent or remove the member for that (#1929).
     Revoke {
         /// Agent ID to revoke (hex, 64 chars).
         #[arg(long)]
@@ -2478,7 +2492,7 @@ enum CallSub {
     },
 }
 
-/// Remote exec sub-actions (`x0x exec sessions`, `x0x exec cancel <id>`).
+/// Remote exec sub-actions (`x0x exec sessions`, `x0x exec cancel <id>`, `x0x exec result <id>`).
 #[derive(Subcommand)]
 enum ExecSub {
     /// List exec sessions originated by this local daemon.
@@ -2490,6 +2504,11 @@ enum ExecSub {
         /// Optional target agent id the request was sent to.
         #[arg(long)]
         agent_id: Option<String>,
+    },
+    /// Read the state and result of a request started with `--async`.
+    Result {
+        /// Request id returned by `x0x exec --async`.
+        request_id: String,
     },
 }
 
@@ -4907,6 +4926,7 @@ async fn run(
             stdin_file,
             cwd,
             cancel,
+            detached,
             argv,
             sub,
         } => match sub {
@@ -4915,6 +4935,9 @@ async fn run(
                 request_id,
                 agent_id,
             }) => commands::exec::cancel(&client, &request_id, agent_id.as_deref()).await,
+            Some(ExecSub::Result { request_id }) => {
+                commands::exec::result(&client, &request_id).await
+            }
             None => {
                 if let Some(request_id) = cancel {
                     commands::exec::cancel(&client, &request_id, agent_id.as_deref()).await
@@ -4924,6 +4947,17 @@ async fn run(
                             "usage: x0x exec <agent_id> [--timeout <secs>] [--stdin-file <path>] -- <argv...>"
                         );
                     };
+                    if detached {
+                        return commands::exec::start(
+                            &client,
+                            &agent_id,
+                            &argv,
+                            timeout,
+                            stdin_file.as_deref(),
+                            cwd.as_deref(),
+                        )
+                        .await;
+                    }
                     commands::exec::run(
                         &client,
                         &agent_id,
@@ -5922,7 +5956,10 @@ async fn run(
                 )
                 .await
             }
-            HarnessSub::Rekey { label } => commands::harness::rekey(&client, name, &label).await,
+            HarnessSub::Rekey { label, all: _ } => match label {
+                Some(label) => commands::harness::rekey(&client, name, &label).await,
+                None => commands::harness::rekey_all(&client, name).await,
+            },
             HarnessSub::GrantGroup {
                 label,
                 invite,
@@ -6996,6 +7033,25 @@ mod tests {
     ));
     upgrade_now_cli_regression_tests!();
     use super::*;
+
+    #[test]
+    fn harness_rekey_takes_a_label_or_all() {
+        for args in [&["claude"][..], &["--all"]] {
+            let args = ["x0x", "harness", "rekey"].iter().chain(args);
+            assert!(Cli::try_parse_from(args).is_ok());
+        }
+        for (args, expected) in [
+            (&[][..], clap::error::ErrorKind::MissingRequiredArgument),
+            (
+                &["claude", "--all"],
+                clap::error::ErrorKind::ArgumentConflict,
+            ),
+        ] {
+            let args = ["x0x", "harness", "rekey"].iter().chain(args);
+            let kind = Cli::try_parse_from(args).err().map(|err| err.kind());
+            assert_eq!(kind, Some(expected));
+        }
+    }
 
     // #1107: `--withdraw-consent` cannot be combined with `--include-user`.
     #[test]

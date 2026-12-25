@@ -231,6 +231,12 @@ fn exec_sub_actions_are_discoverable_subcommands() {
     assert_eq!(dump["method"], "GET", "exec sessions: {dump}");
     assert_eq!(dump["path"], "/exec/sessions", "exec sessions: {dump}");
 
+    let id = "ab".repeat(16);
+    let out = run_cli_hermetic(scratch.path(), &["exec", "result", &id]);
+    let dump = dumped(&out);
+    assert_eq!(dump["method"], "GET", "exec result: {dump}");
+    assert_eq!(dump["path"], format!("/exec/run/{id}"), "{dump}");
+
     let out = run_cli_hermetic(scratch.path(), &["exec", "cancel", "req-1"]);
     let dump = dumped(&out);
     assert_eq!(dump["method"], "POST", "exec cancel: {dump}");
@@ -265,6 +271,13 @@ fn exec_run_form_still_parses_with_flags() {
         "the typed flag must reach the body as milliseconds (exec.rs converts \
          --timeout seconds via saturating_mul(1000)), not fall into argv: {dump}"
     );
+    assert!(
+        dump["body"].get("async").is_none(),
+        "older daemons reject unknown fields, so the default must omit it: {dump}"
+    );
+
+    let out = run_cli_hermetic(scratch.path(), &["exec", &agent, "--async", "--", "id"]);
+    assert_eq!(dumped(&out)["body"]["async"], true);
 }
 
 /// WHY: the isolation must not hide a real validation. `exec` with no argv

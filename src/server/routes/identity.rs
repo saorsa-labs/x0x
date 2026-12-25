@@ -1720,11 +1720,12 @@ pub(in crate::server) struct ServiceEntryData {
 /// POST /identity/revoke — request body.
 ///
 /// The caller identifies the subject to revoke and provides an optional reason.
-/// The one-id form uses the daemon's agent keypair and supplies no subject
-/// certificate. It supports revoking the daemon's own agent; it cannot issue
-/// machine-signed or user-authority revocations. For a registered sub-agent,
-/// use `DELETE /owner/agents/:id`. The both-id binding form uses the owner key
-/// and requires the durable API token, a subject certificate and `move_epoch`.
+/// The one-id form revokes the daemon's own agent (signed with the agent key)
+/// or its own machine (signed with the machine key). It supplies no subject
+/// certificate, so it cannot issue user-authority revocations. For a
+/// registered sub-agent, use `DELETE /owner/agents/:id`. The both-id binding
+/// form uses the owner key and requires a subject certificate and `move_epoch`.
+/// Every form requires the durable API token.
 #[derive(Debug, Clone, Deserialize)]
 pub(in crate::server) struct RevokeRequest {
     /// Which subject to revoke. Exactly one field must be present for
@@ -1743,10 +1744,10 @@ pub(in crate::server) struct RevokeRequest {
 /// POST /identity/revoke — issue and publish a signed revocation.
 ///
 /// Returns `200 OK` with the serialised revocation record on success.
-/// After the selected form's token check, returns `400` if neither subject
-/// field is set, an id is malformed, or both fields are set without
-/// `move_epoch`. Returns `403` if the issuer lacks authority. The binding form
-/// rejects a non-durable token with `403` before these field checks.
+/// Every form rejects a non-durable token with `403` before any field check.
+/// Returns `400` if `reason` is too long, neither subject field is set, an id
+/// is malformed, or both fields are set without `move_epoch`. Returns `403` if
+/// the issuer lacks authority.
 pub(in crate::server) async fn identity_revoke(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(actor): axum::extract::Extension<
@@ -1755,6 +1756,12 @@ pub(in crate::server) async fn identity_revoke(
     Json(body): Json<RevokeRequest>,
 ) -> impl IntoResponse {
     use x0x::revocation::RevokedSubject;
+    if !actor.is_durable_owner() {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "identity revocation requires the durable API token (not a session token)",
+        );
+    }
     // #1857: the reason is inside the signed record and is stored by every
     // peer, so it has a size limit.
     if body
@@ -1771,12 +1778,6 @@ pub(in crate::server) async fn identity_revoke(
     if let (Some(agent_hex), Some(machine_hex)) =
         (body.agent_id.as_deref(), body.machine_id.as_deref())
     {
-        if !actor.is_durable_owner() {
-            return api_error(
-                StatusCode::FORBIDDEN,
-                "binding revocation requires the durable API token (owner-key signing act)",
-            );
-        }
         let Some(epoch) = body.move_epoch else {
             return bad_request("binding revocation requires move_epoch");
         };
@@ -1850,12 +1851,6 @@ pub(in crate::server) async fn identity_revoke(
         &subject,
         RevokedSubject::Machine(machine) if *machine == state.agent.machine_id()
     );
-    if own_machine && !actor.is_durable_owner() {
-        return api_error(
-            StatusCode::FORBIDDEN,
-            "revoking this daemon's machine requires the durable API token (not a session token)",
-        );
-    }
     // A repeat must not sign another record: the set has no size limit.
     // The lock makes the check and the signing one step, so two calls at
     // once sign one record.
@@ -2032,7 +2027,7 @@ mod owner_act_tests {
         use crate::server::auth::{auth_middleware, refresh_session};
         use crate::server::delegations::delegate_group_authority;
         use crate::server::routes::direct::direct_send;
-        use crate::server::routes::exec::{exec_cancel, exec_run};
+        use crate::server::routes::exec::{exec_cancel, exec_result, exec_run};
         use crate::server::routes::home::rename_home;
         use crate::server::routes::status::shutdown_handler;
         use crate::server::routes::sync::{enroll_device, unenroll_device};
@@ -2040,8 +2035,10 @@ mod owner_act_tests {
         axum::Router::new()
             .route("/agent", axum::routing::get(agent_info))
             .route("/agent/sign", post(agent_sign))
+            .route("/identity/revoke", post(identity_revoke))
             .route("/announce", post(announce_identity))
             .route("/exec/run", post(exec_run))
+            .route("/exec/run/:request_id", axum::routing::get(exec_result))
             .route("/exec/cancel", post(exec_cancel))
             .route("/shutdown", post(shutdown_handler))
             .route("/sync/devices/enroll", post(enroll_device))
@@ -3152,6 +3149,11 @@ mod owner_act_tests {
                 }),
             ),
             (
+                "GET",
+                &format!("/exec/run/{}", "ab".repeat(16)),
+                serde_json::json!({}),
+            ),
+            (
                 "POST",
                 "/exec/cancel",
                 serde_json::json!({ "request_id": "not-hex" }),
@@ -3223,6 +3225,60 @@ mod owner_act_tests {
                 "{method} {path} durable must clear the gate: {json}"
             );
         }
+        Ok(())
+    }
+
+    /// WHY: a revocation is permanent and outlives any session, so a
+    /// session token must not issue one in any form of the route.
+    #[tokio::test]
+    async fn identity_revoke_requires_durable_token_in_every_form() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        // The default identity dir is shared by all tests and can hold
+        // revocation records from other tests.
+        let agent = x0x::Agent::builder()
+            .with_identity_dir(dir.path())
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key(x0x::identity::AgentKeypair::generate()?)
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .build()
+            .await?;
+        let state = crate::server::routes::named_groups::tests::secure_endpoint_test_state_at(
+            dir.path(),
+            Arc::new(agent),
+        )
+        .await?;
+        let app = matrix_router(Arc::clone(&state));
+        let path = "/identity/revoke";
+        let agent = hex::encode(state.agent.agent_id().as_bytes());
+        let machine = hex::encode(state.agent.machine_id().as_bytes());
+        let own_agent = serde_json::json!({ "agent_id": agent, "reason": "retired" });
+
+        let session = session_token(&state).await;
+        for body in [
+            own_agent.clone(),
+            serde_json::json!({ "agent_id": "not-hex" }),
+            serde_json::json!({ "machine_id": machine }),
+            serde_json::json!({ "machine_id": "4e".repeat(32) }),
+            serde_json::json!({ "agent_id": agent, "machine_id": machine, "move_epoch": 0 }),
+            serde_json::json!({}),
+            serde_json::json!({
+                "agent_id": agent,
+                "reason": "r".repeat(x0x::revocation::MAX_REVOCATION_REASON_BYTES + 1),
+            }),
+        ] {
+            let (status, json) = call(&app, "POST", path, &session, body.clone()).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "session {body}: {json}");
+            assert_durable_403(&json);
+        }
+        assert!(state.agent.all_revocation_records().await.is_empty());
+
+        let (status, json) = call(&app, "POST", path, DURABLE, own_agent).await;
+        assert_eq!(status, StatusCode::OK, "durable bearer: {json}");
+        assert_eq!(json["subject_kind"], "agent");
+        assert_eq!(json["subject"], agent);
+        let records = state.agent.all_revocation_records().await;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].subject_hex(), agent);
         Ok(())
     }
 

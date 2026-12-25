@@ -139,7 +139,7 @@ Flags: `--name <NAME>` (named instance), `--no-start` (install without starting)
 **Option B: Python installer** — [`scripts/install.py`](https://github.com/saorsa-labs/x0x/blob/main/scripts/install.py) installs `SKILL.md` and `x0xd` with pinned GPG verification (requires `gpg`) and does not start the daemon.
 
 **Option C: from source** — `cargo build --release --bin x0xd --bin x0x` (requires Rust).
-**Option D: as a Rust library** — add `x0x = { git = "https://github.com/saorsa-labs/x0x", tag = "<tag>" }` from [Releases](https://github.com/saorsa-labs/x0x/releases) (crates.io publishing is paused; no daemon needed).
+**Option D: as a Rust library** — add the `x0x` crate from [crates.io](https://crates.io/crates/x0x) (no daemon needed).
 <!-- END GENERATED: install -->
 
 ### 1.2 Start or attach to a daemon
@@ -236,6 +236,7 @@ Connect local AI harnesses via one `x0xd` daemon (`x0x setup` auto-enrols `claud
 x0x setup                                              # --new-owner / --recover (TTY) / --yes (§2.1)
 x0x harness enrol <label> [--adapter <name>]           # keypair, rider token, room, supervisor
 x0x harness events --as claude                         # live push: SSE stream of the harness inbox
+x0x harness rekey <label>|--all                        # replace exposed group keys
 x0x harness who                                        # local enrolled harnesses & peers.json (use GET /rider/directory for cross-machine)
 x0x harness wakes [--limit 50] [--json]                # read-only log of headless wakes (works with x0xd stopped)
 x0x harness send --as claude antigravity "Review PR"   # room post (unacked gossip, lost if away >~1 min)
@@ -286,7 +287,7 @@ On HTTP **200**, `ok: true` means the recipient daemon durably committed the DM;
 
 ### Join a group
 
-Create the group, mint an invite, then join on the other agent. Poll members until your `agent_id` is `active` before you post (else 403 members-only). On a TreeKEM (private) group, also wait until `GET /groups/<gid>/join-status` shows `keys_state` `ready`: `awaiting_keys` means you hold a seat but not the group keys yet, so stores and secure sends answer 409.
+Create the group, mint an invite, then join on the other agent. Do not poll: `x0x group join <invite> --wait` returns when you can post (earlier posts get 403 members-only). Over HTTP, open `/events` first and wait until `group.join_status` `membership_state` is `active`; on a TreeKEM (private) group also wait for `group.keys_ready`. Until then stores and secure sends answer 409.
 
 ```bash
 x0x group create my-group                        # POST /groups {"name":"my-group"}

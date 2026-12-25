@@ -1,7 +1,7 @@
 #![cfg(test)]
 //! In-process API contract sweep with an independent per-route auth table.
 //!
-//! Covers all 258 routes in `x0x_api::api::ENDPOINTS` plus the 6 non-registry
+//! Covers all 259 routes in `x0x_api::api::ENDPOINTS` plus the 6 non-registry
 //! routes (`/gui/`, `/.well-known/agent-card.json`, and `/v1/*`) through the
 //! real `build_api_router` via `tower::ServiceExt::oneshot`.
 
@@ -240,7 +240,7 @@ const AUTH_TABLE: &[RouteContract] = &[
     std_route(ApiMethod::Post, "/agent/card/import"),
     dur_mw(ApiMethod::Post, "/agent/sign"),
     std_route(ApiMethod::Post, "/agent/verify"),
-    r(ApiMethod::Post, "/identity/revoke", OwnerAuth::SessionOrDurable, RiderAuth::Denied, QueryTokenRule::Forbidden, ResponseKind::Json, SideEffect::Denylisted),
+    r(ApiMethod::Post, "/identity/revoke", OwnerAuth::DurableHandler, RiderAuth::Denied, QueryTokenRule::Forbidden, ResponseKind::Json, SideEffect::Denylisted),
     std_route(ApiMethod::Get, "/identity/revocations"),
 
     // ── ADR-0043 agent key-move ceremony + placement ledger ─────────────
@@ -371,6 +371,7 @@ const AUTH_TABLE: &[RouteContract] = &[
 
     // ── Exec & Calls ────────────────────────────────────────────────────
     r(ApiMethod::Post, "/exec/run", OwnerAuth::DurableMiddleware, RiderAuth::Denied, QueryTokenRule::Forbidden, ResponseKind::Json, SideEffect::Denylisted),
+    dur_mw(ApiMethod::Get, "/exec/run/:request_id"),
     dur_mw(ApiMethod::Post, "/exec/cancel"),
     std_route(ApiMethod::Get, "/exec/sessions"),
     std_route(ApiMethod::Post, "/calls"),
@@ -596,6 +597,7 @@ fn dummy_transfer_bundle_json() -> String {
 fn handler_auth_probe_body(route: &RouteContract) -> Option<String> {
     match (route.method, route.path) {
         (ApiMethod::Post, "/owner/agents/issue") => Some(r#"{"agent_public_key":""}"#.to_string()),
+        (ApiMethod::Post, "/identity/revoke") => Some("{}".to_string()),
         (ApiMethod::Post, "/owner/riders") => Some(r#"{"sub_agent_id":""}"#.to_string()),
         (ApiMethod::Post, "/owner/groups/:id/recovery-mandate") => {
             Some(r#"{"promoted_agent_id":""}"#.to_string())
@@ -1072,9 +1074,9 @@ fn auth_table_covers_registry_and_non_registry_routes_and_matches_middleware_pre
         registry_keys.union(&non_registry_keys).cloned().collect();
     assert_eq!(
         table_keys, expected_all,
-        "AUTH_TABLE must match ENDPOINTS (258) + non-registry (6) = 264 routes exactly"
+        "AUTH_TABLE must match ENDPOINTS (259) + non-registry (6) = 265 routes exactly"
     );
-    assert_eq!(AUTH_TABLE.len(), 264);
+    assert_eq!(AUTH_TABLE.len(), 265);
 
     let sessions = auth::SessionStore::new(
         auth::SESSION_TOKEN_TTL,
@@ -2141,7 +2143,7 @@ async fn sweep_side_effect_denylist_redaction_and_cors() {
                 method.clone(),
                 &path,
                 AuthHeader::Bearer(&fx.session_token),
-                None,
+                handler_auth_probe_body(entry),
             );
             let (status, _hdrs, body) = send_and_inspect(
                 &fx.router,
@@ -2160,12 +2162,16 @@ async fn sweep_side_effect_denylist_redaction_and_cors() {
         }
     }
 
-    // Exercise POST /identity/revoke with session bearer (accepted by auth middleware)
-    // on handler paths that must refuse without recording a revocation.
+    // The auth middleware admits a session bearer on POST /identity/revoke, so the
+    // handler must refuse every form without recording a revocation.
     let fx_agent_hex = hex::encode(fx.state.agent.agent_id().as_bytes());
     let fx_machine_hex = hex::encode(fx.state.agent.machine_id().as_bytes());
     let foreign_agent_hex = "11".repeat(32);
     for (label, payload) in [
+        (
+            "revoke-own-agent-session",
+            format!(r#"{{"agent_id":"{fx_agent_hex}"}}"#),
+        ),
         (
             "revoke-own-machine-session",
             format!(r#"{{"machine_id":"{fx_machine_hex}"}}"#),

@@ -101,7 +101,7 @@ curl -X POST "http://$API/groups/join" -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" -d '{"invite":"x0x://invite/<...>"}'
 # join body: {"invite","display_name"?,"mode"?:"group"|"home","expected_owner_user_id"?}
 # (home mode REQUIRES expected_owner_user_id — the #469 owner pin; mismatch is rejected server-side)
-# After joining, poll GET /groups/<gid>/members until your agent_id is "active"
+# After joining, wait: `x0x group join <invite> --wait`, or group.join_status on /events
 # (typically <1 s while the inviter is online); posting earlier returns 403 members-only.
 # TreeKEM: also wait for join-status keys_state "ready" ("awaiting_keys" = no keys yet).
 ```

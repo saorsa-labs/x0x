@@ -68,7 +68,9 @@ pub(super) use discovery::{
     agent_reachability, agents_by_user_handler, discovered_agent, discovered_agent_entry,
     discovered_agents, find_agent, machine_for_agent_handler, DiscoveredAgentEntry,
 };
-pub(super) use exec::{exec_cancel, exec_diagnostics, exec_run, exec_sessions};
+pub(super) use exec::{
+    exec_cancel, exec_diagnostics, exec_result, exec_run, exec_sessions, EXEC_RESYNC_STREAM,
+};
 #[cfg(test)]
 pub(super) use files::unverified_file_frame_drops;
 pub(super) use files::{

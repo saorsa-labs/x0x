@@ -136,7 +136,11 @@ The Windows x64 binaries link the C runtime statically, so the Microsoft Visual 
 
 ### From source (Cargo)
 
-crates.io publishing is paused ([#2365](https://github.com/saorsa-labs/x0x/issues/2365)), so `cargo install x0x` gets an old release. Build a release tag instead. Swap `v0.67.2` for the newest tag on the [Releases page](https://github.com/saorsa-labs/x0x/releases):
+```bash
+cargo install x0x --locked
+```
+
+This builds the current release from [crates.io](https://crates.io/crates/x0x). You can also build a release tag. Swap `v0.67.2` for the tag you want from the [Releases page](https://github.com/saorsa-labs/x0x/releases):
 
 ```bash
 cargo install --git https://github.com/saorsa-labs/x0x --tag v0.67.2 --locked --bin x0x --bin x0xd x0x
@@ -884,7 +888,13 @@ RUST_LOG=debug x0xd
 
 ### Rust library & in-process embedding
 
-crates.io publishing is paused ([#2365](https://github.com/saorsa-labs/x0x/issues/2365)), so depend on a release tag from the [Releases page](https://github.com/saorsa-labs/x0x/releases):
+Add the crate from [crates.io](https://crates.io/crates/x0x):
+
+```bash
+cargo add x0x
+```
+
+Or depend on a release tag from the [Releases page](https://github.com/saorsa-labs/x0x/releases):
 
 ```toml
 [dependencies]
