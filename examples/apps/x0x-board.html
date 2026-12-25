@@ -117,7 +117,58 @@ const API_URL = (CONFIG.get("api") || localStorage.getItem("x0x.apiBase") || "ht
 const API_TOKEN = CONFIG.get("token") || localStorage.getItem("x0x.apiToken") || "";
 if (CONFIG.get("api")) localStorage.setItem("x0x.apiBase", API_URL);
 if (CONFIG.get("token")) localStorage.setItem("x0x.apiToken", API_TOKEN);
-let boardId = null, agentId = "", pollTimer = null, knownIds = new Set();
+const WS_BASE = API_URL.replace(/^http/, "ws") + "/ws";
+// The durable token must never appear in a URL; exchange it for a short-lived
+// session token (POST /auth/session) each time the WebSocket is opened.
+async function wsUrl() {
+  if (!API_TOKEN) return WS_BASE;
+  const res = await fetch(API_URL + "/auth/session", {
+    method: "POST",
+    headers: { "Authorization": "Bearer " + API_TOKEN },
+  });
+  if (!res.ok) throw new Error("session mint failed: " + res.status);
+  const body = await res.json();
+  return WS_BASE + "?token=" + encodeURIComponent(body.session_token);
+}
+
+// x0xd pushes changes on /ws and does not replay them. Every connect and every
+// `resync` frame (events were dropped) therefore reads the state again.
+function connectPush({ onEvent, onCatchUp, onStatus }) {
+  let retryMs = 1000;
+  const retry = () => {
+    onStatus(false);
+    setTimeout(open, retryMs);
+    retryMs = Math.min(retryMs * 2, 30000);
+  };
+  async function open() {
+    let sock;
+    try { sock = new WebSocket(await wsUrl()); } catch { retry(); return; }
+    sock.onmessage = ev => {
+      let msg; try { msg = JSON.parse(ev.data); } catch { return; }
+      if (msg.type === "connected") { retryMs = 1000; onStatus(true); onCatchUp(); }
+      else if (msg.type === "resync") onCatchUp();
+      else onEvent(msg.type, msg.data || msg);
+    };
+    sock.onclose = retry;
+  }
+  open();
+}
+
+// One read per burst of events, and never two at a time.
+function coalesce(read) {
+  let timer = null, running = false, again = false;
+  const trigger = () => { if (!timer) timer = setTimeout(run, 200); };
+  const run = async () => {
+    timer = null;
+    if (running) { again = true; return; }
+    running = true;
+    try { await read(); } catch (e) { console.warn("refresh failed", e); }
+    running = false;
+    if (again) { again = false; trigger(); }
+  };
+  return trigger;
+}
+let boardId = null, agentId = "", knownIds = new Set();
 
 async function api(path, opts = {}) {
   const headers = { "Content-Type": "application/json", ...(API_TOKEN ? { Authorization: "Bearer " + API_TOKEN } : {}), ...opts.headers };
@@ -135,11 +186,18 @@ async function init() {
   try {
     const health = await api("/health");
     if (!health.ok) throw new Error("unhealthy");
-    setStatus(true);
     const agent = await api("/agent");
     agentId = agent.agent_id || "";
     document.getElementById("agentLabel").textContent = truncate(agentId);
     await showBoardSelector();
+    connectPush({
+      onStatus: setStatus,
+      onCatchUp: refreshBoard,
+      onEvent: (type, data) => {
+        // A lag notice names no list: any list may have changed.
+        if (type === "task:changed" && (data.lagged || data.list_id === boardId)) refreshBoard();
+      },
+    });
   } catch (e) {
     document.getElementById("loadingView").style.display = "none";
     document.getElementById("errorView").style.display = "block";
@@ -177,9 +235,7 @@ function openBoard(id, name) {
   document.getElementById("overlay").classList.add("hidden");
   document.getElementById("board").style.display = "grid";
   document.getElementById("boardName").textContent = name || id;
-  knownIds.clear(); refresh();
-  if (pollTimer) clearInterval(pollTimer);
-  pollTimer = setInterval(refresh, 2000);
+  knownIds.clear(); refreshBoard();
   document.getElementById("newTask").addEventListener("keydown", e => { if (e.key === "Enter") addTask(); });
 }
 
@@ -214,9 +270,9 @@ async function refresh() {
     document.getElementById("cntTodo").textContent = todo.length;
     document.getElementById("cntProgress").textContent = prog.length;
     document.getElementById("cntDone").textContent = done.length;
-    setStatus(true);
-  } catch (e) { setStatus(false); }
+  } catch (e) { console.warn("board refresh failed", e); }
 }
+const refreshBoard = coalesce(refresh);
 
 async function addTask() {
   const input = document.getElementById("newTask");
@@ -224,17 +280,17 @@ async function addTask() {
   if (!title || !boardId) return;
   input.value = "";
   await api("/task-lists/" + boardId + "/tasks", { method: "POST", body: JSON.stringify({ title, description: "" }) });
-  refresh();
+  refreshBoard();
 }
 
 async function claimTask(tid) {
   await api("/task-lists/" + boardId + "/tasks/" + tid, { method: "PATCH", body: JSON.stringify({ action: "claim" }) });
-  refresh();
+  refreshBoard();
 }
 
 async function completeTask(tid) {
   await api("/task-lists/" + boardId + "/tasks/" + tid, { method: "PATCH", body: JSON.stringify({ action: "complete" }) });
-  refresh();
+  refreshBoard();
 }
 
 init();

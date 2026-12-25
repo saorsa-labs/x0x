@@ -3,6 +3,7 @@
 use super::acl::{argv_has_shell_metachar, ExecAcl, ExecCaps, ExecPolicy};
 use super::audit::ExecAudit;
 use super::diagnostics::{ExecDiagnostics, ExecDiagnosticsSnapshot};
+use super::jobs::{ExecJob, ExecJobs, ExecStartError};
 use super::protocol::{
     decode_frame_payload, encode_frame_payload, DenialReason, ExecFrame, ExecRequestId,
     ExecRunResult, StreamKind, WarningKind,
@@ -70,6 +71,8 @@ pub struct ExecService {
     /// `join_all(empty)` immediately, clear bookkeeping, and return while the
     /// first caller is still aborting stragglers.
     shutdown_lock: tokio::sync::Mutex<()>,
+    /// Requests started by [`Self::start_remote`].
+    jobs: std::sync::Mutex<ExecJobs>,
 }
 
 struct PendingClient {
@@ -152,6 +155,7 @@ impl ExecService {
             task_handles: Mutex::new(Vec::new()),
             request_task_handles: Mutex::new(HashMap::new()),
             shutdown_lock: tokio::sync::Mutex::new(()),
+            jobs: std::sync::Mutex::new(ExecJobs::default()),
         });
         let loop_service = Arc::clone(&service);
         let inbound_handle = tokio::spawn(async move {
@@ -240,14 +244,18 @@ impl ExecService {
             let mut guard = self.request_task_handles.lock().await;
             std::mem::take(&mut *guard)
         };
-        let any_work =
-            had_active_sessions || !loop_handles.is_empty() || !request_handles.is_empty();
+        let job_handles = self.lock_jobs().take_running_handles();
+        let any_work = had_active_sessions
+            || !loop_handles.is_empty()
+            || !request_handles.is_empty()
+            || !job_handles.is_empty();
         if !any_work {
             return;
         }
 
         let mut handles: Vec<tokio::task::JoinHandle<()>> = loop_handles;
         handles.extend(request_handles.into_values());
+        handles.extend(job_handles);
         let abort_handles: Vec<tokio::task::AbortHandle> =
             handles.iter().map(|h| h.abort_handle()).collect();
         let mut join = futures::future::join_all(handles);
@@ -393,12 +401,78 @@ impl ExecService {
         target: AgentId,
         options: ExecRunOptions,
     ) -> Result<ExecRunResult, ExecServiceError> {
+        self.run_remote_as(ExecRequestId::new_random(), target, options)
+            .await
+    }
+
+    /// Start [`Self::run_remote`] on a task of its own and return its request
+    /// id at once. The caller can go away: only [`Self::cancel_remote`], the
+    /// remote timeout or [`Self::shutdown`] ends the request early.
+    ///
+    /// The result stays available from [`Self::job`] for a limited time.
+    /// `on_finished` runs after it is available. It does not run when the
+    /// service shuts down first.
+    pub fn start_remote(
+        self: &Arc<Self>,
+        target: AgentId,
+        options: ExecRunOptions,
+        on_finished: impl FnOnce(ExecJob) + Send + 'static,
+    ) -> Result<ExecRequestId, ExecStartError> {
+        if options.argv.is_empty() {
+            return Err(ExecStartError::EmptyArgv);
+        }
+        let request_id = ExecRequestId::new_random();
+        let started_at = Instant::now();
+        let service = Arc::clone(self);
+        // Held across the spawn, so the task cannot finish before its entry
+        // exists and `shutdown()` cannot miss its handle.
+        let mut jobs = self.lock_jobs();
+        if self.cancellation_token.is_cancelled() {
+            return Err(ExecStartError::ShuttingDown);
+        }
+        if !jobs.has_capacity() {
+            return Err(ExecStartError::TooManyRunning);
+        }
+        let handle = tokio::spawn(async move {
+            let result = tokio::select! {
+                () = service.cancellation_token.cancelled() => return,
+                result = service.run_remote_as(request_id, target, options) => result,
+            };
+            let finished = service
+                .lock_jobs()
+                .finish(request_id, result, Instant::now());
+            if let Some(job) = finished {
+                on_finished(job);
+            }
+        });
+        jobs.insert_running(request_id, target, started_at, handle);
+        Ok(request_id)
+    }
+
+    /// A request started by [`Self::start_remote`], or `None` when it is
+    /// unknown or its result has expired.
+    #[must_use]
+    pub fn job(&self, request_id: ExecRequestId) -> Option<ExecJob> {
+        self.lock_jobs().get(request_id, Instant::now())
+    }
+
+    fn lock_jobs(&self) -> std::sync::MutexGuard<'_, ExecJobs> {
+        self.jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    async fn run_remote_as(
+        self: &Arc<Self>,
+        request_id: ExecRequestId,
+        target: AgentId,
+        options: ExecRunOptions,
+    ) -> Result<ExecRunResult, ExecServiceError> {
         if options.argv.is_empty() {
             return Err(ExecServiceError::Protocol(
                 "argv must not be empty".to_string(),
             ));
         }
-        let request_id = ExecRequestId::new_random();
         let timeout_ms = options.timeout_ms.unwrap_or(30_000);
         let (tx, mut rx) = mpsc::channel(EXEC_FRAME_CHANNEL);
         let argv_summary = argv_summary(&options.argv);
@@ -699,6 +773,18 @@ impl ExecService {
         if let Some(tx) = tx {
             let _ = tx.send(frame).await;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn deliver_frame_for_testing(
+        &self,
+        request_id: ExecRequestId,
+        frame: ExecFrame,
+    ) {
+        while !self.pending_clients.lock().await.contains_key(&request_id) {
+            tokio::task::yield_now().await;
+        }
+        self.forward_to_pending_client(request_id, frame).await;
     }
 
     async fn handle_lease_renew(
@@ -1785,6 +1871,7 @@ pub struct ExecServerSessionSnapshot {
 mod tests {
     use super::*;
     use crate::exec::acl::{AllowEntry, AllowedCommand, AllowedToken};
+    use crate::exec::jobs::ExecJobState;
     use std::path::{Path, PathBuf};
 
     fn test_acl(agent_id: AgentId, machine_id: MachineId) -> ExecAcl {
@@ -1838,6 +1925,7 @@ mod tests {
             task_handles: Mutex::new(Vec::new()),
             request_task_handles: Mutex::new(HashMap::new()),
             shutdown_lock: tokio::sync::Mutex::new(()),
+            jobs: std::sync::Mutex::new(ExecJobs::default()),
         })
     }
 
@@ -2630,6 +2718,117 @@ mod tests {
         service
             .forward_to_pending_client(ExecRequestId([41; 16]), ExecFrame::Cancel { request_id })
             .await;
+    }
+
+    fn echo_options() -> ExecRunOptions {
+        ExecRunOptions {
+            argv: vec!["echo".to_string()],
+            stdin: None,
+            timeout_ms: None,
+            cwd: None,
+        }
+    }
+
+    /// A request to this agent itself is sent on the DM loopback path, so it
+    /// stays pending without a network until the test delivers a frame.
+    #[tokio::test]
+    async fn start_remote_keeps_the_result_before_it_notifies() {
+        let service = test_service().await;
+        let target = service.agent.agent_id();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let observer = Arc::clone(&service);
+        let request_id = service
+            .start_remote(target, echo_options(), move |job| {
+                let _ = done_tx.send((observer.job(job.request_id).is_some(), job));
+            })
+            .expect("starts");
+        assert!(matches!(
+            service.job(request_id).expect("running job").state,
+            ExecJobState::Running
+        ));
+
+        service
+            .deliver_frame_for_testing(
+                request_id,
+                ExecFrame::Stdout {
+                    request_id,
+                    seq: 0,
+                    data: b"hi".to_vec(),
+                },
+            )
+            .await;
+        service
+            .deliver_frame_for_testing(request_id, exit_frame(request_id))
+            .await;
+
+        let (stored, job) = done_rx.await.expect("notified");
+        assert!(stored, "the result must be readable when the callback runs");
+        let ExecJobState::Finished(result) = job.state else {
+            panic!("finished job");
+        };
+        let result = result.as_ref().as_ref().expect("exec result");
+        assert_eq!(result.request_id, request_id);
+        assert_eq!(result.stdout, b"hi");
+    }
+
+    fn exit_frame(request_id: ExecRequestId) -> ExecFrame {
+        ExecFrame::Exit {
+            request_id,
+            code: Some(0),
+            signal: None,
+            duration_ms: 5,
+            stdout_bytes_total: 2,
+            stderr_bytes_total: 0,
+            truncated: false,
+            denial_reason: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn start_remote_bounds_running_jobs_and_stops_with_the_service() {
+        let service = test_service().await;
+        let target = service.agent.agent_id();
+        let start = |service: &Arc<ExecService>| service.start_remote(target, echo_options(), drop);
+        let first = start(&service).expect("first job");
+        for _ in 1..crate::exec::jobs::MAX_RUNNING_JOBS {
+            start(&service).expect("job below the limit");
+        }
+        assert_eq!(start(&service), Err(ExecStartError::TooManyRunning));
+
+        service
+            .deliver_frame_for_testing(first, exit_frame(first))
+            .await;
+        while matches!(
+            service.job(first).expect("job").state,
+            ExecJobState::Running
+        ) {
+            tokio::task::yield_now().await;
+        }
+        let last = start(&service).expect("a finished job frees its slot");
+
+        service.shutdown().await;
+        assert!(service.job(last).is_none());
+        assert_eq!(start(&service), Err(ExecStartError::ShuttingDown));
+    }
+
+    #[tokio::test]
+    async fn dropping_a_synchronous_run_still_abandons_the_request() {
+        let service = test_service().await;
+        let target = service.agent.agent_id();
+        let runner = Arc::clone(&service);
+        let run = tokio::spawn(async move { runner.run_remote(target, echo_options()).await });
+        while service.pending_clients.lock().await.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        run.abort();
+        assert!(run.await.expect_err("aborted").is_cancelled());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !service.pending_clients.lock().await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the cancel guard removes the pending request");
     }
 
     #[tokio::test]

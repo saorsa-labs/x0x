@@ -28,7 +28,9 @@ the rulings D04, D05, D15 and D36 are summarised in
   Push-triggered runs are still `main` only.
 - `main` is protected by a repository ruleset: changes land only through pull requests, force-push and deletion
   are blocked, and the required checks are `Format Check`, `Clippy Lint`, `Test Suite`, `Documentation` and
-  `Build linux-x64-gnu`. There is no bypass.
+  `Build linux-x64-gnu`. The ruleset has one bypass actor:
+  the repository admin role can bypass these rules on a pull request (`bypass_mode: pull_request`).
+  It is never used.
 - The Documentation job runs `python3 scripts/ci/check-skill-size.py` before rustdoc.
   `SKILL.md` must stay at or under 8,000 tokens. Each file in `docs/skill/` must stay at or under 4,000.
   One token is 4 UTF-8 bytes, rounded up. The same step runs `--self-test`, which fails the job
@@ -168,8 +170,7 @@ is built; delete the tag/release afterward. (A prerelease-shaped tag such as
   is kept away from the environment's secrets, and its checkout does not
   persist the token.
 - **crates.io guard**: `publish-crates` runs only when the repository
-  variable `PUBLISH_CRATES_IO` is `true`. It is unset while crates.io
-  publishing is paused (#2365). When on, `.github/scripts/publish_crates.py`
+  variable `PUBLISH_CRATES_IO` is `true`, as it is now. `.github/scripts/publish_crates.py`
   publishes the split crates before `x0x`, in the order it derives from
   `cargo metadata`. It skips versions already on crates.io, so a failed job
   can be rerun. `CARGO_REGISTRY_TOKEN` must have the `publish-new` and

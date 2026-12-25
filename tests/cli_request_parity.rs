@@ -884,6 +884,7 @@ const SERVER_SOURCES: &[&str] = &[
     "src/server/routes/profile.rs",
     "src/server/routes/public_group_bootstrap_outbox.rs",
     "src/server/routes/rider.rs",
+    "src/server/routes/rider_info.rs",
     "src/server/routes/sidecar_quarantine.rs",
     "src/server/routes/status.rs",
     "src/server/routes/stores.rs",
@@ -1157,6 +1158,7 @@ fn parse_struct_fields(body: &str) -> BTreeMap<String, String> {
             continue;
         };
         let name = name.trim();
+        let name = name.strip_prefix("r#").unwrap_or(name);
         if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
             && !name.is_empty()
             && !keywords().contains(&name)
@@ -1258,6 +1260,7 @@ const API_ONLY_FIELDS: &[(&str, &str, &str)] = &[
     ("GET", "/rider/inbox", "after_id"),
     ("GET", "/rider/inbox", "scope"),
     ("GET", "/rider/inbox", "include_acked"),
+    ("GET", "/rider/events", "cursor"),
 ];
 
 fn server_sources() -> Vec<(String, String)> {

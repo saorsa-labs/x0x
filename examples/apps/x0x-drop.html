@@ -95,6 +95,57 @@ const API_URL = (CONFIG.get("api") || localStorage.getItem("x0x.apiBase") || "ht
 const API_TOKEN = CONFIG.get("token") || localStorage.getItem("x0x.apiToken") || "";
 if (CONFIG.get("api")) localStorage.setItem("x0x.apiBase", API_URL);
 if (CONFIG.get("token")) localStorage.setItem("x0x.apiToken", API_TOKEN);
+const WS_BASE = API_URL.replace(/^http/, "ws") + "/ws";
+// The durable token must never appear in a URL; exchange it for a short-lived
+// session token (POST /auth/session) each time the WebSocket is opened.
+async function wsUrl() {
+  if (!API_TOKEN) return WS_BASE;
+  const res = await fetch(API_URL + "/auth/session", {
+    method: "POST",
+    headers: { "Authorization": "Bearer " + API_TOKEN },
+  });
+  if (!res.ok) throw new Error("session mint failed: " + res.status);
+  const body = await res.json();
+  return WS_BASE + "?token=" + encodeURIComponent(body.session_token);
+}
+
+// x0xd pushes changes on /ws and does not replay them. Every connect and every
+// `resync` frame (events were dropped) therefore reads the state again.
+function connectPush({ onEvent, onCatchUp, onStatus }) {
+  let retryMs = 1000;
+  const retry = () => {
+    onStatus(false);
+    setTimeout(open, retryMs);
+    retryMs = Math.min(retryMs * 2, 30000);
+  };
+  async function open() {
+    let sock;
+    try { sock = new WebSocket(await wsUrl()); } catch { retry(); return; }
+    sock.onmessage = ev => {
+      let msg; try { msg = JSON.parse(ev.data); } catch { return; }
+      if (msg.type === "connected") { retryMs = 1000; onStatus(true); onCatchUp(); }
+      else if (msg.type === "resync") onCatchUp();
+      else onEvent(msg.type, msg.data || msg);
+    };
+    sock.onclose = retry;
+  }
+  open();
+}
+
+// One read per burst of events, and never two at a time.
+function coalesce(read) {
+  let timer = null, running = false, again = false;
+  const trigger = () => { if (!timer) timer = setTimeout(run, 200); };
+  const run = async () => {
+    timer = null;
+    if (running) { again = true; return; }
+    running = true;
+    try { await read(); } catch (e) { console.warn("refresh failed", e); }
+    running = false;
+    if (again) { again = false; trigger(); }
+  };
+  return trigger;
+}
 let selectedAgent = null, chosenFile = null, fileHash = null, fileDataB64 = null, myAgentId = null;
 
 function trunc(s, n) { n = n || 12; return s ? s.slice(0, n) + "…" : "—"; }
@@ -122,26 +173,24 @@ async function api(path, opts = {}) {
   }
 }
 
-async function checkHealth() {
-  const d = await api("/health");
-  const on = d && d.ok !== undefined;
+function setConnected(on) {
   document.getElementById("conn-dot").className = "dot" + (on ? " on" : "");
   document.getElementById("conn-label").textContent = on ? "Connected" : "Disconnected";
-  if (on) {
-    const a = await api("/agent");
-    if (a && a.agent_id) {
-      myAgentId = a.agent_id;
-      document.getElementById("my-id").textContent = trunc(a.agent_id, 16);
-    }
+}
+async function fetchIdentity() {
+  const a = await api("/agent");
+  if (a && a.agent_id) {
+    myAgentId = a.agent_id;
+    document.getElementById("my-id").textContent = trunc(a.agent_id, 16);
   }
-  return on;
 }
 
 let agents = [];
 async function fetchAgents() {
   const d = await api("/agents/discovered");
+  if (!d) return;
   const el = document.getElementById("agent-list");
-  agents = ((d && d.agents) || []).filter(a => a.agent_id && a.agent_id !== myAgentId);
+  agents = (d.agents || []).filter(a => a.agent_id && a.agent_id !== myAgentId);
   if (!agents.length) { el.innerHTML = '<div class="empty">No remote agents discovered</div>'; selectedAgent = null; updateSendBtn(); return; }
   if (selectedAgent && !agents.some(a => a.agent_id === selectedAgent)) selectedAgent = null;
   el.innerHTML = agents.map(a => {
@@ -184,20 +233,28 @@ async function sendFile() {
     chosenFile = null; fileHash = null; fileDataB64 = null; selectedAgent = null;
     dz.classList.remove("has-file");
     dz.innerHTML = '<div class="drop-icon">&#8693;</div><div class="drop-text">Drop files here or click to select</div>';
-    updateSendBtn(); fetchAgents();
+    updateSendBtn(); fetchAgents(); fetchTransfers();
   }
 }
 
-let completedAt = {};
+const FINISHED_VISIBLE_MS = 30000;
+let transfers = [], completedAt = {};
 async function fetchTransfers() {
   const d = await api("/files/transfers");
+  if (!d) return;
+  transfers = d.transfers || [];
+  renderTransfers();
+}
+function renderTransfers() {
   const el = document.getElementById("xfer-list");
-  if (!d || !d.transfers || !d.transfers.length) { el.innerHTML = '<div class="empty">No transfers</div>'; return; }
   const now = Date.now();
-  const xfers = d.transfers.filter(t => {
+  const xfers = transfers.filter(t => {
     if (t.status === "Complete" || t.status === "Rejected") {
-      if (!completedAt[t.transfer_id]) completedAt[t.transfer_id] = now;
-      return (now - completedAt[t.transfer_id]) < 30000;
+      if (!completedAt[t.transfer_id]) {
+        completedAt[t.transfer_id] = now;
+        setTimeout(renderTransfers, FINISHED_VISIBLE_MS);
+      }
+      return (now - completedAt[t.transfer_id]) < FINISHED_VISIBLE_MS;
     } return true;
   });
   if (!xfers.length) { el.innerHTML = '<div class="empty">No transfers</div>'; return; }
@@ -214,11 +271,16 @@ async function fetchTransfers() {
 }
 async function xferAct(action, id) { await api("/files/" + action + "/" + id, { method: "POST" }); fetchTransfers(); }
 
-async function init() {
-  const ok = await checkHealth(); if (ok) fetchAgents();
-  setInterval(async () => { const ok = await checkHealth(); if (ok) { fetchAgents(); fetchTransfers(); } }, 2000);
-}
-init();
+const refreshAgents = coalesce(fetchAgents);
+const refreshTransfers = coalesce(fetchTransfers);
+connectPush({
+  onStatus: setConnected,
+  onCatchUp: async () => { await fetchIdentity(); refreshAgents(); refreshTransfers(); },
+  onEvent: type => {
+    if (type.startsWith("file:")) refreshTransfers();
+    else if (type.startsWith("presence.")) refreshAgents();
+  },
+});
 </script>
 </body>
 </html>

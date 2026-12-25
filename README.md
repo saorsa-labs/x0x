@@ -136,7 +136,11 @@ The Windows x64 binaries link the C runtime statically, so the Microsoft Visual 
 
 ### From source (Cargo)
 
-crates.io publishing is paused ([#2365](https://github.com/saorsa-labs/x0x/issues/2365)), so `cargo install x0x` gets an old release. Build a release tag instead. Swap `v0.67.2` for the newest tag on the [Releases page](https://github.com/saorsa-labs/x0x/releases):
+```bash
+cargo install x0x --locked
+```
+
+This builds the current release from [crates.io](https://crates.io/crates/x0x). You can also build a release tag. Swap `v0.67.2` for the tag you want from the [Releases page](https://github.com/saorsa-labs/x0x/releases):
 
 ```bash
 cargo install --git https://github.com/saorsa-labs/x0x --tag v0.67.2 --locked --bin x0x --bin x0xd x0x
@@ -856,6 +860,7 @@ curl -H "Authorization: Bearer $TOKEN" "http://$API/contacts"
 - **[SKILL.md](./SKILL.md)** — core agent skill (install, first DM, group join, KV store write) plus topic pages in `docs/skill/`.
 - **[docs/quickstart-two-agents.md](./docs/quickstart-two-agents.md)** — 10-minute two-daemon REST + SSE walkthrough (tested in CI on every PR).
 - **[docs/api-reference.md](./docs/api-reference.md)** — complete REST, WebSocket, and SSE API reference (auth classes, schemas, event tables).
+- **[docs/mcp.md](./docs/mcp.md)** — `x0x mcp` server: client configuration, tools, push events, and security.
 - **[docs/local-apps.md](./docs/local-apps.md)** — integrating non-Rust apps with `x0xd`.
 - **[docs/exec.md](./docs/exec.md)** — opt-in remote exec and ACL configuration.
 - **[docs/upgrade-system.md](./docs/upgrade-system.md)** — self-update architecture, supervision, and recovery.
@@ -878,7 +883,13 @@ RUST_LOG=debug x0xd
 
 ### Rust library & in-process embedding
 
-crates.io publishing is paused ([#2365](https://github.com/saorsa-labs/x0x/issues/2365)), so depend on a release tag from the [Releases page](https://github.com/saorsa-labs/x0x/releases):
+Add the crate from [crates.io](https://crates.io/crates/x0x):
+
+```bash
+cargo add x0x
+```
+
+Or depend on a release tag from the [Releases page](https://github.com/saorsa-labs/x0x/releases):
 
 ```toml
 [dependencies]

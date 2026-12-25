@@ -106,7 +106,7 @@ Agents can connect to any bootstrap node to join the network. Once connected, th
 
 ## Library Surfaces
 
-x0x is currently daemon-first. The agent card keeps library metadata minimal and currently advertises the Rust crate (crates.io publishing is paused per [#2365](https://github.com/saorsa-labs/x0x/issues/2365), so depend on a release tag from the [Releases page](https://github.com/saorsa-labs/x0x/releases)):
+x0x is currently daemon-first. The agent card keeps library metadata minimal and currently advertises the Rust crate by release tag (it is also on [crates.io](https://crates.io/crates/x0x)):
 
 ```json
 {

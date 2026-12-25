@@ -15,6 +15,8 @@ struct ExecRunBody<'a> {
     timeout_ms: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cwd: Option<&'a str>,
+    #[serde(rename = "async", skip_serializing_if = "std::ops::Not::not")]
+    detached: bool,
 }
 
 #[derive(Serialize)]
@@ -24,15 +26,14 @@ struct ExecCancelBody<'a> {
     agent_id: Option<&'a str>,
 }
 
-/// `x0x exec <agent> -- <argv...>` — POST /exec/run.
-pub async fn run(
-    client: &DaemonClient,
-    agent_id: &str,
-    argv: &[String],
+fn run_body<'a>(
+    agent_id: &'a str,
+    argv: &'a [String],
     timeout_secs: Option<u32>,
     stdin_file: Option<&Path>,
-    cwd: Option<&str>,
-) -> Result<()> {
+    cwd: Option<&'a str>,
+    detached: bool,
+) -> Result<ExecRunBody<'a>> {
     if argv.is_empty() {
         anyhow::bail!(
             "usage: x0x exec <agent_id> [--timeout <secs>] [--stdin-file <path>] -- <argv...>"
@@ -46,16 +47,48 @@ pub async fn run(
         }
         None => None,
     };
-    let body = ExecRunBody {
+    Ok(ExecRunBody {
         agent_id,
         argv,
         stdin_b64,
         timeout_ms: timeout_secs.map(|s| s.saturating_mul(1000)),
         cwd,
-    };
+        detached,
+    })
+}
+
+/// `x0x exec <agent> --async -- <argv...>` — POST /exec/run with `async`.
+pub async fn start(
+    client: &DaemonClient,
+    agent_id: &str,
+    argv: &[String],
+    timeout_secs: Option<u32>,
+    stdin_file: Option<&Path>,
+    cwd: Option<&str>,
+) -> Result<()> {
+    let body = run_body(agent_id, argv, timeout_secs, stdin_file, cwd, true)?;
     let resp = client.post("/exec/run", &body).await?;
+    print_value(client.format(), &resp);
+    Ok(())
+}
+
+/// `x0x exec <agent> -- <argv...>` — POST /exec/run.
+pub async fn run(
+    client: &DaemonClient,
+    agent_id: &str,
+    argv: &[String],
+    timeout_secs: Option<u32>,
+    stdin_file: Option<&Path>,
+    cwd: Option<&str>,
+) -> Result<()> {
+    let body = run_body(agent_id, argv, timeout_secs, stdin_file, cwd, false)?;
+    let resp = client.post("/exec/run", &body).await?;
+    print_run_result(client, &resp)
+}
+
+fn print_run_result(client: &DaemonClient, resp: &serde_json::Value) -> Result<()> {
     if matches!(client.format(), OutputFormat::Json) {
-        print_value(client.format(), &resp);
+        print_value(client.format(), resp);
         return Ok(());
     }
 
@@ -83,6 +116,25 @@ pub async fn run(
         }
     }
     Ok(())
+}
+
+/// `x0x exec result <request_id>` — GET /exec/run/:request_id.
+pub async fn result(client: &DaemonClient, request_id: &str) -> Result<()> {
+    if request_id.len() != 32 || !request_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        anyhow::bail!("request id must be 32 hex characters");
+    }
+    let resp = client.get(&format!("/exec/run/{request_id}")).await?;
+    match resp.get("state").and_then(|v| v.as_str()) {
+        Some("completed") => print_run_result(client, &resp),
+        Some("failed") if matches!(client.format(), OutputFormat::Text) => {
+            let error = resp.get("error").and_then(|v| v.as_str());
+            anyhow::bail!("remote exec failed: {}", error.unwrap_or("unknown error"))
+        }
+        _ => {
+            print_value(client.format(), &resp);
+            Ok(())
+        }
+    }
 }
 
 /// `x0x exec --cancel <request_id>` — POST /exec/cancel.
@@ -222,6 +274,45 @@ mod tests {
             "cancel with agent should succeed: {:?}",
             result
         );
+    }
+
+    #[tokio::test]
+    async fn result_refuses_a_malformed_id_before_any_request() {
+        let client = DaemonClient::new(None, Some("127.0.0.1:1"), OutputFormat::Text).unwrap();
+        for id in [
+            "",
+            "ab",
+            "../../../shutdown/aaaaaaaaaaaaaaa",
+            "zz".repeat(16).as_str(),
+        ] {
+            let error = result(&client, id).await.unwrap_err().to_string();
+            assert_eq!(error, "request id must be 32 hex characters");
+        }
+    }
+
+    #[tokio::test]
+    async fn result_reports_each_state() {
+        let id = "ab".repeat(16);
+        for (resp, expected) in [
+            (serde_json::json!({"state": "running"}), None),
+            (serde_json::json!({"state": "completed", "code": 0}), None),
+            (
+                serde_json::json!({"state": "completed", "code": 7}),
+                Some("exited with code 7"),
+            ),
+            (
+                serde_json::json!({"state": "failed", "error": "no route"}),
+                Some("remote exec failed: no route"),
+            ),
+        ] {
+            let (url, _shutdown) = start_mock_server(resp).await;
+            let client = DaemonClient::new(None, Some(&url), OutputFormat::Text).unwrap();
+            let outcome = result(&client, &id).await.map_err(|e| e.to_string());
+            match expected {
+                None => assert_eq!(outcome, Ok(())),
+                Some(text) => assert!(outcome.unwrap_err().contains(text)),
+            }
+        }
     }
 
     #[tokio::test]

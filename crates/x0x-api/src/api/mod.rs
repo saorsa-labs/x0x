@@ -715,7 +715,10 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "harness events",
         description: "Scoped per-rider SSE event stream with live revocation termination (inbox:read)",
         category: "identity",
-        request: RequestSpec::Fields(&[RequestField::query("after_id", false)]),
+        request: RequestSpec::Fields(&[
+            RequestField::query("after_id", false),
+            RequestField::query_api_only("cursor"),
+        ]),
     },
     EndpointDef {
         method: Method::Post,
@@ -755,6 +758,22 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::body("deliver_until_ms", false),
             RequestField::body_as("queue_on_ack_timeout_ms", false, "--queue-on-timeout"),
         ]),
+    },
+    EndpointDef {
+        method: Method::Get,
+        path: "/rider/node",
+        cli_name: "harness node",
+        description: "Sanitized daemon connectivity, identity, and rider token state (inbox:read)",
+        category: "identity",
+        request: RequestSpec::None,
+    },
+    EndpointDef {
+        method: Method::Get,
+        path: "/rider/groups",
+        cli_name: "harness groups",
+        description: "List active named groups granted to the rider token (inbox:read)",
+        category: "identity",
+        request: RequestSpec::None,
     },
     EndpointDef {
         method: Method::Post,
@@ -1399,7 +1418,15 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "exec",
         description: "Run a strictly allowlisted non-interactive command on a remote daemon",
         category: "exec",
-        request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID"), RequestField::body_derived("argv", true), RequestField::body_as("stdin_b64", false, "--stdin-file"), RequestField::body_as("timeout_ms", false, "--timeout"), RequestField::body("cwd", false)]),
+        request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID"), RequestField::body_derived("argv", true), RequestField::body_as("stdin_b64", false, "--stdin-file"), RequestField::body_as("timeout_ms", false, "--timeout"), RequestField::body("cwd", false), RequestField::body_as("async", false, "--async")]),
+    },
+    EndpointDef {
+        method: Method::Get,
+        path: "/exec/run/:request_id",
+        cli_name: "exec result",
+        description: "Read the state and result of an exec request started with async",
+        category: "exec",
+        request: RequestSpec::None,
     },
     EndpointDef {
         method: Method::Post,

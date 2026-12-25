@@ -2971,6 +2971,18 @@ async fn daemon_api_exec_run_bad_agent_id() {
 
 #[tokio::test]
 #[ignore]
+async fn daemon_api_exec_result_unknown_id_is_404() {
+    let d = daemon().await;
+    let resp = ca(&d)
+        .get(d.url(&format!("/exec/run/{}", "00".repeat(16))))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+}
+
+#[tokio::test]
+#[ignore]
 async fn daemon_api_exec_cancel_bad_request_id() {
     let d = daemon().await;
     let r: Value = ca(&d)

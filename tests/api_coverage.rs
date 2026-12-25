@@ -205,6 +205,16 @@ const COVERED: &[CoveredEndpoint] = &[
         native_harness_end_to_end_soak_and_security_gates
     ),
     covered!(
+        Get,
+        "/rider/node",
+        rider_node_returns_exact_key_set_without_leaked_fields
+    ),
+    covered!(
+        Get,
+        "/rider/groups",
+        rider_groups_lists_only_active_granted_groups
+    ),
+    covered!(
         Post,
         "/owner/groups/:id/recovery-mandate",
         owner_group_recovery_mandate_signs_only_when_every_admin_is_revoked
@@ -431,6 +441,11 @@ const COVERED: &[CoveredEndpoint] = &[
     ),
     // ── Exec ───────────────────────────────────────────────────────────
     covered!(Post, "/exec/run", daemon_api_exec_run_bad_agent_id),
+    covered!(
+        Get,
+        "/exec/run/:request_id",
+        daemon_api_exec_result_unknown_id_is_404
+    ),
     covered!(Post, "/exec/cancel", daemon_api_exec_cancel_bad_request_id),
     covered!(Get, "/exec/sessions", daemon_api_exec_sessions),
     // ── Calls (ADR-0073 slice 1) ────────────────────────────────────────
@@ -958,6 +973,10 @@ const COVERAGE_MARKER_SOURCES: &[(&str, &str)] = &[
     (
         "src/server/routes/stores.rs",
         include_str!("../src/server/routes/stores.rs"),
+    ),
+    (
+        "src/server/routes/rider_info.rs",
+        include_str!("../src/server/routes/rider_info.rs"),
     ),
     (
         "src/server/routes/sync.rs",

@@ -160,7 +160,7 @@ def render_install_block(facts: dict[str, Any]) -> str:
         ),
         "",
         "**Option C: from source** — `cargo build --release --bin x0xd --bin x0x` (requires Rust).",
-        "**Option D: as a Rust library** — add `x0x = { git = \"https://github.com/saorsa-labs/x0x\", tag = \"<tag>\" }` from [Releases](https://github.com/saorsa-labs/x0x/releases) (crates.io publishing is paused; no daemon needed).",
+        "**Option D: as a Rust library** — add the `x0x` crate from [crates.io](https://crates.io/crates/x0x) (no daemon needed).",
         END_MARKER,
     ])
 

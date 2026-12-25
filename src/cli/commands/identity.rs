@@ -500,12 +500,12 @@ pub async fn verify(
 /// `x0x identity revoke` — POST /identity/revoke
 ///
 /// The one-id form supports revoking the daemon's own agent (signed with the
-/// agent key) or its own machine (signed with the machine key, durable API
-/// token). It supplies no subject certificate, so it cannot issue
-/// user-authority revocations. Use `x0x owner agents revoke` for a registered
+/// agent key) or its own machine (signed with the machine key). It
+/// supplies no subject certificate, so it cannot issue user-authority
+/// revocations. Use `x0x owner agents revoke` for a registered
 /// sub-agent and `x0x owner lose-device` for a lost device. Both ids plus
-/// `move_epoch` select the separate owner-signed binding form, which requires
-/// the durable API token.
+/// `move_epoch` select the separate owner-signed binding form. Every form
+/// requires the durable API token.
 pub async fn revoke(
     client: &DaemonClient,
     agent_id: Option<&str>,

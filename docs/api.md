@@ -147,6 +147,7 @@ Disabled unless an exec ACL is loaded with `[exec].enabled = true`. See
 | Method | Path | CLI | Description |
 |---|---|---|---|
 | POST | `/exec/run` | `x0x exec` | Run an allowlisted non-interactive command on a remote daemon |
+| GET | `/exec/run/:request_id` | `x0x exec result` | Read the state or result of an async exec run |
 | POST | `/exec/cancel` | `x0x exec cancel` | Cancel an in-flight exec request |
 | GET | `/exec/sessions` | `x0x exec sessions` | List local pending and remote active sessions |
 

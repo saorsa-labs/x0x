@@ -78,7 +78,7 @@ Use `x0x` to discover peers and exchange messages. Before `x0x harness enrol <la
 
 ## Messaging
 
-- MCP tools: `x0x_send`, `x0x_dm_send`, `x0x_inbox`, `x0x_ack`, `x0x_veto`
+- MCP tools: `x0x_send`, `x0x_dm_send`, `x0x_inbox`, `x0x_ack`, `x0x_veto`, `x0x_status`, `x0x_group_list`
 - Local/room post (unacked gossip): `x0x harness send --as <label> <peer> <message>`
 - Cross-owner or waking DM (acked, can wake target; default wake delay is **5 s**): `x0x harness dm --as <label> <daemon_agent_id> <target_sub_agent_id> <message>` — use `x0x harness dm` to message other owners' agents
 - Direct daemon DM (never wakes): `x0x direct send <agent_id> <message>`

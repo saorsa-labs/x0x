@@ -33,8 +33,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-/// Upper bound on granted named-group ids per rider token.
-pub(super) const RIDER_MAX_GROUPS: usize = 32;
+pub(super) use x0x_api::harness::{RIDER_MAX_GROUPS, RIDER_SCOPES};
 /// Default rider-token lifetime: 30 days (A04 amendment, 8 Dec 2026).
 pub(super) const RIDER_DEFAULT_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 /// Maximum rider-token lifetime: 90 days.
@@ -69,10 +68,6 @@ pub(super) const DM_SEND_SCOPE: &str = "dm:send";
 pub(super) const TASKS_READ_SCOPE: &str = "tasks:read";
 /// Group-scoped CRDT task write (ownership transfer remains gated separately).
 pub(super) const TASKS_WRITE_SCOPE: &str = "tasks:write";
-/// Group-scoped file read.
-pub(super) const FILES_READ_SCOPE: &str = "files:read";
-/// Group-scoped file write.
-pub(super) const FILES_WRITE_SCOPE: &str = "files:write";
 /// Use of the loopback `/v1` inference gateway (E3a, D12).
 pub(super) const INFER_USE_SCOPE: &str = "infer:use";
 
@@ -181,6 +176,8 @@ pub(super) fn rider_route_allowed(
         (method.as_str(), path),
         ("GET", "/rider/inbox")
             | ("GET", "/rider/directory")
+            | ("GET", "/rider/node")
+            | ("GET", "/rider/groups")
             | ("POST", "/rider/inbox/ack")
             | ("GET", "/rider/events")
             | ("POST", "/rider/status")
@@ -263,22 +260,9 @@ fn is_task_write_path(method: &axum::http::Method, path: &str) -> bool {
 /// Duplicates collapse to a single entry.
 /// `Err` is the rejected scope text, with no added words.
 pub(super) fn parse_rider_scopes(scopes: &[String]) -> Result<Vec<String>, String> {
-    const KNOWN: [&str; 11] = [
-        GUI_SHOW_SCOPE,
-        SCRATCH_READ_SCOPE,
-        SCRATCH_READ_WRITE_SCOPE,
-        INBOX_READ_SCOPE,
-        DM_READ_SCOPE,
-        DM_SEND_SCOPE,
-        TASKS_READ_SCOPE,
-        TASKS_WRITE_SCOPE,
-        FILES_READ_SCOPE,
-        FILES_WRITE_SCOPE,
-        INFER_USE_SCOPE,
-    ];
     let mut parsed = Vec::new();
     for scope in scopes {
-        let Some(known) = KNOWN.iter().find(|known| *known == scope) else {
+        let Some(known) = RIDER_SCOPES.iter().find(|known| *known == scope) else {
             return Err(scope.clone());
         };
         if !parsed.iter().any(|have| have == known) {
@@ -1300,6 +1284,19 @@ impl RiderTokenStore {
     pub(super) fn list(&self) -> Vec<RiderTokenRecord> {
         self.records.values().cloned().collect()
     }
+
+    #[cfg(test)]
+    pub(super) fn mutate_record_for_test(
+        &mut self,
+        token_id: u64,
+        f: impl FnOnce(&mut RiderTokenRecord),
+    ) {
+        if let Some(rec) = self.records.get_mut(&token_id) {
+            f(rec);
+            let next = self.changes_tx.borrow().wrapping_add(1);
+            let _ = self.changes_tx.send(next);
+        }
+    }
 }
 
 /// Current wall-clock unix seconds (best effort; never panics).
@@ -1316,6 +1313,9 @@ mod tests {
 
     use super::*;
     use axum::http::Method;
+    use x0x_api::harness::{
+        FILES_READ_SCOPE, FILES_WRITE_SCOPE, SCOPE_CONTACTS_BLOCK, SCOPE_CONTACTS_READ,
+    };
 
     // ── Route predicate: the deny-by-default scope matrix ──────────────
 
@@ -2180,5 +2180,88 @@ mod tests {
             crate::cli::commands::mcp::INBOX_MAX_LIMIT,
             RIDER_HISTORY_MAX_LIMIT as u64
         );
+    }
+
+    #[test]
+    fn parse_rider_scopes_accepts_contacts_scopes_and_rejects_unknown() {
+        assert_eq!(
+            RIDER_SCOPES,
+            [
+                GUI_SHOW_SCOPE,
+                SCRATCH_READ_SCOPE,
+                SCRATCH_READ_WRITE_SCOPE,
+                INBOX_READ_SCOPE,
+                DM_READ_SCOPE,
+                DM_SEND_SCOPE,
+                TASKS_READ_SCOPE,
+                TASKS_WRITE_SCOPE,
+                FILES_READ_SCOPE,
+                FILES_WRITE_SCOPE,
+                INFER_USE_SCOPE,
+                SCOPE_CONTACTS_READ,
+                SCOPE_CONTACTS_BLOCK,
+            ]
+        );
+        let all_scopes: Vec<String> = RIDER_SCOPES.iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(parse_rider_scopes(&all_scopes).unwrap(), all_scopes);
+
+        let parsed = parse_rider_scopes(&[
+            SCOPE_CONTACTS_READ.to_string(),
+            SCOPE_CONTACTS_READ.to_string(),
+            SCOPE_CONTACTS_BLOCK.to_string(),
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                SCOPE_CONTACTS_READ.to_string(),
+                SCOPE_CONTACTS_BLOCK.to_string(),
+            ]
+        );
+
+        for unknown in [
+            "contacts:write",
+            "contacts:unblock",
+            "trust:write",
+            "groups:join",
+            "contacts",
+            "not-a-scope",
+        ] {
+            assert_eq!(
+                parse_rider_scopes(&[unknown.to_string()]),
+                Err(unknown.to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn rider_routes_allow_node_and_groups_only_with_inbox_read() {
+        let inbox = vec![INBOX_READ_SCOPE.to_string()];
+        for path in ["/rider/node", "/rider/groups"] {
+            assert!(rider_route_allowed(&Method::GET, path, &inbox), "{path}");
+            assert!(
+                !rider_route_allowed(&Method::GET, path, &[]),
+                "{path} must deny empty scopes"
+            );
+            for other in [
+                DM_READ_SCOPE,
+                DM_SEND_SCOPE,
+                SCOPE_CONTACTS_READ,
+                SCOPE_CONTACTS_BLOCK,
+                FILES_READ_SCOPE,
+                GUI_SHOW_SCOPE,
+            ] {
+                assert!(
+                    !rider_route_allowed(&Method::GET, path, &[other.to_string()]),
+                    "{path} must deny {other}"
+                );
+            }
+            for method in [Method::POST, Method::PUT, Method::DELETE, Method::PATCH] {
+                assert!(
+                    !rider_route_allowed(&method, path, &inbox),
+                    "{method} {path} must be denied"
+                );
+            }
+        }
     }
 }

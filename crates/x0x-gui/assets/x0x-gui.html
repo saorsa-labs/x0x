@@ -907,7 +907,6 @@ function endSession(message,revoke){
   document.getElementById('toasts').appendChild(el);
   if(typeof closeActiveWs==='function')closeActiveWs();
   if(typeof clearPushRefreshTimers==='function')clearPushRefreshTimers(true);
-  if(typeof stopDmFollowUp==='function')stopDmFollowUp();
   if(typeof closePeerEventsStream==='function')closePeerEventsStream();
   if(typeof showSessionOverlay==='function')showSessionOverlay(message);
 }
@@ -1350,38 +1349,10 @@ function dmHasUnsettledSend(target){
   const now=Date.now();
   return (dmHistory[target]||[]).some(m=>m&&m.own&&(m.state==='queued'||m.state==='sending'||m.state==='pending_approval'||m.state==='ack_unknown'||(m.state==='failed'&&!m.msg_id&&now-(m.timestamp||0)<60000)));
 }
-// The daemon pushes no event when a queued or held DM is delivered. The state
-// is read again on a frame that shows the recipient is reachable, and then a
-// few more times, because delivery normally follows that frame.
-const DM_FOLLOW_UP_DELAYS_MS=[2000,4000,8000,15000,30000];
-let dmFollowUpTimer=null;
-function stopDmFollowUp(){
-  clearTimeout(dmFollowUpTimer);
-  dmFollowUpTimer=null;
-}
-function dmNeedsFollowUp(target){
-  return !sessionExpired&&!!SESSION_TOKEN&&S.get('view')==='dm'&&S.get('dmTarget')===target&&dmHasUnsettledSend(target);
-}
-function startDmFollowUp(target,step=0){
-  // A late result for a DM that is no longer open must not stop the open DM's chain.
-  if(S.get('view')!=='dm'||S.get('dmTarget')!==target)return;
-  stopDmFollowUp();
-  if(step>=DM_FOLLOW_UP_DELAYS_MS.length||!dmNeedsFollowUp(target))return;
-  dmFollowUpTimer=setTimeout(()=>{
-    dmFollowUpTimer=null;
-    if(!dmNeedsFollowUp(target))return;
-    // Resolves to undefined on failure too: the next step is the retry.
-    startPushRefresh('dm',async()=>{
-      if(!dmNeedsFollowUp(target))return;
-      try{await hydrateDm(target)}catch(e){}
-      startDmFollowUp(target,step+1);
-    });
-  },DM_FOLLOW_UP_DELAYS_MS[step]);
-}
 async function refreshOpenDm(){
   const target=S.get('dmTarget');
   if(S.get('view')!=='dm'||!target)return;
-  try{return await hydrateDm(target)}finally{startDmFollowUp(target)}
+  return hydrateDm(target);
 }
 function refreshUnsettledDm(peer,delayMs,minGapMs){
   const target=S.get('dmTarget');
@@ -1395,10 +1366,7 @@ function handleWsPushEvent(m){
   const view=S.get('view');
   if(t.startsWith('direct_send.')){
     if(view==='dm'&&S.get('dmTarget')){
-      // `agent_id` is the recipient on direct_send.expired only. On any other
-      // type it may be the sender, so it must not suppress the refresh.
-      const tgt=d.recipient||d.recipient_agent_id||d.target_agent_id||(t==='direct_send.expired'?d.agent_id:'');
-      if(!tgt||tgt===S.get('dmTarget')){
+      if(!d.agent_id||d.agent_id===S.get('dmTarget')){
         schedulePushRefresh('dm',refreshOpenDm,100);
       }
     }
@@ -1427,15 +1395,6 @@ function handleWsPushEvent(m){
   if(t==='group.discovered'){
     if(view==='discover'){
       schedulePushRefresh('discover',()=>{if(S.get('view')==='discover')return nagFetchDiscover();},200);
-    }
-    return;
-  }
-  if(t==='group.public_message'){
-    if(view==='space'&&currentSpaceConfidentiality==='signed_public'){
-      const sid=signedPublicSpaceId||S.get('spaceId');
-      if(sid&&(!d.group_id||d.group_id===sid||signedPublicTopic==='x0x.groups.public.'+d.group_id)){
-        scheduleSignedPublicBackfill(sid);
-      }
     }
     return;
   }
@@ -1562,7 +1521,6 @@ function navigate(view,data){
   // must drop the group's signed-public gossip subscription — mountSpace
   // only unsubscribes the PREVIOUS topic when another space is mounted.
   if(view!=='space')resetSignedPublicSpace();
-  stopDmFollowUp();
   hideDetail();
   S.set('view',view);
   if(data)Object.entries(data).forEach(([k,v])=>S.set(k,v));
@@ -5254,7 +5212,7 @@ function mountDm(){
     (dmHistory[target]||[]).forEach(m=>appendChatMsg(msgs,m));
     msgs.scrollTop=msgs.scrollHeight;
   }
-  hydrateDm(target).catch(()=>{}).then(()=>startDmFollowUp(target));
+  hydrateDm(target).catch(()=>{});
 }
 
 function normalizeDmDeliveryState(raw){
@@ -5333,9 +5291,9 @@ async function sendDm(){
     resp={_http_ok:false,ok:false,error:e&&e.message?e.message:'network error'};
   }finally{
     dmSendingInFlight.delete(msg);
-    // The bubble is still 'sending' here. The chain checks the final state
-    // before it reads, so a send that settles now causes no request.
-    startDmFollowUp(target);
+    // The outcome event can arrive before this response, which then writes the
+    // older state over it. One read after the response settles that.
+    Promise.resolve().then(()=>refreshUnsettledDm(target,0));
   }
   if(!resp||resp._http_ok===false||resp.ok===false){
     const err=dmSendError(resp);

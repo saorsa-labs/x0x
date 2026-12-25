@@ -36,6 +36,7 @@ mod presence;
 mod profile;
 pub(crate) mod public_group_bootstrap_outbox;
 pub(in crate::server) mod rider;
+pub(in crate::server) mod rider_info;
 mod sidecar_quarantine;
 pub(super) mod status;
 pub(super) mod stores;
@@ -67,7 +68,9 @@ pub(super) use discovery::{
     agent_reachability, agents_by_user_handler, discovered_agent, discovered_agent_entry,
     discovered_agents, find_agent, machine_for_agent_handler, DiscoveredAgentEntry,
 };
-pub(super) use exec::{exec_cancel, exec_diagnostics, exec_run, exec_sessions};
+pub(super) use exec::{
+    exec_cancel, exec_diagnostics, exec_result, exec_run, exec_sessions, EXEC_RESYNC_STREAM,
+};
 #[cfg(test)]
 pub(super) use files::unverified_file_frame_drops;
 pub(super) use files::{
@@ -167,6 +170,7 @@ pub(super) use rider::{
     rider_directory, rider_dm_send, rider_events_sse, rider_inbox, rider_inbox_ack, rider_refresh,
     rider_status_update, rider_veto,
 };
+pub(super) use rider_info::{rider_groups, rider_node};
 pub(super) use sidecar_quarantine::sidecar_quarantine_diagnostics;
 pub(super) use status::{
     get_constitution, get_constitution_json, health, shutdown_handler, status,

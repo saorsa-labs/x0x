@@ -1447,7 +1447,7 @@ async fn retire_legacy_space_board(state: &AppState, legacy: &str) {
 /// Enforce that a rider bearer can only access group-scoped task lists
 /// (`x0x.group.<gid>.symphony.<lid>`) belonging to one of its granted groups.
 /// Plain (personal) task lists are always denied to riders.
-fn ensure_rider_task_list_scope(
+pub(in crate::server) fn ensure_rider_task_list_scope(
     id: &str,
     actor: &crate::server::rider_auth::ActorContext,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
@@ -1469,6 +1469,28 @@ fn ensure_rider_task_list_scope(
         ));
     }
     Ok(())
+}
+
+/// Live scope and group-membership check for streaming `task:changed` to a rider.
+pub(in crate::server) async fn rider_can_receive_task_changed(
+    state: &Arc<AppState>,
+    list_id: &str,
+    record: &crate::server::rider_auth::RiderTokenRecord,
+) -> bool {
+    if !crate::server::rider_auth::scopes_allow_tasks(&record.scopes, false) {
+        return false;
+    }
+    let live_actor = crate::server::rider_auth::ActorContext::Rider {
+        sub_agent_id: record.sub_agent_id.clone(),
+        token_id: record.token_id,
+        token_hash: record.token_hash.clone(),
+        groups: record.groups.clone(),
+        scopes: record.scopes.clone(),
+    };
+    if ensure_rider_task_list_scope(list_id, &live_actor).is_err() {
+        return false;
+    }
+    ensure_task_list_access(state, list_id).await.is_ok()
 }
 
 /// GET /task-lists/:id/tasks

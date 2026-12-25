@@ -136,6 +136,17 @@ digest, and idempotency key; do not create a new key to force another import.
 A receipt attributes endorsement to the current writer, not to the legacy
 entries' original authors.
 
+#### Harness group keys (`x0x harness rekey`)
+
+```bash
+x0x harness rekey <label>   # new key for one harness in its own group
+x0x harness rekey --all     # check every TreeKEM group of this daemon
+```
+
+x0x 0.67.1 and older derived harness keys in TreeKEM groups from public data. Both commands give local harnesses on such a key a new one and remove other members on one. `--all` leaves healthy keys alone and also covers groups no harness uses now. Run them on the computer that runs `x0xd`.
+
+Exit 1 means a compromised key is left, or not every member's key could be checked; read stderr. `enrol`, `renew`, `grant-group` and `remove` do the same, after finishing their own work. Details: [API reference](https://github.com/saorsa-labs/x0x/blob/main/docs/api-reference.md#harness-group-keys-x0x-harness-rekey).
+
 ### 4.6 Files
 
 ```bash
@@ -151,6 +162,8 @@ Runs a command on ANOTHER agent's machine. Disabled by default and fully gated o
 
 ```bash
 x0x exec <agent_id> -- echo hi           # POST /exec/run {"agent_id","argv":[...],"stdin_b64"?,"timeout_ms"?}
+x0x exec <agent_id> --async -- echo hi   # 202 + request_id; wait for `exec.completed` on /events
+x0x exec result <request_id>             # GET /exec/run/<request_id>
 x0x exec sessions                        # GET /exec/sessions — local pending + remote active sessions
 x0x exec cancel <request_id>             # POST /exec/cancel
 ```
@@ -173,12 +186,12 @@ Detached ML-DSA-65 signatures with a mandatory domain-separation `context` (`[a-
 ```bash
 x0x agent sign --context my-app-v1 --file -      # POST /agent/sign {"context","payload_b64"} -> signature_b64
 x0x agent verify ...                             # POST /agent/verify (stateless; 200 {valid:false} on bad sig)
-x0x identity revoke --agent-id <64-hex>          # POST /identity/revoke — this daemon's own agent only
-x0x identity revoke --machine-id <64-hex>        # this daemon's own machine only; durable token; cannot be undone
+x0x identity revoke --agent-id <64-hex>          # POST /identity/revoke — this daemon's own agent only; cannot be undone
+x0x identity revoke --machine-id <64-hex>        # this daemon's own machine only; cannot be undone
 x0x identity revoke --agent-id <64-hex> --machine-id <64-hex> --move-epoch <N>   # ADR-0043 binding form: permanent (agent,machine) tombstone (all three required together)
 ```
 
-`/agent/sign` is owner-plane (never reachable by riders). The one-id revoke form revokes this daemon's own agent (agent key) or own machine (machine key); it cannot revoke another agent or machine. Use `x0x owner agents revoke <AGENT_ID>` for a registered sub-agent (durable API token, loaded owner key and retained certificate required). The both-id binding form also requires the durable API token and owner authority. `x0x identity revocations` (`GET /identity/revocations`) lists the revocation events this daemon has seen.
+`/agent/sign` is owner-plane (never reachable by riders). The one-id revoke form revokes this daemon's own agent (agent key) or own machine (machine key); it cannot revoke another agent or machine. Use `x0x owner agents revoke <AGENT_ID>` for a registered sub-agent (durable API token, loaded owner key and retained certificate required). The both-id binding form also requires owner authority. Every revoke form requires the durable API token; a session token gets `403`. `x0x identity revocations` (`GET /identity/revocations`) lists the revocation events this daemon has seen.
 
 ### 4.10 Durable history (local, ADR-0023)
 
