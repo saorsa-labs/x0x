@@ -651,9 +651,9 @@ async fn issue1139_catchup_page_converges_second_joiner() -> Result<()> {
     })?
     .len();
     assert!(
-        one_event > crate::dm::MAX_PAYLOAD_BYTES,
+        one_event > crate::dm::BASELINE_MAX_PAYLOAD_BYTES,
         "a one-event Home catch-up page is {one_event} B; DM budget {}",
-        crate::dm::MAX_PAYLOAD_BYTES
+        crate::dm::BASELINE_MAX_PAYLOAD_BYTES
     );
     handle_treekem_catchup_response(&s.j2, &s.authority_id, &clean_sender_machine(), true, page)
         .await;

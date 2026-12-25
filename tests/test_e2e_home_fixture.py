@@ -765,8 +765,8 @@ esac
                          self.h.parse_witness_line(rendered))
         dm = (Path(__file__).resolve().parent.parent /
               "src/dm.rs").read_text(encoding="utf-8")
-        limit = re.search(r"pub const MAX_PAYLOAD_BYTES: usize = ([0-9_]+);", dm)
-        self.assertIsNotNone(limit, "src/dm.rs MAX_PAYLOAD_BYTES anchor drifted")
+        limit = re.search(r"pub const BASELINE_MAX_PAYLOAD_BYTES: usize = ([0-9_]+);", dm)
+        self.assertIsNotNone(limit, "src/dm.rs BASELINE_MAX_PAYLOAD_BYTES anchor drifted")
         self.assertEqual(self.h.DM_MAX_PAYLOAD_BYTES, int(limit.group(1).replace("_", "")))
 
     def test_main_collects_witnesses_after_restore_and_fails_closed_without_them(self):

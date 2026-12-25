@@ -701,6 +701,28 @@ impl CapabilityStore {
         Some(entry.capabilities.application_registry.supports(bit))
     }
 
+    /// The largest DM envelope this agent's current verified advert accepts.
+    ///
+    /// `None` when there is no current verified advert (unknown, expired or
+    /// card-only), or when it was signed by a machine other than `machine`.
+    #[must_use]
+    pub fn verified_max_envelope_bytes(
+        &self,
+        agent_id: &AgentId,
+        machine: Option<MachineId>,
+    ) -> Option<usize> {
+        let inner = self.inner.lock().ok()?;
+        let entry = inner.adverts.get(agent_id.as_bytes())?;
+        if !entry.verified_advert
+            || entry.machine_id == [0; 32]
+            || Instant::now() > entry.expires_at
+            || machine.is_some_and(|machine| machine.0 != entry.machine_id)
+        {
+            return None;
+        }
+        Some(entry.capabilities.max_envelope_bytes)
+    }
+
     /// #2135: whether `agent` takes `bit` (one of [`STICKY_REGISTRY_BITS`]):
     /// its current verified advert sets it, or, with no current advert or a
     /// replayed older one, the sticky record holds it. A newer verified
@@ -1558,6 +1580,36 @@ mod tests {
         assert_eq!(got.gossip_inbox, caps.gossip_inbox);
         let binding = store.lookup_binding(&agent_id).expect("bound hit");
         assert_eq!(binding.machine_id, machine_id);
+    }
+
+    #[test]
+    fn verified_max_envelope_bytes_needs_a_current_advert_from_the_machine() {
+        let store = CapabilityStore::new();
+        let (agent, machine) = (AgentId([1; 32]), MachineId([2; 32]));
+        let caps = DmCapabilities::v1_gossip_ready(vec![7u8; 1184]);
+        assert_eq!(store.verified_max_envelope_bytes(&agent, None), None);
+
+        assert!(store.insert_from_card(agent, machine, caps.clone(), now_unix_ms()));
+        assert_eq!(
+            store.verified_max_envelope_bytes(&agent, Some(machine)),
+            None,
+            "a contact card is not a verified advert"
+        );
+
+        assert!(store.insert(agent, machine, caps, now_unix_ms() + 1));
+        let cap = Some(crate::dm::MAX_ENVELOPE_BYTES);
+        assert_eq!(store.verified_max_envelope_bytes(&agent, None), cap);
+        assert_eq!(
+            store.verified_max_envelope_bytes(&agent, Some(machine)),
+            cap
+        );
+        assert_eq!(
+            store.verified_max_envelope_bytes(&agent, Some(MachineId([3; 32]))),
+            None
+        );
+
+        assert!(store.expire_advert_for_test(&agent));
+        assert_eq!(store.verified_max_envelope_bytes(&agent, None), None);
     }
 
     /// Gossip delivers adverts out of order. A daemon publishes a `pending`

@@ -4253,7 +4253,11 @@ fn non_retryable_errors_stay_terminal() {
         DmError::RecipientCapabilityUnavailable {
             capability: "durable_ack",
         },
-        DmError::PayloadTooLarge { len: 100, max: 50 },
+        DmError::PayloadTooLarge {
+            len: 100,
+            max: 50,
+            limit: crate::dm::DmPayloadLimit::LocalGossip,
+        },
         DmError::EnvelopeConstruction("bad key".to_string()),
     ];
     for err in &terminal {

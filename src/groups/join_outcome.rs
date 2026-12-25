@@ -45,7 +45,7 @@ pub const MAX_JOIN_REQUEST_OUTCOME_BYTES: usize = 1024;
 
 /// Upper bound on one encoded outcome that carries a head, prefix
 /// included. It stays below the direct-message payload bound
-/// ([`crate::dm::MAX_PAYLOAD_BYTES`], 48 KiB) with room for the DM framing.
+/// ([`crate::dm::BASELINE_MAX_PAYLOAD_BYTES`], 48 KiB) with room for the DM framing.
 /// The signed head commit is about 11 KB; each roster row is about 250
 /// bytes without certificate bytes. An authority whose head does not fit
 /// sends the outcome without a head.

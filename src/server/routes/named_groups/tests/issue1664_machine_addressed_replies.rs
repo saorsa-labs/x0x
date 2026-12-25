@@ -505,7 +505,7 @@ fn staged_fetch(
     group_id: &str,
     fetcher_hex: &str,
 ) -> Result<control_blob::ControlBlobMessage> {
-    let bytes = vec![0xA7u8; x0x::dm::MAX_PAYLOAD_BYTES + 512];
+    let bytes = vec![0xA7u8; x0x::dm::BASELINE_MAX_PAYLOAD_BYTES + 512];
     let local_hex = hex::encode(state.agent.agent_id().as_bytes());
     let reference = control_blob::test_reference(&bytes, group_id, &local_hex, fetcher_hex);
     state

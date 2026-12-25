@@ -244,7 +244,7 @@ pub(super) async fn build_own_republish(
     };
     let frame = kr::sign(body, state.agent.identity().agent_keypair()).ok()?;
     let payload = kr::encode_frame(&frame).ok()?;
-    if payload.len() > x0x::dm::MAX_PAYLOAD_BYTES {
+    if payload.len() > x0x::dm::BASELINE_MAX_PAYLOAD_BYTES {
         return None;
     }
     let stable_group_id = info.stable_group_id().to_string();

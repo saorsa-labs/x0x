@@ -37,7 +37,7 @@ pub const DATA_WRITE_REQUEST_DM_PREFIX: &[u8] = b"x0x-data-write-v1\0";
 pub const MAX_DATA_READ_REQUEST_BYTES: usize = 8192;
 
 /// Largest reply, prefix included: inside the 48 KiB DM payload limit
-/// ([`crate::dm::MAX_PAYLOAD_BYTES`]) with room for the DM framing.
+/// ([`crate::dm::BASELINE_MAX_PAYLOAD_BYTES`]) with room for the DM framing.
 pub const MAX_DATA_READ_REPLY_BYTES: usize = 45_056;
 
 /// Longest group id, store name or key a request may carry.
@@ -68,7 +68,7 @@ const VALUE_B64_BUDGET: usize = MAX_DATA_READ_REPLY_BYTES
 /// whatever its key, request id and content type within their bounds:
 /// 30 720 bytes. A store value can be larger (up to 64 KiB inline); a
 /// larger value is answered [`DataReadStatus::TooLarge`]. The DM payload
-/// limit ([`crate::dm::MAX_PAYLOAD_BYTES`], 48 KiB) does not allow more.
+/// limit ([`crate::dm::BASELINE_MAX_PAYLOAD_BYTES`], 48 KiB) does not allow more.
 pub const MAX_DATA_READ_VALUE_BYTES: usize = VALUE_B64_BUDGET / 4 * 3;
 
 const _: () = assert!(

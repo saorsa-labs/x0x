@@ -4585,11 +4585,7 @@ pub(in crate::server) async fn rider_dm_send(
                     .into_response(),
                 x0x::dm::DmError::PayloadTooLarge { .. } => (
                     StatusCode::PAYLOAD_TOO_LARGE,
-                    Json(serde_json::json!({
-                        "ok": false,
-                        "error": "payload_too_large",
-                        "detail": e.to_string(),
-                    })),
+                    Json(super::direct::dm_error_body("payload_too_large", &e)),
                 )
                     .into_response(),
                 _ => api_error(

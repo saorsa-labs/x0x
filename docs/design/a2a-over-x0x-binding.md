@@ -87,7 +87,7 @@ A2A client                                   A2A server (x0x agent)
   idempotency guarantee by `corrId`; a new call, or a replayed request with the
   same ID, can duplicate side effects. Applications must decide whether an
   operation is safe to retry or provide their own idempotency mechanism.
-- Max payload: 16 MB per `MAX_DIRECT_PAYLOAD_SIZE`; the larger-artifact mapping
+- Max payload: 4,194,247 bytes per `MAX_DIRECT_QUIC_PAYLOAD_BYTES`; the larger-artifact mapping
   in §7 remains a future binding design.
 
 ## 5. Streaming (`message/stream`, `tasks/resubscribe`)

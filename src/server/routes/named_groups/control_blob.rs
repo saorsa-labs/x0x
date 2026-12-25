@@ -238,7 +238,7 @@ impl ControlBlobState {
             return Err("the original artifact has expired");
         }
         if bytes.len() as u64 != reference.byte_len
-            || reference.byte_len <= x0x::dm::MAX_PAYLOAD_BYTES as u64
+            || reference.byte_len <= x0x::dm::BASELINE_MAX_PAYLOAD_BYTES as u64
             || reference.byte_len > MAX_BLOB_BYTES
             || hex::encode(blake3::hash(&bytes).as_bytes()) != reference.digest
         {
@@ -638,7 +638,7 @@ fn control_config(message: &ControlBlobMessage) -> x0x::dm::DmSendConfig {
 /// direct-message limit.
 pub(super) fn encode_message(message: &ControlBlobMessage) -> std::result::Result<Vec<u8>, String> {
     let bytes = serde_json::to_vec(message).map_err(|e| e.to_string())?;
-    if bytes.len() > x0x::dm::MAX_PAYLOAD_BYTES {
+    if bytes.len() > x0x::dm::BASELINE_MAX_PAYLOAD_BYTES {
         return Err("control blob frame exceeds direct-message limit".to_string());
     }
     // A chunk is recorded only after its admitted send. Encoding alone
@@ -913,7 +913,7 @@ pub(super) async fn send_reference_message(
 }
 
 fn basic_reference_valid(reference: &ControlBlobRef) -> bool {
-    reference.byte_len > x0x::dm::MAX_PAYLOAD_BYTES as u64
+    reference.byte_len > x0x::dm::BASELINE_MAX_PAYLOAD_BYTES as u64
         && reference.byte_len <= MAX_BLOB_BYTES
         && hex::decode(&reference.digest).is_ok_and(|digest| digest.len() == 32)
         && parse_agent_id_hex(&reference.source).is_ok()
@@ -1695,7 +1695,7 @@ pub(super) fn socket_free_roundtrip(
             data_b64: BASE64.encode(chunk),
         };
         let wire = serde_json::to_vec(&frame).expect("frame serializes");
-        assert!(wire.len() <= x0x::dm::MAX_PAYLOAD_BYTES);
+        assert!(wire.len() <= x0x::dm::BASELINE_MAX_PAYLOAD_BYTES);
         let (tx, mut rx) = oneshot::channel();
         let parsed: ControlBlobMessage = serde_json::from_slice(&wire).expect("frame parses");
         assert!(store.set_waiter(&reference, lease.generation, sequence, tx));
@@ -1749,8 +1749,8 @@ mod tests {
     #[test]
     fn a_removal_blob_keeps_its_serve_guard() {
         let store = ControlBlobState::default();
-        let guarded_bytes = vec![5u8; x0x::dm::MAX_PAYLOAD_BYTES + 64];
-        let plain_bytes = vec![6u8; x0x::dm::MAX_PAYLOAD_BYTES + 64];
+        let guarded_bytes = vec![5u8; x0x::dm::BASELINE_MAX_PAYLOAD_BYTES + 64];
+        let plain_bytes = vec![6u8; x0x::dm::BASELINE_MAX_PAYLOAD_BYTES + 64];
         let guarded = reference(&guarded_bytes);
         let plain = reference(&plain_bytes);
         let guard = ServeGuard {
@@ -1782,7 +1782,7 @@ mod tests {
     #[test]
     fn try_staged_origin_matches_the_locked_lookup() {
         let store = ControlBlobState::default();
-        let bytes = |fill: u8| vec![fill; x0x::dm::MAX_PAYLOAD_BYTES + 64];
+        let bytes = |fill: u8| vec![fill; x0x::dm::BASELINE_MAX_PAYLOAD_BYTES + 64];
         let join_ref = |data: &[u8]| ControlBlobRef {
             kind: ControlBlobKind::JoinResult,
             join_attempt_id: Some("attempt".to_string()),
@@ -1860,7 +1860,7 @@ mod tests {
     /// line must never carry routing identities or payload bytes.
     #[test]
     fn witness_line_is_metadata_only_and_matches_fixture_contract() {
-        let bytes = vec![7u8; x0x::dm::MAX_PAYLOAD_BYTES + 1];
+        let bytes = vec![7u8; x0x::dm::BASELINE_MAX_PAYLOAD_BYTES + 1];
         let reference = reference(&bytes);
         let line = witness_line("member_added", &reference);
         assert_eq!(
@@ -1888,7 +1888,7 @@ mod tests {
         let mut staged = Vec::new();
         for i in 0..PER_PEER_ENTRY_CAP {
             // Distinct payloads => distinct digests => distinct references.
-            let bytes = vec![i as u8; x0x::dm::MAX_PAYLOAD_BYTES + 64 + i];
+            let bytes = vec![i as u8; x0x::dm::BASELINE_MAX_PAYLOAD_BYTES + 64 + i];
             let reference = reference(&bytes);
             store
                 .stage(reference.clone(), bytes)
@@ -1896,7 +1896,7 @@ mod tests {
             staged.push(reference);
         }
         // The cap is real: one more blob for the same recipient is refused.
-        let extra = vec![0xEE; x0x::dm::MAX_PAYLOAD_BYTES + 128];
+        let extra = vec![0xEE; x0x::dm::BASELINE_MAX_PAYLOAD_BYTES + 128];
         let extra_reference = reference(&extra);
         assert_eq!(
             store.stage(extra_reference.clone(), extra.clone()),
@@ -1936,7 +1936,7 @@ mod tests {
             for event_index in 0..2u32 {
                 let bytes = vec![
                     u8::try_from(join * 2 + event_index).unwrap_or(0x7A);
-                    x0x::dm::MAX_PAYLOAD_BYTES + 64
+                    x0x::dm::BASELINE_MAX_PAYLOAD_BYTES + 64
                 ];
                 let reference = ControlBlobRef {
                     kind: ControlBlobKind::NamedGroupEvent,
@@ -1972,7 +1972,7 @@ mod tests {
     }
     #[test]
     fn control_ref_rejects_wrong_identity_kind_digest_length_and_expiry() {
-        let bytes = vec![0x5a; x0x::dm::MAX_PAYLOAD_BYTES + 1];
+        let bytes = vec![0x5a; x0x::dm::BASELINE_MAX_PAYLOAD_BYTES + 1];
         let reference = reference(&bytes);
         assert!(incoming_reference_header_valid(
             &reference,
@@ -2058,13 +2058,13 @@ mod tests {
         let store = ControlBlobState::default();
         let mut leases = Vec::new();
         for i in 0..PER_PEER_ENTRY_CAP {
-            let bytes = vec![i as u8; x0x::dm::MAX_PAYLOAD_BYTES + 1];
+            let bytes = vec![i as u8; x0x::dm::BASELINE_MAX_PAYLOAD_BYTES + 1];
             let reference = reference(&bytes);
             assert!(store.stage(reference.clone(), bytes).is_ok());
             leases.push(store.reserve_incoming(&reference).expect("reserve"));
             assert!(store.reserve_incoming(&reference).is_none());
         }
-        let overflow = vec![0xff; x0x::dm::MAX_PAYLOAD_BYTES + 1];
+        let overflow = vec![0xff; x0x::dm::BASELINE_MAX_PAYLOAD_BYTES + 1];
         let overflow_ref = reference(&overflow);
         assert_eq!(
             store.stage(overflow_ref.clone(), overflow).unwrap_err(),
@@ -2072,7 +2072,7 @@ mod tests {
         );
         assert!(store.reserve_incoming(&overflow_ref).is_none());
         store.cancel_attempt(&overflow_ref.group_id, &overflow_ref.recipient, "unrelated");
-        let spare = reference(&vec![0; x0x::dm::MAX_PAYLOAD_BYTES + 1]);
+        let spare = reference(&vec![0; x0x::dm::BASELINE_MAX_PAYLOAD_BYTES + 1]);
         assert!(
             store.reserve_incoming(&spare).is_none(),
             "active routing slots stay taken while leases live"
@@ -2082,7 +2082,7 @@ mod tests {
 
     #[test]
     fn control_chunk_order_cancellation_and_group_cleanup_release_reservations() {
-        let bytes = vec![0x41; x0x::dm::MAX_PAYLOAD_BYTES + 1];
+        let bytes = vec![0x41; x0x::dm::BASELINE_MAX_PAYLOAD_BYTES + 1];
         let mut reference = reference(&bytes);
         reference.kind = ControlBlobKind::JoinResult;
         reference.join_attempt_id = Some("current-attempt".to_string());
@@ -2159,7 +2159,7 @@ mod tests {
     #[test]
     fn incoming_bytes_stay_held_until_lease_drop_and_generations_guard_rerouting() {
         let store = ControlBlobState::default();
-        let bytes = vec![0x33; x0x::dm::MAX_PAYLOAD_BYTES + 1];
+        let bytes = vec![0x33; x0x::dm::BASELINE_MAX_PAYLOAD_BYTES + 1];
         let mut big = reference(&bytes);
         big.kind = ControlBlobKind::JoinResult;
         big.join_attempt_id = Some("attempt-a".to_string());
@@ -2258,7 +2258,7 @@ mod tests {
         let mut reference = build_reference(ControlBlobKind::NamedGroupEvent, &group_key, &staged);
         reference.byte_len = reference
             .byte_len
-            .max(x0x::dm::MAX_PAYLOAD_BYTES as u64 + 1);
+            .max(x0x::dm::BASELINE_MAX_PAYLOAD_BYTES as u64 + 1);
         let staged = vec![0x5a; reference.byte_len as usize];
         reference.digest = hex::encode(blake3::hash(&staged).as_bytes());
         store
@@ -2414,7 +2414,7 @@ mod tests {
                 .agent_id()
                 .as_bytes(),
         );
-        let bytes = vec![0x71; x0x::dm::MAX_PAYLOAD_BYTES + 1];
+        let bytes = vec![0x71; x0x::dm::BASELINE_MAX_PAYLOAD_BYTES + 1];
         let mut reference = reference(&bytes);
         reference.kind = ControlBlobKind::JoinResult;
         reference.group_id = group_id.clone();
@@ -2491,7 +2491,7 @@ mod tests {
                 x0x::groups::GroupPolicyPreset::PublicOpen.to_policy(),
             ),
         );
-        let bytes = vec![0x5a; x0x::dm::MAX_PAYLOAD_BYTES + 1];
+        let bytes = vec![0x5a; x0x::dm::BASELINE_MAX_PAYLOAD_BYTES + 1];
         let reference = ControlBlobRef {
             kind: ControlBlobKind::NamedGroupEvent,
             group_id: group_key,

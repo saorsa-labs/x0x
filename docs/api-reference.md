@@ -2667,8 +2667,33 @@ Notable codes:
 | 409 | `recipient_capability_pending` | The payload carries a durable obligation (a share grant, a predecessor relay or a requester offer) or an owner-to-rider DM (`target_sub_agent_id` / `owner_rider_dm_v1`) and the recipient has no current verified capability advert (#1158). Nothing was sent. The daemon asked the recipient for a targeted advert refresh. Retry (queued sends retry automatically until `deliver_until_ms` or the advert arrives); the send goes when the advert arrives. Ordinary DMs never get this code. Rust callers get `DmError::RecipientCapabilityPending { capability }`. |
 | 409 | `recipient_capability_unavailable` | As `recipient_capability_pending`, but no verified advert arrived within one advert period (600 s). Nothing was sent. A later advert from the recipient lets a retry go. Rust callers get `DmError::RecipientCapabilityUnavailable { capability }`. |
 | 409 | `idempotency_conflict` | The recipient already holds this `logical_id` bound to different bytes. **Retrying cannot succeed.** Either resend the original bytes under this id, or pick a new `logical_id`. |
-| 413 | `payload_too_large` | Payload exceeds the DM envelope cap. |
+| 413 | `payload_too_large` | The payload exceeds the cap for this recipient. Nothing was sent or queued. The body adds `max_payload_bytes` (the effective cap) and `limit_source`; see [Payload size limits](#direct-message-payload-size-limits). Send larger content with [`POST /files/send`](#file-transfers) or `x0x send-file`. |
 | 504 | `timeout` | The send timed out before receiving the required ACK or before completing within the overall send budget. The DM may or may not have arrived. `DmError::Timeout` carries a typed `reason` (`TimeoutReason`) and this send's own `stages` (`Option<DurableSendStages>`), and the 504 JSON body keeps `error: "timeout"` while adding `reason` with one of four values: `deadline` when the outer overall send budget fired first (covering the raw-QUIC path, known-recipient redial, relay fallback, or stacked waits), or, for an inner attempt timeout, chosen in this precedence order: `advert_expired` (the recipient's capability advert was expired and not replaced by a fresh advert during refresh, or only retained peer evidence was available), then `ack_timeout` (the envelope was published and the ACK wait ran, `ack_wait_ms > 0`, with or without a live direct path; or nothing was published but a live direct path existed), then `no_live_path` (nothing was published to the gossip inbox and no live direct QUIC connection existed to the recipient agent or resolved machine). Before #2378 a gossip-only send that published and waited the full window reported `no_live_path`. When `DmError::Timeout` carries stage timings (every inner timeout and every strict outer-deadline timeout), the body also includes `strict_gate_ms`, `publish_ms`, `ack_wait_ms`, `elapsed_ms`, and `budget_stage` from this send itself rather than a shared slot. Durable 200 and 504 also include recipient ACK-publish diagnostics `last_ack_publish_ms` and `ack_publish_route_failed` (same fields on `GET /diagnostics/dm`). These are diagnostics, not a latency SLA. A durable 504 also has `outcome: "ack_unknown"` and `logical_id` (the caller's token, or the daemon's `auto:` id); query [`GET /direct/receipts/:logical_id`](#durable-send-receipts-1109) to learn whether the ACK arrived late (#1109). It also has `agent_id` (the recipient, 64 hex) and, when the gossip-inbox ACK wait ran (`ack_wait_ms > 0`) and `reason` is not `deadline`, `ack_window_ms` (the configured ACK window: every attempt's timeout plus the backoff between attempts, `24000` by default), `attempts` (`2` by default) and `path: "gossip_inbox"` (#2378). |
+
+<a id="direct-message-payload-size-limits"></a>**Payload size limits.** All sizes are decoded payload bytes.
+
+| Path | Cap |
+|---|---|
+| Gossip DM (every durable `POST /direct/send`) | 262,144 (256 KiB) when the recipient advertises `max_envelope_bytes` 278,528; otherwise the advertised value less 16,384, and never below 49,152 |
+| Gossip DM to a recipient with no current verified advert, or to v0.68.0 or older | 49,152 (48 KiB) |
+| Direct QUIC DM (`require_durable_app_ack: false` and a live connection, or the Rust API) | 4,194,247 (the 4 MiB ant-quic stream limit less 57 bytes of framing) |
+| Typed protocol frames over gossip, except the predecessor relay | 49,152 (48 KiB) |
+| First DM from a sender that is not accepted, held in the requests queue | 49,152 over gossip, 65,536 over direct QUIC |
+
+A payload over the cap gets 413 at once. The daemon does not turn it into a
+file transfer. `limit_source` says which cap applied:
+
+- `local_gossip_cap` or `local_direct_cap`: this daemon's own cap.
+- `peer_max_envelope_bytes`: the recipient's advert. The body also has
+  `peer_max_envelope_bytes`.
+- `peer_advert_missing`: no current verified advert. Retry after the
+  recipient's next advert, or send a file.
+- `typed_carrier_cap`: the fixed cap of a typed protocol frame.
+
+The REST request body limit stays at 1 MiB. A 256 KiB payload is about 350 KB
+in base64, so it fits. One REST request can carry about 768 KiB of payload, so
+the REST body limit applies before the 4 MiB direct QUIC cap. A body over 1 MiB
+gets a plain 413 from the HTTP layer, without these fields.
 
 The two 409s prescribe opposite repairs and must not be conflated in client
 code: `recipient_ack_semantics_unavailable` means *retry later or tell the user

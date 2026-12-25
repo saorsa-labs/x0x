@@ -44,7 +44,7 @@ const ACTIVE_BUDGET: Duration = secs(180);
 
 /// Renames between C's invite and its join. Each carried metadata event
 /// holds an ML-DSA-65 signature, so this many put C's join result over
-/// `x0x::dm::MAX_PAYLOAD_BYTES`.
+/// `x0x::dm::BASELINE_MAX_PAYLOAD_BYTES`.
 const RENAMES: usize = 24;
 
 fn is_point_to_point(write: &Write) -> bool {

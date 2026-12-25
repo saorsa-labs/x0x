@@ -11,6 +11,11 @@ proptest! {
     }
 
     #[test]
+    fn deliverable_payload_is_below_the_quic_stream_limit(_seed in 0u64..10) {
+        prop_assert_eq!(x0x::direct::MAX_DIRECT_QUIC_PAYLOAD_BYTES, 4 * 1024 * 1024 - 57);
+    }
+
+    #[test]
     fn stream_type_is_0x10(_seed in 0u64..10) {
         prop_assert_eq!(DIRECT_MESSAGE_STREAM_TYPE, 0x10);
     }

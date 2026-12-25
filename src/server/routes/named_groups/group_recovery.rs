@@ -3134,7 +3134,7 @@ async fn send_response(
             return 0;
         }
     };
-    if payload.len() > x0x::dm::MAX_PAYLOAD_BYTES {
+    if payload.len() > x0x::dm::BASELINE_MAX_PAYLOAD_BYTES {
         tracing::warn!(
             len = payload.len(),
             "ADR 0109 S3: response exceeds the direct-message budget; not sent"

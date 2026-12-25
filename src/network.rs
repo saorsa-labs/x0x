@@ -8506,6 +8506,12 @@ impl NetworkNode {
     where
         F: FnOnce() -> bool + Send,
     {
+        if payload.len() > crate::direct::MAX_DIRECT_QUIC_PAYLOAD_BYTES {
+            return Err(NetworkError::PayloadTooLarge {
+                size: payload.len(),
+                max: crate::direct::MAX_DIRECT_QUIC_PAYLOAD_BYTES,
+            });
+        }
         let mut buf = Vec::with_capacity(1 + 32 + payload.len());
         buf.push(DIRECT_MESSAGE_STREAM_TYPE);
         buf.extend_from_slice(sender_agent_id);
@@ -8602,6 +8608,12 @@ impl NetworkNode {
         count_as: BandwidthKind,
         upload_class: UploadClass,
     ) -> NetworkResult<()> {
+        if payload.len() > crate::direct::MAX_DIRECT_QUIC_PAYLOAD_BYTES {
+            return Err(NetworkError::PayloadTooLarge {
+                size: payload.len(),
+                max: crate::direct::MAX_DIRECT_QUIC_PAYLOAD_BYTES,
+            });
+        }
         let framed_len = u64::try_from(1 + 32 + payload.len()).unwrap_or(u64::MAX);
         let reservation = self.upload_cap.acquire(upload_class, framed_len).await;
         self.get_or_connect_pooled_peer(peer_id).await?;
@@ -8941,9 +8953,8 @@ impl NetworkNode {
                             // Direct message: forward to direct channel (includes full payload with sender AgentId)
                             let payload = Bytes::copy_from_slice(&data[1..]);
 
-                            // Enforce max payload size (16 MB) to prevent memory exhaustion
-                            // payload = 32-byte AgentId prefix + actual data, so effective
-                            // data limit is exactly MAX_DIRECT_PAYLOAD_SIZE (16 MB)
+                            // Sanity bound only: ant-quic's 4 MiB stream read limit
+                            // applies first. The +32 is the AgentId prefix.
                             if payload.len() > crate::direct::MAX_DIRECT_PAYLOAD_SIZE + 32 {
                                 warn!(
                                     "[1/6 network] dropping oversized direct message: {} bytes from peer {:?} (max: {})",

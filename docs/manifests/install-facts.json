@@ -44,7 +44,7 @@
     "gpg_fingerprint": "CEB3506E7DCB8A2DD2D679E8EDDA4827D89C0F29",
     "summary": "Verifies SHA-256, sidecar checksum, signed ML-DSA-65 release manifest (version and channel verified against resolved tag), and pinned GPG signature (CEB3506E7DCB8A2DD2D679E8EDDA4827D89C0F29) when gpg is present."
   },
-  "direct_send_max_payload_bytes": 49152,
+  "direct_send_max_payload_bytes": 262144,
   "install_py_path": "scripts/install.py",
   "platforms": [
     "macos-arm64",

@@ -440,14 +440,14 @@ The legacy/raw delivery path carries one DM per stream
 ```abnf
 dm-frame      =  %x10 sender-agent-id payload
 sender-agent-id = 32OCTET          ; sender AgentId
-payload       =  *OCTET            ; up to 16777216 octets (16 MiB)
+payload       =  *OCTET            ; up to 4194247 octets
 ```
 
-Payloads above 16 MiB are rejected before encoding
-(src/direct.rs:82-83, `MAX_DIRECT_PAYLOAD_SIZE`). The sender AgentId is
+Payloads above 4,194,247 octets are rejected before encoding
+(src/direct.rs, `MAX_DIRECT_QUIC_PAYLOAD_BYTES`). The sender AgentId is
 self-asserted at this layer; receivers cross-check it against the
 identity cache before surfacing the message as verified
-(src/direct.rs:197-210). Maximum frame = 33 + 16,777,216 octets.
+(src/direct.rs:197-210). Maximum frame = 33 + 4,194,247 octets.
 
 ### 5.5. Direct Message Envelope (Gossip Inbox Path)
 
@@ -479,7 +479,7 @@ DmEnvelope ::= {
 }
 ```
 
-Receivers drop envelopes over 65,536 postcard bytes without processing
+Receivers drop envelopes over 278,528 postcard bytes without processing
 (src/dm.rs:26, 831-841), envelopes whose `protocol_version` exceeds the
 receiver's maximum, and envelopes failing the freshness window:
 `created_at` no more than 30,000 ms in the future, `expires_at` in the
@@ -500,7 +500,7 @@ DmPayload ::= {
 }
 DmPlaintext ::= {
   request_id:   [u8; 16],     ; repeats envelope request_id (binds metadata)
-  payload:      Vec<u8>,      ; up to 49152 octets (MAX_PAYLOAD_BYTES, src/dm.rs:29)
+  payload:      Vec<u8>,      ; up to 262144 octets (MAX_PAYLOAD_BYTES, src/dm.rs)
   content_type: Option<String>; free-form, e.g. "application/json"
 }
 ```
@@ -698,7 +698,7 @@ reason            =  postcard-var-len(*OCTET) ; UTF-8 string
 
 dm-plaintext      =  request-id user-payload content-type
                      ; inside body-ct after AEAD open
-user-payload      =  postcard-var-len(*OCTET)   ; ≤ 49152 octets
+user-payload      =  postcard-var-len(*OCTET)   ; ≤ 262144 octets
 content-type      =  %x00 / (%x01 postcard-var-len(*OCTET))
 ```
 
@@ -1088,9 +1088,9 @@ noted; ant-quic 0.27.33 from crates.io).
 | External payload cap 64 KiB | §4.6 | `src/api/agent_signing.rs:90` |
 | PQC-only handshake (ML-KEM-768 0x0201, ML-DSA-65 0x0905) | §5.2 | ant-quic `src/crypto/pqc/mod.rs` module docs |
 | DM stream type 0x10 | §5.4 | `src/direct.rs:79-80` |
-| DM frame format + 16 MiB cap | §5.4 | `src/direct.rs:82-83, 1324-1367` |
+| DM frame format + 4,194,247-byte cap | §5.4 | `src/direct.rs:82-83, 1324-1367` |
 | DM protocol version 1 | §5.5 | `src/dm.rs:22` |
-| Envelope cap 65,536 B / payload cap 49,152 B | §5.5 | `src/dm.rs:26, 29` |
+| Envelope cap 278,528 B / payload cap 262,144 B (49,152 B unless the recipient advertises more) | §5.5 | `src/dm.rs` |
 | DM lifetime 600 s / skew 30 s | §5.5 | `src/dm.rs:34, 37, 641-653` |
 | DM DSTs `x0x-dm-v1`, `x0x-dm-payload-v1` | §8.3 | `src/dm.rs:40, 43` |
 | DM signed bytes | §8.3 | `src/dm.rs:686-710` |

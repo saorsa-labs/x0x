@@ -1738,6 +1738,9 @@ pub(in crate::server) const DELEGATION_EXPIRED: &str = "delegation_expired";
 pub(in crate::server) const DELEGATION_INVALID: &str = "delegation_invalid";
 
 /// Errors after which the worker keeps the obligation and tries again.
+///
+/// A missing advert is one of them: the route accepted the payload under the
+/// cap of an advert that has since expired, and the next advert restores it.
 pub(in crate::server) fn is_retryable(error: &DmError) -> bool {
     matches!(
         error,
@@ -1753,6 +1756,10 @@ pub(in crate::server) fn is_retryable(error: &DmError) -> bool {
             | DmError::RecipientCapabilityPending { .. }
             | DmError::NoConnectivity(_)
             | DmError::PublishFailed(_)
+            | DmError::PayloadTooLarge {
+                limit: crate::dm::DmPayloadLimit::PeerAdvertMissing,
+                ..
+            }
     )
 }
 

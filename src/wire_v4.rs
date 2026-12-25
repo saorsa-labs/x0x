@@ -1162,10 +1162,11 @@ impl crate::Agent {
         let wire = envelope
             .encode()
             .map_err(|e| crate::dm::DmError::EnvelopeConstruction(e.to_string()))?;
-        if wire.len() > crate::dm::MAX_PAYLOAD_BYTES {
+        if wire.len() > crate::dm::BASELINE_MAX_PAYLOAD_BYTES {
             return Err(crate::dm::DmError::PayloadTooLarge {
                 len: wire.len(),
-                max: crate::dm::MAX_PAYLOAD_BYTES,
+                max: crate::dm::BASELINE_MAX_PAYLOAD_BYTES,
+                limit: crate::dm::DmPayloadLimit::TypedCarrier,
             });
         }
         let config = crate::dm::DmSendConfig {
@@ -1196,10 +1197,11 @@ impl crate::Agent {
         let wire = batch
             .encode()
             .map_err(|e| crate::dm::DmError::EnvelopeConstruction(e.to_string()))?;
-        if wire.len() > crate::dm::MAX_PAYLOAD_BYTES {
+        if wire.len() > crate::dm::BASELINE_MAX_PAYLOAD_BYTES {
             return Err(crate::dm::DmError::PayloadTooLarge {
                 len: wire.len(),
-                max: crate::dm::MAX_PAYLOAD_BYTES,
+                max: crate::dm::BASELINE_MAX_PAYLOAD_BYTES,
+                limit: crate::dm::DmPayloadLimit::TypedCarrier,
             });
         }
         let config = crate::dm::DmSendConfig {

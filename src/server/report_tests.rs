@@ -634,7 +634,7 @@ fn sent_report_withholds_log_and_listing_and_is_redacted() {
 /// payload limit; an oversized copy is refused, never cut silently.
 #[test]
 fn sent_report_over_its_bound_is_refused() {
-    const _: () = assert!(MAX_SENT_REPORT_BYTES <= crate::dm::MAX_PAYLOAD_BYTES);
+    const _: () = assert!(MAX_SENT_REPORT_BYTES <= crate::dm::BASELINE_MAX_PAYLOAD_BYTES);
     let p = Planted::new();
     let f = plant(&p);
     let mut inputs = inputs_for(&p, &f);

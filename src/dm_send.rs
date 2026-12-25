@@ -1,9 +1,10 @@
 //! Sender-side gossip DM path (phase 4 of `docs/design/dm-over-gossip.md`).
 
 use crate::dm::{
-    dm_inbox_topic, millis_since, now_unix_ms, DmAckIngress, DmAckOutcome, DmError, DmPath,
-    DmReceipt, DmSendConfig, DurableSendStages, EnvelopeBuilder, InFlightAcks, TimeoutReason,
-    DM_PROTOCOL_DURABLE_ACK, DM_PROTOCOL_V1, DM_PROTOCOL_V3_KDF, MAX_PAYLOAD_BYTES,
+    check_gossip_payload, dm_inbox_topic, millis_since, now_unix_ms, DmAckIngress, DmAckOutcome,
+    DmError, DmPath, DmPayloadLimit, DmReceipt, DmSendConfig, DurableSendStages, EnvelopeBuilder,
+    InFlightAcks, TimeoutReason, BASELINE_MAX_PAYLOAD_BYTES, DM_PROTOCOL_DURABLE_ACK,
+    DM_PROTOCOL_V1, DM_PROTOCOL_V3_KDF,
 };
 use crate::dm_inbox::{DmInboxService, DM_BUS_TOPIC};
 use crate::error::IdentityError;
@@ -192,6 +193,9 @@ pub fn negotiated_send_protocol_version(
 /// capability advert, when one is cached. Strict (ADR 0030) sends always have
 /// it — the gate in `send_direct_with_config_inner` refuses without one — and
 /// it pins the ACK waiter so only that daemon can answer.
+///
+/// This entry point does not know the recipient's `max_envelope_bytes`, so it
+/// refuses a payload over [`BASELINE_MAX_PAYLOAD_BYTES`].
 pub async fn send_via_gossip(
     ctx: DmSendContext<'_>,
     recipient_agent_id: AgentId,
@@ -206,6 +210,7 @@ pub async fn send_via_gossip(
         recipient_agent_id,
         recipient_machine_id,
         recipient_kem_public_key,
+        None,
         None,
         payload,
         config,
@@ -237,6 +242,7 @@ pub(crate) async fn send_via_gossip_with_provenance(
     recipient_machine_id: Option<MachineId>,
     recipient_kem_public_key: &[u8],
     peer_max_protocol_version: Option<u16>,
+    peer_max_envelope_bytes: Option<usize>,
     payload: Vec<u8>,
     config: &DmSendConfig,
     lifecycle_hint: Option<DmLifecycleHint>,
@@ -251,15 +257,10 @@ pub(crate) async fn send_via_gossip_with_provenance(
         inflight,
         stages,
     } = ctx;
-    if payload.len() > MAX_PAYLOAD_BYTES {
-        // 413-class rejection, not `EnvelopeConstruction`: the API layer must
-        // be able to distinguish an oversized payload from a crypto/build
-        // failure (issue #188).
-        return Err(DmError::PayloadTooLarge {
-            len: payload.len(),
-            max: MAX_PAYLOAD_BYTES,
-        });
-    }
+    // 413-class rejection, not `EnvelopeConstruction`: the API layer must
+    // be able to distinguish an oversized payload from a crypto/build
+    // failure (issue #188).
+    check_gossip_payload(&payload, peer_max_envelope_bytes)?;
     if recipient_kem_public_key.is_empty() {
         return Err(DmError::RecipientKeyUnavailable(
             "recipient has no published KEM public key".to_string(),
@@ -821,10 +822,11 @@ pub(crate) async fn publish_inbox_envelope_once(
     payload: &[u8],
     seam: impl FnOnce() -> bool,
 ) -> Result<bool, DmError> {
-    if payload.len() > MAX_PAYLOAD_BYTES {
+    if payload.len() > BASELINE_MAX_PAYLOAD_BYTES {
         return Err(DmError::PayloadTooLarge {
             len: payload.len(),
-            max: MAX_PAYLOAD_BYTES,
+            max: BASELINE_MAX_PAYLOAD_BYTES,
+            limit: DmPayloadLimit::TypedCarrier,
         });
     }
     if recipient_kem_public_key.is_empty() {
@@ -1410,31 +1412,6 @@ mod tests {
 
         let (default, default_result) = bus_fallback_publishes(false).await;
         assert_eq!(default, 1, "default node bus fallback: {default_result:?}");
-    }
-
-    // ── send_via_gossip early validation ──────────────────────────────
-
-    #[tokio::test]
-    async fn send_via_gossip_rejects_oversized_payload() {
-        use crate::dm::MAX_PAYLOAD_BYTES;
-        // Create a minimal PubSubManager by using a placeholder
-        // The early payload-size check fires before any gossip calls
-        let oversized = vec![0u8; MAX_PAYLOAD_BYTES + 1];
-        // We can't construct PubSubManager without a network node,
-        // but the early validation at line 49 checks payload size first.
-        // This test verifies the concept by checking the constant directly.
-        assert!(oversized.len() > MAX_PAYLOAD_BYTES);
-    }
-
-    #[test]
-    #[allow(clippy::assertions_on_constants)]
-    fn send_via_gossip_payload_size_check_constant() {
-        use crate::dm::MAX_PAYLOAD_BYTES;
-        // Documentation assertions — verify the constant is in the expected
-        // range. Both bounds are compile-time constants, so the asserts are
-        // tautological in nextest's eyes but document the invariant.
-        assert!(MAX_PAYLOAD_BYTES > 0);
-        assert!(MAX_PAYLOAD_BYTES <= 1024 * 1024); // Max 1MB
     }
 
     #[test]

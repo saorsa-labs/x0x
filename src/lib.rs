@@ -14457,11 +14457,12 @@ impl Agent {
                     .to_string(),
             ));
         }
-        if payload.len() > direct::MAX_DIRECT_PAYLOAD_SIZE {
+        if payload.len() > direct::MAX_DIRECT_QUIC_PAYLOAD_BYTES {
             self.direct_messaging.record_outgoing_failed(*requester);
             return Err(dm::DmError::PayloadTooLarge {
                 len: payload.len(),
-                max: direct::MAX_DIRECT_PAYLOAD_SIZE,
+                max: direct::MAX_DIRECT_QUIC_PAYLOAD_BYTES,
+                limit: dm::DmPayloadLimit::LocalDirect,
             });
         }
         if *requester == self.identity.agent_id() {
@@ -15395,17 +15396,17 @@ impl Agent {
             return Err(dm::DmError::RecipientMachineRevoked { machine });
         }
         let is_user_dm = direct::is_user_dm_payload(&payload);
+        if payload.len() > direct::MAX_DIRECT_QUIC_PAYLOAD_BYTES {
+            self.direct_messaging.record_outgoing_failed(*to);
+            return Err(dm::DmError::PayloadTooLarge {
+                len: payload.len(),
+                max: direct::MAX_DIRECT_QUIC_PAYLOAD_BYTES,
+                limit: dm::DmPayloadLimit::LocalDirect,
+            });
+        }
         if *to == self.identity.agent_id() {
             self.direct_messaging
                 .record_outgoing_started(*to, None, is_user_dm);
-            if payload.len() > direct::MAX_DIRECT_PAYLOAD_SIZE {
-                self.direct_messaging.record_outgoing_failed(*to);
-                return Err(dm::DmError::PayloadTooLarge {
-                    len: payload.len(),
-                    max: direct::MAX_DIRECT_PAYLOAD_SIZE,
-                });
-            }
-
             let delivered = self
                 .direct_messaging
                 .handle_loopback(
@@ -15575,6 +15576,16 @@ impl Agent {
             }
         }
 
+        // A strict send has only the gossip path, so refuse an oversized
+        // payload before any path work. This precedes the durable-ACK gate:
+        // its 409 is retryable and would queue bytes the peer cannot take.
+        if config.require_durable_app_ack {
+            if let Err(error) = self.check_gossip_dm_payload(to, &payload, cap_machine) {
+                self.direct_messaging.record_outgoing_failed(*to);
+                return Err(error);
+            }
+        }
+
         if config.require_durable_app_ack
             && !capability_binding_supports_durable_ack(
                 cap.as_ref()
@@ -15701,6 +15712,10 @@ impl Agent {
             if self.peer_relay.policy().enabled && !config.require_durable_app_ack {
                 cap.as_ref()
                     .filter(|c| !c.kem_public_key.is_empty())
+                    .filter(|_| {
+                        self.check_gossip_dm_payload(to, &payload, cap_machine)
+                            .is_ok()
+                    })
                     .map(|c| (payload.clone(), c.kem_public_key.clone()))
             } else {
                 None
@@ -15779,8 +15794,14 @@ impl Agent {
         let mut result = if let Some(receipt) = preferred_raw_receipt {
             Ok((receipt, None))
         } else if preferred_raw_err.as_ref().is_some_and(|err| {
+            // A payload gossip cannot carry has no fallback. Its raw error is
+            // the outcome: the peer may already hold the bytes, so a 413
+            // ("nothing was sent") would be wrong.
             config.stop_fallback_on_raw_error
                 || Self::raw_quic_error_should_stop_fallback(err, gossip_ok)
+                || self
+                    .check_gossip_dm_payload(to, &payload, cap_machine)
+                    .is_err()
         }) {
             match preferred_raw_err.take() {
                 Some(e) => Err(Self::map_raw_quic_dm_error(e)),
@@ -15804,6 +15825,9 @@ impl Agent {
                     // the full backoff window.
                     let lifecycle_hint = self.dm_lifecycle_hint(to).await;
                     self.pin_show_machine(to, bound_machine, &mut cap_machine)?;
+                    let peer_max_envelope_bytes = self
+                        .capability_store
+                        .verified_max_envelope_bytes(to, cap_machine);
                     dm_send::send_via_gossip_with_provenance(
                         dm_send::DmSendContext {
                             pubsub: std::sync::Arc::clone(runtime.pubsub()),
@@ -15818,6 +15842,7 @@ impl Agent {
                         cap_machine,
                         &kem_pub,
                         peer_max_protocol_version,
+                        peer_max_envelope_bytes,
                         payload,
                         &config,
                         lifecycle_hint,
@@ -15973,6 +15998,23 @@ impl Agent {
                 Err(direct_err)
             }
         }
+    }
+
+    /// Check a gossip DM payload against the cap that applies to `to` now.
+    /// With `machine`, only an advert that machine signed can raise the cap.
+    pub(crate) fn check_gossip_dm_payload(
+        &self,
+        to: &identity::AgentId,
+        payload: &[u8],
+        machine: Option<identity::MachineId>,
+    ) -> Result<(), dm::DmError> {
+        let peer_max_envelope_bytes = if *to == self.identity.agent_id() {
+            Some(dm::MAX_ENVELOPE_BYTES)
+        } else {
+            self.capability_store
+                .verified_max_envelope_bytes(to, machine)
+        };
+        dm::check_gossip_payload(payload, peer_max_envelope_bytes)
     }
 
     /// X0X-0070b: wrap `payload` in a fresh sealed [`dm::DmEnvelope`] +
@@ -18452,9 +18494,11 @@ impl Agent {
             error::NetworkError::RemoteReceiveBackpressured(reason) => {
                 dm::DmError::ReceiverBackpressured { reason }
             }
-            error::NetworkError::PayloadTooLarge { size, max } => {
-                dm::DmError::PayloadTooLarge { len: size, max }
-            }
+            error::NetworkError::PayloadTooLarge { size, max } => dm::DmError::PayloadTooLarge {
+                len: size,
+                max,
+                limit: dm::DmPayloadLimit::LocalDirect,
+            },
             error::NetworkError::NodeCreation(reason) => dm::DmError::NoConnectivity(reason),
             other => dm::DmError::PublishFailed(other.to_string()),
         }
