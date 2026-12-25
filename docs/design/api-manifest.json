@@ -1,5 +1,5 @@
 {
-  "endpoint_count": 259,
+  "endpoint_count": 262,
   "endpoints": [
     {
       "category": "status",
@@ -129,6 +129,52 @@
       "path": "/auth/session/revoke",
       "request": {
         "kind": "none"
+      }
+    },
+    {
+      "category": "status",
+      "cli_name": "auth pair",
+      "description": "Start a six-digit browser pairing for a web app tab (no token; this computer only)",
+      "method": "POST",
+      "path": "/auth/pair",
+      "request": {
+        "kind": "none"
+      }
+    },
+    {
+      "category": "status",
+      "cli_name": "auth pair-claim",
+      "description": "Collect the browser session token for an approved pairing (no token; this computer only)",
+      "method": "POST",
+      "path": "/auth/pair/claim",
+      "request": {
+        "fields": [
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "pairing_id",
+            "required": true
+          }
+        ],
+        "kind": "fields"
+      }
+    },
+    {
+      "category": "status",
+      "cli_name": "approve",
+      "description": "Approve the six-digit pairing code shown in a web app tab (durable API token only)",
+      "method": "POST",
+      "path": "/auth/pair/approve",
+      "request": {
+        "fields": [
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "code",
+            "required": true
+          }
+        ],
+        "kind": "fields"
       }
     },
     {

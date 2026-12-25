@@ -53,6 +53,12 @@ pub(super) fn authorize(
     if is_auth_exempt_path(path) {
         return Ok(Grant::Open);
     }
+    // (2b) Browser pairing (#2438): a tab with no session starts a pairing
+    // and claims it once the owner approves the code. The handlers refuse
+    // clients that are not on this machine.
+    if method == Method::POST && matches!(path, "/auth/pair" | "/auth/pair/claim") {
+        return Ok(Grant::Open);
+    }
     // (3) Authorization: Bearer header (works everywhere).
     // Accepts either the durable API token OR a short-lived session token
     // (#127 / WS1.6) — browser clients use the session token after exchange.
@@ -123,7 +129,7 @@ pub(super) enum Grant {
 // ── Middleware (thin extraction layer over `authorize`) ──────────────────
 
 /// Extract the bearer token from an `Authorization: Bearer <token>` header.
-fn extract_bearer(headers: &axum::http::HeaderMap) -> Option<String> {
+pub(super) fn extract_bearer(headers: &axum::http::HeaderMap) -> Option<String> {
     headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
@@ -897,7 +903,7 @@ fn valid_origin_port(port: &str) -> bool {
 /// 32-byte digests — this avoids any length-timing argument and keeps the
 /// comparison constant-time regardless of the input lengths. Used on every
 /// bearer-token and session-token validation path (#127 / WS1.6).
-fn ct_eq(a: &str, b: &str) -> bool {
+pub(super) fn ct_eq(a: &str, b: &str) -> bool {
     let ha = Sha256::digest(a.as_bytes());
     let hb = Sha256::digest(b.as_bytes());
     use subtle::ConstantTimeEq;
@@ -909,7 +915,7 @@ fn ct_eq(a: &str, b: &str) -> bool {
 /// Lifetime of a browser session token issued by `POST /auth/session`.
 pub(crate) const SESSION_TOKEN_TTL: Duration = Duration::from_secs(10 * 60);
 /// Same value in seconds, surfaced in the `expires_in` JSON field.
-const SESSION_TOKEN_TTL_SECS: u64 = 10 * 60;
+pub(super) const SESSION_TOKEN_TTL_SECS: u64 = 10 * 60;
 /// Default idle timeout of a browser session, in minutes.
 pub const DEFAULT_GUI_IDLE_TIMEOUT_MINUTES: u64 = 60;
 /// Largest accepted idle timeout, in minutes (24 h).
@@ -1013,11 +1019,108 @@ pub(super) struct SessionStore {
     next_lineage: std::sync::atomic::AtomicU64,
     /// Woken when sessions end by revoke or by a clock step.
     ended: tokio::sync::Notify,
+    /// Where the session table is persisted (#2438), or None for a
+    /// memory-only store.
+    persist_path: Option<std::path::PathBuf>,
+    /// Serializes snapshot-and-write so an older snapshot never lands
+    /// after a newer one. Lock order is always persist_lock, then
+    /// high_water, then the table. Neither high_water nor the table is
+    /// held while the snapshot is written to disk.
+    persist_lock: StdMutex<()>,
 }
 
 fn hash_matches(candidate: &[u8], stored: &[u8; 32]) -> bool {
     use subtle::ConstantTimeEq;
     bool::from(candidate.ct_eq(stored))
+}
+
+/// File name of the persisted GUI session table, inside the data dir.
+pub(super) const GUI_SESSIONS_FILE: &str = "gui-sessions.json";
+const PERSIST_VERSION: u32 = 1;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedSessions {
+    version: u32,
+    high_water_ms: u64,
+    next_lineage: u64,
+    live: Vec<PersistedLive>,
+    retired: Vec<PersistedRetired>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedLive {
+    token_hash: String,
+    lineage: u64,
+    expires_at_ms: u64,
+    last_activity_ms: u64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedRetired {
+    token_hash: String,
+    lineage: u64,
+    until_ms: u64,
+}
+
+fn to_unix_ms(t: SystemTime) -> u64 {
+    t.duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn from_unix_ms(ms: u64) -> SystemTime {
+    SystemTime::UNIX_EPOCH
+        .checked_add(Duration::from_millis(ms))
+        .unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
+fn decode_hash(hex_str: &str) -> Option<[u8; 32]> {
+    let bytes = hex::decode(hex_str).ok()?;
+    bytes.try_into().ok()
+}
+
+/// Atomically write bytes to path through a 0600 temp file and rename.
+fn write_private_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| GUI_SESSIONS_FILE.to_string());
+    let tmp = dir.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = (|| {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return written;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
 }
 
 impl SessionStore {
@@ -1034,7 +1137,48 @@ impl SessionStore {
             high_water: StdMutex::new(SystemTime::UNIX_EPOCH),
             next_lineage: std::sync::atomic::AtomicU64::new(1),
             ended: tokio::sync::Notify::new(),
+            persist_path: None,
+            persist_lock: StdMutex::new(()),
         }
+    }
+
+    /// A store that keeps its sessions across a daemon restart (#2438).
+    ///
+    /// Loads the file at path when it exists. Only SHA-256 token digests
+    /// are stored, never raw tokens. Sessions past the idle timeout while
+    /// the daemon was down are dropped on load, and the lineage counter
+    /// restarts above every restored lineage.
+    pub(super) fn load_persistent(
+        path: std::path::PathBuf,
+        ttl: Duration,
+        idle_timeout: Duration,
+    ) -> Self {
+        let mut store = Self::new(ttl, idle_timeout);
+        store.restore_from(&path);
+        store.persist_path = Some(path);
+        // Write back what was restored, so sessions dropped on load (idle
+        // during downtime, or ended by a clock step while down) and the
+        // reset high-water mark reach disk before the next restart.
+        store.persist();
+        store
+    }
+
+    /// load_persistent with an injected clock (tests only).
+    #[cfg(test)]
+    fn load_persistent_with_clock(
+        path: std::path::PathBuf,
+        ttl: Duration,
+        idle_timeout: Duration,
+        clock: SessionClock,
+    ) -> Self {
+        let mut store = Self::with_clock(ttl, idle_timeout, clock);
+        store.restore_from(&path);
+        store.persist_path = Some(path);
+        // Write back what was restored, so sessions dropped on load (idle
+        // during downtime, or ended by a clock step while down) and the
+        // reset high-water mark reach disk before the next restart.
+        store.persist();
+        store
     }
 
     pub(super) fn idle_timeout(&self) -> Duration {
@@ -1066,6 +1210,12 @@ impl SessionStore {
                 }
                 self.ended.notify_waiters();
                 *seen = wall;
+                // The cleared table must reach disk, or a restart would
+                // bring back the sessions this step ended. Release the
+                // clock lock first; persist takes its own locks.
+                drop(seen);
+                self.persist();
+                return wall;
             }
             Ok(_) => {}
             Err(_) => *seen = wall,
@@ -1097,6 +1247,7 @@ impl SessionStore {
             // flood of session mints cannot grow it without bound.
             self.prune(&mut table, now);
         }
+        self.persist();
         token
     }
 
@@ -1148,6 +1299,8 @@ impl SessionStore {
         let session = table.live.swap_remove(index);
         self.prune(&mut table, now);
         if !self.active_at(&session, now) {
+            drop(table);
+            self.persist();
             return Err(SessionRefreshError::IdleTimeout);
         }
         let claimed = idle.and_then(|idle| now.checked_sub(idle));
@@ -1165,6 +1318,8 @@ impl SessionStore {
         });
         let (fresh, session) = self.new_session(now, last_activity, session.lineage);
         table.live.push(session);
+        drop(table);
+        self.persist();
         Ok(fresh)
     }
 
@@ -1198,6 +1353,7 @@ impl SessionStore {
         table.retired.retain(|r| r.lineage != lineage);
         let removed = table.live.len() < before;
         drop(table);
+        self.persist();
         self.ended.notify_waiters();
         removed
     }
@@ -1351,6 +1507,202 @@ impl SessionStore {
                 session.expires_at = past;
             }
         }
+    }
+
+    // ── Persistence across daemon restarts (#2438) ───────────────────────
+
+    /// Write the current table to the persistence file, if this store
+    /// persists. Called after every change to the table.
+    fn persist(&self) {
+        let Some(path) = self.persist_path.as_ref() else {
+            return;
+        };
+        // Take persist_lock first, so snapshots reach disk in the order
+        // they were taken.
+        let Ok(_guard) = self.persist_lock.lock() else {
+            self.discard_persisted();
+            return;
+        };
+        let high_water = {
+            let Ok(seen) = self.high_water.lock() else {
+                drop(_guard);
+                self.discard_persisted();
+                return;
+            };
+            *seen
+        };
+        let snapshot = {
+            let Ok(table) = self.table.lock() else {
+                drop(_guard);
+                self.discard_persisted();
+                return;
+            };
+            PersistedSessions {
+                version: PERSIST_VERSION,
+                high_water_ms: to_unix_ms(high_water),
+                next_lineage: self.next_lineage.load(std::sync::atomic::Ordering::Relaxed),
+                live: table
+                    .live
+                    .iter()
+                    .map(|s| PersistedLive {
+                        token_hash: hex::encode(s.token_hash),
+                        lineage: s.lineage,
+                        expires_at_ms: to_unix_ms(s.expires_at),
+                        last_activity_ms: to_unix_ms(s.last_activity),
+                    })
+                    .collect(),
+                retired: table
+                    .retired
+                    .iter()
+                    .map(|r| PersistedRetired {
+                        token_hash: hex::encode(r.token_hash),
+                        lineage: r.lineage,
+                        until_ms: to_unix_ms(r.until),
+                    })
+                    .collect(),
+            }
+        };
+        // Only persist_lock is held from here: the disk write does not
+        // block session lookups or the clock check.
+        let bytes = match serde_json::to_vec(&snapshot) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                tracing::warn!("failed to encode GUI sessions for {}: {e}", path.display());
+                return;
+            }
+        };
+        if let Err(e) = write_private_atomic(path, &bytes) {
+            // Fail closed: a stale file could bring back a session that was
+            // signed out, so remove it rather than leave it behind.
+            tracing::warn!(
+                "failed to persist GUI sessions to {}: {e}; removing the file",
+                path.display()
+            );
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Remove the persisted file so a stale snapshot cannot bring back
+    /// sessions that ended (fail closed).
+    fn discard_persisted(&self) {
+        if let Some(path) = self.persist_path.as_ref() {
+            tracing::warn!(
+                "could not persist GUI sessions; removing {}",
+                path.display()
+            );
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Restore sessions saved by an earlier daemon run.
+    fn restore_from(&mut self, path: &std::path::Path) {
+        // Only trust a regular file that only its owner can read or write.
+        #[cfg(unix)]
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                use std::os::unix::fs::PermissionsExt as _;
+                if !meta.file_type().is_file() || meta.permissions().mode() & 0o077 != 0 {
+                    tracing::warn!(
+                        "{} is not a private regular file; GUI sessions start empty",
+                        path.display()
+                    );
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                tracing::warn!(
+                    "failed to read {}: {e}; GUI sessions start empty",
+                    path.display()
+                );
+                return;
+            }
+        };
+        let saved: PersistedSessions = match serde_json::from_slice::<PersistedSessions>(&bytes) {
+            Ok(saved) if saved.version == PERSIST_VERSION => saved,
+            Ok(_) => {
+                tracing::warn!(
+                    "unsupported GUI session file version in {}; GUI sessions start empty",
+                    path.display()
+                );
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "failed to parse {}: {e}; GUI sessions start empty",
+                    path.display()
+                );
+                return;
+            }
+        };
+        let mut table = SessionTable::default();
+        let mut max_lineage = 0u64;
+        for s in saved.live {
+            let Some(token_hash) = decode_hash(&s.token_hash) else {
+                continue;
+            };
+            max_lineage = max_lineage.max(s.lineage);
+            table.live.push(AuthSession {
+                token_hash,
+                lineage: s.lineage,
+                expires_at: from_unix_ms(s.expires_at_ms),
+                last_activity: from_unix_ms(s.last_activity_ms),
+            });
+        }
+        for r in saved.retired {
+            let Some(token_hash) = decode_hash(&r.token_hash) else {
+                continue;
+            };
+            max_lineage = max_lineage.max(r.lineage);
+            table.retired.push_back(RetiredToken {
+                token_hash,
+                lineage: r.lineage,
+                until: from_unix_ms(r.until_ms),
+            });
+        }
+        while table.retired.len() > MAX_RETIRED_TOKENS {
+            table.retired.pop_front();
+        }
+        let high_water = from_unix_ms(saved.high_water_ms);
+        // Evaluate the idle timeout at the later of the wall clock and the
+        // saved high-water mark, so downtime and a clock set back while the
+        // daemon was down both count against a session.
+        let wall = (self.clock)();
+        let mut high_water = high_water;
+        if high_water
+            .duration_since(wall)
+            .is_ok_and(|behind| behind > CLOCK_STEP_TOLERANCE)
+        {
+            // Same rule as now(): a backward step past the tolerance ends
+            // every session.
+            tracing::warn!(
+                "wall clock is behind the saved GUI session clock by more than the tolerance: every restored GUI session ended"
+            );
+            table.live.clear();
+            table.retired.clear();
+            high_water = wall;
+        }
+        let check_at = wall.max(high_water);
+        self.prune(&mut table, check_at);
+        let restored = table.live.len();
+        let next = saved.next_lineage.max(max_lineage.saturating_add(1)).max(1);
+        self.next_lineage
+            .store(next, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut seen) = self.high_water.lock() {
+            *seen = high_water;
+        }
+        if let Ok(mut current) = self.table.lock() {
+            *current = table;
+        }
+        tracing::info!(
+            sessions = restored,
+            "restored GUI sessions from {}",
+            path.display()
+        );
     }
 }
 
@@ -3063,5 +3415,138 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(valid_session.status(), StatusCode::OK);
+    }
+
+    // ========================================================================
+    // #2438 - GUI sessions survive a daemon restart.
+    // ========================================================================
+
+    fn persistent_store(clock: &TestClock, path: &std::path::Path) -> SessionStore {
+        let clock = clock.clone();
+        SessionStore::load_persistent_with_clock(
+            path.to_path_buf(),
+            SESSION_TOKEN_TTL,
+            IDLE,
+            Arc::new(move || clock.now()),
+        )
+    }
+
+    #[test]
+    fn sessions_survive_a_reload_and_lineages_stay_distinct() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(GUI_SESSIONS_FILE);
+        let clock = TestClock::new();
+        let (token, old_lineage) = {
+            let store = persistent_store(&clock, &path);
+            let token = store.issue();
+            let lineage = store.lineage_of(&token).expect("live");
+            (token, lineage)
+        };
+        assert!(path.exists(), "issuing a session writes the file");
+        let saved = std::fs::read_to_string(&path).expect("read");
+        assert!(!saved.contains(&token), "only the token digest is stored");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "session file is owner-only");
+        }
+        // "Restart" after a short downtime, within the token lifetime.
+        clock.advance(Duration::from_secs(60));
+        let store = persistent_store(&clock, &path);
+        assert!(store.is_valid(&token), "session survives the restart");
+        assert_eq!(store.lineage_of(&token), Some(old_lineage));
+        let fresh = store.issue();
+        let new_lineage = store.lineage_of(&fresh).expect("live");
+        assert!(
+            new_lineage > old_lineage,
+            "new lineage is above restored ones"
+        );
+        // A lapsed token of the restored session still refreshes.
+        let swapped = store.refresh(&token, None).expect("refresh restored");
+        assert_eq!(store.lineage_of(&swapped), Some(old_lineage));
+    }
+
+    #[test]
+    fn lapsed_token_of_a_restored_session_refreshes_after_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(GUI_SESSIONS_FILE);
+        let clock = TestClock::new();
+        let token = {
+            let store = persistent_store(&clock, &path);
+            store.issue()
+        };
+        // Longer than the 10 min token lifetime, shorter than the idle timeout.
+        clock.advance(SESSION_TOKEN_TTL + Duration::from_secs(5 * 60));
+        let store = persistent_store(&clock, &path);
+        assert!(!store.is_valid(&token), "token itself has lapsed");
+        let swapped = store.refresh(&token, None).expect("session still live");
+        assert!(store.is_valid(&swapped));
+    }
+
+    #[test]
+    fn session_idle_during_downtime_is_not_restored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(GUI_SESSIONS_FILE);
+        let clock = TestClock::new();
+        let token = {
+            let store = persistent_store(&clock, &path);
+            store.issue()
+        };
+        clock.advance(IDLE + Duration::from_secs(60));
+        let store = persistent_store(&clock, &path);
+        assert!(!store.is_valid(&token));
+        assert_eq!(
+            store.refresh(&token, None),
+            Err(SessionRefreshError::Unknown),
+            "an idle-expired session does not come back"
+        );
+    }
+
+    #[test]
+    fn revoked_session_stays_revoked_across_a_reload() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(GUI_SESSIONS_FILE);
+        let clock = TestClock::new();
+        let (token, swapped) = {
+            let store = persistent_store(&clock, &path);
+            let token = store.issue();
+            let swapped = store.refresh(&token, None).expect("refresh");
+            assert!(store.revoke(&token), "sign-out with the replaced token");
+            (token, swapped)
+        };
+        let store = persistent_store(&clock, &path);
+        assert!(!store.is_valid(&swapped), "signed-out session stays ended");
+        assert!(!store.is_valid(&token));
+    }
+
+    #[test]
+    fn replaced_token_can_still_sign_out_after_a_reload() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(GUI_SESSIONS_FILE);
+        let clock = TestClock::new();
+        let (token, swapped) = {
+            let store = persistent_store(&clock, &path);
+            let token = store.issue();
+            let swapped = store.refresh(&token, None).expect("refresh");
+            (token, swapped)
+        };
+        let store = persistent_store(&clock, &path);
+        assert!(store.is_valid(&swapped));
+        store.revoke(&token);
+        assert!(!store.is_valid(&swapped), "retired tokens are restored too");
+    }
+
+    #[test]
+    fn corrupt_session_file_starts_empty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(GUI_SESSIONS_FILE);
+        std::fs::write(&path, b"{not json").expect("write");
+        let clock = TestClock::new();
+        let store = persistent_store(&clock, &path);
+        let token = store.issue();
+        assert!(store.is_valid(&token));
+        let saved = std::fs::read_to_string(&path).expect("read");
+        assert!(saved.contains("\"version\":1"), "rewritten after a change");
     }
 }

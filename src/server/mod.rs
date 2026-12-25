@@ -36,6 +36,7 @@ pub(crate) use instance_lock::InstanceLock;
 pub(crate) use instance_lock::{InstanceLockError, LockTarget};
 mod kv_change_events;
 mod legacy_store_migration;
+mod pairing;
 mod report;
 pub(crate) mod reseat_scope;
 mod rider_auth;
@@ -1877,11 +1878,13 @@ async fn serve_with_options_inner(
         #[cfg(unix)]
         upgrade_staging,
         api_token,
-        sessions: auth::SessionStore::new(
+        sessions: auth::SessionStore::load_persistent(
+            config.data_dir.join(auth::GUI_SESSIONS_FILE),
             auth::SESSION_TOKEN_TTL,
             auth::gui_idle_timeout(config.gui_idle_timeout_minutes)
                 .map_err(|e| anyhow::anyhow!("invalid daemon config: {e}"))?,
         ),
+        pairings: pairing::PairingStore::default(),
         rider_tokens: tokio::sync::Mutex::new(
             rider_auth::RiderTokenStore::load(config.data_dir.join(rider_auth::RIDER_TOKENS_FILE))
                 .await,
@@ -5077,6 +5080,9 @@ fn build_api_router(state: &Arc<AppState>) -> Router {
         .route("/auth/session", post(auth::create_session))
         .route("/auth/session/refresh", post(auth::refresh_session))
         .route("/auth/session/revoke", post(auth::revoke_session))
+        .route("/auth/pair", post(pairing::start_pairing))
+        .route("/auth/pair/claim", post(pairing::claim_pairing))
+        .route("/auth/pair/approve", post(pairing::approve_pairing))
         .route("/v1/models", get(routes::ai_v1::v1_models))
         .route(
             "/v1/chat/completions",

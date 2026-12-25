@@ -368,6 +368,33 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         request: RequestSpec::None,
         retry_safe: true,
     },
+    EndpointDef {
+        method: Method::Post,
+        path: "/auth/pair",
+        cli_name: "auth pair",
+        description: "Start a six-digit browser pairing for a web app tab (no token; this computer only)",
+        category: "status",
+        request: RequestSpec::None,
+        retry_safe: false,
+    },
+    EndpointDef {
+        method: Method::Post,
+        path: "/auth/pair/claim",
+        cli_name: "auth pair-claim",
+        description: "Collect the browser session token for an approved pairing (no token; this computer only)",
+        category: "status",
+        request: RequestSpec::Fields(&[RequestField::body("pairing_id", true)]),
+        retry_safe: false,
+    },
+    EndpointDef {
+        method: Method::Post,
+        path: "/auth/pair/approve",
+        cli_name: "approve",
+        description: "Approve the six-digit pairing code shown in a web app tab (durable API token only)",
+        category: "status",
+        request: RequestSpec::Fields(&[RequestField::body("code", true)]),
+        retry_safe: false,
+    },
     // ── Identity ────────────────────────────────────────────────────────
     EndpointDef {
         method: Method::Get,
@@ -3020,6 +3047,11 @@ mod tests {
         let file_req_decline = find_endpoint(Method::Delete, "/files/requests/t1")
             .expect("DELETE /files/requests/:id");
         assert!(file_req_decline.retry_safe);
+
+        for pair_route in ["/auth/pair", "/auth/pair/claim", "/auth/pair/approve"] {
+            let ep = find_endpoint(Method::Post, pair_route).expect("pairing route");
+            assert!(!ep.retry_safe, "{pair_route} must not be retry_safe");
+        }
 
         assert!(find_endpoint(Method::Get, "/health/").is_none());
         assert!(find_endpoint(Method::Get, "/no/such/route").is_none());

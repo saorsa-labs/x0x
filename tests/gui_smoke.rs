@@ -3968,3 +3968,392 @@ fn gui_push_events_replace_setinterval_polling() {
 "#;
     run_gui_node_behavior("gui_push_events_replace_setinterval_polling", &script);
 }
+
+/// Issue #2443: the GUI must use x0x / mootstone.com naming, not the old
+/// 'x0x communitas' title or the 'showcase application' self-description.
+#[test]
+fn gui_issue2443_branding_uses_x0x_naming() {
+    let html = x0x_gui::INDEX_HTML;
+    assert!(html.contains("<title>x0x</title>"), "document title is x0x");
+    assert!(
+        html.contains(r#"<div class="sb-logo">x0x<span>mootstone.com</span></div>"#),
+        "sidebar logo reads x0x mootstone.com"
+    );
+    let lower = html.to_lowercase();
+    assert!(
+        !lower.contains("communitas"),
+        "no 'communitas' wording left in the GUI"
+    );
+    assert!(
+        !lower.contains("showcase application"),
+        "no 'showcase application' wording left in the GUI"
+    );
+    assert!(
+        html.contains("textContent='x0x '+(h.version||'')"),
+        "status bar shows x0x plus the daemon version"
+    );
+}
+
+/// Issue #2443: newcomers get a dismissible first-run panel on the dashboard.
+#[test]
+fn gui_issue2443_first_run_panel_hooks_exist() {
+    let html = x0x_gui::INDEX_HTML;
+    for needle in [
+        "function renderFirstRunPanel()",
+        "function shouldShowFirstRun()",
+        "function dismissFirstRun()",
+        "function saveFirstRunName()",
+        "${renderFirstRunPanel()}<div id=\"h-upgrade-banner\"",
+        "id=\"first-run-panel\"",
+        "id=\"first-run-step-name\"",
+        "id=\"first-run-step-connect\"",
+        "id=\"first-run-step-message\"",
+        "id=\"first-run-dismiss\"",
+        "https://mootstone.com",
+        "const FIRST_RUN_DISMISSED_KEY='first_run_dismissed'",
+    ] {
+        assert!(
+            html.contains(needle),
+            "first-run panel hook missing: {needle}"
+        );
+    }
+}
+
+/// Issue #2443: first-run panel visibility, dismissal persistence, and the
+/// inline display-name save, exercised offline in Node.
+#[test]
+fn gui_issue2443_first_run_panel_behavior() {
+    run_gui_node_behavior(
+        "issue 2443 first-run panel check",
+        r#"const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+const html=fs.readFileSync(process.env.X0X_GUI_HTML_PATH,'utf8');
+const script=html.match(/<script>([\s\S]*?)<\/script>/)[1].split('// Apply theme on startup')[0];
+function makeClassList(){
+  const s=new Set();
+  return {add(...a){a.forEach(x=>s.add(x))},remove(...a){a.forEach(x=>s.delete(x))},
+    toggle(){return false},contains(x){return s.has(x)}};
+}
+function makeEl(id=''){
+  return {
+    id,innerHTML:'',textContent:'',value:'',style:{},children:[],classList:makeClassList(),
+    appendChild(c){this.children.push(c);return c},remove(){this.removed=true},focus(){this.focused=true},
+    querySelector(){return null},querySelectorAll(){return []},addEventListener(){},
+    setAttribute(){},getAttribute(){return null},removeAttribute(){},scrollTop:0,scrollHeight:0,
+  };
+}
+function boot(seed){
+  const els=new Map();
+  const getEl=id=>{if(!els.has(id))els.set(id,makeEl(id));return els.get(id)};
+  const store=new Map(Object.entries(seed||{}));
+  const storage={getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)};
+  const ctx=vm.createContext({
+    console,URL,URLSearchParams,Intl,TextDecoder,TextEncoder,
+    setTimeout:()=>0,clearTimeout:()=>{},setInterval:()=>0,clearInterval:()=>{},
+    location:{origin:'http://127.0.0.1:12700',href:'http://127.0.0.1:12700/gui',hash:'',search:'',pathname:'/gui'},
+    history:{replaceState(){}},localStorage:storage,sessionStorage:storage,
+    navigator:{clipboard:{writeText:async()=>{}}},
+    matchMedia:()=>({matches:false,addEventListener(){}}),
+    document:{
+      getElementById:getEl,querySelector:()=>null,querySelectorAll:()=>[],
+      createElement:()=>makeEl(),documentElement:{setAttribute(){}},addEventListener(){},visibilityState:'visible',
+    },
+    confirm:()=>true,prompt:()=>null,fetch:async()=>{throw new Error('unexpected fetch')},WebSocket:function(){},
+    btoa:s=>Buffer.from(s,'binary').toString('base64'),atob:s=>Buffer.from(s,'base64').toString('binary'),
+  });
+  ctx.window=ctx;ctx.globalThis=ctx;
+  vm.runInContext(script,ctx);
+  return {ctx,els,store,getEl};
+}
+
+// 1. Fresh browser, no display name: the dashboard leads with the panel.
+{
+  const {ctx,getEl}=boot();
+  assert.equal(ctx.shouldShowFirstRun(),true,'panel offered to a newcomer');
+  const home=ctx.renderHome();
+  assert(home.startsWith('<section class="first-run" id="first-run-panel"'),'dashboard starts with the first-run panel');
+  for(const id of ['first-run-step-name','first-run-step-connect','first-run-step-message','first-run-dismiss','first-run-skip']){
+    assert(home.includes('id="'+id+'"'),'panel contains '+id);
+  }
+  assert(home.includes('https://mootstone.com'),'panel links to mootstone.com');
+  const panel=getEl('first-run-panel');
+  ctx.dismissFirstRun();
+  assert.equal(panel.removed,true,'dismiss removes the panel element');
+  assert.equal(ctx.shouldShowFirstRun(),false,'dismissed panel stays hidden');
+  assert(!ctx.renderHome().includes('first-run-panel'),'dashboard omits a dismissed panel');
+}
+
+// 2. Dismissal survives a reload (same localStorage contents).
+{
+  const {ctx}=boot({x0x_v2_first_run_dismissed:'true'});
+  assert.equal(ctx.shouldShowFirstRun(),false,'dismissal persisted in localStorage');
+  assert(!ctx.renderHome().includes('first-run-panel'),'no panel after reload once dismissed');
+}
+
+// 3. A saved display name means the newcomer has already started: no panel.
+{
+  const {ctx}=boot({x0x_v2_display_name:'"Robin"'});
+  assert.equal(ctx.shouldShowFirstRun(),false,'named profile hides the panel');
+  const home=ctx.renderHome();
+  assert(!home.includes('first-run-panel'),'no panel for a named profile');
+  assert(home.includes('<h2>Dashboard</h2>'),'dashboard still renders');
+}
+
+// 4. Inline name save stores the trimmed name, updates the sidebar, hides the panel.
+{
+  const {ctx,getEl,store}=boot();
+  const input=getEl('first-run-name');
+  input.value='   ';
+  ctx.saveFirstRunName();
+  assert.equal(store.has('x0x_v2_display_name'),false,'blank name is not saved');
+  assert.equal(input.focused,true,'blank save refocuses the input');
+  input.value='  Robin ';
+  const panel=getEl('first-run-panel');
+  ctx.saveFirstRunName();
+  assert.equal(store.get('x0x_v2_display_name'),'"Robin"','trimmed display name saved');
+  assert.equal(getEl('sb-name').textContent,'Robin','sidebar shows the new name');
+  assert.equal(panel.removed,true,'panel closes once a name is saved');
+  assert.equal(ctx.shouldShowFirstRun(),false,'panel stays hidden after naming');
+}
+
+console.log('PASS gui_issue2443_first_run_panel_behavior');
+"#,
+    );
+}
+
+/// Issue #2443: both About-page variants (parked features shown or hidden)
+/// describe the x0x app, and neither calls it a showcase application.
+#[test]
+fn gui_issue2443_about_variants_use_x0x_naming() {
+    run_gui_node_behavior(
+        "issue 2443 About variants check",
+        r#"const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+const html=fs.readFileSync(process.env.X0X_GUI_HTML_PATH,'utf8');
+const script=html.match(/<script>([\s\S]*?)<\/script>/)[1].split('// Apply theme on startup')[0];
+function makeEl(id=''){
+  return {id,innerHTML:'',textContent:'',value:'',style:{},children:[],
+    classList:{add(){},remove(){},toggle(){return false},contains(){return false}},
+    appendChild(c){this.children.push(c);return c},remove(){},focus(){},
+    querySelector(){return null},querySelectorAll(){return []},addEventListener(){},
+    setAttribute(){},getAttribute(){return null},removeAttribute(){}};
+}
+const els=new Map();
+const getEl=id=>{if(!els.has(id))els.set(id,makeEl(id));return els.get(id)};
+const store=new Map();
+const storage={getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)};
+const ctx=vm.createContext({
+  console,URL,URLSearchParams,Intl,TextDecoder,TextEncoder,
+  setTimeout:()=>0,clearTimeout:()=>{},setInterval:()=>0,clearInterval:()=>{},
+  location:{origin:'http://127.0.0.1:12700',href:'http://127.0.0.1:12700/gui',hash:'',search:'',pathname:'/gui'},
+  history:{replaceState(){}},localStorage:storage,sessionStorage:storage,
+  navigator:{clipboard:{writeText:async()=>{}}},
+  matchMedia:()=>({matches:false,addEventListener(){}}),
+  document:{body:makeEl('body'),getElementById:getEl,querySelector:()=>null,querySelectorAll:()=>[],
+    createElement:()=>makeEl(),documentElement:{setAttribute(){}},addEventListener(){},visibilityState:'visible'},
+  confirm:()=>true,prompt:()=>null,fetch:async()=>{throw new Error('unexpected fetch')},WebSocket:function(){},
+  btoa:s=>Buffer.from(s,'binary').toString('base64'),atob:s=>Buffer.from(s,'base64').toString('binary'),
+});
+ctx.window=ctx;ctx.globalThis=ctx;
+vm.runInContext(script,ctx);
+for(const parked of [false,true]){
+  ctx.setShowParked(parked);
+  assert.equal(ctx.isShowParked(),parked);
+  const about=ctx.renderAbout();
+  assert(about.includes('<h1>x0x</h1>'),'About heading is x0x (parked='+parked+')');
+  assert(about.includes('This is the <strong>x0x</strong> app'),'About intro names the x0x app (parked='+parked+')');
+  assert(!about.toLowerCase().includes('showcase application'),'no showcase wording (parked='+parked+')');
+  assert(!about.toLowerCase().includes('communitas'),'no communitas wording (parked='+parked+')');
+}
+console.log('PASS gui_issue2443_about_variants_use_x0x_naming');
+"#,
+    );
+}
+
+/// Issue #2438: the sign-in overlay uses held-claim push (no polling timers),
+/// keeps main's push-only setInterval count, and wording says per-machine key.
+#[test]
+fn gui_issue2438_pairing_overlay_and_wording() {
+    let html = x0x_gui::INDEX_HTML;
+    for needle in [
+        r#"id="pair-box""#,
+        r#"id="pair-code""#,
+        r#"id="pair-retry-btn""#,
+        "async function startPairing()",
+        "async function awaitPairingApproval(",
+        "'/auth/pair'",
+        "'/auth/pair/claim'",
+        "x0x approve <span id=\"pair-code-cmd\">",
+        "async function recoverSessionAfter401(",
+    ] {
+        assert!(html.contains(needle), "pairing hook missing: {needle}");
+    }
+    for forbidden in ["pollPairing", "pairPollTimer"] {
+        assert!(
+            !html.contains(forbidden),
+            "claim polling symbol must not exist in GUI: {forbidden}"
+        );
+    }
+    assert!(
+        html.matches("setInterval(").count() <= 2,
+        "GUI must not add setInterval loops beyond main's 2"
+    );
+    let root = env!("CARGO_MANIFEST_DIR");
+    for file in [
+        "README.md",
+        "SKILL.md",
+        "docs/ecosystem.md",
+        "docs/identity-architecture.md",
+        "src/revocation.rs",
+        "crates/x0x-identity/src/identity.rs",
+    ] {
+        let text = std::fs::read_to_string(std::path::Path::new(root).join(file))
+            .unwrap_or_else(|e| panic!("read {file}: {e}"));
+        assert!(
+            !text.to_lowercase().contains("hardware-pinned"),
+            "{file} still calls the machine key hardware-pinned"
+        );
+        assert!(
+            text.to_lowercase().contains("per-machine key"),
+            "{file} should say per-machine key"
+        );
+    }
+}
+
+/// Issue #2438: pairing makes one /auth/pair request and one held
+/// /auth/pair/claim request with zero timers; expiry/disconnect offers manual
+/// retry without scheduling any timer; stopPairing aborts the in-flight claim.
+#[test]
+fn gui_issue2438_pairing_push_no_polling_behavior() {
+    run_gui_node_behavior(
+        "issue 2438 push pairing check",
+        r#"const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+const html=fs.readFileSync(process.env.X0X_GUI_HTML_PATH,'utf8');
+const script=html.match(/<script>([\s\S]*?)<\/script>/)[1].split('// Apply theme on startup')[0];
+function makeClassList(){
+  const s=new Set();
+  return {add(...a){a.forEach(x=>s.add(x))},remove(...a){a.forEach(x=>s.delete(x))},
+    toggle(){return false},contains(x){return s.has(x)}};
+}
+function makeEl(id=''){
+  return {
+    id,innerHTML:'',textContent:'',value:'',style:{},children:[],classList:makeClassList(),
+    appendChild(c){this.children.push(c);return c},remove(){},focus(){},
+    querySelector(){return null},querySelectorAll(){return []},addEventListener(){},
+    setAttribute(){},getAttribute(){return null},removeAttribute(){},
+  };
+}
+function boot(fetchImpl){
+  const els=new Map();
+  const getEl=id=>{if(!els.has(id))els.set(id,makeEl(id));return els.get(id)};
+  const store=new Map();
+  const storage={getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)};
+  let timeouts=0,intervals=0;
+  const ctx=vm.createContext({
+    console,URL,URLSearchParams,Intl,TextDecoder,TextEncoder,AbortController,
+    setTimeout:()=>{timeouts++;return timeouts},clearTimeout:()=>{},
+    setInterval:()=>{intervals++;return intervals},clearInterval:()=>{},
+    location:{origin:'http://127.0.0.1:12700',href:'http://127.0.0.1:12700/gui',hash:'',search:'',pathname:'/gui'},
+    history:{replaceState(){}},localStorage:storage,sessionStorage:storage,
+    navigator:{clipboard:{writeText:async()=>{}}},
+    matchMedia:()=>({matches:false,addEventListener(){}}),
+    document:{
+      getElementById:getEl,querySelector:()=>null,querySelectorAll:()=>[],
+      createElement:()=>makeEl(),documentElement:{setAttribute(){}},addEventListener(){},visibilityState:'visible',
+    },
+    confirm:()=>true,prompt:()=>null,fetch:fetchImpl,WebSocket:function(){},
+    btoa:s=>Buffer.from(s,'binary').toString('base64'),atob:s=>Buffer.from(s,'base64').toString('binary'),
+  });
+  ctx.window=ctx;ctx.globalThis=ctx;
+  vm.runInContext(script,ctx);
+  ctx.closeActiveWs=()=>{};
+  ctx.startGuiActive=()=>{ctx._started=(ctx._started||0)+1;};
+  const resetCounts=()=>{timeouts=0;intervals=0;};
+  return {ctx,els,store,getEl,counts:()=>({timeouts,intervals}),resetCounts};
+}
+
+(async()=>{
+  // 1. Happy path: exactly one POST /auth/pair and one held POST /auth/pair/claim, zero timers.
+  const calls=[];
+  let resolveClaim=null;
+  const {ctx,getEl,store,counts,resetCounts}=boot(async(url,opts)=>{
+    calls.push({url,body:opts&&opts.body,signal:opts&&opts.signal});
+    if(url.endsWith('/auth/pair')){
+      return {ok:true,status:200,json:async()=>({code:'654321',pairing_id:'pid-1',expires_in:300})};
+    }
+    if(url.endsWith('/auth/pair/claim')){
+      return new Promise(res=>{resolveClaim=res;});
+    }
+    throw new Error('unexpected '+url);
+  });
+  resetCounts();
+  const pairingDone=ctx.startPairing();
+  await new Promise(r=>setImmediate(r));
+  assert.equal(calls.length,2,'one start + one held claim');
+  assert(calls[0].url.endsWith('/auth/pair'));
+  assert(calls[1].url.endsWith('/auth/pair/claim'));
+  assert.equal(getEl('pair-code').textContent,'654321');
+  assert.equal(getEl('pair-status').textContent,'Waiting for approval…');
+  assert.equal(counts().timeouts,0,'no pairing poll timers');
+  assert.equal(counts().intervals,0,'no pairing intervals');
+  resolveClaim({ok:true,status:200,json:async()=>({status:'approved',session_token:'sess-ok',idle_timeout_secs:1800})});
+  await pairingDone;
+  assert.equal(store.get('x0x_session_token'),'sess-ok','session accepted');
+  assert.equal(ctx._started,1,'GUI started after approval');
+  assert.equal(calls.length,2,'never polled claim');
+  assert.equal(counts().timeouts,0,'still zero timers after approval');
+
+  // 2. Expiry/cancel pushed by server: shows expired status and manual retry button, zero timers.
+  const expCalls=[];
+  const b2=boot(async(url)=>{
+    expCalls.push(url);
+    if(url.endsWith('/auth/pair')){
+      return {ok:true,status:200,json:async()=>({code:'111222',pairing_id:'pid-2',expires_in:300})};
+    }
+    return {ok:true,status:200,json:async()=>({status:'unknown'})};
+  });
+  b2.resetCounts();
+  await b2.ctx.startPairing();
+  assert.equal(expCalls.length,2,'no automatic restart after expiry');
+  assert.equal(b2.getEl('pair-code').textContent,'------');
+  assert.equal(b2.getEl('pair-retry-btn').style.display,'inline-block','manual retry shown');
+  assert.equal(b2.counts().timeouts,0,'no restart timer on expiry');
+
+  // 3. Dropped connection: clear status + manual retry, zero timers.
+  const dropCalls=[];
+  const b3=boot(async(url)=>{
+    dropCalls.push(url);
+    if(url.endsWith('/auth/pair')){
+      return {ok:true,status:200,json:async()=>({code:'333444',pairing_id:'pid-3',expires_in:300})};
+    }
+    throw new Error('ECONNRESET');
+  });
+  b3.resetCounts();
+  await b3.ctx.startPairing();
+  assert.equal(dropCalls.length,2,'no silent retry on connection drop');
+  assert.equal(b3.getEl('pair-retry-btn').style.display,'inline-block','manual retry shown on drop');
+  assert.equal(b3.counts().timeouts,0,'no retry timer on drop');
+
+  // 4. Closing overlay aborts the held claim request cleanly.
+  let claimSignal=null;
+  const b4=boot(async(url,opts)=>{
+    if(url.endsWith('/auth/pair')){
+      return {ok:true,status:200,json:async()=>({code:'555666',pairing_id:'pid-4',expires_in:300})};
+    }
+    claimSignal=opts.signal;
+    return new Promise((_,rej)=>{
+      opts.signal.addEventListener('abort',()=>rej(new Error('aborted')));
+    });
+  });
+  b4.resetCounts();
+  const p4=b4.ctx.startPairing();
+  await new Promise(r=>setImmediate(r));
+  assert(claimSignal&&!claimSignal.aborted,'held claim active');
+  b4.ctx.hideSessionOverlay();
+  assert.equal(claimSignal.aborted,true,'hideSessionOverlay aborts held claim');
+  await p4;
+  assert.equal(b4.counts().timeouts,0,'zero timers after abort');
+
+  console.log('PASS gui_issue2438_pairing_push_no_polling_behavior');
+})().catch(e=>{console.error(e);process.exit(1);});
+"#,
+    );
+}

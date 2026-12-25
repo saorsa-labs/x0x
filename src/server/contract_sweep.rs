@@ -1,7 +1,7 @@
 #![cfg(test)]
 //! In-process API contract sweep with an independent per-route auth table.
 //!
-//! Covers all 259 routes in `x0x_api::api::ENDPOINTS` plus the 6 non-registry
+//! Covers all 262 routes in `x0x_api::api::ENDPOINTS` plus the 6 non-registry
 //! routes (`/gui/`, `/.well-known/agent-card.json`, and `/v1/*`) through the
 //! real `build_api_router` via `tower::ServiceExt::oneshot`.
 
@@ -229,6 +229,9 @@ const AUTH_TABLE: &[RouteContract] = &[
     dur_h(ApiMethod::Post, "/auth/session"),
     r(ApiMethod::Post, "/auth/session/refresh", OwnerAuth::SessionOnly, RiderAuth::Denied, QueryTokenRule::Forbidden, ResponseKind::Json, SideEffect::Safe),
     r(ApiMethod::Post, "/auth/session/revoke", OwnerAuth::SessionOnly, RiderAuth::Denied, QueryTokenRule::Forbidden, ResponseKind::Json, SideEffect::Safe),
+    r(ApiMethod::Post, "/auth/pair", OwnerAuth::Exempt, RiderAuth::Exempt, QueryTokenRule::Exempt, ResponseKind::Json, SideEffect::Safe),
+    r(ApiMethod::Post, "/auth/pair/claim", OwnerAuth::Exempt, RiderAuth::Exempt, QueryTokenRule::Exempt, ResponseKind::Json, SideEffect::Safe),
+    r(ApiMethod::Post, "/auth/pair/approve", OwnerAuth::DurableHandler, RiderAuth::Denied, QueryTokenRule::Forbidden, ResponseKind::Json, SideEffect::Safe),
 
     // ── Identity ────────────────────────────────────────────────────────
     std_route(ApiMethod::Get, "/agent"),
@@ -1074,9 +1077,9 @@ fn auth_table_covers_registry_and_non_registry_routes_and_matches_middleware_pre
         registry_keys.union(&non_registry_keys).cloned().collect();
     assert_eq!(
         table_keys, expected_all,
-        "AUTH_TABLE must match ENDPOINTS (259) + non-registry (6) = 265 routes exactly"
+        "AUTH_TABLE must match ENDPOINTS (262) + non-registry (6) = 268 routes exactly"
     );
-    assert_eq!(AUTH_TABLE.len(), 265);
+    assert_eq!(AUTH_TABLE.len(), 268);
 
     let sessions = auth::SessionStore::new(
         auth::SESSION_TOKEN_TTL,
