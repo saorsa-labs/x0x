@@ -30,27 +30,11 @@ pub(super) struct RiderInboxStore {
 
 impl RiderInboxStore {
     pub(super) fn open(path: &Path) -> Result<Self, String> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("create rider_inbox dir {}: {e}", parent.display()))?;
-        }
-        #[cfg(unix)]
-        if !path.exists() {
-            use std::os::unix::fs::OpenOptionsExt;
-            let _ = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .mode(0o600)
-                .open(path);
-        }
+        crate::secret_file::prepare_sqlite_secret_file(path)
+            .map_err(|e| format!("create rider_inbox {}: {e}", path.display()))?;
         let conn = Connection::open(path)
             .map_err(|e| format!("open rider_inbox.db {}: {e}", path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-        }
+        crate::secret_file::tighten_sqlite_sidecars(path);
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -89,6 +73,7 @@ impl RiderInboxStore {
              );",
         )
         .map_err(|e| format!("init rider_inbox.db schema: {e}"))?;
+        crate::secret_file::tighten_sqlite_sidecars(path);
         Ok(Self {
             conn: Mutex::new(conn),
         })

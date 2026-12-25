@@ -6,6 +6,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -20,8 +21,8 @@ use super::proto::{
     REP_NOT_ALLOWED, REP_SUCCEEDED, VER,
 };
 use super::service::{
-    handle_tcp_client, SocksConnectError, SocksConnector, SocksService, SocksTunnel,
-    MAX_SOCKS_SESSIONS,
+    client_disconnected, handle_tcp_client, SocksConnectError, SocksConnector, SocksService,
+    SocksTunnel, MAX_SOCKS_SESSIONS,
 };
 use crate::exec::acl::parse_agent_id;
 use crate::identity::AgentId;
@@ -610,7 +611,7 @@ fn stall_connector() -> Arc<StallConnector> {
     })
 }
 
-async fn spawn_stall(connector: Arc<StallConnector>) -> (SocksService, u16) {
+async fn spawn_service(connector: Arc<dyn SocksConnector>) -> (SocksService, u16) {
     let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = probe.local_addr().unwrap().port();
     drop(probe);
@@ -645,7 +646,7 @@ async fn wait_until(flag: &AtomicU64, want: u64) {
 async fn stalled_prepare_client_disconnect_releases_session_cap() {
     let (_peer, host) = peer_host();
     let stall = stall_connector();
-    let (service, port) = spawn_stall(Arc::clone(&stall)).await;
+    let (service, port) = spawn_service(Arc::clone(&stall) as Arc<dyn SocksConnector>).await;
     let mut held = Vec::new();
     for _ in 0..MAX_SOCKS_SESSIONS {
         let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -707,7 +708,7 @@ async fn stalled_prepare_client_disconnect_releases_session_cap() {
 async fn shutdown_cancels_stalled_prepare() {
     let (_peer, host) = peer_host();
     let stall = stall_connector();
-    let (service, port) = spawn_stall(Arc::clone(&stall)).await;
+    let (service, port) = spawn_service(Arc::clone(&stall) as Arc<dyn SocksConnector>).await;
     let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     login(&mut client).await;
     write_connect_domain(&mut client, &host, 9).await;
@@ -725,4 +726,194 @@ async fn shutdown_cancels_stalled_prepare() {
         finished.1
     );
     assert_eq!(stall.dropped.load(Ordering::SeqCst), 1);
+}
+
+#[derive(Clone, Default)]
+struct EchoCounts {
+    /// Bridges that returned because the client closed.
+    returned: Arc<AtomicU64>,
+    /// Bridges that ended, by return or by abort.
+    ended: Arc<AtomicU64>,
+}
+
+/// Echoes until the client closes.
+struct EchoTunnel {
+    returned: Arc<AtomicU64>,
+    ended: StallGuard,
+}
+
+#[async_trait]
+impl SocksTunnel for EchoTunnel {
+    async fn bridge(self: Box<Self>, mut client: TcpStream) {
+        let _ended = self.ended;
+        let (mut read, mut write) = client.split();
+        let _ = tokio::io::copy(&mut read, &mut write).await;
+        self.returned.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+struct EchoConnector(EchoCounts);
+
+#[async_trait]
+impl SocksConnector for EchoConnector {
+    async fn prepare(
+        &self,
+        _peer: AgentId,
+        _port: u16,
+    ) -> Result<Box<dyn SocksTunnel>, SocksConnectError> {
+        Ok(Box::new(EchoTunnel {
+            returned: Arc::clone(&self.0.returned),
+            ended: StallGuard(Arc::clone(&self.0.ended)),
+        }))
+    }
+}
+
+async fn assert_echo(client: &mut TcpStream, payload: &[u8; 4]) {
+    client.write_all(payload).await.unwrap();
+    let mut echoed = [0u8; 4];
+    client.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, payload);
+}
+
+async fn open_echo_tunnel() -> (SocksService, TcpStream, EchoCounts) {
+    let (_peer, host) = peer_host();
+    let counts = EchoCounts::default();
+    let (service, port) = spawn_service(Arc::new(EchoConnector(counts.clone()))).await;
+    let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    login(&mut client).await;
+    assert_eq!(
+        client_connect_domain(&mut client, &host, 9).await,
+        REP_SUCCEEDED
+    );
+    assert_echo(&mut client, b"ping").await;
+    (service, client, counts)
+}
+
+async fn assert_closed(client: &mut TcpStream) {
+    let mut buf = [0u8; 1];
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(1), client.read(&mut buf))
+        .await
+        .expect("the tunnel must close the client socket");
+    assert!(matches!(closed, Ok(0) | Err(_)), "{closed:?}");
+}
+
+#[tokio::test]
+async fn shutdown_and_wait_terminates_a_live_tunnel() {
+    let (service, mut client, counts) = open_echo_tunnel().await;
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        service.shutdown_and_wait(),
+    )
+    .await
+    .expect("shutdown must be bounded with a live tunnel");
+    assert_eq!(
+        counts.ended.load(Ordering::SeqCst),
+        1,
+        "the bridge must have ended before shutdown_and_wait returns"
+    );
+    assert_closed(&mut client).await;
+}
+
+#[tokio::test]
+async fn shutdown_lets_a_live_tunnel_finish_during_the_drain() {
+    let (service, mut client, counts) = open_echo_tunnel().await;
+    service.shutdown();
+    assert_echo(&mut client, b"last").await;
+    drop(client);
+    service.shutdown_and_wait().await;
+    assert_eq!(
+        counts.returned.load(Ordering::SeqCst),
+        1,
+        "a tunnel that ends inside the drain must not be aborted"
+    );
+}
+
+#[tokio::test]
+async fn drop_terminates_a_live_tunnel() {
+    let (service, mut client, counts) = open_echo_tunnel().await;
+    drop(service);
+    wait_until(&counts.ended, 1).await;
+    assert_closed(&mut client).await;
+}
+
+async fn wait_auth_failures(service: &SocksService, want: u64) {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while service.auth_failure_count() < want {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("auth failure must be counted within 2s");
+}
+
+#[tokio::test]
+async fn auth_failures_count_refused_logins_only() {
+    let (service, port) = spawn_service(Arc::new(IdleConnector)).await;
+    let connect = || async { TcpStream::connect(("127.0.0.1", port)).await.unwrap() };
+
+    let mut client = connect().await;
+    login(&mut client).await;
+    let (_peer, host) = peer_host();
+    client_connect_domain(&mut client, &host, 9).await;
+    let mut hung_up = connect().await;
+    client_greet(&mut hung_up, &[METHOD_USER_PASS]).await;
+    drop(hung_up);
+
+    for _ in 0..3 {
+        let mut client = connect().await;
+        client_greet(&mut client, &[METHOD_USER_PASS]).await;
+        assert_eq!(client_userpass(&mut client, "x0x", "wrong").await, 0x01);
+    }
+    wait_auth_failures(&service, 3).await;
+
+    let mut client = connect().await;
+    assert_eq!(
+        client_greet(&mut client, &[METHOD_NO_AUTH]).await,
+        METHOD_NO_ACCEPTABLE
+    );
+    wait_auth_failures(&service, 4).await;
+
+    let mut client = connect().await;
+    client_greet(&mut client, &[METHOD_USER_PASS]).await;
+    client.write_all(&[0x01, 0, 1, 0xFF]).await.unwrap();
+    wait_auth_failures(&service, 5).await;
+
+    service.shutdown_and_wait().await;
+    assert_eq!(service.auth_failure_count(), 5);
+    assert_eq!(service.denied_count(), 0);
+}
+
+#[tokio::test]
+async fn client_disconnected_waits_for_close_without_spinning() {
+    let (client, server) = connected_pair().await;
+    let mut wait = Box::pin(client_disconnected(&server));
+    let mut polls = 0u32;
+    let mut counted = std::future::poll_fn(|cx| {
+        polls += 1;
+        wait.as_mut().poll(cx)
+    });
+
+    let idle = tokio::time::timeout(std::time::Duration::from_millis(200), &mut counted).await;
+    assert!(idle.is_err(), "an open client is not disconnected");
+    drop(client);
+    tokio::time::timeout(std::time::Duration::from_secs(2), &mut counted)
+        .await
+        .expect("peer close must complete the wait");
+    assert!(polls < 10, "the wait must park, not spin: {polls} polls");
+}
+
+#[tokio::test]
+async fn client_disconnected_leaves_early_bytes_in_the_socket() {
+    let (mut client, mut server) = connected_pair().await;
+    client.write_all(b"x").await.unwrap();
+    let early = tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        client_disconnected(&server),
+    )
+    .await;
+    assert!(early.is_err(), "an early byte is not a disconnect");
+    let mut buf = [0u8; 1];
+    server.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"x");
 }

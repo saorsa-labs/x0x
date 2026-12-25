@@ -38,8 +38,9 @@ pub use gate::{
     evaluate_connect_gate_for_principals, ConnectDenialReason,
 };
 pub use reconnector::{
-    OnlineReconnector, ReconnectAttemptPaths, ReconnectDiagnostics, ReconnectDiagnosticsSnapshot,
-    ReconnectEstablishedPaths, ReconnectPathCounts, ReconnectorConfig,
+    BoundedRedialCounts, OnlineReconnector, ReconnectAttemptPaths, ReconnectDiagnostics,
+    ReconnectDiagnosticsSnapshot, ReconnectEstablishedPaths, ReconnectPathCounts,
+    ReconnectorConfig,
 };
 pub use resume::{
     NetworkResumeConfig, NetworkResumeDetector, NetworkResumeEvent, NetworkResumeReason,

@@ -189,6 +189,8 @@ record; the policy layer decides whether they were allowed to write it.
 
 - Do not solve local at-rest encryption in this document. This design concerns
   group-scoped sync confidentiality and authorization on the gossip path.
+  Persisted snapshots hold decrypted contents; at-rest confidentiality relies on
+  owner-only permissions (`0600` files in a `0700` directory on Unix).
 
 ## Current state
 

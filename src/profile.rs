@@ -60,12 +60,9 @@ impl OwnerProfile {
     /// # Errors
     /// Returns the underlying IO error if the record cannot be written.
     pub async fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            crate::w3h_inline::fs::create_dir_all(dir).await?;
-        }
         let bytes = serde_json::to_vec_pretty(self)
             .map_err(|e| std::io::Error::other(format!("serialize owner profile: {e}")))?;
-        write_atomically(path, &bytes).await
+        crate::secret_file::write_secret_file(path, &bytes).await
     }
 
     /// Load the owner record, if one exists.
@@ -115,9 +112,40 @@ impl SelfProfile {
     /// # Errors
     /// Returns the underlying IO error if the profile cannot be written.
     pub async fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
         let bytes = serde_json::to_vec_pretty(self)
             .map_err(|e| std::io::Error::other(format!("serialize self profile: {e}")))?;
-        write_atomically(path, &bytes).await
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let name = path.file_name().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "profile path has no file name",
+            )
+        })?;
+        crate::secret_file::ensure_secret_dir(dir)?;
+        let tmp = dir.join(format!(
+            ".{}.{}.{}.tmp",
+            name.to_string_lossy(),
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        crate::secret_file::write_staged_secret_file(&tmp, &bytes).await?;
+        if let Err(err) = rename_file(&tmp, path).await {
+            let _ = crate::w3h_inline::fs::remove_file(&tmp).await;
+            return Err(err);
+        }
+        #[cfg(unix)]
+        crate::w3h_inline::fs::File::open(dir)
+            .await?
+            .sync_all()
+            .await?;
+        #[cfg(test)]
+        crash_sim::note_durable(path);
+        Ok(())
     }
 
     /// Load the self-profile, if one exists. A missing file is an empty
@@ -266,17 +294,8 @@ pub(crate) async fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Resu
     // obligation to apply synced names once the profile save returns, so
     // a host crash must not bring back the old profile after that. fsync
     // the temp file before the rename, and the directory after it.
-    let written = async {
-        #[cfg(not(test))]
-        use tokio::io::AsyncWriteExt as _;
-        let mut file = crate::w3h_inline::fs::File::create(&tmp).await?;
-        file.write_all(bytes).await?;
-        file.sync_all().await?;
-        drop(file);
-        rename_file(&tmp, path).await
-    }
-    .await;
-    if let Err(e) = written {
+    crate::secret_file::write_staged_secret_file(&tmp, bytes).await?;
+    if let Err(e) = rename_file(&tmp, path).await {
         let _ = crate::w3h_inline::fs::remove_file(&tmp).await;
         return Err(e);
     }
@@ -534,8 +553,8 @@ impl IssuedCertRecord {
     ) -> std::io::Result<()> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
-        if let Some(dir) = path.parent() {
-            crate::w3h_inline::fs::create_dir_all(dir).await?;
+        if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            crate::secret_file::ensure_secret_dir(dir)?;
         }
         let tmp = path.with_file_name(format!(
             ".{}.{}.journal.tmp",
@@ -548,10 +567,7 @@ impl IssuedCertRecord {
         // Clear the durable mark before the first change: a failure after
         // the rename leaves new bytes that are not durable (#1542).
         durable.remove(path);
-        if let Err(e) = Self::write_synced(&tmp, content).await {
-            let _ = crate::w3h_inline::fs::remove_file(&tmp).await;
-            return Err(e);
-        }
+        Self::write_synced(&tmp, content).await?;
         if let Err(e) = rename_file(&tmp, path).await {
             let _ = crate::w3h_inline::fs::remove_file(&tmp).await;
             return Err(e);
@@ -594,13 +610,9 @@ impl IssuedCertRecord {
         }
     }
 
-    /// Write `bytes` to a new file at `path` and fsync it.
+    /// Write `bytes` to a new owner-only file at `path` and fsync it.
     async fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-        #[cfg(not(test))]
-        use tokio::io::AsyncWriteExt as _;
-        let mut file = crate::w3h_inline::fs::File::create(path).await?;
-        file.write_all(bytes).await?;
-        file.sync_all().await
+        crate::secret_file::write_staged_secret_file(path, bytes).await
     }
 
     /// Append the record `decide` returns for the journal's current lines,

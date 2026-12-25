@@ -134,7 +134,7 @@ Server-side, for every received `ExecFrame::Request`:
 
 1. **MachineId check.** The DM was delivered over a QUIC connection; `network.rs` already binds the connection to a verified peer `MachineId`. If the connection's MachineId mismatches the agent's announced MachineId, reject at the DM layer (existing `TrustEvaluator::RejectMachineMismatch` path) — never reaches exec.
 2. **AgentId check.** The DM envelope is ML-DSA-65-signed by the sender's agent key; this is verified in the existing DM path. If signature fails → existing path rejects. The exec handler trusts that the AgentId on a delivered DM is authentic.
-3. **ACL lookup.** Find the first `[[exec.allow]]` entry matching `(agent_id, machine_id)`. If none → respond with `Exit { denial_reason: Some(AgentMachineNotInAcl), ... }`. Tier 1 returns structured denial reasons on-wire for operator/testability; every denial is also recorded in the remote JSONL audit log and `/diagnostics/exec`.
+3. **ACL lookup.** Find the first `[[exec.allow]]` entry matching `(agent_id, machine_id)`. If none → respond with `Exit { denial_reason: Some(AgentMachineNotInAcl), ... }`. Tier 1 returns structured denial reasons on-wire for operator/testability; every denial is also counted in `/diagnostics/exec` and recorded, subject to a rate limit, in the remote JSONL audit log.
 4. **argv match.** Walk the matched entry's commands, accept the first match (§6.2). On no match → `ArgvNotAllowed`.
 5. **Metachar reject.** Even though we don't shell out, every argv token is checked for forbidden characters: `;`, `|`, `&`, `>`, `<`, `` ` ``, `$`, newline, null byte. Catches operator confusion and gives one extra layer if the allowlist is mis-authored. On hit → `ShellMetacharInArgv`.
 6. **Caps.** stdin size, timeout, and v1 cwd rejection. On breach → corresponding `DenialReason`.
@@ -143,7 +143,7 @@ Server-side, for every received `ExecFrame::Request`:
 9. **Stream.** Read stdout/stderr concurrently, send `Stdout`/`Stderr` frames as data arrives. Watch caps. Emit `Warning` at the warn thresholds.
 10. **Terminate.** On exit (or cancel, or duration cap), send `Exit` with full stats. Audit-log the close.
 
-The on-wire denial response is **always** the same shape (an `Exit` frame with `denial_reason: Some(_)`); only the local audit log distinguishes the cases.
+The on-wire denial response is **always** the same shape (an `Exit` frame with `denial_reason: Some(_)`); only the local audit log distinguishes the cases. An `UnverifiedSender` denial is the exception: it is counted and audited but gets no response, because the sender is only claimed.
 
 ## 6. ACL file format
 
@@ -343,7 +343,7 @@ Append-only JSONL at `audit_log_path`. One line per event. Events:
 {"ts":"...","event":"denial","request_id":"...","agent_id":"...","machine_id":"...","argv":["..."],"reason":"ArgvNotAllowed"}
 ```
 
-File is opened with `O_APPEND`, fsynced on each entry. Operator-rotatable via standard `logrotate`. The daemon does not rotate.
+File is opened with `O_APPEND`, fsynced on each entry. The daemon rotates it by size, creates it `0600`, and bounds and rate-limits denial entries; see "Audit log limits" in `docs/exec.md`. External `logrotate` still works.
 
 ### 10.2 CRDT TaskList audit (v1.1 waiver)
 

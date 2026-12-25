@@ -226,7 +226,12 @@ pub(super) async fn auth_middleware(
     if let Ok(grant) = grant {
         // Review fix #4: distinguish the DURABLE token (full authority,
         // including owner-admin acts) from a short-lived browser session
-        // bearer (read-only principal).
+        // bearer. A session is NOT read-only: it resolves to
+        // `Owner { durable: false }` and reaches every owner route,
+        // mutations included, except those refused by
+        // `requires_durable_owner` below or by a handler-side
+        // `is_durable_owner` check. Narrowing it is a breaking API change,
+        // tracked for a future release (v0.68 server auth audit, H1).
         let durable = grant == Grant::Durable;
         // Issue #446 (review round 2): owner-act surfaces require the
         // DURABLE token at the route layer — BEFORE extractors, so a
@@ -1386,19 +1391,9 @@ pub(super) async fn load_or_generate_api_token(
     rand::thread_rng().fill_bytes(&mut bytes);
     let token = hex::encode(bytes);
 
-    tokio::fs::write(&token_path, &token)
+    crate::secret_file::write_secret_file(&token_path, token.as_bytes())
         .await
         .context("failed to write api-token")?;
-
-    // Set permissions to 0600 (owner read/write only)
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(0o600);
-        tokio::fs::set_permissions(&token_path, perms)
-            .await
-            .context("failed to set api-token permissions")?;
-    }
 
     tracing::info!("API token generated at {}", token_path.display());
     Ok(token)
@@ -3065,5 +3060,31 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(valid_session.status(), StatusCode::OK);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn api_token_is_written_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("daemon_data");
+        let token = load_or_generate_api_token(&data_dir)
+            .await
+            .expect("generate api-token");
+        assert!(token.len() >= 32);
+
+        let token_path = data_dir.join("api-token");
+        let dir_mode = std::fs::metadata(&data_dir)
+            .expect("data_dir meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let file_mode = std::fs::metadata(&token_path)
+            .expect("api-token meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600);
     }
 }

@@ -1274,6 +1274,10 @@ pub(in crate::server) async fn import_agent_card(
                 cert_digest: None,
             })
             .await;
+        // The pin above is process memory only. Keep the machine with the
+        // contact too, as the other contact routes do, so that a restart
+        // does not forget which machine this contact was imported with.
+        super::contacts::seed_contact_machine(&state, agent_id).await;
     }
 
     // ADR-0023 §4: agent cards are Replaceable — latest per agent id,

@@ -70,7 +70,7 @@ pub(in crate::server) async fn exec_run(
 ) -> axum::response::Response {
     // Issue #446: initiating remote command execution is an owner act —
     // remote ACLs bound the blast radius, but the initiating authority
-    // is local. Session bearers are read-only principals (ADR-0039).
+    // is local. Session bearers do not hold it (ADR-0039).
     if !actor.is_durable_owner() {
         return durable_owner_required();
     }

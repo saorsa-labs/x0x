@@ -24,6 +24,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate as x0x;
+use x0x::connect::acl::warnings::{connect_acl_warnings, DaemonPorts};
 use x0x::connect::{ConnectAclEntrySpec, ConnectPolicy};
 use x0x::exec::{AclReloadStatus, ExecAclEntrySpec, ExecPolicy, LoadMode};
 
@@ -311,6 +312,7 @@ pub(super) struct AclSink {
     pub(super) agent: Arc<x0x::Agent>,
     pub(super) exec_service: Arc<x0x::exec::ExecService>,
     pub(super) connect_diagnostics: Arc<x0x::connect::ConnectDiagnostics>,
+    pub(super) daemon_ports: DaemonPorts,
 }
 
 /// Result of one plane's reload.
@@ -436,6 +438,8 @@ impl AclAdmin {
             sink.connect_diagnostics
                 .set_acl_summary(state.effective.summary());
             sink.connect_diagnostics
+                .set_acl_warnings(connect_acl_warnings(&state.effective, sink.daemon_ports));
+            sink.connect_diagnostics
                 .set_acl_reload_status(state.status.clone());
         }
     }
@@ -450,6 +454,18 @@ impl AclAdmin {
     fn install_exec(&self, effective: &Arc<ExecPolicy>) -> Result<(), String> {
         match self.sink.get() {
             Some(sink) => sink.exec_service.replace_policy(Arc::clone(effective)),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether [`Self::install_exec`] would accept `effective`. Only this
+    /// manager replaces the exec service's policy, always under the exec
+    /// plane mutex, so the answer holds until the caller releases it.
+    fn check_exec_installable(&self, effective: &ExecPolicy) -> Result<(), String> {
+        match self.sink.get() {
+            Some(sink) => {
+                x0x::exec::exec_reload_compatible(&sink.exec_service.current_policy(), effective)
+            }
             None => Ok(()),
         }
     }
@@ -508,16 +524,16 @@ impl AclAdmin {
         let mut state = self.exec.lock().await;
         let (value, next) = prepare_add::<ExecPlane>(&state, spec, install_has_owner)?;
         if let Some((overlay, effective)) = next {
+            // Must precede the write: an entry persisted by a refused add
+            // would silently grant exec at the next start.
+            self.check_exec_installable(&effective)
+                .map_err(AclAdminError::Internal)?;
             if let Err(e) = write_overlay(&state.overlay_path, &overlay).await {
                 // #1101: after the rename the file already holds the new
                 // overlay — commit it (and install the effective policy)
                 // so memory agrees with disk, then still fail: the write
                 // is not confirmed durable.
                 if e.crossed_rename() {
-                    // P3-3 (round 2): install failing here mirrors the
-                    // pre-existing success-path ordering below (write OK,
-                    // install fails => not committed); the on-disk overlay
-                    // applies at next start.
                     if let Err(install) = self.install_exec(&effective) {
                         return Err(AclAdminError::Internal(install));
                     }

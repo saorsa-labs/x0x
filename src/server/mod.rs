@@ -36,11 +36,13 @@ pub(crate) use instance_lock::InstanceLock;
 pub(crate) use instance_lock::{InstanceLockError, LockTarget};
 mod kv_change_events;
 mod legacy_store_migration;
+pub(crate) mod publisher_policy;
 mod report;
 pub(crate) mod reseat_scope;
 mod rider_auth;
 mod rider_inbox;
 mod routes;
+mod sender_standing;
 #[cfg(test)]
 pub(crate) fn is_server_internal_plumbing_payload_for_test(payload: &[u8]) -> bool {
     routes::named_groups::is_server_internal_plumbing_payload(payload)
@@ -901,8 +903,7 @@ async fn serve_with_options_inner(
         flush_exit,
     } = options;
     let self_update_enabled = effective_self_update_enabled(self_update_enabled, skip_update_check);
-    crate::w3h_inline::fs::create_dir_all(&config.data_dir)
-        .await
+    crate::fs_private::ensure_private_dir(&config.data_dir)
         .context("failed to create data directory")?;
 
     // Issue #601: explicit single-instance guard on the data directory.
@@ -951,8 +952,7 @@ async fn serve_with_options_inner(
 
     let identity_dir = match (&config.identity_dir, &instance_name) {
         (Some(dir), _) => {
-            crate::w3h_inline::fs::create_dir_all(dir)
-                .await
+            crate::secret_file::ensure_secret_dir(dir)
                 .context("failed to create configured identity directory")?;
             tracing::info!("Identity directory: {} (configured)", dir.display());
             Some(dir.clone())
@@ -960,8 +960,7 @@ async fn serve_with_options_inner(
         (None, Some(name)) => {
             let dir = crate::storage::x0x_instance_dir(name)
                 .context("home directory required for instance identity directory")?;
-            crate::w3h_inline::fs::create_dir_all(&dir)
-                .await
+            crate::secret_file::ensure_secret_dir(&dir)
                 .context("failed to create instance identity directory")?;
             tracing::info!("Identity directory: {}", dir.display());
             Some(dir)
@@ -1188,7 +1187,7 @@ async fn serve_with_options_inner(
     let public_group_bootstrap_outbox_path =
         config.data_dir.join("public_group_bootstrap_outbox.json");
     let treekem_dir = config.data_dir.join("treekem");
-    if let Err(e) = crate::w3h_inline::fs::create_dir_all(&treekem_dir).await {
+    if let Err(e) = crate::secret_file::ensure_secret_dir(&treekem_dir) {
         tracing::warn!(
             "failed to create TreeKEM snapshot dir {}: {e}",
             treekem_dir.display()
@@ -1634,6 +1633,10 @@ async fn serve_with_options_inner(
             agent: Arc::clone(&agent),
             exec_service: Arc::clone(&exec_service),
             connect_diagnostics: Arc::clone(&connect_diagnostics),
+            daemon_ports: x0x::connect::acl::warnings::DaemonPorts {
+                api: actual_api_addr.port(),
+                socks: config.socks.listen.map(|addr| addr.port()),
+            },
         })
         .await;
 
@@ -3294,9 +3297,7 @@ async fn serve_with_options_inner(
         bg_tasks.push((
             "file_transfer_listener",
             spawn_built(move || async move {
-                if let Err(e) =
-                    crate::w3h_inline::fs::create_dir_all(&file_state.transfers_dir).await
-                {
+                if let Err(e) = crate::fs_private::ensure_private_dir(&file_state.transfers_dir) {
                     tracing::error!("Failed to create transfers dir: {e}");
                 }
                 let mut rx = file_state.agent.subscribe_direct();
@@ -8888,6 +8889,103 @@ targets = [\"127.0.0.1:22\"]
         .await
         .expect("SOCKS port must be free after startup failure");
         drop(rebound);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod connect_acl_warning_tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    use crate::connect::{load_connect_policy, LoadMode};
+    use crate::server::{serve_with_options, DaemonConfig, ServeOptions};
+
+    const RISKY_ACL: &str = "[connect]\nenabled = true\n[[connect.allow]]\n\
+         principal = \"owner\"\ntargets = [\"127.0.0.1:1-65535\"]\n";
+    const NARROW_ACL: &str = "[connect]\nenabled = true\n[[connect.allow]]\n\
+         principal = \"owner\"\ntargets = [\"127.0.0.1:22\"]\n";
+
+    /// A risky ACL still loads and starts the daemon; its findings are in
+    /// `/diagnostics/connect` and go away on reload once the file is fixed.
+    #[tokio::test]
+    async fn risky_acl_starts_with_warnings_that_clear_on_reload() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let acl_path = dir.path().join("connect-acl.toml");
+        std::fs::write(&acl_path, RISKY_ACL).expect("write acl");
+        std::fs::set_permissions(&acl_path, std::fs::Permissions::from_mode(0o666))
+            .expect("chmod acl");
+        let mut config = DaemonConfig {
+            data_dir: dir.path().to_path_buf(),
+            identity_dir: Some(dir.path().join("identity")),
+            api_address: "127.0.0.1:0".parse().expect("loopback api address"),
+            bind_address: "127.0.0.1:0".parse().expect("loopback quic address"),
+            bootstrap_peers: Some(Vec::new()),
+            network_id: Some("connect-acl.warnings".to_string()),
+            mdns_enabled: false,
+            ..DaemonConfig::default()
+        };
+        config.history.enabled = false;
+        let options = ServeOptions {
+            skip_update_check: true,
+            cli_no_port_mapping: true,
+            cli_disable_peer_cache: true,
+            self_update_enabled: false,
+            connect_policy: load_connect_policy(Some(&acl_path), LoadMode::ExplicitPath)
+                .await
+                .expect("risky ACL is still accepted"),
+            ..ServeOptions::default()
+        };
+        let handle =
+            tokio::time::timeout(Duration::from_secs(30), serve_with_options(config, options))
+                .await
+                .expect("serve within 30 s")
+                .expect("hermetic serve");
+        let addr = handle.local_addr();
+        let token = std::fs::read_to_string(dir.path().join("api-token")).expect("api token");
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .expect("http client");
+        let warnings = || async {
+            let body: serde_json::Value = client
+                .get(format!("http://{addr}/diagnostics/connect"))
+                .bearer_auth(token.trim())
+                .send()
+                .await
+                .expect("diagnostics request")
+                .json()
+                .await
+                .expect("diagnostics json");
+            serde_json::from_value::<Vec<String>>(body["acl_warnings"].clone())
+                .expect("acl_warnings is a list of strings")
+        };
+
+        let before = warnings().await;
+        assert_eq!(before.len(), 3, "{before:?}");
+        assert!(before[0].contains("spans 65535 ports"), "{before:?}");
+        assert!(
+            before[1].contains(&format!("REST API port {}", addr.port())),
+            "the bound port is used, not the configured 0: {before:?}"
+        );
+        assert!(before[2].contains("mode 0666"), "{before:?}");
+
+        std::fs::write(&acl_path, NARROW_ACL).expect("narrow acl");
+        std::fs::set_permissions(&acl_path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod acl");
+        let reload = client
+            .post(format!("http://{addr}/acl/reload"))
+            .bearer_auth(token.trim())
+            .send()
+            .await
+            .expect("reload request");
+        assert!(reload.status().is_success(), "{}", reload.status());
+        let after = warnings().await;
+        assert!(after.is_empty(), "{after:?}");
+
+        tokio::time::timeout(Duration::from_secs(30), handle.shutdown_and_wait())
+            .await
+            .expect("shutdown within 30 s")
+            .expect("clean shutdown");
     }
 }
 

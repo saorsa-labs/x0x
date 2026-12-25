@@ -2,8 +2,6 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::io::AsyncWriteExt as _;
 
 /// File name of the owner record, sibling of the `user.key` it describes.
 pub const OWNER_PROFILE_FILE: &str = "owner.json";
@@ -72,12 +70,12 @@ impl OwnerProfile {
     /// # Errors
     /// Returns the underlying IO error if the record cannot be written.
     pub async fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            tokio::fs::create_dir_all(dir).await?;
-        }
         let bytes = serde_json::to_vec_pretty(self)
             .map_err(|e| std::io::Error::other(format!("serialize owner profile: {e}")))?;
-        write_atomically(path, &bytes).await
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || crate::secret_file::write_secret_file(&path, &bytes))
+            .await
+            .map_err(std::io::Error::other)?
     }
 
     /// Load the owner record, if one exists.
@@ -94,40 +92,6 @@ impl OwnerProfile {
             Err(e) => Err(e),
         }
     }
-}
-
-async fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let name = path.file_name().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "profile path has no file name",
-        )
-    })?;
-    let tmp = dir.join(format!(
-        ".{}.{}.{}.tmp",
-        name.to_string_lossy(),
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    let written = async {
-        let mut file = tokio::fs::File::create(&tmp).await?;
-        file.write_all(bytes).await?;
-        file.sync_all().await?;
-        tokio::fs::rename(&tmp, path).await
-    }
-    .await;
-    if let Err(e) = written {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(e);
-    }
-    #[cfg(unix)]
-    tokio::fs::File::open(dir).await?.sync_all().await?;
-    Ok(())
 }
 
 #[cfg(test)]

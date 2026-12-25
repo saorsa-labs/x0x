@@ -2933,6 +2933,11 @@ async fn daemon_api_diagnostics_connect() {
     assert!(r["streams_allowed"].is_number());
     assert!(r["streams_denied"].is_number());
     assert!(r["denial_breakdown"].is_object());
+    assert!(r["reconnect"].is_object());
+    assert!(r["reconnect"]["bounded_redial"].is_object());
+    assert!(r["reconnect"]["bounded_redial"]["attempts"].is_number());
+    assert!(r["reconnect"]["bounded_redial"]["successes"].is_number());
+    assert!(r["reconnect"]["bounded_redial"]["superseded"].is_number());
 }
 
 #[tokio::test]
@@ -3251,6 +3256,8 @@ async fn daemon_api_streams() {
         .unwrap();
     assert_eq!(r["active_streams"], 0);
     assert_eq!(r["connect_failed"], 0);
+    assert_eq!(r["socks_denied"], 0);
+    assert_eq!(r["socks_auth_failures"], 0);
     assert!(r["connect"].is_object(), "connect-ACL snapshot present");
 }
 

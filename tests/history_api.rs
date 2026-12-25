@@ -2,6 +2,9 @@
 //!
 //! `#[ignore]` — these boot real x0xd daemons via the shared cluster
 //! harness. Run with: `cargo nextest run --test history_api -- --ignored`.
+//!
+//! Alice and Bob are strangers, so Bob subscribes with `publishers: "anyone"`
+//! to opt out of the trusted-only default (#2473).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -68,7 +71,10 @@ async fn rest_history_list_search_stats_purge_roundtrip() {
 
     // Recording happens on the REST-subscription ingest (local opt-in).
     let resp = bob
-        .post("/subscribe", serde_json::json!({ "topic": &topic }))
+        .post(
+            "/subscribe",
+            serde_json::json!({ "topic": &topic, "publishers": "anyone" }),
+        )
         .await;
     assert!(resp.status().is_success(), "subscribe failed");
     tokio::time::sleep(Duration::from_secs(2)).await; // gossip sub propagation
@@ -164,7 +170,10 @@ async fn ws_backfill_then_live_no_gap_no_dup() {
     let (alice, bob) = (&pair.alice, &pair.bob);
 
     let resp = bob
-        .post("/subscribe", serde_json::json!({ "topic": &topic }))
+        .post(
+            "/subscribe",
+            serde_json::json!({ "topic": &topic, "publishers": "anyone" }),
+        )
         .await;
     assert!(resp.status().is_success());
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -207,6 +216,7 @@ async fn ws_backfill_then_live_no_gap_no_dup() {
         serde_json::json!({
             "type": "subscribe",
             "topics": [&topic],
+            "publishers": "anyone",
             "backfill": { "limit": 100 },
         })
         .to_string(),
@@ -288,7 +298,10 @@ async fn history_backpressure_smoke() {
     let (alice, bob) = (&pair.alice, &pair.bob);
 
     let resp = bob
-        .post("/subscribe", serde_json::json!({ "topic": &topic }))
+        .post(
+            "/subscribe",
+            serde_json::json!({ "topic": &topic, "publishers": "anyone" }),
+        )
         .await;
     assert!(resp.status().is_success());
     tokio::time::sleep(Duration::from_secs(2)).await;

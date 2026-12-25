@@ -80,6 +80,8 @@ Supported templates:
 
 Any other `<...>` token is a parse error.
 
+Prefer a literal absolute path for `argv[0]` (`/usr/bin/systemctl`, not `systemctl`). A relative name is looked up in the daemon's fixed `PATH`, which starts with `/usr/local/sbin` and `/usr/local/bin`, so anyone who can write there can replace the command. A template as `argv[0]` lets the remote requester choose the program. Both still load, but `x0xd` logs a warning each time it loads the entry (including under `--check`). The request must send the same `argv[0]` as the ACL.
+
 ### `principal = "owner"` (ADR-0070 §1)
 
 An entry may name the owner principal instead of an exact pair:
@@ -135,7 +137,7 @@ x0x acl reload                  # also SIGHUP
 - Requests already admitted keep the policy they were checked against.
 - As for connect, the overlay only adds access. A malformed `exec-overlay.json` leaves the daemon running on the floor alone, is reported under `acl_reload.overlay_error` in `/diagnostics/exec`, and blocks API writes (`409`) until a reload succeeds. Overlay writes are atomic and `0600`.
 
-Every request argv token is also checked for shell metacharacters (`;`, `|`, `&`, `>`, `<`, backtick, `$`, newline, and NUL). This is defence in depth; commands are still spawned without a shell.
+Every request argv token is also checked for shell metacharacters (`;`, `|`, `&`, `>`, `<`, backtick, `$`, newline, and NUL). This is defence in depth; commands are still spawned without a shell. The list is advisory and incomplete by design: `*`, `?`, `~`, quotes, parentheses, backslash and carriage return are allowed, because an ACL literal may contain them. The exact argv match is the real control.
 
 ## CLI
 
@@ -207,7 +209,7 @@ Response:
 }
 ```
 
-Denials are returned as a normal terminal result with `denial_reason` set, for example `"argv_not_allowed"`.
+Denials are returned as a normal terminal result with `denial_reason` set, for example `"argv_not_allowed"`. The exception is `unverified_sender`: the target drops the request without a reply, because the sender is only claimed, so the caller times out. The target counts it in `denial_breakdown`.
 
 Set `"async": true` to get `202` with a `request_id` at once. The run continues when the client disconnects, and the daemon pushes `exec.completed` when it ends. Limits and event fields: [Async runs](api-reference.md#async-runs).
 
@@ -237,6 +239,13 @@ Reports whether exec is enabled, active session counts, denial/cap counters, rec
 - The client renews a short exec lease while waiting. If renewals stop, the remote child is terminated.
 - Cancellation and lease expiry send SIGTERM first, then SIGKILL after the grace window.
 - Audit events are appended to `audit_log_path` as JSONL and fsynced per entry.
+
+## Audit log limits
+
+- **Size:** the daemon rotates the log before it would pass 16 MiB and keeps four older files, `<audit_log_path>.1` (newest) to `.4`. Export the log if you need longer retention. External rotation such as `logrotate` still works, because the log is reopened for each entry.
+- **Permissions (Unix):** the log is created `0600`, and any directory the daemon creates for it is `0700`. An existing looser log is changed to `0600` at the next entry, so a log shipper that reads it as another user needs its own access. An existing directory is not changed.
+- **Denied requests:** the recorded `argv` is cut to 256 bytes and 32 tokens, with `"argv_truncated": true` when something was cut. At most 5 denials a minute are written for each verified, trusted sender. All `unverified_sender` denials share one such budget, and so do all `trust_rejected` denials. `spawn_failed` is always written.
+- **Suppressed denials:** denials over the budget are totalled in a `denials_suppressed` event (`count`, with `agent_id` or `reason`), written about every 30 seconds and at shutdown. `/diagnostics/exec` counts them in `totals.audit_denials_suppressed`; `requests_denied` and `denial_breakdown` still count every denial.
 
 ## Audit mirror v1.1 waiver
 

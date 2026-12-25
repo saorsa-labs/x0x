@@ -214,7 +214,16 @@ pub fn received_file_base_name(raw_filename: &str, fallback: &str) -> String {
 }
 
 /// Build the final received filename used by the daemon.
+///
+/// A `transfer_id` that is empty or has characters other than ASCII letters,
+/// digits, `-` and `_` is replaced by `transfer`, so the result is always a
+/// single path component.
 pub fn received_file_output_name(transfer_id: &str, raw_filename: &str) -> String {
+    let id_is_safe = !transfer_id.is_empty()
+        && transfer_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    let transfer_id = if id_is_safe { transfer_id } else { "transfer" };
     let base_name = received_file_base_name(raw_filename, transfer_id);
     let id_prefix = transfer_id.get(..8).unwrap_or(transfer_id);
     format!("{id_prefix}_{base_name}")
@@ -557,6 +566,45 @@ mod tests {
         assert_eq!(decoded.direction, TransferDirection::Sending);
         assert_eq!(decoded.status, TransferStatus::InProgress);
         assert_eq!(decoded.chunk_size, 32768);
+    }
+
+    #[test]
+    fn received_file_output_name_keeps_safe_transfer_ids() {
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        assert_eq!(received_file_output_name(uuid, "a.txt"), "550e8400_a.txt");
+        assert_eq!(
+            received_file_output_name(uuid, ".."),
+            format!("550e8400_{uuid}")
+        );
+        assert_eq!(received_file_output_name("tx_1", "a.txt"), "tx_1_a.txt");
+    }
+
+    #[test]
+    fn received_file_output_name_replaces_malformed_transfer_ids() {
+        for id in [
+            "",
+            "..",
+            "../../ab",
+            "/etc/passwd",
+            "..\\..\\ab",
+            "ab\0cdefgh",
+            "ab\ncdefgh",
+            "abcdefgé",
+            "ééééé",
+            "日本語",
+            "550e8400/../../x",
+        ] {
+            assert_eq!(
+                received_file_output_name(id, "a.txt"),
+                "transfer_a.txt",
+                "{id:?}"
+            );
+            assert_eq!(
+                received_file_output_name(id, ".."),
+                "transfer_transfer",
+                "the base-name fallback must not reuse {id:?}"
+            );
+        }
     }
 
     #[test]

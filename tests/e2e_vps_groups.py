@@ -155,7 +155,10 @@ class X0xClient:
         return self._req("GET", "/agent")
 
     def subscribe(self, topic: str) -> Dict[str, Any]:
-        return self._req("POST", "/subscribe", body={"topic": topic})
+        # Fleet daemons are strangers: opt out of the trusted-only default (#2473).
+        return self._req(
+            "POST", "/subscribe", body={"topic": topic, "publishers": "anyone"},
+        )
 
     def publish(self, topic: str, payload: bytes) -> Dict[str, Any]:
         return self._req(
