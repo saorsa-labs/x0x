@@ -131,20 +131,20 @@ curl -X POST "http://$API/groups/<gid>/secure/encrypt" -H "Authorization: Bearer
 
 ### 4.4 Delegation (ADR-0040)
 
-Delegate bounded, expiring authority to another agent **in a SignedPublic group** (`public_open` / `public_announce`). One signed envelope on the group bus; auditable in durable history after the fact.
+Delegate bounded, expiring authority to another agent **in a SignedPublic group** (`public_open` / `public_announce`). One signed envelope on the group bus; auditable in durable history.
 
 ```bash
 x0x group delegate <GROUP_ID> --to-agent <AGENT_ID> --scope send_as --expiry-ms <unix-ms>
 curl -X POST "http://$API/groups/<gid>/delegate" -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"to_agent":"<64-hex>","scope":"send_as","expiry_ms":1790000000000}'
 # 200 ONLY after the carrier commits to durable history -> {delegation_digest, effective:true, effectiveness:"durable_group_history"}
-# The DM handoff to the delegate is a best-effort notification, reported in "notification".
+# The DM handoff to the delegate is best-effort, reported in "notification".
 
 x0x group delegations <GROUP_ID>          # GET /groups/<gid>/delegations — re-derived from durable history
 ```
 
 - Scopes: `send_as` (verb `send_public_message`) or `task_execute` (verbs `claim`, `complete`; requires `task` = hex TaskId).
-- Re-delegation via `parent` = parent delegation digest; **depth caps at 2** (A→B→C, not further).
-- Acting as the delegate: the delegate sends with its OWN key; receivers verify actor/delegator from the signed envelope — forged actor or digest → 409. Revoking a member auto-expires their delegations and re-keys the space.
+- Re-delegation via `parent` = parent delegation digest; **depth caps at 2** (A→B→C).
+- The delegate sends with its OWN key; receivers verify actor/delegator from the signed envelope — forged actor or digest → 409. Revoking a member auto-expires their delegations and re-keys the space.
 
 Back to [SKILL.md](../../SKILL.md).
