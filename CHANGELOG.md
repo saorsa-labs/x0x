@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **Fewer bootstrap seed links (#2892):** a node now uses the bootstrap seeds as a fallback, not as permanent peers. No wire format, public API or config change.
+  - A restart dials cached non-seed peers first.
+  - If those give fewer than 3 usable peers, the node dials seeds in random order, at most two at a time, and stops at 3.
+  - A node with at least 6 admitted non-seed peers for 60 s closes its unneeded seed links, one per 15 s. It keeps links that carry a relay session and peers in `pinned_bootstrap_peers`. Seeds and `Full` nodes keep all their seed links.
+  - A seed no longer redials a client that closed the link on purpose. Until the seeds run this version, they can reopen a closed link.
+
 ## [0.69.0] - 2026-12-26
 
 ### Added
