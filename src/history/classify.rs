@@ -185,6 +185,14 @@ fn classify_dm_detailed(payload: &[u8]) -> (DmContentClassification, DmPayloadCl
         );
     }
 
+    // #2879: typing indicators are never stored, malformed ones included.
+    if crate::typing::is_typing_payload(payload) {
+        return (
+            DmContentClassification::protocol("protocol/typing"),
+            DmPayloadClass::Ephemeral,
+        );
+    }
+
     // Typed byte-prefix frames: plumbing families with their own durable
     // surfaces (group ingest, KV store, exec audit log, card import).
     if payload
@@ -1573,6 +1581,12 @@ mod tests {
                 crate::connect_requests::CONNECT_ACCEPT_DM_PREFIX,
                 crate::connect_requests::CONNECT_ACCEPT_DM_PREFIX.to_vec(),
                 "protocol/connect_request",
+                false,
+            ),
+            (
+                crate::typing::TYPING_DM_PREFIX,
+                crate::typing::encode_typing(true),
+                "protocol/typing",
                 false,
             ),
         ];

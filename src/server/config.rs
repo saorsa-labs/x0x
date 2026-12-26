@@ -62,6 +62,7 @@ const ROOT_OWNED_KEYS: &[&str] = &[
     "rendezvous_validity_ms",
     "show_parked",
     "skip_legacy_dm_bus",
+    "typing_indicators_enabled",
     "user_key_path",
     "zero_peer_restart_secs",
 ];

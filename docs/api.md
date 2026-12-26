@@ -143,6 +143,7 @@ token (`Authorization: Bearer …`). The token is auto-discovered from
 | POST | `/agents/connect` | `x0x direct connect` | Connect to an agent (peer-ID hole-punching) |
 | POST | `/machines/connect` | `x0x machines connect` | Connect directly to a machine endpoint |
 | POST | `/direct/send` | `x0x direct send` | Send a direct message |
+| POST | `/direct/typing` | `x0x direct typing` | Send an ephemeral typing indicator (opt-in) |
 | GET | `/direct/connections` | `x0x direct connections` | List direct connections |
 | GET | `/direct/events` | `x0x direct events` | SSE direct-message stream |
 

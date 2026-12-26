@@ -321,6 +321,18 @@ fn send_outcome_line(
     }
 }
 
+/// `x0x direct typing` — POST /direct/typing
+pub async fn typing(client: &DaemonClient, agent_id: &str, active: Option<bool>) -> Result<()> {
+    client.ensure_running().await?;
+    let mut body = serde_json::json!({ "agent_id": agent_id });
+    if let Some(active) = active {
+        body["active"] = serde_json::json!(active);
+    }
+    let resp = client.post("/direct/typing", &body).await?;
+    print_value(client.format(), &resp);
+    Ok(())
+}
+
 /// `x0x direct connections` — GET /direct/connections
 pub async fn connections(client: &DaemonClient) -> Result<()> {
     client.run_get("/direct/connections").await

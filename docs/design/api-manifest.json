@@ -1,5 +1,5 @@
 {
-  "endpoint_count": 270,
+  "endpoint_count": 271,
   "endpoints": [
     {
       "category": "status",
@@ -2575,6 +2575,30 @@
     },
     {
       "category": "direct",
+      "cli_name": "direct typing",
+      "description": "Send one ephemeral typing indicator on a live direct connection (needs typing_indicators_enabled; never dials, queues or stores)",
+      "method": "POST",
+      "path": "/direct/typing",
+      "request": {
+        "fields": [
+          {
+            "cli": "AGENT_ID",
+            "in": "body",
+            "name": "agent_id",
+            "required": true
+          },
+          {
+            "cli": "bool-value",
+            "in": "body",
+            "name": "active",
+            "required": false
+          }
+        ],
+        "kind": "fields"
+      }
+    },
+    {
+      "category": "direct",
       "cli_name": "direct connections",
       "description": "List direct connections",
       "method": "GET",
@@ -4423,6 +4447,12 @@
             "cli": "default",
             "in": "query",
             "name": "include_protocol",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "include_typing",
             "required": false
           }
         ],

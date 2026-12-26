@@ -8506,6 +8506,41 @@ impl NetworkNode {
     where
         F: FnOnce() -> bool + Send,
     {
+        self.write_direct_on_live_generation(peer_id, sender_agent_id, payload, admit)
+            .await?;
+        self.note_connection_pool_activity(*peer_id).await;
+        Ok(())
+    }
+
+    /// Send ONE direct message frame to `peer_id` only if it is connected now
+    /// (#2879). Like [`Self::send_direct_pinned`] it never dials, retries or
+    /// reconnects. It also leaves the connection-pool entry alone, so the send
+    /// itself neither refreshes the idle deadline nor evicts another peer.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NetworkError` if there is no live connection generation or the
+    /// write fails.
+    pub(crate) async fn send_direct_live_only(
+        &self,
+        peer_id: &AntPeerId,
+        sender_agent_id: &[u8; 32],
+        payload: &[u8],
+    ) -> NetworkResult<()> {
+        self.write_direct_on_live_generation(peer_id, sender_agent_id, payload, || true)
+            .await
+    }
+
+    async fn write_direct_on_live_generation<F>(
+        &self,
+        peer_id: &AntPeerId,
+        sender_agent_id: &[u8; 32],
+        payload: &[u8],
+        admit: F,
+    ) -> NetworkResult<()>
+    where
+        F: FnOnce() -> bool + Send,
+    {
         if payload.len() > crate::direct::MAX_DIRECT_QUIC_PAYLOAD_BYTES {
             return Err(NetworkError::PayloadTooLarge {
                 size: payload.len(),
@@ -8551,7 +8586,6 @@ impl NetworkNode {
         self.bandwidth
             .record_sent(BandwidthKind::Direct, counted_bytes);
         reservation.commit(counted_bytes);
-        self.note_connection_pool_activity(*peer_id).await;
         Ok(())
     }
 
@@ -11541,6 +11575,56 @@ mod tests {
     }
 
     // #1964 request 5 ------------------------------------------------------
+
+    /// #2879: a live-only send fails without a connection instead of dialling,
+    /// and a delivered one leaves the pool's last-used time alone.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn live_only_send_never_dials_or_refreshes_the_pool() {
+        let plane = "issue2879-live-only";
+        let fabric = sim::SimFabric::new(2879);
+        sim::register(plane, &fabric);
+        let config = |host: u8| NetworkConfig {
+            bind_addr: Some(SocketAddr::from(([198, 18, 0, host], 5483))),
+            network_id: Some(plane.to_string()),
+            bootstrap_nodes: Vec::new(),
+            mdns_enabled: false,
+            port_mapping_enabled: false,
+            ..NetworkConfig::default()
+        };
+        let a = NetworkNode::new(config(1), None, None).await.unwrap();
+        let b = NetworkNode::new(config(2), None, None).await.unwrap();
+        let peer_b = b.peer_id();
+        let sender = [7u8; 32];
+        let frame = crate::typing::encode_typing(true);
+
+        assert!(a
+            .send_direct_live_only(&peer_b, &sender, &frame)
+            .await
+            .is_err());
+        assert!(!a.is_connected(&peer_b).await);
+        assert_eq!(a.bandwidth_usage().sent_bytes.direct, 0);
+
+        a.connect_addr(SocketAddr::from(([198, 18, 0, 2], 5483)))
+            .await
+            .unwrap();
+        let last_used = |node: &NetworkNode| {
+            let pool = node.connection_pool.inner.lock().unwrap();
+            pool.peers.get(&peer_b).map(|entry| entry.last_used)
+        };
+        let before = last_used(&a);
+        assert!(before.is_some());
+        a.send_direct_live_only(&peer_b, &sender, &frame)
+            .await
+            .unwrap();
+        assert_eq!(last_used(&a), before);
+        let (_, received) = tokio::time::timeout(Duration::from_secs(5), b.recv_direct())
+            .await
+            .expect("the frame arrives")
+            .expect("the direct channel stays open");
+        assert_eq!(&received[32..], &frame[..]);
+        a.shutdown().await;
+        b.shutdown().await;
+    }
 
     /// #1964 request 5: the transport funnels meter real frames. A direct
     /// DM and a relayed-DM frame crossing the simulated fabric must move

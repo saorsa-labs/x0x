@@ -49,7 +49,7 @@ pub const GROUP_PREDECESSOR_RELAY_DM_PREFIX: &[u8] = b"X0X-GROUP-PREDECESSOR-REL
 ///
 /// `PUBLIC_GROUP_BOOTSTRAP_DM_PREFIX` is defined in the server layer; its
 /// literal is repeated here and pinned equal by a server-side test.
-pub(crate) const PRODUCTION_TYPED_DM_PREFIXES: [&[u8]; 23] = [
+pub(crate) const PRODUCTION_TYPED_DM_PREFIXES: [&[u8]; 24] = [
     crate::exec::EXEC_DM_PREFIX,
     GROUP_PREDECESSOR_RELAY_DM_PREFIX,
     crate::share_grant::SHARE_GRANT_DM_PREFIX,
@@ -73,6 +73,7 @@ pub(crate) const PRODUCTION_TYPED_DM_PREFIXES: [&[u8]; 23] = [
     x0x_identity::cert_disclosure::CERT_DISCLOSURE_V1_PREFIX,
     crate::connect_requests::CONNECT_REQUEST_DM_PREFIX,
     crate::connect_requests::CONNECT_ACCEPT_DM_PREFIX,
+    crate::typing::TYPING_DM_PREFIX,
 ];
 
 /// Whether these bytes claim one of the production typed-DM protocols
@@ -5139,6 +5140,11 @@ impl InboxPipeline {
             self.dm.record_incoming_decode_failed();
             return;
         }
+        // #2879: typing indicators are valid only on a live direct connection.
+        // Dropped before the reverse-ACK warm-up, so nothing is acknowledged.
+        if crate::typing::is_typing_payload(&plaintext.payload) {
+            return;
+        }
         if ack_legacy_bus {
             let kind = crate::direct::classify_dm_bus_payload_kind(&plaintext.payload);
             self.dm
@@ -7580,6 +7586,51 @@ pub(crate) mod tests {
             .expect("delivery wait")
             .expect("ordinary DM delivered");
         assert_eq!(shown.payload, ordinary);
+    }
+
+    /// #2879: a typing indicator that arrives over gossip is dropped on both
+    /// protocol versions: no delivery, no typing event, no dedupe or ACK
+    /// state, and no history row.
+    #[tokio::test]
+    async fn gossip_typing_indicator_is_dropped_without_ack_or_history() {
+        let sender = test_keypair();
+        let machine = MachineId([0xE7; 32]);
+        let mut harness = make_inbox_harness(&sender, Some(machine), None).await;
+        let _service = attach_history(&mut harness);
+        let history = harness.pipeline.history.clone().expect("history handle");
+        let mut typing = harness.pipeline.dm.subscribe_typing();
+
+        for (seed, version) in [(0x91, DM_PROTOCOL_V1), (0x92, DM_PROTOCOL_DURABLE_ACK)] {
+            let mut envelope = craft_unsigned_payload_envelope_versioned(
+                &harness,
+                &sender,
+                machine,
+                seed,
+                version,
+                crate::typing::encode_typing(true),
+            );
+            sign_envelope_with_agent(&mut envelope, &sender);
+            let key = envelope.dedupe_key();
+            let body = match envelope.body.clone() {
+                DmBody::Payload(p) => p,
+                _ => panic!("payload body"),
+            };
+            harness
+                .pipeline
+                .handle_payload(
+                    envelope,
+                    body,
+                    machine,
+                    PayloadOrigin::Retained,
+                    sender.public_key().as_bytes().to_vec(),
+                    false,
+                )
+                .await;
+            assert_no_delivery(&mut harness.receiver).await;
+            assert!(typing.try_recv().is_err());
+            assert!(harness.pipeline.cache.lookup(&key).is_none());
+            assert!(committed_rows(&history, &sender, seed).is_empty());
+        }
     }
 
     /// ADR 0080 §4 on the GOSSIP v2-durable path: the same ownership — with
