@@ -83,6 +83,26 @@ pub async fn revocations(client: &DaemonClient, agent_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// `x0x contacts allow-dm` — POST /contacts/:agent_id/dm-allow
+pub async fn allow_dm(client: &DaemonClient, agent_id: &str) -> Result<()> {
+    client.ensure_running().await?;
+    let resp = client
+        .post(
+            &format!("/contacts/{agent_id}/dm-allow"),
+            &serde_json::json!({}),
+        )
+        .await?;
+    print_value(client.format(), &resp);
+    Ok(())
+}
+
+/// `x0x contacts revoke-dm` — DELETE /contacts/:agent_id/dm-allow
+pub async fn revoke_dm(client: &DaemonClient, agent_id: &str) -> Result<()> {
+    client
+        .run_delete(&format!("/contacts/{agent_id}/dm-allow"))
+        .await
+}
+
 /// `x0x contacts prune` — POST /contacts/prune
 pub async fn prune(
     client: &DaemonClient,

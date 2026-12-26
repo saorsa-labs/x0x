@@ -1,5 +1,5 @@
 {
-  "endpoint_count": 263,
+  "endpoint_count": 265,
   "endpoints": [
     {
       "category": "status",
@@ -485,6 +485,26 @@
       "description": "List all revocation records held by this daemon",
       "method": "GET",
       "path": "/identity/revocations",
+      "request": {
+        "kind": "none"
+      }
+    },
+    {
+      "category": "contacts",
+      "cli_name": "contacts allow-dm",
+      "description": "Accept direct messages from an agent without trusting it",
+      "method": "POST",
+      "path": "/contacts/:agent_id/dm-allow",
+      "request": {
+        "kind": "none"
+      }
+    },
+    {
+      "category": "contacts",
+      "cli_name": "contacts revoke-dm",
+      "description": "Remove the local DM-allow record of an agent",
+      "method": "DELETE",
+      "path": "/contacts/:agent_id/dm-allow",
       "request": {
         "kind": "none"
       }
@@ -2569,6 +2589,12 @@
             "cli": "default",
             "in": "body",
             "name": "trust_sender",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "allow_dm",
             "required": false
           },
           {

@@ -1237,6 +1237,80 @@ impl OwnerTrust {
         }
     }
 
+    /// Whether a local DM-allow record admits direct messages from
+    /// `(agent_id, machine_id)`.
+    ///
+    /// The pair must be proven the way a ShareGrant holder's is: an
+    /// authenticated origin, binding or usable evidence. A block, a pin
+    /// mismatch or a revocation wins, and the record's owner must be the
+    /// agent's verified owner now.
+    pub(crate) async fn local_dm_allow_eval(
+        &self,
+        contact_store: &RwLock<ContactStore>,
+        discovery_cache: &RwLock<HashMap<AgentId, DiscoveredAgent>>,
+        revocation_set: &RwLock<RevocationSet>,
+        agent_id: &AgentId,
+        machine_id: &MachineId,
+        origin_authenticated: bool,
+    ) -> NonblockingEval<bool> {
+        let Some(record) = contact_store.read().await.dm_allow(agent_id) else {
+            return NonblockingEval::Done(false);
+        };
+        if !origin_authenticated {
+            match crate::dm_inbox::authenticated_machine_binding(&self.bindings, agent_id).await {
+                Some(bound) if bound == *machine_id => {}
+                Some(_) => return NonblockingEval::Done(false),
+                None => {
+                    let Some(runtime) = self.evidence() else {
+                        return NonblockingEval::Done(false);
+                    };
+                    if !runtime.ready_now() {
+                        return NonblockingEval::Busy;
+                    }
+                    let now_ms = self.now_unix_secs().saturating_mul(1000);
+                    match runtime.try_usable(*agent_id, *machine_id, now_ms) {
+                        Ok(Some(_)) => {}
+                        Ok(None) => return NonblockingEval::Done(false),
+                        Err(()) => return NonblockingEval::Busy,
+                    }
+                }
+            }
+        }
+        if let Some(owner) = record.owner {
+            match self
+                .try_verified_sender_owner(discovery_cache, revocation_set, agent_id, machine_id)
+                .await
+            {
+                NonblockingEval::Done(Some(current)) if current == owner => {}
+                NonblockingEval::Done(_) => return NonblockingEval::Done(false),
+                NonblockingEval::Busy => return NonblockingEval::Busy,
+            }
+        }
+        {
+            let revoked = revocation_set.read().await;
+            if revoked.revocation_resync_required()
+                || revoked.is_agent_revoked(agent_id)
+                || revoked.is_machine_revoked(machine_id)
+                || revoked.is_binding_revoked(agent_id, machine_id)
+            {
+                return NonblockingEval::Done(false);
+            }
+        }
+        // Last contact read, as in `evaluate_pair`: a block, a re-pin or a
+        // removal that landed during the checks above wins.
+        let contacts = contact_store.read().await;
+        let decision = TrustEvaluator::new(&contacts).evaluate(&TrustContext {
+            agent_id,
+            machine_id,
+        });
+        NonblockingEval::Done(
+            !matches!(
+                decision,
+                TrustDecision::RejectBlocked | TrustDecision::RejectMachineMismatch
+            ) && contacts.dm_allow(agent_id) == Some(record),
+        )
+    }
+
     /// Like [`Self::evaluate_pair`], but when `origin_authenticated` is true
     /// (a freshly attested DM envelope or verified raw-QUIC transport binding),
     /// the authenticated origin satisfies the binding check even if the binding

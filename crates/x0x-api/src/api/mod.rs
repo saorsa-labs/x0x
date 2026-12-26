@@ -1422,6 +1422,24 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         request: RequestSpec::None,
         retry_safe: true,
     },
+    EndpointDef {
+        method: Method::Post,
+        path: "/contacts/:agent_id/dm-allow",
+        cli_name: "contacts allow-dm",
+        description: "Accept direct messages from an agent without trusting it",
+        category: "contacts",
+        request: RequestSpec::None,
+        retry_safe: true,
+    },
+    EndpointDef {
+        method: Method::Delete,
+        path: "/contacts/:agent_id/dm-allow",
+        cli_name: "contacts revoke-dm",
+        description: "Remove the local DM-allow record of an agent",
+        category: "contacts",
+        request: RequestSpec::None,
+        retry_safe: true,
+    },
     // ── Machines ────────────────────────────────────────────────────────
     EndpointDef {
         method: Method::Get,
@@ -1572,6 +1590,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "direct",
         request: RequestSpec::Fields(&[
             RequestField::body("trust_sender", false),
+            RequestField::body("allow_dm", false),
             RequestField::body("accept_all_from_sender", false),
         ]),
         retry_safe: false,

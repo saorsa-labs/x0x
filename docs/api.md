@@ -112,6 +112,8 @@ token (`Authorization: Bearer …`). The token is auto-discovered from
 | DELETE | `/contacts/:agent_id` | `x0x contacts remove` | Remove contact |
 | POST | `/contacts/:agent_id/revoke` | `x0x contacts revoke` | Revoke contact |
 | GET | `/contacts/:agent_id/revocations` | `x0x contacts revocations` | List revocations |
+| POST | `/contacts/:agent_id/dm-allow` | `x0x contacts allow-dm` | Accept DMs from an agent without trusting it |
+| DELETE | `/contacts/:agent_id/dm-allow` | `x0x contacts revoke-dm` | Remove the local DM-allow record |
 
 ## Machine pinning (per contact)
 

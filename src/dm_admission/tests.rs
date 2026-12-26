@@ -1,0 +1,302 @@
+//! #2877: a local DM-allow record on the two ladders of `Agent`. The gossip
+//! inbox copy is tested in `src/dm_inbox.rs`.
+#![allow(clippy::unwrap_used)]
+
+use super::{DmAcceptReason, DmAdmission};
+use crate::contacts::{MachineRecord, TrustLevel};
+use crate::identity::{AgentCertificate, AgentKeypair, MachineId, MachineKeypair, UserKeypair};
+use crate::trust::{TrustContext, TrustDecision, TrustEvaluator};
+use crate::{dm_inbox, Agent};
+
+struct Peer {
+    agent: AgentKeypair,
+    machine: MachineKeypair,
+}
+
+impl Peer {
+    fn new() -> Self {
+        Self {
+            agent: AgentKeypair::generate().unwrap(),
+            machine: MachineKeypair::generate().unwrap(),
+        }
+    }
+
+    fn machine_id(&self) -> MachineId {
+        self.machine.machine_id()
+    }
+}
+
+/// A daemon without a `user.key`, and a peer whose machine it has bound.
+async fn ownerless_daemon_and_peer() -> (tempfile::TempDir, Agent, Peer) {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = Agent::builder()
+        .with_machine_key(dir.path().join("m.key"))
+        .with_agent_key_path(dir.path().join("a.key"))
+        .with_agent_cert_path(dir.path().join("a.cert"))
+        .with_contact_store_path(dir.path().join("contacts.json"))
+        .build()
+        .await
+        .unwrap();
+    assert!(agent.user_id().is_none());
+    let peer = Peer::new();
+    agent
+        .record_authenticated_machine_binding_for_testing(peer.agent.agent_id(), peer.machine_id())
+        .await;
+    (dir, agent, peer)
+}
+
+/// Both ladders for the peer on `machine`; they must agree.
+async fn admission(agent: &Agent, peer: &Peer, machine: &MachineId, verified: bool) -> DmAdmission {
+    let gate = crate::share_grant::ShareGrantDmGate::new(
+        agent.owner_trust.clone(),
+        std::sync::Arc::clone(&agent.identity_discovery_cache),
+    );
+    let raw = crate::evaluate_raw_direct_post_phase_a_trust(
+        &agent.contact_store,
+        &agent.owner_trust,
+        &agent.identity_discovery_cache,
+        &agent.revocation_set,
+        &gate,
+        &peer.agent.agent_id(),
+        machine,
+        verified,
+    )
+    .await;
+    if !verified {
+        let nonblocking = agent
+            .dm_allow_decision_nonblocking(&peer.agent.agent_id(), machine)
+            .await;
+        assert_eq!(raw, nonblocking);
+    }
+    raw
+}
+
+async fn announce(agent: &Agent, peer: &Peer, owner: Option<&UserKeypair>) {
+    let mut seen = crate::discovered_agent_fixture(0, 1, &[], owner.map(UserKeypair::user_id));
+    seen.agent_id = peer.agent.agent_id();
+    seen.machine_id = peer.machine_id();
+    seen.agent_certificate = owner.map(|o| AgentCertificate::issue(o, &peer.agent).unwrap());
+    agent
+        .identity_discovery_cache
+        .write()
+        .await
+        .insert(peer.agent.agent_id(), seen);
+}
+
+#[tokio::test]
+async fn local_dm_allow_works_without_a_user_key_and_raises_no_other_trust() {
+    let (_dir, agent, peer) = ownerless_daemon_and_peer().await;
+    let id = peer.agent.agent_id();
+    let machine = peer.machine_id();
+    assert_eq!(
+        admission(&agent, &peer, &machine, false).await,
+        DmAdmission::not_accepted(TrustDecision::Unknown)
+    );
+
+    agent
+        .contact_store
+        .write()
+        .await
+        .allow_dm(&id, None)
+        .unwrap();
+    let allowed = admission(&agent, &peer, &machine, false).await;
+    assert_eq!(allowed.decision, TrustDecision::Accept);
+    assert_eq!(allowed.reason, Some(DmAcceptReason::LocalDmAllow));
+    assert_eq!(allowed.beyond_dm(), TrustDecision::Unknown);
+
+    let contacts = agent.contact_store.read().await;
+    assert_eq!(contacts.trust_level(&id), TrustLevel::Unknown);
+    assert_eq!(
+        TrustEvaluator::new(&contacts).evaluate(&TrustContext {
+            agent_id: &id,
+            machine_id: &machine,
+        }),
+        TrustDecision::Unknown,
+        "exec, connect and calls read this evaluator"
+    );
+}
+
+#[tokio::test]
+async fn known_contact_keeps_its_own_decision_beyond_dm() {
+    let (_dir, agent, peer) = ownerless_daemon_and_peer().await;
+    let id = peer.agent.agent_id();
+    {
+        let mut contacts = agent.contact_store.write().await;
+        contacts.set_trust(&id, TrustLevel::Known);
+        contacts.allow_dm(&id, None).unwrap();
+    }
+    let allowed = admission(&agent, &peer, &peer.machine_id(), false).await;
+    assert_eq!(allowed.decision, TrustDecision::Accept);
+    assert_eq!(allowed.beyond_dm(), TrustDecision::AcceptWithFlag);
+}
+
+#[tokio::test]
+async fn an_unproven_machine_is_not_admitted_by_a_local_dm_allow() {
+    let (_dir, agent, peer) = ownerless_daemon_and_peer().await;
+    agent
+        .contact_store
+        .write()
+        .await
+        .allow_dm(&peer.agent.agent_id(), None)
+        .unwrap();
+    let other = MachineId([0x5a; 32]);
+    assert_eq!(
+        admission(&agent, &peer, &other, false).await.decision,
+        TrustDecision::Unknown
+    );
+    assert_eq!(
+        admission(&agent, &peer, &other, true).await.reason,
+        Some(DmAcceptReason::LocalDmAllow),
+        "a proven move to another machine keeps the record"
+    );
+}
+
+#[tokio::test]
+async fn block_machine_mismatch_and_revocation_win_over_a_local_dm_allow() {
+    let (_dir, agent, peer) = ownerless_daemon_and_peer().await;
+    let id = peer.agent.agent_id();
+    let machine = peer.machine_id();
+
+    // Pinned to another machine.
+    {
+        let mut contacts = agent.contact_store.write().await;
+        contacts.allow_dm(&id, None).unwrap();
+        let pinned = MachineId([0x5b; 32]);
+        contacts.add_machine(&id, MachineRecord::new(pinned, None));
+        assert!(contacts.pin_machine(&id, &pinned));
+    }
+    for verified in [false, true] {
+        assert_eq!(
+            admission(&agent, &peer, &machine, verified).await.decision,
+            TrustDecision::RejectMachineMismatch
+        );
+    }
+    agent.contact_store.write().await.remove(&id);
+
+    // Revoked machine.
+    agent
+        .contact_store
+        .write()
+        .await
+        .allow_dm(&id, None)
+        .unwrap();
+    let record = crate::revocation::RevocationRecord::sign(
+        crate::revocation::RevokedSubject::Machine(machine),
+        peer.machine.public_key(),
+        peer.machine.secret_key(),
+        crate::dm::now_unix_ms() / 1_000,
+        None,
+    )
+    .unwrap();
+    agent
+        .revocation_set
+        .write()
+        .await
+        .verify_and_insert(record, None)
+        .unwrap();
+    for verified in [false, true] {
+        assert_eq!(
+            admission(&agent, &peer, &machine, verified).await,
+            DmAdmission::not_accepted(TrustDecision::Unknown)
+        );
+    }
+
+    // Blocked.
+    agent
+        .contact_store
+        .write()
+        .await
+        .set_trust(&id, TrustLevel::Blocked);
+    assert_eq!(
+        admission(&agent, &peer, &machine, true).await.decision,
+        TrustDecision::RejectBlocked
+    );
+}
+
+#[tokio::test]
+async fn local_dm_allow_lapses_when_the_owner_changes_or_is_not_verified() {
+    let (_dir, agent, peer) = ownerless_daemon_and_peer().await;
+    let owner = UserKeypair::generate().unwrap();
+    let other = UserKeypair::generate().unwrap();
+    agent
+        .contact_store
+        .write()
+        .await
+        .allow_dm(&peer.agent.agent_id(), Some(owner.user_id()))
+        .unwrap();
+
+    for (cert_owner, admitted) in [
+        (Some(&owner), true),
+        (Some(&other), false),
+        (None, false),
+        (Some(&owner), true),
+    ] {
+        announce(&agent, &peer, cert_owner).await;
+        assert_eq!(
+            admission(&agent, &peer, &peer.machine_id(), false)
+                .await
+                .reason,
+            admitted.then_some(DmAcceptReason::LocalDmAllow)
+        );
+    }
+}
+
+/// Exec reads the decision that arrives with its typed frame, so a DM-only
+/// sender must reach a typed route without `Accept`.
+#[tokio::test]
+async fn typed_route_does_not_see_a_local_dm_allow() {
+    let (_dir, agent, peer) = ownerless_daemon_and_peer().await;
+    let id = peer.agent.agent_id();
+    agent
+        .contact_store
+        .write()
+        .await
+        .allow_dm(&id, None)
+        .unwrap();
+    let admitted = admission(&agent, &peer, &peer.machine_id(), true).await;
+    let (tx, mut typed) = tokio::sync::mpsc::channel(2);
+    let routes = [dm_inbox::DmTypedPayloadRoute {
+        prefix: b"typed\0".to_vec(),
+        sender: tx,
+        durable_completion: false,
+        validator: None,
+    }];
+    let dm = crate::direct::DirectMessaging::new();
+    let mut generic = dm.subscribe();
+    let gate = crate::RawDirectPolicyGate {
+        local_agent_id: agent.agent_id(),
+        owner_trust: &agent.owner_trust,
+        discovery_cache: &agent.identity_discovery_cache,
+        revocation_set: &agent.revocation_set,
+        dm_requests: None,
+        plumbing_validator: None,
+        file_continuation: None,
+        evidence_busy: false,
+        typed_route_decision: Some(admitted.beyond_dm()),
+    };
+    for data in [b"typed\0frame".to_vec(), b"hello".to_vec()] {
+        crate::dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            None,
+            &routes,
+            crate::RawDirectDelivery {
+                sender: id,
+                machine_id: peer.machine_id(),
+                digest: crate::direct::dm_payload_digest_hex(&data),
+                data,
+                verified: true,
+                trust_decision: Some(admitted.decision),
+                observed_origin: None,
+            },
+            Some(&gate),
+        )
+        .await;
+    }
+    assert_eq!(
+        typed.try_recv().unwrap().trust_decision,
+        Some(TrustDecision::Unknown)
+    );
+    let message = generic.try_recv().unwrap();
+    assert_eq!(message.payload, b"hello");
+    assert_eq!(message.trust_decision, Some(TrustDecision::Accept));
+}

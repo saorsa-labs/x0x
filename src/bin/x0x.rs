@@ -2673,6 +2673,18 @@ enum ContactsSub {
         /// Agent ID (hex).
         agent_id: String,
     },
+    /// Accept direct messages from an agent without trusting it. Works
+    /// without a user key, and before the agent has written.
+    AllowDm {
+        /// Agent ID (hex).
+        agent_id: String,
+    },
+    /// Remove the DM-allow record that `allow-dm` or
+    /// `direct requests accept --allow-dm` stored.
+    RevokeDm {
+        /// Agent ID (hex).
+        agent_id: String,
+    },
     /// Count, or remove, the Unknown contacts that hold nothing you or a
     /// direct message put there.
     Prune {
@@ -2951,6 +2963,9 @@ enum DirectRequestsSub {
         /// omitted; pass `--trust-sender true` to trust the sender).
         #[arg(long, value_name = "BOOL")]
         trust_sender: Option<bool>,
+        /// Accept future DMs from the sender without trusting it.
+        #[arg(long)]
+        allow_dm: bool,
         /// Accept and replay all queued requests from the same sender.
         #[arg(long)]
         accept_all_from_sender: bool,
@@ -5074,6 +5089,12 @@ async fn run(
             Some(ContactsSub::Revocations { agent_id }) => {
                 commands::contacts::revocations(&client, &agent_id).await
             }
+            Some(ContactsSub::AllowDm { agent_id }) => {
+                commands::contacts::allow_dm(&client, &agent_id).await
+            }
+            Some(ContactsSub::RevokeDm { agent_id }) => {
+                commands::contacts::revoke_dm(&client, &agent_id).await
+            }
             Some(ContactsSub::Prune {
                 dry_run,
                 older_than_secs,
@@ -5287,12 +5308,14 @@ async fn run(
                 DirectRequestsSub::Accept {
                     id,
                     trust_sender,
+                    allow_dm,
                     accept_all_from_sender,
                 } => {
                     commands::direct::requests_accept(
                         &client,
                         &id,
                         trust_sender,
+                        allow_dm,
                         accept_all_from_sender,
                     )
                     .await
@@ -6563,6 +6586,8 @@ const TREE_SECTIONS: &[TreeSection] = &[
                     "contacts remove    Remove a contact",
                     "contacts revoke    Revoke a contact (with reason)",
                     "contacts revocations  List revocations",
+                    "contacts allow-dm  Accept DMs from an agent without trusting it",
+                    "contacts revoke-dm  Remove a DM-allow record",
                     "contacts prune     Count or remove unused Unknown contacts",
                 ],
             },
