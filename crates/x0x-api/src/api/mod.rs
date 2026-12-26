@@ -710,9 +710,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         method: Method::Post,
         path: "/owner/riders",
         cli_name: "owner riders issue",
-        description: "Mint a scoped rider token for a registered rider-mode sub-agent (ADR-0039; scopes is a string list, default empty; defined scopes: gui:show, scratch:read, scratch:read_write, inbox:read, dm:read, dm:send, tasks:read, tasks:write, files:read, files:write, infer:use; the required harness-signed delegation is supplied via --delegation-payload-b64/--delegation-signature)",
+        description: "Mint a scoped rider token for a registered rider-mode sub-agent (ADR-0039; scopes is a string list, default empty; defined scopes: gui:show, scratch:read, scratch:read_write, inbox:read, dm:read, dm:send, tasks:read, tasks:write, files:read, files:write, infer:use; stores is a list of {group, store, access: ro|rw} grants on existing group stores, default empty; the required harness-signed delegation is supplied via --delegation-payload-b64/--delegation-signature)",
         category: "identity",
-        request: RequestSpec::Fields(&[RequestField::body_as("sub_agent_id", true, "AGENT_ID"), RequestField::body_as("groups", false, "--group"), RequestField::body_as("scopes", false, "--scope"), RequestField::body("label", false), RequestField::body("ttl_secs", false), RequestField::body_as("delegation", true, "--delegation-payload-b64")]),
+        request: RequestSpec::Fields(&[RequestField::body_as("sub_agent_id", true, "AGENT_ID"), RequestField::body_as("groups", false, "--group"), RequestField::body_as("scopes", false, "--scope"), RequestField::body_as("stores", false, "--store"), RequestField::body("label", false), RequestField::body("ttl_secs", false), RequestField::body_as("delegation", true, "--delegation-payload-b64")]),
         retry_safe: false,
     },
     EndpointDef {
@@ -823,7 +823,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "harness refresh",
         description: "ML-DSA-65 proof-of-possession rider token rotation within immutable family ceilings",
         category: "identity",
-        request: RequestSpec::Fields(&[RequestField::body_derived("groups", false), RequestField::body_derived("scopes", false), RequestField::body_derived("ttl_secs", false), RequestField::body_derived("delegation", true)]),
+        request: RequestSpec::Fields(&[RequestField::body_derived("groups", false), RequestField::body_derived("scopes", false), RequestField::body_derived("stores", false), RequestField::body_derived("ttl_secs", false), RequestField::body_derived("delegation", true), RequestField::body_derived("store_proof", false)]),
         retry_safe: false,
     },
     EndpointDef {
@@ -1422,6 +1422,24 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         request: RequestSpec::None,
         retry_safe: true,
     },
+    EndpointDef {
+        method: Method::Post,
+        path: "/contacts/:agent_id/dm-allow",
+        cli_name: "contacts allow-dm",
+        description: "Accept direct messages from an agent without trusting it",
+        category: "contacts",
+        request: RequestSpec::None,
+        retry_safe: true,
+    },
+    EndpointDef {
+        method: Method::Delete,
+        path: "/contacts/:agent_id/dm-allow",
+        cli_name: "contacts revoke-dm",
+        description: "Remove the local DM-allow record of an agent",
+        category: "contacts",
+        request: RequestSpec::None,
+        retry_safe: true,
+    },
     // ── Machines ────────────────────────────────────────────────────────
     EndpointDef {
         method: Method::Get,
@@ -1572,6 +1590,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "direct",
         request: RequestSpec::Fields(&[
             RequestField::body("trust_sender", false),
+            RequestField::body("allow_dm", false),
             RequestField::body("accept_all_from_sender", false),
         ]),
         retry_safe: false,

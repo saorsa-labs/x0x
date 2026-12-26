@@ -1225,6 +1225,68 @@ pub(in crate::server) fn admit_group_store_route(
     }
 }
 
+/// The `/stores/:id` key routes for a rider: the scratch scopes on a granted
+/// group's scratch store, as in v0.68, or an owner grant on exactly this
+/// store with the access the request needs (#2878).
+///
+/// A grant holds only while this daemon is a member of the live group and
+/// its roster does not list the rider's sub-agent as removed or banned. A
+/// sub-agent with no roster row is admitted: like `ShareCap::Data`, the
+/// grant shares the store and not the group. A roster rebuilt from an invite
+/// has no rows for removed members, so revoke the token to end access for
+/// good. Every refusal has one body, so
+/// it does not tell a rider which stores or groups exist.
+pub(in crate::server) fn admit_rider_store_key(
+    groups: &std::collections::HashMap<String, x0x::groups::GroupInfo>,
+    actor: &ActorContext,
+    host_agent_hex: &str,
+    store_id: &str,
+    write: bool,
+) -> Admission {
+    let ActorContext::Rider {
+        sub_agent_id,
+        groups: granted_groups,
+        scopes,
+        stores,
+        ..
+    } = actor
+    else {
+        return Ok(match actor {
+            ActorContext::Owner { durable: true } => AccessLevel::OwnerDurable,
+            _ => AccessLevel::SessionBearer,
+        });
+    };
+    if super::rider_auth::scopes_allow_scratch(scopes, write)
+        && super::rider_auth::is_granted_scratch_topic(store_id, granted_groups)
+    {
+        return Ok(AccessLevel::RiderScope);
+    }
+    let refused = || forbidden("rider token is not granted this store");
+    let grant = super::rider_auth::granted_store(store_id, stores, write).ok_or_else(refused)?;
+    if !granted_groups.contains(&grant.group) {
+        return Err(refused());
+    }
+    // The map can hold more than one record of a group. One bad record refuses.
+    let mut host_is_member = false;
+    for info in groups
+        .values()
+        .filter(|info| info.stable_group_id() == grant.group)
+    {
+        let sub_agent_out = info
+            .members_v2
+            .get(sub_agent_id)
+            .is_some_and(|member| !member.is_active());
+        if info.withdrawn || info.is_fork_quarantined() || sub_agent_out {
+            return Err(refused());
+        }
+        host_is_member |= info.has_active_member(host_agent_hex);
+    }
+    if !host_is_member {
+        return Err(refused());
+    }
+    Ok(AccessLevel::RiderScope)
+}
+
 /// The legacy-import trio (`GET /groups/:id/stores/:app/legacy-imports`,
 /// `GET+POST …/legacy-imports/:source_id`): the local owner-authority
 /// gate — an Owner-CLASS bearer (durable or session) passes, every
@@ -2386,6 +2448,7 @@ mod tests {
             token_hash: "bb".repeat(32),
             groups: Vec::new(),
             scopes: Vec::new(),
+            stores: Vec::new(),
         }
     }
 
@@ -3114,6 +3177,7 @@ mod tests {
             token_hash: "hash".to_string(),
             groups: vec!["stable".to_string()],
             scopes: Vec::new(),
+            stores: Vec::new(),
         };
         assert_eq!(
             admit_group_store_route(&granted, "stable").unwrap(),
@@ -3134,6 +3198,7 @@ mod tests {
             token_hash: "hash".to_string(),
             groups: vec!["stab".to_string()],
             scopes: Vec::new(),
+            stores: Vec::new(),
         };
         assert_refusal(
             admit_group_store_route(&near_miss, "stable"),
@@ -3141,6 +3206,75 @@ mod tests {
             "rider token is not granted this group",
             None,
         );
+    }
+
+    /// #2878: a store grant holds only for its exact store, for its access,
+    /// and while the host and the sub-agent are in good standing in the live
+    /// group. The scratch scopes keep the v0.68 decision, which reads no
+    /// group state.
+    #[test]
+    fn rider_store_key_admission_intersects_the_live_group() {
+        use x0x_api::harness::{DataAccess, RiderStoreGrant};
+
+        let host = local_agent_hex();
+        let sub_agent = "aa".repeat(32);
+        let topic = |name: &str| crate::kv::encrypted::group_store_identity("g", name).1;
+        let rider = |granted: &[&str], access: DataAccess| ActorContext::Rider {
+            sub_agent_id: "aa".repeat(32),
+            token_id: 1,
+            token_hash: "hash".to_string(),
+            groups: granted.iter().map(|g| (*g).to_string()).collect(),
+            scopes: vec!["scratch:read".to_string()],
+            stores: vec![RiderStoreGrant {
+                group: "g".to_string(),
+                store: "canvas".to_string(),
+                access,
+            }],
+        };
+        let ro = rider(&["g"], DataAccess::Ro);
+        let rw = rider(&["g"], DataAccess::Rw);
+        let canvas = topic("canvas");
+        let live = || HashMap::from([("g".to_string(), group_with_local_seat("g"))]);
+        let refused = |groups: &HashMap<String, x0x::groups::GroupInfo>,
+                       actor: &ActorContext,
+                       id: &str,
+                       write| {
+            assert_refusal(
+                admit_rider_store_key(groups, actor, &host, id, write),
+                StatusCode::FORBIDDEN,
+                "rider token is not granted this store",
+                None,
+            );
+        };
+
+        let groups = live();
+        assert!(admit_rider_store_key(&groups, &ro, &host, &canvas, false).is_ok());
+        assert!(admit_rider_store_key(&groups, &rw, &host, &canvas, true).is_ok());
+        assert!(admit_rider_store_key(&groups, &session(), &host, "any", true).is_ok());
+        refused(&groups, &ro, &canvas, true);
+        refused(&groups, &rw, &topic("notes"), false);
+        refused(&groups, &rw, "canvas", false);
+        refused(&groups, &rider(&[], DataAccess::Rw), &canvas, false);
+
+        refused(&HashMap::new(), &rw, &canvas, false);
+        let mut withdrawn = live();
+        withdrawn.get_mut("g").unwrap().withdrawn = true;
+        refused(&withdrawn, &rw, &canvas, false);
+        let host_out = HashMap::from([("g".to_string(), fixture_group("g"))]);
+        refused(&host_out, &rw, &canvas, false);
+        let mut banned = live();
+        banned.get_mut("g").unwrap().ban_member(&sub_agent, None);
+        refused(&banned, &rw, &canvas, false);
+
+        let mut alias = live();
+        let mut stale = group_with_local_seat("g");
+        stale.withdrawn = true;
+        alias.insert("alias".to_string(), stale);
+        refused(&alias, &rw, &canvas, false);
+
+        let scratch = topic("scratch");
+        assert!(admit_rider_store_key(&HashMap::new(), &ro, &host, &scratch, false).is_ok());
+        refused(&HashMap::new(), &ro, &scratch, true);
     }
 
     /// The legacy-import trio's owner-authority gate: owner-class
@@ -3172,6 +3306,7 @@ mod tests {
             token_hash: "hash".to_string(),
             groups: vec!["stable".to_string()],
             scopes: Vec::new(),
+            stores: Vec::new(),
         };
         // The grant cannot lift the owner-class requirement.
         assert_refusal(

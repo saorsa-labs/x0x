@@ -527,6 +527,7 @@ async fn post_report_route_refuses_a_rider() {
         token_hash: "11".repeat(32),
         groups: Vec::new(),
         scopes: Vec::new(),
+        stores: Vec::new(),
     };
     let (status, body) = body_json(
         create_report(
@@ -634,7 +635,7 @@ fn sent_report_withholds_log_and_listing_and_is_redacted() {
 /// payload limit; an oversized copy is refused, never cut silently.
 #[test]
 fn sent_report_over_its_bound_is_refused() {
-    const _: () = assert!(MAX_SENT_REPORT_BYTES <= crate::dm::MAX_PAYLOAD_BYTES);
+    const _: () = assert!(MAX_SENT_REPORT_BYTES <= crate::dm::BASELINE_MAX_PAYLOAD_BYTES);
     let p = Planted::new();
     let f = plant(&p);
     let mut inputs = inputs_for(&p, &f);
@@ -1425,6 +1426,7 @@ async fn received_report_routes_list_and_get() {
         token_hash: "0".repeat(64),
         groups: Vec::new(),
         scopes: Vec::new(),
+        stores: Vec::new(),
     };
     let (status, rider_body) = body_json(
         list_reports(

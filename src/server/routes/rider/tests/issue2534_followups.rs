@@ -146,6 +146,7 @@ impl Local {
                 token_hash: record.token_hash.clone(),
                 groups,
                 scopes,
+                stores: Vec::new(),
             },
             record,
         }
@@ -287,6 +288,7 @@ impl Local {
             plumbing_validator: None,
             file_continuation: None,
             evidence_busy,
+            typed_route_decision: None,
         };
         crate::dispatch_raw_direct_after_gates_with_policy(
             agent.direct_messaging(),
@@ -2171,6 +2173,7 @@ async fn rider_events_sse_delivers_only_owning_rider_direct_send_events_when_dm_
                         token_hash: record.token_hash.clone(),
                         groups: Vec::new(),
                         scopes: scopes_vec,
+                        stores: Vec::new(),
                     },
                     record,
                 },
@@ -2661,6 +2664,7 @@ async fn end_to_end_real_daemon_rider_events_pushes_to_mcp_and_unblocks_inbox_wa
             max_refresh_until: None,
             groups: vec!["g1".to_string()],
             scopes: rider.record.scopes.clone(),
+            stores: Vec::new(),
             bin: "claude".to_string(),
             bin_path: None,
             cwd: None,
@@ -2986,6 +2990,7 @@ async fn real_daemon_inbox_wait_limit_one_handles_self_echo_in_normal_and_peek_m
             max_refresh_until: None,
             groups: vec![group_id.clone()],
             scopes: rider.record.scopes.clone(),
+            stores: Vec::new(),
             bin: "claude".to_string(),
             bin_path: None,
             cwd: None,

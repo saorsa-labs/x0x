@@ -23,6 +23,7 @@ use std::process::ExitCode;
 
 use x0x::cli::commands;
 use x0x::cli::{DaemonClient, OutputFormat};
+use x0x_api::harness::RiderStoreGrant;
 
 const ROOT_HELP_TEMPLATE: &str = "\
 {about-with-newline}
@@ -1306,6 +1307,13 @@ enum HarnessSub {
         /// Rider scopes to remove from the harness's renewed token (can remove defaults).
         #[arg(long = "remove-scope", value_name = "SCOPE")]
         remove_scopes: Vec<String>,
+        /// Existing group store to grant, with `ro` or `rw` key access (repeatable).
+        /// The harness must already be granted the group.
+        #[arg(long = "add-store", value_name = "GROUP_ID:STORE:ro|rw", value_parser = RiderStoreGrant::parse_cli)]
+        add_stores: Vec<RiderStoreGrant>,
+        /// Store grant to remove from the harness's renewed token (repeatable).
+        #[arg(long = "remove-store", value_name = "GROUP_ID:STORE", value_parser = commands::harness::parse_store_name_cli)]
+        remove_stores: Vec<(String, String)>,
     },
     /// Join a named group on the daemon via invite and renew the harness token with that group granted.
     GrantGroup {
@@ -2088,6 +2096,10 @@ enum OwnerRidersSub {
         /// The only defined scope is `gui:show`.
         #[arg(long = "scope", value_name = "SCOPE")]
         scopes: Vec<String>,
+        /// Existing group store the token may use, with `ro` or `rw` key
+        /// access (repeatable). Its group must also be passed as --group.
+        #[arg(long = "store", value_name = "GROUP_ID:STORE:ro|rw", value_parser = RiderStoreGrant::parse_cli)]
+        stores: Vec<RiderStoreGrant>,
         /// Base64 canonical rider-delegation payload
         /// (`rider_delegation_bytes(sub, daemon, scopes, not_after)`,
         /// ADR-0039 review r3 option B). REQUIRED together with
@@ -2673,6 +2685,18 @@ enum ContactsSub {
         /// Agent ID (hex).
         agent_id: String,
     },
+    /// Accept direct messages from an agent without trusting it. Works
+    /// without a user key, and before the agent has written.
+    AllowDm {
+        /// Agent ID (hex).
+        agent_id: String,
+    },
+    /// Remove the DM-allow record that `allow-dm` or
+    /// `direct requests accept --allow-dm` stored.
+    RevokeDm {
+        /// Agent ID (hex).
+        agent_id: String,
+    },
     /// Count, or remove, the Unknown contacts that hold nothing you or a
     /// direct message put there.
     Prune {
@@ -2951,6 +2975,9 @@ enum DirectRequestsSub {
         /// omitted; pass `--trust-sender true` to trust the sender).
         #[arg(long, value_name = "BOOL")]
         trust_sender: Option<bool>,
+        /// Accept future DMs from the sender without trusting it.
+        #[arg(long)]
+        allow_dm: bool,
         /// Accept and replay all queued requests from the same sender.
         #[arg(long)]
         accept_all_from_sender: bool,
@@ -4756,6 +4783,7 @@ async fn run(
                         delegation_payload_b64,
                         delegation_signature,
                         scopes,
+                        stores,
                     }),
             }) => {
                 commands::identity::owner_riders_issue(
@@ -4767,6 +4795,7 @@ async fn run(
                     delegation_payload_b64.as_deref(),
                     delegation_signature.as_deref(),
                     &scopes,
+                    &stores,
                 )
                 .await
             }
@@ -5074,6 +5103,12 @@ async fn run(
             Some(ContactsSub::Revocations { agent_id }) => {
                 commands::contacts::revocations(&client, &agent_id).await
             }
+            Some(ContactsSub::AllowDm { agent_id }) => {
+                commands::contacts::allow_dm(&client, &agent_id).await
+            }
+            Some(ContactsSub::RevokeDm { agent_id }) => {
+                commands::contacts::revoke_dm(&client, &agent_id).await
+            }
             Some(ContactsSub::Prune {
                 dry_run,
                 older_than_secs,
@@ -5287,12 +5322,14 @@ async fn run(
                 DirectRequestsSub::Accept {
                     id,
                     trust_sender,
+                    allow_dm,
                     accept_all_from_sender,
                 } => {
                     commands::direct::requests_accept(
                         &client,
                         &id,
                         trust_sender,
+                        allow_dm,
                         accept_all_from_sender,
                     )
                     .await
@@ -6159,6 +6196,8 @@ async fn run(
                 ttl_days,
                 add_scopes,
                 remove_scopes,
+                add_stores,
+                remove_stores,
             } => {
                 commands::harness::renew(
                     &client,
@@ -6167,6 +6206,8 @@ async fn run(
                     ttl_days,
                     &add_scopes,
                     &remove_scopes,
+                    &add_stores,
+                    &remove_stores,
                 )
                 .await
             }
@@ -6563,6 +6604,8 @@ const TREE_SECTIONS: &[TreeSection] = &[
                     "contacts remove    Remove a contact",
                     "contacts revoke    Revoke a contact (with reason)",
                     "contacts revocations  List revocations",
+                    "contacts allow-dm  Accept DMs from an agent without trusting it",
+                    "contacts revoke-dm  Remove a DM-allow record",
                     "contacts prune     Count or remove unused Unknown contacts",
                 ],
             },

@@ -40,6 +40,12 @@ cargo nextest list "${build[@]}" --locked --cargo-metadata "$scratch/cargo.json"
   --list-type binaries-only --message-format json > "$scratch/binaries.json"
 sha256sum --check "$scratch/lock.sha256"
 python3 scripts/ci/nextest-reuse.py record "$scratch"
+# Build once, run elsewhere: scripts/ci/nextest-shards.py packs this scratch.
+if [[ -n "${X0X_PREPARED_SCRATCH_FILE:-}" ]]; then
+  [[ $# -eq 0 ]] || { echo 'prepare-only accepts no runtime options' >&2; exit 2; }
+  printf '%s\n' "$scratch" > "$X0X_PREPARED_SCRATCH_FILE"
+  exit 0
+fi
 # file_v047_interop speaks to the published v0.47.0 daemon. Fetch it here,
 # while this process still has a network. The test namespace is loopback-only
 # and a shallow checkout does not contain that commit.

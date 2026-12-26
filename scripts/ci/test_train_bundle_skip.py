@@ -10,7 +10,8 @@ trigger on `ready_for_review`, so a skipped run can never be the result a merge
 reads. Each workflow defines the condition once as the YAML anchor
 `&run-unless-member-draft` and every other job uses `*run-unless-member-draft`;
 a workflow with one job writes the condition in place (an unused anchor is an
-actionlint error).
+actionlint error). The `Test Suite` job in ci.yml adds `always()` to the same
+condition, because it must fail when a shard fails.
 
 The check reads workflow text only. It needs no YAML library and starts nothing.
 """
@@ -40,6 +41,10 @@ RUN_UNLESS_MEMBER_DRAFT = (
 ANCHOR = '    if: &run-unless-member-draft ' + RUN_UNLESS_MEMBER_DRAFT
 ALIAS = '    if: *run-unless-member-draft'
 PLAIN = '    if: ' + RUN_UNLESS_MEMBER_DRAFT
+# The required `Test Suite` job must run, and fail, when a part it needs did
+# not succeed. It still skips the drafts that skip its parts.
+AGGREGATE = PLAIN.replace('${{ ', '${{ always() && ', 1)
+AGGREGATE_JOBS = {('ci.yml', 'test')}
 
 # Jobs that never run on a pull request keep their own condition.
 OTHER_CONDITIONS = {
@@ -70,7 +75,7 @@ def violations(name, text):
     for line in text.splitlines():
         if line.lstrip().startswith('#') or 'train/' not in line:
             continue
-        if line not in (ANCHOR, PLAIN):
+        if line not in (ANCHOR, PLAIN, AGGREGATE):
             found.append(f'{name}: member-draft skip differs from the pinned condition: {line.strip()}')
     if not re.search(r'^  pull_request:\n' + re.escape(PR_TYPES) + r'\n', text, flags=re.MULTILINE):
         found.append(f'{name}: pull_request must list ready_for_review: {PR_TYPES.strip()}')
@@ -83,6 +88,9 @@ def violations(name, text):
         if other is not None:
             if conditions != ['    if: ' + other]:
                 found.append(f'{name}: {job} must keep `if: {other}`')
+        elif (name, job) in AGGREGATE_JOBS:
+            if conditions != [AGGREGATE]:
+                found.append(f'{name}: {job} must carry always() and the run-unless-member-draft condition')
         elif conditions not in ([ANCHOR], [ALIAS], [PLAIN]):
             found.append(f'{name}: {job} lacks the run-unless-member-draft condition')
     return found
@@ -117,6 +125,9 @@ class TrainBundleSkip(unittest.TestCase):
             'other author': text.replace('"dirvine"', '"dirvine", "someone"', 1),
             'branch name only': text.replace(ALIAS, "    if: ${{ startsWith(github.head_ref, 'train/') }}", 1),
             'job without condition': text.replace(ALIAS + '\n', '', 1),
+            'aggregate without always()': text.replace(AGGREGATE, ALIAS, 1),
+            'aggregate without draft skip': text.replace(AGGREGATE, '    if: always()', 1),
+            'always() on another job': text.replace(ALIAS, AGGREGATE, 1),
             'second anchor': text.replace(ALIAS, ANCHOR, 1),
         }
         for label, tampered in broken.items():

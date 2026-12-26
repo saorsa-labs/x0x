@@ -1325,6 +1325,7 @@ mod tests {
                 token_hash: "hash".to_string(),
                 groups: Vec::new(),
                 scopes: Vec::new(),
+                stores: Vec::new(),
             },
         ] {
             let session_bearer = matches!(actor, ActorContext::Owner { .. });

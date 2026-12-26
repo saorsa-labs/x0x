@@ -1987,7 +1987,7 @@ async fn connect_agent(
                 .as_deref()
                 .and_then(|cli| wake_path(cli, &agent.bin));
             let mut notes = Vec::new();
-            let (scopes, extra_groups) = harness::saved_grants(&host.data_dir, label);
+            let (scopes, extra_groups, stores) = harness::saved_grants(&host.data_dir, label);
             // Setup reports problems with the group as notes, below.
             let (state, _) = harness::enrol_rider_with_grants(
                 client,
@@ -2003,6 +2003,7 @@ async fn connect_agent(
                 None,
                 None,
                 scopes,
+                stores,
                 &harness::EnrolWakeBudgets::default(),
                 &harness::EnrolAdapterOptions::default(),
                 true,

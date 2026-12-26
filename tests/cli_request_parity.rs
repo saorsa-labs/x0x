@@ -437,6 +437,10 @@ fn dummy_value(placeholder: &str) -> String {
     let normalized = normalize_positional(placeholder);
     if normalized == "agent" {
         "ab".repeat(32)
+    } else if up.contains("GROUP_ID:STORE:RO|RW") {
+        "g:s:ro".to_string()
+    } else if up.contains("GROUP_ID:STORE") {
+        "g:s".to_string()
     } else if normalized == "machine_id" {
         "cd".repeat(32)
     } else if up.contains("BOOL") {
@@ -1214,7 +1218,7 @@ const PINNED_MANUAL_BODY_ENDPOINTS: &[(&str, &str, &[&str])] = &[
     (
         "POST",
         "/direct/requests/:id/accept",
-        &["accept_all_from_sender", "trust_sender"],
+        &["accept_all_from_sender", "allow_dm", "trust_sender"],
     ),
     // #2470: raw Bytes, an empty body takes the defaults, any other body
     // must parse strictly as DropDirectRequestBody (direct_requests_drop)

@@ -50,6 +50,7 @@ pub(crate) fn is_server_internal_plumbing_payload_for_test(payload: &[u8]) -> bo
 }
 mod a2a_events;
 mod sse;
+mod standing_cache;
 mod state;
 mod sticky_capabilities;
 mod stored_adverts;
@@ -95,10 +96,11 @@ use routes::{
     ack_diagnostics, acl_connect_add, acl_connect_list, acl_connect_remove, acl_exec_add,
     acl_exec_list, acl_exec_remove, acl_reload, add_contact, add_machine, add_mls_member,
     add_named_group_member, add_task, agent_info, agent_reachability, agent_sign,
-    agent_user_id_handler, agent_verify, agents_by_user_handler, announce_identity,
-    apply_direct_kv_store_delta, apply_named_group_metadata_event_inner_serialized, apply_upgrade,
-    approve_join_request, ban_group_member, bootstrap_cache_stats, broadcast_current_manifest,
-    cancel_join_request, causal_relay_step, check_upgrade, clear_group_quarantine, connect_agent,
+    agent_user_id_handler, agent_verify, agents_by_user_handler, allow_contact_dm,
+    announce_identity, apply_direct_kv_store_delta,
+    apply_named_group_metadata_event_inner_serialized, apply_upgrade, approve_join_request,
+    ban_group_member, bootstrap_cache_stats, broadcast_current_manifest, cancel_join_request,
+    causal_relay_step, check_upgrade, clear_group_quarantine, connect_agent,
     connect_diagnostics_handler, connect_machine, connectivity_diagnostics,
     create_discovery_subscription, create_group_invite, create_group_kv_store, create_join_request,
     create_kv_store, create_mls_group, create_mls_welcome, create_named_group, create_task_list,
@@ -134,11 +136,11 @@ use routes::{
     rebind_member_certificate, recover_home_suite_sidecar_journals, recover_treekem_named_journals,
     reject_join_request, reject_unverified_direct_public_message, relay_diagnostics,
     remove_mls_member, remove_named_group_member, replay_pending_causal_approvals,
-    requester_offer_step, restore_treekem_groups, revoke_contact, rider_directory, rider_dm_send,
-    rider_events_sse, rider_groups, rider_inbox, rider_inbox_ack, rider_node, rider_refresh,
-    rider_status_update, rider_veto, run_direct_metadata_listener, run_fallback_github_poll,
-    run_gossip_update_listener, run_join_result_listener, run_startup_update_check,
-    save_named_groups_checked, save_named_groups_checked_unlocked,
+    requester_offer_step, restore_treekem_groups, revoke_contact, revoke_contact_dm,
+    rider_directory, rider_dm_send, rider_events_sse, rider_groups, rider_inbox, rider_inbox_ack,
+    rider_node, rider_refresh, rider_status_update, rider_veto, run_direct_metadata_listener,
+    run_fallback_github_poll, run_gossip_update_listener, run_join_result_listener,
+    run_startup_update_check, save_named_groups_checked, save_named_groups_checked_unlocked,
     save_predecessor_relay_outbox_unlocked, seal_group_state, secure_group_decrypt,
     secure_group_encrypt, secure_group_reseal, secure_group_send, secure_open_envelope_adversarial,
     send_group_public_message, set_group_display_name, shutdown_handler,
@@ -151,12 +153,11 @@ use routes::{
     AtomicWriteOutcome, ControlBlobMessage, ControlBlobState, KvStoreDirectDelta,
     NamedGroupMetadataEvent, PendingListenerAdmission, PredecessorRelayObligation,
     PublicGroupBootstrap, SelfPublishedReleaseManifests, StartupUpdateCheckRuntime,
-    CAUSAL_ENVELOPE_MAX_BYTES, CAUSAL_RELAY_OUTBOX_PER_DAEMON_BYTE_CAP,
-    CAUSAL_RELAY_OUTBOX_PER_DAEMON_CAP, CAUSAL_RELAY_OUTBOX_PER_GROUP_BYTE_CAP,
-    CAUSAL_RELAY_OUTBOX_PER_GROUP_CAP, CAUSAL_RELAY_TARGETS_PER_DAEMON_CAP,
-    DIRECTORY_DIGEST_INTERVAL_SECS, DIRECTORY_RESUBSCRIBE_JITTER_MS,
-    GROUP_PREDECESSOR_RELAY_DM_PREFIX, GROUP_PUBLIC_MESSAGE_DM_PREFIX, HOME_SUITE_GROUPS_FILE,
-    KV_STORE_DELTA_DM_PREFIX,
+    CAUSAL_RELAY_OUTBOX_PER_DAEMON_BYTE_CAP, CAUSAL_RELAY_OUTBOX_PER_DAEMON_CAP,
+    CAUSAL_RELAY_OUTBOX_PER_GROUP_BYTE_CAP, CAUSAL_RELAY_OUTBOX_PER_GROUP_CAP,
+    CAUSAL_RELAY_TARGETS_PER_DAEMON_CAP, DIRECTORY_DIGEST_INTERVAL_SECS,
+    DIRECTORY_RESUBSCRIBE_JITTER_MS, GROUP_PREDECESSOR_RELAY_DM_PREFIX,
+    GROUP_PUBLIC_MESSAGE_DM_PREFIX, HOME_SUITE_GROUPS_FILE, KV_STORE_DELTA_DM_PREFIX,
 };
 use sse::{direct_events_sse, events_sse, peer_events_handler, presence_events, SseEvent};
 pub use state::{
@@ -5011,6 +5012,10 @@ fn build_api_router(state: &Arc<AppState>) -> Router {
         .route("/contacts/:agent_id/revoke", post(revoke_contact))
         .route("/contacts/:agent_id/revocations", get(list_revocations))
         .route(
+            "/contacts/:agent_id/dm-allow",
+            post(allow_contact_dm).delete(revoke_contact_dm),
+        )
+        .route(
             "/contacts/:agent_id/machines/:machine_id/pin",
             post(pin_machine).delete(unpin_machine),
         )
@@ -5665,7 +5670,7 @@ pub(crate) fn valid_predecessor_relay_typed_dm(payload: &[u8]) -> bool {
     let Some(bytes) = payload.strip_prefix(GROUP_PREDECESSOR_RELAY_DM_PREFIX) else {
         return false;
     };
-    bytes.len() <= CAUSAL_ENVELOPE_MAX_BYTES
+    bytes.len() <= x0x::dm_inbox::PREDECESSOR_RELAY_MAX_ENVELOPE_BYTES
         && bytes.first() == Some(&2)
         && routes::named_groups::decode_and_verify_v2(bytes).is_ok_and(|(event, _, _)| {
             matches!(event, NamedGroupMetadataEvent::JoinRequestCreated { .. })
@@ -6635,11 +6640,11 @@ async fn handle_predecessor_relay_typed_payload_inner(
     else {
         return Ok(x0x::dm_inbox::DmTypedPayloadCompletion::Duplicate);
     };
-    if envelope_bytes.len() > CAUSAL_ENVELOPE_MAX_BYTES {
+    if envelope_bytes.len() > x0x::dm_inbox::PREDECESSOR_RELAY_MAX_ENVELOPE_BYTES {
         tracing::warn!(
             sender = %hex::encode(typed.sender.as_bytes()),
             size = envelope_bytes.len(),
-            "ADR 0028: predecessor relay envelope exceeds 64 KiB bound, rejecting"
+            "ADR 0028: predecessor relay envelope exceeds 512 KiB bound, rejecting"
         );
         return Ok(x0x::dm_inbox::DmTypedPayloadCompletion::Duplicate);
     }

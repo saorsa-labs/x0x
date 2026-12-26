@@ -20,8 +20,8 @@ use x0x::history::{HistoryQuery, Scope, StoredRecord};
 use crate as x0x;
 use crate::server::rider_auth::{
     scopes_allow_dm_read, scopes_allow_dm_send, scopes_allow_inbox, scopes_allow_tasks,
-    unix_now_secs, ActorContext, RiderAdapterState, RiderTokenRecord, RotateRiderError,
-    RIDER_HISTORY_MAX_LIMIT, RIDER_MAX_TTL_SECS,
+    store_grants_json, unix_now_secs, ActorContext, RiderAdapterState, RiderStoreGrant,
+    RiderTokenRecord, RotateRiderError, RIDER_HISTORY_MAX_LIMIT, RIDER_MAX_TTL_SECS,
 };
 use crate::server::rider_inbox::MAX_ACK_MSG_IDS;
 use crate::server::routes::direct::direct_message_send_config;
@@ -29,6 +29,7 @@ use crate::server::routes::direct_outbox::{
     now_unix_ms, outcome_key, prune_outcome_keys, OutcomeKey,
 };
 use crate::server::sse::SseEvent;
+use crate::server::standing_cache::StandingCache;
 use crate::server::state::AppState;
 use crate::server::{
     api_error, api_error_with_reason, forbidden, parse_agent_id_hex, parse_machine_id_hex,
@@ -134,7 +135,14 @@ pub(in crate::server) struct RiderRefreshRequest {
     scopes: Option<Vec<String>>,
     #[serde(default)]
     ttl_secs: Option<u64>,
+    /// Omitted keeps the current store grants of the requested groups.
+    #[serde(default)]
+    stores: Option<Vec<RiderStoreGrant>>,
     delegation: RiderDelegationWire,
+    /// v3 signature over the same claim as `delegation` plus `stores`.
+    /// Required when the family has or had a store grant.
+    #[serde(default)]
+    store_proof: Option<RiderDelegationWire>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1932,6 +1940,7 @@ async fn serialize_inbox_row(
     rider_sub_agent_id: &str,
     cursor: u64,
     acked_ids: &HashSet<String>,
+    standing_cache: &mut StandingCache,
 ) -> serde_json::Value {
     let r = &row.record;
     let group_msg = match &r.scope {
@@ -2118,7 +2127,9 @@ async fn serialize_inbox_row(
             crate::server::sender_standing::group_row_sender(r),
         ) {
             (Ok(target), Some(sender)) => {
-                crate::server::sender_standing::sender_standing(state, &sender, Some(&target)).await
+                standing_cache
+                    .sender_standing(state, &sender, Some(&target))
+                    .await
             }
             _ => crate::server::sender_standing::SenderStanding::Stranger,
         };
@@ -2283,8 +2294,17 @@ pub(in crate::server) async fn rider_inbox(
         cursor > 0 && oldest_retained.is_some_and(|old| old > cursor.saturating_add(1));
 
     let mut items = Vec::with_capacity(rows.len().min(limit));
+    let mut standing = StandingCache::default();
     for (idx, row) in rows.iter().enumerate() {
-        let mut item = serialize_inbox_row(&state, row, &sub_agent_id, cursor, &acked_ids).await;
+        let mut item = serialize_inbox_row(
+            &state,
+            row,
+            &sub_agent_id,
+            cursor,
+            &acked_ids,
+            &mut standing,
+        )
+        .await;
         let msg_id_acked = item["msg_id"]
             .as_str()
             .is_some_and(|mid| acked_ids.contains(mid));
@@ -2651,6 +2671,7 @@ pub(in crate::server) async fn rider_events_sse(
                 more_pages_pending = !held_back
                     && high_water > prev_high_water
                     && scan.has_more;
+                let mut standing = StandingCache::default();
                 for row in scan.rows {
                     let row_hw = row_id_u64(row.id);
                     let payload = serialize_inbox_row(
@@ -2659,6 +2680,7 @@ pub(in crate::server) async fn rider_events_sse(
                         &sub_agent_id,
                         initial_cursor,
                         &acked,
+                        &mut standing,
                     )
                     .await;
                     let data = serde_json::to_string(&payload).unwrap_or_default();
@@ -3032,6 +3054,8 @@ pub(in crate::server) async fn rider_events_sse(
                         &sub_agent_id,
                         cursor,
                         &acked,
+                        // Live rows: a revocation must show on the next one.
+                        &mut StandingCache::default(),
                     ).await;
                     let data = serde_json::to_string(&payload).unwrap_or_default();
                     let cursor_id =
@@ -3203,7 +3227,9 @@ pub(in crate::server) async fn rider_veto(
 }
 
 /// `POST /rider/refresh` — proof-of-possession token rotation using a fresh
-/// sub-agent ML-DSA-65 `x0x.rider-delegation.v2` signature.
+/// sub-agent ML-DSA-65 `x0x.rider-delegation.v2` signature, plus an
+/// `x0x.rider-delegation.v3` proof when store grants are involved. Only the v2
+/// delegation is stored and published with rider sends.
 pub(in crate::server) async fn rider_refresh(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
@@ -3315,6 +3341,11 @@ pub(in crate::server) async fn rider_refresh(
     };
     let requested_groups = req.groups.unwrap_or_else(|| head.groups.clone());
     let requested_scopes = req.scopes.unwrap_or_else(|| head.scopes.clone());
+    let requested_stores = req.stores.unwrap_or_else(|| {
+        let mut stores = head.effective_stores();
+        stores.retain(|grant| requested_groups.contains(&grant.group));
+        stores
+    });
     let local_daemon_hex = hex::encode(state.agent.agent_id().as_bytes());
 
     let pop_result = verify_refresh_v2_pop(
@@ -3337,6 +3368,29 @@ pub(in crate::server) async fn rider_refresh(
                 .into_response();
         }
     };
+
+    match req.store_proof.as_ref() {
+        Some(proof) => {
+            if let Err(reason) = verify_refresh_v3_store_proof(
+                &delegation.cert_b64,
+                &delegation.payload_b64,
+                &requested_stores,
+                proof,
+            ) {
+                return api_error_with_reason(StatusCode::UNAUTHORIZED, reason, "invalid_pop")
+                    .into_response();
+            }
+        }
+        None if head.needs_store_proof() || !requested_stores.is_empty() => {
+            return api_error_with_reason(
+                StatusCode::UNAUTHORIZED,
+                "this rider family has store grants: refresh needs an x0x.rider-delegation.v3 store_proof",
+                "store_proof_required",
+            )
+            .into_response();
+        }
+        None => {}
+    }
 
     // Re-check live group membership on every requested MembersOnly group.
     {
@@ -3374,6 +3428,7 @@ pub(in crate::server) async fn rider_refresh(
             head.refresh_seq,
             requested_groups,
             requested_scopes,
+            requested_stores,
             ttl_secs,
             delegation_not_after,
             delegation,
@@ -3415,6 +3470,7 @@ pub(in crate::server) async fn rider_refresh(
                     "sub_agent_id": new_rec.sub_agent_id,
                     "groups": new_rec.groups,
                     "scopes": new_rec.scopes,
+                    "stores": store_grants_json(&new_rec.effective_stores()),
                     "issued_at_unix": new_rec.issued_at,
                     "expires_at_unix": new_rec.expires_at,
                     "max_refresh_until": new_rec.max_refresh_until,
@@ -3452,6 +3508,16 @@ pub(in crate::server) async fn rider_refresh(
             "scope_widening",
         )
         .into_response(),
+        Err(RotateRiderError::StoreWidening(s)) => api_error_with_reason(
+            StatusCode::FORBIDDEN,
+            format!("cannot widen rider store grant: {s}"),
+            "store_widening",
+        )
+        .into_response(),
+        Err(RotateRiderError::InvalidStores(reason)) => {
+            api_error_with_reason(StatusCode::BAD_REQUEST, reason, "invalid_store_grant")
+                .into_response()
+        }
         Err(RotateRiderError::UnknownScope(s)) => api_error_with_reason(
             StatusCode::BAD_REQUEST,
             format!("unknown rider scope: {s}"),
@@ -3536,14 +3602,7 @@ fn verify_refresh_v2_pop(
         return Err("delegation token_scopes must equal requested scopes".to_string());
     }
 
-    let sig_bytes = hex::decode(&wire.signature)
-        .map_err(|_| "delegation signature is invalid hex".to_string())?;
-    let sig = ant_quic::crypto::raw_public_keys::pqc::MlDsaSignature::from_bytes(&sig_bytes)
-        .map_err(|e| format!("delegation signature decode: {e:?}"))?;
-    let pub_key = ant_quic::MlDsaPublicKey::from_bytes(cert.agent_public_key())
-        .map_err(|_| "certificate public key parse failed".to_string())?;
-    ant_quic::crypto::raw_public_keys::pqc::verify_with_ml_dsa(&pub_key, &payload, &sig)
-        .map_err(|_| "delegation v2 signature verification failed".to_string())?;
+    verify_cert_signature(&cert, &payload, &wire.signature, "delegation v2")?;
 
     Ok((
         x0x::groups::RiderDelegation {
@@ -3553,6 +3612,71 @@ fn verify_refresh_v2_pop(
         },
         claim.not_after,
     ))
+}
+
+fn verify_cert_signature(
+    cert: &x0x::identity::AgentCertificate,
+    payload: &[u8],
+    signature_hex: &str,
+    what: &str,
+) -> Result<(), String> {
+    let sig_bytes =
+        hex::decode(signature_hex).map_err(|_| format!("{what} signature is invalid hex"))?;
+    let sig = ant_quic::crypto::raw_public_keys::pqc::MlDsaSignature::from_bytes(&sig_bytes)
+        .map_err(|e| format!("{what} signature decode: {e:?}"))?;
+    let pub_key = ant_quic::MlDsaPublicKey::from_bytes(cert.agent_public_key())
+        .map_err(|_| "certificate public key parse failed".to_string())?;
+    ant_quic::crypto::raw_public_keys::pqc::verify_with_ml_dsa(&pub_key, payload, &sig)
+        .map_err(|_| format!("{what} signature verification failed"))
+}
+
+/// Verify the v3 proof of a refresh whose v2 delegation already passed
+/// [`verify_refresh_v2_pop`]. Requiring the same claim in both carries every
+/// v2 binding (family, sequence, daemon, expiry) over to the stores.
+fn verify_refresh_v3_store_proof(
+    cert_b64: &str,
+    v2_payload_b64: &str,
+    requested_stores: &[RiderStoreGrant],
+    proof: &RiderDelegationWire,
+) -> Result<(), String> {
+    let v2 = BASE64
+        .decode(v2_payload_b64)
+        .ok()
+        .and_then(|payload| x0x::groups::parse_rider_delegation_v2(&payload))
+        .ok_or_else(|| "delegation payload does not parse".to_string())?;
+    let payload = BASE64
+        .decode(&proof.payload_b64)
+        .map_err(|_| "store_proof payload is invalid base64".to_string())?;
+    let claim = x0x::groups::parse_rider_delegation_v3(&payload).ok_or_else(|| {
+        "store_proof requires a valid x0x.rider-delegation.v3 payload".to_string()
+    })?;
+    if claim.base != v2 {
+        return Err("store_proof does not match the v2 delegation".to_string());
+    }
+    let claimed: BTreeSet<(&str, &str, bool)> = claim
+        .stores
+        .iter()
+        .map(|s| (s.group.as_str(), s.store.as_str(), s.write))
+        .collect();
+    let requested: BTreeSet<(&str, &str, bool)> = requested_stores
+        .iter()
+        .map(|s| {
+            (
+                s.group.as_str(),
+                s.store.as_str(),
+                s.access == x0x::share_grant::DataAccess::Rw,
+            )
+        })
+        .collect();
+    if claimed != requested {
+        return Err("store_proof stores must equal requested stores".to_string());
+    }
+    let cert = BASE64
+        .decode(cert_b64)
+        .ok()
+        .and_then(|bytes| x0x::identity::AgentCertificate::from_storage_bytes(&bytes).ok())
+        .ok_or_else(|| "stored certificate failed to decode".to_string())?;
+    verify_cert_signature(&cert, &payload, &proof.signature, "store_proof")
 }
 
 /// Policy switch for decision D3 (16 Dec 2026): one grant covers both ways —
@@ -3869,7 +3993,9 @@ async fn received_dm_grant_allows_outbound(
 /// [`RECEIVED_DM_GRANT_ALLOWS_OUTBOUND`] is enabled — an active, unrevoked,
 /// received `Dm` ShareGrant whose verified grantor is a Known or Trusted
 /// contact, owns `target`, and whose scope covers `target` (covering its riders
-/// too, while blocked or revoked `target_sub_agent` still denies). Every other
+/// too, while blocked or revoked `target_sub_agent` still denies). A local
+/// DM-allow record lets `target` write to the owner, and does not let riders
+/// write to `target` (#2877). Every other
 /// target is refused with `403` and a reason. Returns the admitted target
 /// machine when an authority store names one, so `rider_dm_send` binds
 /// delivery to that machine.
@@ -3931,10 +4057,12 @@ async fn require_owner_allows_dm_with_policy(
                     return Err(target_blocked_error("the target daemon is revoked"));
                 }
             }
-            let (mut decision, mut evidence_busy) = state
+            let admission = state
                 .agent
                 .dm_allow_decision_nonblocking(target, &machine)
                 .await;
+            let mut decision = admission.beyond_dm();
+            let mut evidence_busy = admission.evidence_busy;
             if allow_received_grant
                 && !evidence_busy
                 && matches!(
@@ -4585,11 +4713,7 @@ pub(in crate::server) async fn rider_dm_send(
                     .into_response(),
                 x0x::dm::DmError::PayloadTooLarge { .. } => (
                     StatusCode::PAYLOAD_TOO_LARGE,
-                    Json(serde_json::json!({
-                        "ok": false,
-                        "error": "payload_too_large",
-                        "detail": e.to_string(),
-                    })),
+                    Json(super::direct::dm_error_body("payload_too_large", &e)),
                 )
                     .into_response(),
                 _ => api_error(
@@ -4705,6 +4829,180 @@ mod tests {
             now,
         )
         .is_err());
+    }
+
+    /// #2878: through `POST /rider/refresh`, a family with a store ceiling
+    /// needs the v3 proof, the proof must cover the requested stores, and a
+    /// family without one still refreshes on v2 alone.
+    #[tokio::test]
+    async fn rider_refresh_requires_a_v3_proof_that_covers_stores() {
+        use x0x::share_grant::DataAccess;
+
+        let owner = x0x::identity::UserKeypair::generate().unwrap();
+        let (state, _dir) = owner_certified_test_state(&owner).await.unwrap();
+        let sub = x0x::identity::AgentKeypair::generate().unwrap();
+        let cert_bytes = x0x::identity::AgentCertificate::issue(&owner, &sub)
+            .unwrap()
+            .to_storage_bytes()
+            .unwrap();
+        let delegation = x0x::groups::RiderDelegation {
+            cert_b64: BASE64.encode(&cert_bytes),
+            payload_b64: String::new(),
+            signature: String::new(),
+        };
+        let daemon_hex = hex::encode(state.agent.agent_id().as_bytes());
+        let groups = vec!["g1".to_string()];
+        let scopes = vec!["inbox:read".to_string()];
+        let grant = |access| RiderStoreGrant {
+            group: "g1".to_string(),
+            store: "canvas".to_string(),
+            access,
+        };
+        let now = unix_now_secs();
+        let issue = |stores: Vec<RiderStoreGrant>| {
+            let state = Arc::clone(&state);
+            let (sub_hex, groups, scopes, delegation) = (
+                hex::encode(sub.agent_id().as_bytes()),
+                groups.clone(),
+                scopes.clone(),
+                delegation.clone(),
+            );
+            let digest = hex::encode(blake3::hash(&cert_bytes).as_bytes());
+            async move {
+                state
+                    .rider_tokens
+                    .lock()
+                    .await
+                    .issue_with_stores(
+                        sub_hex,
+                        groups,
+                        None,
+                        3_600,
+                        digest,
+                        None,
+                        Some(delegation),
+                        now,
+                        scopes,
+                        stores,
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        // `requested` goes in the body, `signed` in the v3 proof.
+        let refresh = |token: String,
+                       rec: RiderTokenRecord,
+                       requested: Option<Vec<RiderStoreGrant>>,
+                       signed: Option<Vec<RiderStoreGrant>>| {
+            let state = Arc::clone(&state);
+            let not_after = now + 3_000;
+            let seq = rec.refresh_seq + 1;
+            let (payload_b64, signature) = x0x::groups::sign_rider_delegation_v2(
+                &sub,
+                &daemon_hex,
+                &groups,
+                &scopes,
+                rec.family_id,
+                rec.token_id,
+                seq,
+                not_after,
+            )
+            .unwrap();
+            let store_proof = signed.map(|signed| {
+                let claims: Vec<x0x::groups::RiderStoreClaim> = signed
+                    .iter()
+                    .map(|g| x0x::groups::RiderStoreClaim {
+                        group: g.group.clone(),
+                        store: g.store.clone(),
+                        write: g.access == DataAccess::Rw,
+                    })
+                    .collect();
+                let (payload_b64, signature) = x0x_identity::rider::sign_rider_delegation_v3(
+                    &sub,
+                    &daemon_hex,
+                    &groups,
+                    &scopes,
+                    &claims,
+                    rec.family_id,
+                    rec.token_id,
+                    seq,
+                    not_after,
+                )
+                .unwrap();
+                RiderDelegationWire {
+                    payload_b64,
+                    signature,
+                }
+            });
+            async move {
+                let mut headers = axum::http::HeaderMap::new();
+                headers.insert(
+                    axum::http::header::AUTHORIZATION,
+                    format!("Bearer {token}").parse().unwrap(),
+                );
+                let response = rider_refresh(
+                    State(state),
+                    headers,
+                    Json(RiderRefreshRequest {
+                        groups: None,
+                        scopes: None,
+                        ttl_secs: None,
+                        stores: requested,
+                        delegation: RiderDelegationWire {
+                            payload_b64,
+                            signature,
+                        },
+                        store_proof,
+                    }),
+                )
+                .await;
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                (status, body)
+            }
+        };
+
+        let (token, rec) = issue(vec![grant(DataAccess::Ro)]).await;
+        let (status, body) = refresh(token.clone(), rec.clone(), None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["reason"], "store_proof_required");
+
+        let ro = vec![grant(DataAccess::Ro)];
+        let rw = vec![grant(DataAccess::Rw)];
+        let (status, body) = refresh(
+            token.clone(),
+            rec.clone(),
+            Some(rw.clone()),
+            Some(ro.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["reason"], "invalid_pop");
+        let (status, body) = refresh(
+            token.clone(),
+            rec.clone(),
+            Some(rw.clone()),
+            Some(rw.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["reason"], "store_widening");
+
+        let (status, body) = refresh(token, rec, None, Some(ro)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["stores"][0]["store"], "canvas");
+        assert_eq!(body["stores"][0]["access"], "ro");
+
+        let (token, rec) = issue(Vec::new()).await;
+        let (status, body) = refresh(token.clone(), rec.clone(), Some(rw.clone()), Some(rw)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["reason"], "store_widening");
+        let (status, body) = refresh(token, rec, None, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["stores"], serde_json::json!([]));
     }
 
     #[test]
@@ -4873,6 +5171,7 @@ mod tests {
             token_hash: record.token_hash.clone(),
             groups: record.groups.clone(),
             scopes: record.scopes.clone(),
+            stores: Vec::new(),
         }
     }
 
@@ -6499,7 +6798,15 @@ mod tests {
                 .as_deref(),
             Some("Peer Chosen")
         );
-        let item_after_import = serialize_inbox_row(&state, &row, &target_sub_hex, 0, &acked).await;
+        let item_after_import = serialize_inbox_row(
+            &state,
+            &row,
+            &target_sub_hex,
+            0,
+            &acked,
+            &mut StandingCache::default(),
+        )
+        .await;
         assert!(
             item_after_import.get("sender_local_label").is_none(),
             "card display_name must not populate sender_local_label: {item_after_import}"
@@ -6521,8 +6828,15 @@ mod tests {
             .await
             .unwrap();
 
-        let item_without_local_label =
-            serialize_inbox_row(&state, &row, &target_sub_hex, 0, &acked).await;
+        let item_without_local_label = serialize_inbox_row(
+            &state,
+            &row,
+            &target_sub_hex,
+            0,
+            &acked,
+            &mut StandingCache::default(),
+        )
+        .await;
         assert_eq!(item_without_local_label["same_owner"], false);
         assert!(
             item_without_local_label.get("owner_provenance").is_none(),
@@ -6564,8 +6878,15 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CREATED);
         import_card().await;
-        let item_with_local_label =
-            serialize_inbox_row(&state, &row, &target_sub_hex, 0, &acked).await;
+        let item_with_local_label = serialize_inbox_row(
+            &state,
+            &row,
+            &target_sub_hex,
+            0,
+            &acked,
+            &mut StandingCache::default(),
+        )
+        .await;
         assert_eq!(item_with_local_label["sender_local_label"], "Alice Mac");
         assert_eq!(
             item_with_local_label["sender_self_reported_name"],
@@ -7138,6 +7459,88 @@ mod tests {
             assert_eq!(c, (id_c, 11));
             assert!(c > (id_c, 10));
         }
+    }
+
+    #[tokio::test]
+    async fn rider_inbox_rows_of_one_page_share_the_sender_standing() {
+        let owner_kp = x0x::identity::UserKeypair::generate().unwrap();
+        let (state, _dir) = owner_certified_test_state(&owner_kp).await.unwrap();
+        let sender = x0x::identity::AgentKeypair::generate().unwrap();
+        let sender_id = sender.agent_id();
+        let machine = x0x::identity::MachineKeypair::generate()
+            .unwrap()
+            .machine_id();
+        {
+            let mut contacts = state.contacts.write().await;
+            contacts.set_trust(&sender_id, x0x::contacts::TrustLevel::Trusted);
+            contacts.add_machine(&sender_id, x0x::contacts::MachineRecord::new(machine, None));
+        }
+        let msg = x0x::groups::GroupPublicMessage::sign(
+            "g1".to_string(),
+            "00".repeat(32),
+            1,
+            &sender,
+            None,
+            x0x::groups::GroupPublicMessageKind::Chat,
+            "hello".to_string(),
+            42,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let artifact = serde_json::to_vec(&msg).unwrap();
+        let payload = msg.body.as_bytes().to_vec();
+        let row = StoredRecord {
+            id: 1,
+            record: x0x::history::HistoryRecord {
+                msg_id: x0x::history::HistoryRecord::compute_msg_id(Some(&artifact), &payload),
+                scope: Scope::Group("g1".to_string()),
+                author_agent: Some(hex::encode(sender_id.as_bytes())),
+                author_machine: None,
+                author_pubkey: None,
+                sent_at_ms: 42,
+                seen_at_ms: 42,
+                direction: x0x::history::Direction::Inbound,
+                content_type: "text/plain".to_string(),
+                payload,
+                signed_artifact: Some(artifact),
+                signature: None,
+                sig_context: None,
+                provenance: x0x::history::Provenance::VerifiedEnvelope,
+                replace_key: None,
+                thread_root: None,
+                thread_parent: None,
+                ingress_sender_agent: None,
+                logical_request_id: None,
+            },
+        };
+        let rider = "dd".repeat(32);
+        let acked = HashSet::new();
+        let mut page = StandingCache::default();
+        tokio::time::pause();
+
+        let first = serialize_inbox_row(&state, &row, &rider, 0, &acked, &mut page).await;
+        assert_eq!(first["sender_standing"], "trusted", "{first}");
+
+        // A trust change is the probe: a reused answer does not see it.
+        state
+            .contacts
+            .write()
+            .await
+            .set_trust(&sender_id, x0x::contacts::TrustLevel::Known);
+        let same_page = serialize_inbox_row(&state, &row, &rider, 0, &acked, &mut page).await;
+        assert_eq!(same_page["sender_standing"], "trusted", "{same_page}");
+        let next_page = serialize_inbox_row(
+            &state,
+            &row,
+            &rider,
+            0,
+            &acked,
+            &mut StandingCache::default(),
+        )
+        .await;
+        assert_eq!(next_page["sender_standing"], "stranger", "{next_page}");
     }
 
     #[tokio::test]

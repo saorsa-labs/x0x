@@ -954,7 +954,7 @@ async fn send_removal(
         delivery_rule(result_head),
     );
     let deadline = std::time::Instant::now() + REMOVAL_EXCHANGE_TIMEOUT;
-    if payload.len() <= x0x::dm::MAX_PAYLOAD_BYTES {
+    if payload.len() <= x0x::dm::BASELINE_MAX_PAYLOAD_BYTES {
         let sent = super::super::send_join_artifact(
             state,
             recipient,

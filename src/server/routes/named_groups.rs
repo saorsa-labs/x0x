@@ -2170,7 +2170,7 @@ const CAUSAL_APPROVAL_PER_GROUP_BYTE_CAP: usize = 1024 * 1024; // 1 MiB
 const CAUSAL_APPROVAL_PER_DAEMON_BYTE_CAP: usize = 16 * 1024 * 1024; // 16 MiB
 /// ADR 0028 retention: 5 minutes from first observation.
 pub(in crate::server) const CAUSAL_APPROVAL_RETENTION_MS: u64 = 5 * 60 * 1000;
-/// ADR 0028: max signed envelope size.
+/// ADR 0028: max signed envelope size in the causal approval queue.
 pub(in crate::server) const CAUSAL_ENVELOPE_MAX_BYTES: usize = 64 * 1024;
 /// ADR 0028 relay retry offsets (seconds): 0, 1, 2, 4, 8, 16, 30, 60, 120, 240.
 const CAUSAL_RELAY_RETRY_SECS: &[u64] = &[0, 1, 2, 4, 8, 16, 30, 60, 120, 240];
@@ -2509,7 +2509,7 @@ pub(in crate::server) enum JoinResultMessage {
     },
     /// Chunked v6 base-roster reply for large groups (129..=1024 entries).
     /// Each chunk carries at most `MAX_FETCHED_BASE_ROSTER_ENTRIES` entries
-    /// so every DM stays under `dm::MAX_PAYLOAD_BYTES`. Sent only when the
+    /// so every DM stays under `dm::BASELINE_MAX_PAYLOAD_BYTES`. Sent only when the
     /// requester set `accepts_chunks: true`.
     BaseRosterChunk {
         group_id: String,
@@ -4551,7 +4551,7 @@ fn spawn_secure_share_delivery_notifying(
         return false;
     };
     let payload = match serde_json::to_vec(event) {
-        Ok(payload) if payload.len() <= x0x::dm::MAX_PAYLOAD_BYTES => payload,
+        Ok(payload) if payload.len() <= x0x::dm::BASELINE_MAX_PAYLOAD_BYTES => payload,
         Ok(_) => {
             tracing::warn!(group_id = %LogHexId::group(group_id), "secure share exceeds the direct-message limit");
             return false;
@@ -6693,7 +6693,7 @@ pub(in crate::server) fn named_group_event_send_future(
     let control_blobs = state.control_blobs.clone();
     let group_id = named_group_metadata_event_group_id(event).to_string();
     Some(async move {
-        if payload.len() > x0x::dm::MAX_PAYLOAD_BYTES {
+        if payload.len() > x0x::dm::BASELINE_MAX_PAYLOAD_BYTES {
             control_blob::send_reference(
                 &control_blobs,
                 &agent,
@@ -52281,7 +52281,7 @@ fn validate_relay_obligation_for_restart(
         return Err("relay first-observation time does not match durable request".to_string());
     }
     let derived_byte_size = entry.envelope_bytes.len();
-    if derived_byte_size > CAUSAL_ENVELOPE_MAX_BYTES {
+    if derived_byte_size > x0x::dm_inbox::PREDECESSOR_RELAY_MAX_ENVELOPE_BYTES {
         return Err("relay envelope exceeds the semantic byte cap".to_string());
     }
     let derived_digest: [u8; 32] = blake3::hash(&entry.envelope_bytes).into();
@@ -52952,7 +52952,7 @@ pub(in crate::server) async fn load_predecessor_relay_outbox(
             let derived_byte_size = entry.envelope_bytes.len();
             let derived_digest = blake3::hash(&entry.envelope_bytes);
             // Drop oversized (derived).
-            if derived_byte_size > CAUSAL_ENVELOPE_MAX_BYTES {
+            if derived_byte_size > x0x::dm_inbox::PREDECESSOR_RELAY_MAX_ENVELOPE_BYTES {
                 continue;
             }
             // Finding 4: do NOT break on per-group/per-daemon/target caps.
@@ -56946,7 +56946,7 @@ pub(in crate::server) async fn join_result_payload_with_roster_certificates(
     }
     let mut bare = serde_json::to_vec(&response)?;
     let mut stripped_chain_bytes = false;
-    if bare.len() > x0x::dm::MAX_PAYLOAD_BYTES {
+    if bare.len() > x0x::dm::BASELINE_MAX_PAYLOAD_BYTES {
         // #1023 (Engineer rulings 31 Oct 2026 20:40 + 23:44 GMT, kept under
         // the 2 Nov 14:27 GMT carry): a served chain that FITS the budget
         // keeps its certificate bytes — they are the carrier the kept-chain
@@ -56977,8 +56977,8 @@ pub(in crate::server) async fn join_result_payload_with_roster_certificates(
     }
     let mut sidecar =
         seat_cert_fetch::roster_certificate_sidecar(state, group_id, member_agent_id).await;
-    let budget = if bare.len() <= x0x::dm::MAX_PAYLOAD_BYTES {
-        x0x::dm::MAX_PAYLOAD_BYTES
+    let budget = if bare.len() <= x0x::dm::BASELINE_MAX_PAYLOAD_BYTES {
+        x0x::dm::BASELINE_MAX_PAYLOAD_BYTES
     } else {
         TREEKEM_MEMBER_KEY_PACKAGE_CACHE_MAX_BYTES
     };
@@ -59933,7 +59933,7 @@ async fn handle_join_result_message_bound(
                 payload_len,
                 payload_hash = %payload_hash,
             );
-            if payload_len > x0x::dm::MAX_PAYLOAD_BYTES {
+            if payload_len > x0x::dm::BASELINE_MAX_PAYLOAD_BYTES {
                 if !verified || !accepts_control_blob_ref || attempt_id.is_none() {
                     tracing::warn!(
                         group_id = %LogHexId::group(&group_id),
@@ -61091,11 +61091,11 @@ fn joiner_welcome_leg_send_config() -> x0x::dm::DmSendConfig {
 
 fn welcome_blob_payload(msg: &WelcomeBlobMessage) -> std::result::Result<Vec<u8>, String> {
     let payload = serde_json::to_vec(msg).map_err(|e| format!("serialization failed: {e}"))?;
-    if payload.len() > x0x::dm::MAX_PAYLOAD_BYTES {
+    if payload.len() > x0x::dm::BASELINE_MAX_PAYLOAD_BYTES {
         return Err(format!(
             "welcome blob message exceeds MAX_PAYLOAD_BYTES ({} > {})",
             payload.len(),
-            x0x::dm::MAX_PAYLOAD_BYTES
+            x0x::dm::BASELINE_MAX_PAYLOAD_BYTES
         ));
     }
     Ok(payload)
@@ -70949,7 +70949,7 @@ pub(in crate::server) mod tests {
         // The payload is deliberately NOT valid event JSON: the pull still
         // completes and digest-verifies (which is what triggers the
         // Release); only the post-release apply refuses it.
-        let bytes = vec![0xA6u8; x0x::dm::MAX_PAYLOAD_BYTES + 512];
+        let bytes = vec![0xA6u8; x0x::dm::BASELINE_MAX_PAYLOAD_BYTES + 512];
         let reference = crate::server::routes::named_groups::control_blob::test_reference(
             &bytes, &group_id, &local_hex, &local_hex,
         );
@@ -76389,6 +76389,7 @@ pub(in crate::server) mod tests {
                 token_hash: undel.1.token_hash.clone(),
                 groups: vec![stable_group_id.to_string()],
                 scopes: Vec::new(),
+                stores: Vec::new(),
             }),
             Json(SecureEncryptRequest {
                 payload_b64: BASE64.encode(b"no delegation"),
@@ -76424,6 +76425,7 @@ pub(in crate::server) mod tests {
                 token_hash: del.1.token_hash.clone(),
                 groups: vec![stable_group_id.to_string()],
                 scopes: Vec::new(),
+                stores: Vec::new(),
             }),
             Json(SecureEncryptRequest {
                 payload_b64: BASE64.encode(b"delegated rider plaintext"),
@@ -76519,6 +76521,7 @@ pub(in crate::server) mod tests {
                 token_hash: del2.1.token_hash.clone(),
                 groups: vec![stable_group_id.to_string()],
                 scopes: Vec::new(),
+                stores: Vec::new(),
             }),
             Json(SecureEncryptRequest {
                 payload_b64: BASE64.encode(b"not a member"),
@@ -76637,6 +76640,7 @@ pub(in crate::server) mod tests {
             token_hash: issued.1.token_hash.clone(),
             groups: scopes,
             scopes: Vec::new(),
+            stores: Vec::new(),
         };
 
         let (status, tk_resp) = secure_group_send(
@@ -78336,7 +78340,7 @@ pub(in crate::server) mod tests {
         let Ok(payload) = payload else {
             return;
         };
-        assert!(payload.len() < x0x::dm::MAX_PAYLOAD_BYTES);
+        assert!(payload.len() < x0x::dm::BASELINE_MAX_PAYLOAD_BYTES);
         assert_eq!(
             join_result_key(&"aa".repeat(32), &"bb".repeat(32)),
             format!("{}:{}", "aa".repeat(32), "bb".repeat(32))
@@ -78373,7 +78377,7 @@ pub(in crate::server) mod tests {
         let Ok(result_payload) = result_payload else {
             return;
         };
-        assert!(result_payload.len() < x0x::dm::MAX_PAYLOAD_BYTES);
+        assert!(result_payload.len() < x0x::dm::BASELINE_MAX_PAYLOAD_BYTES);
         let parsed = serde_json::from_slice::<JoinResultMessage>(&result_payload);
         assert!(parsed.is_ok(), "join-result response deserializes");
         assert!(matches!(parsed, Ok(JoinResultMessage::Result { .. })));
@@ -80669,7 +80673,7 @@ pub(in crate::server) mod tests {
                 "{n_joiners}-joiner stripped invite too large: {link} B"
             );
             assert!(
-                link <= x0x::dm::MAX_PAYLOAD_BYTES,
+                link <= x0x::dm::BASELINE_MAX_PAYLOAD_BYTES,
                 "{n_joiners}-joiner stripped invite exceeds DM payload cap: {link} B"
             );
         }
@@ -80686,7 +80690,7 @@ pub(in crate::server) mod tests {
             "pre-fix 3-joiner invite should exceed budget: {fat_len} B"
         );
         assert!(
-            fat_len > x0x::dm::MAX_PAYLOAD_BYTES,
+            fat_len > x0x::dm::BASELINE_MAX_PAYLOAD_BYTES,
             "pre-fix 3-joiner invite should exceed DM cap: {fat_len} B"
         );
         assert!(
@@ -82676,7 +82680,7 @@ pub(in crate::server) mod tests {
             "large recovery records travel as independently retryable direct events"
         );
         assert!(
-            serde_json::to_vec(&member_added)?.len() <= crate::dm::MAX_PAYLOAD_BYTES,
+            serde_json::to_vec(&member_added)?.len() <= crate::dm::BASELINE_MAX_PAYLOAD_BYTES,
             "the Welcome-bearing authority event must remain deliverable in one DM"
         );
 
@@ -82839,7 +82843,7 @@ pub(in crate::server) mod tests {
             .next()
             .expect("prior authority-attested recovery record");
         assert!(
-            serde_json::to_vec(&prior_recovery)?.len() < crate::dm::MAX_PAYLOAD_BYTES,
+            serde_json::to_vec(&prior_recovery)?.len() < crate::dm::BASELINE_MAX_PAYLOAD_BYTES,
             "each independently delivered recovery record fits one DM payload"
         );
         let (later_state, _later_dir) = secure_endpoint_test_state().await?;

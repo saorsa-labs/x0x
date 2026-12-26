@@ -3675,6 +3675,7 @@ mod owner_act_tests {
             token_hash: String::new(),
             groups: Vec::new(),
             scopes: Vec::new(),
+            stores: Vec::new(),
         }
         .is_durable_owner());
     }

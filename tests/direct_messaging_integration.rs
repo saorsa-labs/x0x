@@ -511,7 +511,7 @@ fn test_direct_messaging_encoding() {
 #[test]
 fn test_direct_messaging_max_payload_size() {
     let agent_id = AgentId([1u8; 32]);
-    let max_size = x0x::direct::MAX_DIRECT_PAYLOAD_SIZE;
+    let max_size = x0x::direct::MAX_DIRECT_QUIC_PAYLOAD_BYTES;
 
     // Exactly at max should work
     let at_max = vec![0u8; max_size];

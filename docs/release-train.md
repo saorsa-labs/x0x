@@ -124,9 +124,10 @@ Start command: `limactl start x0x-ci3` on studio1. The VM was created from
 The harness lives in `~/x0x-ci/` and is mirrored in the repo under
 `scripts/train/` (README there); run the repo copies:
 
-- `ci-local.sh <ref|PR|sha>` runs the five required checks: Format, Clippy,
-  Documentation and the linux-x64-gnu zigbuild natively on studio1 (a Mac host), and the
-  Test Suite inside the VM.
+- `ci-local.sh <ref|PR|sha>` runs the five required checks and a second
+  Clippy pass under `--cfg tokio_unstable`: Format, both Clippy passes,
+  Documentation and the linux-x64-gnu zigbuild natively on studio1 (a Mac
+  host), and the Test Suite inside the VM.
 - One run at a time: the `~/x0x-ci/.run.lock.d` mkdir lock. Train scripts
   wait while it exists.
 - `scripts/train/train.sh <N> <approved-file>` assembles a train (section 7);
@@ -169,7 +170,7 @@ python3 scripts/train/repin.py  # then commit "train<N>: repin after #<pr>" if i
 - Stacked PRs (PR2 built on PR1) go into the train in stack order.
 
 Then it hands the train commits to the `~/x0x-ci/x0x` clone and runs the
-five checks on the result: `scripts/train/ci-local.sh <train-head-sha>`.
+checks on the result: `scripts/train/ci-local.sh <train-head-sha>`.
 It exits with the `ci-local.sh` status.
 
 ## 8. Hosted CI on the train PR
@@ -218,7 +219,7 @@ Test Suite all PASS @ <train-head-sha>"); the ADR pin state ("All 15 ADR
 pins match their files at this commit"); known follow-ups.
 
 Gate before asking for the go:
-- Five PASS lines from ci-local at the exact train head.
+- Six PASS lines from ci-local at the exact train head.
 - Every member verdict matches the SHA that was merged.
 - An exact-head verdict on the train head itself covering any
   merge-resolution or repin commits the train added.
@@ -246,7 +247,7 @@ and no release without a separate go from David.
 5. Record `<pr> <sha>` in approved.txt.
 6. Stack on studio1: `train<N>-<date>` off origin/main, `merge --no-ff`
    each approved SHA in order; HEADMOVED skips, real conflicts drop; repin.
-7. `ci-local.sh <train-head>`: all five must PASS.
+7. `ci-local.sh <train-head>`: all six must PASS.
 8. Push `train/<N>`; open the train PR (not draft) with the standard body.
 9. Verdicts at merged SHAs + verdict on merge/repin commits + green hosted
    CI on the train head.

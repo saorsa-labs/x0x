@@ -1486,6 +1486,7 @@ pub(in crate::server) async fn rider_can_receive_task_changed(
         token_hash: record.token_hash.clone(),
         groups: record.groups.clone(),
         scopes: record.scopes.clone(),
+        stores: Vec::new(),
     };
     if ensure_rider_task_list_scope(list_id, &live_actor).is_err() {
         return false;

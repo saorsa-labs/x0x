@@ -101,29 +101,32 @@ x0x owner riders issue <AGENT_ID> --group <gid> --group <home_gid> \
 curl -X POST "http://$API/owner/riders" -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"sub_agent_id":"<64-hex>","groups":["<gid>","<home_gid>"],"ttl_secs":604800,
        "delegation":{"payload_b64":"<base64>","signature":"<hex>"}}'
-# -> {token, token_id, expires_at_unix} — token is stored hashed, lives ≤90 days, default 7
+# -> {token, token_id, expires_at_unix} — lives ≤90 days, default 7
 ```
 
-`groups` is the rider's COMPLETE grant list — **there is no implicit Home grant**: to let a rider reach the Home space you must list the Home group id explicitly. The delegation capability you sign must cover exactly the same scopes. Max 32 granted groups.
+`groups` is the rider's COMPLETE grant list — **there is no implicit Home grant**: list the Home group id to let a rider reach Home. The delegation you sign must cover exactly the same groups. Max 32 granted groups.
+
+`--store <gid>:<name>:ro|rw` (body `stores`) grants an open store's keys.
 
 ### 3.3 What a rider CAN and CANNOT do
 
-Rider tokens are **deny-by-default**: every route not listed returns **403** before any handler runs.
+Rider tokens are **deny-by-default**: every route not listed returns **403**.
 
 | A rider token CAN | A rider token CANNOT (403) |
 |---|---|
 | `POST /groups/:id/send`, `POST /groups/:id/secure/send`, `POST /groups/:id/secure/encrypt` — granted groups | `/groups/:id/secure/decrypt`, `/agent/sign`, `/exec/*` |
 | `/rider/inbox`, `/rider/inbox/ack`, `/rider/events`, `/rider/directory`, `/rider/status`, `/rider/refresh`, `/rider/veto` (`inbox:read`) | `/owner/*`, `/identity/*`, `/sync/*`, `/shutdown` |
 | `/rider/dm/send` (`dm:send`; `trusted`, same-owner, active issued `Dm` grant, or received `Dm` grant from `known`/`trusted` grantor), scoped `/task-lists/:id/tasks*` (`tasks:read`/`tasks:write`) | `/files/*`, unscoped task lists, owner DMs, admin/diagnostics |
+| `/stores/:id/*` keys — scratch (`scratch:*`) or a granted store | other stores; store create/join/list |
 | `/v1/*` (`infer:use`; 503 `inference_disabled` with no backend) | `/v1/*` without `infer:use` |
 
 DM wake triggers, defaults, and setup: [harness DM wake guide](https://github.com/saorsa-labs/x0x/blob/main/docs/harness-dm-wake.md).
 
-Riders auto-refresh via `POST /rider/refresh` (ML-DSA-65 v2 PoP) within family ceilings; token reuse revokes the family (`x0x harness renew <label>` recovers a dropped refresh), and peers can pause refresh via `x0x harness veto` (`POST /rider/veto`) (owner clears with `x0x owner riders clear-vetoes <id>`).
+Riders auto-refresh via `POST /rider/refresh` (ML-DSA-65 PoP) within family ceilings; token reuse revokes the family (`x0x harness renew <label>` recovers), and peers can pause refresh via `x0x harness veto` (owner: `x0x owner riders clear-vetoes <id>`).
 
 Rider sends are daemon-signed with a provenance envelope **inside the signed bytes** (`sub_agent_id`, token id/hash, scope, sub-agent-signed delegation, ~10 KB) — receivers verify the owner certificate and capability signature, then enforce policy against the **sub-agent**. Home (`MlsEncrypted`/TreeKEM) also requires a roster role; TreeKEM member adds need `treekem_key_package_b64` from an ACP-attached instance.
 
-**Lifecycle:** revoke a token (`DELETE /owner/riders/:id`) → it fails on the next request, no restart. Revoke the sub-agent (`DELETE /owner/agents/:id`, ADR-0018 issuer revocation) → its tokens die too and the roster shows `revoked: true`.
+**Lifecycle:** revoke a token (`DELETE /owner/riders/:id`) → it fails on the next request. Revoke the sub-agent (`DELETE /owner/agents/:id`, ADR-0018) → its tokens die too and the roster shows `revoked: true`.
 
 **Lost device:** on another of your devices, find the machine id with `x0x owner machines`, then:
 

@@ -3328,7 +3328,7 @@ async fn dispatch_handoffs(state: &Arc<AppState>) {
             continue;
         };
         let payload = match s4::encode_handoff(&handoff) {
-            Ok(payload) if payload.len() <= x0x::dm::MAX_PAYLOAD_BYTES => payload,
+            Ok(payload) if payload.len() <= x0x::dm::BASELINE_MAX_PAYLOAD_BYTES => payload,
             // An oversized proof waits for the existing authorized evidence
             // route (§4); the receiver's own observation still applies.
             _ => continue,

@@ -213,6 +213,9 @@ pub mod dm_capability_service;
 /// [`direct::DirectMessaging`].
 pub mod dm_inbox;
 
+mod dm_admission;
+use dm_admission::{DmAcceptReason, DmAdmission};
+
 /// #2467: legacy DM bus delivery-lane diagnostics (measure only).
 pub mod dm_legacy_bus_delivery;
 
@@ -10110,6 +10113,9 @@ struct RawDirectPolicyGate<'a> {
     plumbing_validator: Option<&'a dm_inbox::InternalPlumbingValidator>,
     file_continuation: Option<&'a files::FileContinuationCorrelator>,
     evidence_busy: bool,
+    /// The decision a typed route gets when a local DM-allow record is all
+    /// that admitted the sender ([`DmAdmission::beyond_dm`]).
+    typed_route_decision: Option<trust::TrustDecision>,
 }
 
 #[cfg(test)]
@@ -10135,7 +10141,7 @@ async fn evaluate_raw_direct_post_phase_a_trust(
     sender: &identity::AgentId,
     machine_id: &identity::MachineId,
     verified: bool,
-) -> (trust::TrustDecision, bool) {
+) -> DmAdmission {
     let base = {
         let contacts = contact_store.read().await;
         trust::TrustEvaluator::new(&contacts).evaluate(&trust::TrustContext {
@@ -10143,15 +10149,14 @@ async fn evaluate_raw_direct_post_phase_a_trust(
             machine_id,
         })
     };
-    if matches!(
-        base,
-        trust::TrustDecision::Accept
-            | trust::TrustDecision::RejectBlocked
-            | trust::TrustDecision::RejectMachineMismatch
-    ) {
-        return (base, false);
+    match base {
+        trust::TrustDecision::Accept => return DmAdmission::accepted(DmAcceptReason::Trusted),
+        trust::TrustDecision::RejectBlocked | trust::TrustDecision::RejectMachineMismatch => {
+            return DmAdmission::not_accepted(base);
+        }
+        trust::TrustDecision::Unknown | trust::TrustDecision::AcceptWithFlag => {}
     }
-    let mut decision = match owner_trust
+    let decision = match owner_trust
         .evaluate_pair_with_origin_eval(
             contact_store,
             discovery_cache,
@@ -10162,74 +10167,71 @@ async fn evaluate_raw_direct_post_phase_a_trust(
         )
         .await
     {
-        owner_trust::NonblockingEval::Done(pair) => pair.decision,
-        owner_trust::NonblockingEval::Busy => {
-            let non_accept_base = if base == trust::TrustDecision::Accept {
-                trust::TrustDecision::Unknown
-            } else {
-                base
-            };
-            return (non_accept_base, true);
+        owner_trust::NonblockingEval::Done(pair) => {
+            if pair.owner_trusted && pair.decision == trust::TrustDecision::Accept {
+                return DmAdmission::accepted(DmAcceptReason::SameOwner);
+            }
+            pair.decision
         }
+        owner_trust::NonblockingEval::Busy => return DmAdmission::busy(base),
     };
-    if matches!(
-        decision,
-        trust::TrustDecision::RejectBlocked | trust::TrustDecision::RejectMachineMismatch
-    ) {
-        return (decision, false);
-    }
-    if matches!(
-        decision,
-        trust::TrustDecision::Unknown | trust::TrustDecision::AcceptWithFlag
-    ) {
-        match owner_trust
-            .is_same_owner_certified_dm_eval(
-                discovery_cache,
-                revocation_set,
-                sender,
-                machine_id,
-                verified,
-            )
-            .await
-        {
-            owner_trust::NonblockingEval::Done(true) => {
-                let fresh = {
-                    let contacts = contact_store.read().await;
-                    trust::TrustEvaluator::new(&contacts).evaluate(&trust::TrustContext {
-                        agent_id: sender,
-                        machine_id,
-                    })
-                };
-                if matches!(
-                    fresh,
-                    trust::TrustDecision::RejectBlocked
-                        | trust::TrustDecision::RejectMachineMismatch
-                ) {
-                    return (fresh, false);
-                }
-                decision = trust::TrustDecision::Accept;
-            }
-            owner_trust::NonblockingEval::Done(false) => {}
-            owner_trust::NonblockingEval::Busy => {
-                let non_accept_base = if base == trust::TrustDecision::Accept {
-                    trust::TrustDecision::Unknown
-                } else {
-                    base
-                };
-                return (non_accept_base, true);
-            }
+    match decision {
+        trust::TrustDecision::Accept => return DmAdmission::accepted(DmAcceptReason::Trusted),
+        trust::TrustDecision::RejectBlocked | trust::TrustDecision::RejectMachineMismatch => {
+            return DmAdmission::not_accepted(decision);
         }
+        trust::TrustDecision::Unknown | trust::TrustDecision::AcceptWithFlag => {}
     }
-    if matches!(
-        decision,
-        trust::TrustDecision::Unknown | trust::TrustDecision::AcceptWithFlag
-    ) && share_grant_gate
+    match owner_trust
+        .is_same_owner_certified_dm_eval(
+            discovery_cache,
+            revocation_set,
+            sender,
+            machine_id,
+            verified,
+        )
+        .await
+    {
+        owner_trust::NonblockingEval::Done(true) => {
+            let fresh = {
+                let contacts = contact_store.read().await;
+                trust::TrustEvaluator::new(&contacts).evaluate(&trust::TrustContext {
+                    agent_id: sender,
+                    machine_id,
+                })
+            };
+            if matches!(
+                fresh,
+                trust::TrustDecision::RejectBlocked | trust::TrustDecision::RejectMachineMismatch
+            ) {
+                return DmAdmission::not_accepted(fresh);
+            }
+            return DmAdmission::accepted(DmAcceptReason::SameOwner);
+        }
+        owner_trust::NonblockingEval::Done(false) => {}
+        owner_trust::NonblockingEval::Busy => return DmAdmission::busy(base),
+    }
+    if share_grant_gate
         .dm_allowed(contact_store, revocation_set, sender, machine_id)
         .await
     {
-        decision = trust::TrustDecision::Accept;
+        return DmAdmission::accepted(DmAcceptReason::ShareGrant);
     }
-    (decision, false)
+    match owner_trust
+        .local_dm_allow_eval(
+            contact_store,
+            discovery_cache,
+            revocation_set,
+            sender,
+            machine_id,
+            verified,
+        )
+        .await
+    {
+        owner_trust::NonblockingEval::Done(true) => DmAdmission::local_dm_allow(decision),
+        owner_trust::NonblockingEval::Done(false) => DmAdmission::not_accepted(decision),
+        owner_trust::NonblockingEval::Busy => DmAdmission::busy(decision),
+    }
 }
 
 /// Why Agent::bind_owner_live failed (#2416). Keeps an identity refusal
@@ -10258,8 +10260,9 @@ impl std::error::Error for BindOwnerLiveError {}
 impl Agent {
     /// The DM allow ladder for one `(agent, machine)` pair, as the raw-QUIC
     /// listener runs it after its early drops: a same-owner agent (owner
-    /// trust), a `Trusted` or pinned contact, or a holder of a current `Dm`
-    /// ShareGrant gives [`trust::TrustDecision::Accept`].
+    /// trust), a `Trusted` or pinned contact, a holder of a current `Dm`
+    /// ShareGrant, or an agent with a local DM-allow record gives
+    /// [`trust::TrustDecision::Accept`].
     ///
     /// The second value is true when the evidence runtime was busy. The
     /// decision is then not final, and the caller must retry, not refuse.
@@ -10288,13 +10291,19 @@ impl Agent {
             origin_authenticated,
         )
         .await
+        .parts()
     }
 
+    /// The same ladder for a caller that must not wait on evidence. The
+    /// machine must come from an authority store.
+    ///
+    /// A caller that decides anything other than the delivery of a direct
+    /// message must read [`DmAdmission::beyond_dm`].
     pub(crate) async fn dm_allow_decision_nonblocking(
         &self,
         agent: &identity::AgentId,
         machine: &identity::MachineId,
-    ) -> (trust::TrustDecision, bool) {
+    ) -> DmAdmission {
         let base = {
             let contacts = self.contact_store.read().await;
             trust::TrustEvaluator::new(&contacts).evaluate(&trust::TrustContext {
@@ -10302,15 +10311,14 @@ impl Agent {
                 machine_id: machine,
             })
         };
-        if matches!(
-            base,
-            trust::TrustDecision::Accept
-                | trust::TrustDecision::RejectBlocked
-                | trust::TrustDecision::RejectMachineMismatch
-        ) {
-            return (base, false);
+        match base {
+            trust::TrustDecision::Accept => return DmAdmission::accepted(DmAcceptReason::Trusted),
+            trust::TrustDecision::RejectBlocked | trust::TrustDecision::RejectMachineMismatch => {
+                return DmAdmission::not_accepted(base);
+            }
+            trust::TrustDecision::Unknown | trust::TrustDecision::AcceptWithFlag => {}
         }
-        let mut decision = match self
+        let decision = match self
             .owner_trust
             .evaluate_pair_with_origin_eval(
                 &self.contact_store,
@@ -10322,55 +10330,51 @@ impl Agent {
             )
             .await
         {
-            owner_trust::NonblockingEval::Done(pair) => pair.decision,
-            owner_trust::NonblockingEval::Busy => return (base, true),
-        };
-        if matches!(
-            decision,
-            trust::TrustDecision::Accept
-                | trust::TrustDecision::RejectBlocked
-                | trust::TrustDecision::RejectMachineMismatch
-        ) {
-            return (decision, false);
-        }
-        if matches!(
-            decision,
-            trust::TrustDecision::Unknown | trust::TrustDecision::AcceptWithFlag
-        ) {
-            match self
-                .owner_trust
-                .is_same_owner_certified_dm_eval(
-                    &self.identity_discovery_cache,
-                    &self.revocation_set,
-                    agent,
-                    machine,
-                    false,
-                )
-                .await
-            {
-                owner_trust::NonblockingEval::Done(true) => {
-                    let fresh = {
-                        let contacts = self.contact_store.read().await;
-                        trust::TrustEvaluator::new(&contacts).evaluate(&trust::TrustContext {
-                            agent_id: agent,
-                            machine_id: machine,
-                        })
-                    };
-                    if matches!(
-                        fresh,
-                        trust::TrustDecision::RejectBlocked
-                            | trust::TrustDecision::RejectMachineMismatch
-                    ) {
-                        return (fresh, false);
-                    }
-                    decision = trust::TrustDecision::Accept;
+            owner_trust::NonblockingEval::Done(pair) => {
+                if pair.owner_trusted && pair.decision == trust::TrustDecision::Accept {
+                    return DmAdmission::accepted(DmAcceptReason::SameOwner);
                 }
-                owner_trust::NonblockingEval::Done(false) => {}
-                owner_trust::NonblockingEval::Busy => return (base, true),
+                pair.decision
             }
+            owner_trust::NonblockingEval::Busy => return DmAdmission::busy(base),
+        };
+        match decision {
+            trust::TrustDecision::Accept => return DmAdmission::accepted(DmAcceptReason::Trusted),
+            trust::TrustDecision::RejectBlocked | trust::TrustDecision::RejectMachineMismatch => {
+                return DmAdmission::not_accepted(decision);
+            }
+            trust::TrustDecision::Unknown | trust::TrustDecision::AcceptWithFlag => {}
         }
-        if decision == trust::TrustDecision::Accept {
-            return (decision, false);
+        match self
+            .owner_trust
+            .is_same_owner_certified_dm_eval(
+                &self.identity_discovery_cache,
+                &self.revocation_set,
+                agent,
+                machine,
+                false,
+            )
+            .await
+        {
+            owner_trust::NonblockingEval::Done(true) => {
+                let fresh = {
+                    let contacts = self.contact_store.read().await;
+                    trust::TrustEvaluator::new(&contacts).evaluate(&trust::TrustContext {
+                        agent_id: agent,
+                        machine_id: machine,
+                    })
+                };
+                if matches!(
+                    fresh,
+                    trust::TrustDecision::RejectBlocked
+                        | trust::TrustDecision::RejectMachineMismatch
+                ) {
+                    return DmAdmission::not_accepted(fresh);
+                }
+                return DmAdmission::accepted(DmAcceptReason::SameOwner);
+            }
+            owner_trust::NonblockingEval::Done(false) => {}
+            owner_trust::NonblockingEval::Busy => return DmAdmission::busy(base),
         }
         match self
             .owner_trust
@@ -10384,10 +10388,26 @@ impl Agent {
             .await
         {
             owner_trust::NonblockingEval::Done(eval) if eval.access.dm => {
-                (trust::TrustDecision::Accept, false)
+                return DmAdmission::accepted(DmAcceptReason::ShareGrant);
             }
-            owner_trust::NonblockingEval::Done(_) => (decision, false),
-            owner_trust::NonblockingEval::Busy => (decision, true),
+            owner_trust::NonblockingEval::Done(_) => {}
+            owner_trust::NonblockingEval::Busy => return DmAdmission::busy(decision),
+        }
+        match self
+            .owner_trust
+            .local_dm_allow_eval(
+                &self.contact_store,
+                &self.identity_discovery_cache,
+                &self.revocation_set,
+                agent,
+                machine,
+                false,
+            )
+            .await
+        {
+            owner_trust::NonblockingEval::Done(true) => DmAdmission::local_dm_allow(decision),
+            owner_trust::NonblockingEval::Done(false) => DmAdmission::not_accepted(decision),
+            owner_trust::NonblockingEval::Busy => DmAdmission::busy(decision),
         }
     }
 }
@@ -10511,7 +10531,9 @@ async fn dispatch_raw_direct_after_gates_with_policy(
                 machine_id,
                 payload: data.clone(),
                 verified: true,
-                trust_decision,
+                trust_decision: policy
+                    .and_then(|gate| gate.typed_route_decision)
+                    .or(trust_decision),
                 received_at_unix_ms: dm::now_unix_ms(),
                 request_id,
                 completion: None,
@@ -14457,11 +14479,12 @@ impl Agent {
                     .to_string(),
             ));
         }
-        if payload.len() > direct::MAX_DIRECT_PAYLOAD_SIZE {
+        if payload.len() > direct::MAX_DIRECT_QUIC_PAYLOAD_BYTES {
             self.direct_messaging.record_outgoing_failed(*requester);
             return Err(dm::DmError::PayloadTooLarge {
                 len: payload.len(),
-                max: direct::MAX_DIRECT_PAYLOAD_SIZE,
+                max: direct::MAX_DIRECT_QUIC_PAYLOAD_BYTES,
+                limit: dm::DmPayloadLimit::LocalDirect,
             });
         }
         if *requester == self.identity.agent_id() {
@@ -15395,17 +15418,17 @@ impl Agent {
             return Err(dm::DmError::RecipientMachineRevoked { machine });
         }
         let is_user_dm = direct::is_user_dm_payload(&payload);
+        if payload.len() > direct::MAX_DIRECT_QUIC_PAYLOAD_BYTES {
+            self.direct_messaging.record_outgoing_failed(*to);
+            return Err(dm::DmError::PayloadTooLarge {
+                len: payload.len(),
+                max: direct::MAX_DIRECT_QUIC_PAYLOAD_BYTES,
+                limit: dm::DmPayloadLimit::LocalDirect,
+            });
+        }
         if *to == self.identity.agent_id() {
             self.direct_messaging
                 .record_outgoing_started(*to, None, is_user_dm);
-            if payload.len() > direct::MAX_DIRECT_PAYLOAD_SIZE {
-                self.direct_messaging.record_outgoing_failed(*to);
-                return Err(dm::DmError::PayloadTooLarge {
-                    len: payload.len(),
-                    max: direct::MAX_DIRECT_PAYLOAD_SIZE,
-                });
-            }
-
             let delivered = self
                 .direct_messaging
                 .handle_loopback(
@@ -15575,6 +15598,16 @@ impl Agent {
             }
         }
 
+        // A strict send has only the gossip path, so refuse an oversized
+        // payload before any path work. This precedes the durable-ACK gate:
+        // its 409 is retryable and would queue bytes the peer cannot take.
+        if config.require_durable_app_ack {
+            if let Err(error) = self.check_gossip_dm_payload(to, &payload, cap_machine) {
+                self.direct_messaging.record_outgoing_failed(*to);
+                return Err(error);
+            }
+        }
+
         if config.require_durable_app_ack
             && !capability_binding_supports_durable_ack(
                 cap.as_ref()
@@ -15701,6 +15734,10 @@ impl Agent {
             if self.peer_relay.policy().enabled && !config.require_durable_app_ack {
                 cap.as_ref()
                     .filter(|c| !c.kem_public_key.is_empty())
+                    .filter(|_| {
+                        self.check_gossip_dm_payload(to, &payload, cap_machine)
+                            .is_ok()
+                    })
                     .map(|c| (payload.clone(), c.kem_public_key.clone()))
             } else {
                 None
@@ -15779,8 +15816,14 @@ impl Agent {
         let mut result = if let Some(receipt) = preferred_raw_receipt {
             Ok((receipt, None))
         } else if preferred_raw_err.as_ref().is_some_and(|err| {
+            // A payload gossip cannot carry has no fallback. Its raw error is
+            // the outcome: the peer may already hold the bytes, so a 413
+            // ("nothing was sent") would be wrong.
             config.stop_fallback_on_raw_error
                 || Self::raw_quic_error_should_stop_fallback(err, gossip_ok)
+                || self
+                    .check_gossip_dm_payload(to, &payload, cap_machine)
+                    .is_err()
         }) {
             match preferred_raw_err.take() {
                 Some(e) => Err(Self::map_raw_quic_dm_error(e)),
@@ -15804,6 +15847,9 @@ impl Agent {
                     // the full backoff window.
                     let lifecycle_hint = self.dm_lifecycle_hint(to).await;
                     self.pin_show_machine(to, bound_machine, &mut cap_machine)?;
+                    let peer_max_envelope_bytes = self
+                        .capability_store
+                        .verified_max_envelope_bytes(to, cap_machine);
                     dm_send::send_via_gossip_with_provenance(
                         dm_send::DmSendContext {
                             pubsub: std::sync::Arc::clone(runtime.pubsub()),
@@ -15818,6 +15864,7 @@ impl Agent {
                         cap_machine,
                         &kem_pub,
                         peer_max_protocol_version,
+                        peer_max_envelope_bytes,
                         payload,
                         &config,
                         lifecycle_hint,
@@ -15973,6 +16020,23 @@ impl Agent {
                 Err(direct_err)
             }
         }
+    }
+
+    /// Check a gossip DM payload against the cap that applies to `to` now.
+    /// With `machine`, only an advert that machine signed can raise the cap.
+    pub(crate) fn check_gossip_dm_payload(
+        &self,
+        to: &identity::AgentId,
+        payload: &[u8],
+        machine: Option<identity::MachineId>,
+    ) -> Result<(), dm::DmError> {
+        let peer_max_envelope_bytes = if *to == self.identity.agent_id() {
+            Some(dm::MAX_ENVELOPE_BYTES)
+        } else {
+            self.capability_store
+                .verified_max_envelope_bytes(to, machine)
+        };
+        dm::check_gossip_payload(payload, peer_max_envelope_bytes)
     }
 
     /// X0X-0070b: wrap `payload` in a fresh sealed [`dm::DmEnvelope`] +
@@ -18452,9 +18516,11 @@ impl Agent {
             error::NetworkError::RemoteReceiveBackpressured(reason) => {
                 dm::DmError::ReceiverBackpressured { reason }
             }
-            error::NetworkError::PayloadTooLarge { size, max } => {
-                dm::DmError::PayloadTooLarge { len: size, max }
-            }
+            error::NetworkError::PayloadTooLarge { size, max } => dm::DmError::PayloadTooLarge {
+                len: size,
+                max,
+                limit: dm::DmPayloadLimit::LocalDirect,
+            },
             error::NetworkError::NodeCreation(reason) => dm::DmError::NoConnectivity(reason),
             other => dm::DmError::PublishFailed(other.to_string()),
         }
@@ -26914,11 +26980,9 @@ impl Agent {
                 let rate_exempt = matches!(
                     base_decision,
                     trust::TrustDecision::Accept | trust::TrustDecision::AcceptWithFlag
-                ) || dm_inbox::is_relationship_peer_in(
-                    &authenticated_machine_bindings,
-                    sender,
-                )
-                .await
+                ) || (verified && contact_store.read().await.dm_allow(&sender).is_some())
+                    || dm_inbox::is_relationship_peer_in(&authenticated_machine_bindings, sender)
+                        .await
                     || owner_trust
                         .is_cached_same_owner_dm(
                             &discovery_cache,
@@ -26952,7 +27016,7 @@ impl Agent {
                     continue;
                 }
 
-                let (evaluated_decision, evidence_busy) = evaluate_raw_direct_post_phase_a_trust(
+                let admission = evaluate_raw_direct_post_phase_a_trust(
                     &contact_store,
                     &owner_trust,
                     &discovery_cache,
@@ -26963,6 +27027,11 @@ impl Agent {
                     verified,
                 )
                 .await;
+                let DmAdmission {
+                    decision: evaluated_decision,
+                    evidence_busy,
+                    ..
+                } = admission;
                 if !evidence_busy
                     && matches!(
                         evaluated_decision,
@@ -27054,6 +27123,8 @@ impl Agent {
                     plumbing_validator: plumbing_validator_snapshot.as_ref(),
                     file_continuation: file_continuation_snapshot.as_ref(),
                     evidence_busy,
+                    typed_route_decision: (admission.reason == Some(DmAcceptReason::LocalDmAllow))
+                        .then(|| admission.beyond_dm()),
                 };
                 dispatch_raw_direct_after_gates_with_policy(
                     &dm,
@@ -39249,6 +39320,7 @@ mod tests {
             plumbing_validator: None,
             file_continuation: None,
             evidence_busy: false,
+            typed_route_decision: None,
         };
 
         // 1. Verified stranger with valid owner cert -> queued in dm_requests.db,
@@ -39432,6 +39504,7 @@ mod tests {
             plumbing_validator: None,
             file_continuation: None,
             evidence_busy: true,
+            typed_route_decision: None,
         };
 
         // 1. RevocationPush typed route still dispatches while evidence is busy.
@@ -39606,7 +39679,7 @@ mod tests {
             .set_trust(&sender.agent_id(), contacts::TrustLevel::Trusted);
         contacts.write().await.remove(&sender.agent_id());
 
-        let (decision, evidence_busy) = evaluate_raw_direct_post_phase_a_trust(
+        let raw_admission = evaluate_raw_direct_post_phase_a_trust(
             &contacts,
             &owner_trust,
             &discovery_cache,
@@ -39617,6 +39690,7 @@ mod tests {
             true,
         )
         .await;
+        let (decision, evidence_busy) = raw_admission.parts();
         assert!(evidence_busy);
         assert_eq!(decision, trust::TrustDecision::Unknown);
 
@@ -39624,7 +39698,7 @@ mod tests {
             .write()
             .await
             .set_trust(&sender.agent_id(), contacts::TrustLevel::Known);
-        let (known_decision, known_busy) = evaluate_raw_direct_post_phase_a_trust(
+        let known_admission = evaluate_raw_direct_post_phase_a_trust(
             &contacts,
             &owner_trust,
             &discovery_cache,
@@ -39635,6 +39709,7 @@ mod tests {
             true,
         )
         .await;
+        let (known_decision, known_busy) = known_admission.parts();
         assert!(known_busy);
         assert_eq!(known_decision, trust::TrustDecision::AcceptWithFlag);
 
@@ -39654,6 +39729,7 @@ mod tests {
             plumbing_validator: None,
             file_continuation: None,
             evidence_busy: true,
+            typed_route_decision: None,
         };
 
         let plain = b"raw stale accept must withhold".to_vec();
@@ -39769,13 +39845,15 @@ mod tests {
                 &sender_machine,
                 false,
             )
-            .await,
+            .await
+            .parts(),
             (trust::TrustDecision::Unknown, false)
         );
         assert_eq!(
             agent
                 .dm_allow_decision_nonblocking(&sender.agent_id(), &sender_machine)
-                .await,
+                .await
+                .parts(),
             (trust::TrustDecision::Unknown, false)
         );
 
@@ -39791,7 +39869,8 @@ mod tests {
                 &sender_machine,
                 true,
             )
-            .await,
+            .await
+            .parts(),
             (trust::TrustDecision::Accept, false)
         );
 
@@ -39802,7 +39881,8 @@ mod tests {
         assert_eq!(
             agent
                 .dm_allow_decision_nonblocking(&sender.agent_id(), &sender_machine)
-                .await,
+                .await
+                .parts(),
             (trust::TrustDecision::Accept, false)
         );
         assert!(
@@ -39828,13 +39908,15 @@ mod tests {
                 &sender_machine,
                 true,
             )
-            .await,
+            .await
+            .parts(),
             (trust::TrustDecision::RejectBlocked, false)
         );
         assert_eq!(
             agent
                 .dm_allow_decision_nonblocking(&sender.agent_id(), &sender_machine)
-                .await,
+                .await
+                .parts(),
             (trust::TrustDecision::RejectBlocked, false)
         );
 
@@ -39844,7 +39926,8 @@ mod tests {
         assert_eq!(
             agent
                 .dm_allow_decision_nonblocking(&sender.agent_id(), &sender_machine)
-                .await,
+                .await
+                .parts(),
             (trust::TrustDecision::Unknown, false)
         );
 
@@ -39866,7 +39949,8 @@ mod tests {
         assert_eq!(
             agent
                 .dm_allow_decision_nonblocking(&sender.agent_id(), &clean_machine)
-                .await,
+                .await
+                .parts(),
             (trust::TrustDecision::Unknown, false)
         );
 
@@ -39883,7 +39967,8 @@ mod tests {
         assert_eq!(
             agent
                 .dm_allow_decision_nonblocking(&sender.agent_id(), &clean_machine)
-                .await,
+                .await
+                .parts(),
             (trust::TrustDecision::Unknown, false)
         );
     }
@@ -39953,6 +40038,7 @@ mod tests {
             plumbing_validator: None,
             file_continuation: None,
             evidence_busy: false,
+            typed_route_decision: None,
         };
 
         let now_ms = dm::now_unix_ms();
@@ -40222,6 +40308,7 @@ mod tests {
             plumbing_validator: None,
             file_continuation: Some(&correlator),
             evidence_busy: false,
+            typed_route_decision: None,
         };
 
         let accept = |id: &str| {
@@ -40747,6 +40834,7 @@ mod tests {
             plumbing_validator: None,
             file_continuation: None,
             evidence_busy: false,
+            typed_route_decision: None,
         };
 
         let now_ms = dm::now_unix_ms();
@@ -41711,6 +41799,7 @@ mod tests {
             plumbing_validator: Some(&validator),
             file_continuation: Some(&correlator),
             evidence_busy: false,
+            typed_route_decision: None,
         };
         let busy_gate = RawDirectPolicyGate {
             local_agent_id: local_agent.agent_id(),
@@ -41721,6 +41810,7 @@ mod tests {
             plumbing_validator: Some(&validator),
             file_continuation: Some(&correlator),
             evidence_busy: true,
+            typed_route_decision: None,
         };
 
         let make_delivery = |sender: identity::AgentId,

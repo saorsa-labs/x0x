@@ -19,7 +19,7 @@ use std::path::Path;
 /// wire form is base64(payload) + JSON wrapper (`transfer_id` +
 /// `chunk_index` + `sha256` + a few fields) — 32768 bytes base64-encodes
 /// to ~43 691 bytes which, with the JSON wrapper and DM overhead, still
-/// fits under `crate::dm::MAX_PAYLOAD_BYTES` (49 152). Using 64 KiB
+/// fits under `crate::dm::BASELINE_MAX_PAYLOAD_BYTES` (49 152). Using 64 KiB
 /// previously caused `envelope construction failed: payload exceeds
 /// MAX_PAYLOAD_BYTES (87481 > 49152)` and aborted every file transfer
 /// on chunk 0 (regression evidence in git history under proofs/full-20260421-193705/).
@@ -31,7 +31,7 @@ pub const MAX_TRANSFER_SIZE: u64 = 1_073_741_824;
 /// Maximum serialized byte length accepted for an inbound [`FileMessage`] frame (64 KiB).
 ///
 /// A full [`DEFAULT_CHUNK_SIZE`] (32 KiB) chunk base64-encodes to 43,692 bytes
-/// (~43.8 KiB with JSON framing, under `crate::dm::MAX_PAYLOAD_BYTES` = 49,152),
+/// (~43.8 KiB with JSON framing, under `crate::dm::BASELINE_MAX_PAYLOAD_BYTES` = 49,152),
 /// and control frames are under 1 KiB. Capping at 64 KiB matches
 /// `dm_requests::MAX_REQUEST_PAYLOAD_BYTES` and stops oversized raw-QUIC frames
 /// from entering JSON deserialization or file-continuation correlation.
@@ -963,7 +963,7 @@ mod tests {
             data: base64::engine::general_purpose::STANDARD.encode(vec![0x5a; DEFAULT_CHUNK_SIZE]),
         }))
         .unwrap();
-        assert!(full_chunk.len() <= crate::dm::MAX_PAYLOAD_BYTES);
+        assert!(full_chunk.len() <= crate::dm::BASELINE_MAX_PAYLOAD_BYTES);
         assert!(full_chunk.len() <= MAX_FILE_MESSAGE_PAYLOAD_BYTES);
         assert!(file_continuation_frame(&full_chunk).is_some());
         assert!(correlate_file_continuation(&index, &peer, &full_chunk, now));

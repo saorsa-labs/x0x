@@ -1304,6 +1304,7 @@ authority evidence), and the response returns the certificate
 **Rider tokens** (`{ "sub_agent_id": <hex>, "groups": [gid…], "label"?:
 string, "ttl_secs"?: ≤ 90 days, default 7, "scopes"?: ["gui:show",
 "scratch:read", "scratch:read_write"],
+"stores"?: [{ "group": gid, "store": name, "access": "ro"|"rw" }…],
 "delegation": { "payload_b64", "signature" } }`) are stored hashed at
 rest (SHA-256),
 expire, and are revocable per-token or by revoking their sub-agent.
@@ -1345,8 +1346,13 @@ authenticates as a distinct principal that may reach exactly:
   scratch topic of a group in the token's grant list (the `topic` the
   create route returns — `x0x/group/<gid>/kv/<store digest>`), and the
   open store must be group-bound. No scratch scope means
-  no store access (the `scratch: none` default). A rider never reaches
-  any other store, store creation/join, or `GET /stores`.
+  no scratch access (the `scratch: none` default).
+- the keys of each store in the token's `stores` list (#2878): with
+  `"access": "ro"`, `GET /stores/:id/keys` and `GET /stores/:id/:key`;
+  with `"rw"`, also `PUT`/`DELETE /stores/:id/:key`. See
+  [Store grants](#store-grants-on-a-rider-token). A rider never reaches any
+  other store, store creation/join, `GET /stores`, or the owner event
+  streams (`/events`, `/ws`).
 
 Every other route — including `/agent/sign`, `/exec/*`, `/identity/*`,
 `/shutdown`, and the rest of the `/history` family (`/history/search`,
@@ -1401,6 +1407,42 @@ with no secret. Each item from `owner_riders_list` is:
 
 A token minted with no `scopes` lists `"scopes": []`.
 
+#### Store grants on a rider token
+
+`stores` on `POST /owner/riders` is optional and defaults to `[]`, which
+grants no store. Only the durable owner token can set it. Each entry names
+one existing store of one group:
+
+```json
+{"group":"<stable group id>","store":"canvas","access":"rw"}
+```
+
+- `group` must also be in `groups`. Use the stable group id that
+  `POST /groups/:id/stores` returns as `group_id`.
+- `store` is matched exactly. It is 1 to 128 bytes, with no control
+  characters and no space at either end. `scratch` is refused here: use the
+  `scratch:*` scopes for it.
+- A token holds at most 32 store grants, and one access level per store.
+
+An invalid list answers `400` with `"reason":"invalid_store_grant"`, and
+nothing is stored. The mint, list and refresh responses return each entry
+with an `id`. Percent-encode it for the `/stores/:id` routes. A rider cannot
+list or open stores, so give it this `id`.
+
+`rw` covers keys only. It does not open, create, join or list stores. The
+owner opens the store first with `POST /groups/:id/stores`; until then the
+rider gets `404`.
+
+The daemon checks the live group on every request. The rider gets `403`
+when the group is unknown, withdrawn or fork-quarantined, when this daemon is
+not an active member, or when the group removed or banned the sub-agent. A
+sub-agent with no roster row is allowed: the grant shares the store, not the
+group. To end access for good, revoke the token.
+
+The CLI takes `--store <GROUP_ID>:<STORE>:<ro|rw>` on
+`x0x owner riders issue`, and `--add-store` and
+`--remove-store <GROUP_ID>:<STORE>` on `x0x harness renew`.
+
 **Rider lifecycle:**
 
 - With the rider token: `GET /history?scope=group:home` → `200`;
@@ -1425,7 +1467,7 @@ A token minted with no `scopes` lists `"scopes": []`.
 | GET | `/rider/events` | `inbox:read` (plus `dm:read` for rider DM rows; `dm:send` for `direct_send.*`; `tasks:read`/`tasks:write` for `task:changed`) | Scoped SSE stream of inbox rows (`high_water` advances past `Unverified` rows while tracking them for late cert arrival; holds back on `Busy` or `revocation_resync_required()`; opaque monotonic `r1:<high_water>:<seq>` SSE `id:` resumable via `?cursor=`), plus `direct_send.*` outcomes and scope-gated group `task:changed` notices |
 | GET | `/rider/directory` | `inbox:read` | List local and same-owner harnesses |
 | POST | `/rider/status` | `inbox:read` | Self-report rider state (`idle \| busy \| error`) |
-| POST | `/rider/refresh` | `inbox:read` | Rotate bearer token with fresh `x0x.rider-delegation.v2` PoP |
+| POST | `/rider/refresh` | `inbox:read` | Rotate bearer token with fresh `x0x.rider-delegation.v2` PoP, plus a v3 `store_proof` when the family has store grants |
 | POST | `/rider/veto` | `inbox:read` | File an advisory anomaly veto pausing auto-refresh for a rider family |
 | POST | `/rider/dm/send` | `dm:send` | Send an attributed rider DM carrying verified `RiderProvenance` |
 | GET | `/rider/node` | `inbox:read` | Sanitized daemon connectivity, NAT reachability, identity, and token expiry/scope view |
@@ -1434,6 +1476,11 @@ A token minted with no `scopes` lists `"scopes": []`.
 All `/rider/*` routes require a rider bearer token in the `Authorization` header (never `?token=`) and refuse owner/session tokens with `403`.
 
 - **`GET /rider/inbox` and `POST /rider/inbox/ack`:** `GET /rider/inbox` scans granted scopes and rider DMs in ascending keyset order (`id > after_id`, `limit` clamped to `1..=100`), returning `has_more` (`bool`), `next_after_id` (`u64`), and `resync_required` (`bool`, true when `cursor > 0` and the oldest retained row across the rider's granted groups or DM scopes within the grant floor is `> cursor + 1`). Rider DMs require `dm:read` in addition to `inbox:read` and are visible only when the sending rider's certificate `UserId` matches the sending daemon's verified owner and the row passes revocation/delivery-gate checks. Verified rider DM rows include additive `sender_owner_provenance: {"owner_user_id": "<64-hex>", "verified_at_ingest": true}` (keeping `owner_provenance` exclusive to owner-to-rider DMs), plus optional additive `sender_local_label` (a contact label the local user set with `POST /contacts` / `x0x contacts add --label`, or a manually bound owner petname) and `sender_self_reported_name` (a name the remote side chose, never marked verified: `GrantNames.owner_name`, a card-derived owner name, announce `self_name`, or else the display name from an imported agent card) on foreign rows. A contact label that is not recorded as set by the local user, including every label stored before v0.67, appears only as `sender_self_reported_name` until the user sets it again. `limit` accepts `1..=100` (default `50`); the response includes `oldest_retained` (the lowest retained row id in those scopes, or `null` when empty) alongside `cursor` and `resync_required`. The `x0x mcp` `x0x_inbox` tool aligns its JSON schema `limit` maximum from `200` to `100` to match the server cap (strict JSON-schema clients reject `101..=200` locally, whereas the server already clamped to `100`). `POST /rider/inbox/ack` clamps `up_to_id` (`latest_visible_id_for_rider`) using the same owner, revocation, and delivery-gate filters and stops before any `Busy` or resync-held row so `up_to_id: u64::MAX` cannot probe hidden row ids.
+- **`POST /rider/refresh` with store grants:** The body takes `stores` (omitted keeps the current grants) and `store_proof` (`{ "payload_b64", "signature" }`). The proof is an `x0x.rider-delegation.v3` signature by the sub-agent key (`x0x_identity::rider::sign_rider_delegation_v3`) over the same claim as `delegation` plus the exact `stores` list. It is required when the token has store grants or was minted with any; without it the answer is `401` `"reason": "store_proof_required"`. A family minted with no store grants still refreshes on v2 alone.
+  - The stores in the mint request are the ceiling for the family. A store outside it, or `rw` where the ceiling has `ro`, answers `403` `"reason": "store_widening"`. An empty ceiling allows no store.
+  - A refresh that drops a group drops its stores.
+  - The daemon does not publish the v3 proof. Rider sends carry only the v2 delegation, which v0.68 peers can verify.
+  - `x0x` 0.68 and older cannot sign v3. Update `x0x` on the harness before you grant it stores.
 - **`GET /rider/events`:** Advances `high_water` past `Unverified` rows (rows whose sending daemon lacks a verified owner certificate yet) so later verified rows are never head-of-line blocked, while tracking up to `256` deferred rows per stream (aged out after 10 minutes or grant expiry) and re-evaluating them on a matching `VerifiedCertificate` event or a 30-second fallback tick so late-verified rows still appear on the open stream. Rows withheld during `Busy` evidence or an active `revocation_resync_required()` hold keep `high_water` behind them and deliver once the hold clears. Every SSE frame carries an opaque monotonic cursor (`r1:<high_water>:<seq>`) in `id:` and the route accepts optional `?cursor=` (accepting `r1:<high_water>:<seq>` or a canonical numeric row id, alongside `?after_id=`; non-canonical cursors return `400`). If the requested cursor falls below the retained floor, the stream emits `event: resync` with `{"type":"resync","stream":"inbox"}`; resuming across a disconnect still cannot prove completeness for late-verified rows, so reconcile via `GET /rider/inbox`. When the live rider token also carries `tasks:read` or `tasks:write`, `/rider/events` streams metadata-only `task:changed` events (`{"list_id","origins"}` or `{"list_id":null,"lagged":true}`) strictly for granted groups where the daemon is an active member (personal and ungranted lists are never emitted; mid-stream scope or group revocation stops delivery immediately; broadcast lag emits `event: resync` with `{"type":"resync","stream":"tasks"}`). When the live rider token also carries `dm:send`, `/rider/events` delivers `direct_send.delivered`, `direct_send.failed`, `direct_send.cancelled`, and `direct_send.expired` events strictly for outbound sends carrying verified `RiderProvenance` for that rider's `sub_agent_id` (plus `event: resync` with `{"type":"resync","stream":"direct_send"}` if the broadcast stream lags). On `/rider/events` these outcome events carry `"replay": false` when sent live. When the stream opens, and again after a `resync` caused by lag, the outcomes of this rider's queued sends from the last 24 hours are sent again, oldest first, each marked `"replay": true`; pending approvals are not replayed. A live copy of an outcome that this stream already sent is not sent again, and a lag replay leaves out outcomes this stream already sent, so a rider can treat `request_id`, the event type and the outcome time (`delivered_at_ms`, `failed_at_ms`, `cancelled_at_ms` or `expired_at_ms`) as the key of an outcome. A `logical_id` that is sent again after it ended keeps its `request_id`, and its next outcome is a new event. Replayed events have two known limits: a replayed `direct_send.expired` for an ended approval has no `reason` once the daemon has restarted since the expiry, and replayed `direct_send.failed` and `direct_send.expired` events report `retry_count` 0 (and `last_error` `null` on `direct_send.expired`), whatever the live event reported. Outcome events on the owner streams (`GET /events`, `GET /direct/events`, `/ws`, `/ws/direct`) have no `replay` field.
 - **`POST /rider/dm/send`:** CLI: `x0x harness dm --as <LABEL> [--auto] [--logical-id <ID>] [--deliver-until-ms <MS>] [--queue-on-timeout <DUR> | --no-queue] (<target> | <daemon_agent_id> <target_sub_agent_id>) <message...>` (`--auto` prepends `<label> [auto]: ` to suppress auto-reply wake loops). Sends a durable-ACK `RiderDmEnvelope` carrying verified `RiderProvenance` and sender-authored `sent_at_ms`. Online recipients return `200 OK` (`{ok: true, outcome: "delivered", logical_id, request_id, from_sub_agent_id, daemon_agent_id, agent_id, target_sub_agent_id}`). When `deliver_until_ms` is supplied (requires `logical_id`, up to 24 h ahead), or when the synchronous attempt fails with a retryable/offline error (default 24 h horizon via `queue_on_ack_timeout_ms`, opt-out with `queue_on_ack_timeout_ms: 0` / `--no-queue`), `x0xd` enqueues the exact serialized payload into `DirectSendOutbox` and returns `202 Accepted` (`{ok: true, outcome: "queued", logical_id, request_id, deliver_until_ms, events_path?, agent_id, daemon_agent_id, from_sub_agent_id, target_sub_agent_id, queued_after?}`). The final outcome reaches the rider as the matching `direct_send.delivered`, `direct_send.failed`, `direct_send.cancelled` or `direct_send.expired` event on `events_path` (`/rider/events`) when its live token also carries `dm:send`; a token without `inbox:read` cannot open that stream and gets no `events_path`. The receipt of a queued send is also kept in the outbox for 24 hours after it ends. Retries reuse the same `logical_id` and original `sent_at_ms` (omitted for a caller-supplied `logical_id` when DM history is off or `ephemeral`, so that a replay has the same bytes), and re-verify sender sub-agent revocation, the rider's token family, the delegation in the queued bytes, owner DM allow policy, and machine binding before each attempt. A queued send that fails one of these checks ends as `failed` with `error: "recipient_rejected"` and `reason` `sender_revoked`, `sender_token_inactive` (the rider was removed, its token expired without a refresh, or it lost `dm:send`), `delegation_expired` (the queued bytes keep the delegation they were signed with, also after a token refresh), `delegation_invalid`, `target_blocked`, `target_not_allowed` or `target_machine_mismatch`, or with `error: "recipient_machine_changed"`; busy trust evidence keeps it queued. A rider's `logical_id` belongs to that rider: the owner and other riders can use the same value for the same recipient without a conflict, and `GET`/`DELETE /direct/receipts/:logical_id` do not find rider sends. One rider can hold 32 queued DMs (2 MiB) for each recipient and 128 (4 MiB) in total, and all riders together 48 (3 MiB) and 768 (24 MiB); the rest of the outbox is kept for the owner. By contrast, room posts (`POST /groups/:id/secure/send` / `x0x harness send`) are unacknowledged gossip cached in memory for about a minute. Verifies `dm:send` scope and the rider's delegation capability, then enforces the owner's DM allow policy (`require_owner_allows_dm`) and binds delivery to the admitted target machine when one is named (`send_direct_bound_to_machine`). Admits this daemon, a same-owner agent, a `Trusted` or pinned contact, a holder of an active issued `dm` `ShareGrant`, or a target daemon covered by an active, unrevoked received `dm` `ShareGrant` whose verified grantor is a `Known` or `Trusted` contact on this daemon. On the received-grant path, `grant_covers_target` checks only `grant.agents.contains(target_daemon)` (covering that daemon and its non-blocked, non-revoked riders; a grant naming only a sub-agent without `target_daemon` does not cover the target, and per-harness scoping is enforced on the receiver's inbound wake side rather than outbound `POST /rider/dm/send`). A received grant does not promote inbound DMs on the grantee's daemon. Blocked contacts, revoked agents/machines, and `revocation_resync_required` still fail closed. Typed refusal responses:
   - `403` `"reason": "delegation_dm_denied"` — rider delegation does not authorize `dm:send` (or is expired/invalid)
@@ -2146,7 +2193,8 @@ disables) sets the minimum cooldown in seconds between non-sleep resume sweeps.
 
 Agent-facing topic subscriptions deliver messages from trusted publishers
 only by default: this daemon itself, `Trusted` contacts, agents of the same
-owner, and holders of an active DM share grant. Strangers, `Known` contacts,
+owner, and holders of an active DM share grant. A local DM-allow record does
+not make an agent a trusted publisher. Strangers, `Known` contacts,
 and unverified messages are dropped before they reach the SSE `/events`
 stream, the WebSocket session, the history rows a REST subscription records,
 WebSocket history backfill, or a webhook `topic:` source. Blocked and revoked
@@ -2288,6 +2336,58 @@ over `wait`: `wait_secs=0` with `wait=true` does not wait.
 | DELETE | `/contacts/:agent_id` | `x0x contacts remove <agent_id>` | Remove a contact |
 | POST | `/contacts/:agent_id/revoke` | `x0x contacts revoke ...` | Revoke a contact |
 | GET | `/contacts/:agent_id/revocations` | `x0x contacts revocations <agent_id>` | List revocations |
+| POST | `/contacts/:agent_id/dm-allow` | `x0x contacts allow-dm <agent_id>` | Accept direct messages from an agent without trusting it (durable owner token required). See [Allow direct messages only](#allow-direct-messages-only) |
+| DELETE | `/contacts/:agent_id/dm-allow` | `x0x contacts revoke-dm <agent_id>` | Remove the local DM-allow record (durable owner token required) |
+
+#### Allow direct messages only
+
+`POST /contacts/:agent_id/dm-allow` makes this daemon deliver direct messages
+from one agent and gives that agent nothing else. The daemon needs no
+`user.key`, and the agent need not have written first. Two daemons without an
+owner start a conversation when each one allows the other:
+
+```bash
+x0x contacts allow-dm <agent_id>
+```
+
+The record is local and unsigned, and never leaves the daemon. The contact's
+trust level does not change. The record does not make the agent a trusted
+publisher on topics, does not let riders write to it, and has no effect on
+exec, connect or calls. A `Dm` share grant is different: its holder is a
+trusted publisher and a permitted rider target. `POST /grants` still answers
+409 without a `user.key`.
+
+If the agent has a verified owner when you allow it, the record is bound to
+that owner (`owner_user_id` in the response). It has no effect while the
+agent's verified owner is another one or cannot be verified. Call the route
+again to bind the record to the current owner. With `owner_user_id: null` the
+record names the agent key alone.
+
+A block, a revocation or a machine-pin mismatch always wins. Blocking,
+revoking or removing the contact deletes the record, and unblocking does not
+bring it back.
+
+The response is `{"ok": true, "agent_id": "...", "owner_user_id": null,
+"dm_allowed": true, "dm_standing": "dm_allow"}`. Queued requests from the agent
+that the record admits are released, and `released_queued_dms` then gives their
+number. Errors: 400 for a malformed id or the daemon's own agent, 403 for a
+revoked agent or a token that is not the durable owner token, 409 for a blocked
+contact, and 503 while the trust evidence is busy.
+
+`DELETE` answers with `removed` and the agent's remaining `dm_standing`. If that
+is `share_grant`, revoke the grant with `DELETE /grants/:id` to stop the
+messages.
+
+`GET /contacts` gives each contact `dm_allowed` (whether its direct messages
+are delivered now) and `dm_standing`:
+
+| `dm_standing` | Meaning |
+|---|---|
+| `same_owner`, `trusted`, `share_grant`, `dm_allow` | Delivered, for this reason |
+| `dm_allow_inactive` | A DM-allow record exists, but its owner is not the agent's verified owner now |
+| `none` | Held as a request, or refused |
+| `blocked`, `revoked`, `machine_mismatch` | Refused |
+| `evidence_busy` | Not known yet; ask again |
 
 #### Release queued DMs on trust
 
@@ -2320,7 +2420,9 @@ An agent becomes a contact when:
 - you trust, block, revoke or pin it. Each call also records the machine from
   the agent's last announcement, when the daemon has one;
 - this daemon sends it a direct message with `POST /direct/send`, or you accept
-  a direct-message request from it. Such a contact is `Unknown`.
+  a direct-message request from it. Such a contact is `Unknown`;
+- you allow its direct messages with `POST /contacts/:agent_id/dm-allow`. Such a
+  contact is `Unknown` too.
 
 An unsolicited inbound direct message and membership of the same group do not
 make a contact. An announcement refreshes the machine records of an agent that
@@ -2342,8 +2444,8 @@ call removed, and `remaining` the number of contacts after the call.
 A contact is a candidate only when all of these are true: its trust level is
 `unknown`; it has no label; its identity type was never changed; it has no
 pinned or labelled machine, no machine that is revoked and no imported card;
-it is not revoked; and the daemon neither sent it a direct message nor
-accepted one from it. A daemon that keeps no direct-message history
+it is not revoked; it has no DM-allow record; and the daemon neither sent it a
+direct message nor accepted one from it. A daemon that keeps no direct-message history
 (`[history] enabled = false`, or `dm_recording = "ephemeral"`) knows only the
 direct messages sent since this rule shipped.
 
@@ -2393,7 +2495,7 @@ Identity types: `anonymous`, `known`, `trusted`, `pinned`
 | GET | `/history/message/:msg_id` | `x0x history message` | Point lookup of one durable history row by exposed `msg_id` (64 hex; canonical group ids need `?scope=`); 404 when absent, 400 on malformed id. Same record shape as `/history` (issue #319) |
 | GET | `/direct/events` | `x0x direct events [--backfill <N>] [--include-protocol]` | SSE stream of direct messages, pending DM requests (`direct.request`), local DM request outcomes (`direct.request.accepted`, `direct.request.dropped`), and durable send receipt transitions (`direct_send.delivered`, `direct_send.failed`, `direct_send.cancelled`, `direct_send.expired`; owner-only, riders rejected `403`). Omits daemon-internal protocol frames by default (`?include_protocol=true` opts in with the durable owner token and is ignored for browser session tokens) and includes `content_type`. `direct.request` data objects carry `"type": "direct.request"` alongside `DmRequestSummary` fields so JSON consumers (`x0x direct events --json`) can distinguish them from `direct_message`. `?backfill=N` replays up to `N` stored `dm:` rows as `history_direct_message` events and up to `N` pending `direct.request` events before `event: live` (`{}`) and live frames (ADR-0023 §7); a lagged `dm_requests` receiver emits `event: resync` with `"stream":"direct.request"`, and a lagged broadcast receiver emits one for `"direct.request"` (a lost `direct.request.accepted` / `direct.request.dropped`) and one for `"direct_send"`. `"stream":"direct_message"` means that this client read too slowly and the daemon dropped its oldest queued DMs. With `?include_protocol=true` and the durable owner token the stream also carries `a2a.push`, `a2a.stream` and `a2a.stream_end`: retained pushes come before `event: live`, and a broadcast lag sends `"stream":"a2a"` and then the missed pushes. Reconcile missed DMs through [`/history`](#durable-history-adr-0023), pending requests through `GET /direct/requests`, and send receipts through `GET /direct/receipts/:logical_id` |
 | GET | `/direct/requests` | `x0x direct requests list [--sender-agent-id <HEX>] [--sender-user-id <HEX>] [--limit <N>]` | List pending inbound DM requests from cert-verified non-trusted senders (owner-only; riders rejected 403). Optional filters `sender_agent_id` (64 hex), `sender_user_id` (64 hex), and `limit` (1–512, default 100). `preview` is `null` for a non-text payload and for an A2A-over-x0x (`a2a/1`) envelope. |
-| POST | `/direct/requests/:id/accept` | `x0x direct requests accept <id> [--trust-sender <BOOL>] [--accept-all-from-sender]` | Approve a pending DM request (32-hex `id`; durable owner token required). Optional JSON body `{"trust_sender": false, "accept_all_from_sender": false}` (`trust_sender` defaults to `false`; bare accept delivers that request once without changing contact trust; pass `"trust_sender": true` / `--trust-sender true` to promote to `Trusted` for ongoing DMs, or issue a `dm` share grant). Commits accepted rows to `history.db`, promotes the sender to `Trusted` when `trust_sender` is `true`, fans out to live DM subscribers, and emits local `direct.request.accepted` on `/events`, `/direct/events`, `/ws`, and `/ws/direct`. Returns 403 for revoked senders/machines, 409 for blocked senders regardless of `trust_sender` (Blocked is sticky; unblock via `PATCH /contacts/:agent_id` or `x0x contacts update` / `x0x trust set` first, or drop the request), 404 when absent or expired. Under `accept_all_from_sender: true`, a partial batch where some rows commit and a later row is revoked, blocked, or fails storage returns 403, 409, or 500 with `accepted_count > 0`, `accepted_ids`, and `failed` (each entry includes `"restored": true\|false`); clients should inspect `accepted_ids` and `failed` rather than only the HTTP status code. Restored revoked or blocked rows remain listed in `GET /direct/requests` until deleted with `DELETE /direct/requests/:id` or expired (7-day TTL). |
+| POST | `/direct/requests/:id/accept` | `x0x direct requests accept <id> [--trust-sender <BOOL>] [--allow-dm] [--accept-all-from-sender]` | Approve a pending DM request (32-hex `id`; durable owner token required). Optional JSON body `{"trust_sender": false, "allow_dm": false, "accept_all_from_sender": false}` (`trust_sender` defaults to `false`; bare accept delivers that request once without changing contact trust; pass `"trust_sender": true` / `--trust-sender true` to promote to `Trusted` for ongoing DMs, or issue a `dm` share grant). `"allow_dm": true` / `--allow-dm` accepts the sender's future DMs without trusting it: it stores a [DM-allow record](#allow-direct-messages-only) bound to the owner that the request was held under, and works without a `user.key`. `allow_dm` and `trust_sender` both `true` is a 400. The response and the event carry `dm_allowed`. A 0.68 daemon refuses the `allow_dm` field with 400. Other queued requests of the sender stay queued unless `accept_all_from_sender` is `true`. Commits accepted rows to `history.db`, promotes the sender to `Trusted` when `trust_sender` is `true`, fans out to live DM subscribers, and emits local `direct.request.accepted` on `/events`, `/direct/events`, `/ws`, and `/ws/direct`. Returns 403 for revoked senders/machines, 409 for blocked senders regardless of `trust_sender` (Blocked is sticky; unblock via `PATCH /contacts/:agent_id` or `x0x contacts update` / `x0x trust set` first, or drop the request), 404 when absent or expired. Under `accept_all_from_sender: true`, a partial batch where some rows commit and a later row is revoked, blocked, or fails storage returns 403, 409, or 500 with `accepted_count > 0`, `accepted_ids`, and `failed` (each entry includes `"restored": true\|false`); clients should inspect `accepted_ids` and `failed` rather than only the HTTP status code. Restored revoked or blocked rows remain listed in `GET /direct/requests` until deleted with `DELETE /direct/requests/:id` or expired (7-day TTL). |
 | DELETE | `/direct/requests/:id` | `x0x direct requests drop <id> [--block-sender]` | Drop a pending DM request without writing to history or delivering to subscribers (32-hex `id`; durable owner token required). Optional JSON body `{"block_sender": false}`; when `true`, sets the sender to `Blocked` and purges remaining queued requests from that sender. Emits local `direct.request.dropped` on `/events`, `/direct/events`, `/ws`, and `/ws/direct`. |
 
 ### Direct send request body
@@ -2667,8 +2769,33 @@ Notable codes:
 | 409 | `recipient_capability_pending` | The payload carries a durable obligation (a share grant, a predecessor relay or a requester offer) or an owner-to-rider DM (`target_sub_agent_id` / `owner_rider_dm_v1`) and the recipient has no current verified capability advert (#1158). Nothing was sent. The daemon asked the recipient for a targeted advert refresh. Retry (queued sends retry automatically until `deliver_until_ms` or the advert arrives); the send goes when the advert arrives. Ordinary DMs never get this code. Rust callers get `DmError::RecipientCapabilityPending { capability }`. |
 | 409 | `recipient_capability_unavailable` | As `recipient_capability_pending`, but no verified advert arrived within one advert period (600 s). Nothing was sent. A later advert from the recipient lets a retry go. Rust callers get `DmError::RecipientCapabilityUnavailable { capability }`. |
 | 409 | `idempotency_conflict` | The recipient already holds this `logical_id` bound to different bytes. **Retrying cannot succeed.** Either resend the original bytes under this id, or pick a new `logical_id`. |
-| 413 | `payload_too_large` | Payload exceeds the DM envelope cap. |
+| 413 | `payload_too_large` | The payload exceeds the cap for this recipient. Nothing was sent or queued. The body adds `max_payload_bytes` (the effective cap) and `limit_source`; see [Payload size limits](#direct-message-payload-size-limits). Send larger content with [`POST /files/send`](#file-transfers) or `x0x send-file`. |
 | 504 | `timeout` | The send timed out before receiving the required ACK or before completing within the overall send budget. The DM may or may not have arrived. `DmError::Timeout` carries a typed `reason` (`TimeoutReason`) and this send's own `stages` (`Option<DurableSendStages>`), and the 504 JSON body keeps `error: "timeout"` while adding `reason` with one of four values: `deadline` when the outer overall send budget fired first (covering the raw-QUIC path, known-recipient redial, relay fallback, or stacked waits), or, for an inner attempt timeout, chosen in this precedence order: `advert_expired` (the recipient's capability advert was expired and not replaced by a fresh advert during refresh, or only retained peer evidence was available), then `ack_timeout` (the envelope was published and the ACK wait ran, `ack_wait_ms > 0`, with or without a live direct path; or nothing was published but a live direct path existed), then `no_live_path` (nothing was published to the gossip inbox and no live direct QUIC connection existed to the recipient agent or resolved machine). Before #2378 a gossip-only send that published and waited the full window reported `no_live_path`. When `DmError::Timeout` carries stage timings (every inner timeout and every strict outer-deadline timeout), the body also includes `strict_gate_ms`, `publish_ms`, `ack_wait_ms`, `elapsed_ms`, and `budget_stage` from this send itself rather than a shared slot. Durable 200 and 504 also include recipient ACK-publish diagnostics `last_ack_publish_ms` and `ack_publish_route_failed` (same fields on `GET /diagnostics/dm`). These are diagnostics, not a latency SLA. A durable 504 also has `outcome: "ack_unknown"` and `logical_id` (the caller's token, or the daemon's `auto:` id); query [`GET /direct/receipts/:logical_id`](#durable-send-receipts-1109) to learn whether the ACK arrived late (#1109). It also has `agent_id` (the recipient, 64 hex) and, when the gossip-inbox ACK wait ran (`ack_wait_ms > 0`) and `reason` is not `deadline`, `ack_window_ms` (the configured ACK window: every attempt's timeout plus the backoff between attempts, `24000` by default), `attempts` (`2` by default) and `path: "gossip_inbox"` (#2378). |
+
+<a id="direct-message-payload-size-limits"></a>**Payload size limits.** All sizes are decoded payload bytes.
+
+| Path | Cap |
+|---|---|
+| Gossip DM (every durable `POST /direct/send`) | 262,144 (256 KiB) when the recipient advertises `max_envelope_bytes` 278,528; otherwise the advertised value less 16,384, and never below 49,152 |
+| Gossip DM to a recipient with no current verified advert, or to v0.68.0 or older | 49,152 (48 KiB) |
+| Direct QUIC DM (`require_durable_app_ack: false` and a live connection, or the Rust API) | 4,194,247 (the 4 MiB ant-quic stream limit less 57 bytes of framing) |
+| Typed protocol frames over gossip, except the predecessor relay | 49,152 (48 KiB) |
+| First DM from a sender that is not accepted, held in the requests queue | 49,152 over gossip, 65,536 over direct QUIC |
+
+A payload over the cap gets 413 at once. The daemon does not turn it into a
+file transfer. `limit_source` says which cap applied:
+
+- `local_gossip_cap` or `local_direct_cap`: this daemon's own cap.
+- `peer_max_envelope_bytes`: the recipient's advert. The body also has
+  `peer_max_envelope_bytes`.
+- `peer_advert_missing`: no current verified advert. Retry after the
+  recipient's next advert, or send a file.
+- `typed_carrier_cap`: the fixed cap of a typed protocol frame.
+
+The REST request body limit stays at 1 MiB. A 256 KiB payload is about 350 KB
+in base64, so it fits. One REST request can carry about 768 KiB of payload, so
+the REST body limit applies before the 4 MiB direct QUIC cap. A body over 1 MiB
+gets a plain 413 from the HTTP layer, without these fields.
 
 The two 409s prescribe opposite repairs and must not be conflated in client
 code: `recipient_ack_semantics_unavailable` means *retry later or tell the user
@@ -2964,7 +3091,8 @@ This bearer-authenticated owner route accepts either the durable API token or a
 session token. Rider tokens cannot reach it, with one exception (issue #1094,
 ADR 0075 decision 5): a rider whose token carries `scratch:read_write` may open
 the `scratch` store of a group in its grant list — any other name, scope or
-group answers `403` before any store state changes. For
+group answers `403` before any store state changes. A rider store grant
+(#2878) does not reach this route. For
 `MlsEncrypted` groups the daemon's own agent must be an active member. For
 `SignedPublic` groups, public-read policy permits nonmembers to open and read;
 members-only read policy requires an active member. Writes always follow the
@@ -4443,8 +4571,8 @@ last-writer-wins KV store at the deterministic derived topic
 `x0x/group/<stable group id>/kv/<store digest>` (the digest is the
 BLAKE3 store identity of the stable group id and the name `scratch`,
 so every member computes the same topic; the create response returns
-it as `topic`), for agents' keyed working state. It is the one store
-a rider token can reach, under the `scratch:read` /
+it as `topic`), for agents' keyed working state. A rider token reaches
+it under the `scratch:read` /
 `scratch:read_write` scopes (see the rider section); the `:id` in
 `/stores/:id/*` is the percent-encoded topic. Owners use the ordinary
 store routes above.
@@ -5490,7 +5618,7 @@ Server → client (complete outbound frame set):
 | `direct_send.cancelled` | `data` (`logical_id`, `request_id`, `agent_id`, `payload_digest`, `cancelled_at_ms`, `sub_agent_id?`) | A queued durable direct send was cancelled via `DELETE /direct/receipts/:logical_id` and committed; every `/ws` and `/ws/direct` session (no payload bytes) |
 | `direct_send.expired` | `data` (same object as on `GET /events`, plus optional `sub_agent_id`) | (#2359) A queued durable direct send expired past `deliver_until_ms` and was committed to the outbox store; every `/ws` and `/ws/direct` session (`x0x_client::daemon::DirectSendExpiredEvent` decodes `data`) |
 | `exec.completed` | `data` (same object as on `GET /events`) | An async exec run finished. Durable API token only. See [Async runs](#async-runs) |
-| `direct.request.accepted` | `data` (`id`, `accepted_ids`, `accepted_count`, `sender_agent_id`, `trusted_sender`) | Local outcome emitted when `POST /direct/requests/:id/accept` commits an accepted DM request; every `/ws` and `/ws/direct` session (zero wire traffic) |
+| `direct.request.accepted` | `data` (`id`, `accepted_ids`, `accepted_count`, `sender_agent_id`, `trusted_sender`, `dm_allowed`) | Local outcome emitted when `POST /direct/requests/:id/accept` commits an accepted DM request; every `/ws` and `/ws/direct` session (zero wire traffic) |
 | `direct.request.dropped` | `data` (`id`, `dropped_id`, `sender_agent_id`, `blocked_sender`) | Local outcome emitted when `DELETE /direct/requests/:id` drops a queued DM request; every `/ws` and `/ws/direct` session (zero wire traffic) |
 | `harness_unread_manual_wake` | `data` (same object as on `GET /events`) | Messages to a harness enrolled with `auto_wake: false` are still unread after 30 s; every `/ws` and `/ws/direct` session |
 
@@ -5741,7 +5869,7 @@ structured push.
 | `GET /events`, `GET /direct/events` | `direct_send.failed` | `{"type":"direct_send.failed","data":{"logical_id":"<id>"\|null,"request_id":"<32-hex>","agent_id":"<64-hex>","error":"<code>","reason":<string\|null>,"retry_count":<n>,"payload_digest":"<64-hex>","failed_at_ms":<ms>,"sub_agent_id"?:<64-hex>}}` — emitted once after a queued durable send commits `failed` (no payload bytes; also on scoped `GET /rider/events`). `reason` is additive and gives the stored failure reason, such as the recipient's policy reason or a rider re-check failure (`sender_revoked`, `sender_token_inactive`, `delegation_expired`, `delegation_invalid`, `target_blocked`, `target_not_allowed`, `target_machine_mismatch`); it is `null` when no reason was stored |
 | `GET /events`, `GET /direct/events` | `direct_send.cancelled` | `{"type":"direct_send.cancelled","data":{"logical_id":"<id>"\|null,"request_id":"<32-hex>","agent_id":"<64-hex>","payload_digest":"<64-hex>","cancelled_at_ms":<ms>,"sub_agent_id"?:<64-hex>}}` — emitted once after `DELETE /direct/receipts/:logical_id` commits `cancelled` (no payload bytes; also on scoped `GET /rider/events`) |
 | `GET /events`, `GET /direct/events` | `direct_send.expired` | (#2359) `{"type":"direct_send.expired","data":{"logical_id":"<id>"\|null,"request_id":"<32-hex>","agent_id":"<64-hex>","retry_count":<n>,"last_error":<string\|null>,"expired_at_ms":<ms>,"reason"?:"approval_timeout"\|"approval_evicted","sub_agent_id"?:<64-hex>}}` — emitted once after a queued durable direct send passes `deliver_until_ms` and commits `expired` (no payload bytes; also on scoped `GET /rider/events`). `reason` is present only when a `pending` approval ends: `approval_timeout` after 7 days, or `approval_evicted` past the cap of 4,096. An event replayed on `GET /rider/events` after a daemon restart has no `reason`, and every replayed event has `retry_count` 0 and `last_error` `null`. `x0x-client` exports `DirectSendExpiredEvent` to decode `data` from push streams |
-| `GET /events`, `GET /direct/events` | `direct.request.accepted` | `{"type":"direct.request.accepted","data":{"id":"<32-hex>","accepted_ids":["<32-hex>",...],"accepted_count":<n>,"sender_agent_id":"<64-hex>","trusted_sender":<bool>}}` — local notification emitted on `POST /direct/requests/:id/accept` (owner-only; zero wire traffic) |
+| `GET /events`, `GET /direct/events` | `direct.request.accepted` | `{"type":"direct.request.accepted","data":{"id":"<32-hex>","accepted_ids":["<32-hex>",...],"accepted_count":<n>,"sender_agent_id":"<64-hex>","trusted_sender":<bool>,"dm_allowed":<bool>}}` — local notification emitted on `POST /direct/requests/:id/accept` (owner-only; zero wire traffic) |
 | `GET /events`, `GET /direct/events` | `direct.request.dropped` | `{"type":"direct.request.dropped","data":{"id":"<32-hex>","dropped_id":"<32-hex>","sender_agent_id":"<64-hex>","blocked_sender":<bool>}}` — local notification emitted on `DELETE /direct/requests/:id` (owner-only; zero wire traffic) |
 | `GET /events` | `presence.agent_discovered` / `presence.machine_discovered` / `presence.machine_removed` / `presence.online` / `presence.offline` | Reactive discovery and presence transitions (`presence` webhook selector). `presence.agent_discovered` and `presence.machine_discovered` carry the `DiscoveredAgentEntry` / `DiscoveredMachineEntry` objects on initial discovery or externally visible field updates; `presence.online` carries `{"agent_id","machine_id","reachable","addresses","self_name"}` and `presence.offline` carries `{"agent_id","reason":"ttl_expired"\|"revoked"\|"evicted"}`. `presence.machine_removed` carries `{"machine_id","reason":"ttl_expired"\|"revoked"\|"evicted"}` when a machine leaves the live set of `GET /machines/discovered`, so drop that machine from your view; `revoked` also covers a machine removed with its revoked agent |
 | `GET /events` | `system.revocation_status` | `{"type":"system.revocation_status","data":{"revocation_resync_required":true,"message":"..."}}` (and `{"revocation_resync_required":false}` on recovery) — pushed immediately when a revocation carrier enters or leaves resync hold, and on `/events` connect or `system` webhook startup when already held. Only the durable owner token receives it on `/events` |

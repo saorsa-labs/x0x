@@ -845,8 +845,8 @@ pub(in crate::server) fn attach_roster_certificates_to_member_added(
     let Ok(bare_len) = serde_json::to_vec(&*event).map(|bytes| bytes.len()) else {
         return;
     };
-    let budget = if bare_len <= crate::dm::MAX_PAYLOAD_BYTES {
-        crate::dm::MAX_PAYLOAD_BYTES
+    let budget = if bare_len <= crate::dm::BASELINE_MAX_PAYLOAD_BYTES {
+        crate::dm::BASELINE_MAX_PAYLOAD_BYTES
     } else {
         super::TREEKEM_MEMBER_KEY_PACKAGE_CACHE_MAX_BYTES
     };

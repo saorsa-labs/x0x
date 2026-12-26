@@ -23,7 +23,7 @@ pub const DEFAULT_EXPIRY_SECS: u64 = 7 * 24 * 60 * 60;
 /// Safe upper bound on an encoded invite link.
 ///
 /// The gossip-inbox DM path caps user payloads at
-/// [`crate::dm::MAX_PAYLOAD_BYTES`] (49 152). Invite links travel as the bulk
+/// [`crate::dm::BASELINE_MAX_PAYLOAD_BYTES`] (49 152). Invite links travel as the bulk
 /// of the `group_join` cmd-DM, so a link near that cap used to be rejected at
 /// the sender with an opaque `envelope_construction` 400 (issue #188; now a
 /// truthful `payload_too_large` 413). 40 KiB leaves room for the cmd-DM
@@ -231,7 +231,7 @@ pub const INVITE_MAX_HOME_PRIMARY_AGENT_BYTES: usize = 64;
 /// 40,960-byte [`INVITE_LINK_MAX_BYTES`] budget AND through the EXACT
 /// e2e `group_join` command-DM wrapper (`x0xtest|cmd|` ‖ base64(JSON
 /// envelope), tests/e2e_vps_groups.py:498-508) against the 49,152-byte
-/// gossip DM ceiling ([`crate::dm::MAX_PAYLOAD_BYTES`]). The link-only
+/// gossip DM ceiling ([`crate::dm::BASELINE_MAX_PAYLOAD_BYTES`]). The link-only
 /// budget alone would admit 30 entries; the wrapped cmd-DM is the
 /// BINDING constraint, and the largest N whose worst case fits BOTH
 /// bounds is 20 — that is the constant. The pinned test fails if the
@@ -243,7 +243,7 @@ pub const MAX_INVITE_ROSTER_ENTRIES: usize = 20;
 /// (v6) invite may stand for. The projection no longer rides the link —
 /// the bound is the out-of-band fetch answer: one `base_roster` reply
 /// (group id, roster root and the digest-only projection as JSON) must
-/// fit the 49 152-byte gossip DM ceiling ([`crate::dm::MAX_PAYLOAD_BYTES`]).
+/// fit the 49 152-byte gossip DM ceiling ([`crate::dm::BASELINE_MAX_PAYLOAD_BYTES`]).
 /// A worst-case projection entry (64-hex id, longest role/state strings,
 /// both 64-hex hash fields) measures ~260 B of JSON; 128 entries put the
 /// worst-case reply around 33 KiB — comfortably inside the ceiling, with
@@ -255,7 +255,7 @@ pub const MAX_FETCHED_BASE_ROSTER_ENTRIES: usize = 128;
 /// Maximum Active+Banned projection entries a chunked v6 base-roster fetch may
 /// carry across [`MAX_BASE_ROSTER_CHUNKS`] single-DM chunks (each capped at
 /// [`MAX_FETCHED_BASE_ROSTER_ENTRIES`] entries so every individual chunk stays
-/// inside [`crate::dm::MAX_PAYLOAD_BYTES`]).
+/// inside [`crate::dm::BASELINE_MAX_PAYLOAD_BYTES`]).
 pub const MAX_BASE_ROSTER_CHUNKS: u16 = 8;
 pub const MAX_CHUNKED_BASE_ROSTER_ENTRIES: usize =
     MAX_FETCHED_BASE_ROSTER_ENTRIES * (MAX_BASE_ROSTER_CHUNKS as usize);
@@ -2315,16 +2315,16 @@ mod tests {
             .expect("worst case at the roster cap fits the link budget");
         assert!(cap_link.len() <= INVITE_LINK_MAX_BYTES);
         assert!(
-            group_join_cmd_dm(&cap_link).len() <= crate::dm::MAX_PAYLOAD_BYTES,
+            group_join_cmd_dm(&cap_link).len() <= crate::dm::BASELINE_MAX_PAYLOAD_BYTES,
             "worst case at the roster cap must fit the {}-byte gossip DM ceiling",
-            crate::dm::MAX_PAYLOAD_BYTES
+            crate::dm::BASELINE_MAX_PAYLOAD_BYTES
         );
 
         let mut derived_max = 0usize;
         for n in 1..=1024usize {
             let link = worst_case(n).to_link();
             if link.len() <= INVITE_LINK_MAX_BYTES
-                && group_join_cmd_dm(&link).len() <= crate::dm::MAX_PAYLOAD_BYTES
+                && group_join_cmd_dm(&link).len() <= crate::dm::BASELINE_MAX_PAYLOAD_BYTES
             {
                 derived_max = n;
             } else {
@@ -2337,7 +2337,7 @@ mod tests {
             "MAX_INVITE_ROSTER_ENTRIES must equal the largest worst-case N \
              fitting BOTH the {INVITE_LINK_MAX_BYTES}-byte link budget and the \
              {}-byte cmd-DM ceiling",
-            crate::dm::MAX_PAYLOAD_BYTES
+            crate::dm::BASELINE_MAX_PAYLOAD_BYTES
         );
         let first_over = worst_case(derived_max + 1);
         let first_over_link = first_over.to_link();
@@ -2347,7 +2347,7 @@ mod tests {
              (the wrapper is the binding constraint)"
         );
         assert!(
-            group_join_cmd_dm(&first_over_link).len() > crate::dm::MAX_PAYLOAD_BYTES,
+            group_join_cmd_dm(&first_over_link).len() > crate::dm::BASELINE_MAX_PAYLOAD_BYTES,
             "the first N past the derived max must overflow the wrapped \
              cmd-DM ceiling"
         );

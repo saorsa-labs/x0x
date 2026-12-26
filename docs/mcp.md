@@ -145,8 +145,12 @@ The owner changes what a harness can do from the CLI, not through MCP:
 
 ```bash
 x0x harness renew <label> --add-scope <scope> --remove-scope <scope>
+x0x harness renew <label> --add-store <GROUP_ID>:<STORE>:<ro|rw> --remove-store <GROUP_ID>:<STORE>
 x0x harness grant-group <label> --invite <link>
 ```
+
+`--add-store` grants the keys of a group store that is already open on the
+daemon. The harness must already have the group.
 
 `grant-group` joins the group on the daemon first. If the join is not complete,
 the command changes nothing and tells you to run it again after the join

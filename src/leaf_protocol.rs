@@ -7,7 +7,7 @@
 //! nodes while keeping relays strictly as verbatim carriers (`A06`).
 //!
 //! All frames fit inside the typed-DM carrier cap
-//! ([`crate::dm::MAX_PAYLOAD_BYTES`], 49,152 bytes) and enforce ADR 0085
+//! ([`crate::dm::BASELINE_MAX_PAYLOAD_BYTES`], 49,152 bytes) and enforce ADR 0085
 //! exact-body consumption (`prefix || version=1 || postcard(body)` with zero
 //! trailing bytes allowed). Unknown wire versions and unknown `postcard` enum
 //! discriminants route through `wire_compat::note_unknown`.
@@ -31,13 +31,13 @@ pub const LEAF_LIGHTPUSH_PREFIX: &[u8] = b"X0XLTP";
 pub const LEAF_PROTOCOL_VERSION: u8 = 1;
 
 /// Maximum serialized wire size of an `X0XFLT` frame (matches typed-DM
-/// [`crate::dm::MAX_PAYLOAD_BYTES`] = 49,152 B so every encoded frame is
+/// [`crate::dm::BASELINE_MAX_PAYLOAD_BYTES`] = 49,152 B so every encoded frame is
 /// guaranteed deliverable over the typed-DM carrier).
-pub const MAX_LEAF_FILTER_WIRE_BYTES: usize = crate::dm::MAX_PAYLOAD_BYTES;
+pub const MAX_LEAF_FILTER_WIRE_BYTES: usize = crate::dm::BASELINE_MAX_PAYLOAD_BYTES;
 
 /// Maximum serialized wire size of an `X0XLTP` frame (matches typed-DM
-/// [`crate::dm::MAX_PAYLOAD_BYTES`] = 49,152 B).
-pub const MAX_LEAF_LIGHTPUSH_WIRE_BYTES: usize = crate::dm::MAX_PAYLOAD_BYTES;
+/// [`crate::dm::BASELINE_MAX_PAYLOAD_BYTES`] = 49,152 B).
+pub const MAX_LEAF_LIGHTPUSH_WIRE_BYTES: usize = crate::dm::BASELINE_MAX_PAYLOAD_BYTES;
 
 /// Maximum topic name length accepted in a LightPush request.
 pub const MAX_LIGHTPUSH_TOPIC_LEN: usize = 256;
@@ -1372,7 +1372,7 @@ mod tests {
         };
         let encoded = req.encode().expect("encode filter req");
         assert!(encoded.starts_with(LEAF_FILTER_PREFIX));
-        assert!(encoded.len() <= crate::dm::MAX_PAYLOAD_BYTES);
+        assert!(encoded.len() <= crate::dm::BASELINE_MAX_PAYLOAD_BYTES);
         assert_eq!(LeafFilterMessage::decode(&encoded).expect("decode"), req);
 
         let mut trailing = encoded.clone();
@@ -1400,7 +1400,7 @@ mod tests {
         let oversized_lp = LeafLightPushMessage::Request {
             request_id: 8,
             topic: "x0x.group.demo.meta".to_string(),
-            payload: vec![0xAA; crate::dm::MAX_PAYLOAD_BYTES],
+            payload: vec![0xAA; crate::dm::BASELINE_MAX_PAYLOAD_BYTES],
         };
         assert!(matches!(
             oversized_lp.encode(),

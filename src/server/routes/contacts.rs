@@ -1,6 +1,7 @@
 //! Contact route handlers (`category: "contacts"`) for the x0x daemon:
 //! `/contacts` CRUD, `/contacts/trust`, `/contacts/prune`,
-//! `/contacts/:agent_id/revoke`, `/contacts/:agent_id/revocations`.
+//! `/contacts/:agent_id/revoke`, `/contacts/:agent_id/revocations`,
+//! `/contacts/:agent_id/dm-allow`.
 //!
 //! Extracted verbatim from `server/mod.rs` (#125 / WS1.4 routes-1).
 
@@ -15,8 +16,11 @@ use serde::{Deserialize, Serialize};
 use crate as x0x;
 
 use super::super::state::AppState;
-use super::super::{not_found, parse_agent_id_hex};
-use crate::contacts::{IdentityType, TrustLevel};
+use super::super::{api_error, not_found, parse_agent_id_hex};
+use crate::contacts::{DmAllowError, IdentityType, TrustLevel};
+use crate::dm_admission::DmAcceptReason;
+use crate::owner_trust::NonblockingEval;
+use crate::trust::TrustDecision;
 
 /// Re-evaluate attribution after a contact add, change, or delete.
 ///
@@ -275,12 +279,8 @@ pub(in crate::server) async fn prune_contacts(
     >,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    if !actor.is_durable_owner() {
-        return super::super::api_error(
-            StatusCode::FORBIDDEN,
-            "owner-admin endpoints require the durable API token (not a session token)",
-        )
-        .into_response();
+    if let Some(refusal) = not_durable_owner(&actor) {
+        return refusal;
     }
     let req: PruneContactsRequest = if body.iter().all(u8::is_ascii_whitespace) {
         PruneContactsRequest::default()
@@ -381,18 +381,35 @@ pub(in crate::server) struct QuickTrustRequest {
 pub(in crate::server) async fn list_contacts(
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    let store = state.contacts.read().await;
-    let entries: Vec<ContactEntry> = store
+    let contacts: Vec<x0x::contacts::Contact> = state
+        .contacts
+        .read()
+        .await
         .list()
         .into_iter()
-        .map(|c| ContactEntry {
+        .cloned()
+        .collect();
+    let mut entries = Vec::with_capacity(contacts.len());
+    let mut evidence_busy = false;
+    for c in contacts {
+        // One busy read can take the whole evidence budget, so the rest of
+        // the list must not each wait for it again.
+        let standing = if evidence_busy {
+            DmStanding::EvidenceBusy
+        } else {
+            dm_standing(&state, &c.agent_id).await
+        };
+        evidence_busy |= standing == DmStanding::EvidenceBusy;
+        entries.push(ContactEntry {
             agent_id: hex::encode(c.agent_id.0),
             trust_level: c.trust_level.to_string(),
-            label: c.label.clone(),
+            label: c.label,
             added_at: c.added_at,
             last_seen: c.last_seen,
-        })
-        .collect();
+            dm_allowed: standing.allows_dm(),
+            dm_standing: standing,
+        });
+    }
     Json(serde_json::json!({ "ok": true, "contacts": entries }))
 }
 
@@ -658,6 +675,271 @@ pub(in crate::server) struct ContactEntry {
     label: Option<String>,
     added_at: u64,
     last_seen: Option<u64>,
+    /// Whether this daemon delivers direct messages from the contact now.
+    dm_allowed: bool,
+    dm_standing: DmStanding,
+}
+
+/// Why direct messages from a contact are, or are not, delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::server) enum DmStanding {
+    SameOwner,
+    Trusted,
+    ShareGrant,
+    /// A local DM-allow record.
+    DmAllow,
+    /// A local DM-allow record exists, but its owner is not the agent's
+    /// verified owner now.
+    DmAllowInactive,
+    /// Held as a request, or refused.
+    None,
+    Blocked,
+    Revoked,
+    /// Pinned, and the machine the agent runs on is not a pinned one.
+    MachineMismatch,
+    /// The evidence store is loading or contended; ask again.
+    EvidenceBusy,
+}
+
+impl DmStanding {
+    fn allows_dm(self) -> bool {
+        matches!(
+            self,
+            Self::SameOwner | Self::Trusted | Self::ShareGrant | Self::DmAllow
+        )
+    }
+}
+
+/// The standing of `agent` on the DM allow ladder, for the machine that an
+/// authority store names or, failing that, the discovery cache.
+async fn dm_standing(state: &AppState, agent: &x0x::identity::AgentId) -> DmStanding {
+    {
+        let contacts = state.contacts.read().await;
+        if contacts.is_revoked(agent) {
+            return DmStanding::Revoked;
+        }
+        if contacts.is_blocked(agent) {
+            return DmStanding::Blocked;
+        }
+    }
+    let revoked = state.agent.revocation_set();
+    if revoked.read().await.is_agent_revoked(agent) {
+        return DmStanding::Revoked;
+    }
+    let owner_trust = state.agent.owner_trust();
+    let machine = match candidate_machine(state, agent).await {
+        NonblockingEval::Done(machine) => machine,
+        NonblockingEval::Busy => return DmStanding::EvidenceBusy,
+    };
+    let Some(machine) = machine else {
+        let contacts = state.contacts.read().await;
+        let pinned = contacts
+            .get(agent)
+            .is_some_and(|c| c.identity_type == IdentityType::Pinned);
+        return match contacts.dm_allow(agent) {
+            _ if contacts.is_trusted(agent) => DmStanding::Trusted,
+            Some(record) if record.owner.is_none() && !pinned => DmStanding::DmAllow,
+            Some(_) => DmStanding::DmAllowInactive,
+            None => DmStanding::None,
+        };
+    };
+    {
+        let revoked = revoked.read().await;
+        if revoked.is_machine_revoked(&machine) || revoked.is_binding_revoked(agent, &machine) {
+            return DmStanding::Revoked;
+        }
+    }
+    let admission = state
+        .agent
+        .dm_allow_decision_nonblocking(agent, &machine)
+        .await;
+    if admission.evidence_busy {
+        return DmStanding::EvidenceBusy;
+    }
+    match (admission.reason, admission.decision) {
+        (Some(DmAcceptReason::SameOwner), _) => return DmStanding::SameOwner,
+        (Some(DmAcceptReason::Trusted), _) => return DmStanding::Trusted,
+        (Some(DmAcceptReason::ShareGrant), _) => return DmStanding::ShareGrant,
+        (Some(DmAcceptReason::LocalDmAllow), _) => return DmStanding::DmAllow,
+        (None, TrustDecision::RejectBlocked) => return DmStanding::Blocked,
+        (None, TrustDecision::RejectMachineMismatch) => return DmStanding::MachineMismatch,
+        (None, _) => {}
+    }
+    if state.contacts.read().await.dm_allow(agent).is_none() {
+        return DmStanding::None;
+    }
+    // A sender proves its machine with each message, so a machine known only
+    // from discovery does not make the record inactive.
+    match owner_trust
+        .local_dm_allow_eval(
+            &state.contacts,
+            state.agent.identity_discovery_cache().as_ref(),
+            revoked.as_ref(),
+            agent,
+            &machine,
+            true,
+        )
+        .await
+    {
+        NonblockingEval::Done(true) => DmStanding::DmAllow,
+        NonblockingEval::Done(false) => DmStanding::DmAllowInactive,
+        NonblockingEval::Busy => DmStanding::EvidenceBusy,
+    }
+}
+
+/// The machine an authority store names for `agent` or, failing that, the one
+/// in the discovery cache. A candidate only: it proves nothing.
+async fn candidate_machine(
+    state: &AppState,
+    agent: &x0x::identity::AgentId,
+) -> NonblockingEval<Option<x0x::identity::MachineId>> {
+    match state.agent.owner_trust().try_authority_machine(agent).await {
+        NonblockingEval::Done(None) => {}
+        found => return found,
+    }
+    let cache = state.agent.identity_discovery_cache();
+    let cache = cache.read().await;
+    NonblockingEval::Done(
+        cache
+            .get(agent)
+            .map(|seen| seen.machine_id)
+            .filter(|machine| machine.0 != [0; 32]),
+    )
+}
+
+/// The refusal for a caller that does not hold the durable owner token.
+fn not_durable_owner(
+    actor: &crate::server::rider_auth::ActorContext,
+) -> Option<axum::response::Response> {
+    (!actor.is_durable_owner()).then(|| {
+        api_error(
+            StatusCode::FORBIDDEN,
+            "owner-admin endpoints require the durable API token (not a session token)",
+        )
+        .into_response()
+    })
+}
+
+/// POST /contacts/:agent_id/dm-allow — accept direct messages from an agent
+/// without trusting it (durable owner token only, #2877).
+///
+/// It needs no `user.key` and no earlier message from the agent, so two
+/// daemons without an owner can start a conversation. The record is bound to
+/// the agent's verified owner, if it has one now. Requests that the agent
+/// already has in the queue are released.
+pub(in crate::server) async fn allow_contact_dm(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Extension(actor): axum::extract::Extension<
+        crate::server::rider_auth::ActorContext,
+    >,
+    Path(agent_id_hex): Path<String>,
+) -> axum::response::Response {
+    if let Some(refusal) = not_durable_owner(&actor) {
+        return refusal;
+    }
+    let agent_id = match parse_agent_id_hex(&agent_id_hex) {
+        Ok(id) => id,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, e).into_response(),
+    };
+    if agent_id == state.agent.agent_id() {
+        return api_error(StatusCode::BAD_REQUEST, "this is the daemon's own agent")
+            .into_response();
+    }
+    let revoked = state.agent.revocation_set();
+    if revoked.read().await.is_agent_revoked(&agent_id) {
+        return api_error(StatusCode::FORBIDDEN, "the agent is revoked").into_response();
+    }
+    let owner = match candidate_machine(&state, &agent_id).await {
+        NonblockingEval::Done(Some(machine)) => {
+            state
+                .agent
+                .owner_trust()
+                .try_verified_sender_owner(
+                    state.agent.identity_discovery_cache().as_ref(),
+                    revoked.as_ref(),
+                    &agent_id,
+                    &machine,
+                )
+                .await
+        }
+        NonblockingEval::Done(None) => NonblockingEval::Done(None),
+        NonblockingEval::Busy => NonblockingEval::Busy,
+    };
+    let NonblockingEval::Done(owner) = owner else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "owner trust evidence is busy; retry",
+        )
+        .into_response();
+    };
+    let allowed = state.contacts.write().await.allow_dm(&agent_id, owner);
+    if let Err(error) = allowed {
+        let status = match error {
+            DmAllowError::Blocked => StatusCode::CONFLICT,
+            DmAllowError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        return api_error(status, error.to_string()).into_response();
+    }
+    seed_contact_machine(&state, agent_id).await;
+    sync_contact_relationship(&state, agent_id).await;
+    let released = super::direct::release_queued_dms_for_dm_allow(&state, agent_id).await;
+    let standing = dm_standing(&state, &agent_id).await;
+
+    let mut body = serde_json::json!({
+        "ok": true,
+        "agent_id": hex::encode(agent_id.0),
+        "owner_user_id": owner.map(|owner| hex::encode(owner.0)),
+        "dm_allowed": standing.allows_dm(),
+        "dm_standing": standing,
+    });
+    if released > 0 {
+        body["released_queued_dms"] = serde_json::json!(released);
+    }
+    (StatusCode::OK, Json(body)).into_response()
+}
+
+/// DELETE /contacts/:agent_id/dm-allow — remove the local DM-allow record
+/// (durable owner token only, #2877).
+///
+/// `dm_standing` in the response names whatever still admits the agent, for
+/// example a `Dm` ShareGrant, which `DELETE /grants/:id` revokes.
+pub(in crate::server) async fn revoke_contact_dm(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Extension(actor): axum::extract::Extension<
+        crate::server::rider_auth::ActorContext,
+    >,
+    Path(agent_id_hex): Path<String>,
+) -> axum::response::Response {
+    if let Some(refusal) = not_durable_owner(&actor) {
+        return refusal;
+    }
+    let agent_id = match parse_agent_id_hex(&agent_id_hex) {
+        Ok(id) => id,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, e).into_response(),
+    };
+    let removed = match state.contacts.write().await.remove_dm_allow(&agent_id) {
+        Ok(removed) => removed,
+        Err(error) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("cannot save the contacts file: {error}"),
+            )
+            .into_response();
+        }
+    };
+    let standing = dm_standing(&state, &agent_id).await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "agent_id": hex::encode(agent_id.0),
+            "removed": removed,
+            "dm_allowed": standing.allows_dm(),
+            "dm_standing": standing,
+        })),
+    )
+        .into_response()
 }
 
 /// POST /contacts/:agent_id/revoke request body.

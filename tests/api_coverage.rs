@@ -391,6 +391,16 @@ const COVERED: &[CoveredEndpoint] = &[
         "/contacts/:agent_id/revocations",
         daemon_api_list_revocations
     ),
+    covered!(
+        Post,
+        "/contacts/:agent_id/dm-allow",
+        dm_allow_routes_work_without_a_user_key
+    ),
+    covered!(
+        Delete,
+        "/contacts/:agent_id/dm-allow",
+        dm_allow_routes_work_without_a_user_key
+    ),
     // ── Machines ────────────────────────────────────────────────────────
     covered!(Get, "/contacts/:agent_id/machines", "machines GET"),
     covered!(Post, "/contacts/:agent_id/machines", daemon_api_add_machine),
@@ -1128,14 +1138,18 @@ fn named_group_ci_contract_is_active(workflow: &str, helper: &str, reuse: &str) 
     let verified = reuse_lines
         .iter()
         .position(|line| *line == "verify(scratch)");
-    let execute = reuse_lines.windows(2).position(|lines| {
-        lines == [
-            "os.execvp('cargo', ['cargo', 'nextest', 'run', '--binaries-metadata',",
-            "str(scratch / 'binaries.json'), '--cargo-metadata', str(scratch / 'cargo.json'), *arguments])",
-        ]
+    let reuse_args = reuse_lines.windows(2).position(|lines| {
+        lines
+            == [
+                "reuse = ['--binaries-metadata', str(scratch / 'binaries.json'),",
+                "'--cargo-metadata', str(scratch / 'cargo.json')]",
+            ]
+    });
+    let execute = reuse_lines.iter().position(|line| {
+        *line == "os.execvp('cargo', ['cargo', 'nextest', 'run', *reuse, *arguments])"
     });
     active_run
-        && matches!((verified, execute), (Some(check), Some(run)) if check < run)
+        && matches!((verified, reuse_args, execute), (Some(check), Some(args), Some(run)) if check < args && args < run)
         && matches!((metadata, binaries, custody, isolated_run),
         (Some(graph), Some(build), Some(record), Some(run)) if graph < build && build < record && record < run)
 }

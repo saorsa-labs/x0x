@@ -514,6 +514,7 @@ async fn rider_dm_retry_survives_a_token_refresh() {
             old.refresh_seq,
             old.groups.clone(),
             old.scopes.clone(),
+            Vec::new(),
             600,
             unix_now_secs() + 3_600,
             old.delegation.clone().unwrap(),
@@ -1090,6 +1091,7 @@ async fn rider_without_dm_send(local: &Local, rider: &LocalRider) -> LocalRider 
             token_hash: record.token_hash.clone(),
             groups: Vec::new(),
             scopes,
+            stores: Vec::new(),
         },
         record,
     }

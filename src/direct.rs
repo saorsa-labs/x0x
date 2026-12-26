@@ -91,8 +91,24 @@ use tokio::sync::{broadcast, mpsc, Notify, RwLock};
 /// Stream type byte for direct messages (distinct from gossip: 0, 1, 2).
 pub const DIRECT_MESSAGE_STREAM_TYPE: u8 = 0x10;
 
-/// Maximum payload size for direct messages (16 MB).
+/// Receive-side sanity bound on a direct message frame (16 MiB).
+///
+/// This is not a deliverable size: ant-quic stops reading a stream at 4 MiB.
+/// Senders use [`MAX_DIRECT_QUIC_PAYLOAD_BYTES`].
 pub const MAX_DIRECT_PAYLOAD_SIZE: usize = 16 * 1024 * 1024;
+
+/// ant-quic 0.37.4 `P2pConfig::DEFAULT_MAX_MESSAGE_SIZE`: the receiver's
+/// `read_to_end` limit for one stream. x0x does not override it.
+const QUIC_STREAM_READ_LIMIT: usize = 4 * 1024 * 1024;
+
+/// Bytes added to a direct message payload on the wire: the stream type (1),
+/// the sender `AgentId` (32), and ant-quic's receive-ACK magic (8) and
+/// request id (16).
+const DIRECT_QUIC_FRAMING_BYTES: usize = 1 + 32 + 8 + 16;
+
+/// Largest payload one direct QUIC DM can deliver (4 MiB less framing,
+/// 4,194,247 bytes).
+pub const MAX_DIRECT_QUIC_PAYLOAD_BYTES: usize = QUIC_STREAM_READ_LIMIT - DIRECT_QUIC_FRAMING_BYTES;
 
 /// Per-subscriber direct-message buffer depth.
 ///
@@ -2664,10 +2680,10 @@ impl DirectMessaging {
     ///
     /// Format: `[0x10][sender_agent_id: 32 bytes][payload]`
     pub fn encode_message(sender_agent_id: &AgentId, payload: &[u8]) -> NetworkResult<Vec<u8>> {
-        if payload.len() > MAX_DIRECT_PAYLOAD_SIZE {
+        if payload.len() > MAX_DIRECT_QUIC_PAYLOAD_BYTES {
             return Err(NetworkError::PayloadTooLarge {
                 size: payload.len(),
-                max: MAX_DIRECT_PAYLOAD_SIZE,
+                max: MAX_DIRECT_QUIC_PAYLOAD_BYTES,
             });
         }
 
@@ -3263,9 +3279,28 @@ mod tests {
     #[test]
     fn test_encode_payload_too_large() {
         let agent_id = AgentId([1u8; 32]);
-        let payload = vec![0u8; MAX_DIRECT_PAYLOAD_SIZE + 1];
+        let payload = vec![0u8; MAX_DIRECT_QUIC_PAYLOAD_BYTES + 1];
         let result = DirectMessaging::encode_message(&agent_id, &payload);
-        assert!(result.is_err());
+        assert!(matches!(
+            result,
+            Err(NetworkError::PayloadTooLarge { max, .. }) if max == MAX_DIRECT_QUIC_PAYLOAD_BYTES
+        ));
+    }
+
+    #[test]
+    fn direct_quic_cap_fits_the_ant_quic_stream_read_limit() {
+        assert_eq!(
+            QUIC_STREAM_READ_LIMIT,
+            ant_quic::P2pConfig::DEFAULT_MAX_MESSAGE_SIZE
+        );
+        assert_eq!(MAX_DIRECT_QUIC_PAYLOAD_BYTES, 4_194_247);
+        let framed = DirectMessaging::encode_message(
+            &AgentId([1u8; 32]),
+            &vec![0u8; MAX_DIRECT_QUIC_PAYLOAD_BYTES],
+        )
+        .expect("a payload at the cap encodes");
+        // ant-quic adds an 8-byte magic and a 16-byte request id.
+        assert!(framed.len() + 24 <= ant_quic::P2pConfig::DEFAULT_MAX_MESSAGE_SIZE);
     }
 
     #[tokio::test]

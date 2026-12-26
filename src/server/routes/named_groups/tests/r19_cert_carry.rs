@@ -1653,7 +1653,7 @@ async fn sidecar_never_pushes_an_inline_join_result_over_the_dm_limit() -> Resul
         .map(|cert| cert_b64(cert).len())
         .sum();
     assert!(
-        all_certs_len > x0x::dm::MAX_PAYLOAD_BYTES,
+        all_certs_len > x0x::dm::BASELINE_MAX_PAYLOAD_BYTES,
         "the roster's certificates alone exceed the DM limit"
     );
     let bare = JoinResultMessage::Result {
@@ -1669,11 +1669,11 @@ async fn sidecar_never_pushes_an_inline_join_result_over_the_dm_limit() -> Resul
         intervening_events: Vec::new(),
         admin_attestation: None,
     };
-    assert!(serde_json::to_vec(&bare)?.len() <= x0x::dm::MAX_PAYLOAD_BYTES);
+    assert!(serde_json::to_vec(&bare)?.len() <= x0x::dm::BASELINE_MAX_PAYLOAD_BYTES);
     let served =
         join_result_payload_with_roster_certificates(&state, &group_key, &joiner_hex, bare).await?;
     assert!(
-        served.len() <= x0x::dm::MAX_PAYLOAD_BYTES,
+        served.len() <= x0x::dm::BASELINE_MAX_PAYLOAD_BYTES,
         "an inline result stays inline-sized: {} bytes",
         served.len()
     );
@@ -2850,17 +2850,17 @@ async fn join_result_bounds_a_byte_bearing_gap_chain_to_the_dm_budget() -> Resul
             .filter(|snapshot| snapshot.certificate.is_some())
             .count();
         assert!(
-            raw_bytes.len() > x0x::dm::MAX_PAYLOAD_BYTES && carrying >= 5,
+            raw_bytes.len() > x0x::dm::BASELINE_MAX_PAYLOAD_BYTES && carrying >= 5,
             "the byte-bearing chain ({} B, {carrying} byte-bearing seats) starts over the {} B budget",
             raw_bytes.len(),
-            x0x::dm::MAX_PAYLOAD_BYTES
+            x0x::dm::BASELINE_MAX_PAYLOAD_BYTES
         );
     }
     assert!(
-        s.gap_join_result.len() <= x0x::dm::MAX_PAYLOAD_BYTES,
+        s.gap_join_result.len() <= x0x::dm::BASELINE_MAX_PAYLOAD_BYTES,
         "gap join result is {} B, over the {} B budget",
         s.gap_join_result.len(),
-        x0x::dm::MAX_PAYLOAD_BYTES
+        x0x::dm::BASELINE_MAX_PAYLOAD_BYTES
     );
     // The strip keeps the chain's committed shape: the payload still
     // decodes as a Result whose links are present, digest-only.
@@ -2967,7 +2967,7 @@ async fn join_result_strips_a_byte_bearing_chain() -> Result<()> {
     if let JoinResultMessage::Result { chain, .. } = &response {
         let chain_bytes = serde_json::to_vec(chain)?.len();
         assert!(
-            chain_bytes > x0x::dm::MAX_PAYLOAD_BYTES,
+            chain_bytes > x0x::dm::BASELINE_MAX_PAYLOAD_BYTES,
             "the byte-bearing link ({chain_bytes} B) starts over budget"
         );
     }
@@ -2979,10 +2979,10 @@ async fn join_result_strips_a_byte_bearing_chain() -> Result<()> {
     )
     .await?;
     assert!(
-        payload.len() <= x0x::dm::MAX_PAYLOAD_BYTES,
+        payload.len() <= x0x::dm::BASELINE_MAX_PAYLOAD_BYTES,
         "the stripped result is {} B, over the {} B budget",
         payload.len(),
-        x0x::dm::MAX_PAYLOAD_BYTES
+        x0x::dm::BASELINE_MAX_PAYLOAD_BYTES
     );
     let JoinResultMessage::Result { chain, .. } = serde_json::from_slice(&payload)? else {
         panic!("served payload is a Result");
@@ -3294,10 +3294,10 @@ async fn kept_chain_from_a_production_join_result_seats_bytes_and_seals_offline(
         "the served link carries the creator's certificate bytes"
     );
     assert!(
-        s.gap_join_result.len() <= x0x::dm::MAX_PAYLOAD_BYTES,
+        s.gap_join_result.len() <= x0x::dm::BASELINE_MAX_PAYLOAD_BYTES,
         "the byte-bearing result is {} B, over the {} B budget",
         s.gap_join_result.len(),
-        x0x::dm::MAX_PAYLOAD_BYTES
+        x0x::dm::BASELINE_MAX_PAYLOAD_BYTES
     );
     let terminal_commit = match wire_event.as_ref() {
         NamedGroupMetadataEvent::MemberAdded { commit, .. } => {

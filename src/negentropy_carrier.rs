@@ -4,7 +4,7 @@
 //! Wraps [`crate::negentropy::NegentropySession`] frames (`X0XNEG`) with a
 //! 16-byte session identifier, typed reconciliation namespace, and packet kind
 //! (`Request`, `Response`, `Close`) inside the typed-DM carrier cap
-//! ([`crate::dm::MAX_PAYLOAD_BYTES`] = 49,152 B). Initiator and responder
+//! ([`crate::dm::BASELINE_MAX_PAYLOAD_BYTES`] = 49,152 B). Initiator and responder
 //! session tables use separate bounded pools so inbound floods cannot starve
 //! locally initiated reconciliations.
 
@@ -26,8 +26,8 @@ pub const NEGENTROPY_SYNC_PREFIX: &[u8] = b"X0XNS1";
 pub const NEGENTROPY_SYNC_VERSION: u8 = 1;
 
 /// Hard upper bound on serialized `X0XNS1` carrier frame size (matches typed-DM
-/// [`crate::dm::MAX_PAYLOAD_BYTES`] = 49,152 B).
-pub const MAX_NEGENTROPY_SYNC_WIRE_BYTES: usize = crate::dm::MAX_PAYLOAD_BYTES;
+/// [`crate::dm::BASELINE_MAX_PAYLOAD_BYTES`] = 49,152 B).
+pub const MAX_NEGENTROPY_SYNC_WIRE_BYTES: usize = crate::dm::BASELINE_MAX_PAYLOAD_BYTES;
 
 /// Maximum inner `X0XNEG` frame budget so the outer `X0XNS1` carrier always
 /// fits within [`MAX_NEGENTROPY_SYNC_WIRE_BYTES`].
@@ -615,7 +615,7 @@ mod tests {
             assert!(rounds <= 16, "reconciliation must converge quickly");
             let wire_req = next_req.encode().expect("encode req");
             assert!(wire_req.starts_with(NEGENTROPY_SYNC_PREFIX));
-            assert!(wire_req.len() <= crate::dm::MAX_PAYLOAD_BYTES);
+            assert!(wire_req.len() <= crate::dm::BASELINE_MAX_PAYLOAD_BYTES);
             let decoded_req = NegentropySyncPacket::decode(&wire_req).expect("decode req");
 
             let resp_out = bob_mgr
@@ -626,7 +626,7 @@ mod tests {
             let reply_pkt = resp_out.reply.expect("bob replies");
 
             let wire_resp = reply_pkt.encode().expect("encode resp");
-            assert!(wire_resp.len() <= crate::dm::MAX_PAYLOAD_BYTES);
+            assert!(wire_resp.len() <= crate::dm::BASELINE_MAX_PAYLOAD_BYTES);
             let decoded_resp = NegentropySyncPacket::decode(&wire_resp).expect("decode resp");
 
             let init_out = alice_mgr

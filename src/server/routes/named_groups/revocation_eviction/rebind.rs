@@ -465,7 +465,7 @@ async fn commit_locked(
     }
     let bytes = cr::encode_frame(&frame)
         .map_err(|_| CommitError::Refused(cr::CertificateRebindRefusal::Malformed))?;
-    if bytes.len() > x0x::dm::MAX_PAYLOAD_BYTES {
+    if bytes.len() > x0x::dm::BASELINE_MAX_PAYLOAD_BYTES {
         return Err(CommitError::Oversized);
     }
     // #1508 review: the exact frame is durable before the local commit, so
@@ -1030,7 +1030,7 @@ async fn send_handoff(
     let Ok(payload) = s4::encode_handoff(handoff) else {
         return Vec::new();
     };
-    if payload.len() > x0x::dm::MAX_PAYLOAD_BYTES {
+    if payload.len() > x0x::dm::BASELINE_MAX_PAYLOAD_BYTES {
         return Vec::new();
     }
     let capabilities = state.agent.capability_store();

@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use super::standing_cache::{Evaluated, StandingCache};
 use super::state::AppState;
 use crate::contacts::TrustLevel;
 use crate::identity::AgentId;
@@ -103,6 +104,24 @@ pub(super) async fn stored_publisher_allowed(
     publisher_is_trusted(state, &author).await
 }
 
+/// [`stored_publisher_allowed`] for rows replayed as one page: a publisher's
+/// answer is reused through `cache`. Live frames must not use this, so that a
+/// revocation takes effect on the next frame.
+pub(super) async fn page_publisher_allowed(
+    state: &AppState,
+    policy: PublisherPolicy,
+    author_hex: Option<&str>,
+    cache: &mut StandingCache,
+) -> bool {
+    if policy == PublisherPolicy::Anyone {
+        return true;
+    }
+    let Some(author) = author_hex.and_then(|hex| super::parse_agent_id_hex(hex).ok()) else {
+        return false;
+    };
+    cache.publisher_is_trusted(state, &author).await
+}
+
 /// The shared trusted-publisher check for REST/SSE, WebSocket and webhook
 /// topic forwarders.
 ///
@@ -118,6 +137,9 @@ pub(super) async fn stored_publisher_allowed(
 ///    ([`crate::owner_trust::OwnerTrust::try_authority_machine`]): a pinned
 ///    contact, an agent of the same owner, or an active share-grant holder.
 ///
+/// A local DM-allow record does not make a trusted publisher: it covers direct
+/// messages only (#2877).
+///
 /// Everything else is refused (fail closed), including a sender whose
 /// machine no authority store names and an evidence store that stays busy.
 /// Revoked and `Blocked` senders are already refused by gossip delivery;
@@ -126,23 +148,35 @@ pub(super) async fn stored_publisher_allowed(
 /// #2472 (per-human allow) is still open. When it lands, its decision
 /// belongs in step 3, beside the DM allow ladder.
 pub(super) async fn publisher_is_trusted(state: &AppState, sender: &AgentId) -> bool {
+    evaluate_publisher_trust(state, sender).await.into_inner()
+}
+
+/// [`publisher_is_trusted`], telling a refusal caused by busy evidence or a
+/// pending revocation resync ([`Evaluated::Transient`]) from a definitive one.
+pub(super) async fn evaluate_publisher_trust(
+    state: &AppState,
+    sender: &AgentId,
+) -> Evaluated<bool> {
     if *sender == state.agent.agent_id() {
-        return true;
+        return Evaluated::Definitive(true);
     }
     {
         let revoked = state.agent.revocation_set();
         let revoked = revoked.read().await;
-        if revoked.revocation_resync_required() || revoked.is_agent_revoked(sender) {
-            return false;
+        if revoked.revocation_resync_required() {
+            return Evaluated::Transient(false);
+        }
+        if revoked.is_agent_revoked(sender) {
+            return Evaluated::Definitive(false);
         }
     }
     let trusted_contact = {
         let contacts = state.contacts.read().await;
         if contacts.is_revoked(sender) {
-            return false;
+            return Evaluated::Definitive(false);
         }
         match contacts.trust_level(sender) {
-            TrustLevel::Blocked => return false,
+            TrustLevel::Blocked => return Evaluated::Definitive(false),
             TrustLevel::Trusted => true,
             TrustLevel::Known | TrustLevel::Unknown => false,
         }
@@ -164,7 +198,7 @@ pub(super) async fn publisher_is_trusted(state: &AppState, sender: &AgentId) -> 
                 // pinned contact must be speaking from a pinned machine
                 // (src/trust.rs rules 2-3).
                 let Some(machine) = machine else {
-                    return !contact_is_pinned(state, sender).await;
+                    return Evaluated::Definitive(!contact_is_pinned(state, sender).await);
                 };
                 {
                     let revoked = state.agent.revocation_set();
@@ -172,22 +206,22 @@ pub(super) async fn publisher_is_trusted(state: &AppState, sender: &AgentId) -> 
                     if revoked.is_machine_revoked(&machine)
                         || revoked.is_binding_revoked(sender, &machine)
                     {
-                        return false;
+                        return Evaluated::Definitive(false);
                     }
                 }
-                return pinned_machine_ok(state, sender, &machine).await;
+                return Evaluated::Definitive(pinned_machine_ok(state, sender, &machine).await);
             }
             // No authority store names a machine for this sender, and it is
             // not a Trusted contact: refuse.
             let Some(machine) = machine else {
-                return false;
+                return Evaluated::Definitive(false);
             };
-            let (decision, busy) = state
+            let admission = state
                 .agent
                 .dm_allow_decision_nonblocking(sender, &machine)
                 .await;
-            if !busy {
-                return decision == TrustDecision::Accept;
+            if !admission.evidence_busy {
+                return Evaluated::Definitive(admission.beyond_dm() == TrustDecision::Accept);
             }
         }
         let now = tokio::time::Instant::now();
@@ -196,7 +230,7 @@ pub(super) async fn publisher_is_trusted(state: &AppState, sender: &AgentId) -> 
                 sender = %hex::encode(sender.as_bytes()),
                 "trusted-publisher check: evidence store busy past the wait; refusing"
             );
-            return false;
+            return Evaluated::Transient(false);
         }
         tokio::time::sleep(EVIDENCE_POLL.min(deadline.saturating_duration_since(now))).await;
     }
@@ -574,6 +608,70 @@ mod tests {
         );
     }
 
+    /// #2877: a local DM-allow record is not a publisher grant, and does not
+    /// take away the trust that a ShareGrant, the owner or a contact gives.
+    #[tokio::test]
+    async fn local_dm_allow_neither_gives_nor_removes_publisher_trust() {
+        let local = Local::new().await;
+        let other_user = UserKeypair::generate().unwrap();
+        let dm_only = Remote::new();
+        let holder = Remote::new();
+        let same_owner = Remote::new();
+        let contact = Remote::new();
+        for (remote, owner) in [
+            (&dm_only, &other_user),
+            (&holder, &other_user),
+            (&same_owner, &local.owner),
+            (&contact, &other_user),
+        ] {
+            local.announce(remote, Some(owner)).await;
+            local.bind(remote).await;
+        }
+        local.enroll(&same_owner).await;
+        local.set_trust(&contact, TrustLevel::Trusted).await;
+        let grants = crate::share_grant::ShareGrantStore::in_memory(
+            local.state.agent.agent_id(),
+            Some(local.owner.user_id()),
+        );
+        let now = now_secs();
+        let grant = crate::share_grant::ShareGrant::sign(
+            &local.owner,
+            [0x43; 32],
+            crate::share_grant::Grantee::Agent(holder.id()),
+            vec![local.state.agent.agent_id()],
+            vec![crate::share_grant::ShareCap::Dm],
+            now.saturating_sub(10),
+            now + 3_600,
+        )
+        .unwrap();
+        grants.accept(grant, now).await.unwrap();
+        local
+            .state
+            .agent
+            .owner_trust()
+            .install_share_grant_store(Arc::new(grants));
+
+        for remote in [&dm_only, &holder, &same_owner, &contact] {
+            local
+                .state
+                .contacts
+                .write()
+                .await
+                .allow_dm(&remote.id(), None)
+                .unwrap();
+        }
+        let admission = local
+            .state
+            .agent
+            .dm_allow_decision_nonblocking(&dm_only.id(), &dm_only.machine)
+            .await;
+        assert_eq!(admission.decision, TrustDecision::Accept, "control");
+        assert!(!local.trusted(&dm_only.id()).await, "DM-only sender");
+        assert!(local.trusted(&holder.id()).await, "ShareGrant holder");
+        assert!(local.trusted(&same_owner.id()).await, "same owner");
+        assert!(local.trusted(&contact.id()).await, "Trusted contact");
+    }
+
     /// Grok audit High #1: a `Trusted` contact is not accepted blindly. It
     /// is refused when it is pinned and no authority store names a pinned
     /// machine for it, when the known machine is not one of its pinned
@@ -755,6 +853,35 @@ mod tests {
                 Some(&hex::encode(me.as_bytes()))
             )
             .await
+        );
+    }
+
+    #[tokio::test]
+    async fn page_check_reuses_an_answer_that_the_live_check_does_not() {
+        let local = Local::new().await;
+        let remote = Remote::new();
+        local.set_trust(&remote, TrustLevel::Trusted).await;
+        let hex = hex::encode(remote.id().as_bytes());
+        let policy = PublisherPolicy::TrustedOnly;
+        let mut cache = StandingCache::default();
+        tokio::time::pause();
+
+        assert!(page_publisher_allowed(&local.state, policy, Some(&hex), &mut cache).await);
+        local.set_trust(&remote, TrustLevel::Known).await;
+        assert!(page_publisher_allowed(&local.state, policy, Some(&hex), &mut cache).await);
+        assert!(
+            !stored_publisher_allowed(&local.state, policy, Some(&hex)).await,
+            "the live forwarder's check must see the change at once"
+        );
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(
+            !page_publisher_allowed(&local.state, policy, Some(&hex), &mut cache).await,
+            "a slow page must not keep serving the old answer"
+        );
+        assert!(!page_publisher_allowed(&local.state, policy, None, &mut cache).await);
+        assert!(
+            page_publisher_allowed(&local.state, PublisherPolicy::Anyone, None, &mut cache).await
         );
     }
 }

@@ -3,8 +3,9 @@
 Mirror of the studio1 `~/x0x-ci` harness that the release trains use. The
 process is in [`docs/release-train.md`](../../docs/release-train.md).
 
-- `ci-local.sh [--start-vm] <ref|PR|sha>`: the five required checks. Format,
-  Clippy, Documentation and the linux-x64-gnu zigbuild run natively on studio1;
+- `ci-local.sh [--start-vm] <ref|PR|sha>`: the five required checks, and
+  Clippy again under `--cfg tokio_unstable`. Format, both Clippy passes,
+  Documentation and the linux-x64-gnu zigbuild run natively on studio1;
   the full Test Suite runs in the Lima VM. It exits 2 if the VM is not running
   and `--start-vm` is not given.
 - `train.sh <N> <approved-file> [--start-vm]`: merges each approved exact

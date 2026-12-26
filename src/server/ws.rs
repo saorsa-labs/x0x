@@ -3395,6 +3395,7 @@ async fn handle_ws_command_with_dedupe(
                                 // query returns newest-first; emit oldest-first.
                                 rows.reverse();
                                 let mut hashes = std::collections::HashSet::new();
+                                let mut standing = super::standing_cache::StandingCache::default();
                                 for row in &rows {
                                     let r = &row.record;
                                     // #1229: topic history is replayed without
@@ -3410,10 +3411,11 @@ async fn handle_ws_command_with_dedupe(
                                     }
                                     // #2473: a trusted-only session does not
                                     // replay rows from untrusted publishers.
-                                    if !super::publisher_policy::stored_publisher_allowed(
+                                    if !super::publisher_policy::page_publisher_allowed(
                                         state,
                                         publisher_policy,
                                         r.author_agent.as_deref(),
+                                        &mut standing,
                                     )
                                     .await
                                     {
@@ -11254,6 +11256,7 @@ mod tests {
                     token_hash: "88".repeat(32),
                     groups: vec!["gg".repeat(32)],
                     scopes: vec!["gui:show".to_string()],
+                    stores: Vec::new(),
                 },
             ))
             .with_state(Arc::clone(&state));

@@ -158,7 +158,7 @@ fn extract_query_token(query: Option<&str>) -> Option<String> {
 /// unopened topic passes — the handler answers its ordinary 404. The
 /// non-`/stores` scratch row (`POST /groups/:id/stores`) also passes:
 /// its handler re-runs the admission on the resolved group binding.
-async fn scratch_store_group_bound(state: &AppState, path: &str) -> bool {
+async fn rider_store_group_bound(state: &AppState, path: &str) -> bool {
     let Some(rest) = path.strip_prefix("/stores/") else {
         return true;
     };
@@ -287,12 +287,14 @@ pub(super) async fn auth_middleware(
             };
             if let Some(lookup) = refresh_candidate {
                 let head = lookup.family_head;
+                let stores = head.effective_stores();
                 let actor = super::rider_auth::ActorContext::Rider {
                     sub_agent_id: head.sub_agent_id,
                     token_id: head.token_id,
                     token_hash: head.token_hash,
                     groups: head.groups,
                     scopes: head.scopes,
+                    stores,
                 };
                 let mut req = req;
                 req.extensions_mut().insert(actor);
@@ -349,13 +351,18 @@ pub(super) async fn auth_middleware(
                     )
                         .into_response();
                 }
+                let store_route = super::rider_auth::rider_scratch_route_allowed(
+                    &method,
+                    &path,
+                    &rider.scopes,
+                    &rider.groups,
+                ) || super::rider_auth::rider_store_route_allowed(
+                    &method,
+                    &path,
+                    &rider.stores,
+                );
                 let allowed = super::rider_auth::rider_route_allowed(&method, &path, &rider.scopes)
-                    || (super::rider_auth::rider_scratch_route_allowed(
-                        &method,
-                        &path,
-                        &rider.scopes,
-                        &rider.groups,
-                    ) && scratch_store_group_bound(&state, &path).await);
+                    || (store_route && rider_store_group_bound(&state, &path).await);
                 if !allowed {
                     if method == axum::http::Method::POST && path == "/gui/show" {
                         return (
@@ -385,6 +392,7 @@ pub(super) async fn auth_middleware(
                     token_hash: rider.token_hash,
                     groups: rider.groups,
                     scopes: rider.scopes,
+                    stores: rider.stores,
                 };
                 let mut req = req;
                 req.extensions_mut().insert(actor);
@@ -717,6 +725,7 @@ pub(super) fn requires_durable_owner(method: &Method, path: &str) -> bool {
             ) || is_two_segment_action(path, "delegate")
                 || is_group_quarantine_clear(path)
                 || is_direct_request_accept_path(path)
+                || is_contact_dm_allow_path(path)
         }
         // DELETE /forwards/:local_addr removes the owner's persisted
         // forward. Session and rider tokens must not reach it. GET
@@ -725,6 +734,7 @@ pub(super) fn requires_durable_owner(method: &Method, path: &str) -> bool {
             is_sync_device_path(path)
                 || is_forward_addr_path(path)
                 || is_direct_request_path(path)
+                || is_contact_dm_allow_path(path)
                 || (path.starts_with("/owner/riders/") && path.ends_with("/vetoes"))
         }
         // ADR 0116 §3: the local history policy, with its counters and the
@@ -751,6 +761,14 @@ fn is_direct_request_path(path: &str) -> bool {
 fn is_direct_request_accept_path(path: &str) -> bool {
     path.strip_prefix("/direct/requests/")
         .and_then(|rest| rest.strip_suffix("/accept"))
+        .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+}
+
+/// `true` for `/contacts/<nonempty-id>/dm-allow` (#2877), which decides who
+/// may send direct messages to the owner.
+fn is_contact_dm_allow_path(path: &str) -> bool {
+    path.strip_prefix("/contacts/")
+        .and_then(|rest| rest.strip_suffix("/dm-allow"))
         .is_some_and(|id| !id.is_empty() && !id.contains('/'))
 }
 

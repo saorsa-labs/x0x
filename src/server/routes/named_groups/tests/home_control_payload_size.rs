@@ -155,11 +155,11 @@ async fn real_home_seat_control_envelopes_exceed_direct_message_limit() -> Resul
     assert_eq!(pulled_result, result_bytes);
     eprintln!(
         "socket-free real Home control sizes: event={event_len} result={result_len} cap={} from_revision={from_revision} chain={}",
-        crate::dm::MAX_PAYLOAD_BYTES,
+        crate::dm::BASELINE_MAX_PAYLOAD_BYTES,
         match &result { JoinResultMessage::Result { chain, .. } => chain.len(), _ => 0 }
     );
-    assert!(event_len > crate::dm::MAX_PAYLOAD_BYTES);
-    assert!(result_len > crate::dm::MAX_PAYLOAD_BYTES);
+    assert!(event_len > crate::dm::BASELINE_MAX_PAYLOAD_BYTES);
+    assert!(result_len > crate::dm::BASELINE_MAX_PAYLOAD_BYTES);
     assert_eq!(pulled_event, serde_json::to_vec(&event)?);
 
     // A second, genuinely remote member can process the owner's next
@@ -471,7 +471,7 @@ async fn build_bound_joiner_scenario(dir: &std::path::Path) -> Result<BoundJoine
         commit: Some(commit.clone()),
         reseat_mandate: None,
     };
-    assert!(serde_json::to_vec(&event)?.len() > crate::dm::MAX_PAYLOAD_BYTES);
+    assert!(serde_json::to_vec(&event)?.len() > crate::dm::BASELINE_MAX_PAYLOAD_BYTES);
     let first_retained = next.commit_log.first().expect("Home retained commit");
     let chain = intervening_chain_from(&next, first_retained.commit.revision - 1, commit.revision);
     let head = HeadAttestation::sign(
@@ -495,10 +495,10 @@ async fn build_bound_joiner_scenario(dir: &std::path::Path) -> Result<BoundJoine
         admin_attestation: None,
     })?;
     assert!(
-        result_wire.len() > crate::dm::MAX_PAYLOAD_BYTES,
+        result_wire.len() > crate::dm::BASELINE_MAX_PAYLOAD_BYTES,
         "join-result wire is {} bytes, must exceed the {} DM budget",
         result_wire.len(),
-        crate::dm::MAX_PAYLOAD_BYTES
+        crate::dm::BASELINE_MAX_PAYLOAD_BYTES
     );
     // Pre-join member state: the member itself, knowing only the group
     // stub, with a live pending attempt addressed to it.
@@ -548,7 +548,7 @@ async fn build_bound_joiner_scenario(dir: &std::path::Path) -> Result<BoundJoine
             admin_attestation: None,
         })?
         .len()
-            > crate::dm::MAX_PAYLOAD_BYTES
+            > crate::dm::BASELINE_MAX_PAYLOAD_BYTES
     );
     Ok(BoundJoinerScenario {
         state,

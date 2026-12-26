@@ -56,6 +56,7 @@ async fn delete(
     absent: Option<&str>,
 ) -> (StatusCode, serde_json::Value) {
     let (status, Json(body)) = delete_kv_value(
+        None,
         State(Arc::clone(state)),
         Path((topic.to_string(), key.to_string())),
         Query(DeleteValueQuery {

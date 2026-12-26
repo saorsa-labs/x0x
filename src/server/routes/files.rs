@@ -6246,6 +6246,7 @@ mod tests {
         assert!(is_permanent_dm_error(&x0x::dm::DmError::PayloadTooLarge {
             len: 200,
             max: 100,
+            limit: x0x::dm::DmPayloadLimit::LocalGossip,
         }));
         assert!(is_permanent_dm_error(
             &x0x::dm::DmError::RecipientRejected {

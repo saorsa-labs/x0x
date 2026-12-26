@@ -33,7 +33,9 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-pub(super) use x0x_api::harness::{RIDER_MAX_GROUPS, RIDER_SCOPES};
+pub(in crate::server) use x0x_api::harness::SCRATCH_STORE_NAME;
+use x0x_api::harness::{parse_rider_stores, DataAccess};
+pub(super) use x0x_api::harness::{RiderStoreGrant, RIDER_MAX_GROUPS, RIDER_SCOPES};
 /// Default rider-token lifetime: 30 days (A04 amendment, 8 Dec 2026).
 pub(super) const RIDER_DEFAULT_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 /// Maximum rider-token lifetime: 90 days.
@@ -70,9 +72,6 @@ pub(super) const TASKS_READ_SCOPE: &str = "tasks:read";
 pub(super) const TASKS_WRITE_SCOPE: &str = "tasks:write";
 /// Use of the loopback `/v1` inference gateway (E3a, D12).
 pub(super) const INFER_USE_SCOPE: &str = "infer:use";
-
-/// The one rider-reachable group store name (ADR 0075 decision 4).
-pub(in crate::server) const SCRATCH_STORE_NAME: &str = "scratch";
 
 /// File name of the persisted rider-token store, in the daemon data dir.
 pub(super) const RIDER_TOKENS_FILE: &str = "rider-tokens.json";
@@ -113,6 +112,9 @@ pub(super) enum ActorContext {
         /// Rider-token scopes. Empty means the default token, which
         /// cannot call `POST /gui/show`.
         scopes: Vec<String>,
+        /// Effective store grants ([`RiderTokenRecord::effective_stores`]).
+        /// Empty means no store other than scratch.
+        stores: Vec<RiderStoreGrant>,
     },
 }
 
@@ -159,7 +161,8 @@ impl ActorContext {
 ///
 /// The scratch rows (#1094, ADR 0075 decision 5) live in
 /// [`rider_scratch_route_allowed`], which the middleware consults as a
-/// second predicate; both deny by default.
+/// second predicate, and the rows for granted stores (#2878) in
+/// [`rider_store_route_allowed`]; all deny by default.
 pub(super) fn rider_route_allowed(
     method: &axum::http::Method,
     path: &str,
@@ -446,28 +449,81 @@ pub(super) fn rider_scratch_route_allowed(
     if *method == Method::POST {
         return is_two_segment_action(path, "stores") && scopes_allow_scratch(scopes, true);
     }
+    let Some((store_id, write)) = store_key_route(method, path) else {
+        return false;
+    };
+    scopes_allow_scratch(scopes, write) && is_granted_scratch_topic(&store_id, groups)
+}
+
+/// The decoded store id and whether the request writes, for exactly
+/// `GET /stores/:id/keys` and `GET|PUT|DELETE /stores/:id/:key`.
+fn store_key_route(method: &axum::http::Method, path: &str) -> Option<(String, bool)> {
+    use axum::http::Method;
     let write = match *method {
         Method::GET => false,
         Method::PUT | Method::DELETE => true,
-        _ => return false,
+        _ => return None,
     };
-    if !scopes_allow_scratch(scopes, write) {
-        return false;
-    }
-    let Some(rest) = path.strip_prefix("/stores/") else {
-        return false;
-    };
-    let mut segs = rest.split('/');
+    let mut segs = path.strip_prefix("/stores/")?.split('/');
     let (Some(id_enc), Some(tail), None) = (segs.next(), segs.next(), segs.next()) else {
-        return false;
+        return None;
     };
     if id_enc.is_empty() || tail.is_empty() {
-        return false;
+        return None;
     }
-    let Some(store_id) = percent_decode_segment(id_enc) else {
-        return false;
+    Some((percent_decode_segment(id_enc)?, write))
+}
+
+/// The grant that admits `store_id`, matched on the whole derived topic
+/// ([`crate::kv::encrypted::group_store_identity`]).
+pub(super) fn granted_store<'a>(
+    store_id: &str,
+    stores: &'a [RiderStoreGrant],
+    write: bool,
+) -> Option<&'a RiderStoreGrant> {
+    let wanted = if write {
+        DataAccess::Rw
+    } else {
+        DataAccess::Ro
     };
-    is_granted_scratch_topic(&store_id, groups)
+    stores.iter().find(|grant| {
+        grant.access.covers(wanted)
+            && grant.store != SCRATCH_STORE_NAME
+            && crate::kv::encrypted::group_store_identity(&grant.group, &grant.store).1 == store_id
+    })
+}
+
+/// Issue #2878: the key routes of an owner-granted store. A grant covers
+/// keys only: opening, creating, joining and listing stores stay denied,
+/// with write access too.
+///
+/// The middleware also requires the open store to be group-bound, and the
+/// handlers check the live group
+/// ([`super::group_access::admit_rider_store_key`]).
+pub(super) fn rider_store_route_allowed(
+    method: &axum::http::Method,
+    path: &str,
+    stores: &[RiderStoreGrant],
+) -> bool {
+    !stores.is_empty()
+        && store_key_route(method, path)
+            .is_some_and(|(store_id, write)| granted_store(&store_id, stores, write).is_some())
+}
+
+/// `grants` with the derived store id that the `/stores/:id` routes take. A
+/// rider cannot list or open the store, so this is where it learns the id.
+pub(super) fn store_grants_json(grants: &[RiderStoreGrant]) -> Vec<serde_json::Value> {
+    grants
+        .iter()
+        .map(|grant| {
+            serde_json::json!({
+                "group": grant.group,
+                "store": grant.store,
+                "access": grant.access,
+                "id": crate::kv::encrypted::group_store_identity(&grant.group, &grant.store).1,
+            })
+        })
+        .collect()
 }
 
 /// Closed enum for self-reported adapter runtime state (`POST /rider/status`).
@@ -540,6 +596,15 @@ pub(super) struct RiderTokenRecord {
     /// Immutable scope ceiling set at initial issue (`empty` on legacy -> `scopes`).
     #[serde(default)]
     pub ceiling_scopes: Vec<String>,
+    /// Granted stores besides scratch. Read [`Self::effective_stores`] to
+    /// authorize a request.
+    #[serde(default)]
+    pub stores: Vec<RiderStoreGrant>,
+    /// Immutable store ceiling set at initial issue. Unlike the group and
+    /// scope ceilings, empty always means no store: it never falls back to
+    /// `stores`.
+    #[serde(default)]
+    pub ceiling_stores: Vec<RiderStoreGrant>,
     /// Unix seconds when this token was cleanly rotated out (distinct from `revoked_at`).
     #[serde(default)]
     pub rotated_at: Option<u64>,
@@ -583,6 +648,24 @@ impl RiderTokenRecord {
             &self.ceiling_scopes
         }
     }
+
+    /// Store grants inside both the ceiling and the token's current groups.
+    pub(super) fn effective_stores(&self) -> Vec<RiderStoreGrant> {
+        self.stores
+            .iter()
+            .filter(|grant| {
+                self.groups.contains(&grant.group)
+                    && self.ceiling_stores.iter().any(|cap| cap.covers(grant))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Whether a refresh must carry a v3 store proof. A v2 signature does not
+    /// cover stores.
+    pub(super) fn needs_store_proof(&self) -> bool {
+        !self.stores.is_empty() || !self.ceiling_stores.is_empty()
+    }
 }
 
 /// Outcome of validating a bearer token on a normal (non-refresh) route.
@@ -615,7 +698,9 @@ pub(super) enum RotateRiderError {
     EnvelopeExhausted,
     ScopeWidening(String),
     GroupWidening(String),
+    StoreWidening(String),
     UnknownScope(String),
+    InvalidStores(String),
     RateLimited,
     Persist(std::io::Error),
 }
@@ -629,14 +714,16 @@ pub(super) struct ValidatedRider {
     pub token_hash: String,
     pub groups: Vec<String>,
     pub scopes: Vec<String>,
+    pub stores: Vec<RiderStoreGrant>,
 }
 
-/// `POST /owner/riders` maps [`IssueRiderError::UnknownScope`] to HTTP 400
-/// and [`IssueRiderError::Persist`] to HTTP 500.
+/// `POST /owner/riders` maps [`IssueRiderError::UnknownScope`] and
+/// [`IssueRiderError::InvalidStores`] to HTTP 400 and [`IssueRiderError::Persist`] to HTTP 500.
 #[derive(Debug)]
 pub(super) enum IssueRiderError {
     Persist(std::io::Error),
     UnknownScope(String),
+    InvalidStores(String),
 }
 
 impl std::fmt::Display for IssueRiderError {
@@ -644,6 +731,7 @@ impl std::fmt::Display for IssueRiderError {
         match self {
             Self::Persist(error) => write!(f, "{error}"),
             Self::UnknownScope(scope) => write!(f, "unknown rider scope: {scope}"),
+            Self::InvalidStores(reason) => write!(f, "{reason}"),
         }
     }
 }
@@ -652,7 +740,7 @@ impl std::error::Error for IssueRiderError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Persist(error) => Some(error),
-            Self::UnknownScope(_) => None,
+            Self::UnknownScope(_) | Self::InvalidStores(_) => None,
         }
     }
 }
@@ -796,8 +884,8 @@ impl RiderTokenStore {
         crate::secret_file::write_secret_file(&self.path, &bytes).await
     }
 
-    /// Issue a new rider token. Returns the one-time secret (shown to
-    /// the caller exactly once) alongside its record.
+    /// [`Self::issue_with_stores`] with no store grant.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn issue(
         &mut self,
@@ -810,6 +898,37 @@ impl RiderTokenStore {
         delegation: Option<crate::groups::RiderDelegation>,
         now_unix: u64,
         scopes: Vec<String>,
+    ) -> Result<(String, RiderTokenRecord), IssueRiderError> {
+        self.issue_with_stores(
+            sub_agent_id,
+            groups,
+            label,
+            ttl_secs,
+            cert_digest,
+            cert_not_after,
+            delegation,
+            now_unix,
+            scopes,
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// Issue a new rider token. Returns the one-time secret (shown to
+    /// the caller exactly once) alongside its record.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn issue_with_stores(
+        &mut self,
+        sub_agent_id: String,
+        groups: Vec<String>,
+        label: Option<String>,
+        ttl_secs: u64,
+        cert_digest: String,
+        cert_not_after: Option<u64>,
+        delegation: Option<crate::groups::RiderDelegation>,
+        now_unix: u64,
+        scopes: Vec<String>,
+        stores: Vec<RiderStoreGrant>,
     ) -> Result<(String, RiderTokenRecord), IssueRiderError> {
         let default_envelope = now_unix.saturating_add(RIDER_DEFAULT_REFRESH_ENVELOPE_SECS);
         let max_refresh_until = Some(
@@ -825,6 +944,7 @@ impl RiderTokenStore {
             delegation,
             now_unix,
             scopes,
+            stores,
             max_refresh_until,
         )
         .await
@@ -842,12 +962,15 @@ impl RiderTokenStore {
         delegation: Option<crate::groups::RiderDelegation>,
         now_unix: u64,
         scopes: Vec<String>,
+        stores: Vec<RiderStoreGrant>,
         max_refresh_until: Option<u64>,
     ) -> Result<(String, RiderTokenRecord), IssueRiderError> {
         let scopes = match parse_rider_scopes(&scopes) {
             Ok(scopes) => scopes,
             Err(scope) => return Err(IssueRiderError::UnknownScope(scope)),
         };
+        let stores =
+            parse_rider_stores(&stores, &groups).map_err(IssueRiderError::InvalidStores)?;
         use rand::RngCore;
         let mut secret = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut secret);
@@ -864,6 +987,8 @@ impl RiderTokenStore {
             groups,
             ceiling_scopes: scopes.clone(),
             scopes,
+            ceiling_stores: stores.clone(),
+            stores,
             label,
             issued_at: now_unix,
             expires_at: now_unix.saturating_add(ttl_secs.max(1)),
@@ -960,6 +1085,7 @@ impl RiderTokenStore {
             token_hash: record.token_hash.clone(),
             groups: record.groups.clone(),
             scopes: record.scopes.clone(),
+            stores: record.effective_stores(),
         })
     }
 
@@ -1028,6 +1154,7 @@ impl RiderTokenStore {
         expected_head_seq: u64,
         requested_groups: Vec<String>,
         requested_scopes: Vec<String>,
+        requested_stores: Vec<RiderStoreGrant>,
         ttl_secs: u64,
         delegation_not_after: u64,
         delegation: crate::groups::RiderDelegation,
@@ -1035,6 +1162,11 @@ impl RiderTokenStore {
     ) -> Result<(String, RiderTokenRecord, u64), RotateRiderError> {
         let parsed_scopes =
             parse_rider_scopes(&requested_scopes).map_err(RotateRiderError::UnknownScope)?;
+        // A store grant ends with the grant of its group.
+        let mut kept_stores = requested_stores;
+        kept_stores.retain(|grant| requested_groups.contains(&grant.group));
+        let parsed_stores = parse_rider_stores(&kept_stores, &requested_groups)
+            .map_err(RotateRiderError::InvalidStores)?;
 
         if self
             .records
@@ -1082,6 +1214,12 @@ impl RiderTokenStore {
                 return Err(RotateRiderError::ScopeWidening(s.clone()));
             }
         }
+        if let Some(wider) = parsed_stores
+            .iter()
+            .find(|grant| !head.ceiling_stores.iter().any(|cap| cap.covers(grant)))
+        {
+            return Err(RotateRiderError::StoreWidening(wider.store.clone()));
+        }
 
         let cutoff = now_unix.saturating_sub(3_600);
         let hist = self.refresh_history.entry(family_id).or_default();
@@ -1110,6 +1248,7 @@ impl RiderTokenStore {
             sub_agent_id: head.sub_agent_id.clone(),
             groups: requested_groups,
             scopes: parsed_scopes,
+            stores: parsed_stores,
             label: head.label.clone(),
             issued_at: now_unix,
             expires_at: new_expires,
@@ -1122,6 +1261,7 @@ impl RiderTokenStore {
             max_refresh_until: head.max_refresh_until,
             ceiling_groups: head.effective_ceiling_groups().to_vec(),
             ceiling_scopes: head.effective_ceiling_scopes().to_vec(),
+            ceiling_stores: head.ceiling_stores.clone(),
             rotated_at: None,
             superseded_by: None,
             granted_at: head.effective_granted_at(),
@@ -1618,6 +1758,258 @@ mod tests {
         assert!(!is_granted_scratch_topic("x0x/group/g1/kv/", &groups));
     }
 
+    // ── Store grants (#2878) ────────────────────────────────────────────
+
+    fn store_grant(group: &str, store: &str, access: DataAccess) -> RiderStoreGrant {
+        RiderStoreGrant {
+            group: group.to_string(),
+            store: store.to_string(),
+            access,
+        }
+    }
+
+    fn store_path(gid: &str, name: &str) -> String {
+        let (_, topic) = crate::kv::encrypted::group_store_identity(gid, name);
+        format!("/stores/{}", topic.replace('/', "%2F"))
+    }
+
+    fn test_delegation() -> crate::groups::RiderDelegation {
+        crate::groups::RiderDelegation {
+            cert_b64: String::new(),
+            payload_b64: String::new(),
+            signature: String::new(),
+        }
+    }
+
+    async fn issue_for_stores(
+        store: &mut RiderTokenStore,
+        stores: Vec<RiderStoreGrant>,
+    ) -> Result<(String, RiderTokenRecord), IssueRiderError> {
+        store
+            .issue_with_stores(
+                "aa".repeat(32),
+                vec!["g1".to_string(), "g2".to_string()],
+                None,
+                3_600,
+                "digest".to_string(),
+                None,
+                None,
+                1_000,
+                vec![INBOX_READ_SCOPE.to_string()],
+                stores,
+            )
+            .await
+    }
+
+    async fn rotate_stores(
+        store: &mut RiderTokenStore,
+        head: &RiderTokenRecord,
+        groups: &[&str],
+        stores: Vec<RiderStoreGrant>,
+    ) -> Result<RiderTokenRecord, RotateRiderError> {
+        store
+            .rotate_family(
+                head.effective_family_id(),
+                head.token_id,
+                head.refresh_seq,
+                groups.iter().map(|g| (*g).to_string()).collect(),
+                vec![INBOX_READ_SCOPE.to_string()],
+                stores,
+                3_600,
+                1_000 + 3_600,
+                test_delegation(),
+                1_001,
+            )
+            .await
+            .map(|(_, record, _)| record)
+    }
+
+    #[test]
+    fn default_token_reaches_no_custom_store() {
+        let groups = vec!["g1".to_string()];
+        let all: Vec<String> = RIDER_SCOPES.iter().map(|s| (*s).to_string()).collect();
+        let key = format!("{}/k", store_path("g1", "canvas"));
+        for method in [Method::GET, Method::PUT, Method::DELETE] {
+            assert!(!rider_store_route_allowed(&method, &key, &[]));
+            assert!(!rider_scratch_route_allowed(&method, &key, &all, &groups));
+            assert!(!rider_route_allowed(&method, &key, &all));
+        }
+    }
+
+    #[test]
+    fn store_grant_admits_only_the_keys_of_its_own_store() {
+        let ro = [store_grant("g1", "canvas", DataAccess::Ro)];
+        let rw = [store_grant("g1", "canvas", DataAccess::Rw)];
+        let base = store_path("g1", "canvas");
+        let key = format!("{base}/k");
+        for path in [&key, &format!("{base}/keys")] {
+            assert!(rider_store_route_allowed(&Method::GET, path, &ro));
+            assert!(rider_store_route_allowed(&Method::GET, path, &rw));
+        }
+        for method in [Method::PUT, Method::DELETE] {
+            assert!(!rider_store_route_allowed(&method, &key, &ro));
+            assert!(rider_store_route_allowed(&method, &key, &rw));
+        }
+
+        let sibling = format!("{}/k", store_path("g1", "notes"));
+        let other_group = format!("{}/k", store_path("g2", "canvas"));
+        let scratch = format!("{}/k", store_path("g1", SCRATCH_STORE_NAME));
+        for path in [
+            sibling.as_str(),
+            &other_group,
+            &scratch,
+            "/stores/canvas/k",
+            "/stores/x0x%2Fgroup%2Fg1%2Fkv%2Fcanvas/k",
+            &format!("{base}/a/b"),
+        ] {
+            for method in [Method::GET, Method::PUT, Method::DELETE] {
+                assert!(
+                    !rider_store_route_allowed(&method, path, &rw),
+                    "{method} {path}"
+                );
+            }
+        }
+        // A scratch entry that did not come through validation grants nothing.
+        assert!(!rider_store_route_allowed(
+            &Method::GET,
+            &scratch,
+            &[store_grant("g1", SCRATCH_STORE_NAME, DataAccess::Rw)]
+        ));
+    }
+
+    #[test]
+    fn write_grant_does_not_manage_list_or_watch_stores() {
+        let rw = [store_grant("g1", "canvas", DataAccess::Rw)];
+        let base = store_path("g1", "canvas");
+        for (method, path) in [
+            (Method::POST, "/groups/g1/stores".to_string()),
+            (Method::POST, "/stores".to_string()),
+            (Method::GET, "/stores".to_string()),
+            (Method::POST, format!("{base}/join")),
+            (Method::POST, format!("{base}/seal")),
+            (Method::DELETE, base.clone()),
+            (Method::PATCH, base.clone()),
+            (Method::PATCH, format!("{base}/k")),
+            (
+                Method::GET,
+                "/groups/g1/stores/wiki/legacy-imports".to_string(),
+            ),
+            (Method::GET, "/events".to_string()),
+            (Method::GET, "/direct/events".to_string()),
+            (Method::GET, "/ws".to_string()),
+            (Method::GET, "/ws/direct".to_string()),
+            (Method::POST, "/subscribe".to_string()),
+        ] {
+            let all: Vec<String> = RIDER_SCOPES
+                .iter()
+                .filter(|s| !s.starts_with("scratch:"))
+                .map(|s| (*s).to_string())
+                .collect();
+            assert!(
+                !rider_store_route_allowed(&method, &path, &rw)
+                    && !rider_route_allowed(&method, &path, &all),
+                "{method} {path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_keeps_stores_inside_the_immutable_ceiling() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(RIDER_TOKENS_FILE);
+        let mut store = RiderTokenStore::load(path.clone()).await;
+        let canvas_ro = store_grant("g1", "canvas", DataAccess::Ro);
+        let board_rw = store_grant("g2", "board", DataAccess::Rw);
+        let ceiling = vec![canvas_ro.clone(), board_rw.clone()];
+        let (_, head) = issue_for_stores(&mut store, ceiling.clone())
+            .await
+            .expect("issue");
+        assert!(head.needs_store_proof());
+
+        for wider in [
+            store_grant("g1", "canvas", DataAccess::Rw),
+            store_grant("g1", "board", DataAccess::Ro),
+            store_grant("g1", "notes", DataAccess::Ro),
+        ] {
+            assert!(matches!(
+                rotate_stores(&mut store, &head, &["g1", "g2"], vec![wider]).await,
+                Err(RotateRiderError::StoreWidening(_))
+            ));
+        }
+
+        let head = rotate_stores(&mut store, &head, &["g1"], ceiling.clone())
+            .await
+            .expect("drop g2");
+        assert_eq!(head.stores, vec![canvas_ro], "the stores of g2 go with it");
+        assert_eq!(head.ceiling_stores, ceiling);
+
+        let head = rotate_stores(&mut store, &head, &["g1", "g2"], Vec::new())
+            .await
+            .expect("narrow to none");
+        assert!(head.effective_stores().is_empty());
+        assert!(head.needs_store_proof(), "the ceiling still needs a proof");
+
+        let reloaded = RiderTokenStore::load(path).await;
+        assert_eq!(reloaded.record_by_id(head.token_id), Some(head));
+    }
+
+    #[tokio::test]
+    async fn empty_store_ceiling_never_widens_or_falls_back() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut store = RiderTokenStore::load(dir.path().join(RIDER_TOKENS_FILE)).await;
+        let (_, head) = issue_for_stores(&mut store, Vec::new())
+            .await
+            .expect("issue");
+        assert!(!head.needs_store_proof());
+        let canvas = store_grant("g1", "canvas", DataAccess::Ro);
+        assert!(matches!(
+            rotate_stores(&mut store, &head, &["g1", "g2"], vec![canvas.clone()]).await,
+            Err(RotateRiderError::StoreWidening(_))
+        ));
+
+        // Entries without a ceiling, as a damaged file could hold.
+        store.mutate_record_for_test(head.token_id, |rec| rec.stores = vec![canvas.clone()]);
+        let head = store.record_by_id(head.token_id).expect("record");
+        assert!(head.effective_stores().is_empty());
+        assert!(matches!(
+            rotate_stores(&mut store, &head, &["g1", "g2"], vec![canvas]).await,
+            Err(RotateRiderError::StoreWidening(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn v068_record_loads_with_scratch_and_without_store_grants() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut store = RiderTokenStore::load(dir.path().join(RIDER_TOKENS_FILE)).await;
+        let (_, record) = store
+            .issue(
+                "aa".repeat(32),
+                vec!["g1".to_string()],
+                None,
+                3_600,
+                "digest".to_string(),
+                None,
+                None,
+                1_000,
+                vec![SCRATCH_READ_WRITE_SCOPE.to_string()],
+            )
+            .await
+            .expect("issue");
+        let mut json = serde_json::to_value(&record).expect("serialize");
+        let fields = json.as_object_mut().expect("object");
+        assert!(fields.remove("stores").is_some());
+        assert!(fields.remove("ceiling_stores").is_some());
+        let old: RiderTokenRecord = serde_json::from_value(json).expect("v0.68 record");
+        assert_eq!(old, record);
+        assert!(!old.needs_store_proof());
+        assert!(rider_scratch_route_allowed(
+            &Method::PUT,
+            &format!("{}/k", scratch_store_path("g1")),
+            &old.scopes,
+            &old.groups
+        ));
+    }
+
     #[test]
     // #1166 S5: unit test of the grant predicate itself — the ceiling
     // governs call sites, not the definition it polices.
@@ -1634,6 +2026,7 @@ mod tests {
             token_hash: "deadbeef".to_string(),
             groups: vec!["group-b".to_string()],
             scopes: Vec::new(),
+            stores: Vec::new(),
         };
         assert!(owner.rider_allows_group("anything"));
         assert!(rider.rider_allows_group("group-b"), "granted group");
@@ -1873,6 +2266,7 @@ mod tests {
                 Some(del.clone()),
                 1_000,
                 scopes.clone(),
+                Vec::new(),
                 Some(10_000),
             )
             .await
@@ -1884,6 +2278,7 @@ mod tests {
                 first.refresh_seq,
                 Vec::new(),
                 scopes,
+                Vec::new(),
                 3_600,
                 9_000,
                 del,
@@ -2075,6 +2470,7 @@ mod tests {
                 Some(del.clone()),
                 1_000,
                 vec![INBOX_READ_SCOPE.to_string(), SCRATCH_READ_SCOPE.to_string()],
+                Vec::new(),
                 Some(10_000),
             )
             .await
@@ -2090,6 +2486,7 @@ mod tests {
                     rec1.refresh_seq,
                     vec!["g1".to_string(), "g3".to_string()],
                     vec![INBOX_READ_SCOPE.to_string()],
+                    Vec::new(),
                     3_600,
                     9_000,
                     del.clone(),
@@ -2106,6 +2503,7 @@ mod tests {
                     rec1.refresh_seq,
                     vec!["g1".to_string()],
                     vec![INBOX_READ_SCOPE.to_string(), DM_SEND_SCOPE.to_string()],
+                    Vec::new(),
                     3_600,
                     9_000,
                     del.clone(),
@@ -2123,6 +2521,7 @@ mod tests {
                 rec1.refresh_seq,
                 vec!["g1".to_string()],
                 vec![INBOX_READ_SCOPE.to_string()],
+                Vec::new(),
                 3_600,
                 9_000,
                 del.clone(),
@@ -2138,6 +2537,7 @@ mod tests {
                     rec1.refresh_seq,
                     vec!["g1".to_string()],
                     vec![INBOX_READ_SCOPE.to_string()],
+                    Vec::new(),
                     3_600,
                     9_000,
                     del.clone(),
