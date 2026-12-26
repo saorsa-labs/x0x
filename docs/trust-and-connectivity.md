@@ -89,7 +89,8 @@ Owner sync now rests on the owner-signed enrollment alone:
   the enrollment. It also re-checks, under the discovery-cache lock and
   atomically with the handoff, that the machine STILL has no known agent. An
   agent that became known during the prefix read sends the stream through the
-  normal agent-level gate, including trust, revocation and the connect ACL. A
+  normal agent-level gate, including trust, revocation and the connect ACL
+  (for `SyncV1`, see the exception below). A
   `SyncV1` stream is otherwise handed to the registered owner-sync acceptor,
   and never to the default channel. A `ForwardV2` stream is handed to the
   forward acceptor, whose gate requires a signed header and a usable evidence
@@ -98,8 +99,9 @@ Owner sync now rests on the owner-signed enrollment alone:
   before. The owner-sync session then
   still requires the owner-key possession proof. For `SyncV1` only, an
   enrolled machine whose every known agent fails the shared gate solely for
-  lack of trust is also admitted on its enrollment (A03 amendment of 12 Nov
-  2026, #1107); every explicit denial still refuses. The shared gate for the
+  lack of trust or of a connect ACL entry is also admitted on its enrollment
+  (A03 amendments of 12 Nov 2026, #1107, and 26 Dec 2026); every other
+  denial still refuses. The shared gate for the
   datagram lane and forwards is unchanged. The
   enrollment is verified on every admission; there is no verification cache.
   Admitted streams log `outcome = "admit_enrolled_owner_sync"`.

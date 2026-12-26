@@ -1177,7 +1177,8 @@ pub struct Agent {
     /// Connect ACL (#131) consulted by the inbound byte-stream accept loop
     /// (#132): with an `Enabled` policy, every announced agent on the peer
     /// machine must be pair-listed or the stream is reset
-    /// ([`error::NetworkError::PeerNotInConnectAcl`]). Defaults to
+    /// ([`error::NetworkError::PeerNotInConnectAcl`]), except `SyncV1` from
+    /// an enrolled owner machine (A03). Defaults to
     /// [`connect::ConnectPolicy::default`] (Disabled ⇒ no ACL constraint);
     /// the daemon installs the loaded policy at startup via
     /// [`Agent::set_connect_policy`]. `std` RwLock: gate reads are a brief
@@ -27801,8 +27802,9 @@ impl Agent {
 
     /// Shared gate with a per-agent trust rule ([`owner_trust::InboundTrustRule`]).
     /// The narrow ADR 0089 rule admits only Unknown relationship peers for
-    /// evidence; the #1107 rule waives only missing trust for an
-    /// enrollment-only `SyncV1` handoff. Every other check is unchanged.
+    /// evidence; the #1107 rule waives only missing trust, a missing authority
+    /// confirmation and the connect ACL, for an enrollment-only `SyncV1`
+    /// handoff. Every other check is unchanged.
     ///
     /// With `local_authority_only`, confirmation and grant evaluation use
     /// non-blocking local evidence only (ADR-0074 §4 reauth); contended
@@ -28036,6 +28038,13 @@ impl Agent {
             .into());
         }
 
+        // #1107, A03: the enrollment decides `SyncV1` and attributes no agent,
+        // so neither an authority confirmation nor the connect ACL applies.
+        // The caller compares every judged agent with the known ones.
+        if rule == InboundTrustRule::EnrolledOwnerSync {
+            return Ok(agents.into_iter().map(|(agent, _)| agent).collect());
+        }
+
         // ADR 0115 §2: a routing entry alone never makes an
         // agent occupy this machine. Every routed agent above can still
         // deny (fail-closed, #192); only an agent that an authority store
@@ -28059,9 +28068,7 @@ impl Agent {
                 confirmed.push(*agent_id);
             }
         }
-        // #1107: the enrollment-only path attributes no agent, so a missing
-        // confirmation is not a deny there.
-        if confirmed.is_empty() && rule != InboundTrustRule::EnrolledOwnerSync {
+        if confirmed.is_empty() {
             tracing::info!(
                 target: "x0x::streams",
                 machine = %hex::encode(machine_id.as_bytes()),
@@ -28074,9 +28081,6 @@ impl Agent {
             .into());
         }
 
-        // #1107: the EnrolledOwnerSync rule returns every agent it judged.
-        let judged = (rule == InboundTrustRule::EnrolledOwnerSync)
-            .then(|| agents.iter().map(|(agent, _)| *agent).collect::<Vec<_>>());
         // Connect-ACL gate input: every surviving routed agent stays listed
         // (fail-closed second layer below).
         let agents: Vec<identity::AgentId> = surviving;
@@ -28113,7 +28117,7 @@ impl Agent {
         }
         // Gate cleared — the ordered, authority-confirmed agent list for
         // the stream/lane handle.
-        Ok(judged.unwrap_or(confirmed))
+        Ok(confirmed)
     }
 
     /// Open the unreliable datagram lane to a verified, trusted peer
@@ -28217,7 +28221,8 @@ impl Agent {
     /// surfaced when **every** announced agent on the peer machine is
     /// `(AgentId, MachineId)`-listed in the ACL (fail-closed, mirroring the
     /// forwarder's every-agent rule, #192); an unlisted peer's stream is
-    /// reset with zero application bytes exchanged. With
+    /// reset with zero application bytes exchanged. The ACL does not decide
+    /// `SyncV1` from an enrolled owner machine (A03). With
     /// [`connect::ConnectPolicy::Disabled`] (the default) no ACL constraint
     /// applies and the identity gate remains the sole stream boundary —
     /// connect-forwarding itself stays default-deny at the T4 forwarder.
@@ -28290,9 +28295,9 @@ impl Agent {
     ///    ([`EnrolledOwnerSyncRoute::SharedGate`]), exactly like a stream
     ///    from a known machine. This matters because an agent can become
     ///    known during the prefix read, and it may be revoked, blocked, or
-    ///    not on the connect ACL (#1044 review round 1). If agents that
-    ///    lack only trust are the reason the shared gate refuses, the
-    ///    caller then applies [`Self::admit_enrolled_owner_sync_over_untrusted`]
+    ///    not on the connect ACL (#1044 review round 1). If the shared gate
+    ///    refuses only for missing trust or the connect ACL, the caller then
+    ///    applies [`Self::admit_enrolled_owner_sync_over_untrusted`]
     ///    (#1107, `SyncV1` only).
     /// 2. Otherwise only `SyncV1` or `ForwardV2` from a machine that is
     ///    STILL in the verified owner enrollment set is admitted: `admit`
@@ -28340,22 +28345,24 @@ impl Agent {
     /// #1107: enrollment-only `SyncV1` handoff for an enrolled owner machine
     /// whose KNOWN agents fail the shared gate only for missing trust (for
     /// example a device that restarted and announced anonymously, with no
-    /// certificate). Without this, such a machine would get less than one
-    /// that had not announced at all.
+    /// certificate) or for a missing connect ACL entry. Without this, such a
+    /// machine would get less than one that had not announced at all.
     ///
     /// Call it only after the shared gate refused the stream with
-    /// [`error::NetworkError::PeerTrustRejected`]. A machine that the shared
-    /// gate accepts keeps the shared path and its agent list.
+    /// [`error::NetworkError::PeerTrustRejected`] or
+    /// [`error::NetworkError::PeerNotInConnectAcl`] (which a disabled policy
+    /// also returns for an agent known only through a Connect grant). A
+    /// machine that the shared gate accepts keeps the shared path and its agent list.
     ///
     /// Admits (runs `admit`, returns `Some`) only when all of these are true:
     /// - `protocol` is `SyncV1`;
     /// - the machine is in the verified owner enrollment set, checked now;
     /// - the shared gate passes with the
     ///   [`owner_trust::InboundTrustRule::EnrolledOwnerSync`] rule. Only
-    ///   Unknown / AcceptWithFlag trust and a missing authority confirmation
-    ///   are waived. Blocked, machine-pin mismatch, revocation, the resync
-    ///   hold, an expired certificate, dead pairings and an Enabled connect
-    ///   ACL still refuse;
+    ///   Unknown / AcceptWithFlag trust, a missing authority confirmation and
+    ///   the connect ACL are waived. Blocked, machine-pin mismatch,
+    ///   revocation, the resync hold, an expired certificate and dead pairings
+    ///   still refuse;
     /// - under the discovery-cache read guard, the machine's known agents are
     ///   exactly the agents the gate judged. An agent learned meanwhile
     ///   refuses (fail closed), so no unjudged agent rides the enrollment.
@@ -28437,8 +28444,9 @@ impl Agent {
 
     /// Keep the main gate-first path independent of strangers' prefix reads.
     /// Unknown relationship peers get only a bounded EvidenceV1 prefix probe.
-    /// An enrolled owner machine whose known agents lack only trust gets the
-    /// enrolled slot instead ([`Self::admit_enrolled_owner_sync_over_untrusted`],
+    /// An enrolled owner machine whose known agents lack only trust or a
+    /// connect ACL entry gets the enrolled slot instead
+    /// ([`Self::admit_enrolled_owner_sync_over_untrusted`],
     /// #1107). All other denials remain on the shared gate. Every admission
     /// for a machine with a known agent sets `known_machine`, so an
     /// EvidenceV1 prefix on it is rechecked after the prefix read.
@@ -28473,10 +28481,13 @@ impl Agent {
             .await;
             let agents = match agents {
                 Ok(agents) => agents,
-                Err(error::NetworkError::PeerTrustRejected { .. }) => {
-                    // #1107: lacking only trust, an enrolled owner machine
-                    // gets the enrolled slot; after the prefix only SyncV1
-                    // can use it (dispatch re-judges the machine then). The
+                Err(
+                    error::NetworkError::PeerTrustRejected { .. }
+                    | error::NetworkError::PeerNotInConnectAcl { .. },
+                ) => {
+                    // #1107: lacking only trust or an ACL entry, an enrolled
+                    // owner machine gets the enrolled slot; after the prefix
+                    // only SyncV1 can use it (dispatch re-judges the machine then). The
                     // slot keeps `known_machine`, so an EvidenceV1 prefix on
                     // it still meets the evidence gate after the prefix read,
                     // even if the agents' discovery entries vanish meanwhile.
@@ -28604,10 +28615,10 @@ impl Agent {
     /// - An admitted `SyncV1` stream goes to the REGISTERED `SyncV1`
     ///   acceptor only, never the default channel.
     /// - A machine with a known agent (learned meanwhile, or #1107: admitted
-    ///   pre-prefix because its agents lack only trust) goes through the
-    ///   shared gate ([`Self::gate_peer_machine_inbound`]: identity, trust,
-    ///   pairing and connect ACL) and is routed exactly as the normal
-    ///   accept path routes it. If that gate refuses for trust only, a
+    ///   pre-prefix because its agents lack only trust or an ACL entry) goes
+    ///   through the shared gate ([`Self::gate_peer_machine_inbound`]:
+    ///   identity, trust, pairing and connect ACL) and is routed exactly as
+    ///   the normal accept path routes it. If that gate refuses for trust or the ACL, a
     ///   `SyncV1` stream gets [`Self::admit_enrolled_owner_sync_over_untrusted`],
     ///   judged now, after the prefix read.
     /// - Anything else drops the halves (→ QUIC reset) with zero
@@ -28769,8 +28780,12 @@ impl Agent {
                 .await
                 {
                     Ok(agents) => agents,
-                    // #1107: an enrolled machine whose agents lack only trust.
-                    Err(error::NetworkError::PeerTrustRejected { .. }) => {
+                    // #1107: an enrolled machine whose agents lack only trust
+                    // or a connect ACL entry.
+                    Err(
+                        error::NetworkError::PeerTrustRejected { .. }
+                        | error::NetworkError::PeerNotInConnectAcl { .. },
+                    ) => {
                         let delivered = Self::admit_enrolled_owner_sync_over_untrusted(
                             &discovery_cache,
                             &contact_store,
@@ -28800,7 +28815,7 @@ impl Agent {
                                 outcome = "admit_enrolled_owner_sync_untrusted_agent",
                                 protocol = ?protocol,
                                 delivered,
-                                "stream admitted on verified owner enrollment (known agents lack only trust, #1107)"
+                                "stream admitted on verified owner enrollment (known agents lack only trust or a connect ACL entry, #1107)"
                             );
                         }
                         return;
