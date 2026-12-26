@@ -26548,13 +26548,14 @@ impl Agent {
                         //
                         // #2892: a seed must not redial a client that closed
                         // on purpose, or the client can never shed its link.
-                        if !skip_lifecycle_closed_reconnect_for_test(peer_id.0)
-                            && !lifecycle_network.is_reconnect_suppressed(peer_id.0)
-                            && !lifecycle_network.is_feeler_probe_close(peer_id.0)
-                            && !lifecycle_network.is_seed_link_shed(peer_id.0)
-                            && !(reason == ant_quic::ConnectionCloseReason::LifecycleCleanup
-                                && lifecycle_network.is_pinned_seed())
-                        {
+                        let skip_reconnect =
+                            skip_lifecycle_closed_reconnect_for_test(peer_id.0)
+                                || lifecycle_network.is_reconnect_suppressed(peer_id.0)
+                                || lifecycle_network.is_feeler_probe_close(peer_id.0)
+                                || lifecycle_network.is_seed_link_shed(peer_id.0)
+                                || (reason == ant_quic::ConnectionCloseReason::LifecycleCleanup
+                                    && lifecycle_network.is_pinned_seed());
+                        if !skip_reconnect {
                             schedule_transport_loss_reconnect(
                                 &lifecycle_network,
                                 &lifecycle_machine_cache,
