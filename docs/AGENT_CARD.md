@@ -115,7 +115,7 @@ x0x is currently daemon-first. The agent card keeps library metadata minimal and
       "language": "Rust",
       "package": "x0x",
       "registry": "github",
-      "install": "cargo add --git https://github.com/saorsa-labs/x0x --tag v0.68.0 x0x"
+      "install": "cargo add --git https://github.com/saorsa-labs/x0x --tag v0.69.0 x0x"
     }
   ]
 }
