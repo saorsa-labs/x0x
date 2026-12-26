@@ -1381,6 +1381,7 @@ async fn issue_test_rider(
         token_hash: record.token_hash,
         groups,
         scopes: scopes_vec,
+        stores: Vec::new(),
     }
 }
 

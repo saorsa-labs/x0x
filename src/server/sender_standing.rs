@@ -1295,6 +1295,7 @@ mod issue2475_tests {
             token_hash: "00".repeat(32),
             groups: Vec::new(),
             scopes: Vec::new(),
+            stores: Vec::new(),
         };
         assert_eq!(target_for_actor(&rig.state, &rider), None);
         let owner = crate::server::rider_auth::ActorContext::Owner { durable: true };

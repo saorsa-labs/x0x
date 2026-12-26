@@ -179,15 +179,7 @@ pub enum ShareCap {
     },
 }
 
-/// Access level a [`ShareCap::Data`] capability confers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DataAccess {
-    /// Read-only.
-    Ro,
-    /// Read and write.
-    Rw,
-}
+pub use x0x_api::harness::DataAccess;
 
 impl ShareCap {
     fn tag(&self) -> u8 {

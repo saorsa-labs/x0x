@@ -198,7 +198,10 @@ pub struct RiderDelegation {
 /// Domain-separation tag for v1 delegation capabilities.
 pub const RIDER_DELEGATION_DOMAIN: &[u8] = b"x0x.rider-delegation.v1";
 
-pub use x0x_identity::rider::{rider_delegation_v2_bytes, RIDER_DELEGATION_V2_DOMAIN};
+pub use x0x_identity::rider::{
+    rider_delegation_v2_bytes, RiderStoreClaim, RIDER_DELEGATION_V2_DOMAIN,
+    RIDER_DELEGATION_V3_DOMAIN,
+};
 
 use x0x_identity::rider::push_len_prefixed_str;
 
@@ -293,31 +296,71 @@ pub fn parse_rider_delegation_v2(payload: &[u8]) -> Option<RiderDelegationV2Clai
         return None;
     }
     rest = &rest[RIDER_DELEGATION_V2_DOMAIN.len()..];
-    let sub_agent_id = take_len_prefixed_str(&mut rest)?;
-    let daemon_agent_id = take_len_prefixed_str(&mut rest)?;
-    let group_count = u32::from_le_bytes(take_fixed(&mut rest, 4)?.try_into().ok()?) as usize;
+    let claim = take_v2_claim(&mut rest)?;
+    rest.is_empty().then_some(claim)
+}
+
+/// The parsed v3 refresh proof: a v2 claim plus the store grants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RiderDelegationV3Claim {
+    pub base: RiderDelegationV2Claim,
+    pub stores: Vec<RiderStoreClaim>,
+}
+
+/// Parse canonical v3 refresh-proof bytes (rejects trailing bytes).
+///
+/// [`parse_rider_delegation_any`] does not accept v3: the proof is for the
+/// issuing daemon only and is not rider provenance.
+#[must_use]
+pub fn parse_rider_delegation_v3(payload: &[u8]) -> Option<RiderDelegationV3Claim> {
+    let mut rest = payload.strip_prefix(RIDER_DELEGATION_V3_DOMAIN)?;
+    let base = take_v2_claim(&mut rest)?;
+    let store_count = u32::from_le_bytes(take_fixed(&mut rest, 4)?.try_into().ok()?) as usize;
+    if store_count > 64 {
+        return None;
+    }
+    let mut stores = Vec::with_capacity(store_count);
+    for _ in 0..store_count {
+        let group = take_len_prefixed_str(&mut rest)?;
+        let store = take_len_prefixed_str(&mut rest)?;
+        let write = match take_fixed(&mut rest, 1)? {
+            [0] => false,
+            [1] => true,
+            _ => return None,
+        };
+        stores.push(RiderStoreClaim {
+            group,
+            store,
+            write,
+        });
+    }
+    rest.is_empty()
+        .then_some(RiderDelegationV3Claim { base, stores })
+}
+
+fn take_v2_claim(rest: &mut &[u8]) -> Option<RiderDelegationV2Claim> {
+    let sub_agent_id = take_len_prefixed_str(rest)?;
+    let daemon_agent_id = take_len_prefixed_str(rest)?;
+    let group_count = u32::from_le_bytes(take_fixed(rest, 4)?.try_into().ok()?) as usize;
     if group_count > 64 {
         return None;
     }
     let mut groups = Vec::with_capacity(group_count);
     for _ in 0..group_count {
-        groups.push(take_len_prefixed_str(&mut rest)?);
+        groups.push(take_len_prefixed_str(rest)?);
     }
-    let scope_count = u32::from_le_bytes(take_fixed(&mut rest, 4)?.try_into().ok()?) as usize;
+    let scope_count = u32::from_le_bytes(take_fixed(rest, 4)?.try_into().ok()?) as usize;
     if scope_count > 64 {
         return None;
     }
     let mut token_scopes = Vec::with_capacity(scope_count);
     for _ in 0..scope_count {
-        token_scopes.push(take_len_prefixed_str(&mut rest)?);
+        token_scopes.push(take_len_prefixed_str(rest)?);
     }
-    let family_id = u64::from_le_bytes(take_fixed(&mut rest, 8)?.try_into().ok()?);
-    let prev_token_id = u64::from_le_bytes(take_fixed(&mut rest, 8)?.try_into().ok()?);
-    let refresh_seq = u64::from_le_bytes(take_fixed(&mut rest, 8)?.try_into().ok()?);
-    let not_after = u64::from_le_bytes(take_fixed(&mut rest, 8)?.try_into().ok()?);
-    if !rest.is_empty() {
-        return None;
-    }
+    let family_id = u64::from_le_bytes(take_fixed(rest, 8)?.try_into().ok()?);
+    let prev_token_id = u64::from_le_bytes(take_fixed(rest, 8)?.try_into().ok()?);
+    let refresh_seq = u64::from_le_bytes(take_fixed(rest, 8)?.try_into().ok()?);
+    let not_after = u64::from_le_bytes(take_fixed(rest, 8)?.try_into().ok()?);
     Some(RiderDelegationV2Claim {
         sub_agent_id,
         daemon_agent_id,
@@ -2352,6 +2395,35 @@ mod tests {
         let mut padded = payload.clone();
         padded.push(0);
         assert!(parse_rider_delegation_v2(&padded).is_none());
+
+        // A v3 store proof restates the v2 claim and is not provenance.
+        let stores = vec![RiderStoreClaim {
+            group: "g-harness".to_string(),
+            store: "canvas".to_string(),
+            write: true,
+        }];
+        let v3 = x0x_identity::rider::rider_delegation_v3_bytes(
+            &sub_hex,
+            &daemon_hex,
+            &groups,
+            &token_scopes,
+            &stores,
+            42,
+            7,
+            3,
+            not_after,
+        );
+        let proof = parse_rider_delegation_v3(&v3).unwrap();
+        assert_eq!(proof.base, claim);
+        assert_eq!(proof.stores, stores);
+        assert!(parse_rider_delegation_any(&v3).is_none());
+        assert!(parse_rider_delegation_v3(&payload).is_none());
+        let mut bad_access = v3.clone();
+        *bad_access.last_mut().unwrap() = 2;
+        assert!(parse_rider_delegation_v3(&bad_access).is_none());
+        let mut padded_v3 = v3;
+        padded_v3.push(0);
+        assert!(parse_rider_delegation_v3(&padded_v3).is_none());
 
         // `verify_rider_provenance` transparently accepts v2 delegations.
         let prov = RiderProvenance {

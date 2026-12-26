@@ -860,7 +860,7 @@
     {
       "category": "identity",
       "cli_name": "owner riders issue",
-      "description": "Mint a scoped rider token for a registered rider-mode sub-agent (ADR-0039; scopes is a string list, default empty; defined scopes: gui:show, scratch:read, scratch:read_write, inbox:read, dm:read, dm:send, tasks:read, tasks:write, files:read, files:write, infer:use; the required harness-signed delegation is supplied via --delegation-payload-b64/--delegation-signature)",
+      "description": "Mint a scoped rider token for a registered rider-mode sub-agent (ADR-0039; scopes is a string list, default empty; defined scopes: gui:show, scratch:read, scratch:read_write, inbox:read, dm:read, dm:send, tasks:read, tasks:write, files:read, files:write, infer:use; stores is a list of {group, store, access: ro|rw} grants on existing group stores, default empty; the required harness-signed delegation is supplied via --delegation-payload-b64/--delegation-signature)",
       "method": "POST",
       "path": "/owner/riders",
       "request": {
@@ -881,6 +881,12 @@
             "cli": "--scope",
             "in": "body",
             "name": "scopes",
+            "required": false
+          },
+          {
+            "cli": "--store",
+            "in": "body",
+            "name": "stores",
             "required": false
           },
           {
@@ -1198,6 +1204,12 @@
           {
             "cli": "derived",
             "in": "body",
+            "name": "stores",
+            "required": false
+          },
+          {
+            "cli": "derived",
+            "in": "body",
             "name": "ttl_secs",
             "required": false
           },
@@ -1206,6 +1218,12 @@
             "in": "body",
             "name": "delegation",
             "required": true
+          },
+          {
+            "cli": "derived",
+            "in": "body",
+            "name": "store_proof",
+            "required": false
           }
         ],
         "kind": "fields"

@@ -63,6 +63,130 @@ pub const RIDER_SCOPES: &[&str] = &[
     SCOPE_CONTACTS_BLOCK,
 ];
 
+/// Upper bound on store grants per rider token.
+pub const RIDER_MAX_STORES: usize = 32;
+/// Upper bound on the byte length of a granted store name.
+pub const RIDER_STORE_NAME_MAX_BYTES: usize = 128;
+/// The group store that only the `scratch:*` scopes reach.
+pub const SCRATCH_STORE_NAME: &str = "scratch";
+
+/// Access level of one named store, shared by `ShareCap::Data` and
+/// [`RiderStoreGrant`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DataAccess {
+    /// Read-only.
+    Ro,
+    /// Read and write.
+    Rw,
+}
+
+impl DataAccess {
+    /// Whether a holder of `self` may exercise `wanted`.
+    #[must_use]
+    pub fn covers(self, wanted: Self) -> bool {
+        self == Self::Rw || wanted == Self::Ro
+    }
+}
+
+/// One existing group store a rider token may use, in the shape of
+/// `ShareCap::Data`. It is local owner authority, not a signed grant.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct RiderStoreGrant {
+    /// Stable id of the group the store belongs to.
+    pub group: String,
+    /// Exact store name within the group.
+    pub store: String,
+    /// Granted access to the keys of the store.
+    pub access: DataAccess,
+}
+
+impl RiderStoreGrant {
+    /// Parse `<GROUP_ID>:<STORE>:<ro|rw>` CLI input. The store name may
+    /// contain `:`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason when a part is missing or the access is unknown.
+    pub fn parse_cli(raw: &str) -> Result<Self, String> {
+        let bad = || format!("invalid store grant {raw:?}: expected <GROUP_ID>:<STORE>:<ro|rw>");
+        let (group, rest) = raw.split_once(':').ok_or_else(bad)?;
+        let (store, access) = rest.rsplit_once(':').ok_or_else(bad)?;
+        let access = match access {
+            "ro" => DataAccess::Ro,
+            "rw" => DataAccess::Rw,
+            _ => return Err(bad()),
+        };
+        if group.is_empty() || store.is_empty() {
+            return Err(bad());
+        }
+        Ok(Self {
+            group: group.to_string(),
+            store: store.to_string(),
+            access,
+        })
+    }
+
+    /// Whether this grant includes everything `other` asks for.
+    #[must_use]
+    pub fn covers(&self, other: &Self) -> bool {
+        self.group == other.group && self.store == other.store && self.access.covers(other.access)
+    }
+}
+
+/// Validate the store grants of a rider token that is granted `groups`.
+/// An empty list is the default and grants no store. Exact repeats collapse.
+///
+/// # Errors
+///
+/// Returns the reason when a grant names an ungranted group, the scratch
+/// store or an unusable name, when one store is listed with two access
+/// levels, or when there are more than [`RIDER_MAX_STORES`].
+pub fn parse_rider_stores(
+    stores: &[RiderStoreGrant],
+    groups: &[String],
+) -> Result<Vec<RiderStoreGrant>, String> {
+    let mut parsed: Vec<RiderStoreGrant> = Vec::new();
+    for grant in stores {
+        let name = grant.store.as_str();
+        if name.is_empty()
+            || name.len() > RIDER_STORE_NAME_MAX_BYTES
+            || name.trim() != name
+            || name.chars().any(char::is_control)
+        {
+            return Err(format!("invalid store name in store grant: {name:?}"));
+        }
+        if name == SCRATCH_STORE_NAME {
+            return Err(
+                "the scratch store is granted by the scratch:read and scratch:read_write scopes"
+                    .to_string(),
+            );
+        }
+        if !groups.contains(&grant.group) {
+            return Err(format!(
+                "store grant names group {:?}, which is not in groups",
+                grant.group
+            ));
+        }
+        if parsed.contains(grant) {
+            continue;
+        }
+        if parsed
+            .iter()
+            .any(|have| have.group == grant.group && have.store == grant.store)
+        {
+            return Err(format!("store {name:?} is listed with two access levels"));
+        }
+        if parsed.len() == RIDER_MAX_STORES {
+            return Err(format!(
+                "at most {RIDER_MAX_STORES} stores may be granted per rider token"
+            ));
+        }
+        parsed.push(grant.clone());
+    }
+    Ok(parsed)
+}
+
 /// Maximum rows returned per `GET /rider/inbox` (and rider `GET /history`) request.
 pub const RIDER_INBOX_MAX_LIMIT: usize = 100;
 /// Default rows requested by CLI/MCP/SDK rider inbox reads when `--limit` is omitted.
@@ -485,6 +609,54 @@ pub fn is_auto_reply_body(body: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn grant(group: &str, store: &str, access: DataAccess) -> RiderStoreGrant {
+        RiderStoreGrant {
+            group: group.to_string(),
+            store: store.to_string(),
+            access,
+        }
+    }
+
+    #[test]
+    fn rider_store_grants_validate_group_name_access_and_count() {
+        let groups = vec!["g".to_string()];
+        let ro = grant("g", "canvas", DataAccess::Ro);
+        assert_eq!(parse_rider_stores(&[], &groups), Ok(Vec::new()));
+        assert_eq!(
+            parse_rider_stores(&[ro.clone(), ro.clone()], &groups),
+            Ok(vec![ro.clone()])
+        );
+        for bad in [
+            vec![grant("other", "canvas", DataAccess::Ro)],
+            vec![grant("g", SCRATCH_STORE_NAME, DataAccess::Ro)],
+            vec![grant("g", "", DataAccess::Ro)],
+            vec![grant("g", " canvas", DataAccess::Ro)],
+            vec![grant("g", "can\nvas", DataAccess::Ro)],
+            vec![grant("g", &"x".repeat(129), DataAccess::Ro)],
+            vec![ro, grant("g", "canvas", DataAccess::Rw)],
+            (0..=RIDER_MAX_STORES)
+                .map(|n| grant("g", &format!("s{n}"), DataAccess::Ro))
+                .collect(),
+        ] {
+            assert!(parse_rider_stores(&bad, &groups).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn rider_store_grant_cli_and_wire_shape() {
+        assert_eq!(
+            RiderStoreGrant::parse_cli("g:tight:canvas:rw"),
+            Ok(grant("g", "tight:canvas", DataAccess::Rw))
+        );
+        for bad in ["", "g", "g:s", "g:s:write", ":s:ro", "g::ro"] {
+            assert!(RiderStoreGrant::parse_cli(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            serde_json::to_value(grant("g", "canvas", DataAccess::Ro)).unwrap(),
+            serde_json::json!({ "group": "g", "store": "canvas", "access": "ro" })
+        );
+    }
 
     #[test]
     fn validate_harness_bin_matches_closed_allowlist() {

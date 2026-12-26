@@ -11256,6 +11256,7 @@ mod tests {
                     token_hash: "88".repeat(32),
                     groups: vec!["gg".repeat(32)],
                     scopes: vec!["gui:show".to_string()],
+                    stores: Vec::new(),
                 },
             ))
             .with_state(Arc::clone(&state));

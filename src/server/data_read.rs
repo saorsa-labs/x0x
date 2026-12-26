@@ -518,6 +518,7 @@ async fn write_local_store(state: &Arc<AppState>, request: &DataWriteRequest) ->
         }
         DataWriteOp::Delete { key } => {
             super::routes::stores::delete_kv_value(
+                None,
                 State(Arc::clone(state)),
                 Path((topic, key.clone())),
                 axum::extract::Query(super::routes::stores::DeleteValueQuery::default()),

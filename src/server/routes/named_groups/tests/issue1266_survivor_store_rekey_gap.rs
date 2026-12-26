@@ -74,6 +74,7 @@ async fn get_value(
     let response = tokio::time::timeout(
         Duration::from_secs(10),
         crate::server::routes::get_kv_value(
+            None,
             State(Arc::clone(state)),
             Path((topic.to_string(), key.to_string())),
         ),

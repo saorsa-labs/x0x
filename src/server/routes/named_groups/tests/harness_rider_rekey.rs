@@ -133,6 +133,7 @@ impl Fixture {
             Some(false),
             None,
             vec!["inbox:read".to_string()],
+            Vec::new(),
             &EnrolWakeBudgets::default(),
             &EnrolAdapterOptions::default(),
             true,

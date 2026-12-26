@@ -7,6 +7,10 @@ All notable changes to this project will be documented in this file.
 ### Added
 
 - **Accept direct messages without trusting the sender (#2877):** `POST /contacts/:agent_id/dm-allow` (`x0x contacts allow-dm`) stores a local, unsigned record that delivers one agent's direct messages. It needs no `user.key` and no earlier message, so two daemons without an owner can start a conversation. `DELETE` on the same path (`x0x contacts revoke-dm`) removes it, and `POST /direct/requests/:id/accept` takes `allow_dm: true` (`--allow-dm`). The record does not change contact trust and gives no pubsub, rider-target, exec, connect or call rights. It is bound to the agent's verified owner, if it has one, and a block or revocation deletes it. `GET /contacts` gains `dm_allowed` and `dm_standing`.
+- **Rider store grants (#2878):** the owner can grant a rider token existing group stores besides `scratch`.
+  - `POST /owner/riders` takes `stores: [{group, store, access: "ro"|"rw"}]`, default empty. The CLI has `x0x owner riders issue --store` and `x0x harness renew --add-store` / `--remove-store`.
+  - A grant covers the keys of one store while this daemon is a member of the live group. It never opens, creates, joins or lists stores.
+  - The stores at mint are an immutable ceiling, and an empty ceiling allows none. A family with store grants needs a new `x0x.rider-delegation.v3` proof to refresh, so update `x0x` on the harness first. Other families still refresh on v2. `scratch:*` scopes are unchanged.
 
 ## [0.68.0] - 2026-12-25
 

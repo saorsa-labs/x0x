@@ -26,6 +26,7 @@ fn rider() -> crate::server::rider_auth::ActorContext {
         token_hash: "hash".to_string(),
         groups: Vec::new(),
         scopes: Vec::new(),
+        stores: Vec::new(),
     }
 }
 
