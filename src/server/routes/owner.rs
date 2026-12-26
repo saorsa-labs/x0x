@@ -381,6 +381,10 @@ pub(in crate::server) struct IssueRiderRequest {
     /// is `gui:show`. This is not the group `delegation` scope list.
     #[serde(default)]
     scopes: Vec<String>,
+    /// Existing group stores the token may use besides scratch. Empty is the
+    /// default. This list is also the ceiling for every later refresh.
+    #[serde(default)]
+    stores: Vec<crate::server::rider_auth::RiderStoreGrant>,
     /// The sub-agent-signed delegation capability (review r3, option B)
     /// — REQUIRED: without it the daemon could assert any sub-agent and
     /// receivers would have no proof.
@@ -592,6 +596,13 @@ pub(in crate::server) async fn owner_riders_issue(
         }
     }
 
+    let stores = match x0x_api::harness::parse_rider_stores(&req.stores, &groups) {
+        Ok(stores) => stores,
+        Err(reason) => {
+            return api_error_with_reason(StatusCode::BAD_REQUEST, reason, "invalid_store_grant");
+        }
+    };
+
     // Review r3 (option B): verify the sub-agent-signed delegation and
     // bind it into the token. The capability must name THIS daemon as
     // the delegate, cover exactly the requested group scopes, be signed
@@ -640,7 +651,7 @@ pub(in crate::server) async fn owner_riders_issue(
         .rider_tokens
         .lock()
         .await
-        .issue(
+        .issue_with_stores(
             target_hex.clone(),
             groups.clone(),
             req.label.clone(),
@@ -650,6 +661,7 @@ pub(in crate::server) async fn owner_riders_issue(
             Some(delegation),
             now,
             scopes,
+            stores,
         )
         .await;
     let (token, record) = match issued {
@@ -660,6 +672,9 @@ pub(in crate::server) async fn owner_riders_issue(
                 format!("unknown rider scope: {scope}"),
                 "unknown_scope",
             );
+        }
+        Err(crate::server::rider_auth::IssueRiderError::InvalidStores(reason)) => {
+            return api_error_with_reason(StatusCode::BAD_REQUEST, reason, "invalid_store_grant");
         }
         Err(crate::server::rider_auth::IssueRiderError::Persist(error)) => {
             return api_error(
@@ -682,6 +697,7 @@ pub(in crate::server) async fn owner_riders_issue(
             "sub_agent_id": target_hex,
             "groups": groups,
             "scopes": record.scopes,
+            "stores": crate::server::rider_auth::store_grants_json(&record.effective_stores()),
             "label": req.label,
             "issued_at_unix": record.issued_at,
             "expires_at_unix": record.expires_at,
@@ -741,6 +757,9 @@ pub(in crate::server) async fn owner_riders_list(
                     "sub_agent_id": record.sub_agent_id,
                     "groups": record.groups,
                     "scopes": record.scopes,
+                    "stores": crate::server::rider_auth::store_grants_json(
+                        &record.effective_stores(),
+                    ),
                     "label": record.label,
                     "issued_at_unix": record.issued_at,
                     "expires_at_unix": record.expires_at,

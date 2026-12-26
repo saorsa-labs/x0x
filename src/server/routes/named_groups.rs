@@ -76389,6 +76389,7 @@ pub(in crate::server) mod tests {
                 token_hash: undel.1.token_hash.clone(),
                 groups: vec![stable_group_id.to_string()],
                 scopes: Vec::new(),
+                stores: Vec::new(),
             }),
             Json(SecureEncryptRequest {
                 payload_b64: BASE64.encode(b"no delegation"),
@@ -76424,6 +76425,7 @@ pub(in crate::server) mod tests {
                 token_hash: del.1.token_hash.clone(),
                 groups: vec![stable_group_id.to_string()],
                 scopes: Vec::new(),
+                stores: Vec::new(),
             }),
             Json(SecureEncryptRequest {
                 payload_b64: BASE64.encode(b"delegated rider plaintext"),
@@ -76519,6 +76521,7 @@ pub(in crate::server) mod tests {
                 token_hash: del2.1.token_hash.clone(),
                 groups: vec![stable_group_id.to_string()],
                 scopes: Vec::new(),
+                stores: Vec::new(),
             }),
             Json(SecureEncryptRequest {
                 payload_b64: BASE64.encode(b"not a member"),
@@ -76637,6 +76640,7 @@ pub(in crate::server) mod tests {
             token_hash: issued.1.token_hash.clone(),
             groups: scopes,
             scopes: Vec::new(),
+            stores: Vec::new(),
         };
 
         let (status, tk_resp) = secure_group_send(

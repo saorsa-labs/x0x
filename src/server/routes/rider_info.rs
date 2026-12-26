@@ -280,6 +280,7 @@ mod tests {
             token_hash: record.token_hash.clone(),
             groups: record.groups.clone(),
             scopes: record.scopes.clone(),
+            stores: Vec::new(),
         }
     }
 
@@ -507,6 +508,7 @@ mod tests {
                 Some(del.clone()),
                 now,
                 vec![INBOX_READ_SCOPE.to_string()],
+                Vec::new(),
                 Some(now + 10_000),
             )
             .await
@@ -528,6 +530,7 @@ mod tests {
                     "g_missing".to_string(),
                 ],
                 vec![INBOX_READ_SCOPE.to_string()],
+                Vec::new(),
                 3_600,
                 now + 9_000,
                 del,

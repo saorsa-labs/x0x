@@ -5,6 +5,7 @@ use anyhow::{bail, Context, Result};
 use base64::Engine;
 use four_word_networking::IdentityEncoder;
 use std::io::Read;
+use x0x_api::harness::RiderStoreGrant;
 
 /// Compute 4-word speakable identity from a hex agent/user ID.
 fn identity_words(encoder: &IdentityEncoder, hex_id: &str) -> Option<String> {
@@ -694,12 +695,16 @@ pub async fn owner_riders_issue(
     delegation_payload_b64: Option<&str>,
     delegation_signature: Option<&str>,
     scopes: &[String],
+    stores: &[RiderStoreGrant],
 ) -> Result<()> {
     let mut body = serde_json::json!({
         "sub_agent_id": sub_agent_id,
         "groups": groups,
         "scopes": scopes,
     });
+    if !stores.is_empty() {
+        body["stores"] = serde_json::json!(stores);
+    }
     if let Some(label) = label {
         body["label"] = serde_json::json!(label);
     }
@@ -892,6 +897,7 @@ mod tests {
             Some("cGF5bG9hZA=="),
             Some("sig-hex"),
             &[],
+            &[],
         )
         .await
         .unwrap();
@@ -915,11 +921,16 @@ mod tests {
             Some("cGF5bG9hZA=="),
             Some("sig-hex"),
             &["gui:show".to_string()],
+            &[RiderStoreGrant::parse_cli("g:canvas:ro").unwrap()],
         )
         .await
         .unwrap();
         let (_, body) = captured.lock().unwrap().last().cloned().unwrap();
         assert_eq!(body["scopes"], serde_json::json!(["gui:show"]));
+        assert_eq!(
+            body["stores"],
+            serde_json::json!([{ "group": "g", "store": "canvas", "access": "ro" }])
+        );
     }
 
     /// WHY (review r2, finding 2): the DELETE body reason is only visible

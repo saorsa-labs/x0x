@@ -20,7 +20,8 @@ use zeroize::Zeroizing;
 
 use crate::cli::{DaemonClient, OutputFormat};
 use x0x_api::harness::{
-    is_executable_file, ForeignSenderWakeOverride, ForeignWakeProfile, RIDER_INBOX_MAX_LIMIT,
+    is_executable_file, ForeignSenderWakeOverride, ForeignWakeProfile, RiderStoreGrant,
+    RIDER_INBOX_MAX_LIMIT,
 };
 pub use x0x_client::rider::{
     harness_dir, load_local_state, load_rider_token, resolve_daemon_base_url, resolve_data_dir,
@@ -712,6 +713,58 @@ fn apply_scope_edits(current: &[String], add: &[String], remove: &[String]) -> R
     Ok(scopes)
 }
 
+/// Add or remove stores, then drop the stores of groups not in `groups`. An
+/// added store replaces an earlier grant of the same store.
+fn apply_store_edits(
+    current: &[RiderStoreGrant],
+    add: &[RiderStoreGrant],
+    remove: &[(String, String)],
+    groups: &[String],
+) -> Result<Vec<RiderStoreGrant>> {
+    for grant in add {
+        if !groups.contains(&grant.group) {
+            bail!(
+                "the harness is not granted group {}: grant the group before its store",
+                grant.group
+            );
+        }
+    }
+    for (group, store) in remove {
+        if !current
+            .iter()
+            .any(|grant| grant.group == *group && grant.store == *store)
+        {
+            bail!("the harness has no grant for store {group}:{store}");
+        }
+    }
+    let same = |grant: &RiderStoreGrant, group: &str, store: &str| {
+        grant.group == group && grant.store == store
+    };
+    let mut stores: Vec<RiderStoreGrant> = current
+        .iter()
+        .filter(|grant| {
+            groups.contains(&grant.group)
+                && !add.iter().any(|new| same(grant, &new.group, &new.store))
+        })
+        .chain(add)
+        .cloned()
+        .collect();
+    stores.retain(|grant| !remove.iter().any(|(g, s)| same(grant, g, s)));
+    x0x_api::harness::parse_rider_stores(&stores, groups).map_err(|e| anyhow::anyhow!(e))
+}
+
+/// Parse a `--remove-store <GROUP_ID>:<STORE>` value.
+pub fn parse_store_name_cli(raw: &str) -> std::result::Result<(String, String), String> {
+    match raw.split_once(':') {
+        Some((group, store)) if !group.is_empty() && !store.is_empty() => {
+            Ok((group.to_string(), store.to_string()))
+        }
+        _ => Err(format!(
+            "invalid store {raw:?}: expected <GROUP_ID>:<STORE>"
+        )),
+    }
+}
+
 fn merge_group_list(primary: &str, extra: &[String]) -> Result<Vec<String>> {
     let groups = dedup_non_empty(std::iter::once(primary.to_string()).chain(extra.iter().cloned()));
     if groups.len() > x0x_api::harness::RIDER_MAX_GROUPS {
@@ -810,6 +863,7 @@ async fn enrol_in_dir(
         allow_foreign_wake,
         foreign_wake_profile,
         scopes_with_defaults(extra_scopes),
+        Vec::new(),
         wake_budgets,
         adapter_opts,
         allow_drop_bin_path,
@@ -852,18 +906,21 @@ fn granted_groups(state: &HarnessLocalState) -> Vec<String> {
     dedup_non_empty(std::iter::once(state.group_id.clone()).chain(state.groups.iter().cloned()))
 }
 
-/// The scopes and extra groups to enrol `label` with again, so that a repair
-/// does not undo the owner's `renew --remove-scope` or `grant-group`.
-pub(crate) fn saved_grants(data_dir: &Path, label: &str) -> (Vec<String>, Vec<String>) {
+/// The scopes, extra groups and stores to enrol `label` with again, so that a
+/// repair does not undo the owner's `renew` edits or `grant-group`.
+pub(crate) fn saved_grants(
+    data_dir: &Path,
+    label: &str,
+) -> (Vec<String>, Vec<String>, Vec<RiderStoreGrant>) {
     let Ok(state) = load_local_state(data_dir, label) else {
-        return (scopes_with_defaults(&[]), Vec::new());
+        return (scopes_with_defaults(&[]), Vec::new(), Vec::new());
     };
     let extra_groups = state
         .groups
         .into_iter()
         .filter(|gid| *gid != state.group_id)
         .collect();
-    (state.scopes, extra_groups)
+    (state.scopes, extra_groups, state.stores)
 }
 
 /// Written once the daemon has accepted a TreeKEM leaf made from this seed.
@@ -1454,7 +1511,7 @@ fn superseded_rider_tokens_to_revoke(
         .collect()
 }
 
-/// Enrol `label` with exactly `scopes`, and with `extra_groups` granted besides
+/// Enrol `label` with exactly `scopes` and `stores`, and with `extra_groups` granted besides
 /// the harness's own group. The enrolment can complete with problems left.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn enrol_rider_with_grants(
@@ -1471,6 +1528,7 @@ pub(crate) async fn enrol_rider_with_grants(
     allow_foreign_wake: Option<bool>,
     foreign_wake_profile: Option<ForeignWakeProfile>,
     scopes: Vec<String>,
+    mut stores: Vec<RiderStoreGrant>,
     wake_budgets: &EnrolWakeBudgets,
     adapter_opts: &EnrolAdapterOptions<'_>,
     allow_drop_bin_path: bool,
@@ -1519,6 +1577,7 @@ pub(crate) async fn enrol_rider_with_grants(
         .to_string();
     let gid = resolve_or_create_harness_group(client, data_dir, label, group_id).await?;
     let groups = merge_group_list(&gid, extra_groups)?;
+    stores.retain(|grant| groups.contains(&grant.group));
 
     let kp = load_or_generate_keypair(data_dir, label)?;
     let sub_agent_id = hex::encode(kp.agent_id().as_bytes());
@@ -1555,27 +1614,42 @@ pub(crate) async fn enrol_rider_with_grants(
     )
     .map_err(|e| anyhow::anyhow!("sign delegation v2: {e}"))?;
 
+    let mut issue_body = serde_json::json!({
+        "sub_agent_id": sub_agent_id,
+        "groups": groups,
+        "scopes": scopes,
+        "label": label,
+        "ttl_secs": ttl_secs,
+        "delegation": {
+            "payload_b64": payload_b64,
+            "signature": signature,
+        },
+    });
+    if !stores.is_empty() {
+        issue_body["stores"] = serde_json::json!(stores);
+    }
     let issued = client
-        .post(
-            "/owner/riders",
-            &serde_json::json!({
-                "sub_agent_id": sub_agent_id,
-                "groups": groups,
-                "scopes": scopes,
-                "label": label,
-                "ttl_secs": ttl_secs,
-                "delegation": {
-                    "payload_b64": payload_b64,
-                    "signature": signature,
-                },
-            }),
-        )
+        .post("/owner/riders", &issue_body)
         .await
         .map_err(|e| enrol_step_error(e, "POST /owner/riders", label))?;
 
     let token = issued["token"]
         .as_str()
         .context("POST /owner/riders missing token")?;
+    // A daemon before 0.69 ignores `stores`. Saving a grant it did not make
+    // would fail every later refresh as store_widening.
+    let granted: Vec<RiderStoreGrant> = match issued.get("stores") {
+        Some(value) => serde_json::from_value(value.clone())
+            .context("POST /owner/riders returned invalid stores")?,
+        None => Vec::new(),
+    };
+    if granted.len() < stores.len() {
+        warn(format!(
+            "warning: x0xd granted {} of {} stores to {label:?}; update x0xd to 0.69 or later, then renew the harness",
+            granted.len(),
+            stores.len()
+        ));
+    }
     let token_id = issued["token_id"].as_u64().unwrap_or(0);
     let family_id = issued["family_id"]
         .as_u64()
@@ -1610,6 +1684,7 @@ pub(crate) async fn enrol_rider_with_grants(
         max_refresh_until,
         groups,
         scopes,
+        stores: granted,
         bin: resolved_bin.clone(),
         bin_path: resolved_bin_path.clone(),
         cwd: effective_cwd.clone(),
@@ -1816,6 +1891,7 @@ mod enrol_owner_tests {
             allow_foreign_wake,
             foreign_wake_profile,
             scopes_with_defaults(extra_scopes),
+            Vec::new(),
             wake_budgets,
             adapter_opts,
             allow_drop_bin_path,
@@ -2353,6 +2429,7 @@ mod enrol_owner_tests {
                 max_refresh_until: None,
                 groups: vec!["g-own".to_string()],
                 scopes: vec!["inbox:read".to_string()],
+                stores: Vec::new(),
                 bin: "claude".to_string(),
                 bin_path: None,
                 cwd: None,
@@ -2375,6 +2452,7 @@ mod enrol_owner_tests {
                 max_refresh_until: None,
                 groups: vec!["g-removed".to_string()],
                 scopes: vec!["inbox:read".to_string()],
+                stores: Vec::new(),
                 bin: "codex".to_string(),
                 bin_path: None,
                 cwd: None,
@@ -2978,6 +3056,7 @@ mod enrol_owner_tests {
                 max_refresh_until: None,
                 groups: vec!["g-old".to_string()],
                 scopes: vec!["inbox:read".to_string()],
+                stores: Vec::new(),
                 bin: "claude".to_string(),
                 bin_path: None,
                 cwd: None,
@@ -3253,6 +3332,7 @@ mod enrol_owner_tests {
                 max_refresh_until: None,
                 groups: vec!["g1".to_string()],
                 scopes: Vec::new(),
+                stores: Vec::new(),
                 bin: "claude".to_string(),
                 bin_path: None,
                 cwd: None,
@@ -4907,6 +4987,7 @@ mod enrol_owner_tests {
             max_refresh_until: None,
             groups,
             scopes,
+            stores: Vec::new(),
             bin: label.to_string(),
             bin_path: None,
             cwd: None,
@@ -4930,6 +5011,13 @@ mod enrol_owner_tests {
         );
 
         let mut routes = healthy_routes();
+        routes.retain(|(route, _, _)| *route != "POST /owner/riders");
+        routes.push((
+            "POST /owner/riders",
+            200,
+            r#"{"ok":true,"token":"rider-token","token_id":7,"family_id":7,"expires_at_unix":4102444800,"stores":[{"group":"g2","store":"canvas","access":"rw","id":"topic"}]}"#
+                .into(),
+        ));
         routes.push((
             "GET /owner/harnesses",
             200,
@@ -4947,6 +5035,8 @@ mod enrol_owner_tests {
             30,
             &["contacts:read".to_string()],
             &["dm:send".to_string()],
+            &[RiderStoreGrant::parse_cli("g2:canvas:rw").unwrap()],
+            &[],
         )
         .await
         .unwrap();
@@ -4975,10 +5065,41 @@ mod enrol_owner_tests {
             serde_json::json!(["inbox:read", "dm:read", "contacts:read"])
         );
         assert_eq!(issue_body["groups"], serde_json::json!(["g1", "g2"]));
+        assert_eq!(
+            issue_body["stores"],
+            serde_json::json!([{ "group": "g2", "store": "canvas", "access": "rw" }])
+        );
+        assert_eq!(saved.stores, new_state.stores);
+        assert_eq!(saved.stores.len(), 1);
         assert!(
             reqs.iter().any(|(k, _)| k == "DELETE /owner/riders/5"),
             "previous token family must be revoked"
         );
+    }
+
+    #[test]
+    fn store_edits_replace_remove_and_follow_the_groups() {
+        let grant = |raw: &str| RiderStoreGrant::parse_cli(raw).unwrap();
+        let current = [grant("g1:canvas:ro"), grant("g2:board:rw")];
+        let groups = ["g1".to_string(), "g2".to_string()];
+        assert_eq!(
+            apply_store_edits(
+                &current,
+                &[grant("g1:canvas:rw")],
+                &[("g2".to_string(), "board".to_string())],
+                &groups,
+            )
+            .unwrap(),
+            vec![grant("g1:canvas:rw")]
+        );
+        assert_eq!(
+            apply_store_edits(&current, &[], &[], &groups[..1]).unwrap(),
+            vec![grant("g1:canvas:ro")]
+        );
+        assert!(apply_store_edits(&[], &[grant("g3:x:ro")], &[], &groups).is_err());
+        let typo = [("g1".to_string(), "canvsa".to_string())];
+        assert!(apply_store_edits(&current, &[], &typo, &groups).is_err());
+        assert!(apply_store_edits(&[], &[grant("g1:scratch:ro")], &[], &groups).is_err());
     }
 
     #[tokio::test]
@@ -4994,7 +5115,7 @@ mod enrol_owner_tests {
         routes.extend(g2_routes());
         let mock = recording_server(routes).await;
         let client = DaemonClient::new(None, Some(&mock.url), OutputFormat::Json).unwrap();
-        let state = renew_in_dir(&client, dir.path(), "claude", 30, &[], &[])
+        let state = renew_in_dir(&client, dir.path(), "claude", 30, &[], &[], &[], &[])
             .await
             .unwrap();
 
@@ -5045,9 +5166,9 @@ mod enrol_owner_tests {
     #[test]
     fn saved_grants_keep_the_owners_edits_and_defaults_are_minimal() {
         let dir = tempfile::tempdir().unwrap();
-        let (scopes, extra) = saved_grants(dir.path(), "claude");
+        let (scopes, extra, stores) = saved_grants(dir.path(), "claude");
         assert_eq!(scopes, DEFAULT_SCOPES);
-        assert!(extra.is_empty());
+        assert!(extra.is_empty() && stores.is_empty());
         for scope in DEFAULT_SCOPES {
             assert!(x0x_api::harness::RIDER_SCOPES.contains(scope));
             assert!(!scope.starts_with("contacts:") && !scope.starts_with("files:"));
@@ -5061,7 +5182,11 @@ mod enrol_owner_tests {
         );
         assert_eq!(
             saved_grants(dir.path(), "claude"),
-            (vec!["inbox:read".to_string()], vec!["g2".to_string()])
+            (
+                vec!["inbox:read".to_string()],
+                vec!["g2".to_string()],
+                Vec::new()
+            )
         );
     }
 
@@ -5134,6 +5259,8 @@ mod enrol_owner_tests {
             30,
             &["bogus:scope".to_string()],
             &[],
+            &[],
+            &[],
         )
         .await
         .unwrap_err();
@@ -5196,7 +5323,7 @@ mod enrol_owner_tests {
     }
 }
 
-/// Renew the harness's token with exactly `scopes`, granted for its own group
+/// Renew the harness's token with exactly `scopes` and `stores`, granted for its own group
 /// and `extra_groups`. Keeps the supervisor's wake settings and revokes the
 /// superseded token family.
 async fn reissue_in_dir(
@@ -5206,6 +5333,7 @@ async fn reissue_in_dir(
     ttl_days: u64,
     scopes: Vec<String>,
     extra_groups: &[String],
+    stores: Vec<RiderStoreGrant>,
 ) -> Result<HarnessLocalState> {
     let label = prev.label.as_str();
     let (
@@ -5306,6 +5434,7 @@ async fn reissue_in_dir(
         Some(allow_foreign_wake),
         Some(foreign_wake_profile),
         scopes,
+        stores,
         &wake_budgets,
         &adapter_opts,
         true,
@@ -5322,9 +5451,11 @@ async fn reissue_in_dir(
     Ok(state)
 }
 
-/// `x0x harness renew <label> [--add-scope <scope>] [--remove-scope <scope>]` —
-/// owner-signed renewal when revoked, envelope exhausted, or changing scopes.
+/// `x0x harness renew <label>` with optional `--add-scope`, `--remove-scope`,
+/// `--add-store` and `--remove-store` — owner-signed renewal when revoked,
+/// envelope exhausted, or changing scopes or stores.
 /// Keeps every granted group.
+#[allow(clippy::too_many_arguments)]
 pub async fn renew(
     client: &DaemonClient,
     instance: Option<&str>,
@@ -5332,6 +5463,8 @@ pub async fn renew(
     ttl_days: u64,
     add_scopes: &[String],
     remove_scopes: &[String],
+    add_stores: &[RiderStoreGrant],
+    remove_stores: &[(String, String)],
 ) -> Result<()> {
     let data_dir = resolve_data_dir(instance)?;
     renew_in_dir(
@@ -5341,11 +5474,14 @@ pub async fn renew(
         ttl_days,
         add_scopes,
         remove_scopes,
+        add_stores,
+        remove_stores,
     )
     .await?;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn renew_in_dir(
     client: &DaemonClient,
     data_dir: &Path,
@@ -5353,12 +5489,15 @@ async fn renew_in_dir(
     ttl_days: u64,
     add_scopes: &[String],
     remove_scopes: &[String],
+    add_stores: &[RiderStoreGrant],
+    remove_stores: &[(String, String)],
 ) -> Result<HarnessLocalState> {
     validate_label(label)?;
     let prev = load_local_state(data_dir, label)?;
     let scopes = apply_scope_edits(&prev.scopes, add_scopes, remove_scopes)?;
     let groups = granted_groups(&prev);
-    reissue_in_dir(client, data_dir, prev, ttl_days, scopes, &groups).await
+    let stores = apply_store_edits(&prev.stores, add_stores, remove_stores, &groups)?;
+    reissue_in_dir(client, data_dir, prev, ttl_days, scopes, &groups, stores).await
 }
 
 /// `x0x harness grant-group <label> --invite <link>` — join a named group on
@@ -5412,7 +5551,8 @@ async fn grant_group_in_dir(
     }
     groups.push(gid.to_string());
     let scopes = prev.scopes.clone();
-    reissue_in_dir(client, data_dir, prev, ttl_days, scopes, &groups).await
+    let stores = prev.stores.clone();
+    reissue_in_dir(client, data_dir, prev, ttl_days, scopes, &groups, stores).await
 }
 
 /// `x0x harness rekey <label>` — replace the harness's TreeKEM key in its group.
@@ -9105,6 +9245,7 @@ mod tests {
             max_refresh_until: None,
             groups: vec!["cc".repeat(32)],
             scopes: vec!["inbox:read".to_string()],
+            stores: Vec::new(),
             bin: "claude".to_string(),
             bin_path: None,
             cwd: None,
@@ -9345,6 +9486,7 @@ mod tests {
             max_refresh_until: None,
             groups: vec!["g1".to_string(), "g2".to_string()],
             scopes: vec!["inbox:read".to_string()],
+            stores: Vec::new(),
             bin: "claude".to_string(),
             bin_path: None,
             cwd: None,
@@ -9478,6 +9620,7 @@ mod tests {
             max_refresh_until: None,
             groups: vec!["g1".to_string()],
             scopes: vec!["inbox:read".to_string()],
+            stores: Vec::new(),
             bin: "gemini".to_string(),
             bin_path: None,
             cwd: None,
@@ -9583,6 +9726,7 @@ mod tests {
             max_refresh_until: None,
             groups: vec!["g1".to_string(), "g2".to_string()],
             scopes: vec!["inbox:read".to_string()],
+            stores: Vec::new(),
             bin: "claude".to_string(),
             bin_path: None,
             cwd: None,
@@ -10001,6 +10145,7 @@ mod tests {
             max_refresh_until: None,
             groups: vec!["g1".to_string()],
             scopes: vec!["inbox:read".to_string()],
+            stores: Vec::new(),
             bin: label.to_string(),
             bin_path: None,
             cwd: None,
@@ -10111,6 +10256,7 @@ mod tests {
             max_refresh_until: None,
             groups: vec!["g1".to_string()],
             scopes: vec!["inbox:read".to_string()],
+            stores: Vec::new(),
             bin: "claude".to_string(),
             bin_path: None,
             cwd: None,
@@ -10428,6 +10574,7 @@ mod tests {
             max_refresh_until: None,
             groups: vec!["g1".to_string()],
             scopes: vec!["inbox:read".to_string(), "group:send".to_string()],
+            stores: Vec::new(),
             bin: "claude".to_string(),
             bin_path: None,
             cwd: None,
@@ -10756,6 +10903,7 @@ mod tests {
             max_refresh_until: None,
             groups: vec!["g1".to_string()],
             scopes: vec!["inbox:read".to_string()],
+            stores: Vec::new(),
             bin: "claude".to_string(),
             bin_path: None,
             cwd: None,

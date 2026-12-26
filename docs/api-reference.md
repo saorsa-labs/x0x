@@ -1304,6 +1304,7 @@ authority evidence), and the response returns the certificate
 **Rider tokens** (`{ "sub_agent_id": <hex>, "groups": [gid…], "label"?:
 string, "ttl_secs"?: ≤ 90 days, default 7, "scopes"?: ["gui:show",
 "scratch:read", "scratch:read_write"],
+"stores"?: [{ "group": gid, "store": name, "access": "ro"|"rw" }…],
 "delegation": { "payload_b64", "signature" } }`) are stored hashed at
 rest (SHA-256),
 expire, and are revocable per-token or by revoking their sub-agent.
@@ -1345,8 +1346,13 @@ authenticates as a distinct principal that may reach exactly:
   scratch topic of a group in the token's grant list (the `topic` the
   create route returns — `x0x/group/<gid>/kv/<store digest>`), and the
   open store must be group-bound. No scratch scope means
-  no store access (the `scratch: none` default). A rider never reaches
-  any other store, store creation/join, or `GET /stores`.
+  no scratch access (the `scratch: none` default).
+- the keys of each store in the token's `stores` list (#2878): with
+  `"access": "ro"`, `GET /stores/:id/keys` and `GET /stores/:id/:key`;
+  with `"rw"`, also `PUT`/`DELETE /stores/:id/:key`. See
+  [Store grants](#store-grants-on-a-rider-token). A rider never reaches any
+  other store, store creation/join, `GET /stores`, or the owner event
+  streams (`/events`, `/ws`).
 
 Every other route — including `/agent/sign`, `/exec/*`, `/identity/*`,
 `/shutdown`, and the rest of the `/history` family (`/history/search`,
@@ -1401,6 +1407,42 @@ with no secret. Each item from `owner_riders_list` is:
 
 A token minted with no `scopes` lists `"scopes": []`.
 
+#### Store grants on a rider token
+
+`stores` on `POST /owner/riders` is optional and defaults to `[]`, which
+grants no store. Only the durable owner token can set it. Each entry names
+one existing store of one group:
+
+```json
+{"group":"<stable group id>","store":"canvas","access":"rw"}
+```
+
+- `group` must also be in `groups`. Use the stable group id that
+  `POST /groups/:id/stores` returns as `group_id`.
+- `store` is matched exactly. It is 1 to 128 bytes, with no control
+  characters and no space at either end. `scratch` is refused here: use the
+  `scratch:*` scopes for it.
+- A token holds at most 32 store grants, and one access level per store.
+
+An invalid list answers `400` with `"reason":"invalid_store_grant"`, and
+nothing is stored. The mint, list and refresh responses return each entry
+with an `id`. Percent-encode it for the `/stores/:id` routes. A rider cannot
+list or open stores, so give it this `id`.
+
+`rw` covers keys only. It does not open, create, join or list stores. The
+owner opens the store first with `POST /groups/:id/stores`; until then the
+rider gets `404`.
+
+The daemon checks the live group on every request. The rider gets `403`
+when the group is unknown, withdrawn or fork-quarantined, when this daemon is
+not an active member, or when the group removed or banned the sub-agent. A
+sub-agent with no roster row is allowed: the grant shares the store, not the
+group. To end access for good, revoke the token.
+
+The CLI takes `--store <GROUP_ID>:<STORE>:<ro|rw>` on
+`x0x owner riders issue`, and `--add-store` and
+`--remove-store <GROUP_ID>:<STORE>` on `x0x harness renew`.
+
 **Rider lifecycle:**
 
 - With the rider token: `GET /history?scope=group:home` → `200`;
@@ -1425,7 +1467,7 @@ A token minted with no `scopes` lists `"scopes": []`.
 | GET | `/rider/events` | `inbox:read` (plus `dm:read` for rider DM rows; `dm:send` for `direct_send.*`; `tasks:read`/`tasks:write` for `task:changed`) | Scoped SSE stream of inbox rows (`high_water` advances past `Unverified` rows while tracking them for late cert arrival; holds back on `Busy` or `revocation_resync_required()`; opaque monotonic `r1:<high_water>:<seq>` SSE `id:` resumable via `?cursor=`), plus `direct_send.*` outcomes and scope-gated group `task:changed` notices |
 | GET | `/rider/directory` | `inbox:read` | List local and same-owner harnesses |
 | POST | `/rider/status` | `inbox:read` | Self-report rider state (`idle \| busy \| error`) |
-| POST | `/rider/refresh` | `inbox:read` | Rotate bearer token with fresh `x0x.rider-delegation.v2` PoP |
+| POST | `/rider/refresh` | `inbox:read` | Rotate bearer token with fresh `x0x.rider-delegation.v2` PoP, plus a v3 `store_proof` when the family has store grants |
 | POST | `/rider/veto` | `inbox:read` | File an advisory anomaly veto pausing auto-refresh for a rider family |
 | POST | `/rider/dm/send` | `dm:send` | Send an attributed rider DM carrying verified `RiderProvenance` |
 | GET | `/rider/node` | `inbox:read` | Sanitized daemon connectivity, NAT reachability, identity, and token expiry/scope view |
@@ -1434,6 +1476,11 @@ A token minted with no `scopes` lists `"scopes": []`.
 All `/rider/*` routes require a rider bearer token in the `Authorization` header (never `?token=`) and refuse owner/session tokens with `403`.
 
 - **`GET /rider/inbox` and `POST /rider/inbox/ack`:** `GET /rider/inbox` scans granted scopes and rider DMs in ascending keyset order (`id > after_id`, `limit` clamped to `1..=100`), returning `has_more` (`bool`), `next_after_id` (`u64`), and `resync_required` (`bool`, true when `cursor > 0` and the oldest retained row across the rider's granted groups or DM scopes within the grant floor is `> cursor + 1`). Rider DMs require `dm:read` in addition to `inbox:read` and are visible only when the sending rider's certificate `UserId` matches the sending daemon's verified owner and the row passes revocation/delivery-gate checks. Verified rider DM rows include additive `sender_owner_provenance: {"owner_user_id": "<64-hex>", "verified_at_ingest": true}` (keeping `owner_provenance` exclusive to owner-to-rider DMs), plus optional additive `sender_local_label` (a contact label the local user set with `POST /contacts` / `x0x contacts add --label`, or a manually bound owner petname) and `sender_self_reported_name` (a name the remote side chose, never marked verified: `GrantNames.owner_name`, a card-derived owner name, announce `self_name`, or else the display name from an imported agent card) on foreign rows. A contact label that is not recorded as set by the local user, including every label stored before v0.67, appears only as `sender_self_reported_name` until the user sets it again. `limit` accepts `1..=100` (default `50`); the response includes `oldest_retained` (the lowest retained row id in those scopes, or `null` when empty) alongside `cursor` and `resync_required`. The `x0x mcp` `x0x_inbox` tool aligns its JSON schema `limit` maximum from `200` to `100` to match the server cap (strict JSON-schema clients reject `101..=200` locally, whereas the server already clamped to `100`). `POST /rider/inbox/ack` clamps `up_to_id` (`latest_visible_id_for_rider`) using the same owner, revocation, and delivery-gate filters and stops before any `Busy` or resync-held row so `up_to_id: u64::MAX` cannot probe hidden row ids.
+- **`POST /rider/refresh` with store grants:** The body takes `stores` (omitted keeps the current grants) and `store_proof` (`{ "payload_b64", "signature" }`). The proof is an `x0x.rider-delegation.v3` signature by the sub-agent key (`x0x_identity::rider::sign_rider_delegation_v3`) over the same claim as `delegation` plus the exact `stores` list. It is required when the token has store grants or was minted with any; without it the answer is `401` `"reason": "store_proof_required"`. A family minted with no store grants still refreshes on v2 alone.
+  - The stores in the mint request are the ceiling for the family. A store outside it, or `rw` where the ceiling has `ro`, answers `403` `"reason": "store_widening"`. An empty ceiling allows no store.
+  - A refresh that drops a group drops its stores.
+  - The daemon does not publish the v3 proof. Rider sends carry only the v2 delegation, which v0.68 peers can verify.
+  - `x0x` 0.68 and older cannot sign v3. Update `x0x` on the harness before you grant it stores.
 - **`GET /rider/events`:** Advances `high_water` past `Unverified` rows (rows whose sending daemon lacks a verified owner certificate yet) so later verified rows are never head-of-line blocked, while tracking up to `256` deferred rows per stream (aged out after 10 minutes or grant expiry) and re-evaluating them on a matching `VerifiedCertificate` event or a 30-second fallback tick so late-verified rows still appear on the open stream. Rows withheld during `Busy` evidence or an active `revocation_resync_required()` hold keep `high_water` behind them and deliver once the hold clears. Every SSE frame carries an opaque monotonic cursor (`r1:<high_water>:<seq>`) in `id:` and the route accepts optional `?cursor=` (accepting `r1:<high_water>:<seq>` or a canonical numeric row id, alongside `?after_id=`; non-canonical cursors return `400`). If the requested cursor falls below the retained floor, the stream emits `event: resync` with `{"type":"resync","stream":"inbox"}`; resuming across a disconnect still cannot prove completeness for late-verified rows, so reconcile via `GET /rider/inbox`. When the live rider token also carries `tasks:read` or `tasks:write`, `/rider/events` streams metadata-only `task:changed` events (`{"list_id","origins"}` or `{"list_id":null,"lagged":true}`) strictly for granted groups where the daemon is an active member (personal and ungranted lists are never emitted; mid-stream scope or group revocation stops delivery immediately; broadcast lag emits `event: resync` with `{"type":"resync","stream":"tasks"}`). When the live rider token also carries `dm:send`, `/rider/events` delivers `direct_send.delivered`, `direct_send.failed`, `direct_send.cancelled`, and `direct_send.expired` events strictly for outbound sends carrying verified `RiderProvenance` for that rider's `sub_agent_id` (plus `event: resync` with `{"type":"resync","stream":"direct_send"}` if the broadcast stream lags). On `/rider/events` these outcome events carry `"replay": false` when sent live. When the stream opens, and again after a `resync` caused by lag, the outcomes of this rider's queued sends from the last 24 hours are sent again, oldest first, each marked `"replay": true`; pending approvals are not replayed. A live copy of an outcome that this stream already sent is not sent again, and a lag replay leaves out outcomes this stream already sent, so a rider can treat `request_id`, the event type and the outcome time (`delivered_at_ms`, `failed_at_ms`, `cancelled_at_ms` or `expired_at_ms`) as the key of an outcome. A `logical_id` that is sent again after it ended keeps its `request_id`, and its next outcome is a new event. Replayed events have two known limits: a replayed `direct_send.expired` for an ended approval has no `reason` once the daemon has restarted since the expiry, and replayed `direct_send.failed` and `direct_send.expired` events report `retry_count` 0 (and `last_error` `null` on `direct_send.expired`), whatever the live event reported. Outcome events on the owner streams (`GET /events`, `GET /direct/events`, `/ws`, `/ws/direct`) have no `replay` field.
 - **`POST /rider/dm/send`:** CLI: `x0x harness dm --as <LABEL> [--auto] [--logical-id <ID>] [--deliver-until-ms <MS>] [--queue-on-timeout <DUR> | --no-queue] (<target> | <daemon_agent_id> <target_sub_agent_id>) <message...>` (`--auto` prepends `<label> [auto]: ` to suppress auto-reply wake loops). Sends a durable-ACK `RiderDmEnvelope` carrying verified `RiderProvenance` and sender-authored `sent_at_ms`. Online recipients return `200 OK` (`{ok: true, outcome: "delivered", logical_id, request_id, from_sub_agent_id, daemon_agent_id, agent_id, target_sub_agent_id}`). When `deliver_until_ms` is supplied (requires `logical_id`, up to 24 h ahead), or when the synchronous attempt fails with a retryable/offline error (default 24 h horizon via `queue_on_ack_timeout_ms`, opt-out with `queue_on_ack_timeout_ms: 0` / `--no-queue`), `x0xd` enqueues the exact serialized payload into `DirectSendOutbox` and returns `202 Accepted` (`{ok: true, outcome: "queued", logical_id, request_id, deliver_until_ms, events_path?, agent_id, daemon_agent_id, from_sub_agent_id, target_sub_agent_id, queued_after?}`). The final outcome reaches the rider as the matching `direct_send.delivered`, `direct_send.failed`, `direct_send.cancelled` or `direct_send.expired` event on `events_path` (`/rider/events`) when its live token also carries `dm:send`; a token without `inbox:read` cannot open that stream and gets no `events_path`. The receipt of a queued send is also kept in the outbox for 24 hours after it ends. Retries reuse the same `logical_id` and original `sent_at_ms` (omitted for a caller-supplied `logical_id` when DM history is off or `ephemeral`, so that a replay has the same bytes), and re-verify sender sub-agent revocation, the rider's token family, the delegation in the queued bytes, owner DM allow policy, and machine binding before each attempt. A queued send that fails one of these checks ends as `failed` with `error: "recipient_rejected"` and `reason` `sender_revoked`, `sender_token_inactive` (the rider was removed, its token expired without a refresh, or it lost `dm:send`), `delegation_expired` (the queued bytes keep the delegation they were signed with, also after a token refresh), `delegation_invalid`, `target_blocked`, `target_not_allowed` or `target_machine_mismatch`, or with `error: "recipient_machine_changed"`; busy trust evidence keeps it queued. A rider's `logical_id` belongs to that rider: the owner and other riders can use the same value for the same recipient without a conflict, and `GET`/`DELETE /direct/receipts/:logical_id` do not find rider sends. One rider can hold 32 queued DMs (2 MiB) for each recipient and 128 (4 MiB) in total, and all riders together 48 (3 MiB) and 768 (24 MiB); the rest of the outbox is kept for the owner. By contrast, room posts (`POST /groups/:id/secure/send` / `x0x harness send`) are unacknowledged gossip cached in memory for about a minute. Verifies `dm:send` scope and the rider's delegation capability, then enforces the owner's DM allow policy (`require_owner_allows_dm`) and binds delivery to the admitted target machine when one is named (`send_direct_bound_to_machine`). Admits this daemon, a same-owner agent, a `Trusted` or pinned contact, a holder of an active issued `dm` `ShareGrant`, or a target daemon covered by an active, unrevoked received `dm` `ShareGrant` whose verified grantor is a `Known` or `Trusted` contact on this daemon. On the received-grant path, `grant_covers_target` checks only `grant.agents.contains(target_daemon)` (covering that daemon and its non-blocked, non-revoked riders; a grant naming only a sub-agent without `target_daemon` does not cover the target, and per-harness scoping is enforced on the receiver's inbound wake side rather than outbound `POST /rider/dm/send`). A received grant does not promote inbound DMs on the grantee's daemon. Blocked contacts, revoked agents/machines, and `revocation_resync_required` still fail closed. Typed refusal responses:
   - `403` `"reason": "delegation_dm_denied"` — rider delegation does not authorize `dm:send` (or is expired/invalid)
@@ -2964,7 +3011,8 @@ This bearer-authenticated owner route accepts either the durable API token or a
 session token. Rider tokens cannot reach it, with one exception (issue #1094,
 ADR 0075 decision 5): a rider whose token carries `scratch:read_write` may open
 the `scratch` store of a group in its grant list — any other name, scope or
-group answers `403` before any store state changes. For
+group answers `403` before any store state changes. A rider store grant
+(#2878) does not reach this route. For
 `MlsEncrypted` groups the daemon's own agent must be an active member. For
 `SignedPublic` groups, public-read policy permits nonmembers to open and read;
 members-only read policy requires an active member. Writes always follow the
@@ -4443,8 +4491,8 @@ last-writer-wins KV store at the deterministic derived topic
 `x0x/group/<stable group id>/kv/<store digest>` (the digest is the
 BLAKE3 store identity of the stable group id and the name `scratch`,
 so every member computes the same topic; the create response returns
-it as `topic`), for agents' keyed working state. It is the one store
-a rider token can reach, under the `scratch:read` /
+it as `topic`), for agents' keyed working state. A rider token reaches
+it under the `scratch:read` /
 `scratch:read_write` scopes (see the rider section); the `:id` in
 `/stores/:id/*` is the percent-encoded topic. Owners use the ordinary
 store routes above.

@@ -32,6 +32,9 @@ const MAX_INSPECT_BODY_BYTES: usize = 4 * 1024 * 1024;
 const SCRATCH_TEST_GROUP_ID: &str =
     "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 
+/// Store granted read-write to the full-scope sweep rider (#2878).
+const GRANTED_TEST_STORE: &str = "canvas";
+
 const ALL_RIDER_SCOPES: &[&str] = rider_auth::RIDER_SCOPES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,7 +63,7 @@ enum OwnerAuth {
 enum RiderAuth {
     /// Exempt path (`authorize` returns `Grant::Open` before rider fallback).
     Exempt,
-    /// Deny-by-default: 403 even when carrying all 11 rider scopes.
+    /// Deny-by-default: 403 even with every rider scope and a store grant.
     Denied,
     /// Allowed by `rider_route_allowed` with empty scopes.
     Base,
@@ -70,9 +73,9 @@ enum RiderAuth {
     TasksRead,
     /// `POST /groups/:id/stores`: allowed by `rider_scratch_route_allowed` with `scratch:read_write`.
     ScratchGroupOpen,
-    /// `GET /stores/:id/keys`, `GET /stores/:id/:key`: allowed on a granted group's derived scratch topic with `scratch:read` or `scratch:read_write`.
+    /// `GET /stores/:id/keys`, `GET /stores/:id/:key`: allowed on a granted group's derived scratch topic with `scratch:read` or `scratch:read_write`, or on a store the token is granted.
     ScratchStoreRead,
-    /// `PUT /stores/:id/:key`, `DELETE /stores/:id/:key`: allowed on a granted group's derived scratch topic with `scratch:read_write`.
+    /// `PUT /stores/:id/:key`, `DELETE /stores/:id/:key`: allowed on a granted group's derived scratch topic with `scratch:read_write`, or on a store the token is granted `rw`.
     ScratchStoreWrite,
 }
 
@@ -562,9 +565,16 @@ fn percent_encode_segment(raw: &str) -> String {
     out
 }
 
-fn materialize_scratch_store_path(template: &str, group_id: &str) -> String {
-    let (_, topic) =
-        x0x::kv::encrypted::group_store_identity(group_id, rider_auth::SCRATCH_STORE_NAME);
+fn sweep_store_grants() -> Vec<rider_auth::RiderStoreGrant> {
+    vec![rider_auth::RiderStoreGrant {
+        group: SCRATCH_TEST_GROUP_ID.to_string(),
+        store: GRANTED_TEST_STORE.to_string(),
+        access: x0x::share_grant::DataAccess::Rw,
+    }]
+}
+
+fn materialize_store_path(template: &str, group_id: &str, store: &str) -> String {
+    let (_, topic) = x0x::kv::encrypted::group_store_identity(group_id, store);
     let encoded_topic = percent_encode_segment(&topic);
     template
         .split('/')
@@ -735,7 +745,7 @@ impl SweepFixture {
 
             let all_vec: Vec<String> = ALL_RIDER_SCOPES.iter().map(|s| (*s).to_string()).collect();
             let (all_scopes, _) = store
-                .issue(
+                .issue_with_stores(
                     "aa".repeat(32),
                     groups.clone(),
                     Some("sweep-all-scopes".to_string()),
@@ -745,6 +755,7 @@ impl SweepFixture {
                     None,
                     now,
                     all_vec,
+                    sweep_store_grants(),
                 )
                 .await
                 .expect("issue full-scope rider");
@@ -1193,7 +1204,23 @@ fn auth_table_covers_registry_and_non_registry_routes_and_matches_middleware_pre
                 &concrete,
                 &all_scopes,
                 &scratch_groups,
-            );
+            )
+            || rider_auth::rider_store_route_allowed(&method, &concrete, &sweep_store_grants());
+        let granted_store_path =
+            materialize_store_path(entry.path, SCRATCH_TEST_GROUP_ID, GRANTED_TEST_STORE);
+        assert_eq!(
+            rider_auth::rider_store_route_allowed(
+                &method,
+                &granted_store_path,
+                &sweep_store_grants()
+            ),
+            matches!(
+                entry.rider,
+                RiderAuth::ScratchStoreRead | RiderAuth::ScratchStoreWrite
+            ),
+            "{method} {} store-grant mismatch",
+            entry.path
+        );
 
         match entry.rider {
             RiderAuth::Exempt | RiderAuth::Denied => {
@@ -1271,8 +1298,11 @@ fn auth_table_covers_registry_and_non_registry_routes_and_matches_middleware_pre
                     &all_scopes,
                     &scratch_groups
                 ));
-                let scratch_path =
-                    materialize_scratch_store_path(entry.path, SCRATCH_TEST_GROUP_ID);
+                let scratch_path = materialize_store_path(
+                    entry.path,
+                    SCRATCH_TEST_GROUP_ID,
+                    rider_auth::SCRATCH_STORE_NAME,
+                );
                 assert!(rider_auth::rider_scratch_route_allowed(
                     &method,
                     &scratch_path,
@@ -1294,8 +1324,11 @@ fn auth_table_covers_registry_and_non_registry_routes_and_matches_middleware_pre
                     &all_scopes,
                     &scratch_groups
                 ));
-                let scratch_path =
-                    materialize_scratch_store_path(entry.path, SCRATCH_TEST_GROUP_ID);
+                let scratch_path = materialize_store_path(
+                    entry.path,
+                    SCRATCH_TEST_GROUP_ID,
+                    rider_auth::SCRATCH_STORE_NAME,
+                );
                 assert!(!rider_auth::rider_scratch_route_allowed(
                     &method,
                     &scratch_path,
@@ -1972,8 +2005,11 @@ async fn sweep_rider_deny_by_default_and_scope_matrix_all_routes() {
                 assert_json_error(status, &body, "scratch-non-topic");
 
                 // Granted group's derived scratch topic: scopeless -> 403; scratch:read -> passes middleware (404 unopened store).
-                let scratch_path =
-                    materialize_scratch_store_path(entry.path, SCRATCH_TEST_GROUP_ID);
+                let scratch_path = materialize_store_path(
+                    entry.path,
+                    SCRATCH_TEST_GROUP_ID,
+                    rider_auth::SCRATCH_STORE_NAME,
+                );
                 let req = build_request(
                     method.clone(),
                     &scratch_path,
@@ -2009,8 +2045,11 @@ async fn sweep_rider_deny_by_default_and_scope_matrix_all_routes() {
                 assert_json_error(status, &body, "scratch-read-granted");
             }
             RiderAuth::ScratchStoreWrite => {
-                let scratch_path =
-                    materialize_scratch_store_path(entry.path, SCRATCH_TEST_GROUP_ID);
+                let scratch_path = materialize_store_path(
+                    entry.path,
+                    SCRATCH_TEST_GROUP_ID,
+                    rider_auth::SCRATCH_STORE_NAME,
+                );
                 for (label, tok) in [
                     ("scratch-write-non-topic", fx.rider_all_scopes.as_str()),
                     (
@@ -2060,6 +2099,81 @@ async fn sweep_rider_deny_by_default_and_scope_matrix_all_routes() {
 
     fx.assert_no_denylisted_side_effects("sweep_rider_deny_by_default_and_scope_matrix_all_routes")
         .await;
+}
+
+/// #2878: through the router, a store grant reaches the key routes of the
+/// granted store only while this daemon is a member of the live group.
+#[tokio::test]
+async fn sweep_rider_store_grant_follows_the_live_group() {
+    let fx = SweepFixture::new().await;
+    let path =
+        |store: &str| materialize_store_path("/stores/:id/:key", SCRATCH_TEST_GROUP_ID, store);
+    let status = |method: HttpMethod, path: String, token: String| {
+        let body = (method == HttpMethod::PUT).then(|| r#"{"value":"c3dlZXA="}"#.to_string());
+        let request = build_request(method, &path, AuthHeader::Bearer(&token), body);
+        let (router, canaries) = (fx.router.clone(), fx.canaries.clone());
+        async move {
+            send_and_inspect(
+                &router,
+                request,
+                ResponseKind::Json,
+                &canaries,
+                "store-grant",
+            )
+            .await
+            .0
+        }
+    };
+    let methods = [HttpMethod::GET, HttpMethod::PUT, HttpMethod::DELETE];
+    for method in &methods {
+        assert_eq!(
+            status(
+                method.clone(),
+                path(GRANTED_TEST_STORE),
+                fx.rider_all_scopes.clone()
+            )
+            .await,
+            StatusCode::FORBIDDEN,
+            "{method}: this daemon is not in the group"
+        );
+    }
+
+    fx.state.named_groups.write().await.insert(
+        SCRATCH_TEST_GROUP_ID.to_string(),
+        x0x::groups::GroupInfo::new(
+            "sweep".to_string(),
+            String::new(),
+            fx.state.agent.agent_id(),
+            SCRATCH_TEST_GROUP_ID.to_string(),
+        ),
+    );
+    for method in &methods {
+        assert_eq!(
+            status(
+                method.clone(),
+                path(GRANTED_TEST_STORE),
+                fx.rider_all_scopes.clone()
+            )
+            .await,
+            StatusCode::NOT_FOUND,
+            "{method}: admitted, and the store is not open"
+        );
+        assert_eq!(
+            status(method.clone(), path("notes"), fx.rider_all_scopes.clone()).await,
+            StatusCode::FORBIDDEN,
+            "{method}: sibling store"
+        );
+        assert_eq!(
+            status(
+                method.clone(),
+                path(GRANTED_TEST_STORE),
+                fx.rider_scopeless.clone()
+            )
+            .await,
+            StatusCode::FORBIDDEN,
+            "{method}: no grant"
+        );
+    }
 }
 
 #[tokio::test]

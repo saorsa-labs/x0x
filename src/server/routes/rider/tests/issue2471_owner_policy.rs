@@ -153,6 +153,7 @@ impl Local {
                 token_hash: record.token_hash.clone(),
                 groups: Vec::new(),
                 scopes,
+                stores: Vec::new(),
             },
             record,
         }
@@ -1248,6 +1249,7 @@ async fn rider_without_dm_send_scope_learns_nothing_about_the_allow_policy() {
             token_hash,
             groups,
             scopes: vec!["inbox:read".to_string(), "dm:read".to_string()],
+            stores: Vec::new(),
         },
         record: rider.record.clone(),
     };
@@ -1317,6 +1319,7 @@ async fn rider_with_expired_delegation_learns_nothing_about_the_allow_policy() {
             token_hash: record.token_hash.clone(),
             groups: Vec::new(),
             scopes,
+            stores: Vec::new(),
         },
         record,
     };

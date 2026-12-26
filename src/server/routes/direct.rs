@@ -4518,6 +4518,7 @@ mod tests {
             token_hash: "00".repeat(32),
             groups: Vec::new(),
             scopes: vec!["dm:read".to_string(), "dm:send".to_string()],
+            stores: Vec::new(),
         };
         let r_list = direct_requests_list(
             State(Arc::clone(&state)),

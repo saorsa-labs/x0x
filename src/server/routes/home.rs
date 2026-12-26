@@ -5308,6 +5308,7 @@ pub(in crate::server::routes) mod tests {
             token_hash: "cd".repeat(32),
             groups: vec![home_id.clone()],
             scopes: Vec::new(),
+            stores: Vec::new(),
         };
         assert!(
             rider.rider_allows_group(&home_id),

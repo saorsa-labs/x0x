@@ -4149,6 +4149,7 @@ async fn issue_claude_rider_actor(rig: &DmWakeRig) -> crate::server::rider_auth:
         token_hash: record.token_hash,
         groups: record.groups,
         scopes: record.scopes,
+        stores: Vec::new(),
     }
 }
 
@@ -4185,6 +4186,7 @@ async fn issue_claude_rider_actor_at(
         token_hash: record.token_hash,
         groups: record.groups,
         scopes: record.scopes,
+        stores: Vec::new(),
     }
 }
 

@@ -648,11 +648,30 @@ async fn join_self_keyed_store(
     }
 }
 
+/// The refusal for a rider that may not use this store. `None` admits.
+async fn rider_store_refusal(
+    state: &AppState,
+    actor: Option<&Extension<ActorContext>>,
+    store_id: &str,
+    write: bool,
+) -> Option<(StatusCode, Json<serde_json::Value>)> {
+    let Some(Extension(actor @ ActorContext::Rider { .. })) = actor else {
+        return None;
+    };
+    let host = hex::encode(state.agent.agent_id().as_bytes());
+    let groups = state.named_groups.read().await;
+    crate::server::group_access::admit_rider_store_key(&groups, actor, &host, store_id, write).err()
+}
+
 /// GET /stores/:id/keys
 pub(in crate::server) async fn list_kv_keys(
+    actor: Option<Extension<ActorContext>>,
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-) -> impl IntoResponse {
+) -> (StatusCode, Json<serde_json::Value>) {
+    if let Some(refusal) = rider_store_refusal(&state, actor.as_ref(), &id, false).await {
+        return refusal;
+    }
     let handle = {
         let stores = state.kv_stores.read().await;
         let Some(handle) = stores.get(&id) else {
@@ -707,6 +726,9 @@ pub(in crate::server) async fn put_kv_value(
     Path((id, key)): Path<(String, String)>,
     Json(req): Json<PutValueRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
+    if let Some(refusal) = rider_store_refusal(&state, actor.as_ref(), &id, true).await {
+        return refusal;
+    }
     // #1094 P2: a rider's write is marked with its sub-agent id.
     let rider = match actor {
         Some(Extension(ActorContext::Rider { sub_agent_id, .. })) => Some(sub_agent_id),
@@ -837,9 +859,13 @@ fn writer_json(writer: Option<&x0x::kv::provenance::EntryWriter>) -> serde_json:
 
 /// GET /stores/:id/:key
 pub(in crate::server) async fn get_kv_value(
+    actor: Option<Extension<ActorContext>>,
     State(state): State<Arc<AppState>>,
     Path((id, key)): Path<(String, String)>,
-) -> impl IntoResponse {
+) -> (StatusCode, Json<serde_json::Value>) {
+    if let Some(refusal) = rider_store_refusal(&state, actor.as_ref(), &id, false).await {
+        return refusal;
+    }
     let handle = {
         let stores = state.kv_stores.read().await;
         let Some(handle) = stores.get(&id) else {
@@ -888,10 +914,14 @@ pub(in crate::server) struct DeleteValueQuery {
 
 /// DELETE /stores/:id/:key
 pub(in crate::server) async fn delete_kv_value(
+    actor: Option<Extension<ActorContext>>,
     State(state): State<Arc<AppState>>,
     Path((id, key)): Path<(String, String)>,
     Query(query): Query<DeleteValueQuery>,
 ) -> (StatusCode, Json<serde_json::Value>) {
+    if let Some(refusal) = rider_store_refusal(&state, actor.as_ref(), &id, true).await {
+        return refusal;
+    }
     let publish_absent = match query.absent.as_deref() {
         None => false,
         Some("publish") => true,
@@ -2511,7 +2541,8 @@ pub(in crate::server) async fn create_group_kv_store(
     // Issue #1094 / ADR 0075 decision 5: a rider may open ONLY the
     // `scratch` store, and only with the `scratch:read_write` scope (the
     // auth middleware admits the route on that scope; this is the
-    // name-level half of the check, on the resolved binding).
+    // name-level half of the check, on the resolved binding). A store grant
+    // (#2878) covers keys and never this route.
     if let crate::server::rider_auth::ActorContext::Rider { scopes, .. } = &actor {
         if binding.name != crate::server::rider_auth::SCRATCH_STORE_NAME {
             return forbidden("riders may open only the scratch store");
@@ -4471,6 +4502,7 @@ mod tests {
             token_hash: "hash".to_string(),
             groups: vec![group_id.clone()],
             scopes: Vec::new(),
+            stores: Vec::new(),
         };
         let (code, _) = list_legacy_page_imports(
             State(Arc::clone(&state)),
@@ -7479,6 +7511,7 @@ mod tests {
                 token_hash: "hash".to_string(),
                 groups,
                 scopes,
+                stores: Vec::new(),
             }
         };
         let rw = vec!["scratch:read_write".to_string()];
@@ -7543,6 +7576,132 @@ mod tests {
             Some(expected_topic.as_str()),
             "the scratch topic is deterministic from the stable id"
         );
+    }
+
+    /// Issue #2878: a write grant on `canvas` reads and writes its keys and
+    /// nothing else. It does not open or create a store, does not reach a
+    /// sibling store, and ends when this daemon loses the group.
+    #[tokio::test]
+    async fn rider_store_grant_reaches_keys_of_one_live_group_store() {
+        use crate::server::rider_auth::ActorContext;
+        use x0x_api::harness::{DataAccess, RiderStoreGrant};
+
+        let (state, _dir) = encrypted_store_test_state().await;
+        let gid = "9a".repeat(16);
+        seed_group(&state, &gid, state.agent.agent_id()).await;
+        let mut topics = Vec::new();
+        for name in ["canvas", "notes"] {
+            let (code, resp) = create_group_kv_store(
+                State(Arc::clone(&state)),
+                Path(gid.clone()),
+                Extension(ActorContext::Owner { durable: true }),
+                Json(CreateGroupStoreRequest {
+                    name: name.to_string(),
+                }),
+            )
+            .await;
+            assert_eq!(code, StatusCode::CREATED, "{resp:?}");
+            topics.push(resp.0["topic"].as_str().expect("topic").to_string());
+        }
+        let (canvas, notes) = (topics[0].clone(), topics[1].clone());
+        let rider = |access: Option<DataAccess>| ActorContext::Rider {
+            sub_agent_id: "aa".repeat(32),
+            token_id: 1,
+            token_hash: "hash".to_string(),
+            groups: vec![gid.clone()],
+            scopes: vec!["scratch:read_write".to_string()],
+            stores: access
+                .map(|access| RiderStoreGrant {
+                    group: gid.clone(),
+                    store: "canvas".to_string(),
+                    access,
+                })
+                .into_iter()
+                .collect(),
+        };
+        let put = |actor: ActorContext, topic: String| {
+            put_kv_value(
+                Some(Extension(actor)),
+                State(Arc::clone(&state)),
+                Path((topic, "k".to_string())),
+                Json(PutValueRequest {
+                    value: BASE64.encode(b"v"),
+                    content_type: None,
+                }),
+            )
+        };
+        let get = |actor: ActorContext, topic: String| {
+            get_kv_value(
+                Some(Extension(actor)),
+                State(Arc::clone(&state)),
+                Path((topic, "k".to_string())),
+            )
+        };
+        let list = |actor: ActorContext, topic: String| {
+            list_kv_keys(
+                Some(Extension(actor)),
+                State(Arc::clone(&state)),
+                Path(topic),
+            )
+        };
+        let remove = |actor: ActorContext, topic: String| {
+            delete_kv_value(
+                Some(Extension(actor)),
+                State(Arc::clone(&state)),
+                Path((topic, "k".to_string())),
+                Query(DeleteValueQuery::default()),
+            )
+        };
+        let (rw, ro) = (Some(DataAccess::Rw), Some(DataAccess::Ro));
+
+        assert_eq!(
+            put(rider(None), canvas.clone()).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            get(rider(None), canvas.clone()).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            put(rider(ro), canvas.clone()).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert!(put(rider(rw), canvas.clone()).await.0.is_success());
+        assert_eq!(get(rider(ro), canvas.clone()).await.0, StatusCode::OK);
+        assert_eq!(list(rider(ro), canvas.clone()).await.0, StatusCode::OK);
+        assert_eq!(
+            remove(rider(ro), canvas.clone()).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert!(remove(rider(rw), canvas.clone()).await.0.is_success());
+
+        for refused in [
+            put(rider(rw), notes.clone()).await.0,
+            get(rider(rw), notes.clone()).await.0,
+            list(rider(rw), notes.clone()).await.0,
+            remove(rider(rw), notes.clone()).await.0,
+        ] {
+            assert_eq!(refused, StatusCode::FORBIDDEN, "sibling store");
+        }
+        for name in ["canvas", "brand-new"] {
+            let (code, _) = create_group_kv_store(
+                State(Arc::clone(&state)),
+                Path(gid.clone()),
+                Extension(rider(rw)),
+                Json(CreateGroupStoreRequest {
+                    name: name.to_string(),
+                }),
+            )
+            .await;
+            assert_eq!(code, StatusCode::FORBIDDEN, "a grant does not open {name}");
+        }
+
+        state.named_groups.write().await.remove(&gid);
+        assert_eq!(
+            get(rider(rw), canvas.clone()).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(put(rider(rw), canvas).await.0, StatusCode::FORBIDDEN);
     }
 
     /// WHY (#1094 acceptance, "only ciphertext on the wire for a
@@ -7726,6 +7885,7 @@ mod tests {
             "{body}"
         );
         let response = delete_kv_value(
+            None,
             State(Arc::clone(&state)),
             Path((binding.topic.clone(), "before".to_string())),
             Query(DeleteValueQuery::default()),
@@ -8161,6 +8321,7 @@ mod tests {
         let get_response = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             get_kv_value(
+                None,
                 State(Arc::clone(&state)),
                 Path((binding.topic.clone(), "visible".to_string())),
             ),
@@ -8177,7 +8338,7 @@ mod tests {
             .insert(binding.topic.clone(), handle);
         let keys_response = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            list_kv_keys(State(Arc::clone(&state)), Path(binding.topic.clone())),
+            list_kv_keys(None, State(Arc::clone(&state)), Path(binding.topic.clone())),
         )
         .await
         .expect("keys listing must not deadlock")
@@ -8488,6 +8649,7 @@ mod tests {
 
         handle.sync_fail_next_publish_for_test().await;
         let (del_status, Json(del_body)) = delete_kv_value(
+            None,
             State(Arc::clone(&state)),
             Path((topic, key)),
             Query(DeleteValueQuery { absent: None }),

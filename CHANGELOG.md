@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Rider store grants (#2878):** the owner can grant a rider token existing group stores besides `scratch`.
+  - `POST /owner/riders` takes `stores: [{group, store, access: "ro"|"rw"}]`, default empty. The CLI has `x0x owner riders issue --store` and `x0x harness renew --add-store` / `--remove-store`.
+  - A grant covers the keys of one store while this daemon is a member of the live group. It never opens, creates, joins or lists stores.
+  - The stores at mint are an immutable ceiling, and an empty ceiling allows none. A family with store grants needs a new `x0x.rider-delegation.v3` proof to refresh, so update `x0x` on the harness first. Other families still refresh on v2. `scratch:*` scopes are unchanged.
+
 ## [0.68.0] - 2026-12-25
 
 ### Breaking and behaviour changes

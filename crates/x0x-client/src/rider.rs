@@ -3,9 +3,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use x0x_api::harness::{RIDER_INBOX_DEFAULT_LIMIT, RIDER_INBOX_MAX_LIMIT};
+use x0x_api::harness::{
+    DataAccess, RiderStoreGrant, RIDER_INBOX_DEFAULT_LIMIT, RIDER_INBOX_MAX_LIMIT,
+};
 use x0x_identity::identity::AgentKeypair;
-use x0x_identity::rider::sign_rider_delegation_v2;
+use x0x_identity::rider::{sign_rider_delegation_v2, sign_rider_delegation_v3, RiderStoreClaim};
 
 use crate::http::{build_http_client, resolve_base_url, DIRECT_SEND_TIMEOUT};
 
@@ -36,6 +38,9 @@ pub struct HarnessLocalState {
     pub max_refresh_until: Option<u64>,
     pub groups: Vec<String>,
     pub scopes: Vec<String>,
+    /// Store grants besides scratch. Absent in state written before 0.69.
+    #[serde(default)]
+    pub stores: Vec<RiderStoreGrant>,
     pub bin: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bin_path: Option<String>,
@@ -335,14 +340,42 @@ impl RiderClient {
             not_after,
         )
         .map_err(|e| anyhow::anyhow!("sign v2 delegation failed: {e}"))?;
+        let mut stores = self.state.stores.clone();
+        stores.retain(|grant| self.state.groups.contains(&grant.group));
+        let claims: Vec<RiderStoreClaim> = stores
+            .iter()
+            .map(|grant| RiderStoreClaim {
+                group: grant.group.clone(),
+                store: grant.store.clone(),
+                write: grant.access == DataAccess::Rw,
+            })
+            .collect();
+        // Always sent: a daemon before 0.69 ignores the store fields.
+        let (proof_b64, proof_signature) = sign_rider_delegation_v3(
+            &kp,
+            &self.state.daemon_agent_id,
+            &self.state.groups,
+            &self.state.scopes,
+            &claims,
+            self.state.family_id,
+            self.state.token_id,
+            next_seq,
+            not_after,
+        )
+        .map_err(|e| anyhow::anyhow!("sign v3 store proof failed: {e}"))?;
 
         let body = serde_json::json!({
             "groups": self.state.groups,
             "scopes": self.state.scopes,
+            "stores": stores,
             "ttl_secs": ttl_secs,
             "delegation": {
                 "payload_b64": payload_b64,
                 "signature": signature,
+            },
+            "store_proof": {
+                "payload_b64": proof_b64,
+                "signature": proof_signature,
             }
         });
         let resp = self
@@ -372,6 +405,12 @@ impl RiderClient {
             if reason == "refresh_envelope_exhausted" {
                 bail!(
                     "refresh envelope exhausted ({err}); run `x0x harness renew {}`",
+                    self.label
+                );
+            }
+            if reason == "store_widening" {
+                bail!(
+                    "saved store grants exceed the token's ceiling ({err}); run `x0x harness renew {}`",
                     self.label
                 );
             }
@@ -530,6 +569,7 @@ mod tests {
             max_refresh_until: None,
             groups: vec!["cc".repeat(32)],
             scopes: vec!["inbox:read".to_string()],
+            stores: Vec::new(),
             bin: label.to_string(),
             bin_path: None,
             cwd: None,

@@ -115,6 +115,7 @@ async fn enrol_rider(
             token_hash: record.token_hash,
             groups: groups.to_vec(),
             scopes,
+            stores: Vec::new(),
         },
     })
 }

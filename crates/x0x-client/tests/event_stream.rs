@@ -369,6 +369,7 @@ async fn rider_stream_resumes_from_the_cursor_of_the_last_frame() {
         max_refresh_until: None,
         groups: Vec::new(),
         scopes: Vec::new(),
+        stores: Vec::new(),
         bin: "claude".to_string(),
         bin_path: None,
         cwd: None,

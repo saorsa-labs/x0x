@@ -83,6 +83,7 @@ async fn put(
 async fn get(state: &Arc<AppState>, topic: &str, key: &str) -> serde_json::Value {
     let (status, body) = json_of(
         get_kv_value(
+            None,
             State(Arc::clone(state)),
             Path((topic.to_string(), key.to_string())),
         )
@@ -129,6 +130,7 @@ async fn issue1094_p2_a_rider_write_names_the_rider() {
         token_hash: "00".repeat(32),
         groups: vec!["2b".repeat(16)],
         scopes: vec!["scratch:read_write".to_string()],
+        stores: Vec::new(),
     };
     assert!(put(&state, Some(actor), &topic, "todo").await.is_success());
     let body = get(&state, &topic, "todo").await;
@@ -168,6 +170,7 @@ async fn issue1094_p2_get_pairs_content_type_with_its_writer() {
         token_hash: "11".repeat(32),
         groups: vec!["2b".repeat(16)],
         scopes: vec!["scratch:read_write".to_string()],
+        stores: Vec::new(),
     };
     let status = put_kv_value(
         Some(Extension(actor)),

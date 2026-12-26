@@ -527,6 +527,7 @@ async fn post_report_route_refuses_a_rider() {
         token_hash: "11".repeat(32),
         groups: Vec::new(),
         scopes: Vec::new(),
+        stores: Vec::new(),
     };
     let (status, body) = body_json(
         create_report(
@@ -1425,6 +1426,7 @@ async fn received_report_routes_list_and_get() {
         token_hash: "0".repeat(64),
         groups: Vec::new(),
         scopes: Vec::new(),
+        stores: Vec::new(),
     };
     let (status, rider_body) = body_json(
         list_reports(

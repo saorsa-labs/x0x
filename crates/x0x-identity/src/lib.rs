@@ -28,6 +28,7 @@ pub use profile::{
     OWNER_PROFILE_FILE,
 };
 pub use rider::{
-    push_len_prefixed_str, rider_delegation_v2_bytes, sign_rider_delegation_v2, RiderSignError,
-    RIDER_DELEGATION_V2_DOMAIN,
+    push_len_prefixed_str, rider_delegation_v2_bytes, rider_delegation_v3_bytes,
+    sign_rider_delegation_v2, sign_rider_delegation_v3, RiderSignError, RiderStoreClaim,
+    RIDER_DELEGATION_V2_DOMAIN, RIDER_DELEGATION_V3_DOMAIN,
 };

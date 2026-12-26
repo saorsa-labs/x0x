@@ -1713,6 +1713,7 @@ pub(super) mod test_daemon {
                 max_refresh_until: None,
                 groups: vec!["g1".to_string()],
                 scopes: scopes.iter().map(|s| (*s).to_string()).collect(),
+                stores: Vec::new(),
                 bin: "claude".to_string(),
                 bin_path: None,
                 cwd: None,

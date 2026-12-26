@@ -2180,6 +2180,7 @@ mod tests {
                 token_hash: "cc".repeat(32),
                 groups: Vec::new(),
                 scopes: Vec::new(),
+                stores: Vec::new(),
             },
         ] {
             let count = super::super::direct::release_queued_dms_for_grant(

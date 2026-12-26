@@ -23,6 +23,7 @@ use std::process::ExitCode;
 
 use x0x::cli::commands;
 use x0x::cli::{DaemonClient, OutputFormat};
+use x0x_api::harness::RiderStoreGrant;
 
 const ROOT_HELP_TEMPLATE: &str = "\
 {about-with-newline}
@@ -1306,6 +1307,13 @@ enum HarnessSub {
         /// Rider scopes to remove from the harness's renewed token (can remove defaults).
         #[arg(long = "remove-scope", value_name = "SCOPE")]
         remove_scopes: Vec<String>,
+        /// Existing group store to grant, with `ro` or `rw` key access (repeatable).
+        /// The harness must already be granted the group.
+        #[arg(long = "add-store", value_name = "GROUP_ID:STORE:ro|rw", value_parser = RiderStoreGrant::parse_cli)]
+        add_stores: Vec<RiderStoreGrant>,
+        /// Store grant to remove from the harness's renewed token (repeatable).
+        #[arg(long = "remove-store", value_name = "GROUP_ID:STORE", value_parser = commands::harness::parse_store_name_cli)]
+        remove_stores: Vec<(String, String)>,
     },
     /// Join a named group on the daemon via invite and renew the harness token with that group granted.
     GrantGroup {
@@ -2088,6 +2096,10 @@ enum OwnerRidersSub {
         /// The only defined scope is `gui:show`.
         #[arg(long = "scope", value_name = "SCOPE")]
         scopes: Vec<String>,
+        /// Existing group store the token may use, with `ro` or `rw` key
+        /// access (repeatable). Its group must also be passed as --group.
+        #[arg(long = "store", value_name = "GROUP_ID:STORE:ro|rw", value_parser = RiderStoreGrant::parse_cli)]
+        stores: Vec<RiderStoreGrant>,
         /// Base64 canonical rider-delegation payload
         /// (`rider_delegation_bytes(sub, daemon, scopes, not_after)`,
         /// ADR-0039 review r3 option B). REQUIRED together with
@@ -4756,6 +4768,7 @@ async fn run(
                         delegation_payload_b64,
                         delegation_signature,
                         scopes,
+                        stores,
                     }),
             }) => {
                 commands::identity::owner_riders_issue(
@@ -4767,6 +4780,7 @@ async fn run(
                     delegation_payload_b64.as_deref(),
                     delegation_signature.as_deref(),
                     &scopes,
+                    &stores,
                 )
                 .await
             }
@@ -6159,6 +6173,8 @@ async fn run(
                 ttl_days,
                 add_scopes,
                 remove_scopes,
+                add_stores,
+                remove_stores,
             } => {
                 commands::harness::renew(
                     &client,
@@ -6167,6 +6183,8 @@ async fn run(
                     ttl_days,
                     &add_scopes,
                     &remove_scopes,
+                    &add_stores,
+                    &remove_stores,
                 )
                 .await
             }
