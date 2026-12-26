@@ -2521,7 +2521,7 @@ mod s5_bit2_tests {
             let _guard = poisoned.inner.lock().expect("lock for deliberate poison");
             panic!("deliberate poison");
         });
-        for index in [31, 32, 63] {
+        for index in [32, 33, 63] {
             let required = (1_u64 << index, "future_v1");
             let store = CapabilityStore::new();
             let unavailable = |store: &CapabilityStore, at| {
@@ -2548,6 +2548,49 @@ mod s5_bit2_tests {
                 store.require_capability_at(&recipient, required, now),
                 Err(DmError::RecipientUpgradeRequired {
                     capability: "future_v1"
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn connect_request_bit_needs_both_routes_and_a_verified_advert() {
+        use crate::connect_requests::{CONNECT_ACCEPT_DM_PREFIX, CONNECT_REQUEST_DM_PREFIX};
+        use crate::dm::DmError;
+        let bit = CapabilityRegistry::CONNECT_REQUEST_V1;
+        assert!(!CapabilityRegistry::current().supports(bit));
+        for one in [CONNECT_REQUEST_DM_PREFIX, CONNECT_ACCEPT_DM_PREFIX] {
+            assert!(!CapabilityRegistry::advertised([one]).supports(bit));
+        }
+        let both = [CONNECT_REQUEST_DM_PREFIX, CONNECT_ACCEPT_DM_PREFIX];
+        assert!(CapabilityRegistry::advertised(both).supports(bit));
+
+        let recipient = AgentId([9; 32]);
+        let machine = MachineId([7; 32]);
+        for payload in both {
+            let store = CapabilityStore::new();
+            let now = Instant::now();
+            let require = |at| store.require_payload_capability_at(&recipient, payload, at);
+            let unavailable = |result| {
+                matches!(
+                    result,
+                    Err(DmError::RecipientCapabilityUnavailable {
+                        capability: "connect_request_v1"
+                    })
+                )
+            };
+            assert!(unavailable(require(now)), "no advert");
+            let sent_at = now_unix_ms();
+            assert!(store.insert(recipient, machine, caps_with(bit), sent_at));
+            require(now).expect("a current advert with the bit");
+            let after_ttl = now + Duration::from_secs(ADVERT_CACHE_TTL_SECS + 1);
+            assert!(unavailable(require(after_ttl)), "expired advert");
+            let v068 = caps_with((1 << 30) - 1);
+            assert!(store.insert(recipient, machine, v068, sent_at + 1));
+            assert!(matches!(
+                require(now),
+                Err(DmError::RecipientUpgradeRequired {
+                    capability: "connect_request_v1"
                 })
             ));
         }
@@ -2736,6 +2779,66 @@ mod owner_rider_capability_tests {
                 capability: "wire_v4_envelope"
             })
         ));
+    }
+}
+
+#[cfg(test)]
+mod typing_capability_tests {
+    use super::*;
+    use crate::dm::{CapabilityRegistry, DmCapabilities, DmError};
+
+    /// #2879: bit 32 fails closed for an unknown recipient, an expired advert
+    /// and a poisoned lock. A v0.68 advert (bits 0-29) is refused as well.
+    #[test]
+    fn typing_bit_32_fails_closed_without_a_current_advert() {
+        assert_eq!(CapabilityRegistry::TYPING_INDICATORS_V1, 1 << 32);
+        assert!(CapabilityRegistry::current().supports(CapabilityRegistry::TYPING_INDICATORS_V1));
+
+        let store = CapabilityStore::new();
+        let recipient = AgentId([32; 32]);
+        let machine = MachineId([7; 32]);
+        let payload = crate::typing::encode_typing(true);
+        let now = Instant::now();
+        let unavailable = |store: &CapabilityStore, at| {
+            matches!(
+                store.require_payload_capability_at(&recipient, &payload, at),
+                Err(DmError::RecipientCapabilityUnavailable {
+                    capability: "typing_indicators_v1"
+                })
+            )
+        };
+        assert!(unavailable(&store, now), "no advert");
+
+        let sent_at = now_unix_ms();
+        let ready = DmCapabilities::v2_durable_gossip_ready(vec![42; 1184]);
+        assert!(store.insert(recipient, machine, ready.clone(), sent_at));
+        store
+            .require_payload_capability_at(&recipient, &payload, now)
+            .expect("a v0.69 advert passes");
+        assert!(
+            unavailable(&store, now + Duration::from_secs(ADVERT_CACHE_TTL_SECS + 1)),
+            "expired advert"
+        );
+
+        let mut v068 = ready;
+        v068.application_registry = CapabilityRegistry {
+            version: 1,
+            bits: (1 << 30) - 1,
+        };
+        assert!(store.insert(recipient, machine, v068, sent_at + 1));
+        assert!(matches!(
+            store.require_payload_capability_at(&recipient, &payload, now),
+            Err(DmError::RecipientUpgradeRequired {
+                capability: "typing_indicators_v1"
+            })
+        ));
+
+        let poisoned = CapabilityStore::new();
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = poisoned.inner.lock().expect("lock for deliberate poison");
+            panic!("deliberate poison");
+        });
+        assert!(unavailable(&poisoned, now), "poisoned lock");
     }
 }
 

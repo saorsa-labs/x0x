@@ -1,5 +1,5 @@
 {
-  "endpoint_count": 265,
+  "endpoint_count": 271,
   "endpoints": [
     {
       "category": "status",
@@ -2258,6 +2258,90 @@
       }
     },
     {
+      "category": "contacts",
+      "cli_name": "contacts requests list",
+      "description": "List received contact requests that wait for a decision",
+      "method": "GET",
+      "path": "/contact-requests",
+      "request": {
+        "kind": "none"
+      }
+    },
+    {
+      "category": "contacts",
+      "cli_name": "contacts requests send",
+      "description": "Send a contact request with this agent's signed card",
+      "method": "POST",
+      "path": "/contact-requests",
+      "request": {
+        "fields": [
+          {
+            "cli": "AGENT_ID",
+            "in": "body",
+            "name": "agent_id",
+            "required": true
+          },
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "to_user_id",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "note",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "card_link",
+            "required": false
+          }
+        ],
+        "kind": "fields"
+      }
+    },
+    {
+      "category": "contacts",
+      "cli_name": "contacts requests outbound",
+      "description": "List sent contact requests that an accept can still answer",
+      "method": "GET",
+      "path": "/contact-requests/outbound",
+      "request": {
+        "kind": "none"
+      }
+    },
+    {
+      "category": "contacts",
+      "cli_name": "contacts requests accept",
+      "description": "Accept a contact request: allow the agent's direct messages and send it this agent's signed card",
+      "method": "POST",
+      "path": "/contact-requests/:agent_id/accept",
+      "request": {
+        "fields": [
+          {
+            "cli": "REQUEST_ID",
+            "in": "body",
+            "name": "request_id",
+            "required": true
+          }
+        ],
+        "kind": "fields"
+      }
+    },
+    {
+      "category": "contacts",
+      "cli_name": "contacts requests dismiss",
+      "description": "Dismiss a contact request without telling the sender, and drop its requests for 30 days",
+      "method": "DELETE",
+      "path": "/contact-requests/:agent_id",
+      "request": {
+        "kind": "none"
+      }
+    },
+    {
       "category": "machines",
       "cli_name": "machines list",
       "description": "List machines for contact",
@@ -2483,6 +2567,30 @@
             "cli": "--to-rider",
             "in": "body",
             "name": "target_sub_agent_id",
+            "required": false
+          }
+        ],
+        "kind": "fields"
+      }
+    },
+    {
+      "category": "direct",
+      "cli_name": "direct typing",
+      "description": "Send one ephemeral typing indicator on a live direct connection (needs typing_indicators_enabled; never dials, queues or stores)",
+      "method": "POST",
+      "path": "/direct/typing",
+      "request": {
+        "fields": [
+          {
+            "cli": "AGENT_ID",
+            "in": "body",
+            "name": "agent_id",
+            "required": true
+          },
+          {
+            "cli": "bool-value",
+            "in": "body",
+            "name": "active",
             "required": false
           }
         ],
@@ -4339,6 +4447,12 @@
             "cli": "default",
             "in": "query",
             "name": "include_protocol",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "include_typing",
             "required": false
           }
         ],

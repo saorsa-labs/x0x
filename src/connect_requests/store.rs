@@ -398,7 +398,7 @@ fn from_i64(v: i64) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::tests::{make_req, OWNER};
     use super::super::{
         AcceptError, ConnectRequestQueue, OutboundError, QueueOutcome, MAX_PER_SENDER_PER_DAY,
@@ -441,7 +441,7 @@ mod tests {
     }
 
     /// Makes every write to `table` fail, through a second connection.
-    fn break_writes(path: &Path, table: &str, op: &str) {
+    pub(in crate::connect_requests) fn break_writes(path: &Path, table: &str, op: &str) {
         Connection::open(path)
             .expect("open")
             .execute_batch(&format!(

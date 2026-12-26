@@ -265,6 +265,24 @@ pub enum DmAllowError {
     Storage(#[from] std::io::Error),
 }
 
+/// What [`ContactStore::admit_from_card`] changed, so that it can be undone.
+#[derive(Debug)]
+pub struct CardAdmission {
+    allow: DmAllowRecord,
+    previous_allow: Option<DmAllowRecord>,
+    admitted: Contact,
+    previous: Option<Contact>,
+    previous_card_time: Option<u64>,
+}
+
+/// When the card that last set a contact's card fields was created.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CardTimeRecord {
+    agent_id: AgentId,
+    /// Unix seconds, from the signed card.
+    created_at: u64,
+}
+
 /// Shortest time between two saves that only an identity announcement caused.
 const ANNOUNCE_SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -285,6 +303,9 @@ pub struct ContactStore {
     local_labels: HashSet<[u8; 32]>,
     /// Local DM-allow records. Never holds a blocked or revoked agent.
     dm_allows: HashMap<[u8; 32], DmAllowRecord>,
+    /// `created_at` of the card each contact's label and capabilities come
+    /// from. A contact stored by an older daemon has no entry.
+    card_times: HashMap<[u8; 32], u64>,
     /// Whether the one-time removal of announce-created contacts has run.
     announce_prune_done: bool,
     storage_path: PathBuf,
@@ -308,6 +329,8 @@ struct ContactsFile {
     local_labels: Vec<AgentId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     dm_allows: Vec<DmAllowRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    card_times: Vec<CardTimeRecord>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     announce_prune_done: bool,
 }
@@ -332,6 +355,7 @@ impl ContactStore {
             interactions: HashMap::new(),
             local_labels: HashSet::new(),
             dm_allows: HashMap::new(),
+            card_times: HashMap::new(),
             announce_prune_done: false,
             storage_path,
             change_notify: None,
@@ -408,6 +432,7 @@ impl ContactStore {
             self.interactions.remove(&agent_id.0);
             self.local_labels.remove(&agent_id.0);
             self.dm_allows.remove(&agent_id.0);
+            self.card_times.remove(&agent_id.0);
             let _ = self.save();
         }
         result
@@ -480,6 +505,126 @@ impl ContactStore {
         }
         self.restore_dm_allow(&written.agent_id, previous);
         self.save()
+    }
+
+    /// Add the contact of an approved contact request: at most `Known`, with a
+    /// local DM-allow bound to `owner`. The caller has verified `card`, and
+    /// that it is the card of `agent_id`.
+    ///
+    /// An existing trust level is never lowered, and a label the local user set
+    /// stays. The card replaces a stored label or capability only if it is newer
+    /// than the card that one came from. When that is unknown, it only fills in
+    /// what is missing.
+    ///
+    /// # Errors
+    ///
+    /// [`DmAllowError::Blocked`] for a blocked or revoked agent, and
+    /// [`DmAllowError::Storage`] when the contacts file cannot be written.
+    /// Neither changes the store.
+    pub fn admit_from_card(
+        &mut self,
+        agent_id: &AgentId,
+        card: &crate::groups::card::AgentCard,
+        owner: Option<UserId>,
+    ) -> Result<CardAdmission, DmAllowError> {
+        if self.is_blocked(agent_id) || self.is_revoked(agent_id) {
+            return Err(DmAllowError::Blocked);
+        }
+        let now = now_secs();
+        let previous = self.get(agent_id).cloned();
+        let previous_card_time = self.card_times.get(&agent_id.0).copied();
+        let is_newer =
+            previous.is_none() || previous_card_time.is_some_and(|time| card.created_at > time);
+        let mut contact = previous.clone().unwrap_or_else(|| Contact {
+            agent_id: *agent_id,
+            trust_level: TrustLevel::Unknown,
+            label: None,
+            added_at: now,
+            last_seen: None,
+            identity_type: IdentityType::default(),
+            machines: Vec::new(),
+            dm_capabilities: None,
+        });
+        if contact.trust_level == TrustLevel::Unknown {
+            contact.trust_level = TrustLevel::Known;
+        }
+        if contact.identity_type == IdentityType::Anonymous {
+            contact.identity_type = IdentityType::Known;
+        }
+        let may_label = is_newer && !self.local_labels.contains(&agent_id.0);
+        if (may_label || contact.label.is_none()) && !card.display_name.trim().is_empty() {
+            contact.label = Some(card.display_name.clone());
+        }
+        if (is_newer || contact.dm_capabilities.is_none()) && card.dm_capabilities.is_some() {
+            contact.dm_capabilities.clone_from(&card.dm_capabilities);
+        }
+        if is_newer {
+            self.card_times.insert(agent_id.0, card.created_at);
+        }
+        let allow = DmAllowRecord {
+            agent_id: *agent_id,
+            owner,
+            allowed_at: now,
+        };
+        let admission = CardAdmission {
+            allow,
+            previous_allow: self.dm_allows.insert(agent_id.0, allow),
+            admitted: contact.clone(),
+            previous,
+            previous_card_time,
+        };
+        self.contacts.insert(agent_id.0, contact);
+        if let Err(error) = self.save() {
+            self.revert_admission(admission);
+            return Err(error.into());
+        }
+        Ok(admission)
+    }
+
+    /// Undo [`Self::admit_from_card`]. Does nothing if the DM-allow, the trust
+    /// level or the label changed since: a later decision, such as a block, stays.
+    ///
+    /// # Errors
+    ///
+    /// When the contacts file cannot be written.
+    pub fn undo_admission(&mut self, admission: CardAdmission) -> std::io::Result<()> {
+        let agent_id = admission.allow.agent_id;
+        let untouched = self.dm_allow(&agent_id) == Some(admission.allow)
+            && self.get(&agent_id).is_some_and(|contact| {
+                contact.trust_level == admission.admitted.trust_level
+                    && contact.label == admission.admitted.label
+            });
+        if !untouched {
+            return Ok(());
+        }
+        self.revert_admission(admission);
+        self.save()
+    }
+
+    fn revert_admission(&mut self, admission: CardAdmission) {
+        let agent_id = admission.allow.agent_id;
+        self.restore_dm_allow(&agent_id, admission.previous_allow);
+        match admission.previous_card_time {
+            Some(time) => self.card_times.insert(agent_id.0, time),
+            None => self.card_times.remove(&agent_id.0),
+        };
+        match (admission.previous, self.contacts.get_mut(&agent_id.0)) {
+            (Some(previous), Some(contact)) => {
+                contact.trust_level = previous.trust_level;
+                contact.identity_type = previous.identity_type;
+                contact.label = previous.label;
+                contact.dm_capabilities = previous.dm_capabilities;
+            }
+            _ => {
+                self.contacts.remove(&agent_id.0);
+            }
+        }
+    }
+
+    /// Record that the card fields of `agent_id` come from a card created at
+    /// `created_at`. The next save writes it.
+    pub fn set_card_time(&mut self, agent_id: &AgentId, created_at: u64) {
+        self.card_times.insert(agent_id.0, created_at);
     }
 
     fn restore_dm_allow(&mut self, agent_id: &AgentId, previous: Option<DmAllowRecord>) {
@@ -796,6 +941,7 @@ impl ContactStore {
             .map(|agent| agent.0)
             .collect();
         for agent in &doomed {
+            self.card_times.remove(agent);
             self.contacts.remove(agent);
         }
         if !doomed.is_empty() {
@@ -983,6 +1129,14 @@ impl ContactStore {
                 .collect(),
             local_labels: self.local_labels.iter().copied().map(AgentId).collect(),
             dm_allows: self.dm_allows.values().copied().collect(),
+            card_times: self
+                .card_times
+                .iter()
+                .map(|(agent, created_at)| CardTimeRecord {
+                    agent_id: AgentId(*agent),
+                    created_at: *created_at,
+                })
+                .collect(),
             announce_prune_done: self.announce_prune_done,
         };
         let json = serde_json::to_string_pretty(&file)
@@ -1016,6 +1170,11 @@ impl ContactStore {
             .into_iter()
             .map(|record| (record.agent_id.0, record))
             .collect();
+        self.card_times = file
+            .card_times
+            .into_iter()
+            .map(|record| (record.agent_id.0, record.created_at))
+            .collect();
         self.announce_prune_done = file.announce_prune_done;
         Ok(())
     }
@@ -1039,6 +1198,106 @@ mod tests {
         // Use a random machine keypair to generate a unique machine id for tests
         let kp = crate::identity::MachineKeypair::generate().expect("keygen");
         kp.machine_id()
+    }
+
+    fn card(agent: AgentId, name: &str, created_at: u64) -> crate::groups::card::AgentCard {
+        let mut card =
+            crate::groups::card::AgentCard::new(name.to_string(), &agent, &hex::encode([7; 32]));
+        card.created_at = created_at;
+        card.dm_capabilities = Some(crate::dm::DmCapabilities::v1_gossip_ready(vec![1; 1184]));
+        card
+    }
+
+    #[test]
+    fn card_admission_makes_a_known_contact_and_survives_a_reload() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("contacts.json");
+        let agent = test_agent_id();
+        let owner = Some(UserId([3; 32]));
+        let mut store = ContactStore::new(path.clone());
+        store
+            .admit_from_card(&agent, &card(agent, "Alice", 100), owner)
+            .expect("admit");
+
+        let mut store = ContactStore::new(path);
+        let contact = store.get(&agent).expect("contact");
+        assert_eq!(contact.trust_level, TrustLevel::Known);
+        assert_eq!(contact.label.as_deref(), Some("Alice"));
+        assert_eq!(store.local_label(&agent), None);
+        assert_eq!(store.dm_allow(&agent).map(|allow| allow.owner), Some(owner));
+
+        // The card time was kept: an older card changes nothing, a newer one does.
+        for (name, created_at, label) in [("Old", 99, "Alice"), ("New", 101, "New")] {
+            store
+                .admit_from_card(&agent, &card(agent, name, created_at), owner)
+                .expect("admit");
+            let contact = store.get(&agent).expect("contact");
+            assert_eq!(contact.label.as_deref(), Some(label));
+        }
+    }
+
+    #[test]
+    fn card_admission_respects_local_decisions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = ContactStore::new(dir.path().join("contacts.json"));
+        let trusted = test_agent_id();
+        store.set_trust(&trusted, TrustLevel::Trusted);
+        let mut contact = store.get(&trusted).cloned().expect("contact");
+        contact.label = Some("My name for it".to_string());
+        store.add_with_local_label(contact);
+        store.set_card_time(&trusted, 1);
+        store
+            .admit_from_card(&trusted, &card(trusted, "Theirs", 100), None)
+            .expect("admit");
+        let contact = store.get(&trusted).expect("contact");
+        assert_eq!(contact.trust_level, TrustLevel::Trusted);
+        assert_eq!(store.local_label(&trusted), Some("My name for it"));
+
+        // A contact without a card time only gets what it lacks.
+        let undated = test_agent_id();
+        store.set_trust(&undated, TrustLevel::Known);
+        store.get_mut(&undated).expect("contact").label = Some("Stored".to_string());
+        store
+            .admit_from_card(&undated, &card(undated, "Theirs", 100), None)
+            .expect("admit");
+        let contact = store.get(&undated).expect("contact");
+        assert_eq!(contact.label.as_deref(), Some("Stored"));
+        assert!(contact.dm_capabilities.is_some());
+
+        let blocked = test_agent_id();
+        store.set_trust(&blocked, TrustLevel::Blocked);
+        assert!(matches!(
+            store.admit_from_card(&blocked, &card(blocked, "Theirs", 100), None),
+            Err(DmAllowError::Blocked)
+        ));
+        assert!(store.is_blocked(&blocked));
+    }
+
+    #[test]
+    fn undone_card_admission_leaves_a_later_decision() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = ContactStore::new(dir.path().join("contacts.json"));
+        let agent = test_agent_id();
+        let admit = |store: &mut ContactStore| {
+            store
+                .admit_from_card(&agent, &card(agent, "Alice", 100), None)
+                .expect("admit")
+        };
+        let admission = admit(&mut store);
+        store.undo_admission(admission).expect("undo");
+        assert!(!store.contains(&agent));
+        assert_eq!(store.dm_allow(&agent), None);
+
+        let admission = admit(&mut store);
+        store.set_trust(&agent, TrustLevel::Blocked);
+        store.undo_admission(admission).expect("undo");
+        assert!(store.is_blocked(&agent));
+
+        store.set_trust(&agent, TrustLevel::Unknown);
+        let admission = admit(&mut store);
+        store.undo_admission(admission).expect("undo");
+        assert_eq!(store.trust_level(&agent), TrustLevel::Unknown);
+        assert_eq!(store.dm_allow(&agent), None);
     }
 
     #[test]

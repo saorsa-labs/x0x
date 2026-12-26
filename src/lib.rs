@@ -243,6 +243,9 @@ pub mod upgrade;
 /// Signed local-model catalogue verification, `models.lock` IO, and model file checks.
 pub mod ai;
 
+/// Optional ephemeral typing indicators (#2879).
+pub mod typing;
+
 /// File transfer protocol types and state management.
 pub mod files;
 
@@ -942,6 +945,8 @@ pub struct Agent {
     /// Local SQLite requests queue for verified non-trusted DMs.
     dm_requests:
         std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<dm_requests::DmRequestsStore>>>>,
+    /// Contact requests and the accepts they lead to, if installed.
+    connect_requests: std::sync::RwLock<Option<std::sync::Arc<connect_requests::ConnectRequests>>>,
     /// Pre-decrypt / pre-dispatch stranger DM rate limiter shared across
     /// gossip DM inbox and raw-QUIC direct listener.
     stranger_rate_limiter: std::sync::Arc<dm_requests::DualTokenBucketLimiter>,
@@ -10497,6 +10502,19 @@ async fn dispatch_raw_direct_after_gates_with_policy(
         trust_decision
     };
 
+    // A contact request travels by gossip only. The raw transport acknowledges
+    // what it receives, and that would answer a knock.
+    if connect_requests::is_connect_dm_payload(&data) {
+        tracing::debug!(
+            target: "x0x::direct",
+            stage = "recv_connect_dropped",
+            sender = %network::hex_prefix(&sender.0, 4),
+            payload_bytes = data.len(),
+            "raw contact-request frame dropped"
+        );
+        return dm_inbox::TypedRouteOutcome::RejectedPrefix;
+    }
+
     // The raw transport has verified the AgentId→MachineId binding by this
     // point. A recognized typed payload follows the same prefix order as the
     // gossip inbox and never enters the generic direct-message/history path.
@@ -14188,6 +14206,77 @@ impl Agent {
         }
     }
 
+    /// Send one typing indicator to `to` over an already-open QUIC connection
+    /// (#2879).
+    ///
+    /// Best effort by design: it never dials, publishes over gossip, relays,
+    /// queues, retries or waits for an acknowledgement, and it writes nothing
+    /// to history. The daemon also applies its `typing_indicators_enabled`
+    /// opt-in before it calls this.
+    ///
+    /// # Errors
+    ///
+    /// Nothing was sent when this returns
+    /// [`dm::DmError::RecipientCapabilityUnavailable`] (no current verified
+    /// advert), [`dm::DmError::RecipientUpgradeRequired`] (the advert lacks
+    /// `typing_indicators_v1`), [`dm::DmError::NoConnectivity`] (no live
+    /// connection to the advertised machine), or a revocation, pairing or
+    /// signing-gate refusal. Any other [`dm::DmError`] is a failed write.
+    pub async fn send_typing_indicator(
+        &self,
+        to: &identity::AgentId,
+        active: bool,
+    ) -> Result<(), dm::DmError> {
+        if !self.signing_gate_allows(&self.identity.agent_id()).await {
+            return Err(dm::DmError::EnvelopeConstruction(
+                "sending refused: this machine is not the agent's custodian (ADR-0043 signing gate)"
+                    .to_string(),
+            ));
+        }
+        let frame = typing::encode_typing(active);
+        self.capability_store
+            .require_payload_capability(to, &frame)?;
+        // Only the machine that signed the advert is known to take the frame.
+        let machine = self
+            .capability_store
+            .lookup_binding(to)
+            .map(|binding| binding.machine_id)
+            .ok_or(dm::DmError::RecipientCapabilityUnavailable {
+                capability: typing::TYPING_CAPABILITY_NAME,
+            })?;
+        if self.recipient_machine_revoked(&machine).await {
+            return Err(dm::DmError::RecipientMachineRevoked { machine });
+        }
+        if let Some(denial) = self.recipient_pairing_denied(to, &machine).await {
+            return Err(dm::DmError::RecipientPairingDenied { denial });
+        }
+        let no_connection = || {
+            dm::DmError::NoConnectivity(
+                "no live connection to the recipient; typing indicators never dial".to_string(),
+            )
+        };
+        let network = self.network.as_ref().ok_or_else(no_connection)?;
+        let peer = ant_quic::PeerId(machine.0);
+        if !network.is_connected(&peer).await {
+            return Err(no_connection());
+        }
+        match tokio::time::timeout(
+            typing::TYPING_SEND_TIMEOUT,
+            network.send_direct_live_only(&peer, self.identity.agent_id().as_bytes(), &frame),
+        )
+        .await
+        {
+            // The connection can close after the check above.
+            Ok(Err(error::NetworkError::ConnectionFailed(reason))) => {
+                Err(dm::DmError::NoConnectivity(reason))
+            }
+            Ok(sent) => sent.map_err(Self::map_raw_quic_dm_error),
+            Err(_) => Err(dm::DmError::NoConnectivity(
+                "the live connection did not take the typing indicator in time".to_string(),
+            )),
+        }
+    }
+
     async fn dm_peer_rtt_ms(&self, agent_id: &identity::AgentId) -> Option<u32> {
         let registry_machine_id = self.direct_messaging.get_machine_id(agent_id).await;
         let cached_machine_id = {
@@ -15366,6 +15455,14 @@ impl Agent {
         #[cfg(test)]
         if bound_machine.is_some() {
             self.mark_show_stage_entered();
+        }
+        // This funnel can dial, relay and publish over gossip, which a typing
+        // indicator must never do.
+        if typing::is_typing_payload(&payload) {
+            self.direct_messaging.record_outgoing_failed(*to);
+            return Err(dm::DmError::EnvelopeConstruction(
+                typing::GENERIC_SEND_REFUSAL.to_string(),
+            ));
         }
         let mut evidence = dm_evidence::SendEvidence::new(
             self,
@@ -27049,6 +27146,25 @@ impl Agent {
                     );
                     continue;
                 }
+                // #2879: consumed here, before the sender is registered for
+                // reverse sends and before any route, history or DM subscriber.
+                if typing::is_typing_payload(&data) {
+                    if ingress == network::DirectIngress::Transport
+                        && verified
+                        && !evidence_busy
+                        && evaluated_decision == trust::TrustDecision::Accept
+                    {
+                        if let Some(active) = typing::decode_typing(&data) {
+                            dm.publish_typing(typing::TypingIndicator {
+                                sender,
+                                machine_id,
+                                active,
+                                received_at_ms: dm_capability::now_unix_ms(),
+                            });
+                        }
+                    }
+                    continue;
+                }
                 let trust_decision = Some(evaluated_decision);
 
                 tracing::debug!(
@@ -29210,7 +29326,9 @@ impl Agent {
     /// ADR 0115: the LOCAL-USER PIN authority source.
     ///
     /// `POST /agent/card/import` (local, token-authenticated) calls this for
-    /// a card the local user chose to import. It writes the routing entry
+    /// a card the local user chose to import, and
+    /// [`Self::accept_connect_request`] for the card of a contact request the
+    /// local user approved. It writes the routing entry
     /// (discovery and machine caches), the DM registry and, for a non-zero
     /// machine, the authenticated binding (agent, machine), so the strict
     /// §2 readers accept the pinned pair. The binding is newest-wins: a
@@ -29218,7 +29336,7 @@ impl Agent {
     ///
     /// Besides class A announcements and ADR 0021 origin attestations, this
     /// is the only writer of the authenticated-binding store. No network
-    /// input reaches it; only the local user's card import calls it.
+    /// input reaches it without a decision of the local user.
     pub(crate) async fn pin_card_binding(&self, agent: DiscoveredAgent) {
         let (agent_id, machine_id, pinned_at) =
             (agent.agent_id, agent.machine_id, agent.announced_at);
@@ -33392,6 +33510,7 @@ impl AgentBuilder {
             direct_messaging,
             a2a_stream_owners: a2a::binding::StreamOwners::default(),
             dm_requests: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            connect_requests: std::sync::RwLock::new(None),
             stranger_rate_limiter: std::sync::Arc::new(
                 dm_requests::DualTokenBucketLimiter::stranger_dm_default(),
             ),
@@ -39061,6 +39180,47 @@ mod tests {
                 .payload,
             ordinary
         );
+    }
+
+    /// The raw transport acknowledges what it receives, so a contact-request
+    /// frame that arrives there reaches no route, even a registered one.
+    #[tokio::test]
+    async fn raw_path_drops_connect_frames() {
+        let dm = direct::DirectMessaging::new();
+        let mut generic = dm.subscribe();
+        for prefix in [
+            connect_requests::CONNECT_REQUEST_DM_PREFIX,
+            connect_requests::CONNECT_ACCEPT_DM_PREFIX,
+        ] {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            let routes = [dm_inbox::DmTypedPayloadRoute {
+                prefix: prefix.to_vec(),
+                sender: tx,
+                durable_completion: false,
+                validator: None,
+            }];
+            for verified in [true, false] {
+                let payload = [prefix, b"{}"].concat();
+                let outcome = dispatch_raw_direct_after_gates(
+                    &dm,
+                    None,
+                    &routes,
+                    RawDirectDelivery {
+                        sender: identity::AgentId([0x9d; 32]),
+                        machine_id: identity::MachineId([0x9e; 32]),
+                        data: payload.clone(),
+                        verified,
+                        trust_decision: Some(trust::TrustDecision::Accept),
+                        observed_origin: None,
+                        digest: direct::dm_payload_digest_hex(&payload),
+                    },
+                )
+                .await;
+                assert_eq!(outcome, dm_inbox::TypedRouteOutcome::RejectedPrefix);
+                assert!(generic.try_recv().is_none(), "verified={verified}");
+                assert!(rx.try_recv().is_err(), "verified={verified}");
+            }
+        }
     }
 
     /// N12 (typed-frame leak, second half): an UNVERIFIED frame whose bytes
@@ -46508,6 +46668,183 @@ mod tests {
             .direct_messaging()
             .lifecycle_block_reason(&bob.machine_id())
             .is_none());
+    }
+
+    async fn typing_test_agent(dir: &std::path::Path, name: &str) -> Agent {
+        Agent::builder()
+            .with_machine_key(dir.join(format!("{name}-machine.key")))
+            .with_agent_key_path(dir.join(format!("{name}-agent.key")))
+            .with_contact_store_path(dir.join(format!("{name}-contacts.json")))
+            .with_peer_cache_disabled()
+            .with_history(history::HistoryConfig {
+                enabled: true,
+                db_path: Some(dir.join(format!("{name}-history.db"))),
+                ..history::HistoryConfig::default()
+            })
+            .with_network_config(loopback_network_config())
+            .build()
+            .await
+            .expect("typing test agent")
+    }
+
+    fn sent_direct_bytes(agent: &Agent) -> u64 {
+        agent
+            .bandwidth_usage()
+            .expect("network agent")
+            .sent_bytes
+            .direct
+    }
+
+    /// #2879: a v0.68 advert (bits 0-29) gets no frame. A v0.69 advert gets
+    /// the frame over the live connection. The receiver publishes it only to
+    /// typing subscribers, ignores a relayed copy, and stores nothing.
+    #[tokio::test]
+    async fn typing_reaches_v069_peer_live_and_sends_v068_peer_nothing() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let alice = typing_test_agent(dir.path(), "alice").await;
+        let bob = typing_test_agent(dir.path(), "bob").await;
+        let bob_network = bob.network().expect("bob network");
+        let bob_addr = normalize_loopback_addr(bob_network.bound_addr().await.expect("bob bound"));
+        let alice_network = alice.network().expect("alice network");
+        alice_network
+            .connect_addr(bob_addr)
+            .await
+            .expect("alice connects to bob");
+        let bob_peer = ant_quic::PeerId(bob.machine_id().0);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !alice_network.is_connected(&bob_peer).await {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("connection is live");
+
+        bob.record_authenticated_binding_for_testing(alice.agent_id(), alice.machine_id(), 1)
+            .await;
+        bob.contacts()
+            .write()
+            .await
+            .set_trust(&alice.agent_id(), contacts::TrustLevel::Trusted);
+        bob.start_direct_listener();
+        let mut typing_rx = bob.direct_messaging().subscribe_typing();
+        let mut dm_rx = bob.direct_messaging().subscribe();
+
+        let v069 = dm::DmCapabilities::v2_durable_gossip_ready(vec![42; 1184]);
+        let mut v068 = v069.clone();
+        v068.application_registry = dm::CapabilityRegistry {
+            version: 1,
+            bits: (1 << 30) - 1,
+        };
+        let now = dm::now_unix_ms();
+        let store = alice.capability_store();
+        assert!(store.insert(bob.agent_id(), bob.machine_id(), v068, now));
+        let before = sent_direct_bytes(&alice);
+        assert!(matches!(
+            alice.send_typing_indicator(&bob.agent_id(), true).await,
+            Err(dm::DmError::RecipientUpgradeRequired {
+                capability: "typing_indicators_v1"
+            })
+        ));
+        assert_eq!(sent_direct_bytes(&alice), before, "zero frames to v0.68");
+
+        assert!(store.insert(bob.agent_id(), bob.machine_id(), v069, now + 1));
+        alice
+            .send_typing_indicator(&bob.agent_id(), true)
+            .await
+            .expect("typing over the live connection");
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), typing_rx.recv())
+            .await
+            .expect("typing event arrives")
+            .expect("typing channel open");
+        assert_eq!(event.sender, alice.agent_id());
+        assert_eq!(event.machine_id, alice.machine_id());
+        assert!(event.active);
+
+        // The relayed `active: true` is queued before the live `false`, so
+        // the next event proves that it was dropped.
+        let mut relayed = alice.agent_id().as_bytes().to_vec();
+        relayed.extend_from_slice(&typing::encode_typing(true));
+        bob_network
+            .inject_inbound_direct(ant_quic::PeerId(alice.machine_id().0), relayed.into())
+            .await
+            .expect("inject relayed frame");
+        alice
+            .send_typing_indicator(&bob.agent_id(), false)
+            .await
+            .expect("typing stopped");
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), typing_rx.recv())
+            .await
+            .expect("stopped event arrives")
+            .expect("typing channel open");
+        assert!(!event.active, "the relayed frame must not be published");
+
+        assert!(dm_rx.try_recv().is_none(), "never an ordinary DM");
+        for agent in [&alice, &bob] {
+            let rows = agent
+                .history_handle
+                .as_ref()
+                .expect("history handle")
+                .store()
+                .query(&history::HistoryQuery {
+                    limit: 10,
+                    ..Default::default()
+                })
+                .expect("query history");
+            assert!(rows.is_empty(), "typing is never history");
+        }
+    }
+
+    /// #2879: without a live connection the send fails and does not dial, even
+    /// though the peer is up and its address is known. The generic send path,
+    /// which can dial, refuses the payload.
+    #[tokio::test]
+    async fn typing_never_cold_dials_and_generic_send_refuses_it() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let alice = typing_test_agent(dir.path(), "alice").await;
+        let bob = typing_test_agent(dir.path(), "bob").await;
+        alice
+            .record_authenticated_binding_for_testing(bob.agent_id(), bob.machine_id(), 1)
+            .await;
+        alice.insert_capability_for_testing(
+            bob.agent_id(),
+            bob.machine_id(),
+            dm::DmCapabilities::v2_durable_gossip_ready(vec![42; 1184]),
+        );
+        let bob_network = bob.network().expect("bob network");
+        let bob_addr = normalize_loopback_addr(bob_network.bound_addr().await.expect("bob bound"));
+        alice
+            .insert_discovered_agent_for_testing(DiscoveredAgent {
+                agent_id: bob.agent_id(),
+                machine_id: bob.machine_id(),
+                addresses: vec![bob_addr],
+                last_seen: Agent::unix_timestamp_secs(),
+                ..test_discovered_agent_for_1098()
+            })
+            .await;
+
+        assert!(matches!(
+            alice.send_typing_indicator(&bob.agent_id(), true).await,
+            Err(dm::DmError::NoConnectivity(_))
+        ));
+        assert!(matches!(
+            alice
+                .send_direct_with_config(
+                    &bob.agent_id(),
+                    typing::encode_typing(true),
+                    dm::DmSendConfig::default(),
+                )
+                .await,
+            Err(dm::DmError::EnvelopeConstruction(reason)) if reason == typing::GENERIC_SEND_REFUSAL
+        ));
+        let bob_peer = ant_quic::PeerId(bob.machine_id().0);
+        assert!(
+            !alice
+                .network()
+                .expect("alice network")
+                .is_connected(&bob_peer)
+                .await
+        );
+        assert_eq!(sent_direct_bytes(&alice), 0);
     }
 
     #[test]

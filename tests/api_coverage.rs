@@ -401,6 +401,31 @@ const COVERED: &[CoveredEndpoint] = &[
         "/contacts/:agent_id/dm-allow",
         dm_allow_routes_work_without_a_user_key
     ),
+    covered!(
+        Get,
+        "/contact-requests",
+        contact_requests_are_listed_accepted_and_dismissed_over_http
+    ),
+    covered!(
+        Post,
+        "/contact-requests",
+        contact_request_to_a_peer_without_the_capability_is_409_and_not_recorded
+    ),
+    covered!(
+        Get,
+        "/contact-requests/outbound",
+        outbound_lists_only_requests_that_an_accept_can_still_answer
+    ),
+    covered!(
+        Post,
+        "/contact-requests/:agent_id/accept",
+        contact_requests_are_listed_accepted_and_dismissed_over_http
+    ),
+    covered!(
+        Delete,
+        "/contact-requests/:agent_id",
+        contact_requests_are_listed_accepted_and_dismissed_over_http
+    ),
     // ── Machines ────────────────────────────────────────────────────────
     covered!(Get, "/contacts/:agent_id/machines", "machines GET"),
     covered!(Post, "/contacts/:agent_id/machines", daemon_api_add_machine),
@@ -425,6 +450,11 @@ const COVERED: &[CoveredEndpoint] = &[
     covered!(Post, "/agents/connect", daemon_api_connect_unknown),
     covered!(Post, "/machines/connect", gui_api_paths_exist_in_registry),
     covered!(Post, "/direct/send", daemon_api_direct_send_not_found),
+    covered!(
+        Post,
+        "/direct/typing",
+        direct_typing_requires_the_sender_opt_in
+    ),
     covered!(Get, "/direct/connections", daemon_api_direct_connections),
     covered!(
         Get,
@@ -887,6 +917,10 @@ const COVERAGE_MARKER_SOURCES: &[(&str, &str)] = &[
     (
         "src/server/routes/contacts/tests.rs",
         include_str!("../src/server/routes/contacts/tests.rs"),
+    ),
+    (
+        "src/server/routes/contact_requests/tests.rs",
+        include_str!("../src/server/routes/contact_requests/tests.rs"),
     ),
     // #1109: the queued-send cancel route's coverage lives in the direct
     // route lib tests.

@@ -371,6 +371,12 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub(super) observed_prefix_enabled: bool,
 
+    /// #2879: opt in to sending typing indicators with `POST /direct/typing`.
+    /// Default `false`. Receiving is a separate opt-in, per `/ws/direct`
+    /// connection (`include_typing=true`).
+    #[serde(default)]
+    pub(super) typing_indicators_enabled: bool,
+
     /// Opt out of the inbox's legacy-bus subscription, reverse-ACK bus
     /// pre-warm, and legacy ACK hedge. Default false. Sender bus fallback
     /// is unchanged; bus-only senders cannot reach this inbox when enabled.
@@ -560,6 +566,11 @@ pub struct DaemonConfig {
     /// and `X0X_GUI_IDLE_TIMEOUT_MINUTES`.
     #[serde(default = "default_gui_idle_timeout_minutes")]
     pub gui_idle_timeout_minutes: u64,
+
+    /// Queue contact requests from agents without a verified owner certificate
+    /// (default false). They go to a small queue of their own.
+    #[serde(default)]
+    pub accept_unverified_connect_requests: bool,
 
     /// Opt-in outbound notification sinks (`[[notify.webhook]]`).
     #[serde(default)]
@@ -1144,6 +1155,7 @@ impl Default for DaemonConfig {
             relay_service_enabled: None,
             peer_relay: x0x::network::PeerRelayConfig::default(),
             observed_prefix_enabled: false,
+            typing_indicators_enabled: false,
             skip_legacy_dm_bus: false,
             show_parked: false,
             update: DaemonUpdateConfig::default(),
@@ -1173,6 +1185,7 @@ impl Default for DaemonConfig {
             zero_peer_restart_secs: None,
             api_watchdog: super::ApiWatchdogConfig::default(),
             gui_show: x0x::gui::GuiShowConfig::default(),
+            accept_unverified_connect_requests: false,
             gui_idle_timeout_minutes: default_gui_idle_timeout_minutes(),
             notify: super::webhook::NotifyConfig::default(),
             report: DaemonReportConfig::default(),
@@ -2136,6 +2149,8 @@ pub(super) struct AppState {
     /// Close(1013) flush budget for the per-session WS writer, from
     /// `[ws] slow_close_flush_ms` (#287). See `DaemonWsConfig`.
     pub(super) ws_slow_close_flush: Duration,
+    /// #2879: sender opt-in for `POST /direct/typing`.
+    pub(super) typing_indicators_enabled: bool,
     pub(super) api_address: SocketAddr,
     /// Daemon data directory — where the upgrade handoff/intent file and
     /// `UPGRADE_FAILED` artifact live (#261).
@@ -3089,6 +3104,17 @@ mod tests {
         let config: DaemonConfig =
             toml::from_str("observed_prefix_enabled = true").expect("opt-in parses");
         assert!(config.observed_prefix_enabled);
+    }
+
+    #[test]
+    fn typing_indicators_default_off_and_parse_opt_in() {
+        let config: DaemonConfig = toml::from_str("").expect("empty config parses");
+        assert!(!config.typing_indicators_enabled);
+        assert!(!DaemonConfig::default().typing_indicators_enabled);
+
+        let config: DaemonConfig =
+            toml::from_str("typing_indicators_enabled = true").expect("opt-in parses");
+        assert!(config.typing_indicators_enabled);
     }
 
     #[test]

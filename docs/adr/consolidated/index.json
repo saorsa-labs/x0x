@@ -26,7 +26,7 @@
       "revision": 1,
       "path": "A03-r01-trust-permissions-sharing-and-revocation.md",
       "title": "Trust Permissions Sharing and Revocation",
-      "sha256": "2ac3c86353f2ffee93415ac0f468a4d257aa1d0fe5302f7f99c48c99579f9e4e"
+      "sha256": "dfab0b1277fa97f62e5d45e3be91154579156edfd490da43192f25d2582b752e"
     },
     {
       "id": "A04",
@@ -54,7 +54,7 @@
       "revision": 1,
       "path": "A07-r01-messages-receipts-history-and-retry.md",
       "title": "Messages Receipts History and Retry",
-      "sha256": "1dcb38b750e7b63cb3f4a07a1550302c8916245a7c8658cc341a4ec2f2368ebf"
+      "sha256": "dc25d0154363b056cb827354137d1e8f7f7da7eca1819bf5da390ed67fbca7a4"
     },
     {
       "id": "A08",
@@ -82,7 +82,7 @@
       "revision": 1,
       "path": "A11-r01-local-api-applications-and-human-interface.md",
       "title": "Local API Applications and Human Interface",
-      "sha256": "33d0d1b7395a04bdc1d1c541b8329980e3ee9a3be9547b2dc2023d20ead551e1"
+      "sha256": "ab391fe43baa353dc13096e48f39d1c259058636b334da46b8d78c2194268173"
     },
     {
       "id": "A12",

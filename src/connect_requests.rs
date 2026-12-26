@@ -5,7 +5,7 @@
 //! rejection/block/queue-full oracle; recipient approval returns the local
 //! card only on explicit accept.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use ant_quic::crypto::raw_public_keys::pqc::{
@@ -19,10 +19,26 @@ use x0x_identity::card_wire::{decode_card_link_payload, DecodedCardPayload};
 use crate::groups::card::AgentCard;
 use crate::identity::{AgentId, AgentKeypair, UserId};
 
+mod accept;
+mod service;
 mod store;
 
+pub use accept::{ConnectAccept, CONNECT_ACCEPT_VERSION, MAX_CONNECT_ACCEPT_BYTES};
+pub use service::{ConnectAcceptOutcome, ConnectError, ConnectRequests, KnockOutcome};
 use store::{Change, ConnectRequestStore};
 pub use store::{StoreError, CONNECT_REQUESTS_DB_FILE};
+
+/// DM payload prefix of a [`ConnectRequest`]. The recipient never answers a DM
+/// with this prefix, whatever it does with it.
+pub const CONNECT_REQUEST_DM_PREFIX: &[u8] = b"x0x-connect-request-v1\0";
+/// DM payload prefix of a [`ConnectAccept`].
+pub const CONNECT_ACCEPT_DM_PREFIX: &[u8] = b"x0x-connect-accept-v1\0";
+
+/// Whether a DM payload claims to be a knock or the accept of one.
+#[must_use]
+pub fn is_connect_dm_payload(payload: &[u8]) -> bool {
+    payload.starts_with(CONNECT_REQUEST_DM_PREFIX) || payload.starts_with(CONNECT_ACCEPT_DM_PREFIX)
+}
 
 /// Wire version for [`ConnectRequest`].
 pub const CONNECT_REQUEST_VERSION: u8 = 1;
@@ -52,6 +68,8 @@ pub const OWED_REPLY_TTL_SECS: u64 = CONNECT_REQUEST_TTL_SECS;
 pub const MAX_OUTBOUND_KNOCKS: usize = 1_024;
 /// Maximum owed replies; at the cap the one that expires soonest is dropped.
 pub const MAX_OWED_REPLIES: usize = 1_024;
+/// Longest time between two attempts to send an owed reply.
+pub const MAX_REPLY_RETRY_SECS: u64 = 6 * 3600;
 /// Maximum accepted knocks per sender per 24 hours.
 pub const MAX_PER_SENDER_PER_DAY: usize = 3;
 /// Global limit on knocks reaching signature verification per 60-second window
@@ -101,21 +119,35 @@ pub enum SenderTier {
     Unverified,
 }
 
-/// Errors returned while decoding or verifying a [`ConnectRequest`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Errors returned while decoding or verifying a [`ConnectRequest`] or a
+/// [`ConnectAccept`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ConnectRequestError {
+    #[error("the frame is too large")]
     Oversized,
+    #[error("the frame cannot be decoded")]
     Malformed,
+    #[error("unsupported frame version {0}")]
     UnsupportedVersion(u8),
+    #[error("the frame has expired")]
     Expired,
+    #[error("the frame's times are not valid")]
     InvalidTimestamps,
+    #[error("the frame is for another agent or knock")]
     WrongRecipient,
+    #[error("the frame is for another owner")]
     WrongOwner,
+    #[error("the note is too long")]
     NoteTooLong,
+    #[error("the note has control characters")]
     UnsafeNoteChars,
+    #[error("the public key is not valid")]
     InvalidPublicKey,
+    #[error("the public key belongs to another agent")]
     SenderMismatch,
+    #[error("the signature is not valid")]
     InvalidSignature,
+    #[error("the card is not a compact v3 link signed by the sender")]
     InvalidCard,
 }
 
@@ -176,13 +208,49 @@ fn decode_v3_card_link(link: &str) -> Result<AgentCard, ConnectRequestError> {
     }
 }
 
+/// Decodes a compact v3 card link and checks that `agent_id` signed the card.
+fn verified_card(link: &str, agent_id: &[u8; 32]) -> Result<AgentCard, ConnectRequestError> {
+    let card = decode_v3_card_link(link)?;
+    if card.signature.is_none() || card.agent_id != hex::encode(agent_id) {
+        return Err(ConnectRequestError::InvalidCard);
+    }
+    card.verify_signature()
+        .map_err(|_| ConnectRequestError::InvalidCard)?;
+    Ok(card)
+}
+
+/// Checks that `public_key` belongs to `signer` and signed `digest`.
+fn verify_agent_signature(
+    public_key: &[u8],
+    signature: &[u8],
+    digest: &[u8; 32],
+    signer: &[u8; 32],
+) -> Result<(), ConnectRequestError> {
+    let pk = MlDsaPublicKey::from_bytes(public_key)
+        .map_err(|_| ConnectRequestError::InvalidPublicKey)?;
+    if AgentId::from_public_key(&pk).0 != *signer {
+        return Err(ConnectRequestError::SenderMismatch);
+    }
+    let sig =
+        MlDsaSignature::from_bytes(signature).map_err(|_| ConnectRequestError::InvalidSignature)?;
+    verify_with_ml_dsa(&pk, digest, &sig).map_err(|_| ConnectRequestError::InvalidSignature)
+}
+
+/// Serializes a frame as a DM payload: `prefix` followed by JSON.
+fn to_dm_payload<T: Serialize>(prefix: &[u8], frame: &T) -> Result<Vec<u8>, ConnectRequestError> {
+    let mut payload = prefix.to_vec();
+    serde_json::to_writer(&mut payload, frame).map_err(|_| ConnectRequestError::Malformed)?;
+    Ok(payload)
+}
+
 impl ConnectRequest {
     /// Creates and signs a new [`ConnectRequest`] bound to `to_agent_id`.
     ///
     /// # Errors
     ///
     /// Returns [`ConnectRequestError::InvalidCard`] if `card_link` is not a compact
-    /// v3 link, [`ConnectRequestError::NoteTooLong`] if the sanitized note exceeds
+    /// v3 link of a card signed by `keypair`,
+    /// [`ConnectRequestError::NoteTooLong`] if the sanitized note exceeds
     /// [`MAX_CONNECT_NOTE_CHARS`], [`ConnectRequestError::Oversized`] if the
     /// serialized request exceeds [`MAX_CONNECT_REQUEST_BYTES`], and
     /// [`ConnectRequestError::InvalidSignature`] if signing fails.
@@ -202,11 +270,11 @@ impl ConnectRequest {
         {
             return Err(ConnectRequestError::NoteTooLong);
         }
-        decode_v3_card_link(&card_link)?;
+        let from_agent_id = keypair.agent_id().0;
+        verified_card(&card_link, &from_agent_id)?;
 
         let pk = keypair.public_key();
         let pk_bytes = pk.as_bytes().to_vec();
-        let from_agent_id = keypair.agent_id().0;
 
         let mut req = Self {
             version: CONNECT_REQUEST_VERSION,
@@ -317,29 +385,35 @@ impl ConnectRequest {
             }
         }
 
-        let pk = MlDsaPublicKey::from_bytes(&self.public_key)
-            .map_err(|_| ConnectRequestError::InvalidPublicKey)?;
-        let derived = AgentId::from_public_key(&pk);
-        if derived.0 != self.from_agent_id {
-            return Err(ConnectRequestError::SenderMismatch);
-        }
+        verify_agent_signature(
+            &self.public_key,
+            &self.signature,
+            &self.signable_digest(),
+            &self.from_agent_id,
+        )?;
+        verified_card(&self.card_link, &self.from_agent_id)
+    }
 
-        let sig = MlDsaSignature::from_bytes(&self.signature)
-            .map_err(|_| ConnectRequestError::InvalidSignature)?;
-        let digest = self.signable_digest();
-        verify_with_ml_dsa(&pk, &digest, &sig)
-            .map_err(|_| ConnectRequestError::InvalidSignature)?;
+    /// The DM payload that carries this knock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConnectRequestError::Malformed`] if it cannot be serialized.
+    pub fn to_dm_payload(&self) -> Result<Vec<u8>, ConnectRequestError> {
+        to_dm_payload(CONNECT_REQUEST_DM_PREFIX, self)
+    }
 
-        let card = decode_v3_card_link(&self.card_link)?;
-        if card.signature.is_none() {
-            return Err(ConnectRequestError::InvalidCard);
-        }
-        card.verify_signature()
-            .map_err(|_| ConnectRequestError::InvalidCard)?;
-        if card.agent_id != hex::encode(self.from_agent_id) {
-            return Err(ConnectRequestError::InvalidCard);
-        }
-        Ok(card)
+    /// Decodes a knock from a DM payload. Nothing in it is verified yet.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::decode_checked`], and [`ConnectRequestError::Malformed`]
+    /// without [`CONNECT_REQUEST_DM_PREFIX`].
+    pub fn from_dm_payload(payload: &[u8]) -> Result<Self, ConnectRequestError> {
+        let body = payload
+            .strip_prefix(CONNECT_REQUEST_DM_PREFIX)
+            .ok_or(ConnectRequestError::Malformed)?;
+        Self::decode_checked(body)
     }
 }
 
@@ -392,6 +466,20 @@ pub struct OwedReply {
     pub expires_at: u64,
     pub attempts: u32,
     pub last_attempt_at: Option<u64>,
+}
+
+impl OwedReply {
+    /// When the next attempt is due: at once, then after 1, 2, 4, ... minutes,
+    /// at most [`MAX_REPLY_RETRY_SECS`] apart.
+    #[must_use]
+    pub fn due_at(&self) -> u64 {
+        let Some(last) = self.last_attempt_at else {
+            return self.accepted_at;
+        };
+        let doublings = self.attempts.saturating_sub(1).min(16);
+        let wait = (MINUTE_SECS << doublings).min(MAX_REPLY_RETRY_SECS);
+        last.saturating_add(wait)
+    }
 }
 
 /// Why [`ConnectRequestQueue::accept`] did nothing.
@@ -934,6 +1022,44 @@ impl ConnectRequestQueue {
         outbound.filter(|k| k.reply_until > now_secs).collect()
     }
 
+    /// Forgets an outbound knock that was recorded but certainly never sent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the change could not be persisted.
+    pub fn forget_outbound(
+        &mut self,
+        to: &AgentId,
+        request_id: &[u8; 32],
+        now_secs: u64,
+    ) -> Result<(), StoreError> {
+        self.prune_memory(now_secs);
+        self.commit(vec![Change::DeleteOutbound((to.0, *request_id))], now_secs)
+    }
+
+    /// The recorded outbound knock `request_id` to `to`, also when it is used up.
+    #[must_use]
+    pub fn outbound_knock(
+        &self,
+        to: &AgentId,
+        request_id: &[u8; 32],
+        now_secs: u64,
+    ) -> Option<&OutboundKnock> {
+        let knock = self.state.outbound.get(&(to.0, *request_id));
+        knock.filter(|k| k.reply_until > now_secs)
+    }
+
+    /// Agents with a pending knock, an outbound knock or an owed reply: the ones
+    /// [`Self::purge_agent`] would change something for.
+    #[must_use]
+    pub fn peers(&self) -> HashSet<AgentId> {
+        let pending = self.state.pending.keys();
+        let outbound = self.state.outbound.keys().map(|(to, _)| to);
+        let owed = self.state.owed_replies.keys().map(|(to, _)| to);
+        let peers = pending.chain(outbound).chain(owed);
+        peers.copied().map(AgentId).collect()
+    }
+
     /// Uses up the outbound knock that an accept from `accepter` answers. Every
     /// other live knock to `accepter` is used up with it, so the peer cannot keep
     /// one back to restore access later.
@@ -953,9 +1079,7 @@ impl ConnectRequestQueue {
     ) -> Result<OutboundKnock, OutboundError> {
         self.prune_memory(now_secs);
         let mut knock = self
-            .state
-            .outbound
-            .get(&(accepter.0, *request_id))
+            .outbound_knock(accepter, request_id, now_secs)
             .ok_or(OutboundError::NoMatch)?
             .clone();
         if knock.consumed_at.is_some() {
@@ -977,7 +1101,8 @@ impl ConnectRequestQueue {
         owed.filter(|r| r.expires_at > now_secs).collect()
     }
 
-    /// Counts one attempt to send an owed reply. Does nothing if it is not owed.
+    /// Counts one attempt to send an owed reply. Returns whether it is still owed;
+    /// if not, it must not be sent.
     ///
     /// # Errors
     ///
@@ -987,17 +1112,18 @@ impl ConnectRequestQueue {
         to: &AgentId,
         request_id: &[u8; 32],
         now_secs: u64,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         self.prune_memory(now_secs);
         let Some(reply) = self.state.owed_replies.get(&(to.0, *request_id)) else {
-            return Ok(());
+            return Ok(false);
         };
         let reply = OwedReply {
             attempts: reply.attempts.saturating_add(1),
             last_attempt_at: Some(now_secs),
             ..reply.clone()
         };
-        self.commit(vec![Change::PutOwedReply(reply)], now_secs)
+        self.commit(vec![Change::PutOwedReply(reply)], now_secs)?;
+        Ok(true)
     }
 
     /// Forgets an owed reply once it needs no more attempts.
@@ -1047,7 +1173,7 @@ mod tests {
         q.commit(changes, 0).expect("commit");
     }
 
-    fn make_card_link(kp: &AgentKeypair, now: u64, signed: bool) -> String {
+    pub(super) fn make_card_link(kp: &AgentKeypair, now: u64, signed: bool) -> String {
         let mut card = AgentCard::new("Alice".to_string(), &kp.agent_id(), &hex::encode([7u8; 32]));
         card.created_at = now;
         if signed {
@@ -1206,16 +1332,19 @@ mod tests {
         let now = 1_700_000_000;
 
         let unsigned_link = make_card_link(&sender, now, false);
-        let bad_card_req = ConnectRequest::sign_new(
+        let signed = ConnectRequest::sign_new(
             &sender,
             [1; 32],
             recipient.agent_id(),
             None,
-            unsigned_link,
+            unsigned_link.clone(),
             Some("hi"),
             now,
-        )
-        .expect("sign");
+        );
+        assert_eq!(signed, Err(ConnectRequestError::InvalidCard));
+        let mut bad_card_req = make_req(&sender, recipient.agent_id(), None, None, 1, now);
+        bad_card_req.card_link = unsigned_link;
+        resign(&mut bad_card_req, &sender);
         assert_eq!(
             bad_card_req.verify(recipient.agent_id(), None, now + 1),
             Err(ConnectRequestError::InvalidCard)

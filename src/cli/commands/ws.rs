@@ -49,6 +49,7 @@ pub async fn direct(
     client: &DaemonClient,
     backfill: Option<usize>,
     include_protocol: bool,
+    include_typing: bool,
 ) -> Result<()> {
     client.ensure_running().await?;
     let base = client.base_url();
@@ -66,6 +67,9 @@ pub async fn direct(
     }
     if include_protocol {
         query.push("include_protocol=true".to_string());
+    }
+    if include_typing {
+        query.push("include_typing=true".to_string());
     }
     let url = if query.is_empty() {
         format!("{ws_base}/ws/direct")

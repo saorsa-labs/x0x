@@ -9,6 +9,7 @@ mod acl;
 pub(in crate::server) mod ai_v1;
 pub(super) mod calls;
 pub(super) mod connect;
+mod contact_requests;
 pub(in crate::server) mod contacts;
 pub(in crate::server) mod direct;
 #[cfg(test)]
@@ -55,6 +56,10 @@ pub(super) use acl::{
 pub(super) use connect::{
     connect_diagnostics_handler, forward_add, forward_list, forward_remove, streams_diagnostics,
 };
+pub(super) use contact_requests::{
+    contact_requests_accept, contact_requests_dismiss, contact_requests_list,
+    contact_requests_outbound, contact_requests_send,
+};
 pub(super) use contacts::{
     add_contact, allow_contact_dm, delete_contact, list_contacts, list_revocations, prune_contacts,
     quick_trust, revoke_contact, revoke_contact_dm, update_contact,
@@ -62,7 +67,7 @@ pub(super) use contacts::{
 pub(super) use direct::{
     connect_agent, connect_machine, direct_cancel, direct_connections, direct_message_send_config,
     direct_receipt, direct_requests_accept, direct_requests_drop, direct_requests_list,
-    direct_send, DIRECT_REQUEST_ACCEPTED_EVENT, DIRECT_REQUEST_DROPPED_EVENT,
+    direct_send, direct_typing, DIRECT_REQUEST_ACCEPTED_EVENT, DIRECT_REQUEST_DROPPED_EVENT,
 };
 pub(super) use discovery::{
     agent_reachability, agents_by_user_handler, discovered_agent, discovered_agent_entry,

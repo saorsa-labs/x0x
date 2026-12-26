@@ -114,6 +114,11 @@ token (`Authorization: Bearer …`). The token is auto-discovered from
 | GET | `/contacts/:agent_id/revocations` | `x0x contacts revocations` | List revocations |
 | POST | `/contacts/:agent_id/dm-allow` | `x0x contacts allow-dm` | Accept DMs from an agent without trusting it |
 | DELETE | `/contacts/:agent_id/dm-allow` | `x0x contacts revoke-dm` | Remove the local DM-allow record |
+| GET | `/contact-requests` | `x0x contacts requests list` | List received contact requests |
+| POST | `/contact-requests` | `x0x contacts requests send` | Send a contact request |
+| GET | `/contact-requests/outbound` | `x0x contacts requests outbound` | List sent contact requests |
+| POST | `/contact-requests/:agent_id/accept` | `x0x contacts requests accept` | Accept a contact request (direct messages only) |
+| DELETE | `/contact-requests/:agent_id` | `x0x contacts requests dismiss` | Dismiss a contact request silently |
 
 ## Machine pinning (per contact)
 
@@ -138,6 +143,7 @@ token (`Authorization: Bearer …`). The token is auto-discovered from
 | POST | `/agents/connect` | `x0x direct connect` | Connect to an agent (peer-ID hole-punching) |
 | POST | `/machines/connect` | `x0x machines connect` | Connect directly to a machine endpoint |
 | POST | `/direct/send` | `x0x direct send` | Send a direct message |
+| POST | `/direct/typing` | `x0x direct typing` | Send an ephemeral typing indicator (opt-in) |
 | GET | `/direct/connections` | `x0x direct connections` | List direct connections |
 | GET | `/direct/events` | `x0x direct events` | SSE direct-message stream |
 

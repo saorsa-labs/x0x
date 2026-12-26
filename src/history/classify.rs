@@ -185,6 +185,14 @@ fn classify_dm_detailed(payload: &[u8]) -> (DmContentClassification, DmPayloadCl
         );
     }
 
+    // #2879: typing indicators are never stored, malformed ones included.
+    if crate::typing::is_typing_payload(payload) {
+        return (
+            DmContentClassification::protocol("protocol/typing"),
+            DmPayloadClass::Ephemeral,
+        );
+    }
+
     // Typed byte-prefix frames: plumbing families with their own durable
     // surfaces (group ingest, KV store, exec audit log, card import).
     if payload
@@ -341,6 +349,14 @@ fn classify_dm_detailed(payload: &[u8]) -> (DmContentClassification, DmPayloadCl
     if x0x_identity::cert_disclosure::decode_disclosure(payload).is_ok() {
         return (
             DmContentClassification::protocol("protocol/cert_disclosure"),
+            DmPayloadClass::Ephemeral,
+        );
+    }
+    // Matched on the bare prefix: a malformed knock comes from a stranger, so
+    // it must not reach the chat history as text either.
+    if crate::connect_requests::is_connect_dm_payload(payload) {
+        return (
+            DmContentClassification::protocol("protocol/connect_request"),
             DmPayloadClass::Ephemeral,
         );
     }
@@ -1554,6 +1570,24 @@ mod tests {
                 cert_disclosure,
                 "protocol/cert_disclosure",
                 true,
+            ),
+            (
+                crate::connect_requests::CONNECT_REQUEST_DM_PREFIX,
+                crate::connect_requests::CONNECT_REQUEST_DM_PREFIX.to_vec(),
+                "protocol/connect_request",
+                false,
+            ),
+            (
+                crate::connect_requests::CONNECT_ACCEPT_DM_PREFIX,
+                crate::connect_requests::CONNECT_ACCEPT_DM_PREFIX.to_vec(),
+                "protocol/connect_request",
+                false,
+            ),
+            (
+                crate::typing::TYPING_DM_PREFIX,
+                crate::typing::encode_typing(true),
+                "protocol/typing",
+                false,
             ),
         ];
 
