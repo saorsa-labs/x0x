@@ -398,8 +398,9 @@ const RETAINED_IMAGE_REPAIR_RETRY_AFTER: std::time::Duration = KEY_GAP_REPAIR_RE
 /// timer).
 const DIGEST_BEACON_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Idle back-off schedule (seconds) for plain `AccessPolicy::Signed` owner
-/// digest beacons while the local served digest is unchanged (#2502).
+/// Idle back-off schedule (seconds) for digest beacons while the local
+/// served digest is unchanged: plain `AccessPolicy::Signed` owner beacons
+/// (#2502) and every sealed replica's beacons (#2522).
 /// Stays inside the 150 s convergence gate (120 s + 5 s tick + slot 0).
 const PLAIN_SIGNED_BEACON_BACKOFF_SECS: [u64; 3] = [30, 60, 120];
 
@@ -1327,7 +1328,9 @@ impl RequestSlotScheduler {
     }
 
     /// Enable 30 s -> 60 s -> 120 s idle back-off on unchanged local digest
-    /// (plain `AccessPolicy::Signed` owner beacons, #2502).
+    /// (plain `AccessPolicy::Signed` owner beacons, #2502; sealed replica
+    /// beacons, #2522). A local digest change brings the next beacon back
+    /// to at most `DIGEST_BEACON_INTERVAL` after the last one sent.
     fn with_digest_beacon_idle_backoff(mut self) -> Self {
         if let Some(plan) = self.digest_beacon.as_mut() {
             plan.idle_backoff = Some(DigestBeaconBackoff::default());
@@ -5084,7 +5087,14 @@ impl KvStoreSync {
             let requester_is_encrypted = store_is_encrypted;
             let requester_public_changes = public_changes;
             let requester_digest_beacon = digest_beacon_hook;
-            let requester_beacon_idle_backoff = is_plain_signed && local_is_owner;
+            // #2522: every replica of a sealed store declares its digest, so
+            // without the idle back-off an idle store of N replicas costs N
+            // sealed, ML-DSA-signed beacons per 30 s for as long as it is
+            // open. A replica whose digest has not moved since its last
+            // beacon has nothing new to declare; one whose digest moved is
+            // back on the 30 s cadence at its next tick.
+            let requester_beacon_idle_backoff =
+                store_is_sealed || (is_plain_signed && local_is_owner);
             let requester_start_parked = !bootstrap_needed;
             let requester_parked_converged = Arc::clone(&self.parked_converged);
             #[cfg(test)]
@@ -12906,6 +12916,153 @@ mod tests {
         assert!(
             sync_b.read().await.get("a-base").is_some(),
             "the repair keeps the merged history"
+        );
+    }
+
+    /// Two converged sealed replicas, both seeded, both parked.
+    async fn converged_sealed_pair(topic: &str, id_byte: u8) -> (KvStoreSync, KvStoreSync) {
+        let node = make_node().await;
+        let pubsub = Arc::new(PubSubManager::new(node, test_signing()).expect("pubsub"));
+        let kp_a = AgentKeypair::generate().expect("kp");
+        let kp_b = AgentKeypair::generate().expect("kp");
+        let (a, b) = (kp_a.agent_id(), kp_b.agent_id());
+        let (_info, mut ctxs, group_id) = encrypted_group(&[a, b]);
+        let ctx_b = ctxs.pop().expect("ctx b");
+        let ctx_a = ctxs.pop().expect("ctx a");
+        let sync_a = make_encrypted_sync(
+            topic,
+            Arc::clone(&pubsub),
+            id_byte,
+            a,
+            a,
+            &kp_a,
+            ctx_a,
+            group_id.clone(),
+            peer(1),
+        )
+        .await;
+        let sync_b = make_encrypted_sync(
+            topic,
+            Arc::clone(&pubsub),
+            id_byte,
+            a,
+            b,
+            &kp_b,
+            ctx_b,
+            group_id,
+            peer(2),
+        )
+        .await;
+        for (sync, key, who) in [(&sync_a, "a-base", peer(1)), (&sync_b, "b-base", peer(2))] {
+            sync.write()
+                .await
+                .put(
+                    key.to_string(),
+                    b"seed".to_vec(),
+                    "text/plain".to_string(),
+                    who,
+                )
+                .expect("seed");
+        }
+        sync_a.start().await.expect("start a");
+        sync_b.start().await.expect("start b");
+        tokio::time::timeout(Duration::from_secs(120), async {
+            loop {
+                let (digest_a, digest_b) = (
+                    sync_a.read().await.served_digest(),
+                    sync_b.read().await.served_digest(),
+                );
+                if digest_a == digest_b {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("both sealed replicas must converge to one digest");
+        // Past both requesters' organic convergence checks: parked.
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        (sync_a, sync_b)
+    }
+
+    /// #2522: an idle sealed store must not cost one sealed beacon per
+    /// replica every 30 s for ever. With an unchanged digest each replica
+    /// backs off 30 s -> 60 s -> 120 s, so an idle hour costs at most
+    /// 3600 / 120 beacons (plus the tick slack), not 3600 / 30.
+    #[tokio::test(start_paused = true)]
+    async fn issue2522_idle_sealed_replicas_back_off_their_digest_beacons() {
+        let (sync_a, sync_b) = converged_sealed_pair("store/2522-idle", 31).await;
+        // Let the schedule reach its ceiling before measuring.
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        let before = (
+            sync_a.state_sync_snapshot().digest_beacons_sent,
+            sync_b.state_sync_snapshot().digest_beacons_sent,
+        );
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        for (name, sync, before) in [("a", &sync_a, before.0), ("b", &sync_b, before.1)] {
+            let sent = sync.state_sync_snapshot().digest_beacons_sent - before;
+            assert!(
+                sent >= 20,
+                "replica {name} keeps declaring its digest while idle (sent {sent} in 1 h)"
+            );
+            assert!(
+                sent <= 32,
+                "replica {name} sent {sent} beacons in an idle hour; the 120 s \
+                 ceiling allows about 30, the fixed 30 s cadence sends about 120"
+            );
+        }
+        assert_eq!(
+            sync_a.read().await.served_digest(),
+            sync_b.read().await.served_digest(),
+            "the idle store stays converged"
+        );
+    }
+
+    /// #2522: the back-off must not slow a repair. After a long idle spell
+    /// (both replicas at the 120 s ceiling) A takes a write whose delta is
+    /// lost. A's digest moved, so its next beacon is due at once — it was
+    /// last sent more than 30 s ago — and B repairs from it well inside the
+    /// 30 s the fixed cadence guaranteed, plus the request round trip.
+    #[tokio::test(start_paused = true)]
+    async fn issue2522_backed_off_sealed_replica_still_repairs_a_lost_delta_promptly() {
+        let (sync_a, sync_b) = converged_sealed_pair("store/2522-repair", 32).await;
+        tokio::time::sleep(Duration::from_secs(900)).await;
+        // Land the write just after one of A's ceiling-cadence beacons, the
+        // worst case for a schedule that did not reset on a digest change.
+        let sent = sync_a.state_sync_snapshot().digest_beacons_sent;
+        tokio::time::timeout(Duration::from_secs(130), async {
+            while sync_a.state_sync_snapshot().digest_beacons_sent == sent {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("A beacons at its ceiling cadence");
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        sync_a
+            .write()
+            .await
+            .put(
+                "dropped".to_string(),
+                b"lost".to_vec(),
+                "text/plain".to_string(),
+                peer(1),
+            )
+            .expect("dropped put");
+        let wrote_at = tokio::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(300), async {
+            loop {
+                if sync_b.read().await.get("dropped").is_some() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the digest beacon must repair the dropped live delta");
+        let took = wrote_at.elapsed();
+        assert!(
+            took <= Duration::from_secs(60),
+            "repair took {took:?}; a changed digest must not wait out the idle back-off"
         );
     }
 
