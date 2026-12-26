@@ -1575,3 +1575,50 @@ async fn block_and_dm_revoke_purge_the_outbound_contact_requests() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(outstanding().await, [false, false]);
 }
+
+#[tokio::test]
+async fn delete_contact_purges_the_outbound_contact_requests() {
+    use crate::connect_requests::{ConnectRequest, ConnectRequestQueue, ConnectRequests};
+    let daemon = Daemon::new().await;
+    let agent = &daemon.state.agent;
+    let service = Arc::new(ConnectRequests::new(ConnectRequestQueue::new(true)));
+    agent.set_connect_requests(Arc::clone(&service));
+    let own = agent.identity().agent_keypair();
+    let mut card = crate::groups::card::AgentCard::new(
+        "Me".to_string(),
+        &agent.agent_id(),
+        &hex::encode([7; 32]),
+    );
+    card.sign(own).unwrap();
+    let link = card.to_link_v3().unwrap();
+    let now = unix_now();
+
+    let peer = agent_id();
+    daemon
+        .state
+        .contacts
+        .write()
+        .await
+        .set_trust(&peer, TrustLevel::Known);
+    let knock = ConnectRequest::sign_new(own, [2; 32], peer, None, link, None, now).unwrap();
+    service
+        .with_queue(move |queue| queue.record_outbound(&knock, now))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(service
+        .with_queue(|queue| queue.peers())
+        .await
+        .unwrap()
+        .contains(&peer));
+
+    let response = delete_contact(State(Arc::clone(&daemon.state)), Path(hex::encode(peer.0)))
+        .await
+        .into_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!service
+        .with_queue(|queue| queue.peers())
+        .await
+        .unwrap()
+        .contains(&peer));
+}

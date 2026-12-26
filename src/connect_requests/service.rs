@@ -463,8 +463,16 @@ impl Agent {
         self.require_connect_signing().await?;
         let mut settled = 0;
         for owed in due_replies(&service).await? {
-            if self.is_connect_peer_denied(&owed.to_agent_id).await {
+            if self.is_connect_peer_blocked(&owed.to_agent_id).await {
                 self.purge_connect_requests(owed.to_agent_id).await?;
+                continue;
+            }
+            if self
+                .revocation_set
+                .read()
+                .await
+                .revocation_resync_required()
+            {
                 continue;
             }
             if self.send_owed_reply(&service, &owed, card_link).await? {
@@ -1258,5 +1266,37 @@ mod tests {
             owed.attempts = attempts;
             assert_eq!(owed.due_at(), 1_000 + wait, "{attempts} attempts");
         }
+    }
+
+    #[tokio::test]
+    async fn owed_reply_waits_without_purging_while_revocation_resync_is_required() {
+        let node = Node::new().await;
+        let peer = keypair();
+        let knock = node.knock(&peer, 9);
+        assert_eq!(
+            node.receive(peer.agent_id(), &knock).await,
+            KnockOutcome::Queue(QueueOutcome::Queued)
+        );
+        node.agent
+            .accept_connect_request(peer.agent_id(), knock.request_id)
+            .await
+            .expect("accept");
+        node.agent
+            .revocation_set
+            .write()
+            .await
+            .hold_carrier_until_reconciled(1);
+
+        let card_link = make_card_link(node.agent.identity().agent_keypair(), now_secs(), true);
+        let settled = node
+            .agent
+            .send_owed_connect_replies(&card_link)
+            .await
+            .expect("resync waits without failing");
+        assert_eq!(settled, 0);
+        assert!(
+            node.queue(|q| !q.owed_replies(now_secs()).is_empty()).await,
+            "transient revocation resync must defer the reply without purging it"
+        );
     }
 }
