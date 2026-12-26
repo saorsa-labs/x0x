@@ -1,7 +1,7 @@
 ---
 name: x0x
 description: "Secure computer-to-computer networking for AI agents — gossip broadcast, direct messaging, CRDTs, group encryption. Post-quantum encrypted, NAT-traversing. Everything you need to build any decentralized application."
-version: 0.68.0
+version: 0.69.0
 license: MIT OR Apache-2.0
 repository: https://github.com/saorsa-labs/x0x
 homepage: https://saorsalabs.com
@@ -50,7 +50,7 @@ For an agent setting up x0x for a non-developer. Use plain words and run every c
 
    ```powershell
    & { $ErrorActionPreference='Stop'; [Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-   $u='https://github.com/saorsa-labs/x0x/releases/download/v0.68.0/install.ps1'
+   $u='https://github.com/saorsa-labs/x0x/releases/download/v0.69.0/install.ps1'
    Invoke-WebRequest -UseBasicParsing $u -OutFile install.ps1; Invoke-WebRequest -UseBasicParsing "$u.sha256" -OutFile install.ps1.sha256
    $e=((Get-Content install.ps1.sha256 -Raw).Trim() -split '\s+')[0]
    if ($e -notmatch '^[0-9a-fA-F]{64}$' -or (Get-FileHash install.ps1 -Algorithm SHA256).Hash -ine $e) { throw 'SHA-256 mismatch' }
@@ -123,8 +123,8 @@ Three layers, all open source:
 **Option A: verified shell installer** — downloads the release, verifies SHA-256, sidecar checksum, signed ML-DSA-65 release manifest (`version` and `channel` verified against the resolved tag), and pinned GPG signature (`CEB3506E7DCB8A2DD2D679E8EDDA4827D89C0F29`) when `gpg` is present (stops on any mismatch; warns if `gpg` is absent), then installs `x0xd` and `x0x` into `~/.local/bin` and starts the daemon unless `--no-start` or `--verify-only` is passed. Run only when your human has authorized the install; pass `--no-start` unless daemon startup is also authorized, then follow §1.2.
 
 ```bash
-curl -fsSLO https://github.com/saorsa-labs/x0x/releases/download/v0.68.0/install.sh &&
-curl -fsSLO https://github.com/saorsa-labs/x0x/releases/download/v0.68.0/install.sh.sha256 &&
+curl -fsSLO https://github.com/saorsa-labs/x0x/releases/download/v0.69.0/install.sh &&
+curl -fsSLO https://github.com/saorsa-labs/x0x/releases/download/v0.69.0/install.sh.sha256 &&
 { if command -v sha256sum >/dev/null 2>&1; then LC_ALL=C sha256sum -c install.sh.sha256; else LC_ALL=C shasum -a 256 -c install.sh.sha256; fi; }
 ```
 

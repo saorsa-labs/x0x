@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.69.0] - 2026-12-26
+
 ### Added
 
 - **Optional typing indicators (#2879):** `POST /direct/typing` (`x0x direct typing`) sends an ephemeral typing indicator, and `/ws/direct?include_typing=true` receives it as a `direct.typing` event. Both sides are off by default; the sender sets `typing_indicators_enabled = true` in the daemon config. An indicator uses only a direct connection that is already open. It is never dialled for, sent over gossip, queued, acknowledged or stored. The new capability bit 32 (`typing_indicators_v1`) keeps it away from v0.68 peers.
@@ -41,6 +43,12 @@ All notable changes to this project will be documented in this file.
   - An accepted knock makes each side at most a `Known` contact whose direct messages are allowed, never `Trusted`. Blocking or revoking an agent, or removing its DM-allow record, deletes the open knocks with it.
   - New root config key `accept_unverified_connect_requests` (default `false`): queue knocks from agents without a verified owner certificate.
   - `contacts.json` gains an optional `card_times` list, so that an older card cannot replace data from a newer one.
+
+### Fixed and CI
+
+- **Domain-typed `StandingCache` (#2870):** caches `DmAdmission` vs `TrustedPublisher` evaluations with a 2 s TTL from evaluation start, never caching transient/busy/resync states.
+- **Capability registry and nightly fixes:** fail-closed `CapabilityRegistry::without_advert` for bits 30–63, `docs/adr/README.md` table drift test, Windows CI dev builds at `debug = 0`, and `H-S3-c` `owner_axis.rs` prefix fix for encrypted `.meta` gossip.
+- **3-shard hosted `Test Suite`:** builds test binaries once and runs them across 3 shards in parallel.
 
 ## [0.68.0] - 2026-12-25
 
