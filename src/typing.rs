@@ -1,6 +1,6 @@
 //! Optional, ephemeral typing indicators between two agents (#2879).
 //!
-//! A frame is [`TYPING_DM_PREFIX`] followed by exactly one state byte. It
+//! A frame is [`crate::typing::TYPING_DM_PREFIX`] followed by exactly one state byte. It
 //! travels only as a direct frame on a QUIC connection that is already open.
 //! It is never published over gossip, relayed, queued, acknowledged or stored,
 //! and a lost frame is never sent again. Receivers must therefore expire a
@@ -14,7 +14,7 @@ pub const TYPING_DM_PREFIX: &[u8] = b"x0x-typing-v1\0";
 /// Registry name of [`crate::dm::CapabilityRegistry::TYPING_INDICATORS_V1`].
 pub const TYPING_CAPABILITY_NAME: &str = "typing_indicators_v1";
 
-/// Why the generic direct-send surfaces refuse a [`TYPING_DM_PREFIX`] payload.
+/// Why the generic direct-send surfaces refuse a [`crate::typing::TYPING_DM_PREFIX`] payload.
 pub const GENERIC_SEND_REFUSAL: &str =
     "reserved typing indicator payloads are only sent by /direct/typing";
 
