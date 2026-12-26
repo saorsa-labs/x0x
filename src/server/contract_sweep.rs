@@ -1097,9 +1097,9 @@ fn auth_table_covers_registry_and_non_registry_routes_and_matches_middleware_pre
         registry_keys.union(&non_registry_keys).cloned().collect();
     assert_eq!(
         table_keys, expected_all,
-        "AUTH_TABLE must match ENDPOINTS (270) + non-registry (6) = 276 routes exactly"
+        "AUTH_TABLE must match ENDPOINTS (271) + non-registry (6) = 277 routes exactly"
     );
-    assert_eq!(AUTH_TABLE.len(), 276);
+    assert_eq!(AUTH_TABLE.len(), 277);
 
     let sessions = auth::SessionStore::new(
         auth::SESSION_TOKEN_TTL,

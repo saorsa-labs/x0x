@@ -428,8 +428,7 @@ impl CapabilityRegistry {
     /// #2879: takes ephemeral typing indicators
     /// ([`crate::typing::TYPING_DM_PREFIX`]) on a live direct connection. The
     /// raw direct listener consumes them, so every receiver advertises the bit
-    /// whether or not a client subscribes. Bit 31 is held for
-    /// `connect_request_v1`.
+    /// whether or not a client subscribes.
     pub const TYPING_INDICATORS_V1: u64 = 1 << 32;
 
     /// The routes supported by every receiver of this release.
