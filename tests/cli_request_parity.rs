@@ -867,6 +867,7 @@ const SERVER_SOURCES: &[&str] = &[
     "src/server/routes/names.rs",
     "src/server/routes/calls.rs",
     "src/server/routes/connect.rs",
+    "src/server/routes/contact_requests.rs",
     "src/server/routes/contacts.rs",
     "src/server/routes/direct.rs",
     "src/server/routes/discovery.rs",

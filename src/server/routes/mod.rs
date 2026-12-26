@@ -9,6 +9,7 @@ mod acl;
 pub(in crate::server) mod ai_v1;
 pub(super) mod calls;
 pub(super) mod connect;
+mod contact_requests;
 pub(in crate::server) mod contacts;
 pub(in crate::server) mod direct;
 #[cfg(test)]
@@ -54,6 +55,10 @@ pub(super) use acl::{
 };
 pub(super) use connect::{
     connect_diagnostics_handler, forward_add, forward_list, forward_remove, streams_diagnostics,
+};
+pub(super) use contact_requests::{
+    contact_requests_accept, contact_requests_dismiss, contact_requests_list,
+    contact_requests_outbound, contact_requests_send,
 };
 pub(super) use contacts::{
     add_contact, allow_contact_dm, delete_contact, list_contacts, list_revocations, prune_contacts,

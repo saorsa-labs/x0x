@@ -561,6 +561,11 @@ pub struct DaemonConfig {
     #[serde(default = "default_gui_idle_timeout_minutes")]
     pub gui_idle_timeout_minutes: u64,
 
+    /// Queue contact requests from agents without a verified owner certificate
+    /// (default false). They go to a small queue of their own.
+    #[serde(default)]
+    pub accept_unverified_connect_requests: bool,
+
     /// Opt-in outbound notification sinks (`[[notify.webhook]]`).
     #[serde(default)]
     pub notify: super::webhook::NotifyConfig,
@@ -1173,6 +1178,7 @@ impl Default for DaemonConfig {
             zero_peer_restart_secs: None,
             api_watchdog: super::ApiWatchdogConfig::default(),
             gui_show: x0x::gui::GuiShowConfig::default(),
+            accept_unverified_connect_requests: false,
             gui_idle_timeout_minutes: default_gui_idle_timeout_minutes(),
             notify: super::webhook::NotifyConfig::default(),
             report: DaemonReportConfig::default(),

@@ -103,6 +103,64 @@ pub async fn revoke_dm(client: &DaemonClient, agent_id: &str) -> Result<()> {
         .await
 }
 
+/// `x0x contacts requests list` — GET /contact-requests
+pub async fn requests_list(client: &DaemonClient) -> Result<()> {
+    client.run_get("/contact-requests").await
+}
+
+/// `x0x contacts requests outbound` — GET /contact-requests/outbound
+pub async fn requests_outbound(client: &DaemonClient) -> Result<()> {
+    client.run_get("/contact-requests/outbound").await
+}
+
+/// `x0x contacts requests send` — POST /contact-requests
+pub async fn requests_send(
+    client: &DaemonClient,
+    agent_id: &str,
+    to_user_id: Option<&str>,
+    note: Option<&str>,
+    card_link: Option<&str>,
+) -> Result<()> {
+    client.ensure_running().await?;
+    let mut body = serde_json::json!({ "agent_id": agent_id });
+    for (field, value) in [
+        ("to_user_id", to_user_id),
+        ("note", note),
+        ("card_link", card_link),
+    ] {
+        if let Some(value) = value {
+            body[field] = serde_json::json!(value);
+        }
+    }
+    let resp = client.post("/contact-requests", &body).await?;
+    print_value(client.format(), &resp);
+    Ok(())
+}
+
+/// `x0x contacts requests accept` — POST /contact-requests/:agent_id/accept
+pub async fn requests_accept(
+    client: &DaemonClient,
+    agent_id: &str,
+    request_id: &str,
+) -> Result<()> {
+    client.ensure_running().await?;
+    let resp = client
+        .post(
+            &format!("/contact-requests/{agent_id}/accept"),
+            &serde_json::json!({ "request_id": request_id }),
+        )
+        .await?;
+    print_value(client.format(), &resp);
+    Ok(())
+}
+
+/// `x0x contacts requests dismiss` — DELETE /contact-requests/:agent_id
+pub async fn requests_dismiss(client: &DaemonClient, agent_id: &str) -> Result<()> {
+    client
+        .run_delete(&format!("/contact-requests/{agent_id}"))
+        .await
+}
+
 /// `x0x contacts prune` — POST /contacts/prune
 pub async fn prune(
     client: &DaemonClient,

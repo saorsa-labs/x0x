@@ -49,7 +49,7 @@ pub const GROUP_PREDECESSOR_RELAY_DM_PREFIX: &[u8] = b"X0X-GROUP-PREDECESSOR-REL
 ///
 /// `PUBLIC_GROUP_BOOTSTRAP_DM_PREFIX` is defined in the server layer; its
 /// literal is repeated here and pinned equal by a server-side test.
-pub(crate) const PRODUCTION_TYPED_DM_PREFIXES: [&[u8]; 21] = [
+pub(crate) const PRODUCTION_TYPED_DM_PREFIXES: [&[u8]; 23] = [
     crate::exec::EXEC_DM_PREFIX,
     GROUP_PREDECESSOR_RELAY_DM_PREFIX,
     crate::share_grant::SHARE_GRANT_DM_PREFIX,
@@ -71,6 +71,8 @@ pub(crate) const PRODUCTION_TYPED_DM_PREFIXES: [&[u8]; 21] = [
     crate::leaf_protocol::LEAF_FILTER_PREFIX,
     crate::leaf_protocol::LEAF_LIGHTPUSH_PREFIX,
     x0x_identity::cert_disclosure::CERT_DISCLOSURE_V1_PREFIX,
+    crate::connect_requests::CONNECT_REQUEST_DM_PREFIX,
+    crate::connect_requests::CONNECT_ACCEPT_DM_PREFIX,
 ];
 
 /// Whether these bytes claim one of the production typed-DM protocols
@@ -79,6 +81,13 @@ pub(crate) fn recognized_production_typed_prefix(payload: &[u8]) -> bool {
     PRODUCTION_TYPED_DM_PREFIXES
         .iter()
         .any(|prefix| payload.starts_with(prefix))
+}
+
+/// Whether a payload must never become an ordinary DM, even when no typed route
+/// claims it.
+fn is_never_generic(payload: &[u8]) -> bool {
+    payload.starts_with(crate::revocation_push::GRANT_REVOCATION_PUSH_PREFIX)
+        || crate::connect_requests::is_connect_dm_payload(payload)
 }
 
 /// Largest signed V2 envelope accepted in a predecessor relay frame
@@ -4985,6 +4994,52 @@ impl InboxPipeline {
         );
     }
 
+    /// Whether the refusal ACK for a blocked sender would answer a contact
+    /// request or an accept, and so tell the sender that it is blocked.
+    ///
+    /// Only the plaintext shows which kind of DM this is. A sender over the
+    /// stranger limit, or an envelope that does not decrypt, therefore counts as
+    /// one. Without a connect route there is no advert that invites a knock, and
+    /// the refusal stays free of decapsulation.
+    fn refusal_would_answer_a_knock(&self, envelope: &DmEnvelope) -> bool {
+        if !self
+            .typed_payload_routes
+            .iter()
+            .any(|route| crate::connect_requests::is_connect_dm_payload(&route.prefix))
+        {
+            return false;
+        }
+        if !self
+            .stranger_rate_limiter
+            .check_and_consume(AgentId(envelope.sender_agent_id))
+        {
+            return true;
+        }
+        #[cfg(test)]
+        self.decrypt_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        decrypt_envelope_payload(&self.kem_keypair, envelope).map_or(true, |plaintext| {
+            crate::connect_requests::is_connect_dm_payload(&plaintext.payload)
+        })
+    }
+
+    /// Hands a contact request to its route, or drops it. The sender is told
+    /// nothing in either case.
+    fn take_knock(&self, knock: DmTypedPayload) {
+        let sender = knock.sender;
+        let (route, _) = Self::matching_typed_route(&self.typed_payload_routes, &knock.payload);
+        if route.is_some_and(|route| route.sender.try_send(knock).is_ok()) {
+            return;
+        }
+        self.dm.record_incoming_typed_route_dropped();
+        tracing::debug!(
+            target: "dm.trace",
+            stage = "inbound_knock_dropped",
+            sender = %crate::logging::LogAgentId::from(&sender),
+            "contact request dropped: its route is absent or full"
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn handle_payload_with_wire_len(
         &self,
@@ -5000,7 +5055,8 @@ impl InboxPipeline {
         let admitted_at = envelope.created_at_unix_ms / 1000;
 
         // Explicit denials (Blocked / pinned-machine mismatch) win before the
-        // retained binding moves or KEM decapsulation runs.
+        // retained binding moves. KEM decapsulation runs for them only in
+        // `refusal_would_answer_a_knock`.
         let base_decision = {
             let store = self.contacts.read().await;
             TrustEvaluator::new(&store).evaluate(&TrustContext {
@@ -5013,6 +5069,9 @@ impl InboxPipeline {
             TrustDecision::RejectBlocked | TrustDecision::RejectMachineMismatch
         ) {
             self.dm.record_incoming_trust_rejected(sender_agent_id);
+            if !self.silent_reject && self.refusal_would_answer_a_knock(&envelope) {
+                return;
+            }
             let outcome = DmAckOutcome::RejectedByPolicy {
                 reason: base_decision.to_string(),
             };
@@ -5085,6 +5144,25 @@ impl InboxPipeline {
             self.dm
                 .record_dm_bus_local_received(kind, u64::try_from(wire_len).unwrap_or(u64::MAX));
         }
+        // Ahead of the trust decision, the dedupe claim and the reverse-ACK
+        // warm-up, so nothing a sender can observe depends on what becomes of
+        // the knock.
+        if plaintext
+            .payload
+            .starts_with(crate::connect_requests::CONNECT_REQUEST_DM_PREFIX)
+        {
+            self.take_knock(DmTypedPayload {
+                sender: sender_agent_id,
+                machine_id: sender_machine_id,
+                payload: plaintext.payload,
+                verified: origin_authenticated,
+                trust_decision: Some(base_decision),
+                received_at_unix_ms: now_unix_ms(),
+                request_id: envelope.request_id,
+                completion: None,
+            });
+            return;
+        }
         if matches!(origin, PayloadOrigin::FreshAttestation) {
             self.remember_resolved_origin(sender_agent_id, sender_machine_id)
                 .await;
@@ -5108,6 +5186,9 @@ impl InboxPipeline {
             )
         {
             self.dm.record_incoming_trust_rejected(sender_agent_id);
+            if crate::connect_requests::is_connect_dm_payload(&plaintext.payload) {
+                return;
+            }
             let outcome = DmAckOutcome::RejectedByPolicy {
                 reason: decision.to_string(),
             };
@@ -5237,8 +5318,8 @@ impl InboxPipeline {
 
         let (typed_route, typed_route_outcome) =
             Self::matching_typed_route(&self.typed_payload_routes, &plaintext.payload);
-        // ADR 0080 §4: the grant-revocation push prefix — and ONLY that
-        // prefix — is owned unconditionally on every DM ingress path. With
+        // ADR 0080 §4: the prefixes of `is_never_generic` — and ONLY those —
+        // are owned unconditionally on every DM ingress path. With
         // no route claiming it (the startup window, or a library embedder
         // that never wires the route) the payload reaches neither DM
         // history nor the generic subscribers, on the gossip path exactly
@@ -5248,18 +5329,14 @@ impl InboxPipeline {
         // validator refused, keeps the documented generic path (a
         // validator returning false leaves the bytes on the generic DM
         // path; the refusal is marked in the history row).
-        if typed_route.is_none()
-            && plaintext
-                .payload
-                .starts_with(crate::revocation_push::GRANT_REVOCATION_PUSH_PREFIX)
-        {
+        if typed_route.is_none() && is_never_generic(&plaintext.payload) {
             tracing::debug!(
                 target: "dm.trace",
                 stage = "inbound_push_prefix_unrouted",
                 reason = "not_ready",
                 request_id = %hex::encode(envelope.request_id),
                 sender = %crate::logging::LogAgentId::from(&sender_agent_id),
-                "gossip DM carries a grant-revocation push no route claims; dropped"
+                "gossip DM carries a grant-revocation push or a connect frame no route claims; dropped"
             );
             return;
         }
@@ -5645,23 +5722,21 @@ impl InboxPipeline {
         }
         let is_durable_typed_route = typed_route_durable == Some(true);
 
-        // ADR 0080 §4: same push-prefix ownership as the v1 path — with no
-        // route claiming the grant-revocation push prefix, the payload
+        // ADR 0080 §4: same prefix ownership as the v1 path — with no
+        // route claiming a prefix of `is_never_generic`, the payload
         // reaches neither DM history nor the generic subscribers. The v2
         // ACK is withheld like any other refusal (a #1003 push sender never
-        // waits for an ACK at all). ONLY this prefix: every other payload,
+        // waits for an ACK at all). ONLY those prefixes: every other payload,
         // including one a registered route's validator refused, keeps the
         // generic durable path.
-        if typed_route_durable.is_none()
-            && application_payload.starts_with(crate::revocation_push::GRANT_REVOCATION_PUSH_PREFIX)
-        {
+        if typed_route_durable.is_none() && is_never_generic(&application_payload) {
             tracing::debug!(
                 target: "dm.trace",
                 stage = "inbound_durable_push_prefix_unrouted",
                 reason = "not_ready",
                 request_id = %hex::encode(request_id),
                 sender = %hex::encode(sender_agent_id.as_bytes()),
-                "durable gossip DM carries a grant-revocation push no route claims; dropped"
+                "durable gossip DM carries a grant-revocation push or a connect frame no route claims; dropped"
             );
             return DurableAckDecision::Withheld("push_prefix_unrouted");
         }
@@ -16303,6 +16378,142 @@ pub(crate) mod tests {
             .pipeline
             .handle_incoming(msg, false, crate::dm::DmAckIngress::Subscription)
             .await;
+    }
+
+    /// The `request_id` that the next ACK to the sender answers.
+    async fn next_acked_request(subscription: &mut Subscription) -> [u8; 16] {
+        let message = tokio::time::timeout(Duration::from_secs(5), subscription.recv())
+            .await
+            .expect("an ACK in time")
+            .expect("stream open");
+        match DmEnvelope::from_wire_bytes(&message.payload)
+            .expect("ACK envelope")
+            .body
+        {
+            DmBody::Ack(ack) => ack.acks_request_id,
+            other => panic!("expected an ACK envelope, got {other:?}"),
+        }
+    }
+
+    /// The states of the knock route that a sender must not tell apart.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum KnockRoute {
+        Open,
+        Full,
+        Absent,
+    }
+
+    /// A knock gets no ACK in any state. The ordinary DM after it is the control:
+    /// its ACK is the first one the sender sees.
+    #[tokio::test]
+    async fn knock_is_never_acknowledged() {
+        use crate::connect_requests::{CONNECT_ACCEPT_DM_PREFIX, CONNECT_REQUEST_DM_PREFIX};
+        let owner = crate::identity::UserKeypair::generate().expect("owner");
+        for version in [DM_PROTOCOL_V1, DM_PROTOCOL_DURABLE_ACK] {
+            for (trust, route, delivered) in [
+                (TrustLevel::Trusted, KnockRoute::Open, true),
+                (TrustLevel::Trusted, KnockRoute::Full, false),
+                (TrustLevel::Trusted, KnockRoute::Absent, false),
+                (TrustLevel::Blocked, KnockRoute::Open, false),
+                (TrustLevel::Blocked, KnockRoute::Full, false),
+            ] {
+                let case = format!("v{version} {trust:?} {route:?}");
+                let sender = test_keypair();
+                let machine = MachineKeypair::generate().expect("machine");
+                let (mut harness, _cache, _devices, requests, _history) =
+                    setup_2470_harness(&owner, &sender, &machine, Some(trust), true).await;
+                let (knock_tx, mut knock_rx) = mpsc::channel(1);
+                let (accept_tx, _accept_rx) = mpsc::channel(1);
+                if route != KnockRoute::Absent {
+                    for (prefix, tx) in [
+                        (CONNECT_REQUEST_DM_PREFIX, knock_tx.clone()),
+                        (CONNECT_ACCEPT_DM_PREFIX, accept_tx),
+                    ] {
+                        harness
+                            .pipeline
+                            .typed_payload_routes
+                            .push(DmTypedPayloadRoute {
+                                prefix: prefix.to_vec(),
+                                sender: tx,
+                                durable_completion: prefix == CONNECT_ACCEPT_DM_PREFIX,
+                                validator: None,
+                            });
+                    }
+                }
+                let filler = (route == KnockRoute::Full)
+                    .then(|| knock_tx.try_reserve().expect("one free slot"));
+                let mut acks = watch_acks_to(&harness, &sender).await;
+
+                let knock = [CONNECT_REQUEST_DM_PREFIX, b"{}"].concat();
+                for _ in 0..2 {
+                    send_payload(&harness, &sender, &machine, 0x61, version, knock.clone()).await;
+                }
+                let ordinary = b"an ordinary message".to_vec();
+                send_payload(&harness, &sender, &machine, 0x62, version, ordinary.clone()).await;
+                let control = craft_unsigned_payload_envelope_versioned(
+                    &harness,
+                    &sender,
+                    machine.machine_id(),
+                    0x62,
+                    version,
+                    Vec::new(),
+                );
+                let acked = next_acked_request(&mut acks).await;
+                assert_eq!(acked, control.request_id, "{case}");
+
+                assert_eq!(requests.count(now_unix_ms()).expect("count"), 0, "{case}");
+                if trust == TrustLevel::Trusted {
+                    let shown = harness.receiver.recv().await.expect("ordinary DM");
+                    assert_eq!(shown.payload, ordinary, "{case}");
+                }
+                assert!(harness.receiver.try_recv().is_none(), "{case}");
+                drop(filler);
+                match knock_rx.try_recv() {
+                    Ok(typed) => {
+                        assert!(delivered, "{case}");
+                        assert_eq!(typed.payload, knock, "{case}");
+                        assert!(typed.completion.is_none(), "{case}");
+                    }
+                    Err(_) => assert!(!delivered, "{case}"),
+                }
+            }
+        }
+    }
+
+    /// A refusal of an accept would tell the accepter that it is blocked.
+    #[tokio::test]
+    async fn accept_from_a_blocked_sender_is_not_refused_aloud() {
+        use crate::connect_requests::CONNECT_ACCEPT_DM_PREFIX;
+        let owner = crate::identity::UserKeypair::generate().expect("owner");
+        let sender = test_keypair();
+        let machine = MachineKeypair::generate().expect("machine");
+        let (mut harness, _cache, _devices, _requests, _history) =
+            setup_2470_harness(&owner, &sender, &machine, Some(TrustLevel::Blocked), true).await;
+        let (tx, mut rx) = mpsc::channel(1);
+        harness
+            .pipeline
+            .typed_payload_routes
+            .push(DmTypedPayloadRoute {
+                prefix: CONNECT_ACCEPT_DM_PREFIX.to_vec(),
+                sender: tx,
+                durable_completion: true,
+                validator: None,
+            });
+        let mut acks = watch_acks_to(&harness, &sender).await;
+        let version = DM_PROTOCOL_DURABLE_ACK;
+        let accept = [CONNECT_ACCEPT_DM_PREFIX, b"{}"].concat();
+        send_payload(&harness, &sender, &machine, 0x63, version, accept).await;
+        send_payload(&harness, &sender, &machine, 0x64, version, b"hi".to_vec()).await;
+        let control = craft_unsigned_payload_envelope_versioned(
+            &harness,
+            &sender,
+            machine.machine_id(),
+            0x64,
+            version,
+            Vec::new(),
+        );
+        assert_eq!(next_acked_request(&mut acks).await, control.request_id);
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

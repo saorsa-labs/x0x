@@ -419,6 +419,11 @@ impl CapabilityRegistry {
     /// only when the disclosure route is registered, so a daemon that does
     /// not yet consume disclosures never invites one.
     pub const CERT_DISCLOSURE_V1: u64 = 1 << 29;
+    /// Takes a contact request and the accept of one
+    /// ([`crate::connect_requests`]). One bit for both directions, because a
+    /// peer that can knock must also understand the answer. ROUTE-GATED on
+    /// both routes, and never sent without a current verified advert.
+    pub const CONNECT_REQUEST_V1: u64 = 1 << 31;
 
     /// The routes supported by every receiver of this release.
     /// Route-gated bits (`grant_revocation_push_v1`,
@@ -469,6 +474,8 @@ impl CapabilityRegistry {
         let mut has_v4_batch = false;
         let mut has_leaf_filter = false;
         let mut has_leaf_lightpush = false;
+        let mut has_connect_request = false;
+        let mut has_connect_accept = false;
         for prefix in route_prefixes {
             let prefix = prefix.as_ref();
             if prefix == crate::revocation_push::GRANT_REVOCATION_PUSH_PREFIX {
@@ -491,6 +498,10 @@ impl CapabilityRegistry {
                 has_leaf_lightpush = true;
             } else if prefix == x0x_identity::cert_disclosure::CERT_DISCLOSURE_V1_PREFIX {
                 registry.bits |= Self::CERT_DISCLOSURE_V1;
+            } else if prefix == crate::connect_requests::CONNECT_REQUEST_DM_PREFIX {
+                has_connect_request = true;
+            } else if prefix == crate::connect_requests::CONNECT_ACCEPT_DM_PREFIX {
+                has_connect_accept = true;
             }
         }
         if has_v4_envelope && has_v4_batch {
@@ -498,6 +509,9 @@ impl CapabilityRegistry {
         }
         if has_leaf_filter && has_leaf_lightpush {
             registry.bits |= Self::LEAF_FILTER_LIGHTPUSH_V1;
+        }
+        if has_connect_request && has_connect_accept {
+            registry.bits |= Self::CONNECT_REQUEST_V1;
         }
         registry
     }
@@ -573,6 +587,8 @@ impl CapabilityRegistry {
             Some((Self::OWNER_RIDER_DM_V1, OWNER_RIDER_DM_CAPABILITY_NAME))
         } else if payload.starts_with(x0x_identity::cert_disclosure::CERT_DISCLOSURE_V1_PREFIX) {
             Some((Self::CERT_DISCLOSURE_V1, "cert_disclosure_v1"))
+        } else if crate::connect_requests::is_connect_dm_payload(payload) {
+            Some((Self::CONNECT_REQUEST_V1, "connect_request_v1"))
         } else {
             None
         }

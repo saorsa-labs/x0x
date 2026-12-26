@@ -2708,6 +2708,49 @@ enum ContactsSub {
         #[arg(long, value_name = "SECONDS")]
         older_than_secs: Option<u64>,
     },
+    /// Ask an agent to connect, and answer the agents that ask you.
+    Requests {
+        #[command(subcommand)]
+        sub: ContactRequestsSub,
+    },
+}
+
+#[derive(Subcommand)]
+enum ContactRequestsSub {
+    /// List the received requests that wait for your decision.
+    List,
+    /// Send a contact request with this agent's signed card. The recipient
+    /// answers only if it accepts.
+    Send {
+        /// Agent ID (hex).
+        agent_id: String,
+        /// Owner user ID (hex) that the agent must have, or it drops the request.
+        #[arg(long)]
+        to_user_id: Option<String>,
+        /// Plain-text introduction, at most 280 characters.
+        #[arg(long)]
+        note: Option<String>,
+        /// This agent's own signed card as a compact v3 link (made by the daemon
+        /// when omitted).
+        #[arg(long)]
+        card_link: Option<String>,
+    },
+    /// List the sent requests that an accept can still answer.
+    Outbound,
+    /// Accept a request: allow the agent's direct messages, and send it this
+    /// agent's signed card. It does not make the agent trusted.
+    Accept {
+        /// Agent ID (hex) of the sender.
+        agent_id: String,
+        /// Request ID (64 hex chars) from `contacts requests list`.
+        request_id: String,
+    },
+    /// Dismiss a request without telling the sender. More requests from it, or
+    /// from its verified owner, are dropped for 30 days.
+    Dismiss {
+        /// Agent ID (hex) of the sender.
+        agent_id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -5113,6 +5156,34 @@ async fn run(
                 dry_run,
                 older_than_secs,
             }) => commands::contacts::prune(&client, dry_run, older_than_secs).await,
+            Some(ContactsSub::Requests { sub }) => match sub {
+                ContactRequestsSub::List => commands::contacts::requests_list(&client).await,
+                ContactRequestsSub::Send {
+                    agent_id,
+                    to_user_id,
+                    note,
+                    card_link,
+                } => {
+                    commands::contacts::requests_send(
+                        &client,
+                        &agent_id,
+                        to_user_id.as_deref(),
+                        note.as_deref(),
+                        card_link.as_deref(),
+                    )
+                    .await
+                }
+                ContactRequestsSub::Outbound => {
+                    commands::contacts::requests_outbound(&client).await
+                }
+                ContactRequestsSub::Accept {
+                    agent_id,
+                    request_id,
+                } => commands::contacts::requests_accept(&client, &agent_id, &request_id).await,
+                ContactRequestsSub::Dismiss { agent_id } => {
+                    commands::contacts::requests_dismiss(&client, &agent_id).await
+                }
+            },
         },
         Commands::Machines { sub } => match sub {
             MachinesSub::Discovered { unfiltered } => {
@@ -6607,6 +6678,11 @@ const TREE_SECTIONS: &[TreeSection] = &[
                     "contacts allow-dm  Accept DMs from an agent without trusting it",
                     "contacts revoke-dm  Remove a DM-allow record",
                     "contacts prune     Count or remove unused Unknown contacts",
+                    "contacts requests list  List received contact requests",
+                    "contacts requests send  Ask an agent to connect",
+                    "contacts requests outbound  List sent contact requests",
+                    "contacts requests accept  Accept a request (direct messages only)",
+                    "contacts requests dismiss  Dismiss a request without telling the sender",
                 ],
             },
             TreeNode {

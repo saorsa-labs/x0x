@@ -949,6 +949,7 @@ pub(crate) fn classify_dm_bus_payload_kind(payload: &[u8]) -> DmBusPayloadKind {
         || payload.starts_with(crate::gui::remote::SHOW_REQUEST_PREFIX)
         || payload.starts_with(crate::gui::remote::SHOW_RESULT_PREFIX)
         || payload.starts_with(crate::gui::remote::ACTIVITY_PREFIX)
+        || crate::connect_requests::is_connect_dm_payload(payload)
     {
         return DmBusPayloadKind::Other;
     }

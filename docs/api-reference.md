@@ -2389,6 +2389,57 @@ are delivered now) and `dm_standing`:
 | `blocked`, `revoked`, `machine_mismatch` | Refused |
 | `evidence_busy` | Not known yet; ask again |
 
+#### Contact requests
+
+A contact request asks an agent to connect. It carries the sender's signed card
+and an optional note, and it stays apart from direct messages. When the
+recipient accepts it, each side may send direct messages to the other.
+
+| Method | Endpoint | CLI | Purpose |
+|---|---|---|---|
+| GET | `/contact-requests` | `x0x contacts requests list` | List received requests that wait for a decision, newest first |
+| POST | `/contact-requests` | `x0x contacts requests send <agent_id> [--to-user-id <HEX>] [--note <TEXT>] [--card-link <LINK>]` | Send a request (durable owner token required) |
+| GET | `/contact-requests/outbound` | `x0x contacts requests outbound` | List sent requests that an accept can still answer, newest first |
+| POST | `/contact-requests/:agent_id/accept` | `x0x contacts requests accept <agent_id> <request_id>` | Accept a received request (durable owner token required) |
+| DELETE | `/contact-requests/:agent_id` | `x0x contacts requests dismiss <agent_id>` | Dismiss a received request (durable owner token required) |
+
+Rider tokens are refused on all of them. Both lists answer
+`{"ok": true, "count": 1, "requests": [...]}`. Times are Unix seconds.
+
+A received request has `agent_id`, `request_id`, `owner_verified`,
+`owner_user_id`, `display_name`, `note`, `to_user_id`, `card_link`, `created_at`
+and `expires_at`. The sender chose `display_name` and `note`, and nothing checks
+them. Requests from agents without a verified owner are dropped unless the
+daemon config has `accept_unverified_connect_requests = true` (default `false`).
+
+**Send.** The body is `agent_id` and, optionally, `to_user_id` (the owner that
+the agent must have, or it drops the request), `note` (at most 280 characters)
+and `card_link` (this agent's own signed card as a compact v3 link; the daemon
+makes one when it is omitted). The response is `{"ok": true, "status": "sent",
+"agent_id": "...", "request_id": "..."}`. `sent` means that the request was
+handed to the mesh. The recipient never answers a request that it drops or
+dismisses, so it stays in the outbound list until `reply_until`.
+
+**Accept.** The body needs the `request_id` that the user approved. The sender
+becomes at most a `Known` contact with a DM-allow record, and gets this agent's
+signed card. It never becomes `Trusted`. Queued direct messages that the record
+admits are released, and `released_queued_dms` then gives their number.
+
+**Dismiss.** The sender is not told. More requests from it, or from any agent of
+its verified owner, are dropped for 30 days.
+
+| Status | When |
+|---|---|
+| 400 | A malformed id, a missing or unknown body field, a note that is too long, a `card_link` that is not this agent's own signed v3 link, or a request to the daemon's own agent |
+| 403 | The token is not the durable owner token, or the agent is revoked |
+| 404 | Nothing is pending from this agent |
+| 409 | `unsupported_by_peer` (the recipient has no current verified advert for contact requests; `reason` says which), another request is pending (`pending_request_id`), the agent is blocked, or this machine may not sign for the agent |
+| 413 | The request with its card is over 24 KiB |
+| 429 | Too many sent requests are unanswered |
+| 503 | The contact-request service is not available |
+
+A failed send gives the same status and `error` code as `POST /direct/send`.
+
 #### Release queued DMs on trust
 
 When a sender is set to `Trusted` through `POST /contacts/trust`,

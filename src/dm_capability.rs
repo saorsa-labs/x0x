@@ -2521,7 +2521,7 @@ mod s5_bit2_tests {
             let _guard = poisoned.inner.lock().expect("lock for deliberate poison");
             panic!("deliberate poison");
         });
-        for index in [31, 32, 63] {
+        for index in [32, 33, 63] {
             let required = (1_u64 << index, "future_v1");
             let store = CapabilityStore::new();
             let unavailable = |store: &CapabilityStore, at| {
@@ -2548,6 +2548,49 @@ mod s5_bit2_tests {
                 store.require_capability_at(&recipient, required, now),
                 Err(DmError::RecipientUpgradeRequired {
                     capability: "future_v1"
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn connect_request_bit_needs_both_routes_and_a_verified_advert() {
+        use crate::connect_requests::{CONNECT_ACCEPT_DM_PREFIX, CONNECT_REQUEST_DM_PREFIX};
+        use crate::dm::DmError;
+        let bit = CapabilityRegistry::CONNECT_REQUEST_V1;
+        assert!(!CapabilityRegistry::current().supports(bit));
+        for one in [CONNECT_REQUEST_DM_PREFIX, CONNECT_ACCEPT_DM_PREFIX] {
+            assert!(!CapabilityRegistry::advertised([one]).supports(bit));
+        }
+        let both = [CONNECT_REQUEST_DM_PREFIX, CONNECT_ACCEPT_DM_PREFIX];
+        assert!(CapabilityRegistry::advertised(both).supports(bit));
+
+        let recipient = AgentId([9; 32]);
+        let machine = MachineId([7; 32]);
+        for payload in both {
+            let store = CapabilityStore::new();
+            let now = Instant::now();
+            let require = |at| store.require_payload_capability_at(&recipient, payload, at);
+            let unavailable = |result| {
+                matches!(
+                    result,
+                    Err(DmError::RecipientCapabilityUnavailable {
+                        capability: "connect_request_v1"
+                    })
+                )
+            };
+            assert!(unavailable(require(now)), "no advert");
+            let sent_at = now_unix_ms();
+            assert!(store.insert(recipient, machine, caps_with(bit), sent_at));
+            require(now).expect("a current advert with the bit");
+            let after_ttl = now + Duration::from_secs(ADVERT_CACHE_TTL_SECS + 1);
+            assert!(unavailable(require(after_ttl)), "expired advert");
+            let v068 = caps_with((1 << 30) - 1);
+            assert!(store.insert(recipient, machine, v068, sent_at + 1));
+            assert!(matches!(
+                require(now),
+                Err(DmError::RecipientUpgradeRequired {
+                    capability: "connect_request_v1"
                 })
             ));
         }

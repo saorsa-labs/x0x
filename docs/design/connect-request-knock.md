@@ -69,12 +69,40 @@ ConnectRequest {
 - **Accept (explicit human action only):**
   1. Names the knock by `(sender, request_id)`. If the sender's pending knock has a different `request_id`, the accept fails with a conflict, so a newer knock cannot take the place of the one the user approved.
   2. Verifies and imports the sender's signed `AgentCard`.
-  3. Grants the **narrowest useful access** by default (e.g., a `dm`-scoped `ShareGrant` for **that agent only** — *not* full `Trusted`, and *not* all agents of that owner unless explicitly chosen).
+  3. Grants the **narrowest useful access**: a `Known` contact with a local DM-allow record for **that agent only**. It never makes the sender `Trusted`. The contact is saved before the accept is recorded, and is undone if the accept cannot be recorded.
   4. Sends the **recipient's signed `AgentCard` back** *only* on Accept (never on knock receipt, avoiding identity/card harvesting).
-  5. Reuses the existing v2 `Ack(Accepted)` late-ACK path from `T-late-ack-on-request-accept` so the sender learns it was approved.
+  5. Tells the sender with a signed [`ConnectAccept`](#connectaccept). The late v2 ACK of `T-late-ack-on-request-accept` does not apply, because a knock never asks for an ACK.
   6. Keeps the knock's `request_id` remembered until `expires_at`, so a replay does not return it to the queue.
 - **Reject / Ignore:** silent on the wire; suppresses repeats for **30 days**, from that agent and, if the knock came with a valid owner certificate, from every agent of that owner.
 - **Block:** silent on the wire; sets the contact to `Blocked` (separate action). The contact store and the revocation set are the only block list; the knock queue asks them and keeps none of its own. Block and revoke also purge the agent's pending knock, the outbound knocks to it and the replies owed to it.
+
+### Delivery and `ConnectAccept`
+
+Both frames are typed DMs over gossip, gated by capability bit 31 (`connect_request_v1`). The knock's DM payload is `x0x-connect-request-v1\0` plus the JSON above, and the accept's is `x0x-connect-accept-v1\0` plus the JSON below. A raw-QUIC frame with either prefix is dropped, because that transport acknowledges what it receives.
+
+- **Knock:** sent once, without an ACK request. The recipient sends nothing back in any state. It checks that the envelope's sender is `from_agent_id` and that the sender's owner certificate, if any, holds, before it reads the queue.
+- **Accept:** sent through a durable typed route, and repeated 1 minute to 6 hours apart until the v2 ACK arrives or it expires.
+
+<a id="connectaccept"></a>
+
+```text
+ConnectAccept {
+  version:            u8,
+  request_id:         [u8; 32],        // of the approved knock
+  knock_digest:       [u8; 32],        // digest that the approved knock's signature covers
+  initiator_agent_id: AgentId,         // who sent the knock
+  accepter_agent_id:  AgentId,
+  card_link:          String,          // accepter's signed AgentCard as a compact v3 link
+  created_at:         u64,
+  expires_at:         u64,             // at most 7 days after created_at
+  public_key:         MlDsa65PublicKey,
+  signature:          MlDsa65Sig,      // domain "x0x-connect-accept-v1"; covers every other field
+}
+```
+
+The initiator acts on an accept only if the envelope's sender is the accepter, a knock to that agent with this `request_id` and digest is on record and unused, and the signature and card are valid. It then makes the accepter at most a `Known` contact with a local DM-allow, and uses up every knock to that agent. It does not replace data from a newer card, and it does not pin the card's machine or addresses.
+
+Known limit: a sender that reuses the DM envelope `request_id` of an ordinary DM it sent earlier gets the cached ACK of that earlier DM. It says nothing about the knock.
 
 ### Persistence
 
@@ -93,12 +121,19 @@ ConnectRequest {
 - **One transaction per change.** An accept removes the pending knock and records the owed reply together. If the write fails, nothing changes in memory or on disk.
 - **An outbound knock is single-use.** The first valid accept uses it up for good, together with any other live knock to the same agent. Purging on block or revoke removes them. An old accept can therefore not restore access.
 
-### Local API Surface (Option for Implementation PR)
+### Local API Surface
 
-Two clean choices to finalize during review:
+Contact requests have their own routes, so that they stay apart from the storage and quotas of `/direct/requests`:
 
-1. **Extend `/direct/requests`** with a `kind` discriminator (`"dm"` vs `"connect"`), exposing `card`, `note`, `owner_verified`, and an optional `grant_dm_only: bool` on `POST /direct/requests/:id/accept` (preserving full backward compatibility for existing DM requests).
-2. **Add sibling `/connect/requests` routes** (`POST /connect/request`, `GET /connect/requests`, `POST /connect/requests/:id/accept`, `DELETE /connect/requests/:id`) so connect knocks stay strictly decoupled from DM request storage and quotas.
+| Route | Token | Purpose |
+|---|---|---|
+| `GET /contact-requests` | Owner | Received requests that wait for a decision |
+| `POST /contact-requests` | Durable owner | Send a knock to `agent_id`, with optional `to_user_id`, `note` and `card_link` |
+| `GET /contact-requests/outbound` | Owner | Sent knocks that an accept can still answer |
+| `POST /contact-requests/:agent_id/accept` | Durable owner | Accept the knock named by `request_id` |
+| `DELETE /contact-requests/:agent_id` | Durable owner | Reject the pending knock |
+
+The CLI has the same five under `x0x contacts requests`. See `docs/api-reference.md` for bodies and status codes.
 
 ### Constellation UI Flow
 
@@ -108,10 +143,9 @@ Two clean choices to finalize during review:
 
 ## Open Decisions
 
-1. **Default for unverified knocks:** Accept by default on **personal nodes** (small reserved quota, visible toggle), and default **off** on headless nodes?
-2. **Default accept grant:** Issue a **DM-only `ShareGrant`** by default (narrowest blast radius), keeping full `Trusted` as an explicit secondary option?
-3. **API shape:** Extend `/direct/requests` with `kind: "connect"` or add dedicated `/connect/requests` routes?
-4. **Card-size budget:** A knock with a signed, DM-ready `AgentCard` (compact v3 link) and a full-length note fits the 24 KiB cap. Confirm the budget again if an `AgentCertificate` or group invites are added to the knock.
+1. **Default for unverified knocks:** `accept_unverified_connect_requests` is `false` until a UI can show the toggle. Should personal nodes then default to on?
+2. **Per-owner rate cap:** the table above asks for one, and the queue does not have it yet.
+3. **Card-size budget:** A knock with a signed, DM-ready `AgentCard` (compact v3 link) and a full-length note fits the 24 KiB cap. Confirm the budget again if an `AgentCertificate` or group invites are added to the knock.
 
 ## Validation Plan (for Follow-up Implementation PR)
 
@@ -120,4 +154,4 @@ Two clean choices to finalize during review:
 - Verify a replayed knock is dropped without charging the per-sender or global limit, including after Accept, and that a knock with an older or equal `created_at` does not replace the pending one.
 - Verify queue isolation: knocks never appear in the DM inbox, history, or AI harness wake streams.
 - Verify silent drop/reject/queue-full emits zero wire frames and suppresses repeats for 30 days on reject.
-- Verify Accept imports the card, issues the scoped DM grant (single agent by default), returns the recipient's card only after accept, and notifies the sender via the late v2 ACK path.
+- Verify Accept imports the card, allows direct messages from that agent only, returns the recipient's card only after accept, and notifies the sender with a `ConnectAccept`.

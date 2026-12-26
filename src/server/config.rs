@@ -35,6 +35,7 @@ const ROOT_SECTION: &str = "top level";
 /// Sub-tables (`history`, `gossip`, `update`, `peer_relay`, `forward`) are
 /// intentionally excluded — a key valid *for a section* is not a misplacement.
 const ROOT_OWNED_KEYS: &[&str] = &[
+    "accept_unverified_connect_requests",
     "api_address",
     "bind_address",
     "bootstrap_peers",
