@@ -258,6 +258,7 @@ macro_rules! shutdown_flush_regression_tests {
                 assert_eq!(std::fs::read(&cli).unwrap(), b"previous cli");
                 assert!(!daemon_backup.exists());
                 assert!(!cli_backup.exists());
+                assert!(!plan.handoff_path().exists());
                 // No failed-release hold and no rollback record: the release
                 // may be retried on the next normal update cycle.
                 assert!(!plan.data_root.join(flush::HOLD_RECORD).exists());
@@ -388,10 +389,13 @@ macro_rules! shutdown_flush_regression_tests {
                         assert_eq!(std::fs::read(&cli).unwrap(), b"previous cli");
                         assert!(!daemon_backup.exists());
                         assert!(!cli_backup.exists());
+                        assert!(!plan.handoff_path().exists());
                     } else {
                         // Missing CLI backup: restore neither half of the pair.
                         assert_eq!(std::fs::read(&plan.executable).unwrap(), b"swapped daemon");
                         assert_eq!(std::fs::read(&cli).unwrap(), b"swapped cli");
+                        // The new binary is still installed: keep the evidence.
+                        assert!(plan.handoff_path().is_file());
                     }
                 }
             }
