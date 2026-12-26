@@ -74,6 +74,7 @@ pub(crate) const DATA_SECRET_FILES: &[&str] = &[
 pub(crate) const SQLITE_SECRET_DBS: &[&str] = &[
     "history.db",
     "dm_requests.db",
+    "connect_requests.db",
     "rider_inbox.db",
     "direct_send_outbox.db",
     "webhook_state.db",
@@ -425,6 +426,7 @@ mod tests {
         for db in [
             "history.db",
             "dm_requests.db",
+            "connect_requests.db",
             "rider_inbox.db",
             "direct_send_outbox.db",
             "webhook_state.db",

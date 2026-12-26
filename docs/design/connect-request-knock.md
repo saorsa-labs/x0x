@@ -25,7 +25,7 @@ That covers **verified** strangers sending a free-form DM, but leaves four gaps 
 
 ## Proposal: Typed `ConnectRequest` ("Knock")
 
-Keep `ConnectRequest` strictly separate from the DM inbox and from AI harness prompt routing, while reusing the same `dm_requests.db` retention/silent-drop posture and `direct.request.*` operator workflow.
+Keep `ConnectRequest` strictly separate from the DM inbox and from AI harness prompt routing, with the same retention and silent-drop posture as `dm_requests.db` but in its own database, `connect_requests.db` (see [Persistence](#persistence)).
 
 ### Wire Shape
 
@@ -56,24 +56,42 @@ ConnectRequest {
 | **Total wire size** | **24 KiB**, rejected *before* parsing (base64 ML-DSA-65 key/sig + signed compact v3 `AgentCard` link) |
 | **Note** | **<= 280 chars**, plain text, control/bidi chars stripped, never rendered with link previews |
 | **Isolation** | Stored in a dedicated pending queue — **never** enters the DM inbox, DM event stream, or AI harness prompts |
-| **Check order** | Size → block list / reject suppression / unverified toggle → replay → stale `created_at` → global rate limit → signature verify → **only then** charge per-sender quota (prevents forged IDs burning quotas) and record the `request_id` as seen |
+| **Check order** | Size → block list / reject suppression (agent and verified owner) / unverified toggle → replay → stale `created_at` → global rate limit → signature verify → **only then** charge per-sender quota (prevents forged IDs burning quotas) and record the `request_id` as seen |
 | **Pending cap** | **1 pending request per sender** (a knock replaces the pending entry only if its `created_at` is strictly newer; otherwise it is dropped and charges no limit) |
 | **Replay** | Each admitted `(from_agent_id, request_id)` is remembered until that knock's `expires_at`, also after it is replaced, evicted, accepted or rejected. A repeat is dropped before it charges the per-sender or global limit. An id is recorded only after the signature verifies and the knock is admitted, so a forged knock cannot suppress a genuine one. A knock dropped by a limit or a full queue is not recorded and can be sent again. At most **4,096 ids** are kept; at the cap a new id evicts the one that expires soonest, and a replay of an evicted id is then treated as a new knock |
 | **Rate limits** | **3 per day per sender**, plus per-owner and global caps. The global cap (**120 per minute**) counts only knocks that reach signature verification; blocked, suppressed, disabled-unverified, replayed and stale knocks do not use it. At most **4,096 senders** are tracked; at the cap a new sender evicts the one with the fewest knocks in the last day, least recently accepted first |
-| **Split queue** | **100 entries max, 7-day expiry**, with **separate reserved space** for owner-verified vs. unverified senders; when full, drop new unverified entries first |
+| **Split queue** | Two separate queues with **7-day expiry**: **80** entries for owner-verified senders and **20** for unverified ones. A full queue drops new knocks for that queue only. Neither queue can evict from the other, so a flood of unverified identities cannot push out a verified knock. A replacement that changes from verified to unverified (or back) needs a free slot in the other queue |
 | **No oracle** | Sender always sees **`Sent`**. Reject, block, and queue-full are silent on the wire (matching `DELETE /direct/requests/:id`) |
 | **Owner cert handling** | Valid cert → `"Verified owner"` badge + normal quota; missing cert → `"Unverified"` label + small reserved quota; **invalid cert → dropped immediately** |
 
 ### Accept / Reject / Block Semantics
 
 - **Accept (explicit human action only):**
-  1. Verifies and imports the sender's signed `AgentCard`.
-  2. Grants the **narrowest useful access** by default (e.g., a `dm`-scoped `ShareGrant` for **that agent only** — *not* full `Trusted`, and *not* all agents of that owner unless explicitly chosen).
-  3. Sends the **recipient's signed `AgentCard` back** *only* on Accept (never on knock receipt, avoiding identity/card harvesting).
-  4. Reuses the existing v2 `Ack(Accepted)` late-ACK path from `T-late-ack-on-request-accept` so the sender learns it was approved.
-  5. Keeps the knock's `request_id` remembered until `expires_at`, so a replay does not return it to the queue.
-- **Reject / Ignore:** silent on the wire; suppresses repeats from that sender for **~30 days**.
-- **Block:** silent on the wire; adds `from_agent_id` to the permanent block list (separate action).
+  1. Names the knock by `(sender, request_id)`. If the sender's pending knock has a different `request_id`, the accept fails with a conflict, so a newer knock cannot take the place of the one the user approved.
+  2. Verifies and imports the sender's signed `AgentCard`.
+  3. Grants the **narrowest useful access** by default (e.g., a `dm`-scoped `ShareGrant` for **that agent only** — *not* full `Trusted`, and *not* all agents of that owner unless explicitly chosen).
+  4. Sends the **recipient's signed `AgentCard` back** *only* on Accept (never on knock receipt, avoiding identity/card harvesting).
+  5. Reuses the existing v2 `Ack(Accepted)` late-ACK path from `T-late-ack-on-request-accept` so the sender learns it was approved.
+  6. Keeps the knock's `request_id` remembered until `expires_at`, so a replay does not return it to the queue.
+- **Reject / Ignore:** silent on the wire; suppresses repeats for **30 days**, from that agent and, if the knock came with a valid owner certificate, from every agent of that owner.
+- **Block:** silent on the wire; sets the contact to `Blocked` (separate action). The contact store and the revocation set are the only block list; the knock queue asks them and keeps none of its own. Block and revoke also purge the agent's pending knock, the outbound knocks to it and the replies owed to it.
+
+### Persistence
+
+`connect_requests.db` (SQLite, `0600`, WAL, `synchronous = FULL`) holds what must survive a restart:
+
+| Data | Kept until |
+|---|---|
+| Pending knocks | The knock's `expires_at` |
+| Seen `(from_agent_id, request_id)` pairs | The knock's `expires_at`; at most 4,096 |
+| Suppressions, by agent id and by owner id | 30 days after the reject |
+| Per-sender daily quota | 24 hours after each knock; at most 4,096 senders |
+| Outbound knocks | 7 days after the knock expires; at most 1,024 |
+| Owed replies | 7 days after the accept; at most 1,024 |
+
+- **Checks run in memory first.** A knock that fails a check, including the signature check, causes no disk write. The global per-minute limit counts such knocks too, so it is not persisted.
+- **One transaction per change.** An accept removes the pending knock and records the owed reply together. If the write fails, nothing changes in memory or on disk.
+- **An outbound knock is single-use.** The first valid accept uses it up for good, together with any other live knock to the same agent. Purging on block or revoke removes them. An old accept can therefore not restore access.
 
 ### Local API Surface (Option for Implementation PR)
 
