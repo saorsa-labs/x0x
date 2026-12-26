@@ -283,3 +283,18 @@ test-w3h-permuted: w3h-shim
     RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg tokio_unstable" python3 scripts/dev/test-isolated.py nextest --all-features --lib -- --profile w3h-permuted-admin-low --stress-count 5
     python3 scripts/ci/w3h-trace-check.py target/w3h/traces-creator-low --runs 5 --require w3h_1143_red_baseline_reproduces_owner_cert_member_pending --expect w3h_1143_red_baseline_reproduces_owner_cert_member_pending=RED
     python3 scripts/ci/w3h-trace-check.py target/w3h/traces-admin-low --runs 5 --require w3h_1143_red_baseline_reproduces_owner_cert_member_pending --expect w3h_1143_red_baseline_reproduces_owner_cert_member_pending=RED
+
+# ── Hostile-peer resilience soak (tests/hostile) ──────────────────────────
+# Private, isolated local x0x network + fault-injecting peers; see
+# tests/hostile/README.md and RUNBOOK-24h.md. Needs a release x0xd and the
+# wire peer built first:
+#   cargo build --release --features jemalloc --bin x0xd
+#   cargo build --release --manifest-path tests/hostile/x0x-hostile-peer/Cargo.toml
+# Usage: just hostile-soak 30m dev
+hostile-soak DURATION="15m" PROFILE="dev":
+    cd tests/hostile && python3 -m hsoak \
+        --x0xd ../../target/release/x0xd \
+        --hostile-peer x0x-hostile-peer/target/release/x0x-hostile-peer \
+        --wire-hostile 2 \
+        --out /var/tmp/x0x-hsoak/$(date +%Y%m%dT%H%M%S) \
+        --duration {{DURATION}} --profile {{PROFILE}} --isolation netns
