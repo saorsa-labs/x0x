@@ -311,6 +311,10 @@ pub const MAX_PER_SENDER_REQUESTS: usize = 16;
 pub const MAX_PER_OWNER_REQUESTS: usize = 64;
 /// Maximum application payload size admitted into the requests queue (64 KiB).
 pub const MAX_REQUEST_PAYLOAD_BYTES: usize = 64 * 1024;
+/// Maximum payload a gossip DM may place in the requests queue (48 KiB).
+///
+/// A non-accepted sender does not get the raised [`crate::dm::MAX_PAYLOAD_BYTES`].
+pub const MAX_GOSSIP_REQUEST_PAYLOAD_BYTES: usize = crate::dm::BASELINE_MAX_PAYLOAD_BYTES;
 /// Pending request lifetime: 7 days in milliseconds.
 pub const REQUEST_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// Maximum owed late ACKs retained (oldest dropped first).

@@ -60,7 +60,7 @@ fn removal_notice(
         revision: 3,
         actor: hex_of(authority),
         agent_id: hex_of(recipient),
-        treekem_commit_b64: large.then(|| "a".repeat(x0x::dm::MAX_PAYLOAD_BYTES + 1)),
+        treekem_commit_b64: large.then(|| "a".repeat(x0x::dm::BASELINE_MAX_PAYLOAD_BYTES + 1)),
         treekem_epoch: None,
         secret_epoch: None,
         commit: None,

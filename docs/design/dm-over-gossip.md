@@ -647,10 +647,11 @@ triggers our decrypt path or touches our KEM state.
 
 ### Size limits
 
-- `max_envelope_bytes` soft cap: 64 KiB (gossip PlumTree handles
-  larger payloads but we want DMs to be small).
-- Inner `DmPlaintext::payload` hard cap: 48 KiB (leaves room for
-  envelope overhead).
+- `max_envelope_bytes` soft cap: 272 KiB (64 KiB up to v0.68.0).
+- Inner `DmPlaintext::payload` hard cap: 256 KiB (48 KiB up to v0.68.0).
+  The other 16 KiB is for envelope overhead.
+- A sender goes above 48 KiB only when the recipient's current verified
+  advert allows it. Otherwise it refuses with `payload_too_large`.
 - Oversized envelopes dropped at step 1 with a debug log. No ACK —
   attacker doesn't get a probe confirming we saw the message.
 

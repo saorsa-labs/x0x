@@ -453,17 +453,17 @@ def self_test() -> int:
         _copy_inputs(ROOT, drifted_limit)
         skill_path = drifted_limit / SKILL_REL
         skill_path.write_text(
-            skill_path.read_text(encoding="utf-8").replace("49,152", "16 MB"),
+            skill_path.read_text(encoding="utf-8").replace("262,144", "16 MB"),
             encoding="utf-8",
         )
-        expect_fail("missing 49,152 limit in SKILL.md", drifted_limit, "missing DM payload limit")
+        expect_fail("missing 262,144 limit in SKILL.md", drifted_limit, "missing DM payload limit")
 
         drifted_card = base / "drifted-card"
         _copy_inputs(ROOT, drifted_card)
         card_path = drifted_card / AGENT_CARD_REL
         card_path.write_text(
             card_path.read_text(encoding="utf-8").replace(
-                "49,152 byte max payload (/direct/send)",
+                "262,144 byte max payload (/direct/send)",
                 LEGACY_DM_LIMIT,
             ),
             encoding="utf-8",
@@ -476,7 +476,7 @@ def self_test() -> int:
         _copy_inputs(ROOT, drifted_dm)
         dm_path = drifted_dm / DM_RS_REL
         dm_path.write_text(
-            dm_path.read_text(encoding="utf-8").replace("49_152", "65_536", 1),
+            dm_path.read_text(encoding="utf-8").replace("262_144", "65_536", 1),
             encoding="utf-8",
         )
         expect_fail("src/dm.rs MAX_PAYLOAD_BYTES mismatch", drifted_dm, "MAX_PAYLOAD_BYTES=65536")

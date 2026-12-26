@@ -153,12 +153,11 @@ use routes::{
     AtomicWriteOutcome, ControlBlobMessage, ControlBlobState, KvStoreDirectDelta,
     NamedGroupMetadataEvent, PendingListenerAdmission, PredecessorRelayObligation,
     PublicGroupBootstrap, SelfPublishedReleaseManifests, StartupUpdateCheckRuntime,
-    CAUSAL_ENVELOPE_MAX_BYTES, CAUSAL_RELAY_OUTBOX_PER_DAEMON_BYTE_CAP,
-    CAUSAL_RELAY_OUTBOX_PER_DAEMON_CAP, CAUSAL_RELAY_OUTBOX_PER_GROUP_BYTE_CAP,
-    CAUSAL_RELAY_OUTBOX_PER_GROUP_CAP, CAUSAL_RELAY_TARGETS_PER_DAEMON_CAP,
-    DIRECTORY_DIGEST_INTERVAL_SECS, DIRECTORY_RESUBSCRIBE_JITTER_MS,
-    GROUP_PREDECESSOR_RELAY_DM_PREFIX, GROUP_PUBLIC_MESSAGE_DM_PREFIX, HOME_SUITE_GROUPS_FILE,
-    KV_STORE_DELTA_DM_PREFIX,
+    CAUSAL_RELAY_OUTBOX_PER_DAEMON_BYTE_CAP, CAUSAL_RELAY_OUTBOX_PER_DAEMON_CAP,
+    CAUSAL_RELAY_OUTBOX_PER_GROUP_BYTE_CAP, CAUSAL_RELAY_OUTBOX_PER_GROUP_CAP,
+    CAUSAL_RELAY_TARGETS_PER_DAEMON_CAP, DIRECTORY_DIGEST_INTERVAL_SECS,
+    DIRECTORY_RESUBSCRIBE_JITTER_MS, GROUP_PREDECESSOR_RELAY_DM_PREFIX,
+    GROUP_PUBLIC_MESSAGE_DM_PREFIX, HOME_SUITE_GROUPS_FILE, KV_STORE_DELTA_DM_PREFIX,
 };
 use sse::{direct_events_sse, events_sse, peer_events_handler, presence_events, SseEvent};
 pub use state::{
@@ -5671,7 +5670,7 @@ pub(crate) fn valid_predecessor_relay_typed_dm(payload: &[u8]) -> bool {
     let Some(bytes) = payload.strip_prefix(GROUP_PREDECESSOR_RELAY_DM_PREFIX) else {
         return false;
     };
-    bytes.len() <= CAUSAL_ENVELOPE_MAX_BYTES
+    bytes.len() <= x0x::dm_inbox::PREDECESSOR_RELAY_MAX_ENVELOPE_BYTES
         && bytes.first() == Some(&2)
         && routes::named_groups::decode_and_verify_v2(bytes).is_ok_and(|(event, _, _)| {
             matches!(event, NamedGroupMetadataEvent::JoinRequestCreated { .. })
@@ -6641,11 +6640,11 @@ async fn handle_predecessor_relay_typed_payload_inner(
     else {
         return Ok(x0x::dm_inbox::DmTypedPayloadCompletion::Duplicate);
     };
-    if envelope_bytes.len() > CAUSAL_ENVELOPE_MAX_BYTES {
+    if envelope_bytes.len() > x0x::dm_inbox::PREDECESSOR_RELAY_MAX_ENVELOPE_BYTES {
         tracing::warn!(
             sender = %hex::encode(typed.sender.as_bytes()),
             size = envelope_bytes.len(),
-            "ADR 0028: predecessor relay envelope exceeds 64 KiB bound, rejecting"
+            "ADR 0028: predecessor relay envelope exceeds 512 KiB bound, rejecting"
         );
         return Ok(x0x::dm_inbox::DmTypedPayloadCompletion::Duplicate);
     }

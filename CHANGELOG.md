@@ -11,6 +11,16 @@ All notable changes to this project will be documented in this file.
   - `POST /owner/riders` takes `stores: [{group, store, access: "ro"|"rw"}]`, default empty. The CLI has `x0x owner riders issue --store` and `x0x harness renew --add-store` / `--remove-store`.
   - A grant covers the keys of one store while this daemon is a member of the live group. It never opens, creates, joins or lists stores.
   - The stores at mint are an immutable ceiling, and an empty ceiling allows none. A family with store grants needs a new `x0x.rider-delegation.v3` proof to refresh, so update `x0x` on the harness first. Other families still refresh on v2. `scratch:*` scopes are unchanged.
+### Breaking and behaviour changes
+
+- **Larger direct messages — PUBLIC API CHANGE:**
+  - A gossip DM now carries up to 256 KiB (was 48 KiB). The daemon sends more than 48 KiB only to a recipient whose current verified advert allows it, so v0.68.0 and older peers still get at most 48 KiB. `max_envelope_bytes` in adverts is now 278,528.
+  - A direct QUIC DM is capped at 4,194,247 bytes, which is what ant-quic can deliver. The old 16 MiB cap let a send start that the receiver could not read.
+  - 413 `payload_too_large` now gives `max_payload_bytes`, `limit_source` and the file transfer path. Oversized sends are never converted to a file transfer. `deliver_until_ms` sends over the recipient's cap get this 413 and are not queued.
+  - `DmError::PayloadTooLarge` has a new `limit: DmPayloadLimit` field.
+  - A predecessor relay accepts a signed envelope of up to 512 KiB (was 64 KiB).
+  - The DM requests queue holds gossip payloads of up to 48 KiB, as before.
+  - Downgrade: v0.68.0 skips a queued send over 48 KiB when it loads the outbox. Let such sends finish or cancel them before a downgrade.
 
 ## [0.68.0] - 2026-12-25
 

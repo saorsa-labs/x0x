@@ -174,7 +174,8 @@ wins.
 
 | Resource | Default bound |
 |---|---:|
-| One signed envelope | 64 KiB |
+| One signed approval envelope | 64 KiB |
+| One relayed predecessor envelope | 512 KiB |
 | Queued approvals per group | 64 entries and 1 MiB serialized |
 | Queued approvals per daemon | 1,024 entries and 16 MiB serialized |
 | Relayed predecessor outbox per group | 64 envelopes and 1 MiB serialized |
@@ -189,7 +190,7 @@ coalesce and do not refresh the original expiry. Retry dispatch is
 at-least-once and finite. State application is exactly-once through the group
 lock, signed revision/hash checks, and durable completion ordering.
 
-The 64 KiB entry ceiling means the configured causal queue and relay outbox
+The per-daemon byte bounds mean the configured causal queue and relay outbox
 each retain at most 16 MiB of serialized untrusted event material per daemon
 (32 MiB combined), excluding bounded map/index overhead. Relay outboxes store
 one origin envelope plus a bounded target set rather than copying the envelope

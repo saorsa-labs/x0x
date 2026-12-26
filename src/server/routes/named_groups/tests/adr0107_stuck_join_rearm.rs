@@ -3868,7 +3868,7 @@ async fn s8a_r5_g8_chunk_fetch_admission_is_validated_and_fair() -> anyhow::Resu
         super::super::control_blob::ControlBlobKind::JoinResult,
         &group_b,
         Some("adr0107-r5-g8-attempt"),
-        vec![0x5b; x0x::dm::MAX_PAYLOAD_BYTES + 4096],
+        vec![0x5b; x0x::dm::BASELINE_MAX_PAYLOAD_BYTES + 4096],
         Some(super::super::control_blob::StagedOrigin {
             staged_at,
             deadline: staged_at + super::super::PENDING_JOIN_RESULT_TTL,

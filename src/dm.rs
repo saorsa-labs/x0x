@@ -54,12 +54,124 @@ pub const fn ack_semantics(protocol_version: u16) -> u16 {
     }
 }
 
+/// Maximum user-supplied payload bytes inside a gossip-relayed DM (256 KiB).
+///
+/// This is the local ceiling. A sender may use it only for a recipient whose
+/// verified advert carries a matching `max_envelope_bytes`; see
+/// [`check_gossip_payload`].
+pub const MAX_PAYLOAD_BYTES: usize = 262_144;
+
+/// Envelope bytes reserved above the payload for the KEM ciphertext, the
+/// ML-DSA-65 agent signature, the origin attestation and metadata.
+pub const ENVELOPE_OVERHEAD_BYTES: usize = 16_384;
+
 /// Maximum envelope bytes (postcard-serialised). Soft cap: receivers drop
 /// envelopes over this size without processing or ACKing.
-pub const MAX_ENVELOPE_BYTES: usize = 65_536;
+pub const MAX_ENVELOPE_BYTES: usize = MAX_PAYLOAD_BYTES + ENVELOPE_OVERHEAD_BYTES;
 
-/// Maximum user-supplied payload bytes inside a DM.
-pub const MAX_PAYLOAD_BYTES: usize = 49_152;
+/// Payload bytes every released peer accepts (the v0.68.0 cap). Used for a
+/// recipient that does not advertise more, and as the fixed bound of the
+/// typed protocol carriers.
+pub const BASELINE_MAX_PAYLOAD_BYTES: usize = 49_152;
+
+/// Envelope cap that matches [`BASELINE_MAX_PAYLOAD_BYTES`].
+pub const BASELINE_MAX_ENVELOPE_BYTES: usize = BASELINE_MAX_PAYLOAD_BYTES + ENVELOPE_OVERHEAD_BYTES;
+
+/// Which limit refused a [`DmError::PayloadTooLarge`] send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DmPayloadLimit {
+    /// This build's gossip DM cap, [`MAX_PAYLOAD_BYTES`].
+    LocalGossip,
+    /// This build's direct QUIC cap,
+    /// [`MAX_DIRECT_QUIC_PAYLOAD_BYTES`](crate::direct::MAX_DIRECT_QUIC_PAYLOAD_BYTES).
+    LocalDirect,
+    /// The fixed [`BASELINE_MAX_PAYLOAD_BYTES`] bound of a typed protocol
+    /// carrier.
+    TypedCarrier,
+    /// The recipient's verified advert accepts smaller envelopes.
+    PeerAdvert {
+        /// The advertised `max_envelope_bytes`.
+        max_envelope_bytes: usize,
+    },
+    /// The recipient has no current verified advert, so
+    /// [`BASELINE_MAX_PAYLOAD_BYTES`] applies.
+    PeerAdvertMissing,
+}
+
+impl DmPayloadLimit {
+    /// Stable token for API responses.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalGossip => "local_gossip_cap",
+            Self::LocalDirect => "local_direct_cap",
+            Self::TypedCarrier => "typed_carrier_cap",
+            Self::PeerAdvert { .. } => "peer_max_envelope_bytes",
+            Self::PeerAdvertMissing => "peer_advert_missing",
+        }
+    }
+}
+
+impl std::fmt::Display for DmPayloadLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LocalGossip => f.write_str("local gossip DM cap"),
+            Self::LocalDirect => f.write_str("local direct QUIC DM cap"),
+            Self::TypedCarrier => f.write_str("typed protocol carrier cap"),
+            Self::PeerAdvert { max_envelope_bytes } => write!(
+                f,
+                "recipient advertises max_envelope_bytes {max_envelope_bytes}"
+            ),
+            Self::PeerAdvertMissing => f.write_str(
+                "default cap: recipient has no current verified max_envelope_bytes advert",
+            ),
+        }
+    }
+}
+
+/// Check a gossip DM payload against the cap that applies to the recipient.
+///
+/// `peer_max_envelope_bytes` is the value from the recipient's current
+/// verified advert, or `None` when there is none. A payload up to
+/// [`BASELINE_MAX_PAYLOAD_BYTES`] always passes. Typed protocol frames keep
+/// that bound for every recipient, except the predecessor relay, whose
+/// receive path accepts a larger envelope.
+///
+/// # Errors
+///
+/// [`DmError::PayloadTooLarge`] with the effective cap and its source.
+pub fn check_gossip_payload(
+    payload: &[u8],
+    peer_max_envelope_bytes: Option<usize>,
+) -> std::result::Result<(), DmError> {
+    let typed = crate::dm_inbox::recognized_production_typed_prefix(payload)
+        && !payload.starts_with(crate::dm_inbox::GROUP_PREDECESSOR_RELAY_DM_PREFIX);
+    let (max, limit) = if typed {
+        (BASELINE_MAX_PAYLOAD_BYTES, DmPayloadLimit::TypedCarrier)
+    } else if payload.len() > MAX_PAYLOAD_BYTES {
+        (MAX_PAYLOAD_BYTES, DmPayloadLimit::LocalGossip)
+    } else if let Some(max_envelope_bytes) = peer_max_envelope_bytes {
+        (
+            max_envelope_bytes
+                .saturating_sub(ENVELOPE_OVERHEAD_BYTES)
+                .clamp(BASELINE_MAX_PAYLOAD_BYTES, MAX_PAYLOAD_BYTES),
+            DmPayloadLimit::PeerAdvert { max_envelope_bytes },
+        )
+    } else {
+        (
+            BASELINE_MAX_PAYLOAD_BYTES,
+            DmPayloadLimit::PeerAdvertMissing,
+        )
+    };
+    if payload.len() > max {
+        return Err(DmError::PayloadTooLarge {
+            len: payload.len(),
+            max,
+            limit,
+        });
+    }
+    Ok(())
+}
 
 /// Hard cap on an envelope's lifetime. Senders set
 /// `expires_at_unix_ms <= created_at_unix_ms + MAX_ENVELOPE_LIFETIME_MS`;
@@ -1355,13 +1467,19 @@ pub enum DmError {
     #[error("envelope construction failed: {0}")]
     EnvelopeConstruction(String),
 
-    /// User payload exceeds the direct-message transport's limit.
-    #[error("payload too large: {len} bytes exceeds max {max}")]
+    /// User payload exceeds the limit that applies to this send. Nothing was
+    /// sent, and the transport does not fall back to a file transfer.
+    #[error(
+        "payload too large: {len} bytes exceeds max {max} ({limit}); send larger content \
+         as a file with POST /files/send or `x0x send-file` (32 KiB chunks, up to 1 GB)"
+    )]
     PayloadTooLarge {
         /// Actual supplied payload length.
         len: usize,
-        /// Maximum supported payload length.
+        /// Maximum payload length for this send.
         max: usize,
+        /// Which limit `max` comes from.
+        limit: DmPayloadLimit,
     },
 
     /// The local network stack is not running or has no usable connectivity.
@@ -3319,6 +3437,7 @@ impl EnvelopeBuilder {
             return Err(DmError::PayloadTooLarge {
                 len: payload.len(),
                 max: MAX_PAYLOAD_BYTES,
+                limit: DmPayloadLimit::LocalGossip,
             });
         }
         if machine_keypair.machine_id() != *self_machine_id {
@@ -4413,11 +4532,140 @@ mod tests {
         assert!(
             matches!(
                 result,
-                Err(DmError::PayloadTooLarge { len, max })
+                Err(DmError::PayloadTooLarge { len, max, limit: DmPayloadLimit::LocalGossip })
                     if len == MAX_PAYLOAD_BYTES + 1 && max == MAX_PAYLOAD_BYTES
             ),
             "oversized payload must be PayloadTooLarge, got {result:?}"
         );
+    }
+
+    #[test]
+    fn dm_caps_are_the_approved_values() {
+        assert_eq!(MAX_PAYLOAD_BYTES, 256 * 1024);
+        assert_eq!(MAX_ENVELOPE_BYTES, 272 * 1024);
+        assert_eq!(BASELINE_MAX_PAYLOAD_BYTES, 48 * 1024);
+        assert_eq!(BASELINE_MAX_ENVELOPE_BYTES, 64 * 1024);
+        assert_eq!(
+            DmCapabilities::v3_durable_gossip_ready(vec![1]).max_envelope_bytes,
+            MAX_ENVELOPE_BYTES
+        );
+    }
+
+    fn refused(len: usize, peer: Option<usize>) -> Option<(usize, DmPayloadLimit)> {
+        match check_gossip_payload(&vec![b'a'; len], peer) {
+            Ok(()) => None,
+            Err(DmError::PayloadTooLarge {
+                len: got,
+                max,
+                limit,
+            }) => {
+                assert_eq!(got, len);
+                Some((max, limit))
+            }
+            Err(other) => panic!("unexpected error {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gossip_payload_without_an_advert_is_capped_at_48_kib() {
+        assert_eq!(refused(BASELINE_MAX_PAYLOAD_BYTES, None), None);
+        assert_eq!(
+            refused(BASELINE_MAX_PAYLOAD_BYTES + 1, None),
+            Some((
+                BASELINE_MAX_PAYLOAD_BYTES,
+                DmPayloadLimit::PeerAdvertMissing
+            ))
+        );
+    }
+
+    #[test]
+    fn gossip_payload_for_a_v068_peer_is_capped_at_48_kib() {
+        let v068 = Some(65_536);
+        assert_eq!(refused(BASELINE_MAX_PAYLOAD_BYTES, v068), None);
+        assert_eq!(
+            refused(BASELINE_MAX_PAYLOAD_BYTES + 1, v068),
+            Some((
+                BASELINE_MAX_PAYLOAD_BYTES,
+                DmPayloadLimit::PeerAdvert {
+                    max_envelope_bytes: 65_536
+                }
+            ))
+        );
+    }
+
+    #[test]
+    fn gossip_payload_follows_the_advert_up_to_the_local_cap() {
+        assert_eq!(refused(MAX_PAYLOAD_BYTES, Some(MAX_ENVELOPE_BYTES)), None);
+        assert_eq!(
+            refused(100_000, Some(100_000 + ENVELOPE_OVERHEAD_BYTES)),
+            None
+        );
+        assert_eq!(
+            refused(100_001, Some(100_000 + ENVELOPE_OVERHEAD_BYTES)).map(|(max, _)| max),
+            Some(100_000)
+        );
+        for peer in [
+            None,
+            Some(65_536),
+            Some(MAX_ENVELOPE_BYTES),
+            Some(usize::MAX),
+        ] {
+            assert_eq!(
+                refused(MAX_PAYLOAD_BYTES + 1, peer),
+                Some((MAX_PAYLOAD_BYTES, DmPayloadLimit::LocalGossip))
+            );
+        }
+    }
+
+    #[test]
+    fn typed_carriers_keep_48_kib_but_the_predecessor_relay_does_not() {
+        let frame = |prefix: &[u8]| {
+            let mut payload = prefix.to_vec();
+            payload.resize(BASELINE_MAX_PAYLOAD_BYTES + 1, b'a');
+            payload
+        };
+        for prefix in [
+            crate::negentropy_carrier::NEGENTROPY_SYNC_PREFIX,
+            crate::leaf_protocol::LEAF_FILTER_PREFIX,
+            crate::leaf_protocol::LEAF_LIGHTPUSH_PREFIX,
+            crate::share_grant::SHARE_GRANT_DM_PREFIX,
+        ] {
+            assert!(matches!(
+                check_gossip_payload(&frame(prefix), Some(MAX_ENVELOPE_BYTES)),
+                Err(DmError::PayloadTooLarge {
+                    max: BASELINE_MAX_PAYLOAD_BYTES,
+                    limit: DmPayloadLimit::TypedCarrier,
+                    ..
+                })
+            ));
+        }
+        let relay = frame(crate::dm_inbox::GROUP_PREDECESSOR_RELAY_DM_PREFIX);
+        assert!(check_gossip_payload(&relay, Some(MAX_ENVELOPE_BYTES)).is_ok());
+        assert!(check_gossip_payload(&relay, Some(65_536)).is_err());
+    }
+
+    #[test]
+    fn payload_too_large_message_names_the_limit_and_the_file_transfer() {
+        let message = |len, peer| {
+            check_gossip_payload(&vec![b'a'; len], peer)
+                .expect_err("over the cap")
+                .to_string()
+        };
+        let local = message(MAX_PAYLOAD_BYTES + 1, Some(MAX_ENVELOPE_BYTES));
+        assert!(local.contains("262144 (local gossip DM cap)"), "{local}");
+        let peer = message(BASELINE_MAX_PAYLOAD_BYTES + 1, Some(65_536));
+        assert!(
+            peer.contains("49152 (recipient advertises max_envelope_bytes 65536)"),
+            "{peer}"
+        );
+        let missing = message(BASELINE_MAX_PAYLOAD_BYTES + 1, None);
+        assert!(missing.contains("no current verified"), "{missing}");
+        for text in [local, peer, missing] {
+            assert!(text.contains("POST /files/send"), "{text}");
+            assert!(text.contains("x0x send-file"), "{text}");
+        }
+        assert_eq!(crate::files::DEFAULT_CHUNK_SIZE, 32 * 1024);
+        assert_eq!(crate::files::MAX_TRANSFER_SIZE, 1 << 30);
     }
 
     #[test]

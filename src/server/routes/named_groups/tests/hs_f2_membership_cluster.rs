@@ -7885,10 +7885,10 @@ fn cert_carrying_member_joined_sizes_are_representative() -> Result<()> {
     }
     let minimal = serde_json::to_vec(&event)?;
     assert!(
-        minimal.len() <= x0x::dm::MAX_PAYLOAD_BYTES,
+        minimal.len() <= x0x::dm::BASELINE_MAX_PAYLOAD_BYTES,
         "minimal cert-carrying MemberJoined is {} bytes, must fit the {} DM budget",
         minimal.len(),
-        x0x::dm::MAX_PAYLOAD_BYTES
+        x0x::dm::BASELINE_MAX_PAYLOAD_BYTES
     );
 
     // The Home shape: a REAL TreeKEM key package rides along.
@@ -7911,7 +7911,7 @@ fn cert_carrying_member_joined_sizes_are_representative() -> Result<()> {
     // welcome-carrying join RESULT) is asserted in
     // home_control_payload_size.rs.
     assert!(
-        home_shaped.len() > 30_000 && home_shaped.len() <= x0x::dm::MAX_PAYLOAD_BYTES,
+        home_shaped.len() > 30_000 && home_shaped.len() <= x0x::dm::BASELINE_MAX_PAYLOAD_BYTES,
         "cert+keypackage MemberJoined measured {} bytes — outside the representative band",
         home_shaped.len()
     );

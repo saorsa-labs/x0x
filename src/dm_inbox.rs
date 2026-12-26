@@ -80,7 +80,11 @@ pub(crate) fn recognized_production_typed_prefix(payload: &[u8]) -> bool {
         .iter()
         .any(|prefix| payload.starts_with(prefix))
 }
-const PREDECESSOR_RELAY_MAX_ENVELOPE_BYTES: usize = 64 * 1024;
+
+/// Largest signed V2 envelope accepted in a predecessor relay frame
+/// (512 KiB). This is a receive bound: a gossip DM can carry at most
+/// [`crate::dm::MAX_PAYLOAD_BYTES`] of it.
+pub(crate) const PREDECESSOR_RELAY_MAX_ENVELOPE_BYTES: usize = 512 * 1024;
 
 /// Outcome of the C5 live Direct/typed ACK hedge.
 ///
@@ -2491,7 +2495,7 @@ pub(crate) async fn authenticated_machine_binding_for_testing(
 /// non-trusted sender's DM was durably queued in `dm_requests.db`.
 pub const DM_ACK_REASON_QUEUED_PENDING_APPROVAL: &str = "queued_pending_approval";
 /// Wire `DmAckOutcome::RejectedByPolicy { reason }` string when a non-trusted
-/// sender lacks a verified owner certificate (or exceeds the 64 KiB queue
+/// sender lacks a verified owner certificate (or exceeds the 48 KiB queue
 /// payload limit) and is refused.
 pub const DM_ACK_REASON_REJECT_UNVERIFIED_SENDER: &str = "reject_unverified_sender";
 
@@ -4846,8 +4850,8 @@ impl InboxPipeline {
         if let (Some(sender_user_id), Some(requests)) = (verified_owner, self.dm_requests.as_ref())
         {
             // Keep wire refusal reasons restricted to the two signed strings;
-            // payloads above the 64 KiB queue bound fall through to refuse.
-            if application_payload.len() <= crate::dm_requests::MAX_REQUEST_PAYLOAD_BYTES {
+            // payloads above the queue bound fall through to refuse.
+            if application_payload.len() <= crate::dm_requests::MAX_GOSSIP_REQUEST_PAYLOAD_BYTES {
                 let content_type = match if rejected_typed_prefix {
                     crate::history::classify::classify_ordinary_dm_payload(application_payload)
                 } else {
@@ -14214,6 +14218,54 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn predecessor_relay_accepts_envelopes_up_to_512_kib() {
+        assert_eq!(PREDECESSOR_RELAY_MAX_ENVELOPE_BYTES, 512 * 1024);
+        let signer = test_keypair();
+        let node = Arc::new(
+            NetworkNode::new(test_network_config(), None, None)
+                .await
+                .expect("network node"),
+        );
+        let pubsub = PubSubManager::new(node, Arc::new(SigningContext::from_keypair(&signer)))
+            .expect("signed pubsub");
+        let frame = |message_len: usize| {
+            let event = serde_json::json!({
+                "event": "join_request_created",
+                "group_id": "g",
+                "request_id": "r",
+                "requester_agent_id": hex::encode(signer.agent_id().as_bytes()),
+                "message": "m".repeat(message_len),
+                "ts": 1,
+            });
+            let pubsub = &pubsub;
+            async move {
+                let wire = pubsub
+                    .publish_and_get_envelope(
+                        "x0x.test.predecessor".to_string(),
+                        Bytes::from(serde_json::to_vec(&event).expect("event JSON")),
+                    )
+                    .await
+                    .expect("publish signed envelope")
+                    .expect("v2 wire bytes");
+                let mut payload = GROUP_PREDECESSOR_RELAY_DM_PREFIX.to_vec();
+                payload.extend_from_slice(&wire);
+                (wire.len(), payload)
+            }
+        };
+        let (empty_len, _) = frame(0).await;
+        let fill = PREDECESSOR_RELAY_MAX_ENVELOPE_BYTES - empty_len;
+
+        let (at_cap_len, at_cap) = frame(fill).await;
+        assert_eq!(at_cap_len, PREDECESSOR_RELAY_MAX_ENVELOPE_BYTES);
+        assert!(is_valid_predecessor_relay_dm(&at_cap));
+        assert!(crate::server::valid_predecessor_relay_typed_dm(&at_cap));
+
+        let (_, over_cap) = frame(fill + 1).await;
+        assert!(!is_valid_predecessor_relay_dm(&over_cap));
+        assert!(!crate::server::valid_predecessor_relay_typed_dm(&over_cap));
+    }
+
+    #[tokio::test]
     async fn signed_predecessor_envelope_still_matches_typed_route() {
         let signer = test_keypair();
         let node = Arc::new(
@@ -16251,6 +16303,68 @@ pub(crate) mod tests {
             .pipeline
             .handle_incoming(msg, false, crate::dm::DmAckIngress::Subscription)
             .await;
+    }
+
+    #[tokio::test]
+    async fn gossip_dm_of_256_kib_is_accepted_on_receive() {
+        let owner = crate::identity::UserKeypair::generate().expect("owner");
+        let sender = test_keypair();
+        let machine = MachineKeypair::generate().expect("sender machine");
+        let (mut harness, _cache, _devices, _requests, _history) =
+            setup_2470_harness(&owner, &sender, &machine, Some(TrustLevel::Trusted), true).await;
+        let mut acks = watch_acks_to(&harness, &sender).await;
+        for (id, version) in [(0x21, DM_PROTOCOL_V1), (0x22, DM_PROTOCOL_DURABLE_ACK)] {
+            let payload = vec![id; crate::dm::MAX_PAYLOAD_BYTES];
+            send_payload(&harness, &sender, &machine, id, version, payload.clone()).await;
+            assert_eq!(next_ack_outcome(&mut acks).await, DmAckOutcome::Accepted);
+            let delivered = tokio::time::timeout(Duration::from_secs(5), harness.receiver.recv())
+                .await
+                .expect("delivered")
+                .expect("stream open");
+            assert_eq!(delivered.payload, payload);
+        }
+    }
+
+    #[tokio::test]
+    async fn stranger_gossip_dm_queue_stays_at_48_kib() {
+        let owner = crate::identity::UserKeypair::generate().expect("owner");
+        let foreign_owner = crate::identity::UserKeypair::generate().expect("foreign owner");
+        let stranger = test_keypair();
+        let machine = MachineKeypair::generate().expect("stranger machine");
+        let (harness, cache, _devices, requests, _history) =
+            setup_2470_harness(&owner, &stranger, &machine, None, true).await;
+        let cert =
+            crate::identity::AgentCertificate::issue(&foreign_owner, &stranger).expect("cert");
+        cache.write().await.insert(
+            stranger.agent_id(),
+            make_discovered_agent(&stranger, machine.machine_id(), Some(cert)),
+        );
+        let cap = 48 * 1024;
+        assert_eq!(crate::dm_requests::MAX_GOSSIP_REQUEST_PAYLOAD_BYTES, cap);
+        assert_eq!(crate::dm_requests::MAX_REQUEST_PAYLOAD_BYTES, 64 * 1024);
+
+        let mut acks = watch_acks_to(&harness, &stranger).await;
+        for (id, len, reason) in [
+            (0x31, cap, DM_ACK_REASON_QUEUED_PENDING_APPROVAL),
+            (0x32, cap + 1, DM_ACK_REASON_REJECT_UNVERIFIED_SENDER),
+        ] {
+            send_payload(
+                &harness,
+                &stranger,
+                &machine,
+                id,
+                DM_PROTOCOL_V1,
+                vec![b'a'; len],
+            )
+            .await;
+            assert_eq!(
+                next_ack_outcome(&mut acks).await,
+                DmAckOutcome::RejectedByPolicy {
+                    reason: reason.to_string()
+                }
+            );
+            assert_eq!(requests.count(now_unix_ms()).expect("count"), 1);
+        }
     }
 
     #[tokio::test]

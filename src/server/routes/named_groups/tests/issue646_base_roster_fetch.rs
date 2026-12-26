@@ -707,10 +707,10 @@ fn base_roster_reply_fits_dm_budget() {
     };
     let payload = serde_json::to_vec(&reply).expect("serialize reply");
     assert!(
-        payload.len() <= crate::dm::MAX_PAYLOAD_BYTES,
+        payload.len() <= crate::dm::BASELINE_MAX_PAYLOAD_BYTES,
         "worst-case base-roster reply ({} B) must fit the {}-byte DM ceiling",
         payload.len(),
-        crate::dm::MAX_PAYLOAD_BYTES
+        crate::dm::BASELINE_MAX_PAYLOAD_BYTES
     );
 }
 

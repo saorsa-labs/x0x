@@ -308,10 +308,10 @@ impl BindingEnvelope {
 /// Serialize an envelope for the DM wire, enforcing the DM payload cap.
 pub fn encode_envelope(envelope: &BindingEnvelope) -> Result<Vec<u8>, BindingError> {
     let bytes = serde_json::to_vec(envelope).map_err(|e| BindingError::Encode(e.to_string()))?;
-    if bytes.len() > crate::direct::MAX_DIRECT_PAYLOAD_SIZE {
+    if bytes.len() > crate::direct::MAX_DIRECT_QUIC_PAYLOAD_BYTES {
         return Err(BindingError::PayloadTooLarge {
             len: bytes.len(),
-            max: crate::direct::MAX_DIRECT_PAYLOAD_SIZE,
+            max: crate::direct::MAX_DIRECT_QUIC_PAYLOAD_BYTES,
         });
     }
     Ok(bytes)
@@ -5068,7 +5068,7 @@ mod tests {
         let session = BindingSession::start(Arc::clone(&agent), fast_retry_config());
         session.register_stream_handler("message/stream", |ctx, sink| async move {
             let _ = sink.emit(json!({})).await;
-            let blob = "x".repeat(crate::direct::MAX_DIRECT_PAYLOAD_SIZE);
+            let blob = "x".repeat(crate::direct::MAX_DIRECT_QUIC_PAYLOAD_BYTES);
             let _ = sink.emit(json!({ "blob": blob })).await;
             ctx.subscriber_gone().await;
         });

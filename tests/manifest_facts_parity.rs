@@ -84,16 +84,16 @@ fn direct_message_payload_limit_matches_manifests_and_skill() {
     assert!(
         dm_features
             .iter()
-            .any(|feat| feat.as_str() == Some("49,152 byte max payload (/direct/send)")),
-        "direct-messaging features must declare \"49,152 byte max payload (/direct/send)\""
+            .any(|feat| feat.as_str() == Some("262,144 byte max payload (/direct/send)")),
+        "direct-messaging features must declare \"262,144 byte max payload (/direct/send)\""
     );
 
     let skill_md = repo_file("SKILL.md");
     assert!(
         skill_md
             .lines()
-            .any(|line| line.contains("/direct/send") && line.contains("49,152")),
-        "SKILL.md must document the 49,152-byte /direct/send DM payload limit"
+            .any(|line| line.contains("/direct/send") && line.contains("262,144")),
+        "SKILL.md must document the 262,144-byte /direct/send DM payload limit"
     );
 }
 

@@ -44,7 +44,7 @@ const MAX_PUSH_REPLAY_ENTRIES: usize = 8192;
 const MAX_RETAINED_PUSHES: usize = 512;
 
 /// Maximum total payload bytes held in [`RetainedPushes`]. Above
-/// [`crate::direct::MAX_DIRECT_PAYLOAD_SIZE`], so one push always fits.
+/// [`crate::direct::MAX_DIRECT_QUIC_PAYLOAD_BYTES`], so one push always fits.
 const MAX_RETAINED_PUSH_BYTES: usize = 32 * 1024 * 1024;
 
 /// Receive ACK wait applied to DM pushes when the send config sets none.
@@ -271,6 +271,16 @@ impl PushConfigError {
 
 /// `true` when sending the same DM again cannot succeed.
 pub(crate) fn dm_error_is_permanent(err: &DmError) -> bool {
+    // The recipient's next advert can raise this cap.
+    if matches!(
+        err,
+        DmError::PayloadTooLarge {
+            limit: crate::dm::DmPayloadLimit::PeerAdvertMissing,
+            ..
+        }
+    ) {
+        return false;
+    }
     matches!(
         err,
         DmError::RecipientRejected { .. }

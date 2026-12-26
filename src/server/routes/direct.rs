@@ -316,16 +316,11 @@ async fn queue_direct_send(
     ledger: LedgerReceipt,
 ) -> (StatusCode, Json<serde_json::Value>) {
     if obligation.payload.len() > x0x::dm::MAX_PAYLOAD_BYTES {
-        return DirectSendRequestRejection {
-            status: StatusCode::PAYLOAD_TOO_LARGE,
-            code: "payload_too_large",
-            detail: format!(
-                "DM payload exceeds MAX_PAYLOAD_BYTES ({} > {})",
-                obligation.payload.len(),
-                x0x::dm::MAX_PAYLOAD_BYTES
-            ),
-        }
-        .into_response();
+        return payload_too_large_response(&x0x::dm::DmError::PayloadTooLarge {
+            len: obligation.payload.len(),
+            max: x0x::dm::MAX_PAYLOAD_BYTES,
+            limit: x0x::dm::DmPayloadLimit::LocalGossip,
+        });
     }
     let body = serde_json::json!({
         "ok": true,
@@ -393,6 +388,11 @@ async fn queue_direct_send(
     (StatusCode::ACCEPTED, Json(body))
 }
 
+fn payload_too_large_response(error: &x0x::dm::DmError) -> (StatusCode, Json<serde_json::Value>) {
+    let (status, code) = dm_error_status_code(error);
+    (status, Json(dm_error_body(code, error)))
+}
+
 /// #2454: [`queue_direct_send`] with the send's history row. The `pending`
 /// row is committed before the obligation is stored, so the worker cannot
 /// settle the send before its row exists; a row this call created for a
@@ -406,6 +406,17 @@ pub(in crate::server::routes) async fn queue_direct_send_with_history(
     mut obligation: DirectSendObligation,
     ledger: LedgerReceipt,
 ) -> (StatusCode, Json<serde_json::Value>) {
+    // A repeat of a held send is answered by the outbox, even when the advert
+    // that admitted it has expired.
+    if outbox
+        .held_obligation(&recipient, &request_id)
+        .await
+        .is_none()
+    {
+        if let Err(error) = agent.check_gossip_dm_payload(&recipient, &obligation.payload, None) {
+            return payload_too_large_response(&error);
+        }
+    }
     let created_row = agent
         .record_queued_dm(&recipient, &obligation.payload, request_id)
         .await;
@@ -608,7 +619,8 @@ pub(in crate::server::routes) async fn queue_after_ack_timeout(
     let (Some(queue), Some(logical_id), Some(request_id)) = (queue, logical_id, request_id) else {
         return None;
     };
-    if !is_retryable(e) {
+    // Only the worker retries an oversized payload; the caller gets the 413.
+    if !is_retryable(e) || matches!(e, x0x::dm::DmError::PayloadTooLarge { .. }) {
         return None;
     }
     let now_ms = now_unix_ms();
@@ -2259,7 +2271,7 @@ fn recipient_rejected_hint(reason: &str) -> Option<&'static str> {
     x0x_api::dm_hints::recipient_rejected_hint(reason)
 }
 
-fn dm_error_body(err_kind: &str, e: &x0x::dm::DmError) -> serde_json::Value {
+pub(super) fn dm_error_body(err_kind: &str, e: &x0x::dm::DmError) -> serde_json::Value {
     let mut body = serde_json::json!({
         "ok": false,
         "error": err_kind,
@@ -2269,6 +2281,13 @@ fn dm_error_body(err_kind: &str, e: &x0x::dm::DmError) -> serde_json::Value {
         body["reason"] = serde_json::json!(reason);
         if let Some(hint) = recipient_rejected_hint(reason) {
             body["hint"] = serde_json::json!(hint);
+        }
+    }
+    if let x0x::dm::DmError::PayloadTooLarge { max, limit, .. } = e {
+        body["max_payload_bytes"] = serde_json::json!(max);
+        body["limit_source"] = serde_json::json!(limit.as_str());
+        if let x0x::dm::DmPayloadLimit::PeerAdvert { max_envelope_bytes } = limit {
+            body["peer_max_envelope_bytes"] = serde_json::json!(max_envelope_bytes);
         }
     }
     if let x0x::dm::DmError::Timeout { reason, stages, .. } = e {
@@ -3519,7 +3538,11 @@ mod tests {
             DmError::RecipientKeyUnavailable("no key".to_string()),
             DmError::IdempotencyConflict("reused".to_string()),
             DmError::RecipientUpgradeRequired { capability: "cap" },
-            DmError::PayloadTooLarge { len: 1, max: 0 },
+            DmError::PayloadTooLarge {
+                len: 1,
+                max: 0,
+                limit: x0x::dm::DmPayloadLimit::LocalGossip,
+            },
         ] {
             let (status, kind) = dm_error_status_code(&e);
             assert_eq!(
@@ -6804,7 +6827,11 @@ mod tests {
                 queue_for(60_000),
             ),
             (
-                x0x::dm::DmError::PayloadTooLarge { len: 100, max: 50 },
+                x0x::dm::DmError::PayloadTooLarge {
+                    len: 100,
+                    max: 50,
+                    limit: x0x::dm::DmPayloadLimit::LocalGossip,
+                },
                 queue_for(60_000),
             ),
             (
@@ -6819,6 +6846,128 @@ mod tests {
             assert!(queued.is_none(), "{err:?} must not queue");
         }
         assert!(state.direct_send_outbox.snapshot().await.is_empty());
+    }
+
+    #[test]
+    fn payload_too_large_body_names_the_effective_limit_and_the_file_route() {
+        let error = x0x::dm::check_gossip_payload(&vec![b'a'; 100_000], Some(65_536))
+            .expect_err("over the v0.68 cap");
+        let (status, code) = dm_error_status_code(&error);
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        let body = dm_error_body(code, &error);
+        assert_eq!(body["error"], "payload_too_large");
+        assert_eq!(body["max_payload_bytes"], 49_152);
+        assert_eq!(body["limit_source"], "peer_max_envelope_bytes");
+        assert_eq!(body["peer_max_envelope_bytes"], 65_536);
+        let detail = body["detail"].as_str().expect("detail");
+        assert!(detail.contains("49152"), "{detail}");
+        assert!(detail.contains("POST /files/send"), "{detail}");
+
+        let local = x0x::dm::check_gossip_payload(
+            &vec![b'a'; x0x::dm::MAX_PAYLOAD_BYTES + 1],
+            Some(x0x::dm::MAX_ENVELOPE_BYTES),
+        )
+        .expect_err("over the local cap");
+        let body = dm_error_body("payload_too_large", &local);
+        assert_eq!(body["max_payload_bytes"], 262_144);
+        assert_eq!(body["limit_source"], "local_gossip_cap");
+        assert!(body.get("peer_max_envelope_bytes").is_none());
+    }
+
+    #[tokio::test]
+    async fn queueing_over_48_kib_follows_the_recipient_advert() {
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+        let me = state.agent.agent_id();
+        let peer = test_agent_id(12);
+        let now = now_unix_ms();
+        let until = now + 60_000;
+        let req = parse_request(serde_json::json!({
+            "agent_id": hex::encode(peer.as_bytes()),
+            "payload": "aGVsbG8=",
+            "logical_id": "large-1",
+            "deliver_until_ms": until,
+        }));
+        let rid = direct_send_config_for_request(&req, me, peer)
+            .expect("valid")
+            .logical_request_id
+            .expect("request id");
+        let queue = || {
+            let obligation = queued_obligation(
+                "large-1",
+                direct_send_options(&req),
+                peer,
+                vec![b'a'; 100_000],
+                (until, rid),
+                now,
+            );
+            queue_direct_send_with_history(
+                &state.agent,
+                &state.direct_send_outbox,
+                peer,
+                rid,
+                obligation,
+                no_ledger_record(),
+            )
+        };
+        let advertise = |max_envelope_bytes, at| {
+            let mut caps = x0x::dm::DmCapabilities::v2_durable_gossip_ready(vec![7; 1184]);
+            caps.max_envelope_bytes = max_envelope_bytes;
+            assert!(state.agent.capability_store().insert(
+                peer,
+                x0x::identity::MachineId([9; 32]),
+                caps,
+                at,
+            ));
+        };
+
+        let (status, Json(body)) = queue().await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(body["limit_source"], "peer_advert_missing");
+
+        advertise(65_536, now);
+        let (status, Json(body)) = queue().await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(body["limit_source"], "peer_max_envelope_bytes");
+        assert!(state.direct_send_outbox.snapshot().await.is_empty());
+
+        advertise(x0x::dm::MAX_ENVELOPE_BYTES, now + 1);
+        let (status, _) = queue().await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+
+        assert!(state.agent.capability_store().expire_advert_for_test(&peer));
+        let (status, _) = queue().await;
+        assert_eq!(status, StatusCode::ACCEPTED, "a repeat of a held send");
+        assert_eq!(state.direct_send_outbox.snapshot().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_oversized_send_without_an_advert_is_not_queued_by_the_route() {
+        let error = x0x::dm::check_gossip_payload(&vec![b'a'; 100_000], None)
+            .expect_err("over the default cap");
+        assert!(is_retryable(&error), "the worker waits for the next advert");
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+        let queue = QueueOnAckTimeout {
+            horizon_ms: 60_000,
+            payload: vec![b'a'; 100_000],
+            options: DirectSendOptions::default(),
+            makes_contact: false,
+        };
+        let queued = queue_after_ack_timeout(
+            &state,
+            &error,
+            Some(queue),
+            Some("order-1"),
+            Some([1; 16]),
+            test_agent_id(11),
+        )
+        .await;
+        assert!(queued.is_none(), "the caller must get the 413");
     }
 
     #[tokio::test]

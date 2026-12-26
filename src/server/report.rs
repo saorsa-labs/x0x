@@ -68,7 +68,7 @@ pub(crate) const MAX_RECEIVED_ENVELOPE_BYTES: usize = 64 * 1024;
 /// Maximum JSON nesting depth accepted in a received problem-report bundle.
 pub(crate) const MAX_REPORT_JSON_DEPTH: usize = 16;
 /// Maximum raw direct-message payload accepted for an inbound problem report.
-pub(crate) const MAX_RECEIVED_REPORT_BYTES: usize = crate::dm::MAX_PAYLOAD_BYTES;
+pub(crate) const MAX_RECEIVED_REPORT_BYTES: usize = crate::dm::BASELINE_MAX_PAYLOAD_BYTES;
 /// The serialized bundle never exceeds this many bytes.
 pub(crate) const MAX_BUNDLE_BYTES: usize = 256 * 1024;
 /// At most this many bytes are read from the end of the log file.
@@ -88,7 +88,7 @@ pub(crate) const REPORT_MIN_INTERVAL: Duration = Duration::from_secs(60);
 /// The API token file is read up to this many bytes.
 const API_TOKEN_READ_BYTES: u64 = 4096;
 /// The sent copy of a bundle never exceeds this many bytes. It is below
-/// the DM payload limit ([`crate::dm::MAX_PAYLOAD_BYTES`], 48 KiB).
+/// the DM payload limit ([`crate::dm::BASELINE_MAX_PAYLOAD_BYTES`], 48 KiB).
 pub(crate) const MAX_SENT_REPORT_BYTES: usize = 32 * 1024;
 /// Prefix of the `logical_id` a sent report to an owner device is queued
 /// under; the creation second follows it.

@@ -871,7 +871,7 @@ pub(in crate::server) async fn sign_recovery_mandate(
     else {
         return refusal_response(orc::OwnerRecoveryRefusal::Malformed, &stable);
     };
-    if bytes.len() > x0x::dm::MAX_PAYLOAD_BYTES {
+    if bytes.len() > x0x::dm::BASELINE_MAX_PAYLOAD_BYTES {
         return (
             StatusCode::PAYLOAD_TOO_LARGE,
             Json(
@@ -2138,7 +2138,7 @@ async fn finish_commit(
         rollback(&mut tree, &next, "owner_recovery_sign_failed");
         return false;
     };
-    if bytes.len() > x0x::dm::MAX_PAYLOAD_BYTES {
+    if bytes.len() > x0x::dm::BASELINE_MAX_PAYLOAD_BYTES {
         // §4: an oversized frame waits for the existing evidence route; no
         // new carrier is invented.
         rollback(&mut tree, &next, "owner_recovery_oversized");

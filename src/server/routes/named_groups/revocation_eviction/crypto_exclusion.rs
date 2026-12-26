@@ -1029,7 +1029,7 @@ pub(in crate::server) async fn commit_locked(
         rollback(tree, &next, "crypto_exclusion_sign_failed");
         return SelfLeaveRekeyStep::Deferred;
     };
-    if bytes.len() > x0x::dm::MAX_PAYLOAD_BYTES {
+    if bytes.len() > x0x::dm::BASELINE_MAX_PAYLOAD_BYTES {
         // §4: an oversized proof waits for the existing authorized evidence
         // route; no new carrier is invented.
         rollback(tree, &next, "crypto_exclusion_oversized");
@@ -1125,7 +1125,7 @@ fn v2_exceeds_carrier(frame_len: usize, target_count: usize) -> bool {
         }
     }
     let _ = target_count;
-    frame_len > x0x::dm::MAX_PAYLOAD_BYTES
+    frame_len > x0x::dm::BASELINE_MAX_PAYLOAD_BYTES
 }
 
 /// Commit one multi-target `CryptoExclusionV2` (`X0XCE2`) batch covering `2..=16`
@@ -1311,7 +1311,7 @@ pub(in crate::server) async fn commit_locked_batch(
                 previous_targets = active_len,
                 next_targets = shrunk,
                 frame_bytes = bytes.len(),
-                limit = x0x::dm::MAX_PAYLOAD_BYTES,
+                limit = x0x::dm::BASELINE_MAX_PAYLOAD_BYTES,
                 "ADR 0110 S4: shrinking oversized batch crypto-only exclusion to fit carrier"
             );
             active_len = shrunk;
@@ -1499,7 +1499,7 @@ pub(super) async fn commit_gss(state: &Arc<AppState>, key: &EvictionKey, group_k
     let Some(bytes) = ce::sign(body, signing_kp)
         .ok()
         .and_then(|frame| ce::encode_frame(&frame).ok())
-        .filter(|bytes| bytes.len() <= x0x::dm::MAX_PAYLOAD_BYTES)
+        .filter(|bytes| bytes.len() <= x0x::dm::BASELINE_MAX_PAYLOAD_BYTES)
     else {
         return;
     };
@@ -16679,7 +16679,7 @@ mod sibling_tests {
         use x0x::mls::TreeKemMlsGroup;
 
         // Part A: real 20-member TreeKEM group (admin + survivor + 18 leavers) proves
-        // a full 16-target X0XCE2 frame fits inside dm::MAX_PAYLOAD_BYTES and 18 targets
+        // a full 16-target X0XCE2 frame fits inside dm::BASELINE_MAX_PAYLOAD_BYTES and 18 targets
         // split cleanly into 16 + 2 across two V2 commits.
         let admin_dir = tempfile::tempdir()?;
         let mut admin = offline_daemon(admin_dir.path(), None).await?;
@@ -16776,9 +16776,9 @@ mod sibling_tests {
         };
         assert_eq!(first_batch_count, ce::CRYPTO_EXCLUSION_V2_MAX_TARGETS);
         assert!(
-            first_frame_len <= x0x::dm::MAX_PAYLOAD_BYTES,
+            first_frame_len <= x0x::dm::BASELINE_MAX_PAYLOAD_BYTES,
             "16-target frame ({first_frame_len} B) must fit inside MAX_PAYLOAD_BYTES ({})",
-            x0x::dm::MAX_PAYLOAD_BYTES
+            x0x::dm::BASELINE_MAX_PAYLOAD_BYTES
         );
 
         // Sync head1 and commit the remaining 2 targets in a second X0XCE2 frame.
