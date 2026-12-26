@@ -611,6 +611,10 @@ fn handoff_aborts_when_old_pid_hangs_past_the_bound() {
     assert!(!backup.exists());
     let restored = std::fs::read_to_string(&target).unwrap();
     assert!(restored.contains(&format!("FIXTURE_VERSION={OLD_VERSION}")));
+    assert!(
+        !handoff_path.exists(),
+        "the old daemon keeps serving, so no restart is pending"
+    );
 
     stop_daemon(&old_stop);
 }
@@ -740,5 +744,9 @@ fn handoff_start_failure_keeps_old_process_alive_and_loud() {
     assert_eq!(
         std::fs::read(&target).unwrap(),
         b"previous binary (not executable)"
+    );
+    assert!(
+        !handoff_path.exists(),
+        "the old daemon keeps serving, so no restart is pending"
     );
 }
