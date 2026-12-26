@@ -75,7 +75,19 @@ This table is the live allocation table for capability bits. Allocate the next b
 | 21 | `data_write_v1` | Applies an `rw` grantee's write to a store it holds a `ShareCap::Data` grant for (`x0x-data-write-v1`) as the granted agent's own write; the reply uses `x0x-data-reply-v1`; a grantee sends a write only to an agent whose current verified advert sets this bit; route-gated | #1094 slice D2 (A03 amendment of 16 Nov 2026, Claude under David's 10 Nov delegation and A15; next free bit) |
 | 22 | `removal_commit_binding_v1` | Verifies the commit-bound binding `treekem:epoch=<n>:commit=<blake3>` on an admin's TreeKEM `MemberRemoved` and `MemberBanned`; an admin seals that binding only while the target and every other Active or Pending member is ready: a current verified advert with this bit, or with no current advert a durable per-agent record that a verified advert once showed it | #2135 (David's ruling of 22 Nov 2026, bind the commit identity into the state hash; A09 amendment of 22 Nov 2026; next free bit) |
 | 23 | `owner_recovery_v2` | Verifies and applies the `OwnerRecoveryV2` commit (`X0XORC2`): one TreeKEM commit that removes every leafed revoked admin's leaf and the held expired creator's leaf together; the promoted member authors it only while every survivor is ready (a current verified advert with this bit, or the sticky record of bit 22's rule) and otherwise holds, never falling back to V1 | #2139 (David's decision of 22 Nov 2026, fix with a saorsa-mls multi-remove and a new body version; A09 amendment of 23 Nov 2026; next free bit) |
-| 24–63 | unallocated | Must not be advertised until allocated | — |
+| 24 | `crypto_exclusion_v2` | Verifies and applies the multi-target `CryptoExclusionV2` frame (`X0XCE2`): one TreeKEM commit that removes 2 to 16 already-Removed leaves together; a survivor whose current verified advert lacks this bit holds the batch, and single-target exclusions stay on bit 5 | #2196 (David's approval of 29 Nov 2026; A15 and A09 amendments of 29 Nov 2026) |
+| 25 | `wire_v4_envelope` | Decodes and verifies V4 single-origin envelopes (`X0XV4E`) and terminal batch envelopes (`X0XV4B`); route-gated on both routes; not sent without a current verified advert that sets this bit | #2188 (A15 and A07 amendments of 29 Nov 2026, under David's 10 Nov delegation) |
+| 26 | `negentropy_sync_v1` | Handles Negentropy range reconciliation sessions (`X0XNS1`); route-gated; not sent without a current verified advert that sets this bit | #2188 slice 6 (A15 amendment of 29 Nov 2026, under David's 10 Nov delegation) |
+| 27 | `leaf_filter_lightpush_v1` | Handles the Leaf Filter (`X0XFLT`) and LightPush (`X0XLTP`) protocols; route-gated on both routes; not sent without a current verified advert that sets this bit | #2188 slice 6 (A15 amendment of 29 Nov 2026, under David's 10 Nov delegation) |
+| 28 | `owner_rider_dm_v1` | Understands owner-to-rider direct messages (`x0x-owner-rider-dm-v1\0`) addressed to a local rider sub-agent; held as retryable while the recipient has no current verified advert | #2469 (merged in #2573, 15 Dec 2026) |
+| 29 | `cert_disclosure_v1` | Understands the private per-peer certificate disclosure (`x0x-cert-disclosure-v1\0`); route-gated; held as retryable while the recipient has no current verified advert | #2477 (David's ruling of 21 Dec 2026) |
+| 30 | `reserved` | Reserved: must not be allocated or advertised | — |
+| 31–63 | unallocated | Must not be advertised until allocated | — |
+
+A typed payload that needs bit 30 or higher is not sent to a recipient that has
+no current verified advert (`CapabilityRegistry::without_advert` in `src/dm.rs`).
+Bits 0 to 29 keep the rules they had in v0.68.0. A unit test compares this table
+with the constants in `src/dm.rs`, so change both together.
 
 ## Checks
 
