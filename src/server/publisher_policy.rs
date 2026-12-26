@@ -223,7 +223,6 @@ pub(super) async fn evaluate_publisher_trust(
             if !admission.evidence_busy {
                 return Evaluated::Definitive(admission.beyond_dm() == TrustDecision::Accept);
             }
-            }
         }
         let now = tokio::time::Instant::now();
         if now >= deadline {
