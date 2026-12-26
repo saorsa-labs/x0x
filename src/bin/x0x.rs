@@ -2908,6 +2908,16 @@ enum DirectSub {
         #[arg(long = "to-rider", value_name = "SUB_AGENT_ID")]
         to_rider: Option<String>,
     },
+    /// Send one typing indicator to an agent that is connected now (#2879).
+    /// The daemon needs `typing_indicators_enabled = true`. The indicator is
+    /// never queued, stored or acknowledged.
+    Typing {
+        /// Recipient agent ID (64-hex).
+        agent_id: String,
+        /// Pass `false` when typing stopped. The default is `true`.
+        #[arg(long, value_name = "BOOL")]
+        active: Option<bool>,
+    },
     /// List established direct connections.
     Connections,
     /// Show the outcome of a durable send by its logical id (#1109):
@@ -3741,6 +3751,9 @@ enum WsSub {
         /// Include daemon-internal protocol frames (`protocol/*`).
         #[arg(long)]
         include_protocol: bool,
+        /// Include ephemeral typing indicators (`direct.typing`).
+        #[arg(long)]
+        include_typing: bool,
     },
 }
 
@@ -5281,6 +5294,9 @@ async fn run(
                 )
                 .await
             }
+            DirectSub::Typing { agent_id, active } => {
+                commands::direct::typing(&client, &agent_id, active).await
+            }
             DirectSub::Connections => commands::direct::connections(&client).await,
             DirectSub::Receipt {
                 logical_id,
@@ -5886,7 +5902,8 @@ async fn run(
             Some(WsSub::Direct {
                 backfill,
                 include_protocol,
-            }) => commands::ws::direct(&client, backfill, include_protocol).await,
+                include_typing,
+            }) => commands::ws::direct(&client, backfill, include_protocol, include_typing).await,
         },
         Commands::Stop { .. } => commands::lifecycle::stop(&client).await,
         Commands::Report {
@@ -6481,6 +6498,7 @@ const TREE_SECTIONS: &[TreeSection] = &[
                 lines: &[
                     "direct connect     Establish QUIC connection to agent",
                     "direct send        Send direct (point-to-point) message",
+                    "direct typing      Send an ephemeral typing indicator",
                     "direct connections List direct connections",
                     "direct events      Stream incoming direct messages",
                 ],

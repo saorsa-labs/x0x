@@ -106,7 +106,7 @@ use routes::{
     create_kv_store, create_mls_group, create_mls_welcome, create_named_group, create_task_list,
     daemon_shutdown_hook, delete_contact, delete_discovery_subscription, delete_kv_value,
     delete_machine, direct_cancel, direct_connections, direct_message_send_config, direct_receipt,
-    direct_requests_accept, direct_requests_drop, direct_requests_list, direct_send,
+    direct_requests_accept, direct_requests_drop, direct_requests_list, direct_send, direct_typing,
     discover_groups, discover_groups_nearby, discovered_agent, discovered_agents,
     discovered_machine, discovered_machines, dispatch_welcome_blob_message, dm_diagnostics,
     enroll_device, evaluate_trust, exec_cancel, exec_diagnostics, exec_result, exec_run,
@@ -1887,6 +1887,7 @@ async fn serve_with_options_inner(
         ws_topics: RwLock::new(HashMap::new()),
         ws_outbound_stats: Arc::new(WsOutboundStats::default()),
         ws_slow_close_flush: Duration::from_millis(config.ws.slow_close_flush_ms),
+        typing_indicators_enabled: config.typing_indicators_enabled,
         api_address: actual_api_addr,
         data_dir: config.data_dir.clone(),
         start_time: Instant::now(),
@@ -4988,6 +4989,7 @@ fn build_api_router(state: &Arc<AppState>) -> Router {
         .route("/stores/:id/:key", delete(delete_kv_value))
         .route("/agents/connect", post(connect_agent))
         .route("/direct/send", post(direct_send))
+        .route("/direct/typing", post(direct_typing))
         .route("/direct/connections", get(direct_connections))
         .route(
             "/direct/receipts/:logical_id",

@@ -425,6 +425,11 @@ const COVERED: &[CoveredEndpoint] = &[
     covered!(Post, "/agents/connect", daemon_api_connect_unknown),
     covered!(Post, "/machines/connect", gui_api_paths_exist_in_registry),
     covered!(Post, "/direct/send", daemon_api_direct_send_not_found),
+    covered!(
+        Post,
+        "/direct/typing",
+        direct_typing_requires_the_sender_opt_in
+    ),
     covered!(Get, "/direct/connections", daemon_api_direct_connections),
     covered!(
         Get,

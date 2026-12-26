@@ -370,6 +370,7 @@ const AUTH_TABLE: &[RouteContract] = &[
     std_route(ApiMethod::Post, "/agents/connect"),
     std_route(ApiMethod::Post, "/machines/connect"),
     std_route(ApiMethod::Post, "/direct/send"),
+    std_route(ApiMethod::Post, "/direct/typing"),
     std_route(ApiMethod::Get, "/direct/connections"),
     std_route(ApiMethod::Get, "/direct/receipts/:logical_id"),
     std_route(ApiMethod::Delete, "/direct/receipts/:logical_id"),

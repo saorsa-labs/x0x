@@ -34,6 +34,9 @@ GET /ws/sessions
 GET /direct/connections
 GET /direct/events
 
+# ── Optional typing indicators — off by default; the GUI has no typing UI yet ──
+POST /direct/typing
+
 # ── Self-hosted — GUI does not call its own mounting endpoint ──
 GET /gui
 

@@ -1528,6 +1528,15 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         retry_safe: false,
     },
     EndpointDef {
+        method: Method::Post,
+        path: "/direct/typing",
+        cli_name: "direct typing",
+        description: "Send one ephemeral typing indicator on a live direct connection (needs typing_indicators_enabled; never dials, queues or stores)",
+        category: "direct",
+        request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID"), RequestField::body_bool_default_true("active")]),
+        retry_safe: false,
+    },
+    EndpointDef {
         method: Method::Get,
         path: "/direct/connections",
         cli_name: "direct connections",
@@ -2500,6 +2509,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         request: RequestSpec::Fields(&[
             RequestField::query("backfill", false),
             RequestField::query("include_protocol", false),
+            RequestField::query("include_typing", false),
         ]),
         retry_safe: true,
     },

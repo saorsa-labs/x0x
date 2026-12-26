@@ -82,7 +82,9 @@ This table is the live allocation table for capability bits. Allocate the next b
 | 28 | `owner_rider_dm_v1` | Understands owner-to-rider direct messages (`x0x-owner-rider-dm-v1\0`) addressed to a local rider sub-agent; held as retryable while the recipient has no current verified advert | #2469 (merged in #2573, 15 Dec 2026) |
 | 29 | `cert_disclosure_v1` | Understands the private per-peer certificate disclosure (`x0x-cert-disclosure-v1\0`); route-gated; held as retryable while the recipient has no current verified advert | #2477 (David's ruling of 21 Dec 2026) |
 | 30 | `reserved` | Reserved: must not be allocated or advertised | — |
-| 31–63 | unallocated | Must not be advertised until allocated | — |
+| 31 | `reserved` | Held for `connect_request_v1`: must not be advertised until that change allocates it | — |
+| 32 | `typing_indicators_v1` | Takes ephemeral typing indicators (`x0x-typing-v1\0`) on a live direct connection; not sent without a current verified advert that sets this bit | #2879 (A07 amendment of 26 Dec 2026, Claude under David's 10 Nov delegation and A15) |
+| 33–63 | unallocated | Must not be advertised until allocated | — |
 
 A typed payload that needs bit 30 or higher is not sent to a recipient that has
 no current verified advert (`CapabilityRegistry::without_advert` in `src/dm.rs`).

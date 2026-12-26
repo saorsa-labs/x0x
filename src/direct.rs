@@ -1379,6 +1379,10 @@ pub struct DirectMessaging {
     /// Late or absent subscribers do not block the producer.
     lifecycle_replaced_tx: broadcast::Sender<(MachineId, u64)>,
 
+    /// Typing indicators from admitted peers (#2879). Nothing is retained for
+    /// a subscriber that is not listening.
+    typing_tx: broadcast::Sender<crate::typing::TypingIndicator>,
+
     /// Test hook for deterministic raw-QUIC ACK/Replaced race coverage.
     raw_quic_ack_race_test_hook: Arc<Mutex<Option<Arc<RawQuicAckRaceTestHook>>>>,
 
@@ -1447,6 +1451,7 @@ impl DirectMessaging {
         // bursty supersede churn during reconnect storms; lagging subscribers
         // recover via lifecycle table reread.
         let (lifecycle_replaced_tx, _) = broadcast::channel(LIFECYCLE_REPLACED_BROADCAST_CAPACITY);
+        let (typing_tx, _) = broadcast::channel(crate::typing::TYPING_BROADCAST_CAPACITY);
 
         Self {
             machine_to_agent: Arc::new(RwLock::new(HashMap::new())),
@@ -1459,6 +1464,7 @@ impl DirectMessaging {
             legacy_bus_delivery: crate::dm_legacy_bus_delivery::LegacyBusDeliveryTracker::default(),
             lifecycle: Arc::new(Mutex::new(HashMap::new())),
             lifecycle_replaced_tx,
+            typing_tx,
             raw_quic_ack_race_test_hook: Arc::new(Mutex::new(None)),
             internal_tx,
             internal_rx: Arc::new(tokio::sync::Mutex::new(internal_rx)),
@@ -1587,6 +1593,19 @@ impl DirectMessaging {
     #[must_use]
     pub fn subscribe_lifecycle_replaced(&self) -> broadcast::Receiver<(MachineId, u64)> {
         self.lifecycle_replaced_tx.subscribe()
+    }
+
+    /// Subscribe to typing indicators from admitted peers (#2879).
+    ///
+    /// These are never delivered through [`Self::subscribe`].
+    #[must_use]
+    pub fn subscribe_typing(&self) -> broadcast::Receiver<crate::typing::TypingIndicator> {
+        self.typing_tx.subscribe()
+    }
+
+    pub(crate) fn publish_typing(&self, indicator: crate::typing::TypingIndicator) {
+        // An error only means that nobody is subscribed.
+        let _ = self.typing_tx.send(indicator);
     }
 
     #[doc(hidden)]

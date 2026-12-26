@@ -1321,6 +1321,11 @@ pub(in crate::server) async fn direct_send(
         );
     }
 
+    // `/direct/typing` owns this prefix and its sender opt-in.
+    if x0x::typing::is_typing_payload(&payload) {
+        return forbidden(x0x::typing::GENERIC_SEND_REFUSAL);
+    }
+
     if payload.starts_with(x0x::exec::EXEC_DM_PREFIX) && !actor.is_durable_owner() {
         return (
             StatusCode::FORBIDDEN,
@@ -1911,6 +1916,74 @@ pub(super) fn dm_error_status_code(e: &x0x::dm::DmError) -> (StatusCode, &'stati
         }
         x0x::dm::DmError::RelayBuildFailed(_) => {
             (StatusCode::INTERNAL_SERVER_ERROR, "relay_build_failed")
+        }
+    }
+}
+
+/// POST /direct/typing request body.
+#[derive(Debug, Deserialize)]
+pub(in crate::server) struct DirectTypingRequest {
+    /// Hex-encoded recipient agent ID (64 hex characters).
+    agent_id: String,
+    /// `true` when typing (the default), `false` when stopped.
+    #[serde(default)]
+    active: Option<bool>,
+}
+
+/// POST /direct/typing — send one ephemeral typing indicator (#2879).
+pub(in crate::server) async fn direct_typing(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Extension(actor): axum::extract::Extension<
+        crate::server::rider_auth::ActorContext,
+    >,
+    Json(req): Json<DirectTypingRequest>,
+) -> impl IntoResponse {
+    if !matches!(actor, crate::server::rider_auth::ActorContext::Owner { .. }) {
+        return forbidden("direct typing requires an owner token");
+    }
+    if !state.typing_indicators_enabled {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "typing_indicators_disabled",
+                "detail": "set typing_indicators_enabled = true in the daemon config to send typing indicators"
+            })),
+        );
+    }
+    send_typing(&state, &req).await
+}
+
+async fn send_typing(
+    state: &AppState,
+    req: &DirectTypingRequest,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let agent_id = match parse_agent_id_hex(&req.agent_id) {
+        Ok(id) => id,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, e),
+    };
+    let blocked = state
+        .contacts
+        .read()
+        .await
+        .get(&agent_id)
+        .is_some_and(|contact| contact.trust_level == TrustLevel::Blocked);
+    if blocked {
+        return forbidden("agent is blocked");
+    }
+    match state
+        .agent
+        .send_typing_indicator(&agent_id, req.active.unwrap_or(true))
+        .await
+    {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "outcome": "sent" })),
+        ),
+        Err(e) => {
+            let (status, err_kind) = dm_error_status_code(&e);
+            tracing::debug!("direct typing not sent ({err_kind}): {e}");
+            (status, Json(dm_error_body(err_kind, &e)))
         }
     }
 }
@@ -3471,6 +3544,38 @@ pub(in crate::server) async fn direct_requests_drop(
 
 #[cfg(test)]
 mod tests {
+    /// #2879: the sender opt-in is off by default and stops the request before
+    /// the agent. With it on, the capability check still fails closed.
+    #[tokio::test]
+    async fn direct_typing_requires_the_sender_opt_in() -> anyhow::Result<()> {
+        use axum::response::IntoResponse as _;
+
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state().await?;
+        let request = |active| super::DirectTypingRequest {
+            agent_id: "ab".repeat(32),
+            active,
+        };
+        assert!(!state.typing_indicators_enabled);
+        let owner = crate::server::rider_auth::ActorContext::Owner { durable: true };
+        let response = super::direct_typing(
+            axum::extract::State(std::sync::Arc::clone(&state)),
+            axum::extract::Extension(owner),
+            axum::Json(request(None)),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+        let body: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(body["error"], "typing_indicators_disabled");
+
+        let (status, body) = super::send_typing(&state, &request(Some(true))).await;
+        assert_eq!(status, axum::http::StatusCode::CONFLICT);
+        assert_eq!(body.0["error"], "recipient_capability_unavailable");
+        Ok(())
+    }
+
     /// N12 round 2 pin: the static production-prefix table the raw dispatch
     /// consults before the DM inbox exists must cover every prefix the
     /// inbox registers in `start_dm_inbox_when_gossip_ready` — including

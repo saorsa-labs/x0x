@@ -420,6 +420,13 @@ impl CapabilityRegistry {
     /// not yet consume disclosures never invites one.
     pub const CERT_DISCLOSURE_V1: u64 = 1 << 29;
 
+    /// #2879: takes ephemeral typing indicators
+    /// ([`crate::typing::TYPING_DM_PREFIX`]) on a live direct connection. The
+    /// raw direct listener consumes them, so every receiver advertises the bit
+    /// whether or not a client subscribes. Bit 31 is held for
+    /// `connect_request_v1`.
+    pub const TYPING_INDICATORS_V1: u64 = 1 << 32;
+
     /// The routes supported by every receiver of this release.
     /// Route-gated bits (`grant_revocation_push_v1`,
     /// `join_request_outcome_v1`, `join_request_head_v1`, `data_read_v1`,
@@ -450,7 +457,8 @@ impl CapabilityRegistry {
                 | Self::REMOVAL_COMMIT_BINDING_V1
                 | Self::OWNER_RECOVERY_V2
                 | Self::CRYPTO_EXCLUSION_V2
-                | Self::OWNER_RIDER_DM_V1,
+                | Self::OWNER_RIDER_DM_V1
+                | Self::TYPING_INDICATORS_V1,
         }
     }
 
@@ -573,6 +581,11 @@ impl CapabilityRegistry {
             Some((Self::OWNER_RIDER_DM_V1, OWNER_RIDER_DM_CAPABILITY_NAME))
         } else if payload.starts_with(x0x_identity::cert_disclosure::CERT_DISCLOSURE_V1_PREFIX) {
             Some((Self::CERT_DISCLOSURE_V1, "cert_disclosure_v1"))
+        } else if crate::typing::is_typing_payload(payload) {
+            Some((
+                Self::TYPING_INDICATORS_V1,
+                crate::typing::TYPING_CAPABILITY_NAME,
+            ))
         } else {
             None
         }

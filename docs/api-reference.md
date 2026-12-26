@@ -2489,6 +2489,7 @@ Identity types: `anonymous`, `known`, `trusted`, `pinned`
 | POST | `/agents/connect` | `x0x direct connect <agent_id> [--wait <secs>]` | Establish a direct connection (optional `wait_secs` body field `1..=300` waits reactively for discovery/reachability before returning; a larger value is clamped to 300; `0` or no field makes one attempt). With a wait, a failed attempt is retried only when discovery changes the agent's route, and no attempt starts after the window ends: an agent that was never discovered is `NotFound` |
 | POST | `/machines/connect` | `x0x machines connect <machine_id>` | Establish a machine-id transport connection |
 | POST | `/direct/send` | `x0x direct send <agent_id> <message> [--require-ack-ms <ms>] [--prefer-raw-quic-if-connected <BOOL>] [--raw-quic-receive-ack-ms <ms>] [--stop-fallback-on-raw-error] [--require-gossip] [--no-durable-ack] [--logical-id <token>] [--deliver-until-ms <unix_ms>] [--ack-timeout-ms <ms>] [--queue-on-timeout <duration>] [--no-queue] [--to-rider <sub_agent_id>]` | Send a direct base64 payload (or an owner-to-rider DM envelope when `target_sub_agent_id` is set). Durable-by-default since v0.38.0. With `deliver_until_ms` the daemon stores the send immediately and answers 202 `outcome: "queued"`; see [Queued durable send](#queued-durable-send-1109). By default, a durable send that fails with a retryable error (timeout, offline/disconnected peer, undiscovered recipient, or transient sender network/publish fault) is queued for up to 24 h (`202 outcome: "queued"`); pass `queue_on_ack_timeout_ms: 0` (`--no-queue`) to opt out or a positive duration (`--queue-on-timeout`) to override; see [Queue on ACK timeout](#queue-on-ack-timeout-2378-24-h-default) |
+| POST | `/direct/typing` | `x0x direct typing <agent_id> [--active <BOOL>]` | Send one ephemeral [typing indicator](#typing-indicators-2879) on a direct connection that is already open. Off by default |
 | GET | `/direct/connections` | `x0x direct connections` | List active direct connections |
 | DELETE | `/direct/receipts/:logical_id?agent_id=<hex>` | `x0x direct cancel <logical_id> <agent_id>` | Cancel a [queued send](#queued-durable-send-1109) that is still held. 200 with `status: "cancelled"`; 404 `not_queued` when none is held; 503 `outbox_not_durable` when the cancel cannot be recorded (the send stays held); 409 `send_in_flight` while an attempt is in flight (it cannot be recalled; retry after it ends) |
 | GET | `/direct/receipts/:logical_id?agent_id=<hex>[&wait=<secs>]` | `x0x direct receipt <logical_id> <agent_id> [--wait <secs>]` | Outcome of a durable send made under `logical_id` to `agent_id`: `delivered`, `delivered_late`, `pending` or `unknown`, and for a queued send also `queued`, `expired`, `failed` or `cancelled` (#1109). Optional `wait` blocks reactively up to `86400` s (24 h) until a final state is reached; returns HTTP 200 with `"timed_out": true` on timeout (CLI exits non-zero). See [Durable send receipts](#durable-send-receipts-1109) |
@@ -2945,7 +2946,7 @@ Direct messages arrive flat — no `data` envelope:
 `"binary"`, or `"protocol/<kind>"` (`treekem_catchup`, `control_blob`,
 `group_join`, `group_meta`, `file_chunk`, `group_public`, `kv_delta`, `exec`,
 `ltc_card`, `voice_signaling`, `gui_remote`, `group_eviction`,
-`group_recovery`, `report`, `a2a`). Daemon-internal protocol frames (`"protocol/*"`)
+`group_recovery`, `report`, `a2a`, `typing`). Daemon-internal protocol frames (`"protocol/*"`)
 are omitted by default on both `/direct/events` and `/ws/direct` (live and
 `?backfill=N`); pass `?include_protocol=true` (CLI `--include-protocol`) with
 the durable owner token to receive them. The parameter is ignored for browser
@@ -2967,6 +2968,47 @@ marks RFC 6598 space). When the option is off (the default) the field is
 entirely absent. The same optional field appears on `/ws` and `/ws/direct`
 `direct_message` frames and on per-peer rows of `GET /diagnostics/dm`;
 it is never gossiped, never announced, and never on `/peers`.
+
+#### Typing indicators (#2879)
+
+Typing indicators have two separate opt-ins. Both are off by default.
+
+- **To send:** set `typing_indicators_enabled = true` at the top level of the
+  daemon config, then call `POST /direct/typing`.
+- **To receive:** open `/ws/direct?include_typing=true` (CLI
+  `x0x ws direct --include-typing`).
+
+```json
+{"agent_id": "<64-hex>", "active": true}
+```
+
+`active` is optional and defaults to `true`. Send `false` when typing stops. A
+success is `200 {"ok":true,"outcome":"sent"}`. It means that the frame was
+written to the connection, not that the peer showed it.
+
+An indicator travels only on a direct QUIC connection that is already open. The
+daemon never dials for it, never sends it over gossip or a relay, and never
+queues, acknowledges or stores it. Send it again every few seconds while typing
+continues, and clear a received `active: true` after a few seconds without a
+new one.
+
+| Status | `error` | Cause |
+|---|---|---|
+| 403 | `typing_indicators_disabled` | The daemon did not opt in |
+| 403 | `agent is blocked` | The recipient is a blocked contact |
+| 409 | `recipient_capability_unavailable` | No current capability advert from the recipient |
+| 409 | `recipient_upgrade_required` | The recipient's x0x does not support typing indicators (v0.68 or older) |
+| 503 | `no_connectivity` | No open direct connection |
+
+The receiving daemon forwards an indicator only from a verified sender that its
+trust policy accepts:
+
+```json
+{"type":"direct.typing","sender":"<64-hex>","machine_id":"<64-hex>","active":true,"received_at_ms":1798243200000}
+```
+
+`POST /direct/send` and the WebSocket `send_direct` command refuse a payload
+that starts with `x0x-typing-v1\0`.
 
 ## Legacy MLS groups
 
@@ -5600,6 +5642,7 @@ Server → client (complete outbound frame set):
 | `connected` | `session_id`, `agent_id` | Session registered (`/ws` and `/ws/direct`) |
 | `message` | `topic`, `payload` (base64), `origin?`, `transport_msg_id?` | Gossip arrives on a subscribed topic. Home/delegation group traffic arrives here as opaque base64 — decode `GroupPublicMessage` payloads yourself. `transport_msg_id` is the validated legacy v2 gossip `MessageHeader.msg_id` (64 lowercase hex) when x0x bound that id to this delivery. The key is absent when the metadata is absent. A key-cache v3 frame does not supply it: x0x cannot check that header, so a live frame between 0.47.x or 0.48.0 peers usually omits the key. It is not `HistoryRecord.msg_id` and not the ADR 0029 application `msg_id` |
 | `direct_message` | `sender`, `machine_id`, `payload`, `content_type`, `received_at`, `verified`, `trust_decision?`, `observed_origin?`, `direction?`, `request_id?`, `msg_id?` | DM arrives (`/ws/direct` only; protocol frames omitted unless `?include_protocol=true` with the durable owner token; `?backfill=N` requests best-effort history rows first and includes `direction` (`"inbound"` \| `"outbound"`), omitted on live frames; `request_id` is 32 hex and `msg_id` is 64 hex when available, omitted otherwise) |
+| `direct.typing` | `sender`, `machine_id`, `active`, `received_at_ms` | A [typing indicator](#typing-indicators-2879) arrives (`/ws/direct?include_typing=true` only; dropped without a `resync` when the queue is full) |
 | `direct.request` | `data` (`DmRequestSummary`) | Pending DM request stored in `dm_requests.db` (owner-only `/ws` and `/ws/direct`; `/ws/direct?backfill=N` also replays up to `N` pending requests before `live` and deduplicates live overlaps) |
 | `group.join_request` | `data` (`request_id`, `group_id`, `group_name`, `requester_agent_id`, `requester_user_id`, `requested_role`, `message`, `created_at`, `status`) | Pending join request for an administered group (`/ws` and `/ws/direct`; `subscribe` with `backfill` also replays pending join requests for that group's topic before `live`). Home and `OwnerCertified` group requests are visible only to the durable owner token |
 | `grant.data_changed` | `data` (`grant_id`, `agent_id`, `group_id`, `store_id`, `revision`, `received_at`) | Verified invalidation notice for an active received `ShareCap::Data` grant (`/ws` and `/ws/direct`, durable owner token only; `/ws?backfill=N` replays retained active invalidations before `live` and deduplicates live overlaps) |

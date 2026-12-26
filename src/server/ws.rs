@@ -353,6 +353,15 @@ enum WsOutbound {
     },
     #[serde(rename = "subscribed")]
     Subscribed { topics: Vec<String> },
+    /// #2879: ephemeral typing indicator, only on `/ws/direct` connections
+    /// opened with `include_typing=true`.
+    #[serde(rename = "direct.typing")]
+    DirectTyping {
+        sender: String,
+        machine_id: String,
+        active: bool,
+        received_at_ms: u64,
+    },
     #[serde(rename = "unsubscribed")]
     Unsubscribed { topics: Vec<String> },
     #[serde(rename = "pong")]
@@ -782,6 +791,7 @@ fn detach_ws_session(
     direct_mode: bool,
     backfill: Option<usize>,
     direct_include_protocol: bool,
+    direct_include_typing: bool,
     durable_owner: bool,
     visible_gui: bool,
     session_token: Option<String>,
@@ -802,6 +812,7 @@ fn detach_ws_session(
             direct_mode,
             backfill,
             direct_include_protocol,
+            direct_include_typing,
             durable_owner,
             visible_gui,
             session_token,
@@ -854,6 +865,7 @@ pub(super) async fn ws_handler(
         false,
         ws_backfill,
         false,
+        false,
         actor.is_durable_owner(),
         visible_gui,
         session_token,
@@ -875,6 +887,9 @@ pub(super) struct DirectWsParams {
     /// Defaults to `false`, and is ignored without the durable owner token.
     #[serde(default)]
     include_protocol: bool,
+    /// Opt in to ephemeral `direct.typing` events (#2879). Defaults to `false`.
+    #[serde(default)]
+    include_typing: bool,
 }
 
 /// GET /ws/direct — upgrade to WebSocket (auto-subscribes to direct messages).
@@ -898,6 +913,7 @@ pub(super) async fn ws_direct_handler(
         true,
         params.backfill,
         params.include_protocol && durable_owner,
+        params.include_typing,
         durable_owner,
         visible_gui,
         session_token,
@@ -2583,6 +2599,23 @@ async fn arm_navigation_and_advertise_session_with_auth(
     })
 }
 
+/// The next typing indicator. Never resolves without a subscription, so the
+/// `select!` arm stays idle for a connection that did not opt in.
+async fn recv_optional_typing(
+    rx: &mut Option<broadcast::Receiver<crate::typing::TypingIndicator>>,
+) -> crate::typing::TypingIndicator {
+    if let Some(rx) = rx {
+        loop {
+            match rx.recv().await {
+                Ok(typing) => return typing,
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    }
+    std::future::pending().await
+}
+
 /// Core WebSocket connection lifecycle.
 #[allow(clippy::too_many_arguments)]
 async fn handle_ws_connection(
@@ -2591,6 +2624,7 @@ async fn handle_ws_connection(
     direct_mode: bool,
     backfill: Option<usize>,
     direct_include_protocol: bool,
+    direct_include_typing: bool,
     durable_owner: bool,
     visible_gui: bool,
     session_token: Option<String>,
@@ -2730,6 +2764,8 @@ async fn handle_ws_connection(
 
     // If direct mode, spawn a forwarder for direct messages and DM requests
     let direct_handle = if direct_mode {
+        let mut typing_rx =
+            direct_include_typing.then(|| state.agent.direct_messaging().subscribe_typing());
         // Live taps FIRST (ADR-0023 seam rule), then the optional stored
         // backfill, then the `live` marker, then the live forwarder.
         let mut direct_rx = state.agent.subscribe_direct();
@@ -2893,6 +2929,17 @@ async fn handle_ws_connection(
                         // 8192 deep — no retaining inbox behind subscribe_direct), so a
                         // full outbound queue means the reader is stalled: close 1013.
                         if !feed_critical(&tx, out, &dm_stats, &dm_slow_close, &dm_counted) {
+                            break;
+                        }
+                    }
+                    typing = recv_optional_typing(&mut typing_rx) => {
+                        let out = WsOutbound::DirectTyping {
+                            sender: hex::encode(typing.sender.as_bytes()),
+                            machine_id: hex::encode(typing.machine_id.as_bytes()),
+                            active: typing.active,
+                            received_at_ms: typing.received_at_ms,
+                        };
+                        if feed_below_critical_reserve(&tx, out, &dm_stats) == FeedOutcome::Closed {
                             break;
                         }
                     }
@@ -3768,6 +3815,17 @@ async fn handle_ws_command_with_dedupe(
                     tx,
                     WsOutbound::Error {
                         message: crate::gui::remote::GENERIC_SEND_REFUSAL.to_string(),
+                    },
+                    stats,
+                );
+                return;
+            }
+
+            if crate::typing::is_typing_payload(&bytes) {
+                feed_droppable(
+                    tx,
+                    WsOutbound::Error {
+                        message: crate::typing::GENERIC_SEND_REFUSAL.to_string(),
                     },
                     stats,
                 );
@@ -7818,6 +7876,7 @@ mod tests {
         .expect("deserialize empty query");
         assert_eq!(default.backfill, None);
         assert!(!default.include_protocol);
+        assert!(!default.include_typing);
 
         let axum::extract::Query(opted_in) = axum::extract::Query::<DirectWsParams>::try_from_uri(
             &axum::http::Uri::from_static("/ws/direct?backfill=10&include_protocol=true"),
@@ -7825,6 +7884,58 @@ mod tests {
         .expect("deserialize query with include_protocol");
         assert_eq!(opted_in.backfill, Some(10));
         assert!(opted_in.include_protocol);
+    }
+
+    /// #2879: `direct.typing` reaches only a `/ws/direct` connection that asked
+    /// for it. The other connection sees the later control event first.
+    #[tokio::test]
+    async fn direct_ws_typing_events_need_the_subscriber_opt_in() -> anyhow::Result<()> {
+        let (state, _dir) = isolated_ws_test_state().await;
+        let (addr, stop) = spawn_test_ws_server(Arc::clone(&state), true).await;
+        let (mut plain, _) =
+            tokio_tungstenite::connect_async(format!("ws://{addr}/ws/direct?backfill=0")).await?;
+        let (mut opted_in, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{addr}/ws/direct?backfill=0&include_typing=true"
+        ))
+        .await?;
+        // `live` follows the taps, so both forwarders are subscribed after it.
+        for ws in [&mut plain, &mut opted_in] {
+            while next_ws_json(ws).await["type"] != "live" {}
+        }
+
+        let sender = crate::identity::AgentId([0x51; 32]);
+        let machine_id = crate::identity::MachineId([0x52; 32]);
+        let dm = state.agent.direct_messaging();
+        dm.publish_typing(crate::typing::TypingIndicator {
+            sender,
+            machine_id,
+            active: true,
+            received_at_ms: 1_234,
+        });
+        let event = next_ws_json(&mut opted_in).await;
+        assert_eq!(
+            event,
+            serde_json::json!({
+                "type": "direct.typing",
+                "sender": hex::encode(sender.as_bytes()),
+                "machine_id": hex::encode(machine_id.as_bytes()),
+                "active": true,
+                "received_at_ms": 1_234,
+            })
+        );
+
+        dm.handle_incoming(
+            machine_id,
+            sender,
+            b"control".to_vec(),
+            true,
+            Some(crate::trust::TrustDecision::Accept),
+            None,
+        )
+        .await;
+        assert_eq!(next_ws_json(&mut plain).await["type"], "direct_message");
+        let _ = stop.send(());
+        Ok(())
     }
 
     #[tokio::test]
