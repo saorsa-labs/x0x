@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Persistent `ConnectRequest` queue (storage layer only):** `ConnectRequestQueue::open` keeps pending knocks, seen ids, 30-day suppressions, per-sender quotas, outbound knocks and owed replies in `connect_requests.db` (`0600`). The daemon does not open it yet; routes and network wiring follow. No wire or HTTP API change.
+  - `accept` needs the `request_id` and fails with `AcceptError::RequestIdMismatch` if the sender's pending knock is a different one.
+  - Owner-verified and unverified knocks have separate queues (80 and 20). Neither can evict from the other.
+  - Rejecting a knock also suppresses the sender's verified owner.
+  - An outbound knock authorises one accept, and `purge_agent` removes it on block or revoke.
+  - **Rust API change:** `ingest` and `ingest_decoded` take the verified owner id instead of a `SenderTier`, plus a block check. `block` is removed, because the contact store is the only block list. `accept`, `reject`, `list` and `prune_expired` have new signatures, and `PendingConnectRequest.tier` is now a method.
+
 ## [0.68.0] - 2026-12-25
 
 ### Breaking and behaviour changes
