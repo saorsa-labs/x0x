@@ -163,10 +163,12 @@ fn admitted_non_seed_peers(peers: &[LinkedPeer]) -> usize {
 }
 
 /// The seed link to close now, if any. `healthy_for` is how long the node has
-/// held enough admitted non-seed peers.
+/// held enough admitted non-seed peers. Always keeps at least one seed link to
+/// avoid permanent islands and preserve Tier 1 coordinator hints (#2892).
 fn seed_link_to_shed(peers: &[LinkedPeer], healthy_for: Duration) -> Option<PeerId> {
     if healthy_for < SHED_STABILITY_WINDOW
         || admitted_non_seed_peers(peers) < SHED_MIN_NON_SEED_PEERS
+        || peers.iter().filter(|p| p.seed).count() <= 1
     {
         return None;
     }
@@ -452,6 +454,7 @@ mod tests {
     fn shedding_needs_enough_non_seed_peers_for_the_whole_window() {
         let mut peers: Vec<LinkedPeer> = (1..=6).map(|n| linked(n, false)).collect();
         peers.push(linked(100, true));
+        peers.push(linked(101, true));
 
         assert_eq!(
             seed_link_to_shed(&peers, SHED_STABILITY_WINDOW),
@@ -467,6 +470,17 @@ mod tests {
             seed_link_to_shed(&peers, SHED_STABILITY_WINDOW),
             None,
             "an unadmitted peer does not count"
+        );
+    }
+
+    #[test]
+    fn never_sheds_the_last_seed_link() {
+        let mut peers: Vec<LinkedPeer> = (1..=10).map(|n| linked(n, false)).collect();
+        peers.push(linked(100, true));
+        assert_eq!(
+            seed_link_to_shed(&peers, SHED_STABILITY_WINDOW),
+            None,
+            "must keep at least one seed link to prevent islands and keep Tier 1 hints"
         );
     }
 
