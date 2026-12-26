@@ -6,7 +6,7 @@ The main workflows in `.github/workflows/`:
   (`Test Suite`), inert CI script controls, doc, API/GUI parity, deployment authority, skill token budget
 - **ci-full.yml** (`CI (full)`): the heavy suites, nightly on `main` and on `workflow_dispatch`: the full
   workspace Test Suite, the W3-H shards and determinism gate, the released-binary rows, the Linux systemd and
-  100k signing acceptances, and Windows
+  100k signing acceptances, Windows, and Clippy under `tokio_unstable`
 - **security.yml**: `cargo audit` (daily schedule + PRs), the panic scanner, and the crate-direction check (`scripts/check-crate-direction.py`, the dependency direction for the planned crate split; A15, 9 Dec 2026)
 - **release.yml**: Multi-platform builds (7 targets), macOS code signing, publishes to crates.io. Also generates `release-manifest.json` and signature for the self-update system (see [`upgrade-system.md`](upgrade-system.md)).
 - **build.yml**: release-metadata checks and release-mode builds. PRs build `linux-x64-gnu` only; pushes to `main`
@@ -48,10 +48,21 @@ H-S3-rm rows and the Coverage Gate lost their runners ("lost communication with 
 was green on studio1. The likely cause is memory exhaustion on the runner; the logs end without a
 compiler or test error.
 
-- `ci.yml` runs only what fits a hosted runner. Its `Test Suite` job runs the x0x library unit tests
-  (`--all-features --lib`) in the isolated namespace, with `--no-fail-fast`. It builds them with the
-  `ci-hosted` Cargo profile (no debuginfo, x0x at `opt-level = 0` with 256 codegen units) and adds 12 GB of
-  swap. It skips two sets of lib tests:
+- `ci.yml` runs only what fits a hosted runner. The required check `Test Suite` covers the x0x library unit
+  tests (`--all-features --lib`) in the isolated namespace, with `--no-fail-fast`. It is split into jobs:
+  - `Test Suite build` builds the tests once with the `ci-hosted` Cargo profile (x0x at `opt-level = 0` with
+    256 codegen units, `debug = 0`) and 12 GB of swap. It lists the full
+    test set, then packs the binaries and custody files (`scripts/ci/nextest-shards.py`).
+  - `Test Suite shard (1/3)` to `(3/3)` restore that build to the same absolute paths and run one
+    `--partition slice:M/3` each. Tests embed `CARGO_MANIFEST_DIR`, so the paths must match.
+  - `Installer script tests` runs the installer regression tests.
+  - `Test Suite` always runs unless the PR is a skipped draft member. It fails unless the build, every shard
+    and the installer tests succeeded, and the shard test counts add up to the full list.
+- Each shard runs in a systemd user scope with `MemoryMax=12G`, so an OOM kill takes a test process and not
+  the runner. If the scope is not available, the step prints a warning and runs without the limit. The build
+  and the shards print memory, disk and kernel OOM lines to the live log every 30 s
+  (`scripts/ci/run-with-resources.sh`), because a lost runner uploads no artifact.
+- The hosted `Test Suite` skips two sets of lib tests:
   - the W3-H cases (`(^|::)w3h_`, the `w3h-gate` default filter). Other unit tests under `src/server/w3h/`
     still run;
   - the tests that took 60 s or more on a hosted runner, named in `X0X_HOSTED_SKIP` in `ci.yml`:
@@ -59,10 +70,11 @@ compiler or test error.
     `evidence_wire::admission_tests::issue1207_late_readiness_preserves_denials` (76 s) and
     `gossip::pubsub::tests::slice1_pinned_sg_concurrent_publishers_after_maintenance_timers` (62 s).
   Keep this list and `X0X_HOSTED_SKIP` in step.
-- Measured on a hosted runner (job 137137607557): the cold `ci-hosted` build took 11m31s with swap near
-  zero, and 4,876 of 7,807 tests ran in 786 s. That projects to about 21 min for all of them, or about
-  18 min without the skipped slow tests. The test deadline is 2400 s and the job limit is 75 min, at least
-  2x the projection.
+- Measured before the split (job 160308423225): the cold build took 18m50s and 10,871 tests took 24m38s at 2
+  threads. A shard is about a third of that test time; its test deadline is 1500 s.
+- In `ci.yml` every job restores caches, and only runs on `main` save them.
+- `Clippy Lint` runs the plain pass only. The second pass, under `--cfg tokio_unstable` (W3-H idle-step code),
+  runs in `ci-full.yml` and in `scripts/train/ci-local.sh`, so a train still gates on it.
 - The `Inert CI script controls` job runs the script self-tests behind the `ci-full.yml` jobs (W3-H shard
   plan and trace gate, systemd acceptance, M2 signing gate, the #703 proof validator,
   the Windows flush-owner acceptance controls) on every PR. They take seconds.
@@ -112,7 +124,8 @@ compiler or test error.
   `integration.yml`, `security.yml`, `release-custody-check.yml`, `python-client-example.yml` and
   `adr-governance.yml` carries this condition. Each workflow defines it once as the YAML anchor
   `&run-unless-member-draft`, and its other jobs use `*run-unless-member-draft`; a workflow with one job writes
-  the condition in place. Push, schedule and dispatch runs have no pull-request context, so every job runs.
+  the condition in place. `Test Suite` in `ci.yml` adds `always()` to it. Push, schedule and dispatch runs have no
+  pull-request context, so every job runs.
   GitHub counts a job skipped by `if:` as passing a required check. The push of the merge commit to `main`
   still runs the full hosted set, and the release gate reads that push run.
   `scripts/ci/test_train_bundle_skip.py` (in `Inert CI script controls`) fails if a job lacks the condition,
@@ -135,7 +148,7 @@ commit.
   run) cannot ship: `build-release` depends on `require-green-ci`, and the
   entire `sign-release → create-release → publish-*` chain depends on
   `build-release`, so a red/unknown gate blocks every downstream job.
-- The gate polls for up to 45 minutes so a CI run still in flight may finish
+- The gate polls for up to 90 minutes so a CI run still in flight may finish
   before the release proceeds; after that it fails with a clear message.
 - `ci.yml` is not triggered by the tag push itself (it gates on branch
   `main`), so the observed run is the one from when the commit was merged.

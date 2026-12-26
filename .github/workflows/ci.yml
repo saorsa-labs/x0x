@@ -21,6 +21,17 @@ env:
   CMAKE_POLICY_VERSION_MINIMUM: "3.5"
   CMAKE_x86_64_unknown_linux_gnu: ${{ github.workspace }}/scripts/ci/cmake-policy-min.sh
   RUST_BACKTRACE: 1
+  # The one list of lib tests too slow for the hosted run (each took
+  # 60 s or more on a hosted runner: 459 s, 76 s and 62 s in job
+  # 137137607557). ci-full.yml runs them in `Test Suite (full)`.
+  # docs/cicd.md lists them; keep the two in step.
+  X0X_HOSTED_SKIP: >-
+    test(=evidence_wire::lookup::tests::s4_machine_resolution_work_is_independent_of_registry_size)
+    | test(=evidence_wire::admission_tests::issue1207_late_readiness_preserves_denials)
+    | test(=gossip::pubsub::tests::slice1_pinned_sg_concurrent_publishers_after_maintenance_timers)
+
+# Caches: every job restores, and only a run on main saves. A PR's cache is
+# readable by that PR alone but counts against the repository's cache budget.
 
 # Retire only an older head of the same pull request. Non-PR runs use their
 # unique run ID, so pushes to main and other independently triggered runs can
@@ -83,24 +94,25 @@ jobs:
           toolchain: 1.95.0
           components: clippy
 
-      - name: Cache cargo registry
-        uses: actions/cache@v5
+      - name: Restore cargo registry
+        uses: actions/cache/restore@v5
         with:
           path: ~/.cargo/registry
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-registry-
 
-      - name: Cache cargo index
-        uses: actions/cache@v5
+      - name: Restore cargo index
+        uses: actions/cache/restore@v5
         with:
           path: ~/.cargo/git
           key: ${{ runner.os }}-cargo-git-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-git-
 
-      - name: Cache target directory
-        uses: actions/cache@v5
+      - name: Restore target directory
+        id: target_cache
+        uses: actions/cache/restore@v5
         with:
           path: target
           key: ${{ runner.os }}-target-clippy-${{ hashFiles('**/Cargo.lock') }}
@@ -110,42 +122,27 @@ jobs:
       - name: Run clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-      # W3-H idle-step code is behind `tokio_unstable`. The plain clippy
-      # above does not build it (#1245, #1654).
-      - name: Run clippy under tokio_unstable
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-        env:
-          RUSTFLAGS: --cfg tokio_unstable
+      - name: Save target directory
+        if: github.ref == 'refs/heads/main' && steps.target_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: target
+          key: ${{ steps.target_cache.outputs.cache-primary-key }}
 
-  # Hosted runners have 4 vCPUs and 16 GB of RAM. The full workspace build
-  # (the library test crate plus every integration-test binary) ran out of
-  # memory there: the runner stopped with exit 143 while rustc built the
-  # test graph (#1789; run 44976569803). This job runs the x0x library unit
-  # tests only, built with the bounded `ci-hosted` profile (Cargo.toml) and
-  # extra swap. It skips the W3-H cases and the slow tests named in
-  # X0X_HOSTED_SKIP below. The full suite, those tests included, runs on
-  # the studio1 trains (the merge gate) and in ci-full.yml (nightly and on
-  # dispatch). The main ruleset requires the check name `Test Suite`.
-  #
-  # Measured on 96519ee1 (job 137137607557): the cold ci-hosted build took
-  # 11m31s with swap near zero, and 4,876 of 7,807 tests ran in 786 s.
-  # That projects to about 21 min for the whole set, or about 18 min
-  # without the skipped slow tests. The test deadline (2400 s) and the job
-  # limit leave at least 2x that.
-  test:
-    name: Test Suite
+  # `Test Suite` runs the x0x library unit tests only: a hosted runner (4
+  # vCPUs, 16 GB of RAM) cannot build the full workspace test graph. It is one
+  # build, three shards of that build, the installer script tests, and the
+  # `Test Suite` job that requires all of them. docs/cicd.md has the
+  # measurements. The build, shard and `Test Suite` job limits add up to
+  # 85 min, inside the 90 min that release.yml `require-green-ci` polls.
+  test-build:
+    name: Test Suite build
     if: *run-unless-member-draft
     runs-on: ubuntu-latest
-    timeout-minutes: 75
-    env:
-      # The one list of lib tests too slow for the hosted run (each took
-      # 60 s or more on a hosted runner: 459 s, 76 s and 62 s in job
-      # 137137607557). ci-full.yml runs them in `Test Suite (full)`.
-      # docs/cicd.md lists them; keep the two in step.
-      X0X_HOSTED_SKIP: >-
-        test(=evidence_wire::lookup::tests::s4_machine_resolution_work_is_independent_of_registry_size)
-        | test(=evidence_wire::admission_tests::issue1207_late_readiness_preserves_denials)
-        | test(=gossip::pubsub::tests::slice1_pinned_sg_concurrent_publishers_after_maintenance_timers)
+    timeout-minutes: 45
+    outputs:
+      scratch: ${{ steps.build.outputs.scratch }}
+      tests: ${{ steps.pack.outputs.tests }}
     steps:
       - uses: actions/checkout@v5
 
@@ -154,16 +151,18 @@ jobs:
         with:
           toolchain: 1.95.0
 
-      - name: Cache cargo registry
-        uses: actions/cache@v5
+      - name: Restore cargo registry
+        id: registry_cache
+        uses: actions/cache/restore@v5
         with:
           path: ~/.cargo/registry
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-registry-
 
-      - name: Cache cargo index
-        uses: actions/cache@v5
+      - name: Restore cargo index
+        id: index_cache
+        uses: actions/cache/restore@v5
         with:
           path: ~/.cargo/git
           key: ${{ runner.os }}-cargo-git-${{ hashFiles('**/Cargo.lock') }}
@@ -173,10 +172,27 @@ jobs:
       - name: Check the committed dependency graph
         run: cargo metadata --locked --format-version 1 >/dev/null
 
-      # One profile directory (target/ci-hosted) with one test binary, so
-      # the cache stays small.
-      - name: Cache target directory
-        uses: actions/cache@v5
+      # `cargo metadata` has just downloaded every crate in the lock, so this
+      # job alone saves the registry for the whole workflow.
+      - name: Save cargo registry
+        if: github.ref == 'refs/heads/main' && steps.registry_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ~/.cargo/registry
+          key: ${{ steps.registry_cache.outputs.cache-primary-key }}
+
+      - name: Save cargo index
+        if: github.ref == 'refs/heads/main' && steps.index_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ~/.cargo/git
+          key: ${{ steps.index_cache.outputs.cache-primary-key }}
+
+      # One profile directory (target/ci-hosted) with only the lib test
+      # binaries, so the cache stays small.
+      - name: Restore target directory
+        id: target_cache
+        uses: actions/cache/restore@v5
         with:
           path: target
           key: ${{ runner.os }}-rust-1.95.0-target-ci-hosted-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
@@ -214,42 +230,149 @@ jobs:
           free -m
           df -h /
 
-      # The W3-H cases (`(^|::)w3h_`, the same set as the `w3h-gate`
-      # default filter) run 20 times each in the ci-full.yml shards, so this
-      # job skips them. Other unit tests under src/server/w3h/ still run.
-      #
-      # The hosted runner was lost twice, 50-52 min into this job (run
-      # 51146510940). The Actions cache is over budget and read-only, so
-      # every run builds cold. `--build-jobs 2` bounds that build.
-      # `--test-threads 2` (down from the 4-vCPU default of 4) bounds peak
-      # memory and CPU in the test phase. Tests with `threads-required = 4`
-      # still run under nextest 0.9.151; each takes the whole pool. At 4
-      # threads this phase took 15-16 min, so expect up to about 32 min at
-      # 2, inside the 40 min runtime deadline.
-      - name: Run library unit tests
-        id: tests
+      # `--build-jobs 2` bounds a cold build. No memory cap here: rustc needs
+      # the swap.
+      - name: Build library unit tests once
+        id: build
         env:
-          X0X_ISOLATION_ROLE: hosted-lib
-          X0X_RUNTIME_TIMEOUT_SECONDS: 2400
+          X0X_PREPARED_SCRATCH_FILE: ${{ runner.temp }}/x0x-prepared-scratch
+        run: |
+          bash scripts/ci/run-with-resources.sh -- \
+            bash scripts/ci/nextest-isolated.sh --locked --workspace --all-features --lib \
+            --build-jobs 2 --cargo-profile ci-hosted --
+          echo "scratch=$(cat "$X0X_PREPARED_SCRATCH_FILE")" >> "$GITHUB_OUTPUT"
+
+      # The full list, from the same filter as the shards. `Test Suite`
+      # requires the shard counts to add up to it.
+      - name: List the full test set
+        env:
+          SCRATCH: ${{ steps.build.outputs.scratch }}
         run: >-
-          bash scripts/ci/nextest-isolated.sh --locked --workspace --all-features --lib --build-jobs 2 --cargo-profile ci-hosted --
+          python3 scripts/ci/isolated-runtime.py python3 scripts/ci/nextest-reuse.py list "$SCRATCH"
+          -E "not test(/(^|::)w3h_/) and not (${X0X_HOSTED_SKIP})"
+
+      - name: Pack test binaries and custody
+        id: pack
+        env:
+          SCRATCH: ${{ steps.build.outputs.scratch }}
+        run: |
+          tests="$(python3 scripts/ci/nextest-shards.py pack "$SCRATCH" "$RUNNER_TEMP/test-build.tar.zst")"
+          echo "tests=${tests}" >> "$GITHUB_OUTPUT"
+          echo "full list: ${tests} tests"
+          ls -lh "$RUNNER_TEMP/test-build.tar.zst"
+
+      - name: Upload test build
+        uses: actions/upload-artifact@v5
+        with:
+          name: test-build
+          path: ${{ runner.temp }}/test-build.tar.zst
+          compression-level: 0
+          retention-days: 3
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Save target directory
+        if: github.ref == 'refs/heads/main' && steps.target_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: target
+          key: ${{ steps.target_cache.outputs.cache-primary-key }}
+
+  # The W3-H cases (`(^|::)w3h_`, the same set as the `w3h-gate` default
+  # filter) run 20 times each in the ci-full.yml shards, so these shards skip
+  # them. Other unit tests under src/server/w3h/ still run.
+  test-shard:
+    name: Test Suite shard (${{ matrix.shard }}/3)
+    if: *run-unless-member-draft
+    needs: test-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust 1.95.0
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+
+      - name: Install nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest@0.9.151  # same exact pin as the build
+
+      # The first `cargo` call in the checkout installs the components and
+      # targets from rust-toolchain.toml. The test namespace has no network.
+      - name: Install the pinned toolchain components
+        run: cargo --version
+
+      - name: Download test build
+        uses: actions/download-artifact@v5
+        with:
+          name: test-build
+          path: ${{ runner.temp }}/test-build
+
+      - name: Restore test build to its absolute paths
+        run: |
+          python3 scripts/ci/nextest-shards.py restore "$RUNNER_TEMP/test-build/test-build.tar.zst"
+          rm "$RUNNER_TEMP/test-build/test-build.tar.zst"
+
+      # `--test-threads 2` bounds peak memory and CPU. Tests with `threads-required = 4` still run under
+      # nextest 0.9.151; each takes the whole pool. A third of the measured
+      # run is about 8 min, so the 1500 s deadline leaves about 3x.
+      - name: Run library unit tests
+        env:
+          X0X_CUSTODY_SCRATCH: ${{ needs.test-build.outputs.scratch }}
+          SHARD: ${{ matrix.shard }}
+          X0X_ISOLATION_ROLE: hosted-lib
+          X0X_RUNTIME_TIMEOUT_SECONDS: 1500
+        run: >-
+          bash scripts/ci/run-with-resources.sh --memory-max 12G --
+          python3 scripts/ci/nextest-shards.py run "$X0X_CUSTODY_SCRATCH" "$SHARD" 3 "$RUNNER_TEMP/test-shard"
           --no-tests=fail --no-fail-fast --test-threads 2
           -E "not test(/(^|::)w3h_/) and not (${X0X_HOSTED_SKIP})"
 
-      - name: Upload test results
+      - name: Upload shard receipt
         if: always()
         uses: actions/upload-artifact@v5
         with:
-          name: test-results
-          path: target/nextest/
+          name: test-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/test-shard/
+          overwrite: true
           if-no-files-found: ignore
 
-      # #1355: the installer regression tests run in CI. The manifest-verify
-      # fixture compiles with `cargo build --offline` against this job's
-      # warmed cargo registry. The ps1 suite fails closed when pwsh is
-      # missing (ubuntu-latest ships pwsh).
+  # #1355: the installer regression tests run in CI. The manifest-verify
+  # fixture compiles with `cargo build --offline`, so `cargo metadata` first
+  # downloads the locked crates. The ps1 suite fails closed when pwsh is
+  # missing (ubuntu-latest ships pwsh).
+  installer-tests:
+    name: Installer script tests
+    if: *run-unless-member-draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust 1.95.0
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+
+      - name: Restore cargo registry
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+
+      - name: Download the locked crates
+        run: cargo metadata --locked --format-version 1 >/dev/null
+
       - name: Installer script tests
-        if: always() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure')
         run: |
           python3 -B tests/test_install_shell_autostart.py -v
           python3 -B tests/test_install_manifest_verify.py -v
@@ -257,12 +380,43 @@ jobs:
           python3 -B tests/test_launcher_dropin.py -v
           python3 -B tests/test_bandwidth_baseline.py -v
 
-      - name: Record resources at Test Suite end
-        if: always()
+  # The main ruleset requires the check name `Test Suite`. Without `always()`
+  # a failed shard would skip this job, and GitHub counts a skipped required
+  # check as passing. The draft term stays, because a draft member PR skips
+  # the shards on purpose.
+  test:
+    name: Test Suite
+    if: ${{ always() && !(github.event_name == 'pull_request' && github.event.pull_request.draft && !startsWith(github.head_ref, 'train/') && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["dirvine"]'), github.event.pull_request.user.login)) }}
+    needs: [test-build, test-shard, installer-tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every part to succeed
+        env:
+          BUILD: ${{ needs.test-build.result }}
+          SHARDS: ${{ needs.test-shard.result }}
+          INSTALLER: ${{ needs.installer-tests.result }}
         run: |
-          free -m
-          df -h /
-          du -sh target "${HOME}/.cargo/registry" 2>/dev/null || true
+          echo "build=${BUILD} shards=${SHARDS} installer=${INSTALLER}"
+          for result in "$BUILD" "$SHARDS" "$INSTALLER"; do
+            if [ "$result" != success ]; then
+              echo "::error::Test Suite needs build, shards and installer tests to succeed"
+              exit 1
+            fi
+          done
+
+      - uses: actions/checkout@v5
+
+      - name: Download shard receipts
+        uses: actions/download-artifact@v5
+        with:
+          pattern: test-shard-*
+          path: ${{ runner.temp }}/test-shards
+
+      - name: Require the shards to have run every test
+        env:
+          EXPECTED: ${{ needs.test-build.outputs.tests }}
+        run: python3 scripts/ci/nextest-shards.py verify "$RUNNER_TEMP/test-shards" 3 "$EXPECTED"
 
   # Inert controls for the scripts behind the ci-full.yml jobs. They take
   # seconds and need no Rust build, so a change that breaks one fails here
@@ -275,6 +429,11 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
+
+      - name: Hosted Test Suite shard controls
+        run: |
+          python3 -B scripts/ci/test_nextest_shards.py -v
+          python3 -B scripts/ci/test_nextest_reuse.py -v
 
       - name: W3-H shard plan and trace gate
         run: |
@@ -326,24 +485,25 @@ jobs:
         with:
           toolchain: 1.95.0
 
-      - name: Cache cargo registry
-        uses: actions/cache@v5
+      - name: Restore cargo registry
+        uses: actions/cache/restore@v5
         with:
           path: ~/.cargo/registry
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-registry-
 
-      - name: Cache cargo index
-        uses: actions/cache@v5
+      - name: Restore cargo index
+        uses: actions/cache/restore@v5
         with:
           path: ~/.cargo/git
           key: ${{ runner.os }}-cargo-git-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-git-
 
-      - name: Cache target directory
-        uses: actions/cache@v5
+      - name: Restore target directory
+        id: target_cache
+        uses: actions/cache/restore@v5
         with:
           path: target
           key: ${{ runner.os }}-target-doc-${{ hashFiles('**/Cargo.lock') }}
@@ -375,6 +535,13 @@ jobs:
         run: |
           cargo package --list -p x0x-release --locked | grep -qx 'build.rs'
 
+      - name: Save target directory
+        if: github.ref == 'refs/heads/main' && steps.target_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: target
+          key: ${{ steps.target_cache.outputs.cache-primary-key }}
+
   parity:
     # Phase 7 parity gate. Surfaces a focused subset of the test suite
     # that proves the named-groups (and broader API) surface stays in
@@ -405,24 +572,25 @@ jobs:
         with:
           toolchain: 1.95.0
 
-      - name: Cache cargo registry
-        uses: actions/cache@v5
+      - name: Restore cargo registry
+        uses: actions/cache/restore@v5
         with:
           path: ~/.cargo/registry
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-registry-
 
-      - name: Cache cargo index
-        uses: actions/cache@v5
+      - name: Restore cargo index
+        uses: actions/cache/restore@v5
         with:
           path: ~/.cargo/git
           key: ${{ runner.os }}-cargo-git-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-git-
 
-      - name: Cache target directory
-        uses: actions/cache@v5
+      - name: Restore target directory
+        id: target_cache
+        uses: actions/cache/restore@v5
         with:
           path: target
           key: ${{ runner.os }}-target-parity-${{ hashFiles('**/Cargo.lock') }}
@@ -456,6 +624,13 @@ jobs:
           name: gui-named-groups-coverage
           path: tests/proof-reports/parity/gui-named-groups-coverage.txt
           if-no-files-found: ignore
+
+      - name: Save target directory
+        if: github.ref == 'refs/heads/main' && steps.target_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: target
+          key: ${{ steps.target_cache.outputs.cache-primary-key }}
 
   deployment-authority:
     # Static repository authority check for managed x0xd deployment (ADR 0026,

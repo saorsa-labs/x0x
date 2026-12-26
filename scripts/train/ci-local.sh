@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# ci-local.sh — run the five required CI checks for saorsa-labs/x0x on studio1
+# ci-local.sh — run the five required CI checks for saorsa-labs/x0x, and the
+# tokio_unstable Clippy pass that hosted CI runs only nightly, on studio1
 # (see docs/release-train.md). The Lima VM is never started unless --start-vm
 # is given: studio1 also hosts the local models, and starting x0x-ci3 needs the
 # memory check in docs/release-train.md first.
@@ -10,9 +11,10 @@
 #   ci-local.sh 1234      (PR number; tested as merge with origin/main like GitHub CI)
 #   ci-local.sh abc1234   (commit SHA)
 #
-# Five checks:
+# Checks:
 #   1. Format Check        (cargo fmt --all -- --check)                  native macOS
 #   2. Clippy Lint         (cargo clippy --all-targets --all-features)    native macOS
+#   2b. Clippy Lint under --cfg tokio_unstable                         native macOS
 #   3. Documentation       (RUSTDOCFLAGS="-D warnings" cargo doc)         native macOS
 #   4. Build linux-x64-gnu (cargo zigbuild --release --locked ...)        native macOS
 #   5. Test Suite          (nextest-isolated.sh inside the Lima VM)       Lima aarch64 Linux
@@ -138,6 +140,13 @@ run_check "Format Check" cargo fmt --all -- --check || true
 # Force a real re-check (17 Nov 2026): a 1-2 s clippy step was seen on a changed tree.
 touch "$REPO_DIR/src/lib.rs"
 run_check "Clippy Lint" cargo clippy --all-targets --all-features -- -D warnings || true
+
+# ── Check 2b: Clippy under tokio_unstable ────────────────────────────────────
+# The W3-H idle-step code is behind this cfg. ci.yml does not lint it; only
+# ci-full.yml does, nightly, so this is the pass that gates a merge.
+run_check "Clippy Lint tokio_unstable" \
+  env RUSTFLAGS="--cfg tokio_unstable" \
+  cargo clippy --workspace --all-targets --all-features -- -D warnings || true
 
 # ── Check 3: Documentation ───────────────────────────────────────────────────
 run_check "Documentation" \

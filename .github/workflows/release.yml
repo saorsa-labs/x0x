@@ -58,7 +58,7 @@ jobs:
     name: Require green CI on tagged commit
     runs-on: ubuntu-latest
     # Serialize behind metadata validation: an invalid dispatch ref must be
-    # refused before this job burns up to 45 minutes of CI polling.
+    # refused before this job burns up to 90 minutes of CI polling.
     needs: validate-release-metadata
     permissions:
       actions: read
@@ -80,9 +80,9 @@ jobs:
           # for release that was merged to main already has a run we can
           # observe. ci.yml is NOT triggered by the tag push itself (it gates
           # on branch main), so this observes the run from the merge. Poll for
-          # up to 45 minutes so a CI run still in flight may finish, then
+          # up to 90 minutes so a CI run still in flight may finish, then
           # require conclusion == success.
-          deadline=$(( $(date +%s) + 45 * 60 ))
+          deadline=$(( $(date +%s) + 90 * 60 ))
           while :; do
             json=$(gh run list --workflow ci.yml --commit "${SHA}" \
                    --json status,conclusion --limit 50 || echo '[]')
@@ -98,7 +98,7 @@ jobs:
               exit 1
             fi
             if [ "$(date +%s)" -ge "${deadline}" ]; then
-              echo "::error::CI did not reach a terminal state within 45 minutes for ${SHA} (status=${status}). Refusing to release on unknown CI."
+              echo "::error::CI did not reach a terminal state within 90 minutes for ${SHA} (status=${status}). Refusing to release on unknown CI."
               exit 1
             fi
             echo "CI run is '${status}'; waiting 30s before re-checking..."
