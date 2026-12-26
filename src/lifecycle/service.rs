@@ -3846,6 +3846,10 @@ pub(crate) struct LauncherBinding<'a> {
 /// As `render_launchd_plist`; with a launcher binding the job runs
 /// `x0x-launcher --host-root R --instance I [--plan-anchor A] -- x0xd args...`
 /// and sets `ExitTimeOut` above the launcher's worst-case stop.
+///
+/// launchd never rotates its output files, so stdout goes to `/dev/null`:
+/// that selects the daemon's own size-bounded `<data_dir>/logs/x0xd.log`
+/// (#2895). `log_path` keeps stderr, for panics and startup errors.
 #[cfg(any(test, target_os = "macos"))]
 fn render_launchd_plist_with(
     executable: &str,
@@ -3928,7 +3932,7 @@ fn render_launchd_plist_with(
         String::new()
     };
     Ok(format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n    <key>Label</key>\n    <string>com.saorsalabs.x0xd</string>\n    <key>ProgramArguments</key>\n    <array>\n{prog_args}    </array>\n    <key>EnvironmentVariables</key>\n    <dict>\n{env_entries}    </dict>\n    <key>RunAtLoad</key>\n    <true/>\n    <key>KeepAlive</key>\n    <true/>\n{exit_timeout}    <key>{template_key}</key>\n    <integer>{template_version}</integer>\n    <key>StandardOutPath</key>\n    <string>{log}</string>\n    <key>StandardErrorPath</key>\n    <string>{log}</string>\n</dict>\n</plist>\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n    <key>Label</key>\n    <string>com.saorsalabs.x0xd</string>\n    <key>ProgramArguments</key>\n    <array>\n{prog_args}    </array>\n    <key>EnvironmentVariables</key>\n    <dict>\n{env_entries}    </dict>\n    <key>RunAtLoad</key>\n    <true/>\n    <key>KeepAlive</key>\n    <true/>\n{exit_timeout}    <key>{template_key}</key>\n    <integer>{template_version}</integer>\n    <key>StandardOutPath</key>\n    <string>/dev/null</string>\n    <key>StandardErrorPath</key>\n    <string>{log}</string>\n</dict>\n</plist>\n",
         template_key = crate::upgrade::restart::LAUNCHD_TEMPLATE_VERSION_KEY,
         template_version = AUTOSTART_TEMPLATE_VERSION,
         log = xml_escape(&log_path),
@@ -9183,7 +9187,7 @@ mod tests {
         );
         assert_eq!(parsed["EnvironmentVariables"]["X0X_SUPERVISED"], "1");
         assert_eq!(parsed["X0XTemplateVersion"], AUTOSTART_TEMPLATE_VERSION);
-        assert_eq!(parsed["StandardOutPath"], log.to_string_lossy().as_ref());
+        assert_eq!(parsed["StandardOutPath"], "/dev/null");
         assert_eq!(parsed["StandardErrorPath"], log.to_string_lossy().as_ref());
     }
 

@@ -667,6 +667,9 @@ fn check_previous(root: &Path) -> io::Result<()> {
 /// ruling, 23 Oct 2026).
 pub(crate) fn clear_stale_records(root: &Path) {
     log_failed_release_hold(root);
+    if let Ok(Some(hold)) = failed_release_hold(root) {
+        super::restart::remove_held_release_handoff(root, &hold.held_version);
+    }
     match std::fs::symlink_metadata(root.join(ROLLBACK_RECORD)) {
         Ok(_) => {
             let reason = super::journal::read_auxiliary_record(&root.join(ROLLBACK_RECORD))
