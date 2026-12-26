@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed and CI
+
+- **Owner sync with an enabled connect ACL:** a daemon with an enabled connect ACL refused every owner-sync session that another machine of the same owner started, unless an entry listed that machine. The other machine saw only `stream reset by peer`. The connect ACL no longer decides owner sync. A current, verified owner enrollment and the owner-key proof still do. The ACL applies to every other stream as before.
+
 ## [0.69.0] - 2026-12-26
 
 ### Added

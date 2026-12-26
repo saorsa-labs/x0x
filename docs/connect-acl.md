@@ -119,6 +119,12 @@ Every target is validated at **load time** — a bad target is a hard error that
 4. **IPv4-mapped IPv6** (`[::ffff:127.0.0.1]:22`) is rejected with an actionable message: write it as `127.0.0.1:PORT`.
 5. **Pair and grant targets stay exact host:port.** `principal = "owner"` may use an inclusive loopback port range (`127.0.0.1:8000-8999` or `[::1]:8000-8999`). No CIDR anywhere. Use multiple entries for multiple exact targets.
 
+## Owner sync is not subject to this list
+
+The connect ACL does not decide owner sync between your own enrolled machines (`x0x sync enroll`). A machine with a current, verified owner enrollment can open an owner-sync stream even if no entry lists it. The stream carries owner sync only, and the session still needs proof of the owner key. The ACL still applies to every other stream from that machine, so owner sync does not open a forward.
+
+To stop owner sync with a machine, remove it from the owner device set (`x0x sync revoke <MACHINE_ID>`). An ACL change does not stop it.
+
 ## Load-time warnings
 
 These findings never refuse a policy. `x0xd` logs each one, and lists it in `acl_warnings` in `GET /diagnostics/connect`, at startup, on reload and after an API edit:

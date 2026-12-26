@@ -18,11 +18,12 @@
 //!    non-revoked) have already cleared — enforced by the shared accept loop
 //!    before this protocol's acceptor sees the stream. **#1040 exception:**
 //!    when the transport-authenticated machine has NO known agent (e.g.
-//!    this device restarted with an empty discovery cache), the accept loop
-//!    admits a `SyncV1` stream — and no other protocol — if the machine is
-//!    in the verified owner enrollment set (signature chains to the local
-//!    owner, current, not in the revocation set), re-verified after the
-//!    prefix read. The outbound pass likewise dials such a machine by its
+//!    this device restarted with an empty discovery cache), or its known
+//!    agents lack only trust or a connect ACL entry (#1107, A03), the
+//!    accept loop admits a `SyncV1` stream — and no other protocol — if the
+//!    machine is in the verified owner enrollment set (signature chains to
+//!    the local owner, current, not in the revocation set), re-verified
+//!    after the prefix read. The outbound pass likewise dials such a machine by its
 //!    id using only bootstrap-cache addresses (enrollments carry none);
 //!    see [`crate::Agent`]'s `open_enrolled_owner_sync_stream`;
 //! 2. the remote machine is in the local **owner device set**: an
@@ -6816,7 +6817,7 @@ impl OwnerSyncService {
                 Ok(stream) => stream,
                 // #1107: the agent gate refused for trust, and the known
                 // agents lack only trust. Any explicit deny (Blocked,
-                // revoked, connect ACL, ...) keeps the refusal.
+                // revoked, expired, ...) keeps the refusal.
                 Err(e @ crate::error::NetworkError::PeerTrustRejected { .. }) => {
                     if !self.agent.enrolled_owner_sync_over_untrusted(machine).await {
                         return Err(("open_stream", e.to_string()));
