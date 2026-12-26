@@ -578,20 +578,24 @@ pub(in crate::server) async fn delete_contact(
         }
     };
 
+    let exists = state.contacts.read().await.get(&agent_id).is_some();
+    if !exists {
+        return not_found("contact not found");
+    }
+    if let Err(error) = purge_connect_requests(&state, agent_id).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": format!(
+                    "cannot remove the open contact requests; the contact is still present; retry: {error}"
+                ),
+            })),
+        );
+    }
     let removed = state.contacts.write().await.remove(&agent_id);
     if removed.is_some() {
         sync_contact_relationship(&state, agent_id).await;
-        if let Err(error) = purge_connect_requests(&state, agent_id).await {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({
-                    "ok": false,
-                    "error": format!(
-                        "the contact is removed, but not the open contact requests; retry: {error}"
-                    ),
-                })),
-            );
-        }
         (StatusCode::OK, Json(serde_json::json!({ "ok": true })))
     } else {
         not_found("contact not found")

@@ -1294,9 +1294,18 @@ mod tests {
             .await
             .expect("resync waits without failing");
         assert_eq!(settled, 0);
-        assert!(
-            node.queue(|q| !q.owed_replies(now_secs()).is_empty()).await,
-            "transient revocation resync must defer the reply without purging it"
+        let remaining_attempts: Vec<u32> = node
+            .queue(|q| {
+                q.owed_replies(now_secs())
+                    .into_iter()
+                    .map(|r| r.attempts)
+                    .collect()
+            })
+            .await;
+        assert_eq!(
+            remaining_attempts,
+            vec![0],
+            "transient revocation resync must defer the reply without purging or attempting it"
         );
     }
 }
