@@ -551,10 +551,9 @@ impl CapabilityStore {
     ///   `RecipientCapabilityPending`, and with
     ///   `RecipientCapabilityUnavailable` once
     ///   [`OBLIGATION_CAPABILITY_WAIT_SECS`] have passed since the first
-    ///   hold; an owner-to-rider DM (`OWNER_RIDER_DM_V1`) is held with
-    ///   `RecipientCapabilityPending` (no 600 s cutoff, so queued sends
-    ///   retry until `deliver_until_ms` or an advert arrives). Every other
-    ///   payload, ordinary DMs included, is sent as before.
+    ///   hold. The rule of every other payload is
+    ///   `CapabilityRegistry::without_advert`: a payload that
+    ///   needs bit 30 or higher fails closed, and an ordinary DM is sent.
     ///
     /// A hold starts (or continues) this recipient's wait; a verified
     /// advert ends it and signals [`Self::subscribe_obligation_adverts`].
@@ -592,52 +591,40 @@ impl CapabilityStore {
         payload: &[u8],
         now: Instant,
     ) -> Result<(), crate::dm::DmError> {
+        match crate::dm::CapabilityRegistry::required_for_payload(payload) {
+            Some(required) => self.require_capability_at(recipient, required, now),
+            None => Ok(()),
+        }
+    }
+
+    fn require_capability_at(
+        &self,
+        recipient: &AgentId,
+        required: (u64, &'static str),
+        now: Instant,
+    ) -> Result<(), crate::dm::DmError> {
+        use crate::dm::{DmError, WithoutAdvert};
+        let (bit, capability) = required;
+        let rule = crate::dm::CapabilityRegistry::without_advert(bit);
+        // A poisoned lock cannot track a wait, so it sends an obligation.
+        let untracked = match rule {
+            WithoutAdvert::Send | WithoutAdvert::HeldObligation => Ok(()),
+            WithoutAdvert::Pending => Err(DmError::RecipientCapabilityPending { capability }),
+            WithoutAdvert::Unavailable => {
+                Err(DmError::RecipientCapabilityUnavailable { capability })
+            }
+        };
         let Ok(mut inner) = self.inner.lock() else {
-            return match crate::dm::CapabilityRegistry::required_for_payload(payload) {
-                Some((
-                    crate::dm::CapabilityRegistry::OWNER_RIDER_DM_V1
-                    | crate::dm::CapabilityRegistry::CERT_DISCLOSURE_V1,
-                    capability,
-                )) => Err(crate::dm::DmError::RecipientCapabilityPending { capability }),
-                Some((
-                    crate::dm::CapabilityRegistry::WIRE_V4_ENVELOPE
-                    | crate::dm::CapabilityRegistry::NEGENTROPY_SYNC_V1
-                    | crate::dm::CapabilityRegistry::LEAF_FILTER_LIGHTPUSH_V1,
-                    capability,
-                )) => Err(crate::dm::DmError::RecipientCapabilityUnavailable { capability }),
-                _ => Ok(()),
-            };
+            return untracked;
         };
         if let Some(entry) = inner.adverts.get(recipient.as_bytes()) {
             if entry.verified_advert && entry.machine_id != [0; 32] && now <= entry.expires_at {
-                return entry
-                    .capabilities
-                    .application_registry
-                    .require_payload(payload);
+                return entry.capabilities.application_registry.require(required);
             }
         }
-        match crate::dm::CapabilityRegistry::required_for_payload(payload) {
-            Some((
-                crate::dm::CapabilityRegistry::OWNER_RIDER_DM_V1
-                | crate::dm::CapabilityRegistry::CERT_DISCLOSURE_V1,
-                capability,
-            )) => {
-                return Err(crate::dm::DmError::RecipientCapabilityPending { capability });
-            }
-            Some((
-                crate::dm::CapabilityRegistry::WIRE_V4_ENVELOPE
-                | crate::dm::CapabilityRegistry::NEGENTROPY_SYNC_V1
-                | crate::dm::CapabilityRegistry::LEAF_FILTER_LIGHTPUSH_V1,
-                capability,
-            )) => {
-                return Err(crate::dm::DmError::RecipientCapabilityUnavailable { capability });
-            }
-            _ => {}
+        if rule != WithoutAdvert::HeldObligation {
+            return untracked;
         }
-        let Some((_, capability)) = crate::dm::CapabilityRegistry::obligation_for_payload(payload)
-        else {
-            return Ok(());
-        };
         let window = Duration::from_secs(OBLIGATION_CAPABILITY_WAIT_SECS);
         let key = *recipient.as_bytes();
         let waits = &mut inner.obligation_waits;
@@ -662,9 +649,9 @@ impl CapabilityStore {
         }
         wait.last_checked = now;
         if now.saturating_duration_since(wait.since) >= window {
-            Err(crate::dm::DmError::RecipientCapabilityUnavailable { capability })
+            Err(DmError::RecipientCapabilityUnavailable { capability })
         } else {
-            Err(crate::dm::DmError::RecipientCapabilityPending { capability })
+            Err(DmError::RecipientCapabilityPending { capability })
         }
     }
 
@@ -2400,6 +2387,118 @@ mod s5_bit2_tests {
         // join_pending_notice_v1 (bit 11, main): bit 12.
         assert_eq!(registry_bit(&rows, "key_republish_v1"), 12);
         assert_eq!(CapabilityRegistry::KEY_REPUBLISH_V1, 1_u64 << 12);
+    }
+
+    /// `CapabilityRegistry`'s bit constants, read from the source so that a
+    /// new constant is covered with no edit here.
+    fn declared_registry_bits() -> Vec<(u32, String)> {
+        let source = include_str!("dm.rs");
+        let start = source
+            .find("\nimpl CapabilityRegistry {")
+            .expect("registry impl");
+        let body = &source[start..];
+        let body = &body[..body.find("\n}\n").expect("registry impl end")];
+        body.split("pub const ")
+            .skip(1)
+            .filter(|item| !item.starts_with("fn "))
+            .map(|item| {
+                let (name, rest) = item.split_once(':').expect("constant type");
+                let (_, rest) = rest.split_once('=').expect("constant value");
+                let (value, _) = rest.split_once(';').expect("constant end");
+                let bit = match value.trim() {
+                    "1" => 0,
+                    shifted => shifted
+                        .strip_prefix("1 << ")
+                        .and_then(|bit| bit.parse().ok())
+                        .unwrap_or_else(|| panic!("{name}: unreadable value {value}")),
+                };
+                (bit, name.to_ascii_lowercase())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn readme_registry_table_matches_the_code_constants() {
+        let mut declared = declared_registry_bits();
+        declared.sort();
+        let code_mask = declared
+            .iter()
+            .fold(0_u64, |mask, (bit, _)| mask | 1 << bit);
+        assert_eq!(
+            CapabilityRegistry::current().bits & !code_mask,
+            0,
+            "the source scan missed an advertised constant"
+        );
+        let (reserved, mut documented): (Vec<_>, Vec<_>) = canonical_registry_rows()
+            .into_iter()
+            .map(|(bit, name)| (bit, name.to_string()))
+            .partition(|(_, name)| name == "reserved");
+        documented.sort();
+        assert_eq!(documented, declared, "docs/adr/README.md against src/dm.rs");
+        assert_eq!(reserved, [(30, "reserved".to_string())]);
+    }
+
+    /// The v0.68.0 rule of each allocated bit, and fail closed above them.
+    #[test]
+    fn bits_above_29_fail_closed_and_shipped_bits_keep_their_rule() {
+        use crate::dm::WithoutAdvert;
+        for index in 0..64 {
+            let expected = match index {
+                0 | 1 | 14 => WithoutAdvert::HeldObligation,
+                28 | 29 => WithoutAdvert::Pending,
+                25..=27 | 30.. => WithoutAdvert::Unavailable,
+                _ => WithoutAdvert::Send,
+            };
+            assert_eq!(
+                CapabilityRegistry::without_advert(1 << index),
+                expected,
+                "bit {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_future_bit_is_refused_without_an_advert_and_under_a_poisoned_lock() {
+        use crate::dm::DmError;
+        let recipient = AgentId([9; 32]);
+        let machine = MachineId([7; 32]);
+        let now = Instant::now();
+        let after_ttl = now + Duration::from_secs(ADVERT_CACHE_TTL_SECS + 1);
+        let poisoned = CapabilityStore::new();
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = poisoned.inner.lock().expect("lock for deliberate poison");
+            panic!("deliberate poison");
+        });
+        for index in [31, 32, 63] {
+            let required = (1_u64 << index, "future_v1");
+            let store = CapabilityStore::new();
+            let unavailable = |store: &CapabilityStore, at| {
+                matches!(
+                    store.require_capability_at(&recipient, required, at),
+                    Err(DmError::RecipientCapabilityUnavailable {
+                        capability: "future_v1"
+                    })
+                )
+            };
+            assert!(unavailable(&store, now), "bit {index}: no advert");
+            assert!(unavailable(&poisoned, now), "bit {index}: poisoned lock");
+
+            let sent_at = now_unix_ms();
+            assert!(store.insert(recipient, machine, caps_with(required.0), sent_at));
+            store
+                .require_capability_at(&recipient, required, now)
+                .expect("a current advert with the bit passes");
+            assert!(unavailable(&store, after_ttl), "bit {index}: expired");
+
+            let v068 = caps_with((1 << 30) - 1);
+            assert!(store.insert(recipient, machine, v068, sent_at + 1));
+            assert!(matches!(
+                store.require_capability_at(&recipient, required, now),
+                Err(DmError::RecipientUpgradeRequired {
+                    capability: "future_v1"
+                })
+            ));
+        }
     }
 
     fn registry_bit(rows: &[(u32, &str)], name: &str) -> u32 {

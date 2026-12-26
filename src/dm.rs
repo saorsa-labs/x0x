@@ -86,6 +86,22 @@ const DM_INBOX_TOPIC_PREFIX: &[u8] = b"x0x/dm/v1/inbox/";
 
 // ─── Wire format types ─────────────────────────────────────────────────────
 
+/// The rule for a typed send whose recipient has no current verified advert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WithoutAdvert {
+    /// Send it, as an ordinary DM is sent (ADR 0093).
+    Send,
+    /// #1158: hold it with `RecipientCapabilityPending`, then
+    /// `RecipientCapabilityUnavailable` after one advert period. An older
+    /// peer can record the bytes as an ordinary DM and release an ACK, and
+    /// the sender would then drop an obligation that was never met.
+    HeldObligation,
+    /// Refuse with the retryable `RecipientCapabilityPending`.
+    Pending,
+    /// Refuse with the terminal `RecipientCapabilityUnavailable`.
+    Unavailable,
+}
+
 /// Versioned application compatibility registry (ADR 0093). Bits grant no authority.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilityRegistry {
@@ -376,12 +392,21 @@ impl CapabilityRegistry {
 
     /// Require the bit for a typed product payload. Ordinary DMs are unchanged.
     pub fn require_payload(self, payload: &[u8]) -> std::result::Result<(), DmError> {
-        if let Some((bit, capability)) = Self::required_for_payload(payload) {
-            if !self.supports(bit) {
-                return Err(DmError::RecipientUpgradeRequired { capability });
-            }
+        match Self::required_for_payload(payload) {
+            Some(required) => self.require(required),
+            None => Ok(()),
         }
-        Ok(())
+    }
+
+    pub(crate) fn require(
+        self,
+        (bit, capability): (u64, &'static str),
+    ) -> std::result::Result<(), DmError> {
+        if self.supports(bit) {
+            Ok(())
+        } else {
+            Err(DmError::RecipientUpgradeRequired { capability })
+        }
     }
 
     pub(crate) fn required_for_payload(payload: &[u8]) -> Option<(u64, &'static str)> {
@@ -441,21 +466,25 @@ impl CapabilityRegistry {
         }
     }
 
-    /// The bit for a typed payload that carries a durable obligation: a
-    /// share grant (v1 or the names envelope) or a predecessor relay or
-    /// requester offer (#1158). `None` for every other payload.
+    /// What a send that needs `bit` does while the recipient has no current
+    /// verified advert.
     ///
-    /// These are held while the recipient has no current verified advert
-    /// (see [`crate::dm_capability::CapabilityStore::require_payload_capability`]).
-    /// An older peer does not route these prefixes: it can record the
-    /// bytes as an ordinary DM and release an ACK, and the sender would
-    /// then drop an obligation that was never met.
-    pub(crate) fn obligation_for_payload(payload: &[u8]) -> Option<(u64, &'static str)> {
-        Self::required_for_payload(payload).filter(|(bit, _)| {
-            *bit == Self::SHARE_GRANT_V1
-                || *bit == Self::SHARE_GRANT_NAMES_V1
-                || *bit == Self::PREDECESSOR_OFFER_V1
-        })
+    /// Bits 0-29 keep the rules they shipped with. Every higher bit fails
+    /// closed unless it is listed here: a peer that predates the bit would
+    /// take the typed payload as an ordinary DM.
+    pub(crate) const fn without_advert(bit: u64) -> WithoutAdvert {
+        const FIRST_FAIL_CLOSED_BIT: u64 = 1 << 30;
+        match bit {
+            Self::OWNER_RIDER_DM_V1 | Self::CERT_DISCLOSURE_V1 => WithoutAdvert::Pending,
+            Self::WIRE_V4_ENVELOPE | Self::NEGENTROPY_SYNC_V1 | Self::LEAF_FILTER_LIGHTPUSH_V1 => {
+                WithoutAdvert::Unavailable
+            }
+            Self::SHARE_GRANT_V1 | Self::SHARE_GRANT_NAMES_V1 | Self::PREDECESSOR_OFFER_V1 => {
+                WithoutAdvert::HeldObligation
+            }
+            _ if bit < FIRST_FAIL_CLOSED_BIT => WithoutAdvert::Send,
+            _ => WithoutAdvert::Unavailable,
+        }
     }
 
     /// Unknown registry versions never imply support.

@@ -1402,8 +1402,16 @@ jobs:
     # (STATUS_STACK_OVERFLOW, job 134966531122). #2083 shrank the serve
     # frames, and that test now runs on an explicit 2 MiB thread in every
     # lane; the 16 MiB default stays for the rest of this job.
+    #
+    # The x0x lib test crate no longer fits this runner's memory with full
+    # debuginfo ("rustc-LLVM ERROR: out of memory", job 160408382186). These
+    # are the `ci-hosted` profile's memory limits, set on `dev` (which `test`
+    # inherits) so every debug step still shares one `target/debug`.
     env:
       RUST_MIN_STACK: "16777216"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_DEV_LTO: "off"
+      CARGO_PROFILE_DEV_CODEGEN_UNITS: "256"
     steps:
       - uses: actions/checkout@v5
 
@@ -1454,9 +1462,9 @@ jobs:
         uses: actions/cache@v5
         with:
           path: target
-          key: ${{ runner.os }}-target-test-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-target-test-nodebug-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-target-test-
+            ${{ runner.os }}-target-test-nodebug-
 
       # #661 / #645 bullet 4: the Windows contention path used to be
       # compile-only in CI (the Build matrix links it; nothing ran it).

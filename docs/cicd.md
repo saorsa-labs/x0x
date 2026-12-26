@@ -82,6 +82,9 @@ compiler or test error.
 - `ci-full.yml` runs the heavy jobs nightly on `main` and on `workflow_dispatch` for any branch. They gate
   neither merges nor releases. That includes `Test Suite (Windows)`, which no
   longer runs on PRs.
+- `Test Suite (Windows)` builds its debug steps with the memory limits of the `ci-hosted` profile (no
+  debuginfo, no local LTO, 256 codegen units), set as `CARGO_PROFILE_DEV_*` in the job. With full debuginfo,
+  rustc ran out of memory on the x0x lib test crate.
 - `Test Suite (Windows)` ends with the Windows flush-owner acceptance (#1764),
   `scripts/ci/windows-flush-acceptance.ps1`. Before it, `scripts/ci/windows-cli-stack-check.ps1` runs
   `x0x --version`, `x0x --help` and `x0x autostart --help` on the debug and the release `x0x.exe` and

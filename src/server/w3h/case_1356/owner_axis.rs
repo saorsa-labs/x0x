@@ -336,6 +336,45 @@ fn pubsub_delivered(sim: &Sim, src: &str, dst: &str, cut: usize, needle: &[u8]) 
         .count())
 }
 
+/// `label`'s metadata topic for `group` and the bytes of its own signed
+/// rename that sealed `state_hash`, from its TreeKEM catch-up log.
+async fn logged_rename(
+    sim: &Sim,
+    label: &str,
+    group: &str,
+    state_hash: &str,
+) -> Result<(String, Vec<u8>)> {
+    use crate::server::routes::named_groups::NamedGroupMetadataEvent;
+    let state = sim.state(label)?;
+    let actor_hex = sim.agent_hex(label)?;
+    let (topic, stable_id) = {
+        let groups = state.named_groups.read().await;
+        let (_, info) = crate::server::resolve_group_entry_locked(&groups, group)
+            .with_context(|| format!("{label} has no record of {group}"))?;
+        (
+            info.metadata_topic.clone(),
+            info.stable_group_id().to_string(),
+        )
+    };
+    let logs = state.treekem_event_log.read().await;
+    let event = logs
+        .get(&stable_id)
+        .into_iter()
+        .flatten()
+        .find(|event| {
+            matches!(
+                event,
+                NamedGroupMetadataEvent::GroupMetadataUpdated {
+                    actor,
+                    commit: Some(commit),
+                    ..
+                } if *actor == actor_hex && commit.state_hash == state_hash
+            )
+        })
+        .with_context(|| format!("{label}'s rename is not in its catch-up log"))?;
+    Ok((topic, serde_json::to_vec(event)?))
+}
+
 /// What identifies O's r+1 in a frame (#2149). The event bytes are the
 /// commit itself; every later commit names r+1's state hash as its
 /// `prev_state_hash`, so a hash match alone does not mean r+1 was carried.
@@ -775,39 +814,23 @@ async fn fork_prefix_with(
         tokio::time::sleep(secs(2)).await;
     })
     .await?;
-    let x_recorded_from = sim
-        .state("X")?
-        .named_group_test_recorders
-        .publish_bytes
-        .lock()
-        .map_or(0, |p| p.len());
     let forked_at = sim.fabric().mark_indexed("case: X publishes r+1′");
     rename(sim, "X", &group, "w3h c X fork").await?;
     let fork = view(sim, "X", &group).await?;
-    // X's r+1′ event bytes, as published. A publish can have no eager
-    // peer for the topic yet ("zero successful ordinary EAGER fan-out"),
-    // and J drops its stub when its join poll ends, so X publishes the
-    // same bytes again (a new message ID) until a frame reaches J.
-    let fork_event = {
-        let state = sim.state("X")?;
-        let published = state
-            .named_group_test_recorders
-            .publish_bytes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        published
-            .iter()
-            .skip(x_recorded_from)
-            .find(|(_, b)| b.windows(12).any(|w| w == b"w3h c X fork"))
-            .cloned()
-    };
-    let (fork_topic, fork_bytes) = fork_event.context("X's r+1′ rename event was not recorded")?;
-    let mut fork_publishes = 1;
-    let mut last_publish = sim.fabric().now();
+    // Since #2499 a rename of a Hidden or MlsEncrypted group is not
+    // gossiped, but a released X (v0.67 and older) still gossips it, and J
+    // still applies it. X publishes its own signed event as such a node
+    // does. A publish can have no eager peer for the topic yet ("zero
+    // successful ordinary EAGER fan-out"), and J drops its stub when its
+    // join poll ends, so X publishes the same bytes again (a new message
+    // ID) until a frame reaches J.
+    let (fork_topic, fork_bytes) = logged_rename(sim, "X", &group, &fork.state_hash).await?;
+    let mut fork_publishes = 0;
+    let mut next_publish = sim.fabric().now();
     let on_fork = sim
         .until("J applies X's r+1′", SETUP, async |s: &Sim| {
             let delivered = pubsub_delivered(s, "X", "J", forked_at, b"w3h c X fork").unwrap_or(0);
-            if delivered == 0 && s.fabric().now() >= last_publish + FORK_REPUBLISH {
+            if delivered == 0 && s.fabric().now() >= next_publish {
                 if let Ok(state) = s.state("X") {
                     if state
                         .agent
@@ -818,7 +841,7 @@ async fn fork_prefix_with(
                         fork_publishes += 1;
                     }
                 }
-                last_publish = s.fabric().now();
+                next_publish = s.fabric().now() + FORK_REPUBLISH;
             }
             view_now(s, "J", &group)
                 .await
