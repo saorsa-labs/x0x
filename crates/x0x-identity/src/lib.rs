@@ -12,6 +12,7 @@ pub mod recovery;
 pub mod rider;
 pub mod secret_file;
 pub mod storage;
+pub mod user_key_link;
 
 pub use error::{KeyError, Result};
 pub use identity::{
