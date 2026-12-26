@@ -2822,7 +2822,7 @@ pub(super) async fn release_queued_dms_for_trusted_sender(
 
 /// Accept the queued DM requests that `sender_agent_id`'s new DM-allow record
 /// admits. A request held under another owner than the record's stays queued.
-pub(super) async fn release_queued_dms_for_dm_allow(
+pub(in crate::server) async fn release_queued_dms_for_dm_allow(
     state: &Arc<AppState>,
     sender_agent_id: x0x::identity::AgentId,
 ) -> usize {

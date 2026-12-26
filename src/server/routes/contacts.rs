@@ -54,6 +54,10 @@ pub(in crate::server) async fn drop_queued_sends_if_blocked(
     };
     if blocked {
         state.file_requests.remove_for_sender(&agent_id);
+        // The periodic sweep retries this for a blocked or revoked agent.
+        if let Err(error) = purge_connect_requests(state, agent_id).await {
+            tracing::warn!(%error, "cannot purge the contact requests of a blocked contact");
+        }
         let dropped = state
             .direct_send_outbox
             .drop_recipient(&agent_id, super::direct_outbox::RECIPIENT_BLOCKED)
@@ -64,6 +68,19 @@ pub(in crate::server) async fn drop_queued_sends_if_blocked(
                 "#1109: dropped queued direct sends to a blocked contact"
             );
         }
+    }
+}
+
+/// Forget the contact requests exchanged with an agent that lost its access, so
+/// that a late accept cannot give the access back.
+async fn purge_connect_requests(
+    state: &AppState,
+    agent_id: x0x::identity::AgentId,
+) -> Result<(), x0x::connect_requests::ConnectError> {
+    use x0x::connect_requests::ConnectError;
+    match state.agent.purge_connect_requests(agent_id).await {
+        Err(ConnectError::NotInstalled) => Ok(()),
+        purged => purged,
     }
 }
 
@@ -928,6 +945,13 @@ pub(in crate::server) async fn revoke_contact_dm(
             .into_response();
         }
     };
+    if let Err(error) = purge_connect_requests(&state, agent_id).await {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("the record is removed, but not the open contact requests; retry: {error}"),
+        )
+        .into_response();
+    }
     let standing = dm_standing(&state, &agent_id).await;
     (
         StatusCode::OK,

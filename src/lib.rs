@@ -942,6 +942,8 @@ pub struct Agent {
     /// Local SQLite requests queue for verified non-trusted DMs.
     dm_requests:
         std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<dm_requests::DmRequestsStore>>>>,
+    /// Contact requests and the accepts they lead to, if installed.
+    connect_requests: std::sync::RwLock<Option<std::sync::Arc<connect_requests::ConnectRequests>>>,
     /// Pre-decrypt / pre-dispatch stranger DM rate limiter shared across
     /// gossip DM inbox and raw-QUIC direct listener.
     stranger_rate_limiter: std::sync::Arc<dm_requests::DualTokenBucketLimiter>,
@@ -10496,6 +10498,19 @@ async fn dispatch_raw_direct_after_gates_with_policy(
     } else {
         trust_decision
     };
+
+    // A contact request travels by gossip only. The raw transport acknowledges
+    // what it receives, and that would answer a knock.
+    if connect_requests::is_connect_dm_payload(&data) {
+        tracing::debug!(
+            target: "x0x::direct",
+            stage = "recv_connect_dropped",
+            sender = %network::hex_prefix(&sender.0, 4),
+            payload_bytes = data.len(),
+            "raw contact-request frame dropped"
+        );
+        return dm_inbox::TypedRouteOutcome::RejectedPrefix;
+    }
 
     // The raw transport has verified the AgentId→MachineId binding by this
     // point. A recognized typed payload follows the same prefix order as the
@@ -29210,7 +29225,9 @@ impl Agent {
     /// ADR 0115: the LOCAL-USER PIN authority source.
     ///
     /// `POST /agent/card/import` (local, token-authenticated) calls this for
-    /// a card the local user chose to import. It writes the routing entry
+    /// a card the local user chose to import, and
+    /// [`Self::accept_connect_request`] for the card of a contact request the
+    /// local user approved. It writes the routing entry
     /// (discovery and machine caches), the DM registry and, for a non-zero
     /// machine, the authenticated binding (agent, machine), so the strict
     /// §2 readers accept the pinned pair. The binding is newest-wins: a
@@ -29218,7 +29235,7 @@ impl Agent {
     ///
     /// Besides class A announcements and ADR 0021 origin attestations, this
     /// is the only writer of the authenticated-binding store. No network
-    /// input reaches it; only the local user's card import calls it.
+    /// input reaches it without a decision of the local user.
     pub(crate) async fn pin_card_binding(&self, agent: DiscoveredAgent) {
         let (agent_id, machine_id, pinned_at) =
             (agent.agent_id, agent.machine_id, agent.announced_at);
@@ -33392,6 +33409,7 @@ impl AgentBuilder {
             direct_messaging,
             a2a_stream_owners: a2a::binding::StreamOwners::default(),
             dm_requests: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            connect_requests: std::sync::RwLock::new(None),
             stranger_rate_limiter: std::sync::Arc::new(
                 dm_requests::DualTokenBucketLimiter::stranger_dm_default(),
             ),
@@ -39061,6 +39079,47 @@ mod tests {
                 .payload,
             ordinary
         );
+    }
+
+    /// The raw transport acknowledges what it receives, so a contact-request
+    /// frame that arrives there reaches no route, even a registered one.
+    #[tokio::test]
+    async fn raw_path_drops_connect_frames() {
+        let dm = direct::DirectMessaging::new();
+        let mut generic = dm.subscribe();
+        for prefix in [
+            connect_requests::CONNECT_REQUEST_DM_PREFIX,
+            connect_requests::CONNECT_ACCEPT_DM_PREFIX,
+        ] {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            let routes = [dm_inbox::DmTypedPayloadRoute {
+                prefix: prefix.to_vec(),
+                sender: tx,
+                durable_completion: false,
+                validator: None,
+            }];
+            for verified in [true, false] {
+                let payload = [prefix, b"{}"].concat();
+                let outcome = dispatch_raw_direct_after_gates(
+                    &dm,
+                    None,
+                    &routes,
+                    RawDirectDelivery {
+                        sender: identity::AgentId([0x9d; 32]),
+                        machine_id: identity::MachineId([0x9e; 32]),
+                        data: payload.clone(),
+                        verified,
+                        trust_decision: Some(trust::TrustDecision::Accept),
+                        observed_origin: None,
+                        digest: direct::dm_payload_digest_hex(&payload),
+                    },
+                )
+                .await;
+                assert_eq!(outcome, dm_inbox::TypedRouteOutcome::RejectedPrefix);
+                assert!(generic.try_recv().is_none(), "verified={verified}");
+                assert!(rx.try_recv().is_err(), "verified={verified}");
+            }
+        }
     }
 
     /// N12 (typed-frame leak, second half): an UNVERIFIED frame whose bytes

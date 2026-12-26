@@ -67,6 +67,17 @@ pub(crate) enum NonblockingEval<T> {
     Busy,
 }
 
+/// What an agent's `AgentCertificate` says about its owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwnerCertificate {
+    /// The certificate binds the agent to this owner now.
+    Valid(UserId),
+    /// No certificate is known for the agent.
+    Missing,
+    /// There is a certificate, and it does not hold.
+    Invalid,
+}
+
 /// Which trust rule the shared inbound machine gate applies per agent
 /// (`Agent::gate_peer_machine_inbound_for_evidence`). Every rule keeps the
 /// gate's other checks: revocation, a pending revocation resync hold (except
@@ -1176,8 +1187,31 @@ impl OwnerTrust {
         agent_id: &AgentId,
         machine_id: &MachineId,
     ) -> NonblockingEval<Option<UserId>> {
+        match self
+            .try_owner_certificate(discovery_cache, revocation_set, agent_id, machine_id)
+            .await
+        {
+            NonblockingEval::Done(OwnerCertificate::Valid(owner)) => {
+                NonblockingEval::Done(Some(owner))
+            }
+            NonblockingEval::Done(OwnerCertificate::Missing | OwnerCertificate::Invalid) => {
+                NonblockingEval::Done(None)
+            }
+            NonblockingEval::Busy => NonblockingEval::Busy,
+        }
+    }
+
+    /// As [`Self::try_verified_sender_owner`], but keeps a missing certificate
+    /// apart from one that does not hold. Unknown revocations count as invalid.
+    pub(crate) async fn try_owner_certificate(
+        &self,
+        discovery_cache: &RwLock<HashMap<AgentId, DiscoveredAgent>>,
+        revocation_set: &RwLock<RevocationSet>,
+        agent_id: &AgentId,
+        machine_id: &MachineId,
+    ) -> NonblockingEval<OwnerCertificate> {
         if revocation_set.read().await.revocation_resync_required() {
-            return NonblockingEval::Done(None);
+            return NonblockingEval::Done(OwnerCertificate::Invalid);
         }
         let now_secs = self.now_unix_secs();
         let now_ms = now_secs.saturating_mul(1000);
@@ -1200,10 +1234,10 @@ impl OwnerTrust {
             },
         };
         let Some(cert) = cert else {
-            return NonblockingEval::Done(None);
+            return NonblockingEval::Done(OwnerCertificate::Missing);
         };
         let Ok(cert_user) = cert.user_id() else {
-            return NonblockingEval::Done(None);
+            return NonblockingEval::Done(OwnerCertificate::Invalid);
         };
         let revoked = {
             let revoked = revocation_set.read().await;
@@ -1213,9 +1247,9 @@ impl OwnerTrust {
                 || revoked.is_binding_revoked(agent_id, machine_id)
         };
         if certificate_chains_to_owner(&cert_user, agent_id, &cert, revoked, now_secs) {
-            NonblockingEval::Done(Some(cert_user))
+            NonblockingEval::Done(OwnerCertificate::Valid(cert_user))
         } else {
-            NonblockingEval::Done(None)
+            NonblockingEval::Done(OwnerCertificate::Invalid)
         }
     }
 

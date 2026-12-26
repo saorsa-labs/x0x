@@ -1200,6 +1200,7 @@ pub(in crate::server) async fn import_agent_card(
             dm_capabilities: card.dm_capabilities.clone(),
         };
 
+        store.set_card_time(&agent_id, card.created_at);
         if label_is_local {
             store.add_with_local_label(contact);
         } else {

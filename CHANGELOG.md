@@ -21,7 +21,7 @@ All notable changes to this project will be documented in this file.
   - A predecessor relay accepts a signed envelope of up to 512 KiB (was 64 KiB).
   - The DM requests queue holds gossip payloads of up to 48 KiB, as before.
   - Downgrade: v0.68.0 skips a queued send over 48 KiB when it loads the outbox. Let such sends finish or cancel them before a downgrade.
-- **Persistent `ConnectRequest` queue (storage layer only):** `ConnectRequestQueue::open` keeps pending knocks, seen ids, 30-day suppressions, per-sender quotas, outbound knocks and owed replies in `connect_requests.db` (`0600`). The daemon does not open it yet; routes and network wiring follow. No wire or HTTP API change.
+- **Persistent `ConnectRequest` queue (storage layer only):** `ConnectRequestQueue::open` keeps pending knocks, seen ids, 30-day suppressions, per-sender quotas, outbound knocks and owed replies in `connect_requests.db` (`0600`). The daemon opens it at startup; see the next entry.
   - `accept` needs the `request_id` and fails with `AcceptError::RequestIdMismatch` if the sender's pending knock is a different one.
   - Owner-verified and unverified knocks have separate queues (80 and 20). Neither can evict from the other.
   - Rejecting a knock also suppresses the sender's verified owner.
@@ -32,6 +32,12 @@ All notable changes to this project will be documented in this file.
 
 ### Breaking and behaviour changes
 
+- **Contact requests on the wire (v0.69.0):** daemons now exchange `ConnectRequest` knocks and signed `ConnectAccept` replies. There are no HTTP routes or CLI commands yet, so nothing sends or approves a knock.
+  - Capability bit 31 (`connect_request_v1`) covers both frames. A peer without a current verified advert that has the bit, v0.68 included, is never sent one.
+  - The recipient never acknowledges a knock, so its sender cannot tell a queued knock from a blocked, rejected or dropped one.
+  - An accepted knock makes each side at most a `Known` contact whose direct messages are allowed, never `Trusted`. Blocking or revoking an agent, or removing its DM-allow record, deletes the open knocks with it.
+  - New root config key `accept_unverified_connect_requests` (default `false`): queue knocks from agents without a verified owner certificate.
+  - `contacts.json` gains an optional `card_times` list, so that an older card cannot replace data from a newer one.
 - **Typed `x0x-client` 0.65 public SDK surface and `EndpointDef.retry_safe` (#2509, #2524) — BREAKING (crate default features & `EndpointDef`):**
   - Adds non-wire `retry_safe: bool` to `x0x_api::api::EndpointDef` (and `find_endpoint`) across all registry endpoints (`GET`, `DELETE`, `PUT`, idempotent `PATCH`, and read-only/idempotent `POST` routes).
   - Gates `DaemonClient` (plus `NewerOperation`, `OutputFormat`, `print_value`, `direct_send_timeout_for`, `DIRECT_SEND_ACK_TIMEOUT_CLI_TIMEOUT`) behind feature `cli`, `RiderClient` behind feature `rider`, and `build_http_client` / `EventStream` behind `cli` or `rider`, with `default = []` (removing `anyhow` from the default `x0x-client` dependency graph; external callers of `DaemonClient`/`RiderClient` must enable `features = ["cli"]` and/or `["rider"]`, while `x0x` enables both).

@@ -11,6 +11,7 @@ mod auth;
 pub(crate) use auth::SESSION_TOKEN_TTL;
 pub use auth::{gui_idle_timeout, DEFAULT_GUI_IDLE_TIMEOUT_MINUTES, MAX_GUI_IDLE_TIMEOUT_MINUTES};
 pub mod config;
+mod connect_requests;
 mod crdt_subscriptions;
 mod daemon_runtime;
 pub use daemon_runtime::{
@@ -1421,6 +1422,11 @@ async fn serve_with_options_inner(
     let (wire_v4_dm_tx, mut wire_v4_dm_rx) = mpsc::channel::<x0x::dm_inbox::DmTypedPayload>(256);
     let (leaf_protocol_dm_tx, mut leaf_protocol_dm_rx) =
         mpsc::channel::<x0x::dm_inbox::DmTypedPayload>(256);
+    let (connect_request_dm_tx, connect_request_dm_rx) =
+        mpsc::channel::<x0x::dm_inbox::DmTypedPayload>(64);
+    let (connect_accept_dm_tx, connect_accept_dm_rx) =
+        mpsc::channel::<x0x::dm_inbox::DmTypedPayload>(64);
+    connect_requests::install(&agent, &config)?;
     let exec_service = x0x::exec::ExecService::spawn(Arc::clone(&agent), exec_policy, exec_dm_rx);
     let mut startup_tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)> = Vec::new();
 
@@ -2740,6 +2746,8 @@ async fn serve_with_options_inner(
             dm_inbox_wire_v4_route_tx,
             dm_inbox_leaf_protocol_route_tx,
             dm_inbox_leaf_protocol_handle,
+            connect_request_dm_tx,
+            connect_accept_dm_tx,
             state.shutdown_started.clone(),
         )),
     ));
@@ -4121,6 +4129,12 @@ async fn serve_with_options_inner(
             }),
         ));
     }
+
+    bg_tasks.extend(connect_requests::spawn(
+        &state,
+        connect_request_dm_rx,
+        connect_accept_dm_rx,
+    ));
 
     bg_tasks.push((
         "data_read_consumer",
@@ -6301,6 +6315,8 @@ async fn start_dm_inbox_when_gossip_ready(
     wire_v4_route_tx: mpsc::Sender<x0x::dm_inbox::DmTypedPayload>,
     leaf_protocol_route_tx: mpsc::Sender<x0x::dm_inbox::DmTypedPayload>,
     leaf_protocol_handle: Arc<x0x::leaf_protocol::LeafProtocolHandle>,
+    connect_request_route_tx: mpsc::Sender<x0x::dm_inbox::DmTypedPayload>,
+    connect_accept_route_tx: mpsc::Sender<x0x::dm_inbox::DmTypedPayload>,
     shutdown: tokio_util::sync::CancellationToken,
 ) {
     for attempt in 1..=DM_INBOX_START_MAX_ATTEMPTS {
@@ -6418,6 +6434,16 @@ async fn start_dm_inbox_when_gossip_ready(
             .with_typed_payload_route(
                 x0x::leaf_protocol::LEAF_LIGHTPUSH_PREFIX,
                 leaf_protocol_route_tx.clone(),
+            )
+            // Not durable: a knock is never acknowledged. Its own channel, so a
+            // flood of knocks cannot hold up an accept.
+            .with_typed_payload_route(
+                x0x::connect_requests::CONNECT_REQUEST_DM_PREFIX,
+                connect_request_route_tx.clone(),
+            )
+            .with_durable_typed_payload_route(
+                x0x::connect_requests::CONNECT_ACCEPT_DM_PREFIX,
+                connect_accept_route_tx.clone(),
             );
         match agent
             .start_dm_inbox(Arc::clone(&kem_keypair), dm_inbox_config)

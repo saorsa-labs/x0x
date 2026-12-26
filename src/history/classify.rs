@@ -344,6 +344,14 @@ fn classify_dm_detailed(payload: &[u8]) -> (DmContentClassification, DmPayloadCl
             DmPayloadClass::Ephemeral,
         );
     }
+    // Matched on the bare prefix: a malformed knock comes from a stranger, so
+    // it must not reach the chat history as text either.
+    if crate::connect_requests::is_connect_dm_payload(payload) {
+        return (
+            DmContentClassification::protocol("protocol/connect_request"),
+            DmPayloadClass::Ephemeral,
+        );
+    }
 
     if crate::dm::decode_owner_rider_dm_envelope(payload).is_ok() {
         return (
@@ -1554,6 +1562,18 @@ mod tests {
                 cert_disclosure,
                 "protocol/cert_disclosure",
                 true,
+            ),
+            (
+                crate::connect_requests::CONNECT_REQUEST_DM_PREFIX,
+                crate::connect_requests::CONNECT_REQUEST_DM_PREFIX.to_vec(),
+                "protocol/connect_request",
+                false,
+            ),
+            (
+                crate::connect_requests::CONNECT_ACCEPT_DM_PREFIX,
+                crate::connect_requests::CONNECT_ACCEPT_DM_PREFIX.to_vec(),
+                "protocol/connect_request",
+                false,
             ),
         ];
 
