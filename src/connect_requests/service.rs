@@ -360,13 +360,25 @@ impl Agent {
     ///
     /// # Errors
     ///
-    /// Returns [`ConnectError::Store`] if the rejection could not be stored.
+    /// Returns [`ConnectError::Accept`] with [`AcceptError::NotPending`] if nothing
+    /// is pending from `sender`, and [`ConnectError::Store`] if the rejection could
+    /// not be stored.
     pub async fn reject_connect_request(&self, sender: AgentId) -> Result<(), ConnectError> {
         let service = self.connect_requests()?;
         let _decision = service.decisions.lock().await;
-        Ok(service
-            .with_queue(move |queue| queue.reject(&sender, now_secs()))
-            .await??)
+        service
+            .with_queue(move |queue| -> Result<(), ConnectError> {
+                let now = now_secs();
+                if !queue
+                    .list(now)
+                    .iter()
+                    .any(|p| p.request.from_agent_id == sender.0)
+                {
+                    return Err(AcceptError::NotPending.into());
+                }
+                Ok(queue.reject(&sender, now)?)
+            })
+            .await?
     }
 
     /// Takes an accept from the DM inbox. Only one that answers a live knock of

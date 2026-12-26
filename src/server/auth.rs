@@ -725,6 +725,8 @@ pub(super) fn requires_durable_owner(method: &Method, path: &str) -> bool {
             ) || is_two_segment_action(path, "delegate")
                 || is_group_quarantine_clear(path)
                 || is_direct_request_accept_path(path)
+                || path == "/contact-requests"
+                || is_contact_request_accept_path(path)
                 || is_contact_dm_allow_path(path)
         }
         // DELETE /forwards/:local_addr removes the owner's persisted
@@ -734,6 +736,7 @@ pub(super) fn requires_durable_owner(method: &Method, path: &str) -> bool {
             is_sync_device_path(path)
                 || is_forward_addr_path(path)
                 || is_direct_request_path(path)
+                || is_contact_request_path(path)
                 || is_contact_dm_allow_path(path)
                 || (path.starts_with("/owner/riders/") && path.ends_with("/vetoes"))
         }
@@ -760,6 +763,17 @@ fn is_direct_request_path(path: &str) -> bool {
 
 fn is_direct_request_accept_path(path: &str) -> bool {
     path.strip_prefix("/direct/requests/")
+        .and_then(|rest| rest.strip_suffix("/accept"))
+        .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+}
+
+fn is_contact_request_path(path: &str) -> bool {
+    path.strip_prefix("/contact-requests/")
+        .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+}
+
+fn is_contact_request_accept_path(path: &str) -> bool {
+    path.strip_prefix("/contact-requests/")
         .and_then(|rest| rest.strip_suffix("/accept"))
         .is_some_and(|id| !id.is_empty() && !id.contains('/'))
 }

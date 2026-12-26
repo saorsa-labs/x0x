@@ -103,8 +103,10 @@ use routes::{
     ban_group_member, bootstrap_cache_stats, broadcast_current_manifest, cancel_join_request,
     causal_relay_step, check_upgrade, clear_group_quarantine, connect_agent,
     connect_diagnostics_handler, connect_machine, connectivity_diagnostics,
-    create_discovery_subscription, create_group_invite, create_group_kv_store, create_join_request,
-    create_kv_store, create_mls_group, create_mls_welcome, create_named_group, create_task_list,
+    contact_requests_accept, contact_requests_dismiss, contact_requests_list,
+    contact_requests_outbound, contact_requests_send, create_discovery_subscription,
+    create_group_invite, create_group_kv_store, create_join_request, create_kv_store,
+    create_mls_group, create_mls_welcome, create_named_group, create_task_list,
     daemon_shutdown_hook, delete_contact, delete_discovery_subscription, delete_kv_value,
     delete_machine, direct_cancel, direct_connections, direct_message_send_config, direct_receipt,
     direct_requests_accept, direct_requests_drop, direct_requests_list, direct_send,
@@ -5028,6 +5030,19 @@ fn build_api_router(state: &Arc<AppState>) -> Router {
         .route(
             "/contacts/:agent_id/dm-allow",
             post(allow_contact_dm).delete(revoke_contact_dm),
+        )
+        .route(
+            "/contact-requests",
+            get(contact_requests_list).post(contact_requests_send),
+        )
+        .route("/contact-requests/outbound", get(contact_requests_outbound))
+        .route(
+            "/contact-requests/:agent_id/accept",
+            post(contact_requests_accept),
+        )
+        .route(
+            "/contact-requests/:agent_id",
+            delete(contact_requests_dismiss),
         )
         .route(
             "/contacts/:agent_id/machines/:machine_id/pin",

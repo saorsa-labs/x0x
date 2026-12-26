@@ -11,6 +11,13 @@ All notable changes to this project will be documented in this file.
   - `POST /owner/riders` takes `stores: [{group, store, access: "ro"|"rw"}]`, default empty. The CLI has `x0x owner riders issue --store` and `x0x harness renew --add-store` / `--remove-store`.
   - A grant covers the keys of one store while this daemon is a member of the live group. It never opens, creates, joins or lists stores.
   - The stores at mint are an immutable ceiling, and an empty ceiling allows none. A family with store grants needs a new `x0x.rider-delegation.v3` proof to refresh, so update `x0x` on the harness first. Other families still refresh on v2. `scratch:*` scopes are unchanged.
+- **Contact request routes and CLI (v0.69.0) — ADDITIVE API:** ask an agent to connect, and answer the agents that ask you.
+  - `GET /contact-requests` and `GET /contact-requests/outbound` list the open requests (`x0x contacts requests list` and `outbound`).
+  - `POST /contact-requests` sends one with this agent's signed card (`x0x contacts requests send <agent_id>`). A recipient that does not advertise `connect_request_v1` gives 409 `unsupported_by_peer`, and nothing is sent.
+  - `POST /contact-requests/:agent_id/accept` needs the `request_id` and allows the sender's direct messages only. `DELETE /contact-requests/:agent_id` dismisses a request without telling the sender, and drops its requests for 30 days.
+  - The three changing routes need the durable owner token.
+  - Rust: `Agent::reject_connect_request` now fails with `AcceptError::NotPending` if nothing is pending.
+
 ### Breaking and behaviour changes
 
 - **Larger direct messages — PUBLIC API CHANGE:**
@@ -27,17 +34,17 @@ All notable changes to this project will be documented in this file.
   - Rejecting a knock also suppresses the sender's verified owner.
   - An outbound knock authorises one accept, and `purge_agent` removes it on block or revoke.
   - **Rust API change:** `ingest` and `ingest_decoded` take the verified owner id instead of a `SenderTier`, plus a block check. `block` is removed, because the contact store is the only block list. `accept`, `reject`, `list` and `prune_expired` have new signatures, and `PendingConnectRequest.tier` is now a method.
-
-## [0.68.0] - 2026-12-25
-
-### Breaking and behaviour changes
-
-- **Contact requests on the wire (v0.69.0):** daemons now exchange `ConnectRequest` knocks and signed `ConnectAccept` replies. There are no HTTP routes or CLI commands yet, so nothing sends or approves a knock.
+- **Contact requests on the wire (v0.69.0):** daemons now exchange `ConnectRequest` knocks and signed `ConnectAccept` replies. The routes in "Contact request routes and CLI" above send and answer them.
   - Capability bit 31 (`connect_request_v1`) covers both frames. A peer without a current verified advert that has the bit, v0.68 included, is never sent one.
   - The recipient never acknowledges a knock, so its sender cannot tell a queued knock from a blocked, rejected or dropped one.
   - An accepted knock makes each side at most a `Known` contact whose direct messages are allowed, never `Trusted`. Blocking or revoking an agent, or removing its DM-allow record, deletes the open knocks with it.
   - New root config key `accept_unverified_connect_requests` (default `false`): queue knocks from agents without a verified owner certificate.
   - `contacts.json` gains an optional `card_times` list, so that an older card cannot replace data from a newer one.
+
+## [0.68.0] - 2026-12-25
+
+### Breaking and behaviour changes
+
 - **Typed `x0x-client` 0.65 public SDK surface and `EndpointDef.retry_safe` (#2509, #2524) — BREAKING (crate default features & `EndpointDef`):**
   - Adds non-wire `retry_safe: bool` to `x0x_api::api::EndpointDef` (and `find_endpoint`) across all registry endpoints (`GET`, `DELETE`, `PUT`, idempotent `PATCH`, and read-only/idempotent `POST` routes).
   - Gates `DaemonClient` (plus `NewerOperation`, `OutputFormat`, `print_value`, `direct_send_timeout_for`, `DIRECT_SEND_ACK_TIMEOUT_CLI_TIMEOUT`) behind feature `cli`, `RiderClient` behind feature `rider`, and `build_http_client` / `EventStream` behind `cli` or `rider`, with `default = []` (removing `anyhow` from the default `x0x-client` dependency graph; external callers of `DaemonClient`/`RiderClient` must enable `features = ["cli"]` and/or `["rider"]`, while `x0x` enables both).

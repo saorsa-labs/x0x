@@ -121,12 +121,19 @@ Known limit: a sender that reuses the DM envelope `request_id` of an ordinary DM
 - **One transaction per change.** An accept removes the pending knock and records the owed reply together. If the write fails, nothing changes in memory or on disk.
 - **An outbound knock is single-use.** The first valid accept uses it up for good, together with any other live knock to the same agent. Purging on block or revoke removes them. An old accept can therefore not restore access.
 
-### Local API Surface (Option for Implementation PR)
+### Local API Surface
 
-Two clean choices to finalize during review:
+Contact requests have their own routes, so that they stay apart from the storage and quotas of `/direct/requests`:
 
-1. **Extend `/direct/requests`** with a `kind` discriminator (`"dm"` vs `"connect"`), exposing `card`, `note`, `owner_verified`, and an optional `grant_dm_only: bool` on `POST /direct/requests/:id/accept` (preserving full backward compatibility for existing DM requests).
-2. **Add sibling `/connect/requests` routes** (`POST /connect/request`, `GET /connect/requests`, `POST /connect/requests/:id/accept`, `DELETE /connect/requests/:id`) so connect knocks stay strictly decoupled from DM request storage and quotas.
+| Route | Token | Purpose |
+|---|---|---|
+| `GET /contact-requests` | Owner | Received requests that wait for a decision |
+| `POST /contact-requests` | Durable owner | Send a knock to `agent_id`, with optional `to_user_id`, `note` and `card_link` |
+| `GET /contact-requests/outbound` | Owner | Sent knocks that an accept can still answer |
+| `POST /contact-requests/:agent_id/accept` | Durable owner | Accept the knock named by `request_id` |
+| `DELETE /contact-requests/:agent_id` | Durable owner | Reject the pending knock |
+
+The CLI has the same five under `x0x contacts requests`. See `docs/api-reference.md` for bodies and status codes.
 
 ### Constellation UI Flow
 
@@ -138,8 +145,7 @@ Two clean choices to finalize during review:
 
 1. **Default for unverified knocks:** `accept_unverified_connect_requests` is `false` until a UI can show the toggle. Should personal nodes then default to on?
 2. **Per-owner rate cap:** the table above asks for one, and the queue does not have it yet.
-3. **API shape:** Extend `/direct/requests` with `kind: "connect"` or add dedicated `/connect/requests` routes?
-4. **Card-size budget:** A knock with a signed, DM-ready `AgentCard` (compact v3 link) and a full-length note fits the 24 KiB cap. Confirm the budget again if an `AgentCertificate` or group invites are added to the knock.
+3. **Card-size budget:** A knock with a signed, DM-ready `AgentCard` (compact v3 link) and a full-length note fits the 24 KiB cap. Confirm the budget again if an `AgentCertificate` or group invites are added to the knock.
 
 ## Validation Plan (for Follow-up Implementation PR)
 

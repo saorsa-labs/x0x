@@ -841,7 +841,7 @@ async fn candidate_machine(
 }
 
 /// The refusal for a caller that does not hold the durable owner token.
-fn not_durable_owner(
+pub(super) fn not_durable_owner(
     actor: &crate::server::rider_auth::ActorContext,
 ) -> Option<axum::response::Response> {
     (!actor.is_durable_owner()).then(|| {

@@ -863,6 +863,7 @@ const SERVER_SOURCES: &[&str] = &[
     "src/server/routes/names.rs",
     "src/server/routes/calls.rs",
     "src/server/routes/connect.rs",
+    "src/server/routes/contact_requests.rs",
     "src/server/routes/contacts.rs",
     "src/server/routes/direct.rs",
     "src/server/routes/discovery.rs",
@@ -1214,7 +1215,7 @@ const PINNED_MANUAL_BODY_ENDPOINTS: &[(&str, &str, &[&str])] = &[
     (
         "POST",
         "/direct/requests/:id/accept",
-        &["accept_all_from_sender", "trust_sender"],
+        &["accept_all_from_sender", "allow_dm", "trust_sender"],
     ),
     // #2470: raw Bytes, an empty body takes the defaults, any other body
     // must parse strictly as DropDirectRequestBody (direct_requests_drop)
