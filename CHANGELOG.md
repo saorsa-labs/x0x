@@ -4,6 +4,23 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed and CI
+
+- **Owner sync with an enabled connect ACL:** a daemon with an enabled connect ACL refused every owner-sync session that another machine of the same owner started, unless an entry listed that machine. The other machine saw only `stream reset by peer`. The connect ACL no longer decides owner sync. A current, verified owner enrollment and the owner-key proof still do. The ACL applies to every other stream as before.
+### Changed
+
+- **Fewer bootstrap seed links (#2892):** a node now uses the bootstrap seeds as a fallback, not as permanent peers. No wire format, public API or config change.
+  - A restart dials cached non-seed peers first.
+  - If those give fewer than 3 usable peers, the node dials seeds in random order, at most two at a time, and stops at 3.
+  - A node with at least 6 admitted non-seed peers for 60 s closes its unneeded seed links, one per 15 s. It keeps links that carry a relay session and peers in `pinned_bootstrap_peers`. Seeds and `Full` nodes keep all their seed links.
+  - A seed no longer redials a client that closed the link on purpose. Until the seeds run this version, they can reopen a closed link.
+### Fixed
+
+- **Unattended self-upgrade no longer stops on a dropped log line (#2895):**
+  - A line that the bounded stdout log queue dropped no longer fails the shutdown flush or holds the release. The daemon logs a warning and continues. Store, cache and log sink failures still stop the upgrade.
+  - After a rollback that restored the binaries, the daemon removes the `upgrade-handoff.json` it wrote. Startup also removes one left by a held release, so `/health` no longer reports "restart pending".
+  - On macOS, the `x0x autostart` plist sends stdout to `/dev/null`, so the daemon logs to `<data_dir>/logs/x0xd.log` with rotation at 16 MiB. `<data_dir>/x0xd.log` keeps stderr only. Run `x0x autostart` again to update an installed plist.
+
 ## [0.69.0] - 2026-12-26
 
 ### Added

@@ -26,7 +26,7 @@
       "revision": 1,
       "path": "A03-r01-trust-permissions-sharing-and-revocation.md",
       "title": "Trust Permissions Sharing and Revocation",
-      "sha256": "dfab0b1277fa97f62e5d45e3be91154579156edfd490da43192f25d2582b752e"
+      "sha256": "cd9afd2302fefa270ce6b2dfb2e8ac217aa28230b1a86e4541d1fd74819fcafc"
     },
     {
       "id": "A04",
@@ -40,7 +40,7 @@
       "revision": 1,
       "path": "A05-r01-connectivity-discovery-and-names.md",
       "title": "Connectivity Discovery and Names",
-      "sha256": "edb27c9ff2f5b0ca69333abd6d99afc04a05782c7fa0a866713437c93f6c485d"
+      "sha256": "51e20db1b375424573690576f6a7c159fbb78d8b81add2b883c493e6a85a9049"
     },
     {
       "id": "A06",

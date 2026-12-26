@@ -952,8 +952,9 @@ miss the 2 s drain bound are aborted, not waited on: an abort does not join
 request-owned blocking writes (ADR 0094 §4), so the flush receipt is refused
 while the ordinary-shutdown exit stays 0 (#261/#363). The persisted record contains the
 restart-plan binding, boot ID and fixed deadline. The log barrier keeps admission open
-so a failed flush does not close the old process's log sinks. A transient dropped
-line fails its barrier window; it does not poison every later barrier.
+so a failed flush does not close the old process's log sinks. A line that the
+bounded stdout queue dropped is not durable state: the flush logs a warning and
+continues. A sink that cannot write or sync still fails the flush.
 
 The instance data directory retains three private diagnostic records:
 
@@ -1041,14 +1042,17 @@ launchctl print "gui/$(id -u)/$label" | grep -E 'state =|last exit code|program 
 # probe it there too (the readback itself tries both):
 launchctl print "user/$(id -u)/$label" | grep -E 'state =|last exit code|program =|properties ='
 cat "$HOME/Library/Application Support/x0x/upgrade-handoff.json"
+tail -n 100 "$HOME/Library/Application Support/x0x/logs/x0xd.log"
 tail -n 100 "$HOME/Library/Application Support/x0x/x0xd.log"
 ```
 
-The log line above is the path the `x0x autostart` plist generates: both
-`StandardOutPath` and `StandardErrorPath` point at `<data_dir>/x0xd.log`
-(`~/Library/Application Support/x0x/x0xd.log`; `x0x-<name>/x0xd.log` for
-named instances). A hand-migrated job logs wherever its own plist declares
-— read `StandardErrorPath` out of the plist if it differs.
+The `x0x autostart` plist sends stdout to `/dev/null`, so the daemon writes its
+own log to `<data_dir>/logs/x0xd.log` and rotates it at 16 MiB, with one old
+file (`x0xd.log.1`). `StandardErrorPath` is `<data_dir>/x0xd.log`, which holds
+panics and startup errors. For named instances `<data_dir>` ends in
+`x0x-<name>`. A plist from v0.69.0 or older sends both streams to
+`<data_dir>/x0xd.log`, which launchd never rotates; run `x0x autostart` again
+to replace it. A hand-migrated job logs wherever its own plist declares.
 
 Read it like this:
 
@@ -1614,6 +1618,11 @@ transient exceptions above — unfinished producers at the drain bound and a
 host-suspend-caused deadline overrun — retry their release twice (counted in
 `<data_dir>/upgrade-flush-producer-retries.json`) before this hold applies;
 an awake deadline overrun still holds immediately.
+
+After a complete restore, the daemon removes the legacy
+`upgrade-handoff.json` that the attempt wrote, so `/health` does not report
+"restart pending". At startup it also removes a legacy handoff that names the
+held release. If the restore fails, the handoff stays as recovery evidence.
 
 The hold is deliberately **not** debris: the startup stale-record cleanup
 above never removes it, and every apply path — the startup check, the

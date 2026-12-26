@@ -1976,10 +1976,10 @@ does **not** require `x0x trust set <agent_id> trusted` (#1040, #1107). A
 (`OwnerSyncStore::is_enrolled`) plus the mutual owner-key possession proof —
 both when no agent is known on the peer machine yet (#1040) and when its known
 agents lack contact trust (`Unknown` / `AcceptWithFlag`, e.g. after an
-anonymous restart, #1107). Explicit denials (`Blocked`, machine-pin mismatch,
-revocation or a pending revocation resync hold, an expired cached certificate,
-dead pairings, or an enabled connect ACL that rejects the peer) still refuse
-the stream. Same-owner DM acceptance (`OwnerTrust`) likewise needs no manual
+anonymous restart, #1107) or a connect ACL entry. Explicit denials (`Blocked`,
+machine-pin mismatch, revocation or a pending revocation resync hold, an
+expired cached certificate, or dead pairings) still refuse the stream. The
+connect ACL still decides every other stream from the peer. Same-owner DM acceptance (`OwnerTrust`) likewise needs no manual
 `trust set`: it evaluates automatically to `Accept` once the recipient holds
 both the sender machine's current enrollment (spread by owner sync) **and** a
 verified, unexpired owner-signed `AgentCertificate` for that agent bound to
