@@ -490,26 +490,6 @@
       }
     },
     {
-      "category": "contacts",
-      "cli_name": "contacts allow-dm",
-      "description": "Accept direct messages from an agent without trusting it",
-      "method": "POST",
-      "path": "/contacts/:agent_id/dm-allow",
-      "request": {
-        "kind": "none"
-      }
-    },
-    {
-      "category": "contacts",
-      "cli_name": "contacts revoke-dm",
-      "description": "Remove the local DM-allow record of an agent",
-      "method": "DELETE",
-      "path": "/contacts/:agent_id/dm-allow",
-      "request": {
-        "kind": "none"
-      }
-    },
-    {
       "category": "identity",
       "cli_name": "move authorize",
       "description": "Owner-authorize an agent move (chain MoveAuthorization; source seals)",
@@ -2253,6 +2233,26 @@
       "description": "List revocations",
       "method": "GET",
       "path": "/contacts/:agent_id/revocations",
+      "request": {
+        "kind": "none"
+      }
+    },
+    {
+      "category": "contacts",
+      "cli_name": "contacts allow-dm",
+      "description": "Accept direct messages from an agent without trusting it",
+      "method": "POST",
+      "path": "/contacts/:agent_id/dm-allow",
+      "request": {
+        "kind": "none"
+      }
+    },
+    {
+      "category": "contacts",
+      "cli_name": "contacts revoke-dm",
+      "description": "Remove the local DM-allow record of an agent",
+      "method": "DELETE",
+      "path": "/contacts/:agent_id/dm-allow",
       "request": {
         "kind": "none"
       }
