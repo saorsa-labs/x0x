@@ -1139,10 +1139,11 @@ fn named_group_ci_contract_is_active(workflow: &str, helper: &str, reuse: &str) 
         .iter()
         .position(|line| *line == "verify(scratch)");
     let reuse_args = reuse_lines.windows(2).position(|lines| {
-        lines == [
-            "reuse = ['--binaries-metadata', str(scratch / 'binaries.json'),",
-            "'--cargo-metadata', str(scratch / 'cargo.json')]",
-        ]
+        lines
+            == [
+                "reuse = ['--binaries-metadata', str(scratch / 'binaries.json'),",
+                "'--cargo-metadata', str(scratch / 'cargo.json')]",
+            ]
     });
     let execute = reuse_lines.iter().position(|line| {
         *line == "os.execvp('cargo', ['cargo', 'nextest', 'run', *reuse, *arguments])"
