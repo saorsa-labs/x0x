@@ -514,6 +514,11 @@ const COVERED: &[CoveredEndpoint] = &[
         "/calls/:id/hangup",
         daemon_api_calls_unknown_id_is_404
     ),
+    covered!(
+        Get,
+        "/calls/:id/media",
+        media_requires_the_durable_owner_token
+    ),
     // ── MLS groups ──────────────────────────────────────────────────────
     covered!(Post, "/mls/groups", daemon_api_create_group),
     covered!(Get, "/mls/groups", daemon_api_list_groups),
@@ -900,6 +905,10 @@ const COVERED: &[CoveredEndpoint] = &[
 ];
 
 const COVERAGE_MARKER_SOURCES: &[(&str, &str)] = &[
+    (
+        "src/server/routes/call_media.rs",
+        include_str!("../src/server/routes/call_media.rs"),
+    ),
     // #1354 slice 2: the problem-report route's coverage lives in the
     // report lib tests.
     (

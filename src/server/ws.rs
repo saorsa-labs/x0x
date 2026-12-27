@@ -775,7 +775,7 @@ const WS_SLOW_CLOSE_GRACE: Duration = Duration::from_secs(3);
 /// How long the registered upgrade task waits for axum to hand over the
 /// socket. The task already owns `AppState`; the bound is what drops that
 /// owner if the upgrade never completes. Shutdown aborts the wait sooner.
-const WS_UPGRADE_HANDOFF: Duration = Duration::from_secs(30);
+pub(super) const WS_UPGRADE_HANDOFF: Duration = Duration::from_secs(30);
 
 /// Register the session owner, then let axum's untracked upgrade callback
 /// deliver only the socket.

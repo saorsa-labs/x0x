@@ -744,8 +744,11 @@ pub(super) fn requires_durable_owner(method: &Method, path: &str) -> bool {
         // fork-quarantine pins, is an owner-only read.
         // Outbound webhook diagnostics are also durable-owner only.
         // The result of a detached exec request carries remote output.
+        // A media attach carries the owner's live microphone audio.
         Method::GET => {
-            matches!(path, "/history/policy" | "/diagnostics/webhooks") || is_exec_result_path(path)
+            matches!(path, "/history/policy" | "/diagnostics/webhooks")
+                || is_exec_result_path(path)
+                || is_call_media_path(path)
         }
         _ => false,
     }
@@ -754,6 +757,13 @@ pub(super) fn requires_durable_owner(method: &Method, path: &str) -> bool {
 fn is_exec_result_path(path: &str) -> bool {
     path.strip_prefix("/exec/run/")
         .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+}
+
+/// `true` for exactly `/calls/<nonempty-id>/media`.
+fn is_call_media_path(path: &str) -> bool {
+    path.strip_prefix("/calls/")
+        .and_then(|rest| rest.strip_suffix("/media"))
+        .is_some_and(|id| !id.is_empty() && !id.contains('/'))
 }
 
 fn is_direct_request_path(path: &str) -> bool {
@@ -1903,6 +1913,7 @@ mod tests {
             (Method::POST, "/agent/sign"),
             (Method::POST, "/exec/run"),
             (Method::GET, "/exec/run/00112233445566778899aabbccddeeff"),
+            (Method::GET, "/calls/00112233445566778899aabbccddeeff/media"),
             (Method::POST, "/exec/cancel"),
             (Method::POST, "/shutdown"),
             (Method::POST, "/sync/devices/enroll"),
@@ -1951,6 +1962,9 @@ mod tests {
             (Method::GET, "/exec/sessions"),
             (Method::GET, "/exec/run/"),
             (Method::GET, "/exec/run/id/extra"),
+            (Method::GET, "/calls/00112233445566778899aabbccddeeff"),
+            (Method::GET, "/calls//media"),
+            (Method::GET, "/calls/id/extra/media"),
             (Method::GET, "/sync/devices"),
             (Method::PATCH, "/groups/some-group"),
             (Method::PATCH, "/groups/some-group/policy"),

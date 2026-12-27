@@ -1,5 +1,13 @@
 # cross runs the build in a container and passes in only the variables
 # listed here. tikv-jemalloc-sys reads the target-prefixed page size variable
-# (set by the release.yml and build.yml cross legs, #1172).
+# (set by the release.yml and build.yml cross legs, #1172). audiopus_sys reads
+# the LIBOPUS_* variables, which select the bundled static opus.
 [target.aarch64-unknown-linux-gnu.env]
-passthrough = ["AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE"]
+passthrough = [
+  "AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE",
+  "LIBOPUS_NO_PKG",
+  "LIBOPUS_STATIC",
+]
+
+[target.x86_64-unknown-linux-musl.env]
+passthrough = ["LIBOPUS_NO_PKG", "LIBOPUS_STATIC"]

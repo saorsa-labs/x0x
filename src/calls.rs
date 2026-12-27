@@ -1,9 +1,10 @@
 //! Call lifecycle signalling (ADR-0073 slice 1, #892).
 //!
-//! Slice 1 ships the *lifecycle* only — invite, accept, reject, hangup,
-//! the 30 s missed-call timeout, and the access-control gate that decides
-//! whether an invite rings. There is no media path yet (the loopback
-//! str0m gateway and `POST /calls/{id}/media` are later slices).
+//! This module holds the *lifecycle*: invite, accept, reject, hangup, the
+//! 30 s missed-call timeout, and the access-control gate that decides
+//! whether an invite rings. Media attaches to an accepted call through
+//! `GET /calls/:id/media` (`voice` feature), which asks
+//! [`crate::calls::CallRegistry::media_session`] for admission.
 //!
 //! # Wire format (ADR-0073 decision 2)
 //!
@@ -37,6 +38,7 @@
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 
 use crate::error::NetworkError;
 use crate::identity::{AgentId, MachineId};
@@ -190,11 +192,10 @@ pub enum CallDirection {
 pub enum CallState {
     /// Invite sent / received, not yet answered.
     Ringing,
-    /// Answered; the media leg is being set up. Slice 1 has no media path,
-    /// so an answered call stays here until hung up — `active` is reached
-    /// only once the media gateway (a later slice) reports media flowing.
+    /// Answered; no media frame has moved yet. A daemon built without the
+    /// `voice` feature has no media path, so its calls stay here.
     Connecting,
-    /// Media flowing (reserved for the media slice).
+    /// Media has flowed through this daemon in at least one direction.
     Active,
     /// Ended; see [`EndReason`].
     Ended,
@@ -359,6 +360,8 @@ struct CallRecord {
     reason: Option<EndReason>,
     created_at_ms: u64,
     updated_at_ms: u64,
+    /// Cancelled when the call ends, which closes its media session.
+    ended: CancellationToken,
 }
 
 /// Outcome of a remote frame: local events plus an optional reply frame.
@@ -470,6 +473,7 @@ impl CallRegistry {
                 reason: None,
                 created_at_ms: now_ms,
                 updated_at_ms: now_ms,
+                ended: CancellationToken::new(),
             },
         );
         self.prune_ended();
@@ -537,6 +541,7 @@ impl CallRegistry {
                 reason: None,
                 created_at_ms: now_ms,
                 updated_at_ms: now_ms,
+                ended: CancellationToken::new(),
             },
         );
         self.prune_ended();
@@ -636,6 +641,33 @@ impl CallRegistry {
             },
             vec![event],
         ))
+    }
+
+    /// Admit a media session to an accepted call. Returns the call's peer,
+    /// which is the only agent the session may reach, and a token that is
+    /// cancelled when the call ends for any reason.
+    ///
+    /// # Errors
+    /// [`CallError::NotFound`], or [`CallError::InvalidState`] unless the
+    /// call is `connecting` or `active`.
+    pub fn media_session(&self, call_id: &str) -> Result<(AgentId, CancellationToken), CallError> {
+        let rec = self.calls.get(call_id).ok_or(CallError::NotFound)?;
+        match rec.state {
+            CallState::Connecting | CallState::Active => Ok((rec.peer, rec.ended.clone())),
+            state @ (CallState::Ringing | CallState::Ended) => Err(CallError::InvalidState(state)),
+        }
+    }
+
+    /// Record that media flowed: `connecting` becomes `active`. No-op (no
+    /// event) in any other state.
+    pub fn media_flowing(&mut self, call_id: &str, now_ms: u64) -> Option<CallEvent> {
+        let rec = self.calls.get_mut(call_id)?;
+        if rec.state != CallState::Connecting {
+            return None;
+        }
+        rec.state = CallState::Active;
+        rec.updated_at_ms = now_ms;
+        Some(CallEvent::State(snapshot(call_id, rec)))
     }
 
     /// Mark a live call ended because a lifecycle frame could not be
@@ -785,6 +817,7 @@ impl CallRegistry {
         rec.state = CallState::Ended;
         rec.reason = Some(reason);
         rec.updated_at_ms = now_ms;
+        rec.ended.cancel();
         let event = CallEvent::State(self.snapshot_of(call_id)?);
         self.prune_ended();
         Ok(event)
@@ -900,6 +933,29 @@ impl crate::Agent {
             return Err(CallRefusal::NotVerified);
         }
         Ok(())
+    }
+
+    /// Media gate: the gates the peer's media streams hit in both
+    /// directions. Stricter than the call gates, because a `Call` grant
+    /// rings but does not open a media lane.
+    #[cfg(feature = "voice")]
+    pub(crate) async fn call_media_gate(&self, peer: &AgentId) -> Result<(), CallRefusal> {
+        let machine = self
+            .gate_peer_outbound(peer)
+            .await
+            .map_err(|e| CallRefusal::from_gate_error(&e))?;
+        Self::gate_peer_machine_inbound(
+            &self.identity_discovery_cache,
+            &self.contact_store,
+            &self.revocation_set,
+            &self.move_state,
+            &self.connect_policy,
+            &self.owner_trust,
+            &machine,
+        )
+        .await
+        .map(|_| ())
+        .map_err(|e| CallRefusal::from_gate_error(&e))
     }
 
     /// Outbound call gate: the callee must pass the same identity gate as
@@ -2388,6 +2444,61 @@ mod tests {
                 "a revoked grant is not a grant principal",
             )
             .await;
+        }
+    }
+
+    #[test]
+    fn media_is_admitted_only_to_an_accepted_call() {
+        let peer = agent(0xD1);
+        let mut reg = CallRegistry::new();
+        assert_eq!(reg.media_session(&id(1)).unwrap_err(), CallError::NotFound);
+        reg.on_invite(peer, Ok(()), &id(1), AV, T0);
+        assert_eq!(
+            reg.media_session(&id(1)).unwrap_err(),
+            CallError::InvalidState(CallState::Ringing)
+        );
+        assert!(reg.media_flowing(&id(1), T0).is_none());
+
+        reg.accept(&id(1), T0 + 1).expect("accept");
+        let (session_peer, ended) = reg.media_session(&id(1)).expect("accepted call");
+        assert_eq!(session_peer, peer);
+        assert!(!ended.is_cancelled());
+
+        let event = reg.media_flowing(&id(1), T0 + 2).expect("becomes active");
+        assert_eq!(event.snapshot().state, CallState::Active);
+        assert!(reg.media_flowing(&id(1), T0 + 3).is_none());
+        assert!(reg.media_session(&id(1)).is_ok(), "active call re-attaches");
+
+        reg.hangup(&id(1), T0 + 4).expect("hangup");
+        assert!(ended.is_cancelled());
+        assert!(reg.media_flowing(&id(1), T0 + 5).is_none());
+        assert_eq!(
+            reg.media_session(&id(1)).unwrap_err(),
+            CallError::InvalidState(CallState::Ended)
+        );
+    }
+
+    #[test]
+    fn remote_hangup_and_failure_end_the_media_session() {
+        let peer = agent(0xD2);
+        let mut reg = CallRegistry::new();
+        for (n, remote) in [(1, true), (2, false)] {
+            reg.on_invite(peer, Ok(()), &id(n), AV, T0);
+            reg.accept(&id(n), T0).expect("accept");
+            let (_, ended) = reg.media_session(&id(n)).expect("accepted call");
+            if remote {
+                let hangup = CallFrame::Hangup {
+                    call_id: id(n),
+                    media: AV,
+                    reason: None,
+                };
+                reg.on_remote_frame(agent(0xEE), &hangup, T0);
+                assert!(!ended.is_cancelled(), "a third party cannot end media");
+                reg.on_remote_frame(peer, &hangup, T0);
+            } else {
+                reg.fail(&id(n), T0);
+            }
+            assert!(ended.is_cancelled());
         }
     }
 }

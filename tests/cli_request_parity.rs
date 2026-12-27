@@ -661,6 +661,11 @@ const DISPATCH_EXEMPT: &[(&str, &str, &str)] = &[
         "/ws/direct",
         "ws/commands/ws.rs::direct (URL printer)",
     ),
+    (
+        "GET",
+        "/calls/:id/media",
+        "cli/commands/call.rs::media (URL printer)",
+    ),
     // `x0x harness send` posts to `/groups/:id/send` and reaches
     // `/groups/:id/secure/send` only when the daemon answers "not SignedPublic".
     (
@@ -866,6 +871,7 @@ const SERVER_SOURCES: &[&str] = &[
     "src/server/routes/grants.rs",
     "src/server/routes/names.rs",
     "src/server/routes/calls.rs",
+    "src/server/routes/call_media.rs",
     "src/server/routes/connect.rs",
     "src/server/routes/contact_requests.rs",
     "src/server/routes/contacts.rs",

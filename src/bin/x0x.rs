@@ -1268,7 +1268,7 @@ struct HarnessEnrolArgs {
     /// Extra rider scopes to include in the delegation.
     #[arg(long = "scope")]
     scopes: Vec<String>,
-    /// Raise per-sender foreign wake budget for one sender on this harness (`<AGENT_ID>:<PER_HOUR>/<PER_DAY>`, repeatable; soak/test use, bounded by per-harness caps and never bypasses grant/revocation gate or the 4/5m burst breaker). Applies only to that one sender agent (one machine). Other machines of the same user use the default per-sender caps, counted against a per-user total that all of that user's machines share.
+    /// Raise the wake budget for one sender on this harness: the per-sender foreign cap (default 20/100) and, for a harness of the same owner, the same-owner per-pair cap (default 12/60) (`<AGENT_ID>:<PER_HOUR>/<PER_DAY>`, repeatable; soak/test use, bounded by per-harness caps and never bypasses grant/revocation gate or the 4/5m burst breaker). Applies only to that one sender agent (one machine). Other machines of the same user use the default per-sender caps, counted against a per-user total that all of that user's machines share.
     #[arg(long = "sender-wake-budget", value_name = "AGENT_ID:PER_HOUR/PER_DAY")]
     sender_wake_budgets: Vec<String>,
     /// Override per-harness hourly wake cap (default: 40; soak/test use).
@@ -1339,7 +1339,7 @@ enum HarnessSub {
     Remove { label: String },
     /// List harnesses registered with x0xd's bundled wake supervisor (owner token).
     List,
-    /// List locally enrolled harnesses and known peers.
+    /// List the owner's harnesses on every machine (`GET /rider/directory`), or local files if x0xd is unavailable.
     Who,
     /// Show recent headless harness wakes recorded locally (non-destructive; works even when x0xd is stopped).
     Wakes {
@@ -2541,6 +2541,14 @@ enum CallSub {
     Hangup {
         /// Call id.
         call_id: String,
+    },
+    /// Print the WebSocket URL that carries an accepted call's media.
+    Media {
+        /// Call id.
+        call_id: String,
+        /// Media lane: `audio`, `data` or `rtcp`.
+        #[arg(long = "type", value_name = "TYPE", default_value = "audio", value_parser = ["audio", "data", "rtcp"])]
+        media_type: String,
     },
 }
 
@@ -4523,7 +4531,7 @@ async fn run(
             };
         }
         Commands::Harness { sub } => match sub {
-            HarnessSub::Who => return commands::harness::who(name, format).await,
+            HarnessSub::Who => return commands::harness::who(name, api, format).await,
             HarnessSub::Wakes { limit } => return commands::harness::wakes(name, *limit, format),
             HarnessSub::Setup { target, remove } => {
                 return commands::harness::setup(target, *remove)
@@ -5315,9 +5323,13 @@ async fn run(
             Some(CallSub::Hangup { call_id }) => {
                 commands::call::action(&client, &call_id, "hangup").await
             }
+            Some(CallSub::Media {
+                call_id,
+                media_type,
+            }) => commands::call::media(&client, &call_id, &media_type).await,
             None => {
                 let Some(agent_id) = agent_id else {
-                    anyhow::bail!("usage: x0x call <agent_id> [--video] | x0x call list|show|accept|reject|hangup <call_id>");
+                    anyhow::bail!("usage: x0x call <agent_id> [--video] | x0x call list|show|accept|reject|hangup|media <call_id>");
                 };
                 commands::call::create(&client, &agent_id, video).await
             }
@@ -6787,7 +6799,7 @@ const TREE_SECTIONS: &[TreeSection] = &[
                 lines: &[
                     "harness enrol      Enrol a local AI harness (--adapter)",
                     "harness status     Show enrolled harness adapters and status",
-                    "harness who        List locally enrolled harnesses and peers",
+                    "harness who        List your harnesses on every machine",
                     "harness wakes      Show recent headless harness wakes (non-destructive)",
                     "harness send       Send a message as an enrolled harness rider",
                     "harness dm         Send an attributed rider direct message",
@@ -7410,6 +7422,17 @@ mod tests {
 
         assert!(Cli::try_parse_from(["x0x", "owner", "unlink", "extra"]).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn call_media_type_is_validated() {
+        with_cli_stack(|| {
+            let parse = |lane| Cli::try_parse_from(["x0x", "call", "media", "id", "--type", lane]);
+            for lane in ["audio", "data", "rtcp"] {
+                assert!(parse(lane).is_ok(), "{lane}");
+            }
+            assert!(parse("video").is_err());
+        });
     }
 
     #[test]

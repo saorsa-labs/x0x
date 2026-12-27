@@ -17,7 +17,7 @@ use serde::Serialize;
 
 use crate as x0x;
 use crate::server::forbidden;
-use crate::server::rider_auth::{scopes_allow_inbox, ActorContext};
+use crate::server::rider_auth::{scopes_allow_dm_send, scopes_allow_inbox, ActorContext};
 use crate::server::state::AppState;
 
 use super::rider::{require_rider_actor, resolve_live_rider_record};
@@ -38,6 +38,8 @@ struct RiderNodeResponse {
     scopes: Vec<String>,
     token_expires_at_unix: u64,
     revocation_resync_required: bool,
+    directory_endpoint: &'static str,
+    capabilities: Vec<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -54,6 +56,20 @@ struct RiderGroupSummary {
 #[derive(Debug, Serialize)]
 struct RiderGroupsResponse {
     groups: Vec<RiderGroupSummary>,
+}
+
+/// What this token can do. Empty `groups` means no group to post to.
+fn rider_capabilities(scopes: &[String], groups: &[String]) -> Vec<&'static str> {
+    let inbox = scopes_allow_inbox(scopes);
+    [
+        ("dm", scopes_allow_dm_send(scopes)),
+        ("send", !groups.is_empty()),
+        ("directory", inbox),
+        ("events", inbox),
+    ]
+    .into_iter()
+    .filter_map(|(name, allowed)| allowed.then_some(name))
+    .collect()
 }
 
 fn classify_nat_summary(
@@ -144,6 +160,7 @@ pub(in crate::server) async fn rider_node(
     let token_expires_at_unix = record
         .cert_not_after
         .map_or(record.expires_at, |c| record.expires_at.min(c));
+    let capabilities = rider_capabilities(&record.scopes, &record.groups);
 
     (
         StatusCode::OK,
@@ -162,6 +179,8 @@ pub(in crate::server) async fn rider_node(
             scopes: record.scopes,
             token_expires_at_unix,
             revocation_resync_required,
+            directory_endpoint: "/rider/directory",
+            capabilities,
         }),
     )
         .into_response()
@@ -332,6 +351,8 @@ mod tests {
             "scopes",
             "token_expires_at_unix",
             "revocation_resync_required",
+            "directory_endpoint",
+            "capabilities",
         ]
         .into_iter()
         .collect();
@@ -352,6 +373,16 @@ mod tests {
         }
 
         assert_eq!(obj["daemon_up"], serde_json::json!(true));
+        assert!(obj["peer_count"].is_u64());
+        assert_eq!(
+            obj["directory_endpoint"],
+            serde_json::json!("/rider/directory")
+        );
+        assert_eq!(
+            obj["capabilities"],
+            serde_json::json!(["send", "directory", "events"]),
+            "no dm:send scope, so no dm capability"
+        );
         assert_eq!(obj["sub_agent_id"], serde_json::json!(sub_hex));
         assert_eq!(obj["label"], serde_json::json!("claude"));
         assert_eq!(obj["token_expires_at_unix"], serde_json::json!(now + 1_800));
@@ -364,6 +395,20 @@ mod tests {
         assert!(
             ["direct", "relayed", "unknown"].contains(&nat),
             "unexpected nat {nat:?}"
+        );
+    }
+
+    #[test]
+    fn rider_capabilities_follow_the_token() {
+        let scopes = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let group = scopes(&["g1"]);
+        assert_eq!(
+            rider_capabilities(&scopes(&["inbox:read", "dm:send"]), &group),
+            ["dm", "send", "directory", "events"]
+        );
+        assert_eq!(
+            rider_capabilities(&scopes(&["inbox:read"]), &[]),
+            ["directory", "events"]
         );
     }
 

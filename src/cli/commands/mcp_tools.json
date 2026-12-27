@@ -50,7 +50,7 @@
   {
     "name": "x0x_dm_send",
     "title": "Send direct message to agent",
-    "description": "Send an attributed rider direct message to one target sub_agent_id hosted on a named daemon_agent_id, using ids obtained from x0x_who or shared by another owner. Direct messages do not start or wake the target in the background. The local daemon rejects with 403 (target_not_allowed, target_blocked, or target_machine_mismatch) unless the destination is allowed by DM policy, or 503 (trust_evidence_busy) when trust state is temporarily busy. On acceptance by a remote daemon, the recipient daemon may still hold the message for owner approval without returning an error to the sender. Returns the daemon send result.",
+    "description": "Send an attributed rider direct message to one target sub_agent_id hosted on a named daemon_agent_id, using ids obtained from x0x_who or shared by another owner. An idle target may be woken within its configured wake limits. The local daemon rejects with 403 (target_not_allowed, target_blocked, or target_machine_mismatch) unless the destination is allowed by DM policy, or 503 (trust_evidence_busy) when trust state is temporarily busy. On acceptance by a remote daemon, the recipient daemon may still hold the message for owner approval without returning an error to the sender. Returns the daemon send result.",
     "inputSchema": {
       "type": "object",
       "properties": {

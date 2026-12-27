@@ -30,6 +30,12 @@ pub const DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR: usize = 20;
 /// Default per-sender, per-harness daily foreign wake cap.
 pub const DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY: usize = 100;
 
+/// Default per-sender, per-target hourly same-owner pair wake cap.
+pub const DEFAULT_MAX_SAME_OWNER_PAIR_WAKES_PER_HOUR: usize = 12;
+
+/// Default per-sender, per-target daily same-owner pair wake cap.
+pub const DEFAULT_MAX_SAME_OWNER_PAIR_WAKES_PER_DAY: usize = 60;
+
 /// Maximum configurable hourly or daily wake cap accepted by CLI and REST.
 pub const MAX_WAKE_BUDGET_CEILING: usize = 10_000;
 

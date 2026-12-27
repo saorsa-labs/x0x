@@ -1493,7 +1493,8 @@ All `/rider/*` routes require a rider bearer token in the `Authorization` header
   - `503` `"error": "recipient_machine_changed"` — the target daemon moved to another machine than the one the policy admitted; not queued
   - `503` `"reason": "trust_evidence_busy"` — owner trust evidence is contended or revocation state requires resync (`revocation_resync_required`)
 - **Offline delivery note (`x0x harness send` vs `x0x harness dm`):** `x0x harness send` (`POST /groups/:id/send`, falling back to `POST /groups/:id/secure/send`) is a best-effort group message: there is no delivery ACK, a member offline longer than about 60 s misses it, and the sender still gets `200`. `x0x harness dm` (`POST /rider/dm/send`) and `x0x direct send --to-rider` (`POST /direct/send` with `target_sub_agent_id`) use durable application ACKs and queue offline or retryable failures in `DirectSendOutbox` (`202 queued`, up to 24 h by default), carrying the original `sent_at_ms` on the wire so deliveries delayed past 15 minutes land in the inbox without waking.
-- **`GET /rider/node`:** Returns a sanitized node view (`daemon_up`, `version`, `uptime_secs`, `daemon_agent_id`, `sub_agent_id`, `label`, `connectivity`, `peer_count`, `send_ready_peers`, `nat`, `can_receive_direct`, `scopes`, `token_expires_at_unix`, `revocation_resync_required`) without owner diagnostics (`api_address`, `external_addrs`, bandwidth, warnings, or allocator). Requires `inbox:read` and a live unrevoked rider token (`401` if revoked/expired).
+- **`GET /rider/node`:** Returns a sanitized node view (`daemon_up`, `version`, `uptime_secs`, `daemon_agent_id`, `sub_agent_id`, `label`, `connectivity`, `peer_count`, `send_ready_peers`, `nat`, `can_receive_direct`, `scopes`, `token_expires_at_unix`, `revocation_resync_required`, `directory_endpoint`, `capabilities`) without owner diagnostics (`api_address`, `external_addrs`, bandwidth, warnings, or allocator). Requires `inbox:read` and a live unrevoked rider token (`401` if revoked/expired).
+- **`GET /rider/node` discovery fields:** `directory_endpoint` is `/rider/directory`. `capabilities` lists what this token can do: `dm` (has `dm:send`), `send` (has a granted group), `directory` and `events`.
 - **`GET /rider/groups`:** Returns `{"groups": [{group_id, name, description, kind, member_count, my_role, is_home}]}` filtered strictly to active non-withdrawn groups present in the token's active `groups` list (`my_role` is this rider's role, `null` when it has no seat), omitting invite links, policies, join requests, bans, and secrets. Requires `inbox:read` and a live unrevoked rider token (`401` if revoked/expired).
 
 #### Local harness wake supervisor (`/owner/harnesses`)
@@ -5986,8 +5987,9 @@ structured push.
 
 Call **lifecycle** is a REST surface (ADR-0073 slice 1): ring, accept, reject,
 hang up, and inspect calls, with `call.incoming` / `call.state` events on
-`/events` and `/ws`. **Media** is not — audio ships as a library surface,
-feature-gated behind the `voice` cargo feature.
+`/events` and `/ws`. **Media** for an accepted call goes over
+`GET /calls/:id/media`, a WebSocket. It needs a daemon built with the `voice`
+cargo feature. Default builds answer `501`.
 
 | Method | Endpoint | CLI | Purpose |
 |---|---|---|---|
@@ -5997,6 +5999,7 @@ feature-gated behind the `voice` cargo feature.
 | POST | `/calls/:id/accept` | `x0x call accept <call_id>` | Answer a ringing incoming call |
 | POST | `/calls/:id/reject` | `x0x call reject <call_id>` | Decline a ringing incoming call |
 | POST | `/calls/:id/hangup` | `x0x call hangup <call_id>` | End or cancel a call |
+| GET | `/calls/:id/media` | `x0x call media <call_id> [--type audio\|data\|rtcp]` | WebSocket that carries one accepted call's media (the CLI prints the URL). Durable owner token only |
 
 One peer may have at most 2 incoming calls ringing at once. The daemon drops
 more invites from that peer and counts them in `stats.invites_dropped_peer_limit`.
@@ -6004,6 +6007,57 @@ A refused invite raises a local `call.state` event (`reason: refused`) at most
 once per minute for each peer. The daemon tracks at most 64 such peers at a time;
 refusals from further peers raise no event. `stats.invites_refused` counts every
 refusal, and `stats.refused_events_suppressed` counts those with no event.
+
+#### Call media WebSocket
+
+`GET /calls/:id/media?type=audio|data|rtcp` (default `audio`) attaches to an
+accepted call. The peer comes from the call record, so there is no peer
+parameter.
+
+- **Authentication:** send the durable API token in the `Authorization: Bearer`
+  header. Session and rider tokens get `403`. A `?token=` query gets `401`. If
+  the request has an `Origin` header, it must be a literal loopback IP address
+  (`http://127.0.0.1:<port>`); `localhost` is refused.
+- **Frames:** one binary message is one frame of 1 byte to 1 MiB. An `audio`
+  message must be an `AudioDatagram` of at most 1188 bytes: version `1` (u8),
+  flags (u8), sequence (u32), capture time in ms (u48), all big-endian, then the
+  Opus payload. The daemon does not encode, decode or reorder audio, so the
+  client needs a jitter buffer.
+- **Delivery:** audio uses QUIC datagrams when both daemons support them, and a
+  reliable stream otherwise. `data` and `rtcp` use a reliable stream between the
+  daemons. Each direction queues at most 64 frames and 4 MiB. When a queue is
+  full, the oldest frames are dropped on every type, `data` included. Frames sent
+  before the peer attaches can be lost.
+- **One session:** a daemon has one media session at a time, for one type. Both
+  sides must attach with the same `type`; frames of another type are dropped.
+- **State:** the call goes from `connecting` to `active` when the first frame is
+  sent or received. This does not show that the peer plays audio.
+- **Reconnect:** closing the socket does not end the call. Attach again, or
+  hang up. The daemon needs a moment to release the old session, so an attach
+  straight after a close can get `409 media_busy`. Retry after a short pause.
+- Video is not available.
+
+| Status | `reason` | Meaning |
+|---|---|---|
+| 400 | — | Unknown `type` |
+| 403 | `origin_not_allowed` | `Origin` is not a loopback address |
+| 403 | `revoked`, `not_verified`, `untrusted`, `not_in_connect_acl` | The peer does not pass the media gates. A `Call` grant alone rings but does not open media |
+| 404 | — | Unknown call |
+| 409 | `call_not_accepted` | The call is ringing or has ended |
+| 409 | `media_busy` | Another media session is open on this daemon, or the last one is still closing |
+| 501 | `voice_not_built` | The daemon was built without the `voice` feature |
+| 503 | — | The media link could not start, or the daemon is shutting down |
+
+| Close code | Meaning |
+|---|---|
+| 1000 | The call ended |
+| 1001 | The daemon is shutting down |
+| 1002 | A message was unreadable, or larger than 1 MiB |
+| 1003 | A message was not binary |
+| 1007 | A frame was empty, or an audio header was invalid |
+| 1008 | The peer was revoked, or no longer passes the media gates. The daemon checks at each revocation and every second |
+| 1009 | An audio frame was too large |
+| 1011 | The media link closed |
 
 The media plane (what the accepted call carries):
 
@@ -6023,10 +6077,9 @@ The media plane (what the accepted call carries):
   `start_lane` or `IoError` via `start()`. Demo: `--example voice_call`.
 - **Multi-party mesh** (ADR-0042 design-bounds it at four participants), SFU,
   and browser access are recorded **ADR follow-ups**, not shipped.
-- **Media surface today:** the `x0x::voice` library module (adapters:
-  `X0xSignaling`, `X0xLinkTransport`), behind the `voice` cargo feature.
-  The REST/CLI surface above manages call lifecycle only; there is no GUI
-  call button yet.
+- **Media surface today:** `GET /calls/:id/media` above, and the `x0x::voice`
+  library module (adapters: `X0xSignaling`, `X0xLinkTransport`), both behind
+  the `voice` cargo feature. There is no GUI call button yet.
 
 ### GUI
 
