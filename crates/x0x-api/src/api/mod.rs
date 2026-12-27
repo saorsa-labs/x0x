@@ -1755,6 +1755,15 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         request: RequestSpec::None,
         retry_safe: false,
     },
+    EndpointDef {
+        method: Method::Get,
+        path: "/calls/:id/media",
+        cli_name: "call media",
+        description: "WebSocket carrying one accepted call's audio, data or rtcp frames; requires the durable owner token; 501 without the voice feature",
+        category: "calls",
+        request: RequestSpec::Fields(&[RequestField::query("type", false)]),
+        retry_safe: true,
+    },
     // ── MLS groups ──────────────────────────────────────────────────────
     EndpointDef {
         method: Method::Post,

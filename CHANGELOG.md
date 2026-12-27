@@ -4,6 +4,24 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Audio for accepted calls (`voice` builds only) — ADDITIVE API:** `GET /calls/:id/media?type=audio|data|rtcp` is a WebSocket that carries one accepted call's media. `x0x call media <call_id>` prints its URL. Default builds answer 501.
+  - It needs the durable owner token in the `Authorization` header, and a loopback `Origin` if one is sent.
+  - The call must be accepted, and its peer must pass the same trust, revocation and connect ACL gates as other media streams. Hangup closes the socket at once. The daemon rechecks the peer at each revocation and every second.
+  - The first frame sent or received moves the call from `connecting` to `active`.
+  - A daemon has one media session at a time. A second attach gets 409 `media_busy`.
+  - Each direction queues at most 64 frames and 4 MiB, and drops the oldest when full. There is no video.
+  - Rust: `CallRegistry::media_session` and `CallRegistry::media_flowing` are new.
+
+### Changed
+
+- **Media streams without a listener are reset:** a `WebRtcV1` stream that arrives when no media session is open is now reset, so the sender opens a new one. Before, it was held and never read, and that direction of the call stayed silent. `Agent::next_incoming_stream` no longer returns these streams; use `Agent::register_stream_acceptor`.
+
+### Fixed
+
+- **Voice capability adverts stop with the call:** `X0xLinkTransport::stop` now also stops the datagram advert retries, which could continue after the call ended.
+
 ## [0.70.0] - 2026-12-27
 
 ### Changed

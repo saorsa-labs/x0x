@@ -2542,6 +2542,14 @@ enum CallSub {
         /// Call id.
         call_id: String,
     },
+    /// Print the WebSocket URL that carries an accepted call's media.
+    Media {
+        /// Call id.
+        call_id: String,
+        /// Media lane: `audio`, `data` or `rtcp`.
+        #[arg(long = "type", value_name = "TYPE", default_value = "audio")]
+        media_type: String,
+    },
 }
 
 /// Remote exec sub-actions (`x0x exec sessions`, `x0x exec cancel <id>`, `x0x exec result <id>`).
@@ -5315,9 +5323,13 @@ async fn run(
             Some(CallSub::Hangup { call_id }) => {
                 commands::call::action(&client, &call_id, "hangup").await
             }
+            Some(CallSub::Media {
+                call_id,
+                media_type,
+            }) => commands::call::media(&client, &call_id, &media_type).await,
             None => {
                 let Some(agent_id) = agent_id else {
-                    anyhow::bail!("usage: x0x call <agent_id> [--video] | x0x call list|show|accept|reject|hangup <call_id>");
+                    anyhow::bail!("usage: x0x call <agent_id> [--video] | x0x call list|show|accept|reject|hangup|media <call_id>");
                 };
                 commands::call::create(&client, &agent_id, video).await
             }

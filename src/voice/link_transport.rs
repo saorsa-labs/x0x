@@ -1243,6 +1243,7 @@ impl LinkTransport for X0xLinkTransport {
         if let Some(lane) = self.datagram.lock().await.take() {
             lane.reader.abort();
             lane.advert_listener.abort();
+            lane.advert_retry.abort();
         }
         self.peer_datagram_capable.store(false, Ordering::SeqCst);
         // Finish each lane before dropping it. Dropping an unfinished

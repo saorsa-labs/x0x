@@ -28229,8 +28229,8 @@ impl Agent {
     /// Returns `None` when the accept loop has stopped (e.g. after shutdown).
     /// Protocols with a registered acceptor
     /// ([`Self::register_stream_acceptor`]) are routed there instead — this
-    /// default sink never sees them. Forward protocols without an acceptor
-    /// are reset instead of entering this sink.
+    /// default sink never sees them. Forward and media (`WebRtcV1`) protocols
+    /// without an acceptor are reset instead of entering this sink.
     pub async fn next_incoming_stream(&self) -> Option<streams::PeerStream> {
         let mut rx = self.stream_accept.receiver().lock().await;
         rx.recv().await
@@ -28248,7 +28248,7 @@ impl Agent {
     /// Exactly one acceptor may be live per protocol: a duplicate
     /// registration fails with
     /// [`error::NetworkError::StreamAcceptorConflict`]. Dropping the
-    /// acceptor deregisters it — subsequent forward streams are reset;
+    /// acceptor deregisters it — subsequent forward and media streams are reset;
     /// other protocols fall back to the default sink ([`Self::next_incoming_stream`]).
     ///
     /// # Errors

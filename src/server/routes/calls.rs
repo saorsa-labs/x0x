@@ -1,5 +1,5 @@
-//! Route handlers (`category: "calls"` in `src/api/mod.rs`) — ADR-0073
-//! slice 1: call lifecycle only, no media.
+//! Call lifecycle route handlers (`category: "calls"` in `src/api/mod.rs`).
+//! Media is in [`super::call_media`].
 //!
 //! The pure state machine and the access-control gates live in
 //! [`crate::calls`]; this module owns the daemon I/O: REST handlers, the
@@ -33,7 +33,7 @@ pub(in crate::server) struct CallCreateRequest {
     video: bool,
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
@@ -108,7 +108,7 @@ fn spawn_frame_send(state: &Arc<AppState>, peer: AgentId, frame: CallFrame, fail
     }
 }
 
-fn refusal_response(refusal: CallRefusal) -> axum::response::Response {
+pub(super) fn refusal_response(refusal: CallRefusal) -> axum::response::Response {
     (
         StatusCode::FORBIDDEN,
         Json(serde_json::json!({
@@ -120,7 +120,7 @@ fn refusal_response(refusal: CallRefusal) -> axum::response::Response {
         .into_response()
 }
 
-fn call_error_response(err: &CallError) -> axum::response::Response {
+pub(super) fn call_error_response(err: &CallError) -> axum::response::Response {
     let status = match err {
         CallError::NotFound => StatusCode::NOT_FOUND,
         CallError::InvalidState(_) => StatusCode::CONFLICT,

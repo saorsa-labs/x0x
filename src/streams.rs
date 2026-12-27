@@ -136,8 +136,9 @@ impl StreamAccept {
     }
 
     /// The dispatch channel for `protocol`: the registered acceptor's sender
-    /// when one is live, otherwise a closed channel for forward protocols
-    /// (so dispatch drops/resets the stream), or the default channel for others.
+    /// when one is live, otherwise a closed channel for forward, evidence and
+    /// media protocols (so dispatch drops/resets the stream), or the default
+    /// channel for others.
     /// The lookup runs in
     /// the per-stream dispatch task (after the prefix read), so registration
     /// ordering relative to in-flight streams is well-defined: a stream
@@ -157,7 +158,10 @@ impl StreamAccept {
                 // Never retain a forward handshake in the undrained default sink.
                 StreamProtocol::ForwardV1
                 | StreamProtocol::ForwardV2
-                | StreamProtocol::EvidenceV1 => tokio::sync::mpsc::channel(1).0,
+                | StreamProtocol::EvidenceV1
+                // A media lane opened before our side attaches must be reset, so
+                // the sender reopens it. A retained one never reaches the call.
+                | StreamProtocol::WebRtcV1 => tokio::sync::mpsc::channel(1).0,
                 _ => self.tx.clone(),
             })
     }
@@ -987,6 +991,22 @@ mod tests {
                 "{protocol:?} must reject delivery instead of retaining a waiting handshake"
             );
         }
+    }
+
+    /// A media stream that arrives before the call's media session attaches
+    /// must be reset, or that direction of the call stays silent.
+    #[test]
+    fn media_without_acceptor_rejects_delivery() {
+        let accept = std::sync::Arc::new(StreamAccept::new(8));
+        assert!(accept.sender_for(StreamProtocol::WebRtcV1).is_closed());
+        let consumer = accept
+            .register(StreamProtocol::WebRtcV1)
+            .expect("register media acceptor");
+        assert!(accept
+            .sender_for(StreamProtocol::WebRtcV1)
+            .same_channel(&consumer.tx));
+        drop(consumer);
+        assert!(accept.sender_for(StreamProtocol::WebRtcV1).is_closed());
     }
 
     #[test]

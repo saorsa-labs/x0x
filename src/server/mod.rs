@@ -5118,6 +5118,7 @@ fn build_api_router(state: &Arc<AppState>) -> Router {
         .route("/calls/:id/accept", post(routes::calls::call_accept))
         .route("/calls/:id/reject", post(routes::calls::call_reject))
         .route("/calls/:id/hangup", post(routes::calls::call_hangup))
+        .route("/calls/:id/media", get(routes::call_media::call_media))
         .route("/forwards", post(forward_add).get(forward_list))
         .route("/forwards/:local_addr", delete(forward_remove))
         .route("/streams", get(streams_diagnostics))
