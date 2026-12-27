@@ -9,7 +9,8 @@ All notable changes to this project will be documented in this file.
 - **Unattended self-upgrade no longer stops on a dropped log line (#2895):**
   - A line that the bounded stdout log queue dropped no longer fails the shutdown flush or holds the release. The daemon logs a warning and continues. Store, cache and log sink failures still stop the upgrade.
   - After a rollback that restored the binaries, the daemon removes the `upgrade-handoff.json` it wrote. Startup also removes one left by a held release, so `/health` no longer reports "restart pending".
-  - On macOS, the `x0x autostart` plist sends stdout to `/dev/null`, so the daemon logs to `<data_dir>/logs/x0xd.log` with rotation at 16 MiB. `<data_dir>/x0xd.log` keeps stderr only. Run `x0x autostart` again to update an installed plist.
+  - On macOS, the `x0x autostart` plist sends stdout to `/dev/null`, so the daemon logs to `<data_dir>/logs/x0xd.log` with rotation at 16 MiB. `<data_dir>/x0xd.log` keeps stderr only.
+  - Existing macOS autostart installs switch to the rotating `<data_dir>/logs/x0xd.log` automatically on upgrade. When stdout is `<data_dir>/x0xd.log`, the daemon writes its log to the rotating file instead, and falls back to stdout if it cannot open that file. This also applies to a daemon that `install.sh` started with `nohup`. Running `x0x autostart` again is optional and only updates the plist.
 
 ## [0.69.0] - 2026-12-26
 

@@ -102,6 +102,61 @@ fn x0xd_check_with_piped_stdout_or_journal_stream_skips_default_log_sink() {
     assert!(!data_dir.join("logs").exists());
 }
 
+#[cfg(unix)]
+fn run_check_with_legacy_stdout(home: &Path, config: &Path, data_dir: &Path) -> String {
+    let legacy_log = data_dir.join("x0xd.log");
+    let legacy = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&legacy_log)
+        .expect("open legacy log");
+    let status = base_check_command(home, config)
+        .stdout(legacy.try_clone().expect("dup legacy log"))
+        .stderr(legacy)
+        .status()
+        .expect("spawn x0xd --check with legacy stdout");
+    assert!(status.success(), "x0xd --check exited with {status}");
+    std::fs::read_to_string(&legacy_log).expect("read legacy log")
+}
+
+#[cfg(unix)]
+#[test]
+fn x0xd_check_with_legacy_log_stdout_moves_events_to_default_log_sink() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).expect("create data dir");
+    let config = write_test_config(dir.path(), &data_dir);
+
+    let legacy = run_check_with_legacy_stdout(dir.path(), &config, &data_dir);
+    assert!(
+        !legacy.contains("tracing subscriber initialised"),
+        "{legacy}"
+    );
+
+    let contents =
+        std::fs::read_to_string(data_dir.join("logs/x0xd.log")).expect("read default log");
+    assert!(
+        contents.contains("tracing subscriber initialised (file sink active)"),
+        "{contents}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn x0xd_check_with_legacy_log_stdout_keeps_stdout_when_default_sink_fails() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).expect("create data dir");
+    std::fs::write(data_dir.join("logs"), "not a directory").expect("block logs dir");
+    let config = write_test_config(dir.path(), &data_dir);
+
+    let legacy = run_check_with_legacy_stdout(dir.path(), &config, &data_dir);
+    assert!(
+        legacy.contains("tracing subscriber initialised"),
+        "{legacy}"
+    );
+}
+
 #[test]
 fn x0xd_check_with_explicit_log_dir_writes_per_pid_log() {
     let dir = tempfile::tempdir().expect("tempdir");

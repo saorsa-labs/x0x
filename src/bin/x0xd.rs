@@ -915,12 +915,13 @@ fn resolve_log_sink(
     explicit_log_dir: Option<&std::ffi::OsStr>,
     data_dir: &Path,
     stdout_is_null: bool,
+    legacy_log_stdout: bool,
     journal_stream_set: bool,
 ) -> LogSinkSelection {
     if let Some(dir) = explicit_log_dir.filter(|v| !v.is_empty()) {
         return LogSinkSelection::Explicit(PathBuf::from(dir));
     }
-    if stdout_is_null && !journal_stream_set {
+    if (stdout_is_null || legacy_log_stdout) && !journal_stream_set {
         return LogSinkSelection::Default(data_dir.join("logs"));
     }
     LogSinkSelection::StdoutOnly
@@ -1031,23 +1032,26 @@ fn init_logging(level: &str, format: &str, data_dir: &Path) -> Result<Vec<log_fl
     let stdout_is_terminal = std::io::IsTerminal::is_terminal(&std::io::stdout());
     // `X0X_LOG_DIR` = opt-in per-daemon log file. When set and writable, the
     // subscriber appends structured lines to `<dir>/x0xd-<pid>.log` in addition
-    // to stdout. Format (json vs pretty) follows the same `format` arg; this is
-    // the drop-detection substrate required by e2e_full_audit/e2e_stress.
+    // to stdout (unless stdout is the legacy log file). Format (json vs pretty)
+    // follows the same `format` arg; this is the drop-detection substrate
+    // required by e2e_full_audit/e2e_stress.
     let explicit_log_dir = std::env::var_os("X0X_LOG_DIR");
+    // Autostart plists from v0.69.0 and older send stdout to this file, which
+    // launchd never rotates (#2895).
+    let legacy_log_stdout = log_flush::stdout_matches_file(&data_dir.join("x0xd.log"));
     let sink_selection = resolve_log_sink(
         explicit_log_dir.as_deref(),
         data_dir,
         log_flush::stdout_is_null_device(),
+        legacy_log_stdout,
         log_flush::journal_stream_active(),
     );
     let sink_kind = sink_selection.kind();
 
     let (stdout_writer, stdout_guard) = log_flush::acknowledged(std::io::stdout())?;
-    let mut writers = vec![stdout_writer.clone()];
     let mut guards = vec![stdout_guard];
     let file_writer = match open_file_sink(&sink_selection, log_flush::DEFAULT_ROTATE_BYTES) {
         Ok(Some((path, writer, guard))) => {
-            writers.push(writer.clone());
             guards.push(guard);
             Some((path, writer))
         }
@@ -1061,12 +1065,18 @@ fn init_logging(level: &str, format: &str, data_dir: &Path) -> Result<Vec<log_fl
         }
     };
 
+    let stdout_replaced = legacy_log_stdout && file_writer.is_some();
+    let stdout_writer = (!stdout_replaced).then_some(stdout_writer);
+    let writers = stdout_writer
+        .iter()
+        .chain(file_writer.iter().map(|(_, writer)| writer))
+        .cloned()
+        .collect();
+
     let file_path_for_log = file_writer.as_ref().map(|(p, _)| p.display().to_string());
 
-    // Compose the subscriber so stdout ALWAYS receives events; the optional
-    // file sink is installed as a second fmt layer so it tees rather than
-    // replaces stdout. tracing-subscriber's layered Registry guarantees each
-    // layer gets every event that matches `filter`.
+    // Events go to stdout and, when configured, to the file sink. If stdout is
+    // the legacy log file, an open file sink replaces it.
     use tracing_subscriber::layer::SubscriberExt as _;
     use tracing_subscriber::util::SubscriberInitExt as _;
 
@@ -1081,21 +1091,24 @@ fn init_logging(level: &str, format: &str, data_dir: &Path) -> Result<Vec<log_fl
     // that inflates syslog and breaks grep.
     let stdout_ansi = log_ansi_enabled(stdout_is_terminal, std::env::var_os("NO_COLOR").is_some());
 
-    let stdout_layer: Box<dyn tracing_subscriber::Layer<_> + Send + Sync + 'static> =
-        if format == "json" {
-            Box::new(
-                tracing_subscriber::fmt::layer()
-                    .json()
-                    .with_ansi(false)
-                    .with_writer(stdout_writer),
-            )
-        } else {
-            Box::new(
-                tracing_subscriber::fmt::layer()
-                    .with_ansi(stdout_ansi)
-                    .with_writer(stdout_writer),
-            )
-        };
+    let stdout_layer = stdout_writer.map(
+        |writer| -> Box<dyn tracing_subscriber::Layer<_> + Send + Sync + 'static> {
+            if format == "json" {
+                Box::new(
+                    tracing_subscriber::fmt::layer()
+                        .json()
+                        .with_ansi(false)
+                        .with_writer(writer),
+                )
+            } else {
+                Box::new(
+                    tracing_subscriber::fmt::layer()
+                        .with_ansi(stdout_ansi)
+                        .with_writer(writer),
+                )
+            }
+        },
+    );
 
     let file_layer: Option<Box<dyn tracing_subscriber::Layer<_> + Send + Sync + 'static>> =
         match file_writer {
@@ -1506,34 +1519,46 @@ mod tests {
     }
 
     #[test]
-    fn default_log_sink_activates_only_for_null_stdout_without_journal_stream_and_explicit_wins() {
+    fn default_log_sink_needs_null_or_legacy_stdout_without_journal_stream_and_explicit_wins() {
         let data_dir = Path::new("/var/lib/x0x");
         assert_eq!(
-            resolve_log_sink(None, data_dir, true, false),
+            resolve_log_sink(None, data_dir, true, false, false),
             LogSinkSelection::Default(data_dir.join("logs"))
         );
         assert_eq!(
-            resolve_log_sink(Some(std::ffi::OsStr::new("")), data_dir, true, false),
+            resolve_log_sink(Some(std::ffi::OsStr::new("")), data_dir, true, false, false),
             LogSinkSelection::Default(data_dir.join("logs"))
         );
         assert_eq!(
-            resolve_log_sink(None, data_dir, true, true),
+            resolve_log_sink(None, data_dir, true, false, true),
             LogSinkSelection::StdoutOnly
         );
         assert_eq!(
-            resolve_log_sink(None, data_dir, false, false),
+            resolve_log_sink(None, data_dir, false, false, false),
             LogSinkSelection::StdoutOnly
         );
         assert_eq!(
-            resolve_log_sink(None, data_dir, false, true),
+            resolve_log_sink(None, data_dir, false, false, true),
+            LogSinkSelection::StdoutOnly
+        );
+        assert_eq!(
+            resolve_log_sink(None, data_dir, false, true, false),
+            LogSinkSelection::Default(data_dir.join("logs"))
+        );
+        assert_eq!(
+            resolve_log_sink(None, data_dir, false, true, true),
             LogSinkSelection::StdoutOnly
         );
         let explicit = std::ffi::OsStr::new("/custom/logs");
-        for (is_null, journal) in [(true, false), (true, true), (false, false), (false, true)] {
-            assert_eq!(
-                resolve_log_sink(Some(explicit), data_dir, is_null, journal),
-                LogSinkSelection::Explicit(PathBuf::from("/custom/logs"))
-            );
+        for is_null in [true, false] {
+            for legacy in [true, false] {
+                for journal in [true, false] {
+                    assert_eq!(
+                        resolve_log_sink(Some(explicit), data_dir, is_null, legacy, journal),
+                        LogSinkSelection::Explicit(PathBuf::from("/custom/logs"))
+                    );
+                }
+            }
         }
     }
 
@@ -1548,6 +1573,7 @@ mod tests {
                 None,
                 data_dir,
                 log_flush::fd_is_null_device(&dev_null),
+                false,
                 false
             ),
             LogSinkSelection::Default(data_dir.join("logs"))
@@ -1557,6 +1583,7 @@ mod tests {
                 None,
                 data_dir,
                 log_flush::fd_is_null_device(&dev_null),
+                false,
                 true
             ),
             LogSinkSelection::StdoutOnly
@@ -1564,13 +1591,25 @@ mod tests {
 
         let (_pipe_r, pipe_w) = std::io::pipe().expect("pipe");
         assert_eq!(
-            resolve_log_sink(None, data_dir, log_flush::fd_is_null_device(&pipe_w), false),
+            resolve_log_sink(
+                None,
+                data_dir,
+                log_flush::fd_is_null_device(&pipe_w),
+                false,
+                false
+            ),
             LogSinkSelection::StdoutOnly
         );
 
         let (sock_a, _sock_b) = std::os::unix::net::UnixStream::pair().expect("unix socket pair");
         assert_eq!(
-            resolve_log_sink(None, data_dir, log_flush::fd_is_null_device(&sock_a), false),
+            resolve_log_sink(
+                None,
+                data_dir,
+                log_flush::fd_is_null_device(&sock_a),
+                false,
+                false
+            ),
             LogSinkSelection::StdoutOnly
         );
 
@@ -1581,6 +1620,7 @@ mod tests {
                 None,
                 data_dir,
                 log_flush::fd_is_null_device(&regular),
+                false,
                 false
             ),
             LogSinkSelection::StdoutOnly
