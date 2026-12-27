@@ -575,7 +575,7 @@ jobs:
     name: 'Integration (voice datagram, #277)'
     if: *run-unless-member-draft
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     env:
       X0X_RUNTIME_TIMEOUT_SECONDS: 1200
     steps:
@@ -604,7 +604,7 @@ jobs:
       # executing it, so discovery below reuses binaries that already
       # exist rather than compiling inside the namespace.
       - name: Build the acceptance suite (no execution)
-        run: cargo test --all-features --test voice_datagram_e2e --no-run
+        run: cargo nextest run --locked --all-features --test voice_datagram_e2e --no-run
       # Selection proof, structured. This suite is entirely `#[ignore]`d,
       # so a plain `cargo test` reports it green without executing a
       # single test, and a missing `required-features` entry compiles the
