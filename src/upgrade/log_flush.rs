@@ -438,6 +438,20 @@ pub(crate) fn fd_is_null_device(fd: impl std::os::fd::AsFd) -> bool {
         && meta.rdev() == null_meta.rdev()
 }
 
+#[cfg(unix)]
+pub(crate) fn fd_matches_file(fd: impl std::os::fd::AsFd, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let Ok(owned) = fd.as_fd().try_clone_to_owned() else {
+        return false;
+    };
+    let (Ok(fd_meta), Ok(path_meta)) = (File::from(owned).metadata(), std::fs::metadata(path))
+    else {
+        return false;
+    };
+    fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino()
+}
+
 #[cfg(windows)]
 fn handle_is_null_or_invalid(stream: &impl std::os::windows::io::AsRawHandle) -> bool {
     let handle = stream.as_raw_handle();
@@ -455,6 +469,18 @@ pub(crate) fn stdout_is_null_device() -> bool {
     }
     #[cfg(not(any(unix, windows)))]
     {
+        false
+    }
+}
+
+pub(crate) fn stdout_matches_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        fd_matches_file(io::stdout(), path)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
         false
     }
 }
@@ -968,6 +994,22 @@ mod rotation_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let regular = File::create(dir.path().join("stdout.log")).expect("regular file");
         assert!(!fd_is_null_device(&regular));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fd_matches_file_only_for_the_same_existing_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("x0xd.log");
+        let other = dir.path().join("other.log");
+        let file = File::create(&path).expect("log file");
+        File::create(&other).expect("other file");
+
+        assert!(fd_matches_file(&file, &path));
+        assert!(fd_matches_file(file.try_clone().expect("dup"), &path));
+        assert!(fd_matches_file(File::open(&path).expect("reopen"), &path));
+        assert!(!fd_matches_file(&file, &other));
+        assert!(!fd_matches_file(&file, &dir.path().join("missing.log")));
     }
 
     #[cfg(unix)]

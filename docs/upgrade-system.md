@@ -1051,8 +1051,12 @@ own log to `<data_dir>/logs/x0xd.log` and rotates it at 16 MiB, with one old
 file (`x0xd.log.1`). `StandardErrorPath` is `<data_dir>/x0xd.log`, which holds
 panics and startup errors. For named instances `<data_dir>` ends in
 `x0x-<name>`. A plist from v0.69.0 or older sends both streams to
-`<data_dir>/x0xd.log`, which launchd never rotates; run `x0x autostart` again
-to replace it. A hand-migrated job logs wherever its own plist declares.
+`<data_dir>/x0xd.log`, which launchd never rotates. The daemon detects this and
+switches to the rotating `<data_dir>/logs/x0xd.log` automatically on upgrade;
+if it cannot open that file, it keeps logging to stdout. The old
+`<data_dir>/x0xd.log` is not truncated. Running `x0x autostart` again is
+optional cleanup for the plist itself. A hand-migrated job whose stdout is any
+other file logs wherever its own plist declares.
 
 Read it like this:
 
