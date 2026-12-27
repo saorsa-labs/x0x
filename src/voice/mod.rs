@@ -19,7 +19,9 @@
 //!   rides unreliable QUIC datagrams on the same peer connection once both
 //!   ends advertise the lane — falling back to the reliable stream
 //!   otherwise (ADR-0042 decision (c)); the jitter buffer stays mandatory
-//!   on the receive side.
+//!   on the receive side. Video and screen frames start with a
+//!   [`VideoFrameHeader`](crate::voice::VideoFrameHeader), whose keyframe flag
+//!   decides where a stream may start and what a full queue may drop.
 //!
 //! Both adapters sit **behind** the existing identity gate, trust
 //! evaluation, revocation checks, and the connect-ACL pair gate — voice
@@ -28,10 +30,15 @@
 //! the gates in both directions.
 
 mod link_transport;
+mod mux;
 mod signaling;
+mod video_frame;
 
 pub use link_transport::{VoiceLaneError, X0xLinkTransport};
+pub(crate) use mux::MediaMux;
 pub use signaling::{VoicePeerId, X0xSignaling};
+pub(crate) use video_frame::is_keyframe;
+pub use video_frame::{is_video_lane, VideoFrameHeader, VIDEO_FLAG_KEYFRAME};
 
 /// Which lane carries encoded audio (ADR-0042 c): the ordered reliable
 /// stream (default) or unreliable QUIC datagrams with automatic reliable

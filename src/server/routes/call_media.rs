@@ -19,7 +19,7 @@ use std::sync::Arc;
 /// Query parameters for `GET /calls/:id/media`.
 #[derive(Debug, Deserialize)]
 pub(in crate::server) struct CallMediaParams {
-    /// Media lane: `audio` (default), `data` or `rtcp`.
+    /// Media lane: `audio` (default), `video`, `screen`, `data` or `rtcp`.
     #[serde(default)]
     r#type: Option<String>,
 }
@@ -82,7 +82,10 @@ mod bridge {
     use super::*;
     use crate::calls::CallError;
     use crate::identity::AgentId;
-    use crate::voice::{AudioLaneMode, VoiceLaneError, X0xLinkTransport};
+    use crate::voice::{
+        is_keyframe, is_video_lane, AudioLaneMode, VideoFrameHeader, VoiceLaneError,
+        X0xLinkTransport,
+    };
     use axum::extract::ws::{close_code, CloseFrame, Message, WebSocket};
     use bytes::Bytes;
     use futures::{Sink, SinkExt as _, Stream, StreamExt as _};
@@ -127,10 +130,13 @@ mod bridge {
     const EMPTY_FRAME: Closed = (close_code::INVALID, "media frame is empty");
     const FRAME_TOO_LARGE: Closed = (close_code::SIZE, "media frame is too large");
     const BAD_AUDIO: Closed = (close_code::INVALID, "audio frame header is invalid");
+    const BAD_VIDEO: Closed = (close_code::INVALID, "video frame header is invalid");
 
     fn parse_lane(name: Option<&str>) -> Option<StreamType> {
         match name.unwrap_or("audio") {
             "audio" => Some(StreamType::Audio),
+            "video" => Some(StreamType::Video),
+            "screen" => Some(StreamType::Screen),
             "data" => Some(StreamType::Data),
             "rtcp" => Some(StreamType::RtcpFeedback),
             _ => None,
@@ -144,8 +150,11 @@ mod bridge {
         ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
     ) -> Response {
         let Some(lane) = parse_lane(lane.as_deref()) else {
-            return api_error(StatusCode::BAD_REQUEST, "type must be audio, data or rtcp")
-                .into_response();
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "type must be audio, video, screen, data or rtcp",
+            )
+            .into_response();
         };
         let admitted = state.calls.lock().await.media_session(&id);
         let (peer, ended) = match admitted {
@@ -167,13 +176,9 @@ mod bridge {
         if let Err(refusal) = state.agent.call_media_gate(&peer).await {
             return refusal_response(refusal);
         }
-        let mode = if lane == StreamType::Audio {
-            AudioLaneMode::Datagram
-        } else {
-            AudioLaneMode::Reliable
-        };
-        let mut link =
-            X0xLinkTransport::new(Arc::clone(&state.agent), peer).with_audio_lane_mode(mode);
+        let mut link = X0xLinkTransport::new(Arc::clone(&state.agent), peer)
+            .with_audio_lane_mode(AudioLaneMode::Datagram)
+            .with_lane(lane);
         match link.start_lane().await {
             Ok(()) => {}
             Err(e @ VoiceLaneError::SessionConflict) => {
@@ -295,6 +300,8 @@ mod bridge {
             && AudioDatagram::decode(Bytes::copy_from_slice(frame)).is_err()
         {
             Some(BAD_AUDIO)
+        } else if is_video_lane(lane) && VideoFrameHeader::decode(frame).is_none() {
+            Some(BAD_VIDEO)
         } else {
             None
         }
@@ -304,17 +311,53 @@ mod bridge {
     struct Queued {
         frames: VecDeque<Vec<u8>>,
         bytes: usize,
+        /// Video only: frames are dropped until the next keyframe.
+        awaiting_keyframe: bool,
+    }
+
+    impl Queued {
+        fn is_over(&self) -> bool {
+            self.frames.len() > MAX_QUEUED_FRAMES || self.bytes > MAX_QUEUED_BYTES
+        }
+
+        fn pop(&mut self) -> Option<Vec<u8>> {
+            let frame = self.frames.pop_front()?;
+            self.bytes -= frame.len();
+            Some(frame)
+        }
+
+        /// Drop frames up to the next keyframe. With none queued, wait for a
+        /// new one.
+        fn skip_to_keyframe(&mut self) {
+            while self.frames.front().is_some_and(|f| !is_keyframe(f)) {
+                self.pop();
+            }
+            self.awaiting_keyframe = self.frames.is_empty();
+        }
     }
 
     /// Bounded single-consumer frame queue that drops its oldest frames when
-    /// full: late media is worth less than fresh media.
-    #[derive(Default)]
+    /// full: late media is worth less than fresh media. A video queue drops
+    /// up to a keyframe, so it never yields a frame whose anchor it dropped.
     struct FrameQueue {
+        video: bool,
         queued: std::sync::Mutex<Queued>,
         ready: Notify,
     }
 
     impl FrameQueue {
+        fn new(lane: StreamType) -> Self {
+            let video = is_video_lane(lane);
+            Self {
+                video,
+                queued: std::sync::Mutex::new(Queued {
+                    awaiting_keyframe: video,
+                    ..Queued::default()
+                }),
+                ready: Notify::new(),
+            }
+        }
+
         fn lock(&self) -> std::sync::MutexGuard<'_, Queued> {
             self.queued
                 .lock()
@@ -324,26 +367,37 @@ mod bridge {
         fn push(&self, frame: Vec<u8>) {
             {
                 let mut q = self.lock();
+                if self.video {
+                    if is_keyframe(&frame) {
+                        q.awaiting_keyframe = false;
+                    } else if q.awaiting_keyframe {
+                        return;
+                    }
+                }
                 q.bytes += frame.len();
                 q.frames.push_back(frame);
-                while q.frames.len() > MAX_QUEUED_FRAMES || q.bytes > MAX_QUEUED_BYTES {
-                    let Some(stale) = q.frames.pop_front() else {
-                        break;
-                    };
-                    q.bytes -= stale.len();
+                while q.is_over() {
+                    q.pop();
+                    if self.video {
+                        q.skip_to_keyframe();
+                    }
                 }
             }
             self.ready.notify_one();
         }
 
+        /// The frame last popped was lost, so the video frames that need it
+        /// must not follow.
+        fn frame_lost(&self) {
+            if self.video {
+                self.lock().skip_to_keyframe();
+            }
+        }
+
         async fn pop(&self) -> Vec<u8> {
             loop {
-                {
-                    let mut q = self.lock();
-                    if let Some(frame) = q.frames.pop_front() {
-                        q.bytes -= frame.len();
-                        return frame;
-                    }
+                if let Some(frame) = self.lock().pop() {
+                    return frame;
                 }
                 self.ready.notified().await;
             }
@@ -369,8 +423,8 @@ mod bridge {
         let Ok(peer) = link.default_peer() else {
             return LINK_CLOSED;
         };
-        let to_link = FrameQueue::default();
-        let to_client = FrameQueue::default();
+        let to_link = FrameQueue::new(lane);
+        let to_client = FrameQueue::new(lane);
         let flowing = Notify::new();
 
         let read_client = async {
@@ -396,6 +450,7 @@ mod bridge {
                     Ok(()) => flowing.notify_one(),
                     Err(e) => {
                         tracing::debug!(target: "x0x::calls", error = %e, "media frame not sent");
+                        to_link.frame_lost();
                         tokio::time::sleep(SEND_RETRY_PAUSE).await;
                     }
                 }
@@ -405,6 +460,9 @@ mod bridge {
             loop {
                 match link.receive().await {
                     Ok((_, received, frame)) if received == lane => {
+                        if is_video_lane(lane) && VideoFrameHeader::decode(&frame).is_none() {
+                            continue;
+                        }
                         flowing.notify_one();
                         to_client.push(frame);
                     }
@@ -439,7 +497,9 @@ mod bridge {
 
     #[cfg(test)]
     mod tests {
-        use super::super::tests::{durable_ws_request, serve, state_with_call, PEER};
+        use super::super::tests::{
+            add_accepted_call, durable_ws_request, lane_ws_request, serve, state_with_call, PEER,
+        };
         use super::*;
         use crate::calls::CallState;
         use async_trait::async_trait;
@@ -462,7 +522,27 @@ mod bridge {
             .to_vec()
         }
 
+        fn video_frame(seq: u32, keyframe: bool, payload_len: usize) -> Vec<u8> {
+            VideoFrameHeader {
+                keyframe,
+                seq,
+                timestamp_ms: 33 * u64::from(seq),
+            }
+            .encode(&vec![0xAB; payload_len])
+        }
+
+        /// Sequence numbers of every queued frame.
+        fn queued_seqs(queue: &FrameQueue) -> Vec<u32> {
+            let q = queue.lock();
+            q.frames
+                .iter()
+                .map(|f| VideoFrameHeader::decode(f).expect("video header").seq)
+                .collect()
+        }
+
         struct FakeLink {
+            /// Sends to refuse before accepting any.
+            refusals: std::sync::atomic::AtomicUsize,
             sent: mpsc::UnboundedSender<(StreamType, Vec<u8>)>,
             inbound: tokio::sync::Mutex<mpsc::UnboundedReceiver<(StreamType, Vec<u8>)>>,
         }
@@ -503,6 +583,11 @@ mod bridge {
                 stream_type: StreamType,
                 data: &[u8],
             ) -> Result<(), LinkTransportError> {
+                use std::sync::atomic::Ordering::SeqCst;
+                let refuse = |left: usize| left.checked_sub(1);
+                if self.refusals.fetch_update(SeqCst, SeqCst, refuse).is_ok() {
+                    return Err(LinkTransportError::SendError("refused".to_owned()));
+                }
                 self.sent
                     .send((stream_type, data.to_vec()))
                     .map_err(|_| LinkTransportError::NotConnected)
@@ -530,6 +615,7 @@ mod bridge {
             let (sent_tx, mut sent) = mpsc::unbounded_channel();
             let (inbound_tx, inbound) = mpsc::unbounded_channel();
             let link = FakeLink {
+                refusals: 0.into(),
                 sent: sent_tx,
                 inbound: tokio::sync::Mutex::new(inbound),
             };
@@ -616,32 +702,171 @@ mod bridge {
                 frame_fault(StreamType::Data, &vec![0; MAX_FRAME_BYTES + 1]),
                 Some(FRAME_TOO_LARGE)
             );
+            for lane in [StreamType::Video, StreamType::Screen] {
+                assert_eq!(frame_fault(lane, &video_frame(1, false, 5_000)), None);
+                assert_eq!(frame_fault(lane, b"no video header"), Some(BAD_VIDEO));
+                assert_eq!(frame_fault(lane, &[]), Some(EMPTY_FRAME));
+            }
         }
 
         #[test]
-        fn video_is_not_a_lane() {
+        fn lane_names_map_to_pinned_wire_bytes() {
+            for (name, byte) in [
+                ("audio", 0x20),
+                ("video", 0x21),
+                ("screen", 0x22),
+                ("rtcp", 0x23),
+                ("data", 0x24),
+            ] {
+                assert_eq!(parse_lane(Some(name)).map(StreamType::as_u8), Some(byte));
+            }
             assert_eq!(parse_lane(None), Some(StreamType::Audio));
-            assert_eq!(parse_lane(Some("rtcp")), Some(StreamType::RtcpFeedback));
-            assert_eq!(parse_lane(Some("video")), None);
+            for name in ["", "Video", "signaling", "0x21"] {
+                assert_eq!(parse_lane(Some(name)), None, "{name}");
+            }
         }
 
         #[tokio::test]
         async fn a_full_queue_drops_the_oldest_frames() {
-            let queue = FrameQueue::default();
-            for n in 0..=MAX_QUEUED_FRAMES {
-                queue.push(vec![u8::try_from(n).expect("small"); 1]);
+            for lane in [
+                StreamType::Audio,
+                StreamType::RtcpFeedback,
+                StreamType::Data,
+            ] {
+                let queue = FrameQueue::new(lane);
+                for n in 0..=MAX_QUEUED_FRAMES {
+                    queue.push(vec![u8::try_from(n).expect("small"); 1]);
+                }
+                assert_eq!(queue.pop().await, vec![1]);
             }
-            assert_eq!(queue.pop().await, vec![1]);
 
-            let queue = FrameQueue::default();
+            let queue = FrameQueue::new(StreamType::Data);
             for n in 0..5u8 {
                 queue.push(vec![n; MAX_FRAME_BYTES]);
             }
             assert_eq!(queue.pop().await[0], 1);
-            assert_eq!(
-                queue.queued.lock().expect("queue").bytes,
-                MAX_QUEUED_BYTES - MAX_FRAME_BYTES
+            assert_eq!(queue.lock().bytes, MAX_QUEUED_BYTES - MAX_FRAME_BYTES);
+        }
+
+        #[test]
+        fn a_full_video_queue_drops_to_the_next_keyframe() {
+            for lane in [StreamType::Video, StreamType::Screen] {
+                let queue = FrameQueue::new(lane);
+                let limit = u32::try_from(MAX_QUEUED_FRAMES).expect("small");
+                for seq in 0..=limit {
+                    queue.push(video_frame(seq, seq == 0 || seq == 40, 10));
+                }
+                assert_eq!(queued_seqs(&queue), (40..=limit).collect::<Vec<_>>());
+            }
+        }
+
+        #[test]
+        fn a_full_video_queue_without_a_keyframe_waits_for_one() {
+            let queue = FrameQueue::new(StreamType::Video);
+            queue.push(video_frame(0, false, 10));
+            assert!(queued_seqs(&queue).is_empty(), "nothing anchors it");
+
+            let limit = u32::try_from(MAX_QUEUED_FRAMES).expect("small");
+            for seq in 1..=limit + 5 {
+                queue.push(video_frame(seq, seq == 1, 10));
+            }
+            assert!(queued_seqs(&queue).is_empty());
+            assert_eq!(queue.lock().bytes, 0);
+
+            queue.push(video_frame(100, true, 10));
+            queue.push(video_frame(101, false, 10));
+            assert_eq!(queued_seqs(&queue), [100, 101]);
+        }
+
+        #[test]
+        fn a_video_queue_over_its_byte_limit_drops_to_a_keyframe() {
+            let queue = FrameQueue::new(StreamType::Video);
+            let big = MAX_QUEUED_BYTES / 4;
+            for (seq, keyframe) in [(1, true), (2, false), (3, true), (4, false)] {
+                queue.push(video_frame(seq, keyframe, big));
+            }
+            assert_eq!(queued_seqs(&queue), [3, 4]);
+            assert!(queue.lock().bytes <= MAX_QUEUED_BYTES);
+        }
+
+        #[tokio::test]
+        async fn a_lost_video_frame_takes_its_dependents_with_it() {
+            let queue = FrameQueue::new(StreamType::Video);
+            for (seq, keyframe) in [(1, true), (2, false), (3, false), (4, true), (5, false)] {
+                queue.push(video_frame(seq, keyframe, 10));
+            }
+            queue.pop().await;
+            queue.frame_lost();
+            assert_eq!(queued_seqs(&queue), [4, 5]);
+            queue.frame_lost();
+            assert_eq!(queued_seqs(&queue), [4, 5], "a keyframe needs nothing");
+
+            queue.pop().await;
+            queue.pop().await;
+            queue.frame_lost();
+            queue.push(video_frame(6, false, 10));
+            assert!(queued_seqs(&queue).is_empty());
+
+            let data = FrameQueue::new(StreamType::Data);
+            data.push(vec![1]);
+            data.frame_lost();
+            assert_eq!(data.pop().await, vec![1], "other lanes are independent");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_refused_video_send_resumes_at_a_keyframe() {
+            let (sent_tx, mut sent) = mpsc::unbounded_channel();
+            let (inbound_tx, inbound) = mpsc::unbounded_channel();
+            let link = FakeLink {
+                refusals: 1.into(),
+                sent: sent_tx,
+                inbound: tokio::sync::Mutex::new(inbound),
+            };
+            let (client_tx, client_rx) =
+                futures::channel::mpsc::unbounded::<Result<Message, axum::Error>>();
+            let (mut sink, mut to_client) = futures::channel::mpsc::unbounded::<Message>();
+            for (seq, keyframe) in [(1, true), (2, false), (3, true), (4, false)] {
+                client_tx
+                    .unbounded_send(Ok(Message::Binary(video_frame(seq, keyframe, 10))))
+                    .expect("client frame");
+            }
+            for frame in [
+                b"no video header".to_vec(),
+                video_frame(8, false, 10),
+                video_frame(9, true, 10),
+            ] {
+                inbound_tx
+                    .send((StreamType::Video, frame))
+                    .expect("peer frame");
+            }
+
+            let session = run_bridge(
+                &link,
+                StreamType::Video,
+                client_rx,
+                &mut sink,
+                async {},
+                std::future::pending(),
             );
+            let drive = async {
+                for seq in [3, 4] {
+                    let expected = video_frame(seq, seq == 3, 10);
+                    assert_eq!(sent.recv().await, Some((StreamType::Video, expected)));
+                }
+                assert_eq!(
+                    to_client.next().await,
+                    Some(Message::Binary(video_frame(9, true, 10))),
+                    "the client starts at a keyframe"
+                );
+            };
+            tokio::time::timeout(WAIT, async {
+                tokio::select! {
+                    why = session => panic!("session ended: {why:?}"),
+                    () = drive => {}
+                }
+            })
+            .await
+            .expect("frames resume");
         }
 
         async fn close_code_of(
@@ -679,15 +904,39 @@ mod bridge {
         }
 
         #[tokio::test]
-        async fn one_session_per_agent_and_hangup_closes_it() {
+        async fn lanes_and_calls_attach_side_by_side_until_hangup() {
+            const LANES: [&str; 5] = ["audio", "video", "screen", "rtcp", "data"];
             let (state, _dir, id) = state_with_call(true).await;
             let addr = serve(Arc::clone(&state)).await;
-            let request = || durable_ws_request(&state, addr, &id);
 
-            let (mut ws, _) = tokio_tungstenite::connect_async(request())
-                .await
-                .expect("attach");
-            assert_eq!(refused(request()).await, (409, "media_busy".to_owned()));
+            let mut lanes = Vec::new();
+            for lane in LANES {
+                let request = lane_ws_request(&state, addr, &id, lane);
+                let (ws, _) = tokio_tungstenite::connect_async(request)
+                    .await
+                    .expect("attach");
+                lanes.push(ws);
+            }
+            for lane in LANES {
+                let request = lane_ws_request(&state, addr, &id, lane);
+                assert_eq!(refused(request).await, (409, "media_busy".to_owned()));
+            }
+
+            let other = "c2".repeat(16);
+            add_accepted_call(&state, AgentId([0x6A; 32]), 0x6B, &other).await;
+            let (mut other_ws, _) =
+                tokio_tungstenite::connect_async(durable_ws_request(&state, addr, &other))
+                    .await
+                    .expect("a call with another peer attaches");
+            // WHY: a stream proves the machine, not the agent, so two agents
+            // on one machine cannot share a lane.
+            let co_resident = "c3".repeat(16);
+            add_accepted_call(&state, AgentId([0x7A; 32]), 0x6B, &co_resident).await;
+            assert_eq!(
+                refused(durable_ws_request(&state, addr, &co_resident)).await,
+                (409, "media_busy".to_owned())
+            );
+
             assert_eq!(
                 state.calls.lock().await.get(&id).expect("call").state,
                 CallState::Connecting,
@@ -700,10 +949,22 @@ mod bridge {
                 .await
                 .hangup(&id, now_ms())
                 .expect("hangup");
-            assert_eq!(close_code_of(&mut ws).await, close_code::NORMAL);
+            for ws in &mut lanes {
+                assert_eq!(close_code_of(ws).await, close_code::NORMAL);
+            }
             assert_eq!(
-                refused(request()).await,
+                refused(durable_ws_request(&state, addr, &id)).await,
                 (409, "call_not_accepted".to_owned())
+            );
+
+            other_ws
+                .send(tungstenite::Message::Text("hi".into()))
+                .await
+                .expect("the other call is still attached");
+            assert_eq!(
+                close_code_of(&mut other_ws).await,
+                close_code::UNSUPPORTED,
+                "one call's hangup must not close another's media"
             );
             tokio::time::timeout(WAIT, async {
                 loop {
@@ -717,7 +978,7 @@ mod bridge {
                 }
             })
             .await
-            .expect("the closed session releases the media acceptor");
+            .expect("the last session releases the media acceptor");
         }
 
         #[tokio::test]
@@ -793,13 +1054,8 @@ mod tests {
 
     pub(super) const PEER: AgentId = AgentId([0x5A; 32]);
 
-    /// Offline daemon state holding one incoming call from a trusted peer.
-    pub(super) async fn state_with_call(
-        accepted: bool,
-    ) -> (Arc<AppState>, tempfile::TempDir, String) {
-        let (state, dir) = crate::server::routes::named_groups::tests::secure_endpoint_test_state()
-            .await
-            .expect("test state");
+    /// Trust `peer` and announce it on `machine`, so it passes the gates.
+    async fn make_reachable(state: &AppState, peer: AgentId, machine: u8) {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
@@ -809,8 +1065,8 @@ mod tests {
             .insert_discovered_agent_for_testing(crate::DiscoveredAgent {
                 self_name: None,
                 cert_digest: None,
-                agent_id: PEER,
-                machine_id: MachineId([0x5B; 32]),
+                agent_id: peer,
+                machine_id: MachineId([machine; 32]),
                 user_id: None,
                 addresses: Vec::new(),
                 announced_at: now,
@@ -827,7 +1083,30 @@ mod tests {
                 agent_public_key: Vec::new(),
             })
             .await;
-        state.agent.set_contact_trusted_for_testing(PEER).await;
+        state.agent.set_contact_trusted_for_testing(peer).await;
+    }
+
+    /// Add an accepted incoming call from a new trusted peer.
+    #[cfg_attr(not(feature = "voice"), allow(dead_code))]
+    pub(super) async fn add_accepted_call(state: &AppState, peer: AgentId, machine: u8, id: &str) {
+        make_reachable(state, peer, machine).await;
+        let media = MediaKinds {
+            audio: true,
+            video: true,
+        };
+        let mut calls = state.calls.lock().await;
+        calls.on_invite(peer, Ok(()), id, media, 1);
+        calls.accept(id, &[], 2).expect("accept");
+    }
+
+    /// Offline daemon state holding one incoming call from a trusted peer.
+    pub(super) async fn state_with_call(
+        accepted: bool,
+    ) -> (Arc<AppState>, tempfile::TempDir, String) {
+        let (state, dir) = crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+            .await
+            .expect("test state");
+        make_reachable(&state, PEER, 0x5B).await;
         let id = "c1".repeat(16);
         let media = MediaKinds {
             audio: true,
@@ -837,7 +1116,7 @@ mod tests {
             let mut calls = state.calls.lock().await;
             calls.on_invite(PEER, Ok(()), &id, media, 1);
             if accepted {
-                calls.accept(&id, 2).expect("accept");
+                calls.accept(&id, &[], 2).expect("accept");
             }
         }
         (state, dir, id)
@@ -871,7 +1150,17 @@ mod tests {
         addr: std::net::SocketAddr,
         id: &str,
     ) -> WsRequest {
-        let mut request = format!("ws://{addr}/calls/{id}/media?type=audio")
+        lane_ws_request(state, addr, id, "audio")
+    }
+
+    #[cfg_attr(not(feature = "voice"), allow(dead_code))]
+    pub(super) fn lane_ws_request(
+        state: &AppState,
+        addr: std::net::SocketAddr,
+        id: &str,
+        lane: &str,
+    ) -> WsRequest {
+        let mut request = format!("ws://{addr}/calls/{id}/media?type={lane}")
             .into_client_request()
             .expect("request");
         request.headers_mut().insert(
@@ -968,7 +1257,7 @@ mod tests {
         assert_eq!(
             status_of(
                 &state,
-                &format!("/calls/{id}/media?type=video"),
+                &format!("/calls/{id}/media?type=signaling"),
                 Some(&state.api_token),
                 None
             )

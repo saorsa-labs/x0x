@@ -71,6 +71,34 @@ const MAX_REFUSED_EVENT_PEERS: usize = 64;
 /// Ended calls retained for `GET /calls` (oldest pruned first).
 pub const MAX_ENDED_RETAINED: usize = 32;
 
+/// Most entries kept from a `video_codecs` list.
+pub const MAX_VIDEO_CODECS: usize = 16;
+
+/// Longest `video_codecs` entry, in bytes.
+pub const MAX_VIDEO_CODEC_LEN: usize = 64;
+
+/// Whether a `video_codecs` list is within bounds: at most
+/// [`MAX_VIDEO_CODECS`] entries of 1 to [`MAX_VIDEO_CODEC_LEN`] printable
+/// ASCII characters. The names themselves are for the applications.
+#[must_use]
+pub fn valid_video_codecs(codecs: &[String]) -> bool {
+    codecs.len() <= MAX_VIDEO_CODECS
+        && codecs.iter().all(|codec| {
+            (1..=MAX_VIDEO_CODEC_LEN).contains(&codec.len())
+                && codec.bytes().all(|b| b.is_ascii_graphic())
+        })
+}
+
+/// The list to keep from a peer. One out of bounds counts as absent, so it
+/// cannot stop the call from ringing.
+fn peer_video_codecs(codecs: &[String]) -> Vec<String> {
+    if valid_video_codecs(codecs) {
+        codecs.to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
 /// Media kinds a call carries. Slice 1 always requests audio; `video` is
 /// the caller's choice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +109,25 @@ pub struct MediaKinds {
     /// Video requested.
     #[serde(default)]
     pub video: bool,
+}
+
+/// What an invite asks for. [`MediaKinds`] alone converts into an offer that
+/// names no video codecs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallOffer<'a> {
+    /// Requested media kinds.
+    pub media: MediaKinds,
+    /// Video codecs the caller can use, best first.
+    pub video_codecs: &'a [String],
+}
+
+impl From<MediaKinds> for CallOffer<'_> {
+    fn from(media: MediaKinds) -> Self {
+        Self {
+            media,
+            video_codecs: &[],
+        }
+    }
 }
 
 /// One `x0x_call_*` lifecycle frame. Unknown fields are ignored so richer
@@ -96,6 +143,9 @@ pub enum CallFrame {
         call_id: String,
         /// Requested media kinds.
         media: MediaKinds,
+        /// Video codecs the caller can use, best first.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        video_codecs: Vec<String>,
     },
     /// Callee → caller: answered.
     #[serde(rename = "x0x_call_accept")]
@@ -104,6 +154,9 @@ pub enum CallFrame {
         call_id: String,
         /// Media kinds the callee accepts.
         media: MediaKinds,
+        /// Video codecs the callee chose from the caller's list, best first.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        video_codecs: Vec<String>,
     },
     /// Callee → caller: declined.
     #[serde(rename = "x0x_call_reject")]
@@ -264,6 +317,12 @@ pub struct CallSnapshot {
     pub direction: CallDirection,
     /// Requested media kinds.
     pub media: MediaKinds,
+    /// Video codecs the caller offered, best first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub video_codecs: Vec<String>,
+    /// Video codecs the callee accepted, best first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub accepted_video_codecs: Vec<String>,
     /// Lifecycle state.
     pub state: CallState,
     /// Set iff `state == ended`.
@@ -356,6 +415,8 @@ struct CallRecord {
     peer: AgentId,
     direction: CallDirection,
     media: MediaKinds,
+    video_codecs: Vec<String>,
+    accepted_video_codecs: Vec<String>,
     state: CallState,
     reason: Option<EndReason>,
     created_at_ms: u64,
@@ -453,12 +514,16 @@ impl CallRegistry {
     ///
     /// # Errors
     /// [`CallError::TooManyCalls`] when [`MAX_LIVE_CALLS`] are live.
-    pub fn start_outgoing(
+    pub fn start_outgoing<'a>(
         &mut self,
         peer: AgentId,
-        media: MediaKinds,
+        offer: impl Into<CallOffer<'a>>,
         now_ms: u64,
     ) -> Result<(CallFrame, Vec<CallEvent>), CallError> {
+        let CallOffer {
+            media,
+            video_codecs,
+        } = offer.into();
         if self.live_count() >= MAX_LIVE_CALLS {
             return Err(CallError::TooManyCalls);
         }
@@ -469,6 +534,8 @@ impl CallRegistry {
                 peer,
                 direction: CallDirection::Outgoing,
                 media,
+                video_codecs: video_codecs.to_vec(),
+                accepted_video_codecs: Vec::new(),
                 state: CallState::Ringing,
                 reason: None,
                 created_at_ms: now_ms,
@@ -478,7 +545,12 @@ impl CallRegistry {
         );
         self.prune_ended();
         let event = CallEvent::State(self.snapshot_of(&call_id)?);
-        Ok((CallFrame::Invite { call_id, media }, vec![event]))
+        let invite = CallFrame::Invite {
+            call_id,
+            media,
+            video_codecs: video_codecs.to_vec(),
+        };
+        Ok((invite, vec![event]))
     }
 
     /// **The ring decision.** Handle an inbound invite from `caller` whose
@@ -488,14 +560,18 @@ impl CallRegistry {
     /// local `call.state{ended: refused}` event is returned, at most once
     /// per peer per [`REFUSED_EVENT_INTERVAL_MS`]. Nothing is sent back to a
     /// refused caller (no trust-state leak).
-    pub fn on_invite(
+    pub fn on_invite<'a>(
         &mut self,
         caller: AgentId,
         gate: Result<(), CallRefusal>,
         call_id: &str,
-        media: MediaKinds,
+        offer: impl Into<CallOffer<'a>>,
         now_ms: u64,
     ) -> Vec<CallEvent> {
+        let CallOffer {
+            media,
+            video_codecs,
+        } = offer.into();
         self.stats.invites_received = self.stats.invites_received.saturating_add(1);
         if let Err(refusal) = gate {
             self.count_refusal(refusal);
@@ -509,6 +585,8 @@ impl CallRegistry {
                 peer: hex::encode(caller.0),
                 direction: CallDirection::Incoming,
                 media,
+                video_codecs: Vec::new(),
+                accepted_video_codecs: Vec::new(),
                 state: CallState::Ended,
                 reason: Some(EndReason::Refused),
                 refusal: Some(refusal),
@@ -537,6 +615,8 @@ impl CallRegistry {
                 peer: caller,
                 direction: CallDirection::Incoming,
                 media,
+                video_codecs: peer_video_codecs(video_codecs),
+                accepted_video_codecs: Vec::new(),
                 state: CallState::Ringing,
                 reason: None,
                 created_at_ms: now_ms,
@@ -565,13 +645,14 @@ impl CallRegistry {
     }
 
     /// Answer a ringing incoming call. Returns the peer and the accept
-    /// frame to send.
+    /// frame to send, which names `video_codecs` as the accepted ones.
     ///
     /// # Errors
     /// [`CallError::NotFound`] / [`CallError::InvalidState`].
     pub fn accept(
         &mut self,
         call_id: &str,
+        video_codecs: &[String],
         now_ms: u64,
     ) -> Result<(AgentId, CallFrame, Vec<CallEvent>), CallError> {
         let rec = self.calls.get_mut(call_id).ok_or(CallError::NotFound)?;
@@ -579,6 +660,7 @@ impl CallRegistry {
             return Err(CallError::InvalidState(rec.state));
         }
         rec.state = CallState::Connecting;
+        rec.accepted_video_codecs = video_codecs.to_vec();
         rec.updated_at_ms = now_ms;
         let (peer, media) = (rec.peer, rec.media);
         let event = CallEvent::State(self.snapshot_of(call_id)?);
@@ -587,6 +669,7 @@ impl CallRegistry {
             CallFrame::Accept {
                 call_id: call_id.to_owned(),
                 media,
+                video_codecs: video_codecs.to_vec(),
             },
             vec![event],
         ))
@@ -713,10 +796,11 @@ impl CallRegistry {
         }
         let (direction, state, media) = (rec.direction, rec.state, rec.media);
         match frame {
-            CallFrame::Accept { .. } => {
+            CallFrame::Accept { video_codecs, .. } => {
                 if direction == CallDirection::Outgoing && state == CallState::Ringing {
                     if let Some(rec) = self.calls.get_mut(call_id) {
                         rec.state = CallState::Connecting;
+                        rec.accepted_video_codecs = peer_video_codecs(video_codecs);
                         rec.updated_at_ms = now_ms;
                     }
                     return FrameOutcome {
@@ -851,6 +935,8 @@ fn snapshot(call_id: &str, r: &CallRecord) -> CallSnapshot {
         peer: hex::encode(r.peer.0),
         direction: r.direction,
         media: r.media,
+        video_codecs: r.video_codecs.clone(),
+        accepted_video_codecs: r.accepted_video_codecs.clone(),
         state: r.state,
         reason: r.reason,
         refusal: None,
@@ -1300,14 +1386,14 @@ mod tests {
         assert_eq!(ev[0].snapshot().state, CallState::Ringing);
         assert_eq!(ev[0].snapshot().direction, CallDirection::Outgoing);
         let wire = CallFrame::decode(&invite.encode().expect("encode")).expect("decode");
-        let CallFrame::Invite { call_id, media } = wire else {
+        let CallFrame::Invite { call_id, media, .. } = wire else {
             panic!("expected invite, got {wire:?}");
         };
 
         let ev = b.on_invite(alice, Ok(()), &call_id, media, T0 + 10);
         assert!(has_incoming(&ev));
 
-        let (to, accept, ev) = b.accept(&call_id, T0 + 20).expect("accept");
+        let (to, accept, ev) = b.accept(&call_id, &[], T0 + 20).expect("accept");
         assert_eq!(to, alice);
         assert_eq!(ev[0].snapshot().state, CallState::Connecting);
         let out = a.on_remote_frame(bob, &accept, T0 + 30);
@@ -1330,7 +1416,7 @@ mod tests {
             Err(CallError::InvalidState(CallState::Ended))
         );
         assert_eq!(
-            b.accept(&call_id, T0 + 60).map(|_| ()),
+            b.accept(&call_id, &[], T0 + 60).map(|_| ()),
             Err(CallError::InvalidState(CallState::Ended))
         );
     }
@@ -1353,7 +1439,7 @@ mod tests {
         // The caller cannot "accept" its own outgoing call.
         let (invite2, _) = a.start_outgoing(bob, AV, T0).expect("start");
         assert!(matches!(
-            a.accept(invite2.call_id(), T0),
+            a.accept(invite2.call_id(), &[], T0),
             Err(CallError::InvalidState(_))
         ));
     }
@@ -1386,7 +1472,11 @@ mod tests {
         assert!(frames.is_empty());
 
         // A late accept after the caller's timeout gets a hangup back.
-        let late = CallFrame::Accept { call_id, media: AV };
+        let late = CallFrame::Accept {
+            call_id,
+            media: AV,
+            video_codecs: Vec::new(),
+        };
         let out = a.on_remote_frame(bob, &late, T0 + INVITE_TIMEOUT_MS + 1);
         assert!(matches!(out.reply, Some(CallFrame::Hangup { .. })));
         assert!(out.events.is_empty());
@@ -1465,7 +1555,7 @@ mod tests {
         assert!(has_incoming(&reg.on_invite(peer, Ok(()), &id(2), AV, T0)));
         assert!(reg.on_invite(peer, Ok(()), &id(3), AV, T0).is_empty());
 
-        reg.accept(&id(1), T0).expect("accept");
+        reg.accept(&id(1), &[], T0).expect("accept");
         assert!(has_incoming(&reg.on_invite(peer, Ok(()), &id(4), AV, T0)));
         reg.reject(&id(2), T0).expect("reject");
         assert!(has_incoming(&reg.on_invite(peer, Ok(()), &id(5), AV, T0)));
@@ -1605,6 +1695,7 @@ mod tests {
                 audio: true,
                 video: false,
             },
+            video_codecs: Vec::new(),
         };
         let payload = frame.encode().expect("encode");
         assert!(payload.starts_with(b"x0x-voice-sig-v1\n"));
@@ -1624,6 +1715,7 @@ mod tests {
                 CallFrame::Accept {
                     call_id: id(1),
                     media: AV,
+                    video_codecs: Vec::new(),
                 },
             ),
             (
@@ -1669,6 +1761,71 @@ mod tests {
         advert.extend_from_slice(br#"{"type":"x0x_datagram_cap","datagram":true}"#);
         assert_eq!(CallFrame::decode(&advert), None);
         assert_eq!(CallFrame::decode(br#"{"type":"x0x_call_invite"}"#), None);
+    }
+
+    #[test]
+    fn video_codecs_are_offered_accepted_and_reported() {
+        let codecs = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        let (offer, chosen) = (codecs(&["vp8", "avc1.42E01F", "av1"]), codecs(&["vp8"]));
+        let (mut a, mut b) = (CallRegistry::new(), CallRegistry::new());
+        let over_wire = |frame: &CallFrame| {
+            CallFrame::decode(&frame.encode().expect("encode")).expect("decode")
+        };
+
+        let offered = CallOffer {
+            media: AV,
+            video_codecs: &offer,
+        };
+        let (invite, _) = a.start_outgoing(agent(2), offered, T0).expect("start");
+        let CallFrame::Invite {
+            call_id,
+            media,
+            video_codecs,
+        } = over_wire(&invite)
+        else {
+            panic!("expected an invite");
+        };
+        let received = CallOffer {
+            media,
+            video_codecs: &video_codecs,
+        };
+        let ev = b.on_invite(agent(1), Ok(()), &call_id, received, T0);
+        assert_eq!(ev[0].snapshot().video_codecs, offer);
+
+        let (_, accept, _) = b.accept(&call_id, &chosen, T0).expect("accept");
+        let json = serde_json::to_value(&accept).expect("json");
+        assert_eq!(json["video_codecs"], serde_json::json!(["vp8"]));
+        a.on_remote_frame(agent(2), &over_wire(&accept), T0);
+        for reg in [&a, &b] {
+            let json = serde_json::to_value(reg.get(&call_id)).expect("json");
+            assert_eq!(json["video_codecs"], serde_json::json!(offer));
+            assert_eq!(json["accepted_video_codecs"], serde_json::json!(["vp8"]));
+        }
+    }
+
+    #[test]
+    fn out_of_bounds_peer_codecs_are_dropped_and_the_call_still_rings() {
+        let too_many = vec!["vp8".to_owned(); MAX_VIDEO_CODECS + 1];
+        assert!(valid_video_codecs(&too_many[1..]));
+        for (n, bad) in [
+            too_many,
+            vec![String::new()],
+            vec!["v".repeat(MAX_VIDEO_CODEC_LEN + 1)],
+            vec!["vp8\n".to_owned()],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(!valid_video_codecs(&bad), "{bad:?}");
+            let mut reg = CallRegistry::new();
+            let offer = CallOffer {
+                media: AV,
+                video_codecs: &bad,
+            };
+            let ev = reg.on_invite(agent(1), Ok(()), &id(n as u8), offer, T0);
+            assert!(has_incoming(&ev));
+            assert!(ev[0].snapshot().video_codecs.is_empty());
+        }
     }
 
     /// #980 (ADR-0073 × ADR-0070): the inbound call gate admits a caller
@@ -2459,7 +2616,7 @@ mod tests {
         );
         assert!(reg.media_flowing(&id(1), T0).is_none());
 
-        reg.accept(&id(1), T0 + 1).expect("accept");
+        reg.accept(&id(1), &[], T0 + 1).expect("accept");
         let (session_peer, ended) = reg.media_session(&id(1)).expect("accepted call");
         assert_eq!(session_peer, peer);
         assert!(!ended.is_cancelled());
@@ -2484,7 +2641,7 @@ mod tests {
         let mut reg = CallRegistry::new();
         for (n, remote) in [(1, true), (2, false)] {
             reg.on_invite(peer, Ok(()), &id(n), AV, T0);
-            reg.accept(&id(n), T0).expect("accept");
+            reg.accept(&id(n), &[], T0).expect("accept");
             let (_, ended) = reg.media_session(&id(n)).expect("accepted call");
             if remote {
                 let hangup = CallFrame::Hangup {

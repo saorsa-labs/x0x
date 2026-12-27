@@ -1707,7 +1707,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "call",
         description: "Ring an agent (audio, optionally video); callee must pass trust and connect-ACL gates",
         category: "calls",
-        request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID"), RequestField::body("video", false)]),
+        request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID"), RequestField::body("video", false), RequestField::body_as("video_codecs", false, "--video-codec")]),
         retry_safe: false,
     },
     EndpointDef {
@@ -1734,7 +1734,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "call accept",
         description: "Answer a ringing incoming call",
         category: "calls",
-        request: RequestSpec::None,
+        request: RequestSpec::Fields(&[RequestField::body_as("video_codecs", false, "--video-codec")]),
         retry_safe: false,
     },
     EndpointDef {
@@ -1759,7 +1759,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         method: Method::Get,
         path: "/calls/:id/media",
         cli_name: "call media",
-        description: "WebSocket carrying one accepted call's audio, data or rtcp frames; requires the durable owner token; 501 without the voice feature",
+        description: "WebSocket carrying one accepted call's audio, video, screen, data or rtcp frames; requires the durable owner token; 501 without the voice feature",
         category: "calls",
         request: RequestSpec::Fields(&[RequestField::query("type", false)]),
         retry_safe: true,

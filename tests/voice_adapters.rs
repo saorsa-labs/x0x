@@ -22,7 +22,7 @@ use saorsa_webrtc_core::link_transport::{LinkTransport, LinkTransportError, Stre
 use saorsa_webrtc_core::signaling::{SignalingMessage, SignalingTransport};
 use tempfile::TempDir;
 use x0x::network::NetworkConfig;
-use x0x::voice::{AudioLaneMode, X0xLinkTransport, X0xSignaling};
+use x0x::voice::{AudioLaneMode, VideoFrameHeader, X0xLinkTransport, X0xSignaling};
 use x0x::DiscoveredAgent;
 
 fn loopback_network_config() -> NetworkConfig {
@@ -442,13 +442,12 @@ async fn connect_acl_denies_unlisted_datagram_lane() {
     }
 }
 
-/// Single-acceptor rule (Codex review finding 2): exactly ONE consumer
-/// may register `WebRtcV1` per agent, so a second concurrent call on the
-/// same agent cannot start today. The trait must return a typed conflict,
-/// leave the first session able to carry a frame, and release the acceptor
-/// on stop so the refused transport can start afterward.
+/// Two sessions with one peer cannot share a lane, because the media wire
+/// names no call. The trait must return a typed conflict, leave the first
+/// session able to carry a frame, and release the lanes on stop so the refused
+/// transport can start afterward.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "two-agent loopback acceptor-conflict proof; binds UDP. Integration tier."]
+#[ignore = "two-agent loopback lane-conflict proof; binds UDP. Integration tier."]
 async fn second_concurrent_call_fails_typed_and_stop_self_heals() {
     let dir = TempDir::new().expect("tmpdir");
     let (alice, bob) = trusted_pair(&dir)
@@ -464,13 +463,12 @@ async fn second_concurrent_call_fails_typed_and_stop_self_heals() {
         .await
         .expect("first session claims the acceptor");
 
-    // A second concurrent call on the SAME agent (any remote) hits the
-    // single-acceptor rule: typed rejection, not a stringly error and
-    // not a silent takeover.
+    // A second session on the same lanes with the same peer: typed
+    // rejection, not a stringly error and not a silent takeover.
     let mut second = X0xLinkTransport::new(Arc::clone(&alice), bob.agent_id());
     match second.start().await {
         Err(LinkTransportError::SessionConflict(message)) => {
-            assert!(message.contains("acceptor"), "conflict keeps context");
+            assert!(message.contains("lane"), "conflict keeps context");
         }
         other => panic!("expected SessionConflict, got: {other:?}"),
     }
@@ -494,12 +492,68 @@ async fn second_concurrent_call_fails_typed_and_stop_self_heals() {
     first
         .stop()
         .await
-        .expect("first session stops (releases acceptor)");
+        .expect("first session stops (releases its lanes)");
 
     second.start().await.expect("released session restarts");
     let _ = second.stop().await;
     let _ = receiver.stop().await;
 
+    alice.shutdown().await;
+    bob.shutdown().await;
+}
+
+/// Sessions on different lanes with one peer share the acceptor, and each
+/// receives only its own lane.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "two-agent loopback lane mux proof; binds UDP. Integration tier."]
+async fn sessions_on_different_lanes_run_side_by_side() {
+    const LANES: [StreamType; 3] = [
+        StreamType::Video,
+        StreamType::Screen,
+        StreamType::RtcpFeedback,
+    ];
+    let dir = TempDir::new().expect("tmpdir");
+    let (alice, bob) = trusted_pair(&dir)
+        .await
+        .expect("two-agent UDP fixture must start for the lane mux proof");
+
+    let mut sessions = Vec::new();
+    for lane in LANES {
+        let mut from = X0xLinkTransport::new(Arc::clone(&alice), bob.agent_id()).with_lane(lane);
+        let mut to = X0xLinkTransport::new(Arc::clone(&bob), alice.agent_id()).with_lane(lane);
+        from.start().await.expect("sender starts");
+        to.start().await.expect("receiver starts");
+        sessions.push((lane, from, to));
+    }
+
+    let header = VideoFrameHeader {
+        keyframe: true,
+        seq: 1,
+        timestamp_ms: 0,
+    };
+    for (lane, from, _) in &sessions {
+        let peer = from.default_peer().expect("default peer");
+        let frame = header.encode(&[lane.as_u8(); 100_000]);
+        from.send(&peer, *lane, &frame).await.expect("lane sends");
+        let refused = from.send(&peer, StreamType::Audio, b"other lane").await;
+        assert!(matches!(
+            refused,
+            Err(LinkTransportError::InvalidStreamType(0x20))
+        ));
+    }
+    for (lane, _, to) in &sessions {
+        let (_, received, frame) = tokio::time::timeout(Duration::from_secs(10), to.receive())
+            .await
+            .expect("lane delivers within deadline")
+            .expect("receiver remains healthy");
+        assert_eq!(received, *lane);
+        assert_eq!(frame, header.encode(&[lane.as_u8(); 100_000]));
+    }
+
+    for (_, mut from, mut to) in sessions {
+        from.stop().await.expect("sender stops");
+        to.stop().await.expect("receiver stops");
+    }
     alice.shutdown().await;
     bob.shutdown().await;
 }

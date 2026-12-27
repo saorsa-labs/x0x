@@ -47,9 +47,11 @@ use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 use crate::identity::AgentId;
-use crate::streams::{PeerStream, StreamProtocol};
+use crate::streams::StreamProtocol;
 use crate::Agent;
 
+use super::mux::{MediaClaim, Route};
+use super::video_frame::{is_keyframe, is_video_lane};
 use super::VOICE_SIGNALING_DM_PREFIX;
 
 /// Bound on the inbound frame queue. Media consumers drain continuously;
@@ -65,12 +67,6 @@ const INBOUND_QUEUE_DEPTH: usize = 1024;
 /// Must be at least [`MAX_FRAME_BYTES`], or a maximum-size frame could
 /// never be queued.
 const INBOUND_QUEUE_BYTES: usize = 4 * 1024 * 1024;
-
-/// Concurrent inbound lane readers per transport. Each may hold one frame
-/// (up to [`MAX_FRAME_BYTES`]) outside [`INBOUND_QUEUE_BYTES`]. A session
-/// uses one lane per [`StreamType`] (five); the rest covers lanes the peer
-/// has replaced whose readers have not yet seen the reset.
-const MAX_INBOUND_LANES: usize = 16;
 
 /// Read step for a frame body. Memory grows with bytes received, so a
 /// peer that only declares a length pins at most this much.
@@ -94,21 +90,25 @@ const MAX_FRAME_BYTES: u32 = 1024 * 1024;
 /// defaults (serde-defaulted), so richer future adverts still parse here.
 const DATAGRAM_ADVERT_TYPE: &str = "x0x_datagram_cap";
 
+/// Every lane, in wire order.
+const ALL_LANES: [StreamType; 5] = [
+    StreamType::Audio,
+    StreamType::Video,
+    StreamType::Screen,
+    StreamType::RtcpFeedback,
+    StreamType::Data,
+];
+
 /// Typed lane-setup errors for [`X0xLinkTransport`]. The trait's
-/// [`LinkTransportError`] is upstream's stringly enum; the single-acceptor
-/// conflict is an x0x condition callers must be able to `match` on.
+/// [`LinkTransportError`] is upstream's stringly enum; a lane conflict is an
+/// x0x condition callers must be able to `match` on.
 #[derive(Debug, thiserror::Error)]
 pub enum VoiceLaneError {
-    /// Another live WebRtcV1 session already holds this agent's single
-    /// stream acceptor (the single-acceptor rule in
-    /// [`Agent::register_stream_acceptor`]). A second concurrent call on
-    /// the same agent cannot start until the first session's `stop()`
-    /// releases the acceptor. A shared daemon-level acceptor that demuxes
-    /// inbound lanes to per-call sessions is the recorded follow-up (see
-    /// the WP3 report addendum) — until it lands, concurrent second
-    /// calls fail fast and typed instead of silently stealing or sharing
-    /// the acceptor.
-    #[error("WebRtcV1 stream acceptor already held by a concurrent call session on this agent")]
+    /// Another live session holds one of the requested lanes with this peer
+    /// or its machine, or other code holds the `WebRtcV1` acceptor. The media
+    /// wire names a lane but no call, so two such sessions could not be told
+    /// apart. Sessions with other peers, or on other lanes, do not conflict.
+    #[error("media lane already held by another session with this peer")]
     SessionConflict,
     /// Other setup failure (acceptor registration or transport error).
     #[error("lane setup failed: {0}")]
@@ -143,7 +143,12 @@ const ADVERT_RETRY_ATTEMPTS: usize = 10;
 /// frames.
 const ADVERT_SEND_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Per-write bound on the reliable lane: a stream whose connection died
+/// Bytes of a frame that must be accepted within one
+/// [`RELIABLE_WRITE_BOUND`], so a large keyframe on a slow uplink is not
+/// taken for a dead lane.
+const WRITE_CHUNK: usize = 16 * 1024;
+
+/// Bound on a reliable-lane write that makes no progress: a stream whose connection died
 /// mid-churn does not ERROR — its flow control simply stops progressing
 /// and `write_all` awaits forever (observed as an 18-of-50 stall when
 /// the advert DM churn replaced the connection underneath the lane). A
@@ -252,28 +257,67 @@ impl<S: AsyncWrite + Unpin> OutboundStream<S> {
         self.last_write_at.duration_since(self.opened_at) >= LANE_STEADY_AFTER
     }
 
-    /// Write queued frames in order, retaining each in the replay window as
-    /// it lands so an eviction mid-queue replays exactly the frames not
-    /// known to have been delivered.
+    /// Write queued frames in order. With `retain`, keep each in the replay
+    /// window as it lands so an eviction mid-queue replays exactly the frames
+    /// not known to have been delivered.
     ///
     /// A stream whose connection died mid-churn does not error — flow
     /// control simply stops progressing and `write_all` awaits forever —
-    /// so each frame is bounded and a stall is reported as a failure.
-    async fn write_queued(&mut self, queue: &mut VecDeque<ReplayFrame>) -> Result<(), String> {
+    /// so each chunk is bounded and a stall is reported as a failure.
+    async fn write_queued(
+        &mut self,
+        queue: &mut VecDeque<ReplayFrame>,
+        retain: bool,
+    ) -> Result<(), String> {
         while let Some(frame) = queue.front().cloned() {
-            match tokio::time::timeout(RELIABLE_WRITE_BOUND, self.io.write_all(&frame)).await {
-                Ok(Ok(())) => {
-                    queue.pop_front();
-                    push_bounded(&mut self.window, &mut self.window_bytes, frame);
-                    self.last_write_at = Instant::now();
-                }
-                Ok(Err(e)) => return Err(e.to_string()),
-                Err(_) => {
-                    return Err("write exceeded bound — connection likely replaced".to_owned())
+            for chunk in frame.chunks(WRITE_CHUNK) {
+                match tokio::time::timeout(RELIABLE_WRITE_BOUND, self.io.write_all(chunk)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => return Err(e.to_string()),
+                    Err(_) => {
+                        return Err("write exceeded bound — connection likely replaced".to_owned())
+                    }
                 }
             }
+            queue.pop_front();
+            if retain {
+                push_bounded(&mut self.window, &mut self.window_bytes, frame);
+            }
+            self.last_write_at = Instant::now();
         }
         Ok(())
+    }
+}
+
+/// How a lost frame affects the frames after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameKind {
+    /// Stands alone, so it may be replayed on a replacement stream.
+    Independent,
+    /// Video that decodes without any earlier frame.
+    Keyframe,
+    /// Video that needs every frame since the last keyframe.
+    Delta,
+}
+
+impl FrameKind {
+    fn of(lane: StreamType, frame: &[u8]) -> Self {
+        if !is_video_lane(lane) {
+            Self::Independent
+        } else if is_keyframe(frame) {
+            Self::Keyframe
+        } else {
+            Self::Delta
+        }
+    }
+}
+
+/// QUIC send priority of a lane. Audio and feedback go ahead of queued video
+/// on the same connection; other streams keep QUIC's default of 0.
+fn lane_priority(lane: StreamType) -> i32 {
+    match lane {
+        StreamType::Audio | StreamType::RtcpFeedback => 1,
+        StreamType::Video | StreamType::Screen | StreamType::Data => 0,
     }
 }
 
@@ -328,9 +372,14 @@ impl<S: AsyncWrite + Unpin> OutboundLane<S> {
     /// failed one at most once. Frames replayed are added to `resent`.
     ///
     /// On `Err` the lane does not keep `frame`; the caller may retry it.
+    ///
+    /// Video is never replayed, because a replay can start between keyframes.
+    /// A video stream starts at a keyframe: a delta frame with no open stream
+    /// is an `Err`, and the caller must continue from its next keyframe.
     async fn send<F, Fut>(
         &mut self,
         frame: ReplayFrame,
+        kind: FrameKind,
         resent: &AtomicU64,
         mut open: F,
     ) -> Result<(), LinkTransportError>
@@ -341,6 +390,10 @@ impl<S: AsyncWrite + Unpin> OutboundLane<S> {
         let mut cause = "backing off after repeated stream failures".to_owned();
         for _ in 0..2 {
             if self.stream.is_none() {
+                if kind == FrameKind::Delta {
+                    cause = "a video stream must start at a keyframe".to_owned();
+                    break;
+                }
                 if self.retry_at.is_some_and(|at| Instant::now() < at) {
                     break;
                 }
@@ -365,7 +418,8 @@ impl<S: AsyncWrite + Unpin> OutboundLane<S> {
             let mut queue = VecDeque::from([Arc::clone(&frame)]);
             let replayed = requeue_salvaged(std::mem::take(&mut self.salvaged), &mut queue);
             resent.fetch_add(replayed, Ordering::Relaxed);
-            let Err(error) = stream.write_queued(&mut queue).await else {
+            let retain = kind == FrameKind::Independent;
+            let Err(error) = stream.write_queued(&mut queue, retain).await else {
                 return Ok(());
             };
             // `frame` is last in the queue, so it is always still there.
@@ -376,7 +430,7 @@ impl<S: AsyncWrite + Unpin> OutboundLane<S> {
                 error = %error,
                 salvaged = self.salvaged.len(),
                 failures = self.failures,
-                "reliable lane failed; retained frames kept for replay"
+                "reliable lane failed"
             );
             cause = error;
         }
@@ -454,31 +508,36 @@ struct DatagramSession {
 
 /// One queued inbound frame, holding its share of the byte budget until
 /// the consumer takes it.
-struct InboundFrame {
-    peer: PeerConnection,
-    stream_type: StreamType,
-    data: Vec<u8>,
+pub(super) struct InboundFrame {
+    pub(super) peer: PeerConnection,
+    pub(super) stream_type: StreamType,
+    pub(super) data: Vec<u8>,
     _budget: OwnedSemaphorePermit,
 }
 
 /// Producer side of the inbound queue, bounded by [`INBOUND_QUEUE_DEPTH`]
 /// frames and [`INBOUND_QUEUE_BYTES`] payload bytes.
 #[derive(Clone)]
-struct InboundQueue {
+pub(super) struct InboundQueue {
     tx: mpsc::Sender<InboundFrame>,
     budget: Arc<Semaphore>,
 }
 
 impl InboundQueue {
-    fn new() -> (Self, mpsc::Receiver<InboundFrame>) {
+    pub(super) fn new() -> (Self, mpsc::Receiver<InboundFrame>) {
         let (tx, rx) = mpsc::channel(INBOUND_QUEUE_DEPTH);
         let budget = Arc::new(Semaphore::new(INBOUND_QUEUE_BYTES));
         (Self { tx, budget }, rx)
     }
 
+    /// Resolves when the transport is dropped.
+    pub(super) async fn closed(&self) {
+        self.tx.closed().await;
+    }
+
     /// Queue a frame, waiting for both bounds. `Err` means the transport
     /// was dropped.
-    async fn push(
+    pub(super) async fn push(
         &self,
         peer: PeerConnection,
         stream_type: StreamType,
@@ -504,7 +563,7 @@ impl InboundQueue {
 
 /// Read one `u32-BE length ‖ payload` frame. `None` ends the lane: EOF,
 /// a read error, or a length outside `1..=MAX_FRAME_BYTES`.
-async fn read_frame<R>(recv: &mut R) -> Option<Vec<u8>>
+pub(super) async fn read_frame<R>(recv: &mut R) -> Option<Vec<u8>>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
@@ -534,10 +593,12 @@ pub struct X0xLinkTransport {
     lanes: Mutex<HashMap<u8, OutboundLane<LaneStream>>>,
     inbound_queue: InboundQueue,
     inbound: Mutex<mpsc::Receiver<InboundFrame>>,
-    inbound_lanes: Arc<Semaphore>,
     accepted_peers_tx: mpsc::Sender<PeerConnection>,
     accepted_peers: Mutex<mpsc::Receiver<PeerConnection>>,
-    acceptor_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Lanes this transport carries; see [`Self::with_lane`].
+    lane_types: Vec<StreamType>,
+    /// Those lanes' share of the agent's acceptor, while running.
+    claim: Mutex<Option<MediaClaim>>,
     /// Configured audio lane mode. Default [`AudioLaneMode::Reliable`]
     /// preserves the V1.2 wire behavior; see [`Self::with_audio_lane_mode`].
     audio_lane: AudioLaneMode,
@@ -575,10 +636,10 @@ impl X0xLinkTransport {
             lanes: Mutex::new(HashMap::new()),
             inbound_queue,
             inbound: Mutex::new(inbound_rx),
-            inbound_lanes: Arc::new(Semaphore::new(MAX_INBOUND_LANES)),
             accepted_peers_tx: accepted_tx,
             accepted_peers: Mutex::new(accepted_rx),
-            acceptor_task: Mutex::new(None),
+            lane_types: ALL_LANES.to_vec(),
+            claim: Mutex::new(None),
             audio_lane: AudioLaneMode::default(),
             peer_datagram_capable: Arc::new(AtomicBool::new(false)),
             datagram: Mutex::new(None),
@@ -617,6 +678,17 @@ impl X0xLinkTransport {
         self
     }
 
+    /// Carry only `lane`, so that other transports can carry the remaining
+    /// lanes with the same peer. By default a transport carries all five.
+    ///
+    /// The lanes of one transport share its inbound queue and send lock.
+    /// Give a bulk lane its own transport to keep it from delaying the others.
+    #[must_use]
+    pub fn with_lane(mut self, lane: StreamType) -> Self {
+        self.lane_types = vec![lane];
+        self
+    }
+
     /// The configured audio lane mode.
     #[must_use]
     pub fn audio_lane_mode(&self) -> AudioLaneMode {
@@ -652,18 +724,16 @@ impl X0xLinkTransport {
     /// Typed lane setup (what [`LinkTransport::start`] does, with the
     /// x0x-typed error preserved for callers that must match on it).
     ///
-    /// Registers the agent's single `WebRtcV1` stream acceptor, starts
-    /// the inbound stream pump, and — in [`AudioLaneMode::Datagram`] —
-    /// brings up the gated datagram lane (non-fatal on failure: audio
-    /// keeps the reliable stream). A second concurrent call on the same
-    /// agent fails with [`VoiceLaneError::SessionConflict`] (the
-    /// single-acceptor rule in [`Agent::register_stream_acceptor`]);
-    /// `stop()` releases the acceptor so a later session can start.
+    /// Claims this transport's lanes with its peer on the agent's shared
+    /// `WebRtcV1` acceptor and — in [`AudioLaneMode::Datagram`] — brings up
+    /// the gated datagram lane (non-fatal on failure: audio keeps the
+    /// reliable stream). `stop()` releases the lanes so a later session can
+    /// start.
     ///
     /// # Errors
     ///
-    /// [`VoiceLaneError::SessionConflict`] when another live session
-    /// holds the acceptor; [`VoiceLaneError::Setup`] for other
+    /// [`VoiceLaneError::SessionConflict`] when another live session holds
+    /// one of the lanes; [`VoiceLaneError::Setup`] for other
     /// registration/transport failures.
     pub async fn start_lane(&mut self) -> Result<(), VoiceLaneError> {
         if self.running.swap(true, Ordering::SeqCst) {
@@ -679,38 +749,24 @@ impl X0xLinkTransport {
     }
 
     async fn start_lane_inner(&mut self) -> Result<(), VoiceLaneError> {
-        let mut acceptor = self
-            .agent
-            .register_stream_acceptor(StreamProtocol::WebRtcV1)
-            .map_err(|e| match e {
-                crate::error::NetworkError::StreamAcceptorConflict { .. } => {
-                    VoiceLaneError::SessionConflict
-                }
-                other => VoiceLaneError::Setup(other.to_string()),
-            })?;
-        let remote = self.remote;
-        let inbound_queue = self.inbound_queue.clone();
-        let inbound_lanes = Arc::clone(&self.inbound_lanes);
-        let accepted_tx = self.accepted_peers_tx.clone();
-        let task = tokio::spawn(async move {
-            while let Some(stream) = acceptor.next().await {
-                tokio::spawn(Self::drive_inbound_stream(
-                    stream,
-                    remote,
-                    Arc::clone(&inbound_lanes),
-                    inbound_queue.clone(),
-                    accepted_tx.clone(),
-                ));
-            }
-        });
-        *self.acceptor_task.lock().await = Some(task);
+        let machine = self.remote_machine().await;
+        let route = Route {
+            remote: self.remote,
+            machine,
+            lanes: self.lane_types.clone(),
+            queue: self.inbound_queue.clone(),
+            accepted: self.accepted_peers_tx.clone(),
+        };
+        let claim = self.agent.media_mux.claim(&self.agent, route).await?;
+        *self.claim.lock().await = Some(claim);
 
         // ADR-0042 (c): bring up the unreliable datagram lane when the
         // local mode asks for it. Failure is non-fatal — audio keeps the
         // reliable stream (the fallback) — but it is loud: a Datagram
         // pin that silently degrades is a latency bug.
-        if self.audio_lane == AudioLaneMode::Datagram {
-            if let Err(e) = self.setup_datagram_lane().await {
+        let carries_audio = self.lane_types.contains(&StreamType::Audio);
+        if carries_audio && self.audio_lane == AudioLaneMode::Datagram {
+            if let Err(e) = self.setup_datagram_lane(machine).await {
                 tracing::warn!(
                     target: "voice",
                     error = %e,
@@ -719,6 +775,18 @@ impl X0xLinkTransport {
             }
         }
         Ok(())
+    }
+
+    /// The remote's machine, by the authority rule the stream gate uses
+    /// (ADR 0115 §2).
+    async fn remote_machine(&self) -> Option<crate::identity::MachineId> {
+        let routing = {
+            let cache = self.agent.identity_discovery_cache.read().await;
+            cache.get(&self.remote).map(|entry| entry.machine_id)
+        };
+        self.agent
+            .authorized_routing_machine(&self.remote, routing)
+            .await
     }
 
     /// The fixed remote agent this transport talks to.
@@ -739,64 +807,6 @@ impl X0xLinkTransport {
         }
     }
 
-    /// Reader loop for one inbound stream: demux the [`StreamType`] byte,
-    /// then forward length-prefixed frames until EOF/error.
-    async fn drive_inbound_stream(
-        mut stream: PeerStream,
-        remote: AgentId,
-        lanes: Arc<Semaphore>,
-        inbound_queue: InboundQueue,
-        accepted_tx: mpsc::Sender<PeerConnection>,
-    ) {
-        // The identity gate admits any trusted peer, but this transport is
-        // one 1:1 call: only the configured remote may feed it. QUIC proves
-        // the machine, not the opening agent, so match against every agent
-        // on it; `agent()` is only the first and could be a co-resident.
-        // An agentless stream matches nothing and fails closed.
-        if !stream.peer_agents().contains(&remote) {
-            tracing::warn!(
-                target: "voice",
-                peer = %hex::encode(stream.peer().0),
-                "media stream is not from this call's remote agent; lane dropped"
-            );
-            return;
-        }
-        let Ok(_lane) = lanes.try_acquire_owned() else {
-            tracing::warn!(
-                target: "voice",
-                cap = MAX_INBOUND_LANES,
-                "too many concurrent inbound media lanes; lane dropped"
-            );
-            return;
-        };
-        let peer_conn = PeerConnection {
-            peer_id: hex::encode(remote.0),
-            remote_addr: placeholder_addr(),
-        };
-        let recv = stream.recv_mut();
-
-        let mut ty = [0u8; 1];
-        if recv.read_exact(&mut ty).await.is_err() {
-            return;
-        }
-        let Some(stream_type) = StreamType::try_from_u8(ty[0]) else {
-            tracing::warn!(target: "voice", byte = ty[0], "unknown media StreamType; lane dropped");
-            return;
-        };
-        // Surface the accepted peer once per inbound lane (accept() feed).
-        let _ = accepted_tx.try_send(peer_conn.clone());
-
-        while let Some(frame) = read_frame(recv).await {
-            if inbound_queue
-                .push(peer_conn.clone(), stream_type, frame)
-                .await
-                .is_err()
-            {
-                return; // transport dropped
-            }
-        }
-    }
-
     /// Bring up the unreliable datagram lane (ADR-0042 c): open the
     /// gated connection seam, start the inbound datagram reader, then
     /// advertise capability to the peer over the signaling DM channel.
@@ -807,7 +817,12 @@ impl X0xLinkTransport {
     /// before a reader exists. Any failure here is non-fatal by design:
     /// audio keeps the reliable lane (the ADR-0042 fallback) and the
     /// caller logs.
-    async fn setup_datagram_lane(&self) -> Result<(), LinkTransportError> {
+    ///
+    /// `claimed` is the machine this session claimed its lanes for.
+    async fn setup_datagram_lane(
+        &self,
+        claimed: Option<crate::identity::MachineId>,
+    ) -> Result<(), LinkTransportError> {
         let conn = self
             .agent
             .open_peer_datagram_lane(&self.remote)
@@ -826,22 +841,17 @@ impl X0xLinkTransport {
             return Ok(()); // already up (start is idempotent)
         }
 
-        // Resolve the gate-cleared machine for the advert binding check
-        // (the same cache and authority rule the gate used, ADR 0115 §2:
-        // the route counts only when an authority store confirms it; a
-        // changed binding here can only fail-safe — adverts stop matching
-        // and audio stays reliable).
-        let routing = {
-            let cache = self.agent.identity_discovery_cache.read().await;
-            cache.get(&self.remote).map(|entry| entry.machine_id)
-        };
+        // Resolve the gate-cleared machine for the advert binding check. A
+        // changed binding here can only fail-safe — adverts stop matching and
+        // audio stays reliable. It must also be the claimed machine: only
+        // that claim keeps a second session from reading the same datagrams.
         let machine = self
-            .agent
-            .authorized_routing_machine(&self.remote, routing)
+            .remote_machine()
             .await
+            .filter(|machine| Some(*machine) == claimed)
             .ok_or_else(|| {
                 LinkTransportError::IoError(
-                    "remote binding vanished after lane gate — datagram lane not started"
+                    "remote binding changed during lane setup — datagram lane not started"
                         .to_owned(),
                 )
             })?;
@@ -876,16 +886,16 @@ impl X0xLinkTransport {
         // wire format carries no sender field) — parity with the
         // reliable stream path, which also has no per-stream sender
         // discriminator. ACCEPTED v1 TRUST BOUNDARY (Codex r2): the
-        // single-acceptor `SessionConflict` rule (one call session per
-        // agent per connection) bounds the datagram injection surface
+        // `SessionConflict` rule (one audio session per peer machine, so
+        // per connection) bounds the datagram injection surface
         // to a co-located agent on the SAME machine under the SAME
         // daemon custody — i.e. an actor already inside the daemon's
         // process trust domain, identical to every other DM/stream
         // control path. A per-datagram wire discriminator and a
         // connection-level dispatcher are recorded follow-ups (upstream
-        // saorsa-webrtc wire v2 + the daemon demux hub), deliberately
-        // not built in v1. Revocation mid-call does NOT tear the reader
-        // down: no cheap revocation hook exists, and accepted byte-streams
+        // saorsa-webrtc wire v2), deliberately not built in v1.
+        // Revocation mid-call does NOT tear the reader down: no cheap
+        // revocation hook exists, and accepted byte-streams
         // behave identically (gates run at open/accept time only).
         //
         // Replay stance (v1): in-call duplicates/replays are absorbed by
@@ -1092,6 +1102,10 @@ impl X0xLinkTransport {
     /// discarding bytes belonging to frames earlier calls had already
     /// been told were sent.
     ///
+    /// Video and screen lanes are the exception: they are never replayed.
+    /// After an `Err` there, continue from the next keyframe (see
+    /// [`OutboundLane::send`]).
+    ///
     /// Retention is bounded by [`LANE_REPLAY_MAX_FRAMES`] /
     /// [`LANE_REPLAY_MAX_BYTES`] per lane; past that the oldest frames
     /// age out of the window (see [`LANE_REPLAY_MAX_FRAMES`]).
@@ -1124,9 +1138,12 @@ impl X0xLinkTransport {
         lanes
             .entry(stream_type.as_u8())
             .or_insert_with(OutboundLane::new)
-            .send(frame, &self.replay_frames_resent, || {
-                self.open_lane_stream(stream_type)
-            })
+            .send(
+                frame,
+                FrameKind::of(stream_type, data),
+                &self.replay_frames_resent,
+                || self.open_lane_stream(stream_type),
+            )
             .await
     }
 
@@ -1144,6 +1161,8 @@ impl X0xLinkTransport {
             .open_peer_stream(&self.remote, StreamProtocol::WebRtcV1)
             .await
             .map_err(|e| LinkTransportError::SendError(format!("open WebRtcV1 lane: {e}")))?;
+        // Fails only on a closed stream, which the prefix write reports.
+        let _ = stream.send_mut().set_priority(lane_priority(stream_type));
         match tokio::time::timeout(
             RELIABLE_WRITE_BOUND,
             stream.send_mut().write_all(&[stream_type.as_u8()]),
@@ -1220,17 +1239,11 @@ impl X0xLinkTransport {
 
 impl Drop for X0xLinkTransport {
     fn drop(&mut self) {
-        // Best-effort leak guard (Codex review P2): `stop()` is the
-        // clean, awaited teardown (its awaited abort is what guarantees
-        // the acceptor's deregistration); `Drop` cannot await, so abort
-        // what is abortable without blocking. A contended lock means a
-        // task is mid-operation — the runtime finishes it and the
-        // channel-close then ends its loop.
-        if let Ok(mut guard) = self.acceptor_task.try_lock() {
-            if let Some(task) = guard.take() {
-                task.abort();
-            }
-        }
+        // Best-effort leak guard (Codex review P2): `stop()` is the clean,
+        // awaited teardown; `Drop` cannot await, so abort what is abortable
+        // without blocking. A contended lock means a task is mid-operation —
+        // the runtime finishes it and the channel-close then ends its loop.
+        // Dropping `claim` frees this transport's lanes.
         if let Ok(mut guard) = self.datagram.try_lock() {
             if let Some(lane) = guard.take() {
                 lane.reader.abort();
@@ -1245,7 +1258,7 @@ impl Drop for X0xLinkTransport {
     }
 }
 
-fn placeholder_addr() -> SocketAddr {
+pub(super) fn placeholder_addr() -> SocketAddr {
     // x0x addresses peers by identity; the socket address in
     // `PeerConnection` is informational only for this transport.
     SocketAddr::from(([127, 0, 0, 1], 0))
@@ -1310,13 +1323,8 @@ impl LinkTransport for X0xLinkTransport {
 
     async fn stop(&mut self) -> Result<(), LinkTransportError> {
         self.running.store(false, Ordering::SeqCst);
-        if let Some(task) = self.acceptor_task.lock().await.take() {
-            task.abort();
-            // Await the aborted task so its `StreamAcceptor` (whose Drop
-            // deregisters the protocol) is gone before `stop()` returns
-            // — a restart after stop must not race the release, or it
-            // would spuriously hit `SessionConflict`.
-            let _ = task.await;
+        if let Some(claim) = self.claim.lock().await.take() {
+            claim.release().await;
         }
         if let Some(lane) = self.datagram.lock().await.take() {
             lane.reader.abort();
@@ -1372,6 +1380,9 @@ impl LinkTransport for X0xLinkTransport {
         stream_type: StreamType,
         data: &[u8],
     ) -> Result<(), LinkTransportError> {
+        if !self.lane_types.contains(&stream_type) {
+            return Err(LinkTransportError::InvalidStreamType(stream_type.as_u8()));
+        }
         // ADR-0042 (c): encoded audio rides unreliable datagrams once
         // BOTH ends advertised the lane; everything else (and audio
         // before/without the advert exchange) keeps the reliable stream.
@@ -1481,6 +1492,7 @@ async fn drive_datagram_reader<S, C>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::voice::VideoFrameHeader;
 
     #[test]
     fn webrtc_protocol_byte_is_pinned() {
@@ -1597,12 +1609,35 @@ mod tests {
                 .is_err()
         );
     }
+
     #[test]
-    fn audio_stream_type_byte_is_pinned() {
-        // ADR-0042 (a): the audio lane byte is 0x20 (0x21 is Video) —
-        // pinned so the datagram routing can never capture another lane.
-        assert_eq!(StreamType::Audio.as_u8(), 0x20);
-        assert_eq!(StreamType::try_from_u8(0x20), Some(StreamType::Audio));
+    fn media_lane_bytes_are_pinned() {
+        // `quic_bridge::stream_tags` numbers its lanes 0x21-0x25. Reading
+        // that table here would send every lane to the wrong consumer.
+        let pinned = [
+            (0x20, StreamType::Audio),
+            (0x21, StreamType::Video),
+            (0x22, StreamType::Screen),
+            (0x23, StreamType::RtcpFeedback),
+            (0x24, StreamType::Data),
+        ];
+        assert_eq!(pinned.map(|(_, lane)| lane), ALL_LANES);
+        for byte in 0..=u8::MAX {
+            let lane = pinned.iter().find(|(b, _)| *b == byte).map(|(_, l)| *l);
+            assert_eq!(StreamType::try_from_u8(byte), lane, "{byte:#04x}");
+            if let Some(lane) = lane {
+                assert_eq!(lane.as_u8(), byte);
+            }
+        }
+    }
+
+    #[test]
+    fn audio_and_feedback_outrank_video() {
+        for urgent in [StreamType::Audio, StreamType::RtcpFeedback] {
+            for bulk in [StreamType::Video, StreamType::Screen] {
+                assert!(lane_priority(urgent) > lane_priority(bulk));
+            }
+        }
     }
 
     // === Replay buffer (issue #277) ===
@@ -1676,7 +1711,16 @@ mod tests {
             lane: &mut OutboundLane<tokio::io::DuplexStream>,
             tag: u8,
         ) -> Result<(), LinkTransportError> {
-            lane.send(rframe(tag), &self.resent, || async {
+            self.send_kind(lane, tag, FrameKind::Independent).await
+        }
+
+        async fn send_kind(
+            &self,
+            lane: &mut OutboundLane<tokio::io::DuplexStream>,
+            tag: u8,
+            kind: FrameKind,
+        ) -> Result<(), LinkTransportError> {
+            lane.send(rframe(tag), kind, &self.resent, || async {
                 let (ours, theirs) = tokio::io::duplex(64 * 1024);
                 self.streams.lock().expect("streams").push(theirs);
                 self.opened_at.lock().expect("opens").push(Instant::now());
@@ -1756,15 +1800,95 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_video_stream_always_starts_at_a_keyframe() {
+        let peer = FakePeer::default();
+        let mut lane = OutboundLane::new();
+        let (key, delta) = (FrameKind::Keyframe, FrameKind::Delta);
+        peer.send_kind(&mut lane, 1, delta)
+            .await
+            .expect_err("no stream to continue");
+        assert_eq!(peer.opens(), 0);
+        peer.send_kind(&mut lane, 2, key).await.expect("keyframe");
+        peer.send_kind(&mut lane, 3, delta).await.expect("delta");
+
+        peer.reset();
+        peer.send_kind(&mut lane, 4, delta)
+            .await
+            .expect_err("the stream it continued is gone");
+        peer.send_kind(&mut lane, 5, delta)
+            .await
+            .expect_err("still between keyframes");
+        peer.send_kind(&mut lane, 6, key).await.expect("keyframe");
+        assert_eq!(peer.received().await, vec![6], "nothing is replayed");
+        assert_eq!(peer.resent.load(Ordering::Relaxed), 0);
+
+        let mut lane = OutboundLane::new();
+        peer.send_kind(&mut lane, 7, key).await.expect("keyframe");
+        peer.reset();
+        peer.send_kind(&mut lane, 8, key)
+            .await
+            .expect("a keyframe replaces a failed stream at once");
+        assert_eq!(peer.received().await, vec![8]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_large_frame_is_not_a_dead_lane() {
+        let (ours, mut theirs) = tokio::io::duplex(WRITE_CHUNK);
+        let mut stream = OutboundStream::new(ours);
+        let frame: ReplayFrame = Arc::from(vec![7u8; 10 * WRITE_CHUNK]);
+        let mut queue = VecDeque::from([frame]);
+        let peer = async {
+            let mut chunk = vec![0u8; WRITE_CHUNK];
+            for _ in 0..10 {
+                tokio::time::sleep(RELIABLE_WRITE_BOUND / 2).await;
+                theirs.read_exact(&mut chunk).await.expect("chunk");
+            }
+        };
+        let (sent, ()) = tokio::join!(stream.write_queued(&mut queue, false), peer);
+        sent.expect("slow progress is still progress");
+        assert!(stream.window.is_empty());
+
+        queue.push_back(Arc::from(vec![7u8; 2 * WRITE_CHUNK]));
+        let stalled = stream.write_queued(&mut queue, false).await;
+        assert!(stalled.is_err(), "a stalled peer is a dead lane");
+    }
+
+    #[test]
+    fn frame_kind_follows_the_lane_and_the_header() {
+        let frame = |keyframe| {
+            VideoFrameHeader {
+                keyframe,
+                seq: 1,
+                timestamp_ms: 0,
+            }
+            .encode(b"picture")
+        };
+        for lane in [StreamType::Video, StreamType::Screen] {
+            assert_eq!(FrameKind::of(lane, &frame(true)), FrameKind::Keyframe);
+            assert_eq!(FrameKind::of(lane, &frame(false)), FrameKind::Delta);
+            assert_eq!(FrameKind::of(lane, b"no header"), FrameKind::Delta);
+        }
+        assert_eq!(
+            FrameKind::of(StreamType::Data, &frame(true)),
+            FrameKind::Independent
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn failed_reopens_back_off() {
         let mut lane = OutboundLane::<tokio::io::DuplexStream>::new();
         let opens = AtomicU64::new(0);
         for _ in 0..25 {
             let sent = lane
-                .send(rframe(1), &AtomicU64::new(0), || async {
-                    opens.fetch_add(1, Ordering::Relaxed);
-                    Ok(None)
-                })
+                .send(
+                    rframe(1),
+                    FrameKind::Independent,
+                    &AtomicU64::new(0),
+                    || async {
+                        opens.fetch_add(1, Ordering::Relaxed);
+                        Ok(None)
+                    },
+                )
                 .await;
             assert!(sent.is_err());
             tokio::time::advance(FRAME_PERIOD).await;
@@ -2097,72 +2221,5 @@ mod tests {
         ] {
             assert_eq!(read_frame(&mut wire.as_slice()).await, None, "{wire:?}");
         }
-    }
-
-    /// Drive one simulated inbound Audio lane carrying `payload` from a
-    /// machine hosting `agents`. Returns the surfaced frame, and whether
-    /// the peer was surfaced as accepted.
-    async fn drive_lane(
-        agents: Vec<AgentId>,
-        remote: AgentId,
-        lanes: Arc<Semaphore>,
-        payload: &[u8],
-    ) -> (Option<(String, StreamType, Vec<u8>)>, bool) {
-        let ((mut peer_send, _peer_recv), (send, recv)) =
-            crate::network::sim::connected_bi_halves().await;
-        let mut wire = vec![StreamType::Audio.as_u8()];
-        wire.extend_from_slice(&framed(payload));
-        peer_send.write_all(&wire).await.expect("peer writes");
-        peer_send.finish().expect("peer finishes");
-        let stream = PeerStream::new(
-            agents,
-            crate::identity::MachineId([0xB1; 32]),
-            StreamProtocol::WebRtcV1,
-            send,
-            recv,
-        );
-        let (queue, mut rx) = InboundQueue::new();
-        let (accepted_tx, mut accepted_rx) = mpsc::channel(1);
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            X0xLinkTransport::drive_inbound_stream(stream, remote, lanes, queue, accepted_tx),
-        )
-        .await
-        .expect("lane ends");
-        let frame = rx
-            .try_recv()
-            .ok()
-            .map(|f| (f.peer.peer_id, f.stream_type, f.data));
-        (frame, accepted_rx.try_recv().is_ok())
-    }
-
-    #[tokio::test]
-    async fn only_the_configured_remote_can_feed_the_transport() {
-        let (remote, other) = (AgentId([0x22; 32]), AgentId([0x11; 32]));
-        let lanes = Arc::new(Semaphore::new(MAX_INBOUND_LANES));
-        let expected = Some((hex::encode(remote.0), StreamType::Audio, b"hi".to_vec()));
-
-        let lane = |agents| drive_lane(agents, remote, Arc::clone(&lanes), b"hi");
-        assert_eq!(lane(vec![remote]).await, (expected.clone(), true));
-        // WHY: a machine may host several agents and the stream cannot say
-        // which one opened it; the remote is not always listed first.
-        assert_eq!(lane(vec![other, remote]).await, (expected, true));
-        assert_eq!(lane(vec![other]).await, (None, false));
-        assert_eq!(lane(Vec::new()).await, (None, false));
-        assert_eq!(
-            lanes.available_permits(),
-            MAX_INBOUND_LANES,
-            "ended lanes must return their slot"
-        );
-    }
-
-    #[tokio::test]
-    async fn lanes_over_the_cap_are_dropped() {
-        let remote = AgentId([0x22; 32]);
-        let full = Arc::new(Semaphore::new(0));
-        assert_eq!(
-            drive_lane(vec![remote], remote, full, b"hi").await,
-            (None, false)
-        );
     }
 }

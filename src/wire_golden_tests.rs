@@ -671,6 +671,7 @@ fn json_tagged_messages_refuse_unknown_tag() {
             audio: true,
             video: false,
         },
+        video_codecs: Vec::new(),
     };
     let encoded = frame.encode().expect("encode");
     let text = String::from_utf8_lossy(&encoded).replace("x0x_call_invite", "x0x_call_teleport");

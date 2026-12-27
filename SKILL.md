@@ -378,7 +378,7 @@ x0x move list                   # GET /agent/moves
 
 ## 6. Voice (1:1)
 
-`x0x call <agent_id>` (`POST /calls`); one active call per agent. Details: [API reference](https://github.com/saorsa-labs/x0x/blob/main/docs/api-reference.md#voice-and-calls-adr-0042-adr-0073).
+`x0x call <agent_id>` (`POST /calls`); one session per media type and peer. Details: [API reference](https://github.com/saorsa-labs/x0x/blob/main/docs/api-reference.md#voice-and-calls-adr-0042-adr-0073).
 
 ## 8. Capability Matrix
 
@@ -415,7 +415,7 @@ Status: **GA** = working as specified · **caveat #N** = open issue, see [Operat
 | Placement ledger | `/owner/placement` | `x0x owner placement` | GA (read) |
 | Roaming move ceremony | `/agent/move*` `/agent/moves` | `x0x move ...` | **gated off (501)** |
 | Relay (header v2, digest-bound) | `--relay` + `/diagnostics/relay` | — | GA |
-| Voice 1:1 (lifecycle REST; media lib) | `/calls*` | `x0x call ...` | GA · 2nd call refused (§6) |
+| Voice 1:1 (lifecycle REST; media lib) | `/calls*` | `x0x call ...` | GA (§6) |
 | Diagnostics (11 areas) | `/diagnostics/*` | `x0x diagnostics <area>` | GA |
 | Durable history | `/history*` | `x0x history scopes/list/message/search/stats/purge` | GA (local-only; no backfill) |
 | Self-update | daemon `/upgrade(+/apply)` · CLI check/apply | `x0x upgrade --check`; `x0x upgrade --apply` or `POST /upgrade/apply` | GA |

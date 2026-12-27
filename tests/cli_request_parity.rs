@@ -1245,6 +1245,7 @@ const PINNED_MANUAL_BODY_ENDPOINTS: &[(&str, &str, &[&str])] = &[
     // #2384: raw Bytes, an empty body is a dry run, any other body must
     // parse strictly (prune_contacts)
     ("POST", "/contacts/prune", &["dry_run", "older_than_secs"]),
+    ("POST", "/calls/:id/accept", &["video_codecs"]),
     // parse_optional_json over raw Bytes; an empty body fetches from
     // GitHub (announce_upgrade, #1169)
     (

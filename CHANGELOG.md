@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Video and screen sharing for accepted calls — ADDITIVE API:** `GET /calls/:id/media` and `x0x call media` now accept `type=video` and `type=screen`. `x0xd` carries encoded pictures and has no video codec, so applications encode and decode.
+  - Each picture has the 12-byte header that audio uses. Flag bit 1 (`0x02`) marks a keyframe.
+  - A full video queue drops up to the next keyframe, so a client never gets a picture whose keyframe was dropped.
+  - Media streams fail after 5 s without progress, not 5 s for a whole frame, so a large keyframe can use a slow uplink.
+  - Applications request keyframes with RTCP PLI or FIR on `type=rtcp`. Audio and `rtcp` data go ahead of queued video.
+- **Video codec negotiation — ADDITIVE API AND WIRE:** `POST /calls` and `POST /calls/:id/accept` take an optional `video_codecs` list, and `x0x call` and `x0x call accept` take `--video-codec`. The call object shows `video_codecs` and `accepted_video_codecs`. Older peers ignore the field.
+- Rust: `voice::VideoFrameHeader`, `voice::is_video_lane`, `X0xLinkTransport::with_lane` and `calls::CallOffer` are new.
+
+### Changed
+
+- **More than one media session:** one call can have a socket open for each type, and calls with different peers can carry media at the same time. `409 media_busy` now means that this type is already open with this peer machine.
+- **`POST /calls/:id/accept` reads its body:** an empty body still works. A body that is not valid JSON, or has an unknown field, now gets `400`. Before, the daemon ignored it.
+- **Rust API:** `CallRegistry::accept` takes the accepted video codecs. `CallFrame::Invite`, `CallFrame::Accept` and `CallSnapshot` have new fields. `X0xLinkTransport` starts each video or screen stream at a keyframe and does not replay those lanes; without an open stream, a frame that is not a keyframe is an error.
+
 ## [0.71.0] - 2026-12-27
 
 ### Added
