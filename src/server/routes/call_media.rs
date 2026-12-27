@@ -83,8 +83,8 @@ mod bridge {
     use crate::calls::CallError;
     use crate::identity::AgentId;
     use crate::voice::{
-        is_keyframe, is_video_lane, AudioLaneMode, VideoFrameHeader, VoiceLaneError,
-        X0xLinkTransport,
+        is_keyframe, is_video_lane, max_frame_bytes, AudioLaneMode, VideoFrameHeader,
+        VoiceLaneError, X0xLinkTransport,
     };
     use axum::extract::ws::{close_code, CloseFrame, Message, WebSocket};
     use bytes::Bytes;
@@ -98,7 +98,7 @@ mod bridge {
     use tokio::sync::Notify;
     use tokio_util::sync::CancellationToken;
 
-    /// Largest media frame. Matches the link transport's frame bound.
+    /// Largest media frame on any lane. Matches the link transport's frame bound.
     const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
     /// Frames one direction may queue: about 1.3 s of 20 ms audio.
@@ -290,7 +290,7 @@ mod bridge {
         let max = if lane == StreamType::Audio {
             MAX_DATAGRAM_PAYLOAD
         } else {
-            MAX_FRAME_BYTES
+            max_frame_bytes(lane) as usize
         };
         if frame.is_empty() {
             Some(EMPTY_FRAME)
@@ -386,11 +386,26 @@ mod bridge {
             self.ready.notify_one();
         }
 
-        /// The frame last popped was lost, so the video frames that need it
-        /// must not follow.
-        fn frame_lost(&self) {
-            if self.video {
-                self.lock().skip_to_keyframe();
+        /// Sending `frame`, the one last popped, failed. A keyframe goes back
+        /// to the front unless a newer one is queued: a sender that makes
+        /// keyframes only on request may not send another. Any other video
+        /// frame is lost, and the frames that need it must not follow.
+        fn send_failed(&self, frame: Vec<u8>) {
+            if !self.video {
+                return;
+            }
+            let mut q = self.lock();
+            if !is_keyframe(&frame) || q.frames.iter().any(|f| is_keyframe(f)) {
+                q.skip_to_keyframe();
+                return;
+            }
+            let len = frame.len();
+            q.bytes += len;
+            q.frames.push_front(frame);
+            if q.is_over() {
+                q.frames.truncate(1);
+                q.bytes = len;
+                q.awaiting_keyframe = true;
             }
         }
 
@@ -450,7 +465,7 @@ mod bridge {
                     Ok(()) => flowing.notify_one(),
                     Err(e) => {
                         tracing::debug!(target: "x0x::calls", error = %e, "media frame not sent");
-                        to_link.frame_lost();
+                        to_link.send_failed(frame);
                         tokio::time::sleep(SEND_RETRY_PAUSE).await;
                     }
                 }
@@ -702,6 +717,9 @@ mod bridge {
                 frame_fault(StreamType::Data, &vec![0; MAX_FRAME_BYTES + 1]),
                 Some(FRAME_TOO_LARGE)
             );
+            let rtcp = StreamType::RtcpFeedback;
+            assert_eq!(frame_fault(rtcp, &vec![0; 65_536]), None);
+            assert_eq!(frame_fault(rtcp, &vec![0; 65_537]), Some(FRAME_TOO_LARGE));
             for lane in [StreamType::Video, StreamType::Screen] {
                 assert_eq!(frame_fault(lane, &video_frame(1, false, 5_000)), None);
                 assert_eq!(frame_fault(lane, b"no video header"), Some(BAD_VIDEO));
@@ -790,42 +808,71 @@ mod bridge {
         }
 
         #[tokio::test]
-        async fn a_lost_video_frame_takes_its_dependents_with_it() {
+        async fn a_failed_send_resumes_at_the_newest_usable_keyframe() {
             let queue = FrameQueue::new(StreamType::Video);
-            for (seq, keyframe) in [(1, true), (2, false), (3, false), (4, true), (5, false)] {
+            for (seq, keyframe) in [(1, true), (2, false), (3, false)] {
                 queue.push(video_frame(seq, keyframe, 10));
             }
-            queue.pop().await;
-            queue.frame_lost();
-            assert_eq!(queued_seqs(&queue), [4, 5]);
-            queue.frame_lost();
-            assert_eq!(queued_seqs(&queue), [4, 5], "a keyframe needs nothing");
+            let keyframe = queue.pop().await;
+            queue.send_failed(keyframe);
+            assert_eq!(queued_seqs(&queue), [1, 2, 3], "the keyframe is retried");
+
+            let keyframe = queue.pop().await;
+            queue.push(video_frame(4, true, 10));
+            queue.push(video_frame(5, false, 10));
+            queue.send_failed(keyframe);
+            assert_eq!(queued_seqs(&queue), [4, 5], "a newer keyframe replaces it");
 
             queue.pop().await;
-            queue.pop().await;
-            queue.frame_lost();
+            let delta = queue.pop().await;
+            queue.send_failed(delta);
             queue.push(video_frame(6, false, 10));
-            assert!(queued_seqs(&queue).is_empty());
+            assert!(
+                queued_seqs(&queue).is_empty(),
+                "a lost delta ends the group"
+            );
+            assert_eq!(queue.lock().bytes, 0);
 
             let data = FrameQueue::new(StreamType::Data);
             data.push(vec![1]);
-            data.frame_lost();
+            data.send_failed(vec![0]);
             assert_eq!(data.pop().await, vec![1], "other lanes are independent");
         }
 
-        #[tokio::test(start_paused = true)]
-        async fn a_refused_video_send_resumes_at_a_keyframe() {
+        #[tokio::test]
+        async fn a_keyframe_put_back_in_a_full_queue_drops_its_dependents() {
+            let queue = FrameQueue::new(StreamType::Video);
+            queue.push(video_frame(0, true, 10));
+            let keyframe = queue.pop().await;
+            let limit = u32::try_from(MAX_QUEUED_FRAMES).expect("small");
+            for seq in 1..=limit {
+                queue.push(video_frame(seq, false, 10));
+            }
+            let len = keyframe.len();
+            queue.send_failed(keyframe);
+            queue.push(video_frame(limit + 1, false, 10));
+            assert_eq!(queued_seqs(&queue), [0]);
+            assert_eq!(queue.lock().bytes, len);
+        }
+
+        /// Run a session whose link refuses the first `refusals` sends, and
+        /// expect the client's `frames` to reach the link as `delivered`.
+        async fn assert_video_delivered(
+            refusals: usize,
+            frames: &[(u32, bool)],
+            delivered: &[(u32, bool)],
+        ) {
             let (sent_tx, mut sent) = mpsc::unbounded_channel();
             let (inbound_tx, inbound) = mpsc::unbounded_channel();
             let link = FakeLink {
-                refusals: 1.into(),
+                refusals: refusals.into(),
                 sent: sent_tx,
                 inbound: tokio::sync::Mutex::new(inbound),
             };
             let (client_tx, client_rx) =
                 futures::channel::mpsc::unbounded::<Result<Message, axum::Error>>();
             let (mut sink, mut to_client) = futures::channel::mpsc::unbounded::<Message>();
-            for (seq, keyframe) in [(1, true), (2, false), (3, true), (4, false)] {
+            for &(seq, keyframe) in frames {
                 client_tx
                     .unbounded_send(Ok(Message::Binary(video_frame(seq, keyframe, 10))))
                     .expect("client frame");
@@ -849,8 +896,8 @@ mod bridge {
                 std::future::pending(),
             );
             let drive = async {
-                for seq in [3, 4] {
-                    let expected = video_frame(seq, seq == 3, 10);
+                for &(seq, keyframe) in delivered {
+                    let expected = video_frame(seq, keyframe, 10);
                     assert_eq!(sent.recv().await, Some((StreamType::Video, expected)));
                 }
                 assert_eq!(
@@ -867,6 +914,18 @@ mod bridge {
             })
             .await
             .expect("frames resume");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_refused_video_send_resumes_at_a_keyframe() {
+            let frames = [(1, true), (2, false), (3, true), (4, false)];
+            assert_video_delivered(1, &frames, &frames[2..]).await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_refused_only_keyframe_is_retried_until_sent() {
+            let frames = [(1, true), (2, false), (3, false)];
+            assert_video_delivered(3, &frames, &frames).await;
         }
 
         async fn close_code_of(

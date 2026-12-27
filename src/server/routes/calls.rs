@@ -64,7 +64,7 @@ fn check_video_codecs(codecs: &[String]) -> Result<(), String> {
     }
     Err(format!(
         "video_codecs must be at most {MAX_VIDEO_CODECS} names of 1 to {MAX_VIDEO_CODEC_LEN} \
-         printable ASCII characters"
+         ASCII letters, digits, '.', '-' or '_'"
     ))
 }
 
@@ -465,6 +465,7 @@ mod tests {
         assert_eq!(req.video_codecs, ["vp8", "av1"]);
         for bad in [
             r#"{"video_codecs":[""]}"#,
+            r#"{"video_codecs":["<vp8>"]}"#,
             r#"{"video_codecs":"vp8"}"#,
             r#"{"codecs":["vp8"]}"#,
             "not json",

@@ -77,6 +77,18 @@ const FRAME_READ_CHUNK: usize = 16 * 1024;
 /// lane is dropped.
 const MAX_FRAME_BYTES: u32 = 1024 * 1024;
 
+/// Upper bound on an RTCP feedback payload (64 KiB). The lane goes ahead of
+/// other traffic on the connection, so bulk data must not use it.
+const MAX_RTCP_FRAME_BYTES: u32 = 64 * 1024;
+
+/// Largest payload `lane` carries in one frame, in either direction.
+pub(crate) fn max_frame_bytes(lane: StreamType) -> u32 {
+    match lane {
+        StreamType::RtcpFeedback => MAX_RTCP_FRAME_BYTES,
+        _ => MAX_FRAME_BYTES,
+    }
+}
+
 /// JSON `type` tag of the additive datagram-capability advert that rides
 /// the existing voice signaling DM channel (`x0x-voice-sig-v1\n` —
 /// already classified Ephemeral on every deployed peer).
@@ -562,15 +574,15 @@ impl InboundQueue {
 }
 
 /// Read one `u32-BE length ‖ payload` frame. `None` ends the lane: EOF,
-/// a read error, or a length outside `1..=MAX_FRAME_BYTES`.
-pub(super) async fn read_frame<R>(recv: &mut R) -> Option<Vec<u8>>
+/// a read error, or a length outside 1 to [`max_frame_bytes`].
+pub(super) async fn read_frame<R>(recv: &mut R, lane: StreamType) -> Option<Vec<u8>>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
     let mut len_buf = [0u8; 4];
     recv.read_exact(&mut len_buf).await.ok()?;
     let len = u32::from_be_bytes(len_buf);
-    if len == 0 || len > MAX_FRAME_BYTES {
+    if len == 0 || len > max_frame_bytes(lane) {
         tracing::warn!(target: "voice", len, "invalid frame length; lane dropped");
         return None;
     }
@@ -1124,7 +1136,7 @@ impl X0xLinkTransport {
     ) -> Result<(), LinkTransportError> {
         let len = u32::try_from(data.len())
             .ok()
-            .filter(|l| *l > 0 && *l <= MAX_FRAME_BYTES)
+            .filter(|l| *l > 0 && *l <= max_frame_bytes(stream_type))
             .ok_or_else(|| {
                 LinkTransportError::SendError(format!("frame length {} out of range", data.len()))
             })?;
@@ -2183,7 +2195,7 @@ mod tests {
             largest_request: 0,
         };
         {
-            let read = read_frame(&mut reader);
+            let read = read_frame(&mut reader, StreamType::Data);
             tokio::pin!(read);
             assert!(futures::poll!(read.as_mut()).is_pending());
         }
@@ -2203,7 +2215,8 @@ mod tests {
             let wire = framed(&payload);
             let mut wire = wire.as_slice();
             assert!(
-                read_frame(&mut wire).await.as_deref() == Some(payload.as_slice()),
+                read_frame(&mut wire, StreamType::Data).await.as_deref()
+                    == Some(payload.as_slice()),
                 "frame of {len} bytes must round-trip"
             );
             assert!(wire.is_empty(), "exactly one frame is consumed");
@@ -2219,7 +2232,20 @@ mod tests {
             vec![0, 0],
             framed(b"cut short")[..8].to_vec(),
         ] {
-            assert_eq!(read_frame(&mut wire.as_slice()).await, None, "{wire:?}");
+            let read = read_frame(&mut wire.as_slice(), StreamType::Data).await;
+            assert_eq!(read, None, "{wire:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_rtcp_lane_has_the_small_frame_limit() {
+        let largest = vec![7u8; 65_536];
+        let over = vec![7u8; 65_537];
+        for lane in ALL_LANES {
+            let read = read_frame(&mut framed(&largest).as_slice(), lane).await;
+            assert!(read.as_ref() == Some(&largest), "{lane:?}");
+            let read = read_frame(&mut framed(&over).as_slice(), lane).await;
+            assert_eq!(read.is_none(), lane == StreamType::RtcpFeedback, "{lane:?}");
         }
     }
 }

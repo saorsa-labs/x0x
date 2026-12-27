@@ -34,6 +34,7 @@ mod mux;
 mod signaling;
 mod video_frame;
 
+pub(crate) use link_transport::max_frame_bytes;
 pub use link_transport::{VoiceLaneError, X0xLinkTransport};
 pub(crate) use mux::MediaMux;
 pub use signaling::{VoicePeerId, X0xSignaling};

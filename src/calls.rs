@@ -78,14 +78,17 @@ pub const MAX_VIDEO_CODECS: usize = 16;
 pub const MAX_VIDEO_CODEC_LEN: usize = 64;
 
 /// Whether a `video_codecs` list is within bounds: at most
-/// [`MAX_VIDEO_CODECS`] entries of 1 to [`MAX_VIDEO_CODEC_LEN`] printable
-/// ASCII characters. The names themselves are for the applications.
+/// [`MAX_VIDEO_CODECS`] entries of 1 to [`MAX_VIDEO_CODEC_LEN`] ASCII
+/// letters, digits, `.`, `-` or `_`. Clients may show a peer's names, so
+/// markup is refused. The names themselves are for the applications.
 #[must_use]
 pub fn valid_video_codecs(codecs: &[String]) -> bool {
     codecs.len() <= MAX_VIDEO_CODECS
         && codecs.iter().all(|codec| {
             (1..=MAX_VIDEO_CODEC_LEN).contains(&codec.len())
-                && codec.bytes().all(|b| b.is_ascii_graphic())
+                && codec
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
         })
 }
 
@@ -1807,11 +1810,18 @@ mod tests {
     fn out_of_bounds_peer_codecs_are_dropped_and_the_call_still_rings() {
         let too_many = vec!["vp8".to_owned(); MAX_VIDEO_CODECS + 1];
         assert!(valid_video_codecs(&too_many[1..]));
+        assert!(valid_video_codecs(
+            &["avc1.42E01F", "x-codec_2"].map(str::to_owned)
+        ));
         for (n, bad) in [
             too_many,
             vec![String::new()],
             vec!["v".repeat(MAX_VIDEO_CODEC_LEN + 1)],
             vec!["vp8\n".to_owned()],
+            vec!["<b>vp8</b>".to_owned()],
+            vec!["vp8\"".to_owned()],
+            vec!["vp8'".to_owned()],
+            vec!["vp8&amp".to_owned()],
         ]
         .into_iter()
         .enumerate()

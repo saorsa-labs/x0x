@@ -5996,7 +5996,7 @@ cargo feature. Default builds answer `501`.
 | POST | `/calls` | `x0x call <agent_id> [--video] [--video-codec <CODEC>]...` | Ring an agent (audio, optionally video); the callee must pass trust and connect-ACL gates. Body: `{"agent_id":"<64-hex>","video":false,"video_codecs":["vp8"]}`; `video_codecs` is optional |
 | GET | `/calls` | `x0x call list` | List calls with gate and lifecycle counters |
 | GET | `/calls/:id` | `x0x call show <call_id>` | Show one call's lifecycle state |
-| POST | `/calls/:id/accept` | `x0x call accept <call_id> [--video-codec <CODEC>]...` | Answer a ringing incoming call. Optional body: `{"video_codecs":["vp8"]}` |
+| POST | `/calls/:id/accept` | `x0x call accept <call_id> [--video-codec <CODEC>]...` | Answer a ringing incoming call. Optional body: `{"video_codecs":["vp8"]}`. An empty body works. Invalid JSON or an unknown field now gets `400`; v0.71 and older ignored the body |
 | POST | `/calls/:id/reject` | `x0x call reject <call_id>` | Decline a ringing incoming call |
 | POST | `/calls/:id/hangup` | `x0x call hangup <call_id>` | End or cancel a call |
 | GET | `/calls/:id/media` | `x0x call media <call_id> [--type audio\|video\|screen\|data\|rtcp]` | WebSocket that carries one accepted call's media (the CLI prints the URL). Durable owner token only |
@@ -6016,10 +6016,10 @@ the call object as `video_codecs` (offered) and `accepted_video_codecs`. An
 absent list means that side named no codecs, as an older peer does.
 
 The daemon does not read the names. Use `vp8`, `h264` and `av1`, or a WebCodecs
-string such as `avc1.42E01F`. A list has at most 16 names of 1 to 64 printable
-ASCII characters. The daemon answers `400` to a longer list from its own client,
-and ignores one from a peer. `x0xd` has no video codec: applications encode and
-decode.
+string such as `avc1.42E01F`. A list has at most 16 names of 1 to 64 characters:
+ASCII letters, digits, `.`, `-` and `_`. The daemon answers `400` to any other
+list from its own client, and ignores one from a peer. `x0xd` has no video
+codec: applications encode and decode.
 
 #### Call media WebSocket
 
@@ -6031,11 +6031,11 @@ parameter.
   header. Session and rider tokens get `403`. A `?token=` query gets `401`. If
   the request has an `Origin` header, it must be a literal loopback IP address
   (`http://127.0.0.1:<port>`); `localhost` is refused.
-- **Frames:** one binary message is one frame of 1 byte to 1 MiB. An `audio`
-  message must be an `AudioDatagram` of at most 1188 bytes: version `1` (u8),
-  flags (u8), sequence (u32), capture time in ms (u48), all big-endian, then the
-  Opus payload. The daemon does not encode, decode or reorder audio, so the
-  client needs a jitter buffer.
+- **Frames:** one binary message is one frame of 1 byte to 1 MiB, or to 64 KiB
+  (65,536 bytes) on `rtcp`. An `audio` message must be an `AudioDatagram` of at
+  most 1188 bytes: version `1` (u8), flags (u8), sequence (u32), capture time in
+  ms (u48), all big-endian, then the Opus payload. The daemon does not encode,
+  decode or reorder audio, so the client needs a jitter buffer.
 - **Video and screen frames:** one message is one encoded picture. It has the
   same 12-byte header as audio, then the codec payload. Set flag bit 1 (`0x02`)
   on a keyframe, which is a picture that decodes without any earlier one. Leave
@@ -6047,8 +6047,10 @@ parameter.
   dropped. Frames sent before the peer attaches can be lost.
 - **Dropped video:** a full `video` or `screen` queue drops up to the next
   keyframe. If it holds none, it drops every frame until a keyframe arrives. The
-  same happens after a send to the peer fails. So each socket starts at a
-  keyframe, and never gets a frame whose keyframe the daemon dropped.
+  same happens after a send to the peer fails, except that a failed keyframe is
+  sent again after a short pause if no newer keyframe is queued. So each
+  socket starts at a keyframe, and never gets a frame whose keyframe the daemon
+  dropped.
 - **Keyframe requests:** send standard RTCP PLI or FIR packets on the `rtcp`
   type. The daemon carries them and does not read or create them. The receiver
   must ask for a keyframe when it attaches, when `seq` skips, and when no frame
@@ -6090,7 +6092,7 @@ parameter.
 | 1003 | A message was not binary |
 | 1007 | A frame was empty, or an audio or video header was invalid |
 | 1008 | The peer was revoked, or no longer passes the media gates. The daemon checks at each revocation and every second |
-| 1009 | An audio frame was too large |
+| 1009 | An `audio` or `rtcp` frame was too large |
 | 1011 | The media link closed |
 
 The media plane (what the accepted call carries):

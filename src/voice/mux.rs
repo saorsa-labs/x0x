@@ -231,7 +231,7 @@ async fn deliver(mut stream: PeerStream, routes: Arc<Routes>) {
         let frame = tokio::select! {
             biased;
             () = route.queue.closed() => return,
-            frame = read_frame(stream.recv_mut()) => frame,
+            frame = read_frame(stream.recv_mut(), lane) => frame,
         };
         let Some(frame) = frame else { return };
         if route.queue.push(peer.clone(), lane, frame).await.is_err() {
