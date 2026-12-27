@@ -28,7 +28,8 @@
 //! which enforces the same gates in both directions. There is no voice
 //! bypass.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -41,8 +42,9 @@ use saorsa_webrtc_core::datagram_lane::{AudioDatagram, AudioLaneMode, MAX_DATAGR
 use saorsa_webrtc_core::link_transport::{
     LinkTransport, LinkTransportError, PeerConnection, StreamType,
 };
-use tokio::io::AsyncReadExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
 
 use crate::identity::AgentId;
 use crate::streams::{PeerStream, StreamProtocol};
@@ -203,28 +205,184 @@ fn requeue_salvaged(
     resent
 }
 
-/// Outbound lane: the send half of an opened `WebRtcV1` stream, keyed by
-/// [`StreamType`]. The recv half is parked alongside so the peer's stream
-/// state stays open for the lane's lifetime.
-struct OutboundLane {
-    send: crate::network::StreamSend,
-    _recv: crate::network::StreamRecv,
+/// First delay before a lane that keeps failing may open another stream.
+const REOPEN_BACKOFF_MIN: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Ceiling on the reopen delay, which doubles from [`REOPEN_BACKOFF_MIN`].
+const REOPEN_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long a stream must keep accepting writes to clear the backoff. One
+/// good write proves nothing: a peer with no media session accepts the
+/// stream and resets it a round trip later.
+const LANE_STEADY_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Both halves of an opened `WebRtcV1` stream. The recv half is only parked,
+/// so the peer's stream state stays open for the lane's lifetime.
+type LaneStream = tokio::io::Join<crate::network::StreamRecv, crate::network::StreamSend>;
+
+/// One opened stream of a reliable lane.
+struct OutboundStream<S> {
+    io: S,
+    opened_at: Instant,
+    last_write_at: Instant,
     /// The most recent frames written to THIS stream, bounded by
     /// [`LANE_REPLAY_MAX_FRAMES`] / [`LANE_REPLAY_MAX_BYTES`].
     ///
     /// On eviction these are replayed onto the replacement stream rather
     /// than destroyed by `HighLevelSendStream`'s `Drop` reset (#277).
     /// Oldest first, so ageing out is a `pop_front`.
-    window: std::collections::VecDeque<ReplayFrame>,
+    window: VecDeque<ReplayFrame>,
     /// Total bytes in `window`, so the bound check stays O(1).
     window_bytes: usize,
 }
 
-impl OutboundLane {
-    /// Record a frame that has been written to this stream, ageing the
-    /// oldest out of the window once the bound is reached.
-    fn retain(&mut self, frame: ReplayFrame) {
-        push_bounded(&mut self.window, &mut self.window_bytes, frame);
+impl<S: AsyncWrite + Unpin> OutboundStream<S> {
+    fn new(io: S) -> Self {
+        let now = Instant::now();
+        Self {
+            io,
+            opened_at: now,
+            last_write_at: now,
+            window: VecDeque::new(),
+            window_bytes: 0,
+        }
+    }
+
+    fn was_steady(&self) -> bool {
+        self.last_write_at.duration_since(self.opened_at) >= LANE_STEADY_AFTER
+    }
+
+    /// Write queued frames in order, retaining each in the replay window as
+    /// it lands so an eviction mid-queue replays exactly the frames not
+    /// known to have been delivered.
+    ///
+    /// A stream whose connection died mid-churn does not error — flow
+    /// control simply stops progressing and `write_all` awaits forever —
+    /// so each frame is bounded and a stall is reported as a failure.
+    async fn write_queued(&mut self, queue: &mut VecDeque<ReplayFrame>) -> Result<(), String> {
+        while let Some(frame) = queue.front().cloned() {
+            match tokio::time::timeout(RELIABLE_WRITE_BOUND, self.io.write_all(&frame)).await {
+                Ok(Ok(())) => {
+                    queue.pop_front();
+                    push_bounded(&mut self.window, &mut self.window_bytes, frame);
+                    self.last_write_at = Instant::now();
+                }
+                Ok(Err(e)) => return Err(e.to_string()),
+                Err(_) => {
+                    return Err("write exceeded bound — connection likely replaced".to_owned())
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Outbound state for one [`StreamType`]. It outlives the streams it opens,
+/// so the reopen backoff survives an eviction.
+struct OutboundLane<S> {
+    stream: Option<OutboundStream<S>>,
+    /// Frames salvaged from a dead stream, waiting for its replacement.
+    /// Bounded like a replay window.
+    salvaged: VecDeque<ReplayFrame>,
+    /// Failures since a stream was last steady.
+    failures: u32,
+    retry_at: Option<Instant>,
+}
+
+impl<S: AsyncWrite + Unpin> OutboundLane<S> {
+    fn new() -> Self {
+        Self {
+            stream: None,
+            salvaged: VecDeque::new(),
+            failures: 0,
+            retry_at: None,
+        }
+    }
+
+    /// The first failure may reopen at once, so losing a healthy stream
+    /// costs nothing; each one after it waits longer.
+    fn note_failure(&mut self) {
+        self.failures = self.failures.saturating_add(1);
+        self.retry_at = self.failures.checked_sub(2).map(|doublings| {
+            let delay = REOPEN_BACKOFF_MIN.saturating_mul(2u32.saturating_pow(doublings));
+            Instant::now() + delay.min(REOPEN_BACKOFF_MAX)
+        });
+    }
+
+    /// Drop the failed stream, keeping its retained frames and then the
+    /// `unwritten` ones for replay.
+    fn evict(&mut self, unwritten: VecDeque<ReplayFrame>) {
+        if let Some(dead) = self.stream.take() {
+            if dead.was_steady() {
+                self.failures = 0;
+            }
+            let mut bytes = 0;
+            for frame in dead.window.into_iter().chain(unwritten) {
+                push_bounded(&mut self.salvaged, &mut bytes, frame);
+            }
+        }
+        self.note_failure();
+    }
+
+    /// Send `frame`, opening a stream if there is none and replacing a
+    /// failed one at most once. Frames replayed are added to `resent`.
+    ///
+    /// On `Err` the lane does not keep `frame`; the caller may retry it.
+    async fn send<F, Fut>(
+        &mut self,
+        frame: ReplayFrame,
+        resent: &AtomicU64,
+        mut open: F,
+    ) -> Result<(), LinkTransportError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<Option<S>, LinkTransportError>>,
+    {
+        let mut cause = "backing off after repeated stream failures".to_owned();
+        for _ in 0..2 {
+            if self.stream.is_none() {
+                if self.retry_at.is_some_and(|at| Instant::now() < at) {
+                    break;
+                }
+                match open().await {
+                    Ok(Some(io)) => self.stream = Some(OutboundStream::new(io)),
+                    Ok(None) => {
+                        cause = "stream prefix write failed".to_owned();
+                        self.note_failure();
+                        continue;
+                    }
+                    Err(e) => {
+                        if self.failures > 0 {
+                            self.note_failure();
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            let Some(stream) = self.stream.as_mut() else {
+                break;
+            };
+            let mut queue = VecDeque::from([Arc::clone(&frame)]);
+            let replayed = requeue_salvaged(std::mem::take(&mut self.salvaged), &mut queue);
+            resent.fetch_add(replayed, Ordering::Relaxed);
+            let Err(error) = stream.write_queued(&mut queue).await else {
+                return Ok(());
+            };
+            // `frame` is last in the queue, so it is always still there.
+            queue.pop_back();
+            self.evict(queue);
+            tracing::warn!(
+                target: "voice",
+                error = %error,
+                salvaged = self.salvaged.len(),
+                failures = self.failures,
+                "reliable lane failed; retained frames kept for replay"
+            );
+            cause = error;
+        }
+        Err(LinkTransportError::SendError(format!(
+            "reliable lane unavailable, retry later: {cause}"
+        )))
     }
 }
 
@@ -373,7 +531,7 @@ pub struct X0xLinkTransport {
     remote: AgentId,
     remote_addr_hint: std::sync::Mutex<SocketAddr>,
     running: AtomicBool,
-    lanes: Mutex<HashMap<u8, OutboundLane>>,
+    lanes: Mutex<HashMap<u8, OutboundLane<LaneStream>>>,
     inbound_queue: InboundQueue,
     inbound: Mutex<mpsc::Receiver<InboundFrame>>,
     inbound_lanes: Arc<Semaphore>,
@@ -937,6 +1095,14 @@ impl X0xLinkTransport {
     /// Retention is bounded by [`LANE_REPLAY_MAX_FRAMES`] /
     /// [`LANE_REPLAY_MAX_BYTES`] per lane; past that the oldest frames
     /// age out of the window (see [`LANE_REPLAY_MAX_FRAMES`]).
+    ///
+    /// # Reopen backoff
+    ///
+    /// A peer with no media session resets every stream we open. After the
+    /// first replacement fails too, the lane opens no stream for
+    /// [`REOPEN_BACKOFF_MIN`], doubling to [`REOPEN_BACKOFF_MAX`], until a
+    /// stream stays writable for [`LANE_STEADY_AFTER`]. Sends in that time
+    /// return a retryable `Err` and their frame is not kept.
     async fn send_reliable(
         &self,
         stream_type: StreamType,
@@ -954,67 +1120,14 @@ impl X0xLinkTransport {
         framed.extend_from_slice(data);
         let frame: ReplayFrame = Arc::from(framed.into_boxed_slice());
 
-        let key = stream_type.as_u8();
         let mut lanes = self.lanes.lock().await;
-
-        // Everything that must reach the wire on this call, oldest first.
-        let mut queue: std::collections::VecDeque<ReplayFrame> = std::collections::VecDeque::new();
-        queue.push_back(frame);
-
-        // First attempt on the cached lane (opening it if absent); on a
-        // write failure the lane's retained frames are salvaged and
-        // replayed on a replacement stream.
-        for attempt in 0..2 {
-            if let std::collections::hash_map::Entry::Vacant(slot) = lanes.entry(key) {
-                match self.open_lane_stream(stream_type).await? {
-                    Some(lane) => {
-                        slot.insert(lane);
-                    }
-                    // Prefix write failed: the stream is useless and was
-                    // never cached. Retry the open once.
-                    None if attempt == 0 => continue,
-                    None => {
-                        return Err(LinkTransportError::SendError(
-                            "lane prefix write failed — connection likely replaced".to_owned(),
-                        ));
-                    }
-                }
-            }
-            let Some(lane) = lanes.get_mut(&key) else {
-                return Err(LinkTransportError::SendError(
-                    "lane vanished during send".to_owned(),
-                ));
-            };
-
-            match Self::write_queued(lane, &mut queue).await {
-                Ok(()) => return Ok(()),
-                Err(e) if attempt == 0 => {
-                    tracing::warn!(
-                        target: "voice",
-                        lane = key,
-                        error = %e,
-                        queued = queue.len(),
-                        "reliable lane failed; salvaging retained frames for replay"
-                    );
-                    // Salvage the dead stream's retained frames — they are
-                    // older than anything still queued, so they go first.
-                    // Dropping the stream here resets it, which is only
-                    // safe because we kept its frames.
-                    if let Some(dead) = lanes.remove(&key) {
-                        let resent = requeue_salvaged(dead.window, &mut queue);
-                        self.replay_frames_resent
-                            .fetch_add(resent, Ordering::Relaxed);
-                    }
-                }
-                Err(e) => {
-                    lanes.remove(&key);
-                    return Err(lt_err("write frame after replay attempt", e));
-                }
-            }
-        }
-        Err(LinkTransportError::SendError(
-            "reliable lane reopen failed after eviction".to_owned(),
-        ))
+        lanes
+            .entry(stream_type.as_u8())
+            .or_insert_with(OutboundLane::new)
+            .send(frame, &self.replay_frames_resent, || {
+                self.open_lane_stream(stream_type)
+            })
+            .await
     }
 
     /// Open one `WebRtcV1` stream and write its [`StreamType`] prefix.
@@ -1025,7 +1138,7 @@ impl X0xLinkTransport {
     async fn open_lane_stream(
         &self,
         stream_type: StreamType,
-    ) -> Result<Option<OutboundLane>, LinkTransportError> {
+    ) -> Result<Option<LaneStream>, LinkTransportError> {
         let mut stream = self
             .agent
             .open_peer_stream(&self.remote, StreamProtocol::WebRtcV1)
@@ -1055,38 +1168,7 @@ impl X0xLinkTransport {
             }
         }
         let (send, recv) = stream.into_split();
-        Ok(Some(OutboundLane {
-            send,
-            _recv: recv,
-            window: std::collections::VecDeque::new(),
-            window_bytes: 0,
-        }))
-    }
-
-    /// Write queued frames in order, retaining each in the lane's replay
-    /// window as it lands so an eviction mid-queue replays exactly the
-    /// frames not known to have been delivered.
-    ///
-    /// A stream whose connection died mid-churn does not error — flow
-    /// control simply stops progressing and `write_all` awaits forever —
-    /// so each frame is bounded and a stall is reported as a failure.
-    async fn write_queued(
-        lane: &mut OutboundLane,
-        queue: &mut std::collections::VecDeque<ReplayFrame>,
-    ) -> Result<(), String> {
-        while let Some(frame) = queue.front().cloned() {
-            match tokio::time::timeout(RELIABLE_WRITE_BOUND, lane.send.write_all(&frame)).await {
-                Ok(Ok(())) => {
-                    queue.pop_front();
-                    lane.retain(frame);
-                }
-                Ok(Err(e)) => return Err(e.to_string()),
-                Err(_) => {
-                    return Err("write exceeded bound — connection likely replaced".to_owned())
-                }
-            }
-        }
-        Ok(())
+        Ok(Some(tokio::io::join(recv, send)))
     }
 
     /// Datagram path (ADR-0042 c): one unreliable QUIC datagram per
@@ -1215,10 +1297,6 @@ async fn send_advert_frame(
     }
 }
 
-fn lt_err(context: &str, e: impl std::fmt::Display) -> LinkTransportError {
-    LinkTransportError::IoError(format!("{context}: {e}"))
-}
-
 #[async_trait]
 impl LinkTransport for X0xLinkTransport {
     async fn start(&mut self) -> Result<(), LinkTransportError> {
@@ -1243,6 +1321,7 @@ impl LinkTransport for X0xLinkTransport {
         if let Some(lane) = self.datagram.lock().await.take() {
             lane.reader.abort();
             lane.advert_listener.abort();
+            lane.advert_retry.abort();
         }
         self.peer_datagram_capable.store(false, Ordering::SeqCst);
         // Finish each lane before dropping it. Dropping an unfinished
@@ -1250,8 +1329,10 @@ impl LinkTransport for X0xLinkTransport {
         // of frames already reported `Ok` — the same silent loss #277
         // fixes on the eviction path. A finished stream keeps delivering
         // its buffered bytes.
-        for (_, mut lane) in self.lanes.lock().await.drain() {
-            let _ = lane.send.finish();
+        for (_, lane) in self.lanes.lock().await.drain() {
+            if let Some(mut stream) = lane.stream {
+                let _ = stream.io.writer_mut().finish();
+            }
         }
         Ok(())
     }
@@ -1577,6 +1658,118 @@ mod tests {
 
         assert_eq!(resent, 0);
         assert_eq!(tags(&queue), vec![10]);
+    }
+
+    const FRAME_PERIOD: std::time::Duration = std::time::Duration::from_millis(20);
+
+    /// Peer side of a lane. Dropping `streams` resets every open stream.
+    #[derive(Default)]
+    struct FakePeer {
+        streams: std::sync::Mutex<Vec<tokio::io::DuplexStream>>,
+        opened_at: std::sync::Mutex<Vec<Instant>>,
+        resent: AtomicU64,
+    }
+
+    impl FakePeer {
+        async fn send(
+            &self,
+            lane: &mut OutboundLane<tokio::io::DuplexStream>,
+            tag: u8,
+        ) -> Result<(), LinkTransportError> {
+            lane.send(rframe(tag), &self.resent, || async {
+                let (ours, theirs) = tokio::io::duplex(64 * 1024);
+                self.streams.lock().expect("streams").push(theirs);
+                self.opened_at.lock().expect("opens").push(Instant::now());
+                Ok(Some(ours))
+            })
+            .await
+        }
+
+        fn reset(&self) {
+            self.streams.lock().expect("streams").clear();
+        }
+
+        fn opens(&self) -> usize {
+            self.opened_at.lock().expect("opens").len()
+        }
+
+        async fn received(&self) -> Vec<u8> {
+            let mut stream = self.streams.lock().expect("streams").pop().expect("open");
+            let mut buf = vec![0u8; 64 * 1024];
+            let n = stream.read(&mut buf).await.expect("read");
+            self.streams.lock().expect("streams").push(stream);
+            buf[..n].chunks(8).map(|frame| frame[0]).collect()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_resets_honor_the_reopen_backoff() {
+        let peer = FakePeer::default();
+        let mut lane = OutboundLane::new();
+        let mut refused = 0;
+        for _ in 0..500 {
+            if peer.send(&mut lane, 1).await.is_err() {
+                refused += 1;
+            }
+            peer.reset();
+            tokio::time::advance(FRAME_PERIOD).await;
+            assert!(lane.salvaged.len() <= LANE_REPLAY_MAX_FRAMES);
+        }
+
+        let opened_at = peer.opened_at.lock().expect("opens").clone();
+        let gaps: Vec<_> = opened_at.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(
+            gaps[1..].iter().all(|gap| *gap >= REOPEN_BACKOFF_MIN),
+            "only the first replacement is immediate: {gaps:?}"
+        );
+        assert!(gaps[3..].iter().all(|gap| *gap >= REOPEN_BACKOFF_MAX));
+        assert_eq!(opened_at.len(), 8, "10 s of audio: {gaps:?}");
+        assert_eq!(refused, 500 - 8, "a frame with no stream is an error");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backoff_keeps_accepted_frames_and_clears_after_a_steady_stream() {
+        let peer = FakePeer::default();
+        let mut lane = OutboundLane::new();
+        peer.send(&mut lane, 1).await.expect("first stream");
+        peer.reset();
+        peer.send(&mut lane, 2).await.expect("immediate reopen");
+        peer.reset();
+        peer.send(&mut lane, 3).await.expect_err("backing off");
+        assert_eq!(peer.opens(), 2);
+
+        tokio::time::advance(REOPEN_BACKOFF_MIN).await;
+        peer.send(&mut lane, 4).await.expect("backoff elapsed");
+        assert_eq!(
+            peer.received().await,
+            vec![1, 2, 4],
+            "accepted frames replay in order; the refused one is the caller's"
+        );
+
+        tokio::time::advance(LANE_STEADY_AFTER).await;
+        peer.send(&mut lane, 5).await.expect("steady stream");
+        peer.reset();
+        peer.send(&mut lane, 6)
+            .await
+            .expect("a steady stream clears the backoff");
+        assert_eq!(peer.opens(), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_reopens_back_off() {
+        let mut lane = OutboundLane::<tokio::io::DuplexStream>::new();
+        let opens = AtomicU64::new(0);
+        for _ in 0..25 {
+            let sent = lane
+                .send(rframe(1), &AtomicU64::new(0), || async {
+                    opens.fetch_add(1, Ordering::Relaxed);
+                    Ok(None)
+                })
+                .await;
+            assert!(sent.is_err());
+            tokio::time::advance(FRAME_PERIOD).await;
+        }
+        assert_eq!(opens.load(Ordering::Relaxed), 2);
     }
 
     #[test]

@@ -7,6 +7,7 @@
 
 mod acl;
 pub(in crate::server) mod ai_v1;
+pub(super) mod call_media;
 pub(super) mod calls;
 pub(super) mod connect;
 mod contact_requests;

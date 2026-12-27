@@ -1,5 +1,5 @@
 //! `x0x call` — call lifecycle control (ADR-0073 slice 1). The CLI never
-//! carries media; media plays in the GUI, whose URL is printed.
+//! carries media itself; it prints the URL a media client opens.
 
 use crate::cli::{print_value, DaemonClient, OutputFormat};
 use anyhow::Result;
@@ -53,6 +53,29 @@ pub async fn action(client: &DaemonClient, id: &str, action: &str) -> Result<()>
     print_value(client.format(), &resp);
     if action == "accept" {
         print_gui_hint(client);
+    }
+    Ok(())
+}
+
+/// `x0x call media <id>` — prints the `GET /calls/:id/media` WebSocket URL.
+pub async fn media(client: &DaemonClient, id: &str, media_type: &str) -> Result<()> {
+    client.ensure_running().await?;
+    let base = client.base_url();
+    let ws_base = match base.split_once("://") {
+        Some(("https", rest)) => format!("wss://{rest}"),
+        Some((_, rest)) => format!("ws://{rest}"),
+        None => base.to_string(),
+    };
+    let url = format!("{ws_base}/calls/{id}/media?type={media_type}");
+    match client.format() {
+        OutputFormat::Json => print_value(
+            client.format(),
+            &serde_json::json!({ "ok": true, "url": url, "protocol": "ws" }),
+        ),
+        OutputFormat::Text => {
+            println!("WebSocket URL: {url}");
+            println!("Authorization: Bearer <api-token>");
+        }
     }
     Ok(())
 }

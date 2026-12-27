@@ -1,5 +1,5 @@
 {
-  "endpoint_count": 271,
+  "endpoint_count": 272,
   "endpoints": [
     {
       "category": "status",
@@ -2915,6 +2915,24 @@
       "path": "/calls/:id/hangup",
       "request": {
         "kind": "none"
+      }
+    },
+    {
+      "category": "calls",
+      "cli_name": "call media",
+      "description": "WebSocket carrying one accepted call's audio, data or rtcp frames; requires the durable owner token; 501 without the voice feature",
+      "method": "GET",
+      "path": "/calls/:id/media",
+      "request": {
+        "fields": [
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "type",
+            "required": false
+          }
+        ],
+        "kind": "fields"
       }
     },
     {
