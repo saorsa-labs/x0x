@@ -7,6 +7,21 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
 - **Idle sealed KV stores back off their digest beacons (#2522) — BEHAVIOUR CHANGE:** every replica of a sealed store (`Encrypted` or `TreeKemEncrypted`) published a sealed `StateDigestBeacon` every 30 s for as long as the store was open, whether or not anything had changed. A replica whose served digest is unchanged since its last beacon now backs off 30 s → 60 s → 120 s, the schedule plain `Signed` owner beacons already use (#2502); a local digest change returns it to the 30 s cadence at its next 5 s tick. An idle store sends a quarter of the beacons. No wire-format or API change; older peers interoperate unchanged.
+### Added
+
+- **Agent discovery (v0.71.0):**
+  - `x0x harness who` lists the owner's harnesses on every machine (`GET /rider/directory`). If the daemon is unavailable, it lists local files and says `LOCAL ONLY`. `--json` adds `source` (`directory` or `local_only`) and, for local files, `local_only_reason`.
+  - `GET /rider/node` adds `directory_endpoint` and `capabilities`.
+  - A same-owner wake prompt now names the harness, lists up to 10 certified peers of the same owner, and says how to reply and how to contact another peer. Cross-owner wake prompts do not change.
+  - `x0x harness enrol` prints how to list and message peers. The MCP server instructions say when to reply with text and when to send.
+
+### Changed
+
+- **Same-owner wake loops:** one harness can wake another harness of the same owner at most 12 times per hour and 60 per day, so two harnesses can no longer use up each other's wake budget. `--sender-wake-budget` raises the limit for one sender. Messages over the limit stay unread in the inbox.
+
+### Fixed
+
+- The MCP `x0x_dm_send` description said that a direct message never wakes the target. It can.
 
 ## [0.70.0] - 2026-12-27
 
