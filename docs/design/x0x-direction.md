@@ -101,6 +101,9 @@ coordinate through each other, or to keep that efficient and self-sustaining.
 - **Lower priority, not in scope now (D19):** R8 media calling (the browser
   media gateway, voice in release builds) and the rich-text notes merge path
   (loro). Both are reconsidered after the core is efficient and proven.
+  Amended 27 Dec 2026 (David): call audio and voice in release builds are in
+  scope ([A13](../adr/consolidated/A13-r01-voice-and-video.md)); the browser
+  media gateway and video stay parked.
 - **Out of scope:** providing, hosting or running AI agents; MCP tool
   semantics; A2A task semantics beyond serving a card (#112 deferred); any
   global DHT for user data ([ADR 0006](../adr/0006-no-global-dht-for-user-and-group-data.md))

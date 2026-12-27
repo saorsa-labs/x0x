@@ -20,6 +20,8 @@ The repository contains voice library work and an experimental call-signaling li
 
 We retain voice and video in the product direction, with the existing parked priority. Security and bug fixes to shipped code can continue under the normal rules.
 
+Call audio is unparked (amendment of 27 Dec 2026; David's explicit approval of 27 Dec 2026 and A15). Audio media for accepted two-party calls is now in scope. `GET /calls/:id/media?type=audio|data|rtcp` is a WebSocket bound to one accepted call. It carries Opus audio on the datagram lane when both peers advertise it, and on a reliable stream otherwise. From v0.71.0, release builds enable the `voice` feature on every platform; a build without it answers `501 voice_not_built`. This paragraph replaces the parked statements in this slot for audio only. Video media and video codecs, H.264 included, stay parked until v0.72 or later and need a separate decision by David. Multi-party media and browser integration also stay parked. The permission, privacy and validation rules of this slot apply to audio.
+
 When media work resumes, separate the call control path from the media path.
 
 Call control identifies participants, invitations, acceptance, refusal and termination. It uses authenticated identities and the relevant group or direct-call permissions.

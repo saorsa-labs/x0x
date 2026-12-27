@@ -53,6 +53,8 @@ x0xd does not link an inference engine, load weights in-process, settle payments
 
 Voice and video are a vision target for people and their agents. Checked at commit `86a1d395`, the optional `voice` feature (`src/voice/mod.rs`) is a two-party audio library (`X0xSignaling`, `X0xLinkTransport`). Call routes (`src/server/routes/calls.rs`) cover lifecycle only. Those `/calls` routes are experimental and carry no media. Release builds lack the `voice` feature. Video remains future work. Implementation stays sequenced. The current parked priority remains in force, so this text starts no new media slice. Rich collaborative text remains parked. Existing code continues to receive required security and bug fixes.
 
+Call audio is unparked (amendment of 27 Dec 2026; David's explicit approval of 27 Dec 2026 and A15). Accepted two-party calls carry audio media over `GET /calls/:id/media?type=audio|data|rtcp`, and release builds from v0.71.0 enable the `voice` feature. The statements in this slot that `/calls` routes carry no media, that release builds lack `voice`, and that audio is parked no longer apply. Video media and video codecs, H.264 included, stay parked until v0.72 or later, and rich collaborative text stays parked. [A13](A13-r01-voice-and-video.md) owns the media rules.
+
 New core requirements do not automatically lift a parked work item or an implementation hold.
 
 Local inference sidecar (amendment of 9 Dec 2026; authority: David Irvine, 9 Dec 2026 11:52 London: "Go on the local models decisions D1, D2, D7, D12, D13, D14, D16, D17 as recommended"). These capabilities are accepted targets and are not shipped yet.

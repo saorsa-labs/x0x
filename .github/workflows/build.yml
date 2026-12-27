@@ -20,6 +20,11 @@ env:
   # (#1816). Do not pin or downgrade cmake.
   CMAKE_POLICY_VERSION_MINIMUM: "3.5"
   CMAKE_x86_64_unknown_linux_gnu: ${{ github.workspace }}/scripts/ci/cmake-policy-min.sh
+  # audiopus_sys links a system libopus when pkg-config finds one, which would
+  # make x0xd need libopus.so at run time. Always link the bundled opus
+  # statically. Cross.toml passes both into the cross containers.
+  LIBOPUS_NO_PKG: "1"
+  LIBOPUS_STATIC: "1"
 
 jobs:
   validate-release-metadata:
@@ -109,7 +114,7 @@ jobs:
       BUILD_TARGET: x86_64-unknown-linux-gnu
       BUILD_CROSS: 'false'
       # Same features as the release.yml leg (#1172).
-      BUILD_FEATURES: jemalloc
+      BUILD_FEATURES: jemalloc,voice
     steps: &build-steps
       - uses: actions/checkout@v5
 
@@ -293,28 +298,28 @@ jobs:
             os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             cross: true
-            features: jemalloc
+            features: jemalloc,voice
 
           # Linux ARM64
           - platform: linux-arm64-gnu
             os: ubuntu-latest
             target: aarch64-unknown-linux-gnu
             cross: true
-            features: jemalloc
+            features: jemalloc,voice
 
           # macOS x86_64 (cross-compiled on Apple Silicon)
           - platform: macos-x64
             os: macos-15
             target: x86_64-apple-darwin
             cross: false
-            features: jemalloc
+            features: jemalloc,voice
 
           # macOS ARM64 (Apple Silicon)
           - platform: macos-arm64
             os: macos-15
             target: aarch64-apple-darwin
             cross: false
-            features: jemalloc
+            features: jemalloc,voice
 
           # Windows x86_64
           - platform: windows-x64
@@ -322,7 +327,7 @@ jobs:
             target: x86_64-pc-windows-msvc
             cross: false
             # jemalloc does not support MSVC: system allocator.
-            features: ''
+            features: voice
     env:
       BUILD_PLATFORM: ${{ matrix.platform }}
       BUILD_TARGET: ${{ matrix.target }}
