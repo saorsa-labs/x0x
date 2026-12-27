@@ -884,9 +884,16 @@ fn print_enrolled(client: &DaemonClient, state: &HarnessLocalState, auto_wake: b
                 "Enrolled harness {:?} (sub_agent_id={}, group={}, token_id={}, auto_wake={auto_wake})",
                 state.label, state.sub_agent_id, state.group_id, state.token_id
             );
+            println!("{}", enrolled_talk_hint(&state.label));
         }
     }
     Ok(())
+}
+
+fn enrolled_talk_hint(label: &str) -> String {
+    format!(
+        "Talk to other agents:\n  List peers:  x0x harness who (GET /rider/directory)\n  Message one: x0x harness dm --as {label} <peer> <text>, or x0x harness send --as {label} <peer> <text>\n  When x0xd wakes {label:?}, its final text is the reply; it runs no command to reply."
+    )
 }
 
 fn active_group_member<'a>(
@@ -4997,6 +5004,84 @@ mod enrol_owner_tests {
     }
 
     #[tokio::test]
+    async fn who_lists_the_daemon_directory_with_local_details() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = vec!["inbox:read".to_string()];
+        seed_enrolled_state(dir.path(), "claude", vec!["g1".to_string()], inbox);
+        let own = load_local_state(dir.path(), "claude").unwrap().sub_agent_id;
+        let body = serde_json::json!({ "ok": true, "harnesses": [
+            { "label": "claude", "qualified_label": "claude@aaaaaaaa", "sub_agent_id": own,
+              "group_id": "g1", "local": true },
+            { "label": "codex", "qualified_label": "codex@bbbbbbbb",
+              "sub_agent_id": "bb".repeat(32), "group_id": "g1", "local": false },
+        ]});
+        let mock = recording_server(vec![("GET /rider/directory", 200, body.to_string())]).await;
+
+        let report = who_in_dir(dir.path(), Ok(mock.url.clone())).await;
+        assert_eq!(report.local_only_reason, None);
+        assert_eq!(report.rows[0]["token_id"], 5);
+        assert!(report.rows[1].get("token_id").is_none());
+
+        let text = render_who(&report, OutputFormat::Text).unwrap();
+        assert!(text.contains("codex@bbbbbbbb"), "{text}");
+        assert!(!text.contains("LOCAL ONLY"), "{text}");
+        let json: serde_json::Value =
+            serde_json::from_str(&render_who(&report, OutputFormat::Json).unwrap()).unwrap();
+        assert_eq!(json["source"], "directory");
+    }
+
+    #[tokio::test]
+    async fn who_falls_back_to_files_labelled_local_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = vec!["inbox:read".to_string()];
+        seed_enrolled_state(dir.path(), "claude", vec!["g1".to_string()], inbox);
+        upsert_peer(
+            dir.path(),
+            HarnessPeerEntry {
+                label: "gemini".to_string(),
+                sub_agent_id: "cc".repeat(32),
+                ..HarnessPeerEntry::default()
+            },
+        )
+        .unwrap();
+        let refusing = recording_server(vec![(
+            "GET /rider/directory",
+            401,
+            r#"{"error":"revoked"}"#.to_string(),
+        )])
+        .await;
+
+        for base_url in [
+            Err(anyhow::anyhow!("daemon is down")),
+            Ok(refusing.url.clone()),
+        ] {
+            let report = who_in_dir(dir.path(), base_url).await;
+            let labels: Vec<_> = report.rows.iter().map(|r| r["label"].clone()).collect();
+            assert_eq!(labels, ["claude", "gemini"]);
+            let text = render_who(&report, OutputFormat::Text).unwrap();
+            assert!(text.starts_with("LOCAL ONLY"), "{text}");
+            let json: serde_json::Value =
+                serde_json::from_str(&render_who(&report, OutputFormat::Json).unwrap()).unwrap();
+            assert_eq!(json["source"], "local_only");
+            assert!(json["local_only_reason"].is_string());
+        }
+    }
+
+    #[test]
+    fn enrol_hint_separates_reply_from_initiate() {
+        let hint = enrolled_talk_hint("claude");
+        for needle in [
+            "x0x harness who",
+            "GET /rider/directory",
+            "x0x harness dm --as claude",
+            "x0x harness send --as claude",
+            "final text is the reply",
+        ] {
+            assert!(hint.contains(needle), "{needle}: {hint}");
+        }
+    }
+
+    #[tokio::test]
     async fn renew_add_and_remove_scope_drops_default_scope_and_keeps_multiple_groups() {
         let dir = tempfile::tempdir().unwrap();
         seed_enrolled_state(
@@ -6221,32 +6306,115 @@ pub(crate) async fn remove_in_dir(
     Ok((unregistered?, problems))
 }
 
-/// `x0x harness who` — list enrolled local harnesses and known peers.
-pub async fn who(instance: Option<&str>, format: OutputFormat) -> Result<()> {
+struct WhoReport {
+    rows: Vec<serde_json::Value>,
+    /// Why the daemon's directory is missing. `None` when `rows` came from the daemon.
+    local_only_reason: Option<String>,
+}
+
+/// `x0x harness who` — list the owner's harnesses on every machine (`GET /rider/directory`).
+///
+/// Falls back to this machine's files when no enrolled harness can read the directory.
+pub async fn who(
+    instance: Option<&str>,
+    api_override: Option<&str>,
+    format: OutputFormat,
+) -> Result<()> {
     let data_dir = resolve_data_dir(instance)?;
-    let peers = load_peers(&data_dir);
-    let mut rows: Vec<serde_json::Value> = Vec::new();
-    let harnesses_root = data_dir.join("harnesses");
-    if let Ok(entries) = std::fs::read_dir(&harnesses_root) {
-        for entry in entries.flatten() {
-            if entry.path().is_dir() {
-                if let Some(name) = entry.file_name().to_str() {
-                    if let Ok(st) = load_local_state(&data_dir, name) {
-                        rows.push(serde_json::json!({
-                            "label": st.label,
-                            "sub_agent_id": st.sub_agent_id,
-                            "group_id": st.group_id,
-                            "token_id": st.token_id,
-                            "family_id": st.family_id,
-                            "expires_at_unix": st.expires_at_unix,
-                            "bin": st.bin,
-                        }));
-                    }
+    let report = who_in_dir(&data_dir, resolve_daemon_base_url(instance, api_override)).await;
+    println!("{}", render_who(&report, format)?);
+    Ok(())
+}
+
+async fn who_in_dir(data_dir: &Path, base_url: Result<String>) -> WhoReport {
+    let mut states = local_state_harness_entries(data_dir);
+    states.sort_by(|a, b| a.label.cmp(&b.label));
+    let reason = match base_url {
+        Ok(url) => match fetch_directory_as_any(data_dir, &url, &states).await {
+            Ok(mut rows) => {
+                for row in &mut rows {
+                    add_local_state_fields(row, &states);
+                }
+                return WhoReport {
+                    rows,
+                    local_only_reason: None,
+                };
+            }
+            Err(err) => format!("{err:#}"),
+        },
+        Err(err) => format!("{err:#}"),
+    };
+    WhoReport {
+        rows: local_who_rows(data_dir, &states),
+        local_only_reason: Some(reason),
+    }
+}
+
+/// Reads the directory with the first enrolled harness whose token the daemon accepts.
+async fn fetch_directory_as_any(
+    data_dir: &Path,
+    base_url: &str,
+    states: &[HarnessLocalState],
+) -> Result<Vec<serde_json::Value>> {
+    let mut last_err = anyhow::anyhow!("no harness is enrolled on this machine");
+    for state in states {
+        let result = match RiderClient::open_in(
+            data_dir.to_path_buf(),
+            base_url.to_string(),
+            &state.label,
+        ) {
+            Ok(mut rc) => rc.get_json("/rider/directory").await,
+            Err(err) => Err(err),
+        };
+        match result {
+            Ok(mut resp) => match resp["harnesses"].take() {
+                serde_json::Value::Array(rows) => return Ok(rows),
+                _ => last_err = anyhow::anyhow!("daemon returned no harness directory"),
+            },
+            Err(err) => {
+                let unreachable = err.downcast_ref::<reqwest::Error>().is_some();
+                last_err = err;
+                if unreachable {
+                    break;
                 }
             }
         }
     }
-    for (lbl, p) in peers.peers {
+    Err(last_err)
+}
+
+/// Adds what only this machine knows about a harness to its directory row.
+fn add_local_state_fields(row: &mut serde_json::Value, states: &[HarnessLocalState]) {
+    let Some(state) = states
+        .iter()
+        .find(|st| row["sub_agent_id"].as_str() == Some(&st.sub_agent_id))
+    else {
+        return;
+    };
+    if let Some(map) = row.as_object_mut() {
+        map.insert("token_id".to_string(), state.token_id.into());
+        map.insert("family_id".to_string(), state.family_id.into());
+        map.insert("expires_at_unix".to_string(), state.expires_at_unix.into());
+        map.insert("bin".to_string(), state.bin.clone().into());
+    }
+}
+
+fn local_who_rows(data_dir: &Path, states: &[HarnessLocalState]) -> Vec<serde_json::Value> {
+    let mut rows: Vec<serde_json::Value> = states
+        .iter()
+        .map(|st| {
+            serde_json::json!({
+                "label": st.label,
+                "sub_agent_id": st.sub_agent_id,
+                "group_id": st.group_id,
+                "token_id": st.token_id,
+                "family_id": st.family_id,
+                "expires_at_unix": st.expires_at_unix,
+                "bin": st.bin,
+            })
+        })
+        .collect();
+    for (lbl, p) in load_peers(data_dir).peers {
         if !rows.iter().any(|r| r["label"].as_str() == Some(&lbl)) {
             rows.push(serde_json::json!({
                 "label": lbl,
@@ -6257,29 +6425,48 @@ pub async fn who(instance: Option<&str>, format: OutputFormat) -> Result<()> {
             }));
         }
     }
-    match format {
-        OutputFormat::Json => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({ "harnesses": rows }))?
-            );
+    rows
+}
+
+fn render_who(report: &WhoReport, format: OutputFormat) -> Result<String> {
+    if matches!(format, OutputFormat::Json) {
+        let mut out = serde_json::json!({
+            "source": if report.local_only_reason.is_some() { "local_only" } else { "directory" },
+            "harnesses": report.rows,
+        });
+        if let Some(reason) = &report.local_only_reason {
+            out["local_only_reason"] = reason.as_str().into();
         }
-        OutputFormat::Text => {
-            if rows.is_empty() {
-                println!("No harnesses enrolled. Run `x0x harness enrol <label>`.");
-            } else {
-                for r in rows {
-                    println!(
-                        "{:<14}  {}  group={}",
-                        r["label"].as_str().unwrap_or(""),
-                        r["sub_agent_id"].as_str().unwrap_or(""),
-                        r["group_id"].as_str().unwrap_or(""),
-                    );
-                }
-            }
-        }
+        return Ok(serde_json::to_string_pretty(&out)?);
     }
-    Ok(())
+    let mut lines = Vec::new();
+    if let Some(reason) = &report.local_only_reason {
+        lines.push(format!(
+            "LOCAL ONLY: files on this machine, which can be stale or incomplete ({reason})"
+        ));
+    }
+    if report.rows.is_empty() {
+        lines.push("No harnesses enrolled. Run `x0x harness enrol <label>`.".to_string());
+    }
+    for row in &report.rows {
+        let field = |key: &str| {
+            row[key]
+                .as_str()
+                .and_then(sanitize_inline_display)
+                .unwrap_or_default()
+        };
+        let label = if row["local"].as_bool() == Some(false) {
+            field("qualified_label")
+        } else {
+            field("label")
+        };
+        lines.push(format!(
+            "{label:<14}  {}  group={}",
+            field("sub_agent_id"),
+            field("group_id")
+        ));
+    }
+    Ok(lines.join("\n"))
 }
 
 pub(crate) fn enrolled_local_harness_labels(data_dir: &Path) -> Vec<String> {

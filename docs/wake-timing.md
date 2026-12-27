@@ -99,6 +99,8 @@ python3 scripts/wake_timing.py run --as <sender> --to <target> \
 
 `x0x harness enrol` accepts `--max-wakes-per-hour <N>` and `--max-wakes-per-day <N>` for per-harness wake caps, and `--sender-wake-budget <AGENT_ID:PER_HOUR/PER_DAY>` (repeatable) to set a per-sender foreign wake budget override (`foreign_sender_overrides`) for a named sender agent. Applies only to that one sender agent (one machine). Other machines of the same user use the default per-sender caps, counted against a per-user total that all of that user's machines share. Cross-owner wakes from one sender are also limited to 4 per rolling 5 minutes regardless of `--sender-wake-budget`. `wake_delay_secs` and the default per-foreign-sender caps (`max_foreign_wakes_per_sender_hour` and `max_foreign_wakes_per_sender_day`) are API-only (`POST /owner/harnesses`, no CLI flag). To change those API-only fields — or adjust any cap in place without re-enrolling — read the harness entry from `GET /owner/harnesses` on the target host and post the updated JSON object to `POST /owner/harnesses` with the owner `api-token`, then restore the original limits after the soak. Do not copy `api-token` into logs.
 
+Two harnesses of the same owner also have a pair cap of 12 wakes per hour and 60 per day, which `scripts/wake_timing.py` does not check. For a faster same-owner run, pass `--sender-wake-budget` with the sending harness's `sub_agent_id`.
+
 ### Self-test
 
 Run the built-in synthetic test suite (also run by CI):

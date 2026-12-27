@@ -1339,7 +1339,7 @@ enum HarnessSub {
     Remove { label: String },
     /// List harnesses registered with x0xd's bundled wake supervisor (owner token).
     List,
-    /// List locally enrolled harnesses and known peers.
+    /// List the owner's harnesses on every machine (`GET /rider/directory`), or local files if x0xd is unavailable.
     Who,
     /// Show recent headless harness wakes recorded locally (non-destructive; works even when x0xd is stopped).
     Wakes {
@@ -4523,7 +4523,7 @@ async fn run(
             };
         }
         Commands::Harness { sub } => match sub {
-            HarnessSub::Who => return commands::harness::who(name, format).await,
+            HarnessSub::Who => return commands::harness::who(name, api, format).await,
             HarnessSub::Wakes { limit } => return commands::harness::wakes(name, *limit, format),
             HarnessSub::Setup { target, remove } => {
                 return commands::harness::setup(target, *remove)
@@ -6787,7 +6787,7 @@ const TREE_SECTIONS: &[TreeSection] = &[
                 lines: &[
                     "harness enrol      Enrol a local AI harness (--adapter)",
                     "harness status     Show enrolled harness adapters and status",
-                    "harness who        List locally enrolled harnesses and peers",
+                    "harness who        List your harnesses on every machine",
                     "harness wakes      Show recent headless harness wakes (non-destructive)",
                     "harness send       Send a message as an enrolled harness rider",
                     "harness dm         Send an attributed rider direct message",
