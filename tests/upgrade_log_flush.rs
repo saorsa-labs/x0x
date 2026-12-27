@@ -299,6 +299,50 @@ macro_rules! log_flush_regression_tests {
             }
 
             #[test]
+            fn shutdown_log_flush_lost_write_is_recognized() {
+                let mut fixture = Fixture::new(None, false, 8);
+                let callback = captured(&fixture);
+                fixture
+                    .writer
+                    .write_all(&vec![b'x'; MAX_MESSAGE_BYTES + 1])
+                    .unwrap_err();
+                let error = flush_captured(&callback, Instant::now() + BOUND).unwrap_err();
+                assert!(is_lost_write(&error), "{error}");
+                for other in [
+                    io::Error::new(io::ErrorKind::WouldBlock, "logging queue is full"),
+                    io::Error::other(LOST_WRITE),
+                    timed_out(),
+                    unavailable(),
+                ] {
+                    assert!(!is_lost_write(&other), "{other}");
+                }
+            }
+
+            #[test]
+            fn shutdown_log_flush_lost_write_never_hides_a_sink_failure() {
+                use tracing_subscriber::layer::SubscriberExt;
+                let oversized = vec![b'x'; MAX_MESSAGE_BYTES + 1];
+
+                let mut same_sink = Fixture::new(Some(false), false, 8);
+                let callback = captured(&same_sink);
+                same_sink.writer.write_all(b"fails").unwrap();
+                same_sink.writer.write_all(&oversized).unwrap_err();
+                let error = flush_captured(&callback, Instant::now() + BOUND).unwrap_err();
+                assert_eq!(error.to_string(), "log sink write failed");
+
+                let mut lossy = Fixture::new(None, false, 8);
+                let mut failing = Fixture::new(Some(false), false, 8);
+                let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(
+                    FlushLayer::new(vec![lossy.writer.clone(), failing.writer.clone()]).unwrap(),
+                ));
+                lossy.writer.write_all(&oversized).unwrap_err();
+                failing.writer.write_all(b"fails").unwrap();
+                let error = flush_captured(&capture(&dispatch).unwrap(), Instant::now() + BOUND)
+                    .unwrap_err();
+                assert_eq!(error.to_string(), "log sink write failed");
+            }
+
+            #[test]
             fn shutdown_log_flush_loss_after_a_queued_barrier_belongs_to_the_next_window() {
                 let mut fixture = Fixture::new(None, true, 1);
                 let callback = captured(&fixture);

@@ -846,6 +846,21 @@ impl UnknownMachine {
         .await
     }
 
+    /// Put a connect ACL with no entry in force: it lists no peer.
+    fn enforce_empty_connect_acl(&self) {
+        *self
+            .connect_policy
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Arc::new(ConnectPolicy::Enabled(ConnectAcl {
+                loaded_from: std::path::PathBuf::from("/test/connect-acl.toml"),
+                loaded_at_unix_ms: 0,
+                allow: Vec::new(),
+                owner_allow: Vec::new(),
+                grant_allow: Vec::new(),
+            }));
+    }
+
     /// Whether the post-prefix routing admits `protocol` on enrollment.
     async fn admits(&self, protocol: crate::streams::StreamProtocol) -> bool {
         matches!(
@@ -1316,9 +1331,110 @@ async fn waived_gate(m: &UnknownMachine) -> Result<Vec<AgentId>, NetworkError> {
     .map_err(|e| e.fail_closed_admission([0; 32]))
 }
 
-// #1107: every explicit deny still wins over the enrollment. Each case
-// keeps an Unknown agent on the enrolled machine and adds one deny; the
-// waived gate names the deny, and neither half admits.
+// The connect ACL lists loopback forward targets, so it does not stop
+// `SyncV1` from a verified enrolled machine, whether its known agent is
+// trusted or not. The ACL still refuses every other protocol.
+#[tokio::test]
+async fn connect_acl_does_not_refuse_sync_v1_from_enrolled_machine() {
+    use crate::streams::StreamProtocol;
+    for trust in [TrustLevel::Trusted, TrustLevel::Unknown] {
+        let (_owner, m) = UnknownMachine::enrolled().await;
+        let agent_id = m.learn_agent().await;
+        m.contacts.write().await.set_trust(&agent_id, trust);
+        m.enforce_empty_connect_acl();
+        let refusal = m.shared_gate().await.expect_err("shared gate");
+        if trust == TrustLevel::Trusted {
+            assert!(matches!(refusal, NetworkError::PeerNotInConnectAcl { .. }));
+        }
+
+        assert!(m.gets_enrolled_slot().await, "{trust:?}: pre-prefix");
+        assert!(
+            m.admits_over_untrusted(StreamProtocol::SyncV1).await,
+            "{trust:?}: post-prefix"
+        );
+
+        for protocol in NON_SYNC_PROTOCOLS
+            .into_iter()
+            .chain([StreamProtocol::ForwardV2])
+        {
+            assert!(!m.admits_over_untrusted(protocol).await, "{protocol:?}");
+        }
+        let admission = m.pre_prefix().await.expect("enrolled slot");
+        assert!(
+            m.evidence_refused_after_prefix(&admission).await,
+            "{trust:?}: EvidenceV1 on the enrolled slot"
+        );
+    }
+}
+
+// With the connect ACL disabled, the shared gate refuses an agent that only a
+// Connect grant admits. The grant must not cost an enrolled machine its owner
+// sync, and still opens nothing else.
+#[tokio::test]
+async fn connect_grant_does_not_refuse_sync_v1_from_enrolled_machine() {
+    let (owner, m) = UnknownMachine::enrolled().await;
+    let agent_id = m.learn_agent().await;
+    let local_agent = AgentKeypair::generate().expect("local agent").agent_id();
+    let grants = Arc::new(ShareGrantStore::in_memory(
+        local_agent,
+        Some(owner.user_id()),
+    ));
+    let now = unix_now_secs();
+    let grant = ShareGrant::sign(
+        &owner,
+        [0xA2; 32],
+        Grantee::Agent(agent_id),
+        vec![local_agent],
+        vec![ShareCap::Connect { ports: vec![22] }],
+        now - 60,
+        now + 3600,
+    )
+    .expect("sign grant");
+    grants.accept(grant, now).await.expect("accept grant");
+    m.trust.install_share_grant_store(grants);
+
+    assert!(matches!(
+        m.shared_gate().await,
+        Err(NetworkError::PeerNotInConnectAcl { .. })
+    ));
+    assert!(m.sync_v1_admitted_over_untrusted().await);
+    assert!(
+        !m.admits_over_untrusted(crate::streams::StreamProtocol::ForwardV2)
+            .await
+    );
+}
+
+// Without a current enrollment by this owner, a connect ACL deny is final
+// for `SyncV1` too.
+#[tokio::test]
+async fn connect_acl_refuses_sync_v1_without_verified_enrollment() {
+    let owner = UserKeypair::generate().expect("owner keygen");
+    let stranger = UserKeypair::generate().expect("stranger keygen");
+    for (enroller, enrollment) in [
+        (&owner, Enrollment::None),
+        (&owner, Enrollment::Expired),
+        (&stranger, Enrollment::Current),
+    ] {
+        let m = UnknownMachine::new(&owner, enroller, enrollment).await;
+        let agent_id = m.learn_agent().await;
+        m.contacts
+            .write()
+            .await
+            .set_trust(&agent_id, TrustLevel::Trusted);
+        assert!(m.shared_gate().await.is_ok(), "precondition: trusted");
+        m.enforce_empty_connect_acl();
+        assert!(m.pre_prefix().await.is_none());
+        assert!(
+            !m.admits_over_untrusted(crate::streams::StreamProtocol::SyncV1)
+                .await
+        );
+    }
+}
+
+// #1107: every explicit deny of the agent or machine still wins over the
+// enrollment, with and without a connect ACL in force. Each case keeps an
+// Unknown agent on the enrolled machine and adds one deny; the waived gate
+// names the deny, and neither half admits.
 #[tokio::test]
 async fn explicit_denies_on_enrolled_machine_still_refuse_sync_v1() {
     #[derive(Debug, Clone, Copy)]
@@ -1328,19 +1444,26 @@ async fn explicit_denies_on_enrolled_machine_still_refuse_sync_v1() {
         AgentRevoked,
         MachineRevoked,
         ExpiredCert,
-        ConnectAcl,
+        BindingRetired,
         SecondAgentBlocked,
     }
-    for deny in [
+    let denies = [
         Deny::Blocked,
         Deny::MachinePin,
         Deny::AgentRevoked,
         Deny::MachineRevoked,
         Deny::ExpiredCert,
-        Deny::ConnectAcl,
+        Deny::BindingRetired,
         Deny::SecondAgentBlocked,
-    ] {
+    ];
+    for (deny, acl) in denies
+        .into_iter()
+        .flat_map(|deny| [(deny, false), (deny, true)])
+    {
         let (_owner, m) = UnknownMachine::enrolled().await;
+        if acl {
+            m.enforce_empty_connect_acl();
+        }
         let agent_kp = m.learn_agent_kp().await;
         let agent_id = agent_kp.agent_id();
         assert!(waived_gate(&m).await.is_ok(), "{deny:?}: precondition");
@@ -1386,17 +1509,14 @@ async fn explicit_denies_on_enrolled_machine_still_refuse_sync_v1() {
                     entry.cert_not_after = Some(1);
                 }
             }
-            Deny::ConnectAcl => {
-                *m.connect_policy
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Arc::new(ConnectPolicy::Enabled(ConnectAcl {
-                        loaded_from: std::path::PathBuf::from("/test/connect-acl.toml"),
-                        loaded_at_unix_ms: 0,
-                        allow: Vec::new(),
-                        owner_allow: Vec::new(),
-                        grant_allow: Vec::new(),
-                    }));
+            Deny::BindingRetired => {
+                m.revocations.write().await.union_bundle_retired(&[
+                    crate::revocation::AgentMachineBinding {
+                        agent: agent_id,
+                        machine: m.machine_id,
+                        move_epoch: 1,
+                    },
+                ]);
             }
             Deny::SecondAgentBlocked => {
                 let second = m.learn_agent().await;
@@ -1415,8 +1535,9 @@ async fn explicit_denies_on_enrolled_machine_still_refuse_sync_v1() {
             // A revoked machine is not enrolled any more; the gate also
             // names the revocation.
             Deny::MachineRevoked => matches!(reason, Err(NetworkError::PeerRevoked { .. })),
-            Deny::ExpiredCert => matches!(reason, Err(NetworkError::PeerNotVerified { .. })),
-            Deny::ConnectAcl => matches!(reason, Err(NetworkError::PeerNotInConnectAcl { .. })),
+            Deny::ExpiredCert | Deny::BindingRetired => {
+                matches!(reason, Err(NetworkError::PeerNotVerified { .. }))
+            }
         };
         assert!(named, "{deny:?}: {reason:?}");
         assert!(!m.gets_enrolled_slot().await, "{deny:?}: pre-prefix");
@@ -1459,9 +1580,9 @@ async fn agent_learned_during_prefix_read_goes_through_the_shared_gate() {
 
 // #1044 P2, the ACL arm: the newly known agent is otherwise acceptable
 // (a Trusted contact) but not on an Enabled connect ACL. The shared gate's
-// ACL still applies, so the stream is denied.
+// ACL refuses it; the enrollment then admits `SyncV1` only.
 #[tokio::test]
-async fn agent_learned_during_prefix_read_is_still_subject_to_the_connect_acl() {
+async fn agent_learned_during_prefix_read_gets_sync_v1_despite_the_connect_acl() {
     let (_owner, m) = UnknownMachine::enrolled().await;
     assert!(m.candidate().await, "pre-prefix: enrolled, no known agent");
     let agent_id = m.learn_agent().await;
@@ -1473,16 +1594,7 @@ async fn agent_learned_during_prefix_read_is_still_subject_to_the_connect_acl() 
         m.shared_gate().await.is_ok(),
         "precondition: trusted passes"
     );
-    *m.connect_policy
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-        Arc::new(ConnectPolicy::Enabled(ConnectAcl {
-            loaded_from: std::path::PathBuf::from("/test/connect-acl.toml"),
-            loaded_at_unix_ms: 0,
-            allow: Vec::new(),
-            owner_allow: Vec::new(),
-            grant_allow: Vec::new(),
-        }));
+    m.enforce_empty_connect_acl();
     assert_eq!(
         m.route(crate::streams::StreamProtocol::SyncV1).await,
         crate::EnrolledOwnerSyncRoute::SharedGate
@@ -1491,6 +1603,10 @@ async fn agent_learned_during_prefix_read_is_still_subject_to_the_connect_acl() 
         m.shared_gate().await,
         Err(NetworkError::PeerNotInConnectAcl { .. })
     ));
+    assert!(
+        m.admits_over_untrusted(crate::streams::StreamProtocol::SyncV1)
+            .await
+    );
 }
 
 // #1044 P2: the admission closure runs only on the enrollment-only path,

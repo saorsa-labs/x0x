@@ -3648,6 +3648,48 @@ pub fn cleanup_stale_same_version_handoff(data_dir: &Path, running_version: &str
     }
 }
 
+/// Remove the legacy handoff that an abandoned attempt wrote, once its
+/// binaries are restored (#2895). Left in place it keeps `/health` at
+/// "restart pending". Any record that is not exactly `handoff` is preserved.
+pub(crate) fn remove_abandoned_handoff(path: &Path, handoff: &UpgradeHandoff) {
+    let own = UpgradeHandoff::read(path).is_ok_and(|current| {
+        matches!(
+            (serde_json::to_value(&current), serde_json::to_value(handoff)),
+            (Ok(current), Ok(own)) if current == own
+        )
+    });
+    if own {
+        remove_stale_handoff(path, &handoff.to_version);
+    }
+}
+
+/// Remove a legacy handoff that names the held release. Call this at startup,
+/// under the instance lock: the attempt's owner is gone and the hold refuses
+/// that release, so no restart is pending.
+pub(crate) fn remove_held_release_handoff(data_dir: &Path, held_version: &str) {
+    let path = data_dir.join(HANDOFF_FILE_NAME);
+    if UpgradeHandoff::read(&path).is_ok_and(|handoff| handoff.to_version == held_version) {
+        remove_stale_handoff(&path, held_version);
+    }
+}
+
+fn remove_stale_handoff(path: &Path, to_version: &str) {
+    match std::fs::remove_file(path) {
+        Ok(()) => info!(
+            path = %path.display(),
+            to_version,
+            "Removed the upgrade handoff of an abandoned upgrade"
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => warn!(
+            path = %path.display(),
+            to_version,
+            %error,
+            "Failed to remove the upgrade handoff of an abandoned upgrade"
+        ),
+    }
+}
+
 /// Build the respawn argv: skip the recorded `argv[0]` and append
 /// `--skip-update-check` only when it is not already present, so a daemon
 /// started with the flag does not grow a second copy on every restart.
@@ -3834,6 +3876,9 @@ pub fn begin_transactional_handoff(
                 &format!("handoff helper spawn failed: {e}; restore: {restore:?}"),
                 &handoff,
             );
+            if restore.is_ok() {
+                remove_abandoned_handoff(handoff_path, &handoff);
+            }
             return Err(UpgradeError::Other(format!(
                 "failed to spawn upgrade handoff helper: {e}"
             )));
@@ -3979,6 +4024,9 @@ pub fn run_upgrade_handoff(handoff_path: &Path) -> i32 {
             handoff.old_pid, handoff.from_version, restore
         );
         write_upgrade_failed(&data_dir, &reason, &handoff);
+        if restore.is_ok() {
+            remove_abandoned_handoff(handoff_path, &handoff);
+        }
         emit_handoff_log(
             log_dir.as_deref(),
             &format!("x0xd: UPGRADE FAILED — {reason}"),
@@ -9049,6 +9097,29 @@ mod stale_handoff_cleanup_tests {
 
         assert!(path.exists());
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn abandoned_handoff_removal_touches_only_the_attempts_own_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HANDOFF_FILE_NAME);
+        let own = legacy_handoff_fixture("99.0.0");
+        remove_abandoned_handoff(&path, &own);
+
+        let mut other = own.clone();
+        other.old_pid += 1;
+        other.write(&path).unwrap();
+        remove_abandoned_handoff(&path, &own);
+        assert!(path.exists(), "another attempt's record must remain");
+
+        own.write(&path).unwrap();
+        remove_abandoned_handoff(&path, &own);
+        assert!(!path.exists());
+
+        std::fs::write(&path, b"{ not valid json").unwrap();
+        remove_abandoned_handoff(&path, &own);
+        remove_held_release_handoff(dir.path(), "99.0.0");
+        assert!(path.exists(), "an unreadable record must remain");
     }
 
     #[test]

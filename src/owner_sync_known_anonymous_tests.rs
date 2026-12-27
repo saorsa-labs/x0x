@@ -495,3 +495,81 @@ async fn owner_sync_is_refused_when_the_cached_certificate_has_expired() {
         "bob's record must not reach alice with an expired certificate"
     );
 }
+
+/// Alice trusts Bob's agent and runs an enabled connect ACL with no entry.
+/// Her shared gate refuses Bob's machine, so forwards stay closed, but
+/// owner sync completes in both directions on the enrollment. The same
+/// stream kind is refused once Bob is no longer enrolled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn owner_sync_completes_both_ways_when_the_connect_acl_lists_no_peer() {
+    let (_dir, alice, bob) = rig().await;
+    let (bob_agent, bob_machine) = (bob.agent.agent_id(), bob.agent.machine_id());
+    alice
+        .agent
+        .record_authenticated_machine_binding_for_testing(bob_agent, bob_machine)
+        .await;
+    alice
+        .agent
+        .contact_store
+        .write()
+        .await
+        .set_trust(&bob_agent, crate::contacts::TrustLevel::Trusted);
+    let gate_without_acl = inbound_gate_error(&alice, &bob).await;
+    alice
+        .agent
+        .set_connect_policy(Arc::new(crate::connect::ConnectPolicy::Enabled(
+            crate::connect::ConnectAcl {
+                loaded_from: "/test/connect-acl.toml".into(),
+                loaded_at_unix_ms: 0,
+                allow: Vec::new(),
+                owner_allow: Vec::new(),
+                grant_allow: Vec::new(),
+            },
+        )));
+    let gate_with_acl = inbound_gate_error(&alice, &bob).await;
+    mint_name(&alice, "alice-era").await;
+    mint_name(&bob, "bob-era").await;
+
+    let bob_to_alice = dial(&bob, &alice).await;
+    let alice_to_bob = dial(&alice, &bob).await;
+    let exchanged = (
+        has_name(&alice, "bob-era").await,
+        has_name(&bob, "alice-era").await,
+    );
+
+    alice
+        .sync
+        .store()
+        .unenroll(&bob_machine)
+        .await
+        .expect("unenroll");
+    mint_name(&bob, "bob-after").await;
+    let after_unenroll = dial_refusal(&bob, &alice).await;
+    let leaked = has_name(&alice, "bob-after").await;
+    shutdown(alice, bob).await;
+
+    assert!(gate_without_acl.is_none(), "control: {gate_without_acl:?}");
+    assert!(
+        matches!(
+            gate_with_acl,
+            Some(crate::error::NetworkError::PeerNotInConnectAcl { .. })
+        ),
+        "control: the ACL refuses bob at the shared gate, got {gate_with_acl:?}"
+    );
+    assert!(bob_to_alice.is_ok(), "bob→alice: {:?}", bob_to_alice.err());
+    assert!(alice_to_bob.is_ok(), "alice→bob: {:?}", alice_to_bob.err());
+    assert_eq!(
+        exchanged,
+        (true, true),
+        "(alice has bob's, bob has alice's)"
+    );
+    let refused = after_unenroll.expect("an un-enrolled machine is refused");
+    assert!(
+        refused.class != "timeout" && refused.elapsed < REFUSAL_BOUND,
+        "slow refusal or timeout: {} after {:?}: {}",
+        refused.class,
+        refused.elapsed,
+        refused.message
+    );
+    assert!(!leaked, "no record moves after the un-enroll");
+}

@@ -140,13 +140,7 @@ impl FlushOwner {
                 }
                 deadline.check()?;
                 deadline.set_phase(shutdown_flush::FlushPhase::FlushLogs);
-                if let Err(error) = log_flush::flush_captured(&hook_logs, deadline.instant()) {
-                    if error.kind() == io::ErrorKind::TimedOut {
-                        deadline.check()?;
-                    }
-                    return Err(error);
-                }
-                Ok(())
+                flush_logs(&hook_logs, &deadline)
             }),
             Arc::new(move || scan_flush_state(&preflight_roots)),
         )?;
@@ -719,6 +713,34 @@ fn restore_arm(
     ));
     std::fs::rename(&journal_path, &archive)?;
     journal::open_for_sync(root, true)?.sync_all()
+}
+
+/// Run the log barrier. A line that the bounded stdout queue dropped, at any
+/// time since the previous barrier, is not durable state and must not hold a
+/// release (#2895). Every other barrier failure stays fatal.
+fn flush_logs(
+    logs: &log_flush::FlushCallback,
+    deadline: &shutdown_flush::Deadline,
+) -> io::Result<()> {
+    let barrier_lost_a_write = || match log_flush::flush_captured(logs, deadline.instant()) {
+        Ok(()) => Ok(false),
+        Err(error) if log_flush::is_lost_write(&error) => Ok(true),
+        Err(error) => {
+            if error.kind() == io::ErrorKind::TimedOut {
+                deadline.check()?;
+            }
+            Err(error)
+        }
+    };
+    if barrier_lost_a_write()? {
+        tracing::warn!(
+            "log lines were dropped before the shutdown flush; the upgrade continues \
+             because dropped log lines are not durable state"
+        );
+        // The process exits next, so the warning needs its own barrier.
+        barrier_lost_a_write()?;
+    }
+    Ok(())
 }
 
 fn wait_shutdown(
@@ -1882,6 +1904,86 @@ mod wait_shutdown_regressions {
         assert!(
             (220.0..=251.5).contains(&suspended_secs),
             "unexpected suspended seconds {suspended_secs} in {text}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod lost_log_write_regressions {
+    use super::*;
+    use tracing_subscriber::prelude::*;
+
+    struct Sink {
+        bytes: Arc<Mutex<Vec<u8>>>,
+        fails: bool,
+    }
+
+    impl io::Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.fails {
+                return Err(io::Error::other("injected sink failure"));
+            }
+            self.bytes.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Drop one oversized line, then run the production log barrier.
+    fn flush_after_a_lost_write(fails: bool) -> (io::Result<()>, String) {
+        // With one live dispatcher, tracing can cache the warn! callsite as
+        // disabled from a sibling test thread (#2200).
+        let _second_live_dispatcher = tracing::Dispatch::new(
+            tracing_subscriber::registry()
+                .with(tracing_subscriber::fmt::layer().with_writer(io::sink)),
+        );
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let (mut writer, _guard) = log_flush::acknowledged(Sink {
+            bytes: Arc::clone(&bytes),
+            fails,
+        })
+        .unwrap();
+        let dispatch = tracing::Dispatch::new(
+            tracing_subscriber::registry()
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .with_ansi(false)
+                        .with_writer(writer.clone()),
+                )
+                .with(log_flush::FlushLayer::new(vec![writer.clone()]).unwrap()),
+        );
+        io::Write::write_all(&mut writer, &vec![b'x'; 128 * 1024]).unwrap_err();
+        if fails {
+            io::Write::write_all(&mut writer, b"admitted").unwrap();
+        }
+        let logs = log_flush::capture(&dispatch).unwrap();
+        let deadline = shutdown_flush::Deadline::for_test(Duration::from_secs(30)).unwrap();
+        let result = tracing::dispatcher::with_default(&dispatch, || flush_logs(&logs, &deadline));
+        let text = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+        (result, text)
+    }
+
+    #[test]
+    fn a_dropped_log_line_warns_and_does_not_fail_the_flush() {
+        let (result, text) = flush_after_a_lost_write(false);
+        result.unwrap();
+        assert!(text.contains("1 log lines dropped"), "{text}");
+        assert!(
+            text.contains("log lines were dropped before the shutdown flush"),
+            "the warning must be flushed before the exit: {text}"
+        );
+    }
+
+    #[test]
+    fn a_sink_failure_stays_fatal_beside_a_dropped_log_line() {
+        let (result, _) = flush_after_a_lost_write(true);
+        // The loss marker is the first write that the broken sink refuses.
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "log loss marker write failed"
         );
     }
 }

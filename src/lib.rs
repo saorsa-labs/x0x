@@ -200,6 +200,7 @@ mod evidence_wire;
 mod identity_authority;
 /// Relationship-peer evidence store and point-of-use runtime (ADR 0089).
 pub mod peer_evidence;
+mod seed_links;
 
 /// Bounded per-peer DM digest diagnostic observations.
 pub mod dm_digest_diagnostics;
@@ -1177,7 +1178,8 @@ pub struct Agent {
     /// Connect ACL (#131) consulted by the inbound byte-stream accept loop
     /// (#132): with an `Enabled` policy, every announced agent on the peer
     /// machine must be pair-listed or the stream is reset
-    /// ([`error::NetworkError::PeerNotInConnectAcl`]). Defaults to
+    /// ([`error::NetworkError::PeerNotInConnectAcl`]), except `SyncV1` from
+    /// an enrolled owner machine (A03). Defaults to
     /// [`connect::ConnectPolicy::default`] (Disabled ⇒ no ACL constraint);
     /// the daemon installs the loaded policy at startup via
     /// [`Agent::set_connect_policy`]. `std` RwLock: gate reads are a brief
@@ -7107,6 +7109,20 @@ fn cached_row_fully_pinned_mismatch(
         && addresses
             .iter()
             .all(|addr| cached_addr_pinned_mismatch(pins, peer_id, addr))
+}
+
+/// How many cached rows belong to configured seeds. Cache selection asks for
+/// this many extra rows, so dropping the seeds leaves a full selection.
+async fn cached_seed_rows(
+    cache: &ant_quic::BootstrapCache,
+    seeds: &seed_links::SeedIndex,
+) -> usize {
+    cache
+        .all_peers()
+        .await
+        .iter()
+        .filter(|peer| seeds.is_seed_row(&peer.peer_id, &peer.preferred_addresses()))
+        .count()
 }
 
 /// Compute coordinator / relay hint lists for an announcement.
@@ -21105,6 +21121,7 @@ impl Agent {
                         let suppressed = net.is_reconnect_suppressed(announcement.machine_id.0);
                         let connected = net.is_connected(&ant_peer).await;
                         let should_dial = announcement_should_auto_connect(suppressed, connected)
+                            && !net.is_seed_link_shed(announcement.machine_id.0)
                             && {
                                 let connected_count = net.connected_peers().await.len();
                                 let cap = net.effective_max_connections();
@@ -21381,7 +21398,17 @@ impl Agent {
         // x0x#1321: after shutdown began (also during the cache read), the
         // phase starts no dial, and a cancellation ends its dial batch.
         if let Some(ref cache) = self.bootstrap_cache {
-            let coordinators = cache.select_coordinators(6).await;
+            const PHASE0_COORDINATORS: usize = 6;
+            let seeds = seed_links::SeedIndex::new(&bootstrap_nodes, network::dial_pin_table());
+            let seed_rows = cached_seed_rows(cache, &seeds).await;
+            let mut coordinators = cache
+                .select_coordinators(PHASE0_COORDINATORS + seed_rows)
+                .await;
+            // #2892: seeds are the Phase 2 fallback, so a warm restart
+            // returns to its other peers first.
+            coordinators
+                .retain(|peer| !seeds.is_seed_row(&peer.peer_id, &peer.preferred_addresses()));
+            coordinators.truncate(PHASE0_COORDINATORS);
             // #1112 (round 10, address-scoped round 21): fence rejected
             // pairs at cache consumption — the seam evicts a mismatched
             // row, but a delayed ant-quic reachability write can re-create
@@ -21457,22 +21484,23 @@ impl Agent {
 
         // Phase 2: Connect to hardcoded bootstrap nodes if we need more peers.
         // This is the fallback for when coordinator cache and cached peers aren't enough.
-        let mut ran_phase2 = false;
+        let mut phase2: Option<seed_links::SeedDialReport> = None;
         if !bootstrap_nodes.is_empty()
             && matches!(
                 all_connected.usable(node, &self.shutdown_token).await,
                 Some(usable) if usable < min_connected
             )
         {
-            ran_phase2 = true;
-            self.join_phase2_bootstrap(
-                network,
-                &bootstrap_nodes,
-                &mut all_connected,
-                min_connected,
-                &self.shutdown_token,
-            )
-            .await;
+            phase2 = Some(
+                self.join_phase2_bootstrap(
+                    network,
+                    &bootstrap_nodes,
+                    &mut all_connected,
+                    min_connected,
+                    &self.shutdown_token,
+                )
+                .await,
+            );
         }
 
         tracing::info!(
@@ -21483,8 +21511,10 @@ impl Agent {
         // x0x#1321: the counts above include peers whose plane verdict was
         // still open. Settle those verdicts. If the settled admitted set is
         // below min_connected, run each phase that an open verdict made the
-        // join skip. Each phase runs at most once per join. After shutdown
-        // began, no fallback phase starts, and a running one stops.
+        // join skip. Phase 1 runs at most once per join. Phase 2 runs again
+        // only while it left seeds untried (#2892): it stops at min_connected
+        // usable peers, and the plane gate can still refuse those. After
+        // shutdown began, no fallback phase starts, and a running one stops.
         let shutdown = &self.shutdown_token;
         let mut plan = all_connected.settle(node, min_connected, shutdown).await;
         if plan.admitted_peers < min_connected && !ran_phase1 && !shutdown.is_cancelled() {
@@ -21497,8 +21527,10 @@ impl Agent {
                 .await;
             plan = all_connected.settle(node, min_connected, shutdown).await;
         }
-        if plan.admitted_peers < min_connected
-            && !ran_phase2
+        while plan.admitted_peers < min_connected
+            && phase2
+                .as_ref()
+                .is_none_or(seed_links::SeedDialReport::can_continue)
             && !bootstrap_nodes.is_empty()
             && !shutdown.is_cancelled()
         {
@@ -21507,14 +21539,16 @@ impl Agent {
                 admitted = plan.admitted_peers,
                 "join fallback: too few admitted peers; trying bootstrap nodes (issue #1321)"
             );
-            self.join_phase2_bootstrap(
-                network,
-                &bootstrap_nodes,
-                &mut all_connected,
-                min_connected,
-                shutdown,
-            )
-            .await;
+            phase2 = Some(
+                self.join_phase2_bootstrap(
+                    network,
+                    &bootstrap_nodes,
+                    &mut all_connected,
+                    min_connected,
+                    shutdown,
+                )
+                .await,
+            );
             plan = all_connected.settle(node, min_connected, shutdown).await;
         }
 
@@ -21760,6 +21794,14 @@ impl Agent {
                 std::sync::Arc::clone(&self.bootstrap_dial_state),
                 self.bootstrap_dial_state
                     .initial_delay(PEERLESS_REBOOTSTRAP_INITIAL_DELAY),
+                self.shutdown_token.clone(),
+            ));
+            self.spawn_tracked(seed_links::run_seed_shedding_loop(
+                std::sync::Arc::clone(network),
+                self.gossip_runtime
+                    .as_ref()
+                    .map(|runtime| runtime.config().resolved_participation())
+                    .unwrap_or_default(),
                 self.shutdown_token.clone(),
             ));
         }
@@ -22270,7 +22312,7 @@ impl Agent {
         self.dm_capabilities_tx.borrow().clone()
     }
 
-    /// `join_network` Phase 1: dial up to 12 cached peers by peer id and
+    /// `join_network` Phase 1: dial up to 12 cached non-seed peers by peer id and
     /// record the dials that returned `Ok`. `stop` is the agent's shutdown
     /// token (x0x#1321): after it is cancelled the phase starts no dial,
     /// and a cancellation ends the dial batch at once.
@@ -22284,7 +22326,10 @@ impl Agent {
             return;
         };
         const PHASE1_PEER_CANDIDATES: usize = 12;
-        let mut cached_peers = cache.select_peers(PHASE1_PEER_CANDIDATES).await;
+        let dial_pins = network::dial_pin_table();
+        let seeds = seed_links::SeedIndex::new(&network.config().bootstrap_nodes, dial_pins);
+        let seed_rows = cached_seed_rows(cache, &seeds).await;
+        let mut cached_peers = cache.select_peers(PHASE1_PEER_CANDIDATES + seed_rows).await;
         // #1112 (review round 3, scoped rounds 7 and 21): cached joins
         // take the pin verdict PAIR-SCOPED, and an id dial cannot be
         // steered per address — so only a FULLY poisoned row (every
@@ -22299,15 +22344,13 @@ impl Agent {
         // address dial.
         let connected_ids: std::collections::HashSet<ant_quic::PeerId> =
             network.connected_peers().await.into_iter().collect();
-        let dial_pins = network::dial_pin_table();
         cached_peers.retain(|peer| {
+            let addresses = peer.preferred_addresses();
             !connected_ids.contains(&peer.peer_id)
-                && !cached_row_fully_pinned_mismatch(
-                    dial_pins,
-                    &peer.peer_id,
-                    &peer.preferred_addresses(),
-                )
+                && !cached_row_fully_pinned_mismatch(dial_pins, &peer.peer_id, &addresses)
+                && !seeds.is_seed_row(&peer.peer_id, &addresses)
         });
+        cached_peers.truncate(PHASE1_PEER_CANDIDATES);
         if cached_peers.is_empty() || stop.is_cancelled() {
             return;
         }
@@ -22332,8 +22375,9 @@ impl Agent {
         );
     }
 
-    /// `join_network` Phase 2: dial the configured bootstrap nodes that this
-    /// join has not dialled yet. Prefers `:443` over `:5483` and races
+    /// `join_network` Phase 2: dial configured bootstrap nodes that this join
+    /// has not dialled yet, in small random batches, until `min_connected`
+    /// peers are usable (#2892). Prefers `:443` over `:5483` and races
     /// dual-stack addresses of the same pinned listener via Happy Eyeballs
     /// (IPv6 with 250 ms stagger before IPv4). `stop` is the agent's
     /// shutdown token (x0x#1321).
@@ -22344,84 +22388,81 @@ impl Agent {
         candidates: &mut gossip::join_seeds::JoinCandidates,
         min_connected: usize,
         stop: &tokio_util::sync::CancellationToken,
-    ) {
-        let stopped = || stop.is_cancelled();
-        if stopped() {
-            return;
-        }
+    ) -> seed_links::SeedDialReport {
+        const RETRY_DELAYS: [std::time::Duration; 2] = [
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(15),
+        ];
         let remaining: Vec<std::net::SocketAddr> = bootstrap_nodes
             .iter()
             .filter(|addr| !candidates.contains_addr(addr))
             .copied()
             .collect();
-
-        let (port443, port_other): (Vec<_>, Vec<_>) =
-            remaining.iter().copied().partition(|a| a.port() == 443);
-
-        let mut all_failed: Vec<std::net::SocketAddr> = Vec::new();
-
-        if !port443.is_empty() && !stopped() {
-            let (ok, failed_443) = self
-                .connect_bootstrap_happy_eyeballs_serialized(network, &port443, stop)
-                .await;
-            candidates.extend(ok.iter().copied());
-            all_failed.extend(failed_443);
-            tracing::info!(
-                "Phase 2 :443 round 1: {}/{} bootstrap peers connected",
-                ok.len(),
-                port443.len()
-            );
-        }
-
-        let usable = candidates.usable(network.as_ref(), stop).await;
-        if usable.is_none_or(|u| u < min_connected) && !port_other.is_empty() && !stopped() {
-            let (ok, failed) = self
-                .connect_bootstrap_happy_eyeballs_serialized(network, &port_other, stop)
-                .await;
-            candidates.extend(ok.iter().copied());
-            all_failed.extend(failed);
-            tracing::info!(
-                "Phase 2 non-:443 round 1: {}/{} bootstrap peers connected",
-                ok.len(),
-                port_other.len()
-            );
-        }
-
-        let usable = candidates.usable(network.as_ref(), stop).await;
-        if usable.is_none_or(|u| u < min_connected) && !all_failed.is_empty() && !stopped() {
+        let mut report = self
+            .dial_seed_batches(network, &remaining, candidates, min_connected, stop)
+            .await;
+        for delay in RETRY_DELAYS {
+            let usable = candidates.usable(network.as_ref(), stop).await;
+            if report.failed.is_empty() || usable.is_none_or(|u| u >= min_connected) {
+                break;
+            }
             tokio::select! {
                 biased;
-                () = stop.cancelled() => return,
-                () = tokio::time::sleep(std::time::Duration::from_secs(10)) => {}
+                () = stop.cancelled() => return report,
+                () = tokio::time::sleep(delay) => {}
             }
-            let (ok2, still_failed) = self
-                .connect_bootstrap_happy_eyeballs_serialized(network, &all_failed, stop)
+            let retry = self
+                .dial_seed_batches(network, &report.failed, candidates, min_connected, stop)
                 .await;
-            candidates.extend(ok2.iter().copied());
-            all_failed = still_failed;
+            report.dialled += retry.dialled;
+            report.untried += retry.untried;
+            report.failed = retry.failed;
         }
 
-        let usable = candidates.usable(network.as_ref(), stop).await;
-        if usable.is_none_or(|u| u < min_connected) && !all_failed.is_empty() && !stopped() {
-            tokio::select! {
-                biased;
-                () = stop.cancelled() => return,
-                () = tokio::time::sleep(std::time::Duration::from_secs(15)) => {}
-            }
-            let (ok3, still_failed) = self
-                .connect_bootstrap_happy_eyeballs_serialized(network, &all_failed, stop)
-                .await;
-            candidates.extend(ok3.iter().copied());
-            all_failed = still_failed;
-        }
-
-        if !all_failed.is_empty() && !stopped() {
+        if !report.failed.is_empty() && !stop.is_cancelled() {
             tracing::warn!(
                 "Could not connect to {} bootstrap peers: {:?}",
-                all_failed.len(),
-                all_failed
+                report.failed.len(),
+                report.failed
             );
         }
+        report
+    }
+
+    /// Dial `addrs` in batches and stop once `min_connected` candidates are
+    /// usable or `stop` is cancelled.
+    async fn dial_seed_batches(
+        &self,
+        network: &std::sync::Arc<network::NetworkNode>,
+        addrs: &[std::net::SocketAddr],
+        candidates: &mut gossip::join_seeds::JoinCandidates,
+        min_connected: usize,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> seed_links::SeedDialReport {
+        let mut units = seed_links::seed_dial_units(addrs, network::dial_pin_table());
+        let mut report = seed_links::SeedDialReport::default();
+        while let Some(usable) = candidates.usable(network.as_ref(), stop).await {
+            let batch =
+                seed_links::next_seed_batch(&mut units, min_connected.saturating_sub(usable));
+            if batch.is_empty() {
+                break;
+            }
+            report.dialled += batch.len();
+            let batch: Vec<std::net::SocketAddr> = batch.into_iter().flatten().collect();
+            let (ok, failed) = self
+                .connect_bootstrap_happy_eyeballs_serialized(network, &batch, stop)
+                .await;
+            tracing::info!(
+                connected = ok.len(),
+                failed = failed.len(),
+                seeds_left = units.len(),
+                "Phase 2: bootstrap seed batch finished"
+            );
+            candidates.extend(ok);
+            report.failed.extend(failed);
+        }
+        report.untried = units.len();
+        report
     }
 
     /// Group bootstrap addresses sharing a compiled-in pinned listener
@@ -26505,10 +26546,17 @@ impl Agent {
                         // this is the second event stream the review flagged.
                         // Genuine transport closes leave no tombstone and are
                         // reconnect-eligible (the named-node restart path).
-                        if !skip_lifecycle_closed_reconnect_for_test(peer_id.0)
-                            && !lifecycle_network.is_reconnect_suppressed(peer_id.0)
-                            && !lifecycle_network.is_feeler_probe_close(peer_id.0)
-                        {
+                        //
+                        // #2892: a seed must not redial a client that closed
+                        // on purpose, or the client can never shed its link.
+                        let skip_reconnect =
+                            skip_lifecycle_closed_reconnect_for_test(peer_id.0)
+                                || lifecycle_network.is_reconnect_suppressed(peer_id.0)
+                                || lifecycle_network.is_feeler_probe_close(peer_id.0)
+                                || lifecycle_network.is_seed_link_shed(peer_id.0)
+                                || (reason == ant_quic::ConnectionCloseReason::LifecycleCleanup
+                                    && lifecycle_network.is_pinned_seed());
+                        if !skip_reconnect {
                             schedule_transport_loss_reconnect(
                                 &lifecycle_network,
                                 &lifecycle_machine_cache,
@@ -27801,8 +27849,9 @@ impl Agent {
 
     /// Shared gate with a per-agent trust rule ([`owner_trust::InboundTrustRule`]).
     /// The narrow ADR 0089 rule admits only Unknown relationship peers for
-    /// evidence; the #1107 rule waives only missing trust for an
-    /// enrollment-only `SyncV1` handoff. Every other check is unchanged.
+    /// evidence; the #1107 rule waives only missing trust, a missing authority
+    /// confirmation and the connect ACL, for an enrollment-only `SyncV1`
+    /// handoff. Every other check is unchanged.
     ///
     /// With `local_authority_only`, confirmation and grant evaluation use
     /// non-blocking local evidence only (ADR-0074 §4 reauth); contended
@@ -28036,6 +28085,13 @@ impl Agent {
             .into());
         }
 
+        // #1107, A03: the enrollment decides `SyncV1` and attributes no agent,
+        // so neither an authority confirmation nor the connect ACL applies.
+        // The caller compares every judged agent with the known ones.
+        if rule == InboundTrustRule::EnrolledOwnerSync {
+            return Ok(agents.into_iter().map(|(agent, _)| agent).collect());
+        }
+
         // ADR 0115 §2: a routing entry alone never makes an
         // agent occupy this machine. Every routed agent above can still
         // deny (fail-closed, #192); only an agent that an authority store
@@ -28059,9 +28115,7 @@ impl Agent {
                 confirmed.push(*agent_id);
             }
         }
-        // #1107: the enrollment-only path attributes no agent, so a missing
-        // confirmation is not a deny there.
-        if confirmed.is_empty() && rule != InboundTrustRule::EnrolledOwnerSync {
+        if confirmed.is_empty() {
             tracing::info!(
                 target: "x0x::streams",
                 machine = %hex::encode(machine_id.as_bytes()),
@@ -28074,9 +28128,6 @@ impl Agent {
             .into());
         }
 
-        // #1107: the EnrolledOwnerSync rule returns every agent it judged.
-        let judged = (rule == InboundTrustRule::EnrolledOwnerSync)
-            .then(|| agents.iter().map(|(agent, _)| *agent).collect::<Vec<_>>());
         // Connect-ACL gate input: every surviving routed agent stays listed
         // (fail-closed second layer below).
         let agents: Vec<identity::AgentId> = surviving;
@@ -28113,7 +28164,7 @@ impl Agent {
         }
         // Gate cleared — the ordered, authority-confirmed agent list for
         // the stream/lane handle.
-        Ok(judged.unwrap_or(confirmed))
+        Ok(confirmed)
     }
 
     /// Open the unreliable datagram lane to a verified, trusted peer
@@ -28217,7 +28268,8 @@ impl Agent {
     /// surfaced when **every** announced agent on the peer machine is
     /// `(AgentId, MachineId)`-listed in the ACL (fail-closed, mirroring the
     /// forwarder's every-agent rule, #192); an unlisted peer's stream is
-    /// reset with zero application bytes exchanged. With
+    /// reset with zero application bytes exchanged. The ACL does not decide
+    /// `SyncV1` from an enrolled owner machine (A03). With
     /// [`connect::ConnectPolicy::Disabled`] (the default) no ACL constraint
     /// applies and the identity gate remains the sole stream boundary —
     /// connect-forwarding itself stays default-deny at the T4 forwarder.
@@ -28290,9 +28342,9 @@ impl Agent {
     ///    ([`EnrolledOwnerSyncRoute::SharedGate`]), exactly like a stream
     ///    from a known machine. This matters because an agent can become
     ///    known during the prefix read, and it may be revoked, blocked, or
-    ///    not on the connect ACL (#1044 review round 1). If agents that
-    ///    lack only trust are the reason the shared gate refuses, the
-    ///    caller then applies [`Self::admit_enrolled_owner_sync_over_untrusted`]
+    ///    not on the connect ACL (#1044 review round 1). If the shared gate
+    ///    refuses only for missing trust or the connect ACL, the caller then
+    ///    applies [`Self::admit_enrolled_owner_sync_over_untrusted`]
     ///    (#1107, `SyncV1` only).
     /// 2. Otherwise only `SyncV1` or `ForwardV2` from a machine that is
     ///    STILL in the verified owner enrollment set is admitted: `admit`
@@ -28340,22 +28392,24 @@ impl Agent {
     /// #1107: enrollment-only `SyncV1` handoff for an enrolled owner machine
     /// whose KNOWN agents fail the shared gate only for missing trust (for
     /// example a device that restarted and announced anonymously, with no
-    /// certificate). Without this, such a machine would get less than one
-    /// that had not announced at all.
+    /// certificate) or for a missing connect ACL entry. Without this, such a
+    /// machine would get less than one that had not announced at all.
     ///
     /// Call it only after the shared gate refused the stream with
-    /// [`error::NetworkError::PeerTrustRejected`]. A machine that the shared
-    /// gate accepts keeps the shared path and its agent list.
+    /// [`error::NetworkError::PeerTrustRejected`] or
+    /// [`error::NetworkError::PeerNotInConnectAcl`] (which a disabled policy
+    /// also returns for an agent known only through a Connect grant). A
+    /// machine that the shared gate accepts keeps the shared path and its agent list.
     ///
     /// Admits (runs `admit`, returns `Some`) only when all of these are true:
     /// - `protocol` is `SyncV1`;
     /// - the machine is in the verified owner enrollment set, checked now;
     /// - the shared gate passes with the
     ///   [`owner_trust::InboundTrustRule::EnrolledOwnerSync`] rule. Only
-    ///   Unknown / AcceptWithFlag trust and a missing authority confirmation
-    ///   are waived. Blocked, machine-pin mismatch, revocation, the resync
-    ///   hold, an expired certificate, dead pairings and an Enabled connect
-    ///   ACL still refuse;
+    ///   Unknown / AcceptWithFlag trust, a missing authority confirmation and
+    ///   the connect ACL are waived. Blocked, machine-pin mismatch,
+    ///   revocation, the resync hold, an expired certificate and dead pairings
+    ///   still refuse;
     /// - under the discovery-cache read guard, the machine's known agents are
     ///   exactly the agents the gate judged. An agent learned meanwhile
     ///   refuses (fail closed), so no unjudged agent rides the enrollment.
@@ -28437,8 +28491,9 @@ impl Agent {
 
     /// Keep the main gate-first path independent of strangers' prefix reads.
     /// Unknown relationship peers get only a bounded EvidenceV1 prefix probe.
-    /// An enrolled owner machine whose known agents lack only trust gets the
-    /// enrolled slot instead ([`Self::admit_enrolled_owner_sync_over_untrusted`],
+    /// An enrolled owner machine whose known agents lack only trust or a
+    /// connect ACL entry gets the enrolled slot instead
+    /// ([`Self::admit_enrolled_owner_sync_over_untrusted`],
     /// #1107). All other denials remain on the shared gate. Every admission
     /// for a machine with a known agent sets `known_machine`, so an
     /// EvidenceV1 prefix on it is rechecked after the prefix read.
@@ -28473,10 +28528,13 @@ impl Agent {
             .await;
             let agents = match agents {
                 Ok(agents) => agents,
-                Err(error::NetworkError::PeerTrustRejected { .. }) => {
-                    // #1107: lacking only trust, an enrolled owner machine
-                    // gets the enrolled slot; after the prefix only SyncV1
-                    // can use it (dispatch re-judges the machine then). The
+                Err(
+                    error::NetworkError::PeerTrustRejected { .. }
+                    | error::NetworkError::PeerNotInConnectAcl { .. },
+                ) => {
+                    // #1107: lacking only trust or an ACL entry, an enrolled
+                    // owner machine gets the enrolled slot; after the prefix
+                    // only SyncV1 can use it (dispatch re-judges the machine then). The
                     // slot keeps `known_machine`, so an EvidenceV1 prefix on
                     // it still meets the evidence gate after the prefix read,
                     // even if the agents' discovery entries vanish meanwhile.
@@ -28604,10 +28662,10 @@ impl Agent {
     /// - An admitted `SyncV1` stream goes to the REGISTERED `SyncV1`
     ///   acceptor only, never the default channel.
     /// - A machine with a known agent (learned meanwhile, or #1107: admitted
-    ///   pre-prefix because its agents lack only trust) goes through the
-    ///   shared gate ([`Self::gate_peer_machine_inbound`]: identity, trust,
-    ///   pairing and connect ACL) and is routed exactly as the normal
-    ///   accept path routes it. If that gate refuses for trust only, a
+    ///   pre-prefix because its agents lack only trust or an ACL entry) goes
+    ///   through the shared gate ([`Self::gate_peer_machine_inbound`]:
+    ///   identity, trust, pairing and connect ACL) and is routed exactly as
+    ///   the normal accept path routes it. If that gate refuses for trust or the ACL, a
     ///   `SyncV1` stream gets [`Self::admit_enrolled_owner_sync_over_untrusted`],
     ///   judged now, after the prefix read.
     /// - Anything else drops the halves (→ QUIC reset) with zero
@@ -28769,8 +28827,12 @@ impl Agent {
                 .await
                 {
                     Ok(agents) => agents,
-                    // #1107: an enrolled machine whose agents lack only trust.
-                    Err(error::NetworkError::PeerTrustRejected { .. }) => {
+                    // #1107: an enrolled machine whose agents lack only trust
+                    // or a connect ACL entry.
+                    Err(
+                        error::NetworkError::PeerTrustRejected { .. }
+                        | error::NetworkError::PeerNotInConnectAcl { .. },
+                    ) => {
                         let delivered = Self::admit_enrolled_owner_sync_over_untrusted(
                             &discovery_cache,
                             &contact_store,
@@ -28800,7 +28862,7 @@ impl Agent {
                                 outcome = "admit_enrolled_owner_sync_untrusted_agent",
                                 protocol = ?protocol,
                                 delivered,
-                                "stream admitted on verified owner enrollment (known agents lack only trust, #1107)"
+                                "stream admitted on verified owner enrollment (known agents lack only trust or a connect ACL entry, #1107)"
                             );
                         }
                         return;
@@ -30273,6 +30335,10 @@ async fn watch_p2p_peer_disconnected(
         };
         if network.is_reconnect_suppressed(peer_id.0)
             || network.is_feeler_probe_close(peer_id.0)
+            || network.is_seed_link_shed(peer_id.0)
+            // This event does not carry the peer's close code, so a seed
+            // cannot tell a shed link from a lost one here (#2892).
+            || network.is_pinned_seed()
             || network.is_connected(&peer_id).await
         {
             continue;
@@ -66911,6 +66977,118 @@ mod bootstrap_happy_eyeballs_tests {
         assert_eq!(groups[0], vec![v4_a, v6_a]);
         assert_eq!(groups[1], vec![mapped_b]);
         assert_eq!(ungrouped, vec![unpinned]);
+    }
+
+    fn loopback_config(bootstrap_nodes: Vec<SocketAddr>) -> network::NetworkConfig {
+        network::NetworkConfig {
+            bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+            bootstrap_nodes,
+            port_mapping_enabled: false,
+            mdns_enabled: false,
+            ..network::NetworkConfig::default()
+        }
+    }
+
+    async fn loopback_node() -> (network::NetworkNode, SocketAddr) {
+        let node = network::NetworkNode::new(loopback_config(Vec::new()), None, None)
+            .await
+            .unwrap();
+        let port = node.bound_addr().await.unwrap().port();
+        (node, SocketAddr::from(([127, 0, 0, 1], port)))
+    }
+
+    async fn client_agent(dir: &std::path::Path, bootstrap_nodes: Vec<SocketAddr>) -> Agent {
+        Agent::builder()
+            .with_network_config(loopback_config(bootstrap_nodes))
+            .with_machine_key(dir.join("machine.key"))
+            .with_agent_key_path(dir.join("agent.key"))
+            .with_peer_cache_dir(dir.join("peers"))
+            .build()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn join_phase2_stops_at_min_connected_without_dialling_every_seed() {
+        let mut seeds = Vec::new();
+        let mut addrs = Vec::new();
+        for _ in 0..5 {
+            let (node, addr) = loopback_node().await;
+            seeds.push(node);
+            addrs.push(addr);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let client = client_agent(dir.path(), addrs.clone()).await;
+        let network = client.network().unwrap().clone();
+        let mut candidates = gossip::join_seeds::JoinCandidates::default();
+        let stop = tokio_util::sync::CancellationToken::new();
+
+        let report = client
+            .join_phase2_bootstrap(&network, &addrs, &mut candidates, 3, &stop)
+            .await;
+
+        assert_eq!(report.dialled, 3);
+        assert_eq!(report.untried, 2);
+        assert!(report.failed.is_empty());
+        assert_eq!(client.bootstrap_dial_state.total_dials(), 3);
+        assert_eq!(network.connected_peers().await.len(), 3);
+
+        let _ = client.shutdown().await;
+        for seed in seeds {
+            let _ = seed.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn join_phase1_dials_cached_peers_but_not_cached_seeds() {
+        let (seed, seed_addr) = loopback_node().await;
+        let (other, other_addr) = loopback_node().await;
+        let dir = tempfile::tempdir().unwrap();
+        let client = client_agent(dir.path(), vec![seed_addr]).await;
+        let network = client.network().unwrap().clone();
+        let cache = client.bootstrap_cache.as_ref().unwrap();
+        for (node, addr) in [(&seed, seed_addr), (&other, other_addr)] {
+            cache
+                .add_from_connection(node.peer_id(), vec![addr], None)
+                .await;
+        }
+        let mut candidates = gossip::join_seeds::JoinCandidates::default();
+        let stop = tokio_util::sync::CancellationToken::new();
+
+        client
+            .join_phase1_cached_peers(&network, &mut candidates, &stop)
+            .await;
+
+        assert!(network.is_connected(&other.peer_id()).await);
+        assert!(!network.is_connected(&seed.peer_id()).await);
+        assert_eq!(candidates.len(), 1);
+
+        let _ = client.shutdown().await;
+        let _ = seed.shutdown().await;
+        let _ = other.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_shed_seed_can_be_dialled_again_at_once() {
+        let (seed, seed_addr) = loopback_node().await;
+        let seed_id = seed.peer_id();
+        let (node, _) = loopback_node().await;
+        node.connect_addr(seed_addr).await.unwrap();
+
+        node.shed_seed_link(&seed_id).await.unwrap();
+
+        assert!(!node.is_connected(&seed_id).await);
+        assert!(node.is_seed_link_shed(seed_id.0));
+        assert!(
+            !node.is_reconnect_suppressed(seed_id.0),
+            "shedding must not write a #292 tombstone"
+        );
+        assert_eq!(node.connect_addr(seed_addr).await.unwrap(), seed_id);
+        node.clear_shed_seed_links();
+        assert!(!node.is_seed_link_shed(seed_id.0));
+
+        let _ = node.shutdown().await;
+        let _ = seed.shutdown().await;
     }
 
     #[tokio::test]

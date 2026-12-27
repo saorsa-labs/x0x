@@ -3509,6 +3509,11 @@ pub struct NetworkNode {
     /// without writing a suppression tombstone that would block demand dials,
     /// inbound connections, or gossip. Cleared on reconnect or expiry.
     feeler_probe_closes: Arc<Mutex<HashMap<[u8; 32], Instant>>>,
+    /// Bootstrap seed links this node closed because it no longer needs them
+    /// (#2892). A marker, not a #292 tombstone: it only stops this node's own
+    /// background redials. Inbound sessions, demand dials and seed fallback
+    /// dials ignore it.
+    shed_seed_links: Arc<Mutex<std::collections::HashSet<[u8; 32]>>>,
     /// #1112: live seed-pin rejections, scoped to the address that
     /// mismatched (never the whole identity) and expiring after
     /// [`SEED_PIN_REJECTION_TTL`] — a bounded backoff, not a
@@ -4102,6 +4107,7 @@ impl NetworkNode {
             reconnect_suppressions: Arc::new(Mutex::new(HashMap::new())),
             last_disconnect_reasons: Arc::new(Mutex::new(HashMap::new())),
             feeler_probe_closes: Arc::new(Mutex::new(HashMap::new())),
+            shed_seed_links: Arc::new(Mutex::new(std::collections::HashSet::new())),
             seed_pin_rejections: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
@@ -5220,7 +5226,10 @@ impl NetworkNode {
         Arc::clone(&self.relay_public_addr_notify)
     }
 
-    fn remote_ip_matches_relay_host(remote: std::net::IpAddr, relay_ip: std::net::IpAddr) -> bool {
+    pub(crate) fn remote_ip_matches_relay_host(
+        remote: std::net::IpAddr,
+        relay_ip: std::net::IpAddr,
+    ) -> bool {
         if remote == relay_ip {
             return true;
         }
@@ -6966,6 +6975,70 @@ impl NetworkNode {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&peer_id);
+    }
+
+    /// Close a bootstrap seed link this node no longer needs (#2892).
+    ///
+    /// Writes no reconnect-suppression tombstone, so a node that loses its
+    /// other peers can dial the seed again at once.
+    pub(crate) async fn shed_seed_link(&self, peer_id: &AntPeerId) -> NetworkResult<()> {
+        let node = self.require_node().await?;
+        // Marked before the close so both disconnect watchers see it.
+        self.lock_shed_seed_links().insert(peer_id.0);
+        if let Err(e) = node.disconnect(peer_id).await {
+            self.lock_shed_seed_links().remove(&peer_id.0);
+            return Err(NetworkError::ConnectionFailed(e.to_string()));
+        }
+        self.emit_event(NetworkEvent::PeerDisconnected {
+            peer_id: peer_id.0,
+            reason: DisconnectReason::PoolEviction,
+        });
+        self.connection_pool.record_disconnected(peer_id);
+        Ok(())
+    }
+
+    /// Whether this node holds a compiled-in seed identity (#1112).
+    pub(crate) fn is_pinned_seed(&self) -> bool {
+        let own = self.peer_id().0;
+        dial_pin_table()
+            .iter()
+            .any(|pin| pin.expected_peer_ids.iter().any(|id| **id == own))
+    }
+
+    /// Whether background redials of `peer_id` are off because its seed link
+    /// was shed and the node has stayed healthy since.
+    pub(crate) fn is_seed_link_shed(&self, peer_id: [u8; 32]) -> bool {
+        self.lock_shed_seed_links().contains(&peer_id)
+    }
+
+    /// Allow background redials of shed seeds again.
+    pub(crate) fn clear_shed_seed_links(&self) {
+        self.lock_shed_seed_links().clear();
+    }
+
+    fn lock_shed_seed_links(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashSet<[u8; 32]>> {
+        self.shed_seed_links
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether the live connection to `peer_id` carries a MASQUE relay
+    /// session. ant-quic pins such a connection to a physical socket slot
+    /// (ADR-021) and never unpins it, so this can only over-report.
+    pub(crate) async fn carries_relay_session(&self, peer_id: &AntPeerId) -> bool {
+        let Some(node) = self.node.read().await.as_ref().cloned() else {
+            return false;
+        };
+        node.quic()
+            .and_then(|quic| {
+                quic.inner_endpoint()
+                    .get_quic_connection(peer_id)
+                    .ok()
+                    .flatten()
+            })
+            .is_some_and(|connection| connection.is_pinned_to_physical_slot())
     }
 
     /// Record a reconnect-suppression tombstone for `peer_id`.

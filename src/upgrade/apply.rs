@@ -2293,6 +2293,23 @@ impl AutoApplyUpgrader {
                     super::journal::M2HandoffRecord,
                 )> = None;
 
+                // Serializes a late prepare on a timed-out worker with the
+                // handoff removal below, so it cannot write the file back. An
+                // M2 handoff is not touched: `binaries_restored` settles it.
+                let abandoned = Arc::new(std::sync::Mutex::new(false));
+                let abandon_handoff = {
+                    let abandoned = Arc::clone(&abandoned);
+                    let handoff = handoff.clone();
+                    let handoff_path = handoff_path.clone();
+                    move || {
+                        let mut abandoned = abandoned
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        *abandoned = true;
+                        restart::remove_abandoned_handoff(&handoff_path, &handoff);
+                    }
+                };
+
                 info!("Awaiting acknowledged shutdown flush before supervised restart request");
                 let (binding, prepare): (
                     super::shutdown_flush::Binding,
@@ -2309,7 +2326,16 @@ impl AutoApplyUpgrader {
                             &handoff,
                         )
                         .map_err(|error| UpgradeError::Other(error.to_string()))?;
-                        (binding, Box::new(move || handoff.write(&handoff_path)))
+                        let prepare = move || {
+                            let abandoned = abandoned
+                                .lock()
+                                .map_err(|_| std::io::Error::other("handoff state poisoned"))?;
+                            if *abandoned {
+                                return Err(std::io::Error::other("upgrade attempt abandoned"));
+                            }
+                            handoff.write(&handoff_path)
+                        };
+                        (binding, Box::new(prepare))
                     }
                 };
                 let receipt = match &self.flush_reservation {
@@ -2355,6 +2381,7 @@ impl AutoApplyUpgrader {
                             Some(swapped) => match super::restore_swapped_binaries(swapped) {
                                 Ok(()) => {
                                     self.binaries_restored();
+                                    abandon_handoff();
                                     true
                                 }
                                 Err(restore_error) => {
@@ -2412,6 +2439,7 @@ impl AutoApplyUpgrader {
                             Some(swapped) => match super::restore_swapped_binaries(swapped) {
                                 Ok(()) => {
                                     self.binaries_restored();
+                                    abandon_handoff();
                                     true
                                 }
                                 Err(restore_error) => {

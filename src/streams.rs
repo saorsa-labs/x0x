@@ -65,8 +65,9 @@
 //! (`stream_acl_gate`, #131). With an `Enabled` connect policy every
 //! announced agent on the peer machine must be `(AgentId, MachineId)`-listed
 //! or the stream is reset (`PeerNotInConnectAcl`); a `Disabled` policy adds
-//! no constraint. These chokepoints are what make the T4 inbound forwarder
-//! safe by construction: it receives only streams that have already cleared
+//! no constraint. The ACL does not govern `SyncV1` from a machine in the
+//! verified owner enrollment set (A03). These chokepoints are what make the
+//! T4 inbound forwarder safe by construction: it receives only streams that have already cleared
 //! both gates.
 
 use crate::error::{NetworkError, NetworkResult};

@@ -18,6 +18,7 @@ pub(crate) const ACK_LIMIT: Duration = Duration::from_secs(30);
 const MAX_MESSAGES: usize = 1024;
 const MAX_BYTES: usize = 1024 * 1024;
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+const LOST_WRITE: &str = "logging queue lost a write";
 
 // Standard-library types preserve TypeId across the private binary/lib copies.
 pub(crate) type FlushCallback =
@@ -29,7 +30,8 @@ enum Message {
         deadline: Instant,
         ack: mpsc::Sender<io::Result<()>>,
         terminal: bool,
-        admission_failure: Option<(io::ErrorKind, &'static str)>,
+        setup_failure: Option<(io::ErrorKind, &'static str)>,
+        lost_write: bool,
     },
 }
 
@@ -38,7 +40,7 @@ struct State {
     queue: VecDeque<(Message, usize)>,
     bytes: usize,
     dropped_lines: usize,
-    failure: Option<(io::ErrorKind, &'static str)>,
+    lost_write: bool,
     setup_failure: Option<(io::ErrorKind, &'static str)>,
     deadline: Option<Instant>,
     closed: bool,
@@ -98,7 +100,7 @@ where
             queue: VecDeque::new(),
             bytes: 0,
             dropped_lines: 0,
-            failure: None,
+            lost_write: false,
             setup_failure: None,
             deadline: None,
             closed: false,
@@ -165,14 +167,16 @@ impl LogWriter {
             state.closed = terminal;
             // Errors after this marker belong to the next transaction. Sink
             // errors are ordered by the worker's own position in the queue.
-            let admission_failure = state.setup_failure.or(state.failure.take());
+            let setup_failure = state.setup_failure;
+            let lost_write = std::mem::take(&mut state.lost_write);
             let dropped_lines = std::mem::take(&mut state.dropped_lines);
             state.queue.push_back((
                 Message::Flush {
                     deadline,
                     ack: ack.clone(),
                     terminal,
-                    admission_failure,
+                    setup_failure,
+                    lost_write,
                 },
                 dropped_lines,
             ));
@@ -230,9 +234,7 @@ impl Write for LogWriter {
             // lines, including a final line without a newline.
             state.dropped_lines += bytes.iter().filter(|&&byte| byte == b'\n').count()
                 + usize::from(!bytes.ends_with(b"\n"));
-            state
-                .failure
-                .get_or_insert((io::ErrorKind::WouldBlock, "logging queue lost a write"));
+            state.lost_write = true;
             self.shared.ready.notify_one();
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -344,11 +346,16 @@ fn run<W: Write, F: FnMut(&mut W) -> io::Result<()>>(mut sink: W, mut barrier: F
                 deadline,
                 ack,
                 terminal,
-                admission_failure,
+                setup_failure,
+                lost_write,
             } => {
                 // Consume this window even if its deadline or barrier fails.
                 // A later transaction can succeed after the sink recovers.
-                let failure = admission_failure.or(sink_failure.take());
+                // A lost write ranks last: callers may tolerate it, so it must
+                // not hide a sink failure.
+                let failure = setup_failure
+                    .or(sink_failure.take())
+                    .or(lost_write.then_some((io::ErrorKind::WouldBlock, LOST_WRITE)));
                 let result = (|| {
                     if Instant::now() >= deadline {
                         return Err(timed_out());
@@ -431,6 +438,20 @@ pub(crate) fn fd_is_null_device(fd: impl std::os::fd::AsFd) -> bool {
         && meta.rdev() == null_meta.rdev()
 }
 
+#[cfg(unix)]
+pub(crate) fn fd_matches_file(fd: impl std::os::fd::AsFd, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let Ok(owned) = fd.as_fd().try_clone_to_owned() else {
+        return false;
+    };
+    let (Ok(fd_meta), Ok(path_meta)) = (File::from(owned).metadata(), std::fs::metadata(path))
+    else {
+        return false;
+    };
+    fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino()
+}
+
 #[cfg(windows)]
 fn handle_is_null_or_invalid(stream: &impl std::os::windows::io::AsRawHandle) -> bool {
     let handle = stream.as_raw_handle();
@@ -448,6 +469,18 @@ pub(crate) fn stdout_is_null_device() -> bool {
     }
     #[cfg(not(any(unix, windows)))]
     {
+        false
+    }
+}
+
+pub(crate) fn stdout_matches_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        fd_matches_file(io::stdout(), path)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
         false
     }
 }
@@ -745,6 +778,15 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for FlushLayer {
     }
 }
 
+/// True when a barrier completed and its only fault was a line that the
+/// bounded queue had dropped. The match is on the message because a private
+/// error type would have a different `TypeId` in the daemon binary's copy of
+/// this module.
+pub(crate) fn is_lost_write(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::WouldBlock && error.to_string() == LOST_WRITE
+}
+
+/// Wait for every sink. A lost write is reported only if no sink failed.
 pub(crate) fn flush_captured(callback: &FlushCallback, deadline: Instant) -> io::Result<()> {
     let deadline = deadline.min(next_deadline());
     let receivers = callback(deadline);
@@ -754,7 +796,9 @@ pub(crate) fn flush_captured(callback: &FlushCallback, deadline: Instant) -> io:
     let mut failure = None;
     for receiver in receivers {
         if let Err(error) = wait_ack(&receiver, deadline) {
-            failure.get_or_insert(error);
+            if failure.as_ref().is_none_or(is_lost_write) {
+                failure = Some(error);
+            }
         }
     }
     failure.map_or(Ok(()), Err)
@@ -950,6 +994,22 @@ mod rotation_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let regular = File::create(dir.path().join("stdout.log")).expect("regular file");
         assert!(!fd_is_null_device(&regular));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fd_matches_file_only_for_the_same_existing_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("x0xd.log");
+        let other = dir.path().join("other.log");
+        let file = File::create(&path).expect("log file");
+        File::create(&other).expect("other file");
+
+        assert!(fd_matches_file(&file, &path));
+        assert!(fd_matches_file(file.try_clone().expect("dup"), &path));
+        assert!(fd_matches_file(File::open(&path).expect("reopen"), &path));
+        assert!(!fd_matches_file(&file, &other));
+        assert!(!fd_matches_file(&file, &dir.path().join("missing.log")));
     }
 
     #[cfg(unix)]

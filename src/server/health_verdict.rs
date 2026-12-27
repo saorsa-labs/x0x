@@ -1969,6 +1969,52 @@ mod tests {
         assert_ok(&verdict);
     }
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn startup_after_a_held_upgrade_clears_restart_pending() {
+        use crate::upgrade::shutdown_flush;
+
+        let restart_pending = |root: &Path| {
+            let snapshot = initial_health_snapshot(root).verdict_sample();
+            let mut inputs = sample();
+            inputs.upgrade_handoff_pending = snapshot.upgrade_handoff_pending;
+            inputs.upgrade_record_diagnostic = snapshot.upgrade_record_diagnostic;
+            classify(&inputs)
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("restart pending"))
+        };
+        for (held, still_pending) in [("99.0.0", false), ("98.0.0", true)] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "from_version": env!("CARGO_PKG_VERSION"),
+                "to_version": "99.0.0",
+                "target_path": dir.path().join("x0xd"),
+                "backup_path": dir.path().join("x0xd.backup"),
+                "argv": ["x0xd"],
+                "cwd": dir.path(),
+                "env": {},
+                "old_pid": 123,
+                "api_addr": "127.0.0.1:12700",
+                "started_at": 1,
+                "mode": "SupervisedExit"
+            }))
+            .unwrap();
+            std::fs::write(
+                dir.path().join(crate::upgrade::restart::HANDOFF_FILE_NAME),
+                bytes,
+            )
+            .unwrap();
+            shutdown_flush::hold_failed_release(dir.path(), held, "injected").unwrap();
+            assert!(restart_pending(dir.path()));
+
+            shutdown_flush::clear_stale_records(dir.path());
+
+            assert_eq!(restart_pending(dir.path()), still_pending, "held {held}");
+            assert!(dir.path().join(shutdown_flush::HOLD_RECORD).is_file());
+        }
+    }
+
     #[test]
     fn corrupt_handoff_file_stays_restart_pending() {
         let dir = tempfile::TempDir::new().unwrap();
