@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **Idle sealed KV stores back off their digest beacons (#2522) — BEHAVIOUR CHANGE:** every replica of a sealed store (`Encrypted` or `TreeKemEncrypted`) published a sealed `StateDigestBeacon` every 30 s for as long as the store was open, whether or not anything had changed. A replica whose served digest is unchanged since its last beacon now backs off 30 s → 60 s → 120 s, the schedule plain `Signed` owner beacons already use (#2502); a local digest change returns it to the 30 s cadence at its next 5 s tick. An idle store sends a quarter of the beacons. No wire-format or API change; older peers interoperate unchanged.
+
 ## [0.70.0] - 2026-12-27
 
 ### Changed
@@ -12,6 +16,7 @@ All notable changes to this project will be documented in this file.
   - A restart dials cached non-seed peers first.
   - If those give fewer than 3 usable peers, the node dials seeds in random order, at most two at a time, and stops at 3.
   - A node with at least 6 admitted non-seed peers for 60 s closes its unneeded seed links, one per 15 s. It keeps links that carry a relay session and peers in `pinned_bootstrap_peers`. Seeds and `Full` nodes keep all their seed links.
+  - A node always keeps at least one connected seed link: it does not close its last one.
   - A seed no longer redials a client that closed the link on purpose. Until the seeds run this version, they can reopen a closed link.
 
 ### Fixed

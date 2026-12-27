@@ -1200,17 +1200,24 @@ def main() -> int:
         return 0
     except Exception as exc:  # noqa: BLE001 - prints diagnostics then exits nonzero
         log(f"LIVE_STUDIO_E2E_FAILED: {exc}")
-        local_log = LOCAL_DIR / "x0xd.log"
-        log("--- local log tail ---")
-        if local_log.exists():
-            log("\n".join(local_log.read_text(errors="replace").splitlines()[-120:]))
-        else:
-            log("<missing>")
-        log("--- remote log tail ---")
-        try:
-            log(ssh(f"tail -n 120 {shlex.quote(REMOTE_DIR)}/x0xd.log 2>/dev/null || true").stdout)
-        except Exception as tail_exc:  # noqa: BLE001
-            log(f"<could not fetch remote log: {tail_exc}>")
+        # Structured logs are in logs/x0xd.log; x0xd.log has stderr.
+        for name in ("logs/x0xd.log", "x0xd.log"):
+            local_log = LOCAL_DIR / name
+            log(f"--- local {name} tail ---")
+            if local_log.exists():
+                log("\n".join(local_log.read_text(errors="replace").splitlines()[-120:]))
+            else:
+                log("<missing>")
+        for name in ("logs/x0xd.log", "x0xd.log"):
+            log(f"--- remote {name} tail ---")
+            try:
+                log(
+                    ssh(
+                        f"tail -n 120 {shlex.quote(REMOTE_DIR)}/{name} 2>/dev/null || true"
+                    ).stdout
+                )
+            except Exception as tail_exc:  # noqa: BLE001
+                log(f"<could not fetch remote log: {tail_exc}>")
         log(f"left local_dir={LOCAL_DIR}")
         log(f"left remote_dir={REMOTE_DIR}")
         return 1
