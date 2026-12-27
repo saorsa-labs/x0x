@@ -6032,7 +6032,8 @@ parameter.
 - **State:** the call goes from `connecting` to `active` when the first frame is
   sent or received. This does not show that the peer plays audio.
 - **Reconnect:** closing the socket does not end the call. Attach again, or
-  hang up.
+  hang up. The daemon needs a moment to release the old session, so an attach
+  straight after a close can get `409 media_busy`. Retry after a short pause.
 - Video is not available.
 
 | Status | `reason` | Meaning |
@@ -6042,8 +6043,9 @@ parameter.
 | 403 | `revoked`, `not_verified`, `untrusted`, `not_in_connect_acl` | The peer does not pass the media gates. A `Call` grant alone rings but does not open media |
 | 404 | — | Unknown call |
 | 409 | `call_not_accepted` | The call is ringing or has ended |
-| 409 | `media_busy` | Another media session is open on this daemon |
+| 409 | `media_busy` | Another media session is open on this daemon, or the last one is still closing |
 | 501 | `voice_not_built` | The daemon was built without the `voice` feature |
+| 503 | — | The media link could not start, or the daemon is shutting down |
 
 | Close code | Meaning |
 |---|---|

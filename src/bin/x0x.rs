@@ -2547,7 +2547,7 @@ enum CallSub {
         /// Call id.
         call_id: String,
         /// Media lane: `audio`, `data` or `rtcp`.
-        #[arg(long = "type", value_name = "TYPE", default_value = "audio")]
+        #[arg(long = "type", value_name = "TYPE", default_value = "audio", value_parser = ["audio", "data", "rtcp"])]
         media_type: String,
     },
 }
@@ -7422,6 +7422,17 @@ mod tests {
 
         assert!(Cli::try_parse_from(["x0x", "owner", "unlink", "extra"]).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn call_media_type_is_validated() {
+        with_cli_stack(|| {
+            let parse = |lane| Cli::try_parse_from(["x0x", "call", "media", "id", "--type", lane]);
+            for lane in ["audio", "data", "rtcp"] {
+                assert!(parse(lane).is_ok(), "{lane}");
+            }
+            assert!(parse("video").is_err());
+        });
     }
 
     #[test]

@@ -21,6 +21,7 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - **Voice capability adverts stop with the call:** `X0xLinkTransport::stop` now also stops the datagram advert retries, which could continue after the call ended.
+- **Media sends back off when the peer resets them:** while the peer has no media session, `X0xLinkTransport` could open a new stream for every frame. After one immediate replacement it now waits 500 ms, doubling to 2 s, before the next stream. Sends in that time return an error.
 
 ## [0.70.0] - 2026-12-27
 

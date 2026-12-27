@@ -104,8 +104,8 @@ mod bridge {
     /// Payload bytes one direction may queue.
     const MAX_QUEUED_BYTES: usize = 4 * 1024 * 1024;
 
-    /// Pause after a failed link send. The peer resets our lane until it
-    /// attaches, so an immediate retry would reopen a stream per frame.
+    /// Pause after a failed link send. The link refuses sends while its lane
+    /// backs off from a peer that has not attached.
     const SEND_RETRY_PAUSE: Duration = Duration::from_millis(500);
 
     /// How often a live session re-runs the media gate. Revocations also
@@ -188,13 +188,23 @@ mod bridge {
         // The upgrade callback must not own `AppState` (see
         // `ws::detach_ws_session`), so a drained task owns the session.
         let (socket_tx, socket_rx) = tokio::sync::oneshot::channel();
+        let (link_tx, link_rx) = tokio::sync::oneshot::channel::<X0xLinkTransport>();
         let session_state = Arc::clone(&state);
         let _ = state.spawn_detached(async move {
+            let Ok(mut link) = link_rx.await else {
+                return;
+            };
             if let Ok(Ok(socket)) = tokio::time::timeout(WS_UPGRADE_HANDOFF, socket_rx).await {
                 run_session(&session_state, socket, &link, lane, &id, peer, ended).await;
             }
             let _ = link.stop().await;
         });
+        // A refused task drops `link_rx`, which hands the link back.
+        if let Err(mut link) = link_tx.send(link) {
+            let _ = link.stop().await;
+            return api_error(StatusCode::SERVICE_UNAVAILABLE, "daemon is shutting down")
+                .into_response();
+        }
         ws.max_message_size(MAX_FRAME_BYTES)
             .max_frame_size(MAX_FRAME_BYTES)
             .on_upgrade(move |socket| async move {
@@ -708,6 +718,20 @@ mod bridge {
             })
             .await
             .expect("the closed session releases the media acceptor");
+        }
+
+        #[tokio::test]
+        async fn attaching_during_shutdown_is_503_and_releases_the_link() {
+            let (state, _dir, id) = state_with_call(true).await;
+            let addr = serve(Arc::clone(&state)).await;
+            drop(state.detached_tasks.lock().expect("tasks").take());
+
+            let (status, _) = refused(durable_ws_request(&state, addr, &id)).await;
+            assert_eq!(status, 503);
+            state
+                .agent
+                .register_stream_acceptor(crate::streams::StreamProtocol::WebRtcV1)
+                .expect("the media acceptor is free");
         }
 
         #[tokio::test]
