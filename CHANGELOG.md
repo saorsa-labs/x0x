@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.70.0] - 2026-12-27
+
 ### Changed
 
 - **Fewer bootstrap seed links (#2892):** a node now uses the bootstrap seeds as a fallback, not as permanent peers. No wire format, public API or config change.
