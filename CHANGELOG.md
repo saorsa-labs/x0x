@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Healthy nodes close their unneeded seed links (#2907):** no wire format, public API or config change.
+  - Only a seed keeps all its seed links: a node with a compiled-in seed identity, or one that listens on a seed address. A `Full` node that is not a seed now closes unneeded links like any other node, and still keeps at least one.
+  - When a node cannot tell which peer hosts its relay address, it no longer keeps every seed link. It still keeps each link that carries a relay session.
+  - When the last seed link drops, background redials of the closed seeds are allowed again.
+  - The log says why seed links stay open: `info` when the node is a seed, and `debug` with a `reason` for each link kept.
+
 ## [0.71.0] - 2026-12-27
 
 ### Added

@@ -21798,10 +21798,6 @@ impl Agent {
             ));
             self.spawn_tracked(seed_links::run_seed_shedding_loop(
                 std::sync::Arc::clone(network),
-                self.gossip_runtime
-                    .as_ref()
-                    .map(|runtime| runtime.config().resolved_participation())
-                    .unwrap_or_default(),
                 self.shutdown_token.clone(),
             ));
         }

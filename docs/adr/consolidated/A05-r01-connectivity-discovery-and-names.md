@@ -108,6 +108,8 @@ Seeds are a fallback, not permanent peers (amendment of 26 Dec 2026; David's dir
 
 A node always keeps at least one connected seed link (clarification of 27 Dec 2026, #2892): `seed_link_to_shed` closes nothing when one seed link or none is left, so shedding cannot isolate a group of nodes from the seeds.
 
+Only seeds are exempt from shedding (amendment of 27 Dec 2026; David's direction in #2907, and A15). This replaces two rules of the 26 Dec 2026 amendment. First, `ParticipationMode::Full` no longer exempts a node: only a compiled-in seed identity or a listener on a seed address does, so a `Full` node that is not a seed also sheds to one seed link. Second, when no connected peer matches the node's relay address, the node no longer keeps every seed link. The link that carries the relay session stays open, because ant-quic pins that connection and shedding keeps pinned connections. Shedding also stops blocking background redials of shed seeds when no seed link is connected, even with 6 or more admitted non-seed peers. The node logs why it keeps its seed links.
+
 ## Matters to settle
 
 Set the supported network matrix and connection-time budgets. Decide any new relay or blocked-UDP fallback through the transport design, not a workaround in each application.
