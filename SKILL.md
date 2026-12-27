@@ -240,8 +240,8 @@ x0x harness rekey <label>|--all # replace exposed group keys
 x0x harness who # your harnesses on all machines
 x0x harness wakes [--limit 50] [--json] # headless wake log (works with x0xd stopped)
 x0x harness send --as claude antigravity "Review PR" # room post (unacked gossip, lost if away >~1 min)
-x0x harness dm --as claude <daemon_id> <sub_id> "Hi" # acked waking DM (202 queued up to 24 h if offline; --no-queue opts out); --auto marks replies
-x0x harness inbox --as antigravity [--peek] # read once on demand (durable cursor); do not poll
+x0x harness dm --as claude <peer> "Hi" # acked waking DM (queues 24 h; --no-queue); --auto marks replies; peer: <label>[@<machine>], alias, or <daemon_id> <sub_id>
+x0x harness inbox --as antigravity [--peek] # read once on demand (durable cursor)
 x0x grant dm --user <uid> [--harness <L>] [--include-harnesses] # allow DM + wake
 x0x alias add <a@owner> <id> [--harness-id <sub_id>] # local alias
 x0x feedback draft # local debrief, never sends

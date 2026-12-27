@@ -2122,16 +2122,16 @@ mod enrol_owner_tests {
     }
 
     #[test]
-    fn foreign_sender_override_noop_warning_triggers_only_at_or_below_default() {
+    fn foreign_sender_override_noop_warning_claims_no_effect_only_below_both_caps() {
         let sender = "aa".repeat(32);
-        for (h, d) in [(20, 100), (2, 10), (1, 5), (20, 50)] {
+        for (h, d) in [(12, 60), (2, 10), (1, 5), (12, 50)] {
             let ov = ForeignSenderWakeOverride {
                 sender_agent_id: sender.clone(),
                 max_wakes_per_hour: h,
                 max_wakes_per_day: d,
             };
             let warn = foreign_sender_override_noop_warning("claude", &ov)
-                .expect("override at or below 20/100 must warn");
+                .expect("override at or below 12/60 must warn");
             assert!(warn.contains(&sender), "{warn}");
             assert!(warn.contains("no effect"), "{warn}");
         }
@@ -2145,6 +2145,25 @@ mod enrol_owner_tests {
                 foreign_sender_override_noop_warning("claude", &ov).is_none(),
                 "override {h}/{d} raises default and must not warn"
             );
+        }
+    }
+
+    #[test]
+    fn foreign_sender_override_between_caps_reports_pair_cap_raise() {
+        for (h, d) in [(15, 80), (13, 60), (12, 61), (20, 100)] {
+            let ov = ForeignSenderWakeOverride {
+                sender_agent_id: "aa".repeat(32),
+                max_wakes_per_hour: h,
+                max_wakes_per_day: d,
+            };
+            let warn = foreign_sender_override_noop_warning("claude", &ov)
+                .expect("override below the foreign default must say so");
+            assert!(!warn.contains("no effect"), "{warn}");
+            assert!(
+                warn.contains("raises only the same-owner pair cap (12/60)"),
+                "{warn}"
+            );
+            assert!(warn.contains("foreign sender default (20/100)"), "{warn}");
         }
     }
 
@@ -2169,8 +2188,8 @@ mod enrol_owner_tests {
         let noop_budgets = EnrolWakeBudgets {
             foreign_sender_overrides: vec![ForeignSenderWakeOverride {
                 sender_agent_id: sender.clone(),
-                max_wakes_per_hour: 20,
-                max_wakes_per_day: 100,
+                max_wakes_per_hour: 12,
+                max_wakes_per_day: 60,
             }],
             ..Default::default()
         };
@@ -5068,6 +5087,17 @@ mod enrol_owner_tests {
     }
 
     #[test]
+    fn who_text_sanitizes_local_only_reason() {
+        let report = WhoReport {
+            rows: Vec::new(),
+            local_only_reason: Some("bad\u{1b}[31m\nline".to_string()),
+        };
+        let text = render_who(&report, OutputFormat::Text).unwrap();
+        assert!(text.contains("(bad [31m line)"), "{text}");
+        assert!(!text.contains('\u{1b}'), "{text}");
+    }
+
+    #[test]
     fn enrol_hint_separates_reply_from_initiate() {
         let hint = enrolled_talk_hint("claude");
         for needle in [
@@ -5785,20 +5815,32 @@ fn foreign_sender_override_noop_warning(
     label: &str,
     ov: &ForeignSenderWakeOverride,
 ) -> Option<String> {
-    if ov.max_wakes_per_hour <= x0x_api::harness::DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR
-        && ov.max_wakes_per_day <= x0x_api::harness::DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY
-    {
-        Some(format!(
-            "warning: --sender-wake-budget {}: {}/{} on harness {label:?} is at or below the default ({}/{}) and has no effect (overrides can only raise limits)",
-            ov.sender_agent_id,
-            ov.max_wakes_per_hour,
-            ov.max_wakes_per_day,
-            x0x_api::harness::DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR,
-            x0x_api::harness::DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY,
-        ))
-    } else {
-        None
+    use crate::server::harness_supervisor::{
+        MAX_SAME_OWNER_PAIR_WAKES_PER_DAY as PAIR_DAY,
+        MAX_SAME_OWNER_PAIR_WAKES_PER_HOUR as PAIR_HOUR,
+    };
+    use x0x_api::harness::{
+        DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY as FOREIGN_DAY,
+        DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR as FOREIGN_HOUR,
+    };
+
+    let (hour, day) = (ov.max_wakes_per_hour, ov.max_wakes_per_day);
+    if hour > FOREIGN_HOUR || day > FOREIGN_DAY {
+        return None;
     }
+    let sender = &ov.sender_agent_id;
+    let detail = if hour <= PAIR_HOUR && day <= PAIR_DAY {
+        format!(
+            "is at or below the same-owner pair cap ({PAIR_HOUR}/{PAIR_DAY}) and the foreign sender default ({FOREIGN_HOUR}/{FOREIGN_DAY}) and has no effect"
+        )
+    } else {
+        format!(
+            "raises only the same-owner pair cap ({PAIR_HOUR}/{PAIR_DAY}); it is at or below the foreign sender default ({FOREIGN_HOUR}/{FOREIGN_DAY}), so a cross-owner sender keeps that default"
+        )
+    };
+    Some(format!(
+        "warning: --sender-wake-budget {sender}: {hour}/{day} on harness {label:?} {detail} (overrides can only raise limits)"
+    ))
 }
 
 fn foreign_wake_unsupported_bin_warning(label: &str, bin: &str) -> Option<String> {
@@ -6441,6 +6483,7 @@ fn render_who(report: &WhoReport, format: OutputFormat) -> Result<String> {
     }
     let mut lines = Vec::new();
     if let Some(reason) = &report.local_only_reason {
+        let reason = sanitize_inline_display(reason).unwrap_or_default();
         lines.push(format!(
             "LOCAL ONLY: files on this machine, which can be stale or incomplete ({reason})"
         ));
