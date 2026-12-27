@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.71.0] - 2026-12-27
+
 ### Added
 
 - **Agent discovery (v0.71.0):**
