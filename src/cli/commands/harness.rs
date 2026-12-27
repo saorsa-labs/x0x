@@ -5815,13 +5815,11 @@ fn foreign_sender_override_noop_warning(
     label: &str,
     ov: &ForeignSenderWakeOverride,
 ) -> Option<String> {
-    use crate::server::harness_supervisor::{
-        MAX_SAME_OWNER_PAIR_WAKES_PER_DAY as PAIR_DAY,
-        MAX_SAME_OWNER_PAIR_WAKES_PER_HOUR as PAIR_HOUR,
-    };
     use x0x_api::harness::{
         DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_DAY as FOREIGN_DAY,
         DEFAULT_MAX_FOREIGN_WAKES_PER_SENDER_HOUR as FOREIGN_HOUR,
+        DEFAULT_MAX_SAME_OWNER_PAIR_WAKES_PER_DAY as PAIR_DAY,
+        DEFAULT_MAX_SAME_OWNER_PAIR_WAKES_PER_HOUR as PAIR_HOUR,
     };
 
     let (hour, day) = (ov.max_wakes_per_hour, ov.max_wakes_per_day);

@@ -58,8 +58,10 @@ const FOREIGN_SENDER_BURST_MAX_WAKES: usize = 4;
 const FOREIGN_SENDER_BURST_WINDOW_SECS: u64 = 300;
 /// Wakes one same-owner harness may cause in another. Every edge of a wake cycle has this budget,
 /// so harnesses that message each other with commands, which carry no `[auto]` marker, stop.
-pub(crate) const MAX_SAME_OWNER_PAIR_WAKES_PER_HOUR: usize = 12;
-pub(crate) const MAX_SAME_OWNER_PAIR_WAKES_PER_DAY: usize = 60;
+pub(crate) use x0x_api::harness::{
+    DEFAULT_MAX_SAME_OWNER_PAIR_WAKES_PER_DAY as MAX_SAME_OWNER_PAIR_WAKES_PER_DAY,
+    DEFAULT_MAX_SAME_OWNER_PAIR_WAKES_PER_HOUR as MAX_SAME_OWNER_PAIR_WAKES_PER_HOUR,
+};
 const MAX_WAKE_PROMPT_PEERS: usize = 10;
 const HARNESS_REGISTRY_SCHEMA_VERSION: u32 = 3;
 const WAKE_TIMEOUT_SECS: u64 = 600;
