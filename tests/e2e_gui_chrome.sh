@@ -46,6 +46,19 @@ enabled = false
 EOF
 }
 
+# Structured logs are in logs/x0xd.log; x0xd.log has stderr, and stdout when
+# the daemon has no file sink.
+dump_daemon_logs() {
+    local dir="$1"
+    local log
+    for log in "$dir/logs/x0xd.log" "$dir/x0xd.log"; do
+        if [ -f "$log" ]; then
+            echo "[harness] --- $log" >&2
+            cat "$log" >&2 || true
+        fi
+    done
+}
+
 wait_ready() {
     local dir="$1"
     local label="$2"
@@ -54,7 +67,7 @@ wait_ready() {
         if [ $SECONDS -gt $deadline ]; then
             echo "[harness] timeout waiting for $label api.port / api-token" >&2
             echo "[harness] $label daemon log:" >&2
-            cat "$dir/x0xd.log" >&2 || true
+            dump_daemon_logs "$dir"
             exit 3
         fi
         sleep 1
@@ -70,7 +83,7 @@ wait_health() {
     until curl -fsS -m 2 -H "Authorization: Bearer $token" "http://$addr/health" >/dev/null; do
         if [ $SECONDS -gt $deadline ]; then
             echo "[harness] timeout waiting for $label /health" >&2
-            cat "$dir/x0xd.log" >&2 || true
+            dump_daemon_logs "$dir"
             exit 4
         fi
         sleep 1
@@ -131,8 +144,10 @@ RC=$?
 set -e
 
 # Snapshot daemon logs for the proof bundle even when the Node harness fails.
-cp "$DATA_DIR/x0xd.log" "$PROOF_DIR/x0xd.log" 2>/dev/null || true
-cp "$SECONDARY_DATA_DIR/x0xd.log" "$PROOF_DIR/x0xd-secondary.log" 2>/dev/null || true
+cp "$DATA_DIR/logs/x0xd.log" "$PROOF_DIR/x0xd.log" 2>/dev/null || true
+cp "$SECONDARY_DATA_DIR/logs/x0xd.log" "$PROOF_DIR/x0xd-secondary.log" 2>/dev/null || true
+cp "$DATA_DIR/x0xd.log" "$PROOF_DIR/x0xd.stderr.log" 2>/dev/null || true
+cp "$SECONDARY_DATA_DIR/x0xd.log" "$PROOF_DIR/x0xd-secondary.stderr.log" 2>/dev/null || true
 
 echo "[harness] exit=$RC proof=$PROOF_DIR" >&2
 exit $RC

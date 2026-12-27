@@ -1500,7 +1500,7 @@ while [ ! -f "$PORTFILE" ] && [ $TRIES -lt 30 ]; do
 done
 
 if [ ! -f "$PORTFILE" ]; then
-    echo "Timeout waiting for daemon. Check: cat $INSTANCE_DIR/x0xd.log"
+    echo "Timeout waiting for daemon. Check: cat $INSTANCE_DIR/logs/x0xd.log (stderr: $INSTANCE_DIR/x0xd.log)"
     exit 1
 fi
 
@@ -1520,7 +1520,7 @@ while [ $TRIES -lt 15 ]; do
 done
 
 if [ "$HEALTH_OK" != true ]; then
-    echo "Timeout waiting for healthy daemon. Check: cat $INSTANCE_DIR/x0xd.log"
+    echo "Timeout waiting for healthy daemon. Check: cat $INSTANCE_DIR/logs/x0xd.log (stderr: $INSTANCE_DIR/x0xd.log)"
     exit 1
 fi
 
@@ -1553,7 +1553,7 @@ fi
 echo "  Version:  ${VERSION:-unknown}"
 echo "  Peers:    $PEERS"
 echo "  API:      http://$API"
-echo "  Log:      $INSTANCE_DIR/x0xd.log"
+echo "  Log:      $INSTANCE_DIR/logs/x0xd.log (stderr: $INSTANCE_DIR/x0xd.log)"
 if [ -n "$PID" ]; then
     echo "  PID:      $PID"
 fi

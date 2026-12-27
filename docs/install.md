@@ -131,7 +131,8 @@ Named instance `alice`:
 These directories may contain:
 
 - `api.port` — the daemon's bound local API address
-- `x0xd.log` — installer-started daemon log output
+- `logs/x0xd.log` — the daemon log, rotated at 16 MiB (a systemd service logs to the journal instead)
+- `x0xd.log` — stderr of a daemon that the installer or macOS autostart started
 - daemon-managed state such as contacts, groups, and caches
 
 ### Identity material

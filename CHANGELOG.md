@@ -12,6 +12,7 @@ All notable changes to this project will be documented in this file.
   - A restart dials cached non-seed peers first.
   - If those give fewer than 3 usable peers, the node dials seeds in random order, at most two at a time, and stops at 3.
   - A node with at least 6 admitted non-seed peers for 60 s closes its unneeded seed links, one per 15 s. It keeps links that carry a relay session and peers in `pinned_bootstrap_peers`. Seeds and `Full` nodes keep all their seed links.
+  - A node always keeps at least one connected seed link: it does not close its last one.
   - A seed no longer redials a client that closed the link on purpose. Until the seeds run this version, they can reopen a closed link.
 
 ### Fixed
