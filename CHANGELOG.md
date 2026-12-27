@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.70.1] - 2026-12-27
+
 ### Changed
 
 - **Idle sealed KV stores back off their digest beacons (#2522) — BEHAVIOUR CHANGE:** every replica of a sealed store (`Encrypted` or `TreeKemEncrypted`) published a sealed `StateDigestBeacon` every 30 s for as long as the store was open, whether or not anything had changed. A replica whose served digest is unchanged since its last beacon now backs off 30 s → 60 s → 120 s, the schedule plain `Signed` owner beacons already use (#2502); a local digest change returns it to the 30 s cadence at its next 5 s tick. An idle store sends a quarter of the beacons. No wire-format or API change; older peers interoperate unchanged.
