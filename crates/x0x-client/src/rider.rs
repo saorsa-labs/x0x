@@ -237,8 +237,13 @@ impl std::error::Error for RiderEventsHttpError {}
 impl RiderClient {
     pub fn open(instance: Option<&str>, api_override: Option<&str>, label: &str) -> Result<Self> {
         validate_label(label)?;
+        if api_override.is_some() {
+            bail!(
+                "`--api` cannot be used with a local rider token; omit `--api` (or use `--name <instance>`) so the local rider token is never sent to another host or port"
+            );
+        }
         let data_dir = resolve_data_dir(instance)?;
-        let base_url = resolve_daemon_base_url(instance, api_override)?;
+        let base_url = resolve_daemon_base_url(instance, None)?;
         Self::open_in(data_dir, base_url, label)
     }
 
@@ -595,6 +600,22 @@ mod tests {
         assert_eq!(rc.state.token_id, 7);
         assert_eq!(rc.state.refresh_seq, 2);
         assert_eq!(rc.token, "rider-secret-tok");
+    }
+
+    #[test]
+    fn rider_client_open_rejects_api_override() {
+        for url in [
+            "http://example.com:12700",
+            "http://127.0.0.1:19999",
+            "http://localhost:12700",
+        ] {
+            let err = RiderClient::open(None, Some(url), "claude")
+                .expect_err("expected --api to be rejected for local rider token");
+            assert!(
+                err.to_string().contains("`--api`"),
+                "unexpected error for {url}: {err}"
+            );
+        }
     }
 
     #[test]

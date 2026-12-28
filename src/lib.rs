@@ -2694,6 +2694,17 @@ pub(crate) fn discovery_record_is_live(_announced_at: u64, last_seen: u64, cutof
     last_seen >= cutoff
 }
 
+fn discovered_agent_matches_user(
+    agent: &DiscoveredAgent,
+    user_id: identity::UserId,
+    cutoff: u64,
+    now_unix_secs: u64,
+) -> bool {
+    discovery_record_is_live(agent.announced_at, agent.last_seen, cutoff)
+        && agent.user_id == Some(user_id)
+        && !identity::is_expired(agent.cert_not_after, now_unix_secs)
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct IdentityAnnouncementUnsigned {
     agent_id: identity::AgentId,
@@ -25850,16 +25861,14 @@ impl Agent {
         user_id: identity::UserId,
     ) -> error::Result<Vec<DiscoveredAgent>> {
         self.start_identity_listener().await?;
-        let cutoff = Self::unix_timestamp_secs().saturating_sub(self.identity_ttl_secs);
+        let now_unix_secs = Self::unix_timestamp_secs();
+        let cutoff = now_unix_secs.saturating_sub(self.identity_ttl_secs);
         Ok(self
             .identity_discovery_cache
             .read()
             .await
             .values()
-            .filter(|a| {
-                discovery_record_is_live(a.announced_at, a.last_seen, cutoff)
-                    && a.user_id == Some(user_id)
-            })
+            .filter(|a| discovered_agent_matches_user(a, user_id, cutoff, now_unix_secs))
             .cloned()
             .collect())
     }
@@ -42481,6 +42490,79 @@ mod tests {
         assert!(discovery_record_is_live(100, 1_000, cutoff));
         assert!(discovery_record_is_live(10_000, cutoff, cutoff));
         assert!(!discovery_record_is_live(10_000, cutoff - 1, cutoff));
+    }
+
+    #[test]
+    fn discovered_agent_matches_user_filters_expired_certs() {
+        let user_id = identity::UserId([1u8; 32]);
+        let other_user = identity::UserId([2u8; 32]);
+        let now = 10_000;
+        let cutoff = 9_500;
+        let make = |uid: Option<identity::UserId>, cert_not_after: Option<u64>, last_seen: u64| {
+            DiscoveredAgent {
+                agent_id: identity::AgentId([3u8; 32]),
+                machine_id: identity::MachineId([4u8; 32]),
+                user_id: uid,
+                addresses: vec![],
+                announced_at: last_seen,
+                last_seen,
+                machine_public_key: vec![],
+                nat_type: None,
+                can_receive_direct: None,
+                is_relay: None,
+                is_coordinator: None,
+                reachable_via: vec![],
+                relay_candidates: vec![],
+                cert_not_after,
+                agent_certificate: None,
+                cert_digest: None,
+                agent_public_key: vec![],
+                self_name: None,
+            }
+        };
+
+        assert!(discovered_agent_matches_user(
+            &make(Some(user_id), None, now),
+            user_id,
+            cutoff,
+            now
+        ));
+        assert!(discovered_agent_matches_user(
+            &make(Some(user_id), Some(now + 1), now),
+            user_id,
+            cutoff,
+            now
+        ));
+        assert!(discovered_agent_matches_user(
+            &make(Some(user_id), Some(now - 300), now),
+            user_id,
+            cutoff,
+            now
+        ));
+        assert!(!discovered_agent_matches_user(
+            &make(Some(user_id), Some(now - 301), now),
+            user_id,
+            cutoff,
+            now
+        ));
+        assert!(!discovered_agent_matches_user(
+            &make(None, Some(now + 100), now),
+            user_id,
+            cutoff,
+            now
+        ));
+        assert!(!discovered_agent_matches_user(
+            &make(Some(other_user), Some(now + 100), now),
+            user_id,
+            cutoff,
+            now
+        ));
+        assert!(!discovered_agent_matches_user(
+            &make(Some(user_id), None, cutoff - 1),
+            user_id,
+            cutoff,
+            now
+        ));
     }
 
     #[test]
