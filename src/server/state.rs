@@ -2518,6 +2518,10 @@ pub(crate) struct TreeKemCatchupRefusalNote {
 pub(super) struct NamedGroupTestRecorders {
     pub(super) publish_attempts: StdMutex<Vec<(String, String, Option<String>)>>,
     pub(super) publish_bytes: StdMutex<Vec<(String, Vec<u8>)>>,
+    /// #2499: every chat-topic `group_event` announcement decision, as
+    /// `(chat topic, bytes)`; `None` when the group policy suppressed it.
+    /// Recorded before the delayed publish task is spawned.
+    pub(super) chat_announcements: StdMutex<Vec<(String, Option<Vec<u8>>)>>,
     pub(super) direct_deliveries: StdMutex<Vec<(String, String, &'static str, &'static str)>>,
     /// ADR 0107: every join result the `FetchRequest` arm decided to serve,
     /// as `(recipient, group, exact payload)`, recorded at the serve

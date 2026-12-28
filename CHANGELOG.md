@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Help text says where a group display name goes (#2499):** `x0x group add-member --help` and `x0x group join --help` now say that `--display-name` stays on the local daemon for a `Hidden` or `MlsEncrypted` group, and is sent in plaintext only for a listed `SignedPublic` group. `x0x group create --help` says that only a listed `SignedPublic` group announces its name on its chat topic. The old `add-member` text said that only "public discoverable" groups publish it, which was wrong for `public_request_secure`. `docs/api-reference.md` says the same for `POST /groups/:id/members`. New tests check the `POST /groups` chat announcement and `MemberAdded` for `public_request_secure` and for a `Hidden` `SignedPublic` group. No wire format, public API or config change.
+
 ## [0.72.0] - 2026-12-28
 
 ### Fixed

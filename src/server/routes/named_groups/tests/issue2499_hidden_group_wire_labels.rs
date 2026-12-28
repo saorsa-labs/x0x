@@ -693,3 +693,239 @@ async fn issue2499_hidden_group_rename_stays_off_meta_gossip() -> anyhow::Result
 async fn issue2499_public_open_group_rename_still_publishes_on_meta() -> anyhow::Result<()> {
     issue2499_rename_canary_case("public_open", "pub0pen").await
 }
+
+fn hidden_signed_public_policy() -> x0x::groups::GroupPolicy {
+    let mut policy = x0x::groups::GroupPolicyPreset::PrivateSecure.to_policy();
+    policy.confidentiality = x0x::groups::GroupConfidentiality::SignedPublic;
+    policy
+}
+
+enum LabelCase {
+    Preset(&'static str),
+    Policy(x0x::groups::GroupPolicy),
+}
+
+async fn create_labelled_group(
+    state: &Arc<AppState>,
+    case: &LabelCase,
+    name: &str,
+    creator_label: &str,
+) -> anyhow::Result<(String, String)> {
+    let (preset, policy) = match case {
+        LabelCase::Preset(preset) => (Some((*preset).to_string()), None),
+        LabelCase::Policy(policy) => (None, Some(policy.clone())),
+    };
+    let resp = create_named_group(
+        State(Arc::clone(state)),
+        Json(CreateGroupRequest {
+            name: name.to_string(),
+            description: String::new(),
+            display_name: Some(creator_label.to_string()),
+            preset,
+            policy,
+            tags: Vec::new(),
+        }),
+    )
+    .await
+    .into_response();
+    let status = resp.status();
+    let body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), usize::MAX).await?)?;
+    anyhow::ensure!(
+        status == StatusCode::CREATED,
+        "create {name} failed: {status} {body}"
+    );
+    let group_id = body["group_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing group_id for {name}"))?
+        .to_string();
+    let chat_topic = body["chat_topic"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing chat_topic for {name}"))?
+        .to_string();
+    Ok((group_id, chat_topic))
+}
+
+/// #2499: the real `POST /groups` handler decides the `.chat/general`
+/// `created` announcement. Hidden or MlsEncrypted groups send none, so the
+/// group name and creator label never reach the plaintext chat topic; groups
+/// that are public and not encrypted keep the announcement unchanged.
+#[tokio::test]
+async fn issue2499_create_route_chat_announcement_policy_matrix() -> anyhow::Result<()> {
+    let (state, _dir) = daemon_state().await?;
+    let cases = [
+        ("pss9cba68", LabelCase::Preset("private_secure"), true),
+        (
+            "prs9cba68",
+            LabelCase::Preset("public_request_secure"),
+            true,
+        ),
+        (
+            "hsp9cba68",
+            LabelCase::Policy(hidden_signed_public_policy()),
+            true,
+        ),
+        ("pop9cba68", LabelCase::Preset("public_open"), false),
+        ("pan9cba68", LabelCase::Preset("public_announce"), false),
+    ];
+    for (tag, case, suppressed) in &cases {
+        let name = format!("canary-group-{tag}");
+        let creator = format!("canary-creator-{tag}");
+        let (group_id, chat_topic) = create_labelled_group(&state, case, &name, &creator).await?;
+        assert!(
+            chat_topic.ends_with("/general"),
+            "{tag}: unexpected chat topic {chat_topic}"
+        );
+        let decisions: Vec<Option<Vec<u8>>> = state
+            .named_group_test_recorders
+            .chat_announcements
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(topic, _)| topic == &chat_topic)
+            .map(|(_, bytes)| bytes.clone())
+            .collect();
+        assert_eq!(
+            decisions.len(),
+            1,
+            "{tag}: expected one chat announcement decision for {group_id}"
+        );
+        match (&decisions[0], suppressed) {
+            (None, true) => {}
+            (Some(bytes), false) => {
+                let announcement: serde_json::Value = serde_json::from_slice(bytes)?;
+                assert_eq!(announcement["type"], "group_event", "{tag}");
+                assert_eq!(announcement["event"], "created", "{tag}");
+                assert_eq!(announcement["group_name"], name.as_str(), "{tag}");
+                assert_eq!(
+                    announcement["agent_id"],
+                    hex::encode(state.agent.agent_id().as_bytes()).as_str(),
+                    "{tag}"
+                );
+                assert!(announcement["display_name"].is_string(), "{tag}");
+            }
+            (Some(bytes), true) => anyhow::bail!(
+                "{tag}: suppressed group announced on {chat_topic}: {}",
+                String::from_utf8_lossy(bytes)
+            ),
+            (None, false) => anyhow::bail!("{tag}: public group lost its created announcement"),
+        }
+        if *suppressed {
+            for (topic, bytes) in state
+                .named_group_test_recorders
+                .publish_bytes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+            {
+                let raw = String::from_utf8_lossy(bytes);
+                assert!(
+                    !raw.contains(&creator),
+                    "{tag}: creator label leaked on {topic}: {raw}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// #2499: `group add-member --display-name` on a group that is MlsEncrypted
+/// but listed (`public_request_secure`), or Hidden but not encrypted, keeps
+/// the label in the local roster and publishes `MemberAdded` without it. The
+/// event itself is still published, so peers converge on the membership.
+#[tokio::test]
+async fn issue2499_add_member_label_stays_local_for_listed_encrypted_and_hidden_plain_groups(
+) -> anyhow::Result<()> {
+    let cases = [
+        ("prsadd", LabelCase::Preset("public_request_secure"), false),
+        (
+            "hspadd",
+            LabelCase::Policy(hidden_signed_public_policy()),
+            true,
+        ),
+    ];
+    for (tag, case, hidden) in &cases {
+        let (state, _dir) = daemon_state().await?;
+        let name = format!("canary-group-{tag}");
+        let creator = format!("canary-creator-{tag}");
+        let label = format!("canary-9cba68-{tag}");
+        let (group_id, _) = create_labelled_group(&state, case, &name, &creator).await?;
+
+        let member_kp = AgentKeypair::generate()?;
+        let member_hex = hex::encode(member_kp.agent_id().as_bytes());
+        let add_resp = add_named_group_member(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(crate::server::rider_auth::ActorContext::Owner {
+                durable: true,
+            }),
+            Path(group_id.clone()),
+            Json(AddNamedGroupMemberRequest {
+                agent_id: member_hex.clone(),
+                display_name: Some(label.clone()),
+                treekem_key_package_b64: None,
+            }),
+        )
+        .await
+        .into_response();
+        let add_status = add_resp.status();
+        let add_bytes = axum::body::to_bytes(add_resp.into_body(), usize::MAX).await?;
+        anyhow::ensure!(
+            add_status == StatusCode::OK,
+            "{tag}: add_named_group_member failed: {add_status} {}",
+            String::from_utf8_lossy(&add_bytes)
+        );
+
+        {
+            let groups = state.named_groups.read().await;
+            let info = groups
+                .get(&group_id)
+                .ok_or_else(|| anyhow::anyhow!("{tag}: group missing from local store"))?;
+            assert!(
+                group_suppresses_plaintext_wire_labels(&info.policy),
+                "{tag}"
+            );
+            assert_eq!(info.display_name(&member_hex), label, "{tag}");
+        }
+
+        let published = state
+            .named_group_test_recorders
+            .publish_bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut saw_member_added = false;
+        for (topic, bytes) in &published {
+            let raw = String::from_utf8_lossy(bytes);
+            assert!(
+                !raw.contains(&label),
+                "{tag}: member label leaked on {topic}: {raw}"
+            );
+            assert!(
+                !raw.contains(&creator),
+                "{tag}: creator label leaked on {topic}: {raw}"
+            );
+            if *hidden {
+                assert!(
+                    !raw.contains(&name),
+                    "{tag}: hidden group name leaked on {topic}: {raw}"
+                );
+            }
+            if let Ok(NamedGroupMetadataEvent::MemberAdded {
+                agent_id,
+                display_name,
+                ..
+            }) = serde_json::from_slice::<NamedGroupMetadataEvent>(bytes)
+            {
+                if agent_id == member_hex {
+                    saw_member_added = true;
+                    assert_eq!(display_name, None, "{tag}: MemberAdded.display_name");
+                }
+            }
+        }
+        assert!(
+            saw_member_added,
+            "{tag}: MemberAdded must still be published for membership sync"
+        );
+    }
+    Ok(())
+}

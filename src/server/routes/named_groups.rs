@@ -6433,6 +6433,34 @@ fn build_chat_group_event_announcement(
     Some(announcement.to_string().into_bytes())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn chat_group_event_announcement_for_topic(
+    state: &AppState,
+    chat_topic: &str,
+    policy: &x0x::groups::GroupPolicy,
+    event: &str,
+    agent_hex: &str,
+    display_name: Option<&str>,
+    group_id: Option<&str>,
+    group_name: &str,
+) -> Option<Vec<u8>> {
+    let announcement = build_chat_group_event_announcement(
+        policy,
+        event,
+        agent_hex,
+        display_name,
+        group_id,
+        group_name,
+    );
+    #[cfg(test)]
+    if let Ok(mut recorded) = state.named_group_test_recorders.chat_announcements.lock() {
+        recorded.push((chat_topic.to_string(), announcement.clone()));
+    }
+    #[cfg(not(test))]
+    let _ = (state, chat_topic);
+    announcement
+}
+
 async fn publish_named_group_metadata_event(
     state: &AppState,
     metadata_topic: &str,
@@ -26413,7 +26441,9 @@ pub(in crate::server) async fn create_named_group(
             // it off the request task keeps the handler unblocked when the
             // gossip publish path is slow.
             let agent_hex = hex::encode(agent_id.as_bytes());
-            if let Some(announcement_bytes) = build_chat_group_event_announcement(
+            if let Some(announcement_bytes) = chat_group_event_announcement_for_topic(
+                &state,
+                &chat_topic,
                 &info.policy,
                 "created",
                 &agent_hex,
@@ -33091,7 +33121,9 @@ pub(super) async fn join_group_via_invite_inner(
             // Announce join on the chat topic so the inviter sees us —
             // attempt-owned and delayed like every other background send.
             let agent_hex = joiner_hex.clone();
-            if let Some(announcement_bytes) = build_chat_group_event_announcement(
+            if let Some(announcement_bytes) = chat_group_event_announcement_for_topic(
+                &state,
+                &chat_topic,
                 &join_policy,
                 "joined",
                 &agent_hex,
