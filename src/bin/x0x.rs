@@ -2664,7 +2664,7 @@ enum ContactsSub {
         #[arg(long)]
         label: Option<String>,
     },
-    /// Update a contact's trust level or identity type.
+    /// Update a contact's trust level, identity type, or local label.
     Update {
         /// Agent ID (hex).
         agent_id: String,
@@ -2674,6 +2674,9 @@ enum ContactsSub {
         /// New identity type.
         #[arg(long)]
         identity_type: Option<String>,
+        /// New local label (empty string clears).
+        #[arg(long)]
+        label: Option<String>,
     },
     /// Remove a contact.
     Remove {
@@ -5149,12 +5152,14 @@ async fn run(
                 agent_id,
                 trust,
                 identity_type,
+                label,
             }) => {
                 commands::contacts::update(
                     &client,
                     &agent_id,
                     trust.as_deref(),
                     identity_type.as_deref(),
+                    label.as_deref(),
                 )
                 .await
             }

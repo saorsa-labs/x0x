@@ -35,6 +35,7 @@ pub async fn update(
     agent_id: &str,
     trust: Option<&str>,
     identity_type: Option<&str>,
+    label: Option<&str>,
 ) -> Result<()> {
     client.ensure_running().await?;
     let mut body = serde_json::Map::new();
@@ -48,6 +49,12 @@ pub async fn update(
         body.insert(
             "identity_type".to_string(),
             serde_json::Value::String(it.to_string()),
+        );
+    }
+    if let Some(l) = label {
+        body.insert(
+            "label".to_string(),
+            serde_json::Value::String(l.to_string()),
         );
     }
     let resp = client

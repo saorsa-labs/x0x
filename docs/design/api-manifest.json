@@ -2196,6 +2196,7 @@
             "required": false
           },
           {
+            "cli": "default",
             "in": "body",
             "name": "label",
             "required": false
