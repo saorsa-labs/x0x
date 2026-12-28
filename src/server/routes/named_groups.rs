@@ -4711,6 +4711,7 @@ fn named_group_member_values(
         .map(|m| {
             serde_json::json!({
                 "agent_id": m.agent_id,
+                "user_id": m.user_id,
                 "role": m.role,
                 "state": m.state,
                 "display_name": m.display_name.clone().unwrap_or_else(|| info.display_name(&m.agent_id)),
@@ -4742,6 +4743,7 @@ fn named_group_member_values_all(
         .map(|m| {
             serde_json::json!({
                 "agent_id": m.agent_id,
+                "user_id": m.user_id,
                 "role": m.role,
                 "state": m.state,
                 "display_name": m.display_name.clone().unwrap_or_else(|| info.display_name(&m.agent_id)),
@@ -28007,12 +28009,22 @@ pub(in crate::server) async fn send_group_public_message(
             }
         };
 
+        let author_user_id = if state.agent.user_identity_consented() {
+            state
+                .agent
+                .identity()
+                .disclosed_user_id()
+                .map(|u| hex::encode(u.as_bytes()))
+        } else {
+            None
+        };
+
         match x0x::groups::GroupPublicMessage::sign_with_attribution(
             info.stable_group_id().to_string(),
             info.state_hash.clone(),
             info.state_revision,
             signing_kp,
-            None,
+            author_user_id,
             kind,
             req.body,
             now_ms,
