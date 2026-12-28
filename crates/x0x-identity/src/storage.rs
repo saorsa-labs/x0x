@@ -168,6 +168,9 @@ pub const USER_KEY_FILE: &str = "user.key";
 pub const AGENT_CERT_FILE: &str = "agent.cert";
 
 /// Atomically write `bytes` to `path` with mode `0600` on Unix.
+///
+/// The temp file is created `0600` and fsynced before the rename, so the
+/// secret is never readable by others and `path` never holds partial bytes.
 pub async fn write_private_file(path: &Path, bytes: Vec<u8>) -> Result<()> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || crate::secret_file::write_secret_file(&path, &bytes))

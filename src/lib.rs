@@ -32477,6 +32477,7 @@ async fn certificate_only_cert(
 /// symlink also reads as `NotFound`, but its target may come back (an
 /// unmounted volume), so the path itself must be absent too.
 async fn key_unless_missing<K>(
+    label: &str,
     path: &std::path::Path,
     loaded: error::Result<K>,
 ) -> error::Result<Option<K>> {
@@ -32491,7 +32492,7 @@ async fn key_unless_missing<K>(
         return Ok(None);
     }
     tracing::error!(path = %path.display(), %error, "cannot load key file (unreadable, corrupt or a broken symlink); refusing to start");
-    Err(error)
+    Err(storage::unreadable_key_error(label, path, error))
 }
 
 impl AgentBuilder {
@@ -32814,9 +32815,10 @@ impl AgentBuilder {
     /// Returns an error if:
     /// - Machine keypair generation fails
     /// - Storage I/O fails
-    /// - Keypair deserialization fails
+    /// - A key file exists but cannot be read or decoded; the file is kept
     pub async fn build(self) -> error::Result<Agent> {
-        // Determine machine keypair source
+        // Only a missing key file is generated. Any other load failure stops
+        // startup: writing a new key would destroy the old identity.
         let machine_key_path = match self.machine_key_path {
             Some(path) => path,
             None => storage::x0x_dir()
@@ -32824,7 +32826,8 @@ impl AgentBuilder {
                 .join(x0x_identity::storage::MACHINE_KEY_FILE),
         };
         let loaded = storage::load_machine_keypair_from(&machine_key_path).await;
-        let machine_keypair = match key_unless_missing(&machine_key_path, loaded).await? {
+        let machine_keypair = match key_unless_missing("machine", &machine_key_path, loaded).await?
+        {
             Some(kp) => kp,
             None => {
                 let kp = identity::MachineKeypair::generate()?;
@@ -32835,7 +32838,6 @@ impl AgentBuilder {
 
         // Resolve agent keypair: explicit > path-based > default storage > generate
         let agent_keypair = if let Some(kp) = self.agent_keypair {
-            // Explicit keypair takes highest precedence
             kp
         } else {
             let path = match self.agent_key_path {
@@ -32845,7 +32847,7 @@ impl AgentBuilder {
                     .join(x0x_identity::storage::AGENT_KEY_FILE),
             };
             let loaded = storage::load_agent_keypair_from(&path).await;
-            match key_unless_missing(&path, loaded).await? {
+            match key_unless_missing("agent", &path, loaded).await? {
                 Some(kp) => kp,
                 None => {
                     let kp = identity::AgentKeypair::generate()?;
@@ -32868,11 +32870,11 @@ impl AgentBuilder {
         } else if let Some(ref path) = self.user_key_path {
             // Custom path: load if exists, otherwise None (don't auto-generate)
             let loaded = storage::load_user_keypair_from(path).await;
-            key_unless_missing(path, loaded).await?
+            key_unless_missing("user", path, loaded).await?
         } else if let Ok(dir) = storage::x0x_dir().await {
             let path = dir.join(x0x_identity::storage::USER_KEY_FILE);
             let loaded = storage::load_user_keypair_from(&path).await;
-            key_unless_missing(&path, loaded).await?
+            key_unless_missing("user", &path, loaded).await?
         } else {
             None
         };
@@ -67037,6 +67039,8 @@ mod identity_user_consent_persist_tests;
 mod import_durability_tests;
 #[cfg(test)]
 mod issue2158_rider_mode_tests;
+#[cfg(test)]
+mod key_load_and_import_durability_tests;
 #[cfg(test)]
 mod km1_key_load_tests;
 
