@@ -2584,6 +2584,25 @@ pub(crate) async fn save_imported_agent_key(path: &Path, bytes: Vec<u8>) -> Resu
     Ok(())
 }
 
+/// The startup error for a key file that is present but did not load.
+///
+/// Callers return it instead of generating a replacement, which would
+/// destroy the identity the file may still hold.
+pub(crate) fn unreadable_key_error(label: &str, path: &Path, err: IdentityError) -> IdentityError {
+    let kind = match &err {
+        IdentityError::Storage(io) => io.kind(),
+        _ => std::io::ErrorKind::InvalidData,
+    };
+    IdentityError::Storage(std::io::Error::new(
+        kind,
+        format!(
+            "{label} key {} could not be loaded ({err}); refusing to replace it. \
+             Fix or restore the file, or move it aside to start with a new identity",
+            path.display()
+        ),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
