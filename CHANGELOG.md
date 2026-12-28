@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **`x0x.msg.v1` chat envelope (#2909):** the web app now sends this versioned format in Spaces and DMs, and reads it, the old GUI JSON and plain text. GUIs up to v0.71 can still read the messages. See `docs/chat-envelope.md`.
+
 ## [0.71.0] - 2026-12-27
 
 ### Added

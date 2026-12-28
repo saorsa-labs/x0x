@@ -191,6 +191,24 @@ fn extract_function<'a>(script: &'a str, name: &str) -> &'a str {
     &rest[..end + 2]
 }
 
+const CHAT_DECODE_FUNCTIONS: &[&str] = &[
+    "isSafeRemoteId",
+    "isSafeReactionEmoji",
+    "parseChatText",
+    "decodeChatPayload",
+    "fromMsgV1",
+    "chatTimestamp",
+    "decodeDirectMessagePayload",
+];
+
+fn extract_functions(script: &str, names: &[&str]) -> String {
+    names
+        .iter()
+        .map(|name| extract_function(script, name))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// WHY (#1893 review, XSS): store keys are written by any group writer and
 /// the GUI holds the API token. A key such as `x" onmouseover="…` or
 /// `<img onerror=…>` must never become markup. `esc()` must escape both
@@ -263,7 +281,7 @@ if (clicked !== evil) throw new Error('handler did not receive the raw key');
 #[test]
 fn issue2284_direct_message_accepts_plaintext_and_escapes_html() {
     let script = extract_main_script(GUI_HTML);
-    let decode = extract_function(script, "decodeDirectMessagePayload");
+    let decode = extract_functions(script, CHAT_DECODE_FUNCTIONS);
     let handle = extract_function(script, "handleWsMsg");
     let esc = extract_function(script, "esc");
     let render_md = extract_function(script, "renderMd");
@@ -352,6 +370,60 @@ for (const payload of [
 if (received.length !== countBeforeIgnored) {{
   throw new Error('ignored DM payload unexpectedly triggered onDirectMessage');
 }}
+"#
+    );
+    let out = Command::new("node")
+        .arg("-e")
+        .arg(&probe)
+        .output()
+        .expect("node is required for the GUI script gates");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Issue #2909: the DM decoder accepts `x0x.msg.v1`, unversioned GUI JSON and
+/// plain text, and never lets an envelope field set local message state.
+#[test]
+fn issue2909_direct_message_decoder_reads_all_three_formats() {
+    let script = extract_main_script(GUI_HTML);
+    let decode = extract_functions(script, CHAT_DECODE_FUNCTIONS);
+    let probe = format!(
+        r#"{decode}
+const assert = require('node:assert/strict');
+const b64 = s => Buffer.from(s, 'utf8').toString('base64');
+const read = o => decodeDirectMessagePayload(b64(typeof o === 'string' ? o : JSON.stringify(o)));
+const v1 = fields => ({{ schema: 'x0x.msg.v1', id: 'm-1', sender_name: 'Alice', ts: 1000, ...fields }});
+
+const text = read(v1({{ kind: 'text', body: 'hi 🌍' }}));
+assert.equal(text.text, 'hi 🌍');
+assert.equal(text.sender_name, 'Alice');
+assert.equal(text.ts, 1000);
+assert.equal(read(v1({{ kind: 'text', body: 'canonical', text: 'alias' }})).text, 'canonical');
+
+assert.equal(read(v1({{ kind: 'poll', body: 'Lunch?' }})).text, 'Lunch?');
+assert.equal(read(v1({{ body: 'no kind' }})).text, 'no kind');
+assert.equal(read(v1({{ kind: {{}}, body: 'odd kind' }})).text, 'odd kind');
+for (const body of [undefined, '', 7, null, {{}}]) assert.equal(read(v1({{ kind: 'poll', body }})), null);
+
+assert.equal(read(v1({{ kind: 'text', body: 'r', parent_id: 'p-1' }})).reply_to, 'p-1');
+assert.equal(read(v1({{ kind: 'text', body: 'r', parent_id: "x');alert(1)//" }})).reply_to, undefined);
+assert.equal(read(v1({{ kind: 'edit', body: 'fixed', replaces_id: 'p-1' }})).edited, true);
+assert.equal(read(v1({{ kind: 'reaction', body: '👍', emoji: '👍', parent_id: 'p-1' }})).text, 'Reacted 👍');
+assert.equal(read(v1({{ kind: 'reaction', body: '<b>', emoji: '<b>', parent_id: 'p-1' }})), null);
+
+const hostile = read(v1({{ kind: 'text', body: 'x', own: true, state: 'delivered', msg_id: 'z', signed_public: true, sender_name: {{}} }}));
+for (const key of ['own', 'state', 'msg_id', 'signed_public']) assert(!(key in hostile), key);
+assert.equal(hostile.sender_name, '');
+
+assert.equal(read({{ text: 'old', sender_name: 'Bob', ts: 5 }}).ts, 5);
+assert.equal(read({{ text: 'old', sender_name: 'Bob', timestamp: 6 }}).ts, 6);
+assert.equal(read('plain from the CLI').text, 'plain from the CLI');
+assert.equal(read({{ type: 'reaction', emoji: '👍' }}), null);
+assert.equal(read({{ schema: 'x0x.msg.v2', body: 'future' }}), null);
+assert.equal(read({{ schema: 'x0x.msg.v2', body: 'future', text: 'fallback' }}).text, 'fallback');
 "#
     );
     let out = Command::new("node")
