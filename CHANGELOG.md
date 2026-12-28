@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Calls after a restart (#2913):** a restarted `x0xd` refused every call as `refused_not_verified` until the caller's next identity announcement, up to 10 minutes later, and the caller saw only `ringing`.
+  - A trusted caller that shares a group, an owner or a share grant with this daemon now rings at once and can be answered. The daemon reads the caller's machine from its stored peer evidence. Trust, revocation, certificate expiry, pairing and the connect ACL are still checked.
+  - Any other trusted caller is now told. Its call ends with the new `reason: "not_verified"`, and its daemon announces its identity again, so a retry can ring. An older caller sees `remote_hangup`. Callers that are not trusted still get no answer.
+  - `GET /calls/:id/media` still needs the peer's announcement, so it can return `403 not_verified` for a call answered soon after a restart.
+  - Rust: `calls::EndReason::NotVerified` and `calls::NOT_VERIFIED_REASON` are new. An exhaustive `match` on `EndReason` needs an arm for it.
+
 ## [0.72.0] - 2026-12-28
 
 ### Fixed

@@ -11,7 +11,7 @@ use super::super::state::AppState;
 use super::super::{api_error, parse_agent_id_hex};
 use crate::calls::{
     valid_video_codecs, CallError, CallEvent, CallFrame, CallOffer, CallRefusal, CallRegistry,
-    MediaKinds, MAX_VIDEO_CODECS, MAX_VIDEO_CODEC_LEN,
+    EndReason, MediaKinds, MAX_VIDEO_CODECS, MAX_VIDEO_CODEC_LEN, NOT_VERIFIED_REASON,
 };
 use crate::identity::AgentId;
 use axum::extract::{Path, State};
@@ -19,6 +19,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -334,6 +335,38 @@ pub(in crate::server) async fn call_hangup(
     lifecycle(state, id, Action::Hangup).await
 }
 
+/// Minimum spacing of `not_verified` notices to one trusted caller. The
+/// caller's id can be false, so a flood must not fill
+/// [`MAX_INFLIGHT_CALL_FRAME_SENDS`].
+const UNVERIFIED_NOTICE_INTERVAL_MS: u64 = 1_000;
+
+/// Minimum spacing of identity announcements caused by `not_verified`
+/// notices, since each one goes to the whole network.
+const UNVERIFIED_REANNOUNCE_INTERVAL_MS: u64 = 30_000;
+
+/// Admit one `not_verified` notice to `caller`. Only trusted contacts reach
+/// this, which bounds the map.
+fn admit_unverified_notice(sent: &mut HashMap<AgentId, u64>, caller: AgentId, now_ms: u64) -> bool {
+    sent.retain(|_, at| now_ms.saturating_sub(*at) < UNVERIFIED_NOTICE_INTERVAL_MS);
+    if sent.contains_key(&caller) {
+        return false;
+    }
+    sent.insert(caller, now_ms);
+    true
+}
+
+/// Announce our identity after a peer could not verify us, so that a retry
+/// can ring (#2913). Unlike `POST /announce {}`, this keeps the user
+/// identity of an owner who consented to be named.
+fn spawn_reannounce(state: &Arc<AppState>) {
+    let task_state = Arc::clone(state);
+    let _ = state.spawn_detached(async move {
+        if let Err(e) = task_state.agent.reannounce_identity_lightweight().await {
+            tracing::debug!(target: "x0x::calls", error = %e, "identity announcement failed");
+        }
+    });
+}
+
 /// Background task: consume `x0x_call_*` frames from the DM channel.
 ///
 /// Invites and accepts are gated with [`crate::Agent::call_gate_inbound`]
@@ -343,6 +376,8 @@ pub(in crate::server) async fn call_hangup(
 /// mid-call can still hang up).
 pub(in crate::server) async fn run_call_listener(state: Arc<AppState>) {
     let mut rx = state.agent.subscribe_direct();
+    let mut notices = HashMap::new();
+    let mut reannounced_at: Option<u64> = None;
     loop {
         let msg = tokio::select! {
             biased;
@@ -381,12 +416,29 @@ pub(in crate::server) async fn run_call_listener(state: Arc<AppState>) {
                     media: *media,
                     video_codecs,
                 };
-                let events = state
-                    .calls
-                    .lock()
+                let (events, known) = {
+                    let mut calls = state.calls.lock().await;
+                    let events = calls.on_invite(msg.sender, gate, call_id, offer, now);
+                    (events, calls.get(call_id).is_some())
+                };
+                // An invite can arrive on two paths. An unverified copy must
+                // not end the call that a verified copy started.
+                let notify = !known
+                    && gate == Err(CallRefusal::NotVerified)
+                    && crate::Agent::may_notify_unverified_caller(
+                        state.agent.contacts(),
+                        &state.agent.revocation_set(),
+                        &msg.sender,
+                        &msg.machine_id,
+                    )
                     .await
-                    .on_invite(msg.sender, gate, call_id, offer, now);
-                (events, None)
+                    && admit_unverified_notice(&mut notices, msg.sender, now);
+                let reply = notify.then(|| CallFrame::Hangup {
+                    call_id: call_id.clone(),
+                    media: *media,
+                    reason: Some(NOT_VERIFIED_REASON.to_owned()),
+                });
+                (events, reply)
             }
             _ if gate.is_err() => continue,
             other => {
@@ -398,6 +450,16 @@ pub(in crate::server) async fn run_call_listener(state: Arc<AppState>) {
                 (out.events, out.reply)
             }
         };
+        let unverified = events
+            .iter()
+            .any(|event| event.snapshot().reason == Some(EndReason::NotVerified));
+        if unverified
+            && reannounced_at
+                .is_none_or(|at| now.saturating_sub(at) >= UNVERIFIED_REANNOUNCE_INTERVAL_MS)
+        {
+            reannounced_at = Some(now);
+            spawn_reannounce(&state);
+        }
         broadcast_call_events(&state, events);
         if let Some(reply) = reply {
             spawn_frame_send(&state, msg.sender, reply, "call reply not delivered");
@@ -523,6 +585,18 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .map(Vec::len)
+    }
+
+    // WHY: a flood under one trusted id must not take every send slot, and
+    // one caller's notice must not silence another's.
+    #[test]
+    fn unverified_notice_is_limited_per_caller() {
+        let (a, b) = (AgentId([1; 32]), AgentId([2; 32]));
+        let mut sent = HashMap::new();
+        assert!(admit_unverified_notice(&mut sent, a, 10_000));
+        assert!(!admit_unverified_notice(&mut sent, a, 10_999));
+        assert!(admit_unverified_notice(&mut sent, b, 10_999));
+        assert!(admit_unverified_notice(&mut sent, a, 11_000));
     }
 
     // WHY: at the in-flight cap a frame is shed without a task, and the

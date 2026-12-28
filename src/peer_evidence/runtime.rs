@@ -479,6 +479,26 @@ impl EvidenceRuntime {
         .await
     }
 
+    /// Every usable record that names `machine`, read as in
+    /// [`Self::usable_before`].
+    pub(crate) async fn usable_on_machine_before(
+        self: &Arc<Self>,
+        machine: MachineId,
+        deadline: tokio::time::Instant,
+    ) -> std::result::Result<Vec<Arc<EvidenceView>>, ()> {
+        self.read_before(deadline, move |runtime| {
+            let now = crate::dm_capability::now_unix_ms();
+            runtime
+                .store()
+                .map(|store| store.agents_on_machine(machine, usize::MAX))
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|agent| runtime.usable(agent, machine, now))
+                .collect()
+        })
+        .await
+    }
+
     /// Admission, the synchronous read and its result share one deadline.
     /// Both read kinds retain the existing 16-reader cap, cancellation guard
     /// and shutdown custody, including when a running read cannot stop yet.

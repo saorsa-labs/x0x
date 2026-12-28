@@ -27817,6 +27817,10 @@ impl Agent {
     /// still pass on its own, and an Enabled connect ACL must still list the
     /// caller. `None` adds nothing: the accept loop and datagram lane pass
     /// `None`, so a `Call` grant opens no stream or media lane.
+    ///
+    /// A `call_caller` with no discovery entry is also looked up in the ADR
+    /// 0089 evidence store (#2913). The record only places the agent on the
+    /// machine; every gate above still applies.
     #[allow(clippy::too_many_arguments)]
     async fn gate_peer_machine_inbound_with_call_grant(
         discovery_cache: &std::sync::Arc<
@@ -27872,15 +27876,37 @@ impl Agent {
     ) -> Result<Vec<identity::AgentId>, crate::forward::PeerGateError> {
         use crate::owner_trust::{InboundTrustRule, NonblockingEval};
         let evidence_only = rule == InboundTrustRule::EvidenceRelationship;
+        // #2913: a restart empties the cache, so a call from an uncached
+        // caller may use ADR 0089 evidence. Co-resident agents known only
+        // from evidence are judged too, because one denied agent must still
+        // deny the machine (#192).
+        let caller_uncached = match call_caller {
+            Some(caller) => !discovery_cache.read().await.contains_key(caller),
+            None => false,
+        };
+        let mut known = Vec::new();
+        if caller_uncached {
+            known = owner_trust.evidence_agents_on_machine(machine_id).await;
+            if !known.iter().any(|(agent, _)| Some(agent) == call_caller) {
+                known.clear();
+            }
+        }
         // Identity gate — resolve ALL agents on this machine from the
         // discovery cache, then check each (revoked → trust). A single
         // non-Accept agent denies the traffic (fail-closed, #192).
         let agents: Vec<(identity::AgentId, Option<u64>)> = {
+            // One snapshot, taken after the evidence read: an agent cached
+            // during that read must still be judged.
             let cache = discovery_cache.read().await;
             let mut found: Vec<(identity::AgentId, Option<u64>)> = cache
                 .values()
                 .filter(|a| a.machine_id == *machine_id)
                 .map(|a| (a.agent_id, a.cert_not_after))
+                .chain(
+                    known
+                        .into_iter()
+                        .filter(|(agent, _)| !cache.contains_key(agent)),
+                )
                 .collect();
             // Deterministic order so logging / per-peer concurrency
             // keying are stable across HashMap iteration orders.

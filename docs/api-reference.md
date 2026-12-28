@@ -6031,6 +6031,13 @@ once per minute for each peer. The daemon tracks at most 64 such peers at a time
 refusals from further peers raise no event. `stats.invites_refused` counts every
 refusal, and `stats.refused_events_suppressed` counts those with no event.
 
+A callee that restarted may not be able to verify a trusted caller yet. Its
+daemon then ends the call, and the caller's call object shows `state: ended` with
+`reason: not_verified`. The caller's daemon also announces its identity again, at
+most once every 30 seconds, so the call can be retried after a short pause. A
+caller on an older version sees `reason: remote_hangup`. A caller that the callee
+does not trust gets no answer, and its call ends as `missed` after 30 seconds.
+
 #### Video codec negotiation
 
 `video_codecs` is an ordered list, best first. The caller sends its list in the
