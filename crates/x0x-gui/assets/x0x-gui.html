@@ -1411,7 +1411,19 @@ function wsUnsub(topic){if(!wsSubs.delete(topic))return;wsSend({type:'unsubscrib
 function wsPub(topic,obj){wsSend({type:'publish',topic,payload:b64e(obj)})}
 function b64e(o){return btoa(unescape(encodeURIComponent(JSON.stringify(o))))}
 function b64d(s){try{return JSON.parse(decodeURIComponent(escape(atob(s))))}catch(e){return null}}
-function decodeDirectMessagePayload(s){
+// Chat payload formats: docs/chat-envelope.md.
+function parseChatText(raw){
+  if(!raw)return null;
+  try{
+    const parsed=JSON.parse(raw);
+    if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed))return parsed;
+  }catch(e){}
+  // Reject internal daemon typed-DM protocol frames (NUL/control bytes or
+  // x0x/X0X protocol prefixes) so plumbing never surfaces as chat.
+  if(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(raw)||/^(?:X0X[-/:A-Z0-9]|x0x[-/:])/.test(raw))return null;
+  return {text:raw};
+}
+function decodeChatPayload(s){
   if(typeof s!=='string'||!s)return null;
   let raw;
   try{
@@ -1420,18 +1432,67 @@ function decodeDirectMessagePayload(s){
     for(let i=0;i<bin.length;i++)bytes[i]=bin.charCodeAt(i);
     raw=new TextDecoder('utf-8',{fatal:true}).decode(bytes);
   }catch(e){return null}
-  if(!raw)return null;
-  try{
-    const parsed=JSON.parse(raw);
-    if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed)){
-      if(typeof parsed.text==='string'&&parsed.text.length>0)return parsed;
-      return null;
-    }
-  }catch(e){}
-  // Reject internal daemon typed-DM protocol frames (NUL/control bytes or
-  // x0x/X0X protocol prefixes) so plumbing never surfaces as chat DMs.
-  if(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(raw)||/^(?:X0X[-/:A-Z0-9]|x0x[-/:])/.test(raw))return null;
-  return {text:raw};
+  return parseChatText(raw);
+}
+function buildMsgV1(kind,body,fields){
+  const ts=Date.now(),me=S.get('agentId')||'';
+  const env={schema:'x0x.msg.v1',kind,id:generateMsgId(),body,sender_id:me,sender_name:LS.get('display_name','')||short(me),ts,...fields};
+  // GUIs up to v0.71 read only these names.
+  env.timestamp=ts;
+  if(kind==='edit'){env.type='edit';env.msg_id=env.replaces_id}
+  if(kind==='reaction'){env.type='reaction';env.msg_id=env.parent_id}
+  else env.text=body;
+  return env;
+}
+// Maps an x0x.msg.v1 envelope to the unversioned field names used inside this
+// file. It copies known fields only, so a peer cannot set local state such as
+// `own`. Other payloads pass through; null means there is nothing to show.
+function fromMsgV1(o){
+  if(!o||o.schema!=='x0x.msg.v1')return o;
+  const str=v=>typeof v==='string'?v:'';
+  const m={id:str(o.id),sender_id:str(o.sender_id),sender_name:str(o.sender_name)};
+  if(str(o.channel))m.channel=o.channel;
+  if(typeof o.ts==='number'&&Number.isFinite(o.ts))m.ts=m.timestamp=o.ts;
+  const parent=isSafeRemoteId(o.parent_id)?o.parent_id:'';
+  if(o.kind==='reaction'){
+    if(!parent||!isSafeReactionEmoji(o.emoji))return null;
+    return {...m,type:'reaction',msg_id:parent,emoji:o.emoji,action:o.action==='remove'?'remove':'add'};
+  }
+  if(!str(o.body))return null;
+  m.text=o.body;
+  if(o.kind==='edit'){
+    m.edited=true;
+    if(isSafeRemoteId(o.replaces_id)){m.type='edit';m.msg_id=o.replaces_id}
+    return m;
+  }
+  if(parent&&o.thread_root===parent){
+    m.thread_root=parent;
+    if(o.broadcast===true)m.broadcast=true;
+  }else if(parent)m.reply_to=parent;
+  return m;
+}
+// Quotes the local copy of the parent, never text supplied by the replier.
+function replyQuote(chatKey,parentId){
+  if(!isSafeRemoteId(parentId))return {};
+  const p=(chatHistory[chatKey]||[]).find(x=>x&&x.id===parentId);
+  const deleted=deletedMsgs[chatKey]&&deletedMsgs[chatKey].has(parentId);
+  return {
+    quote_id:parentId,
+    quote_name:p?(p.sender_name||short(p.sender_id||'')):'Reply',
+    quote_text:p&&!deleted&&typeof p.text==='string'&&p.text.slice(0,120)||'Earlier message',
+  };
+}
+function chatTimestamp(o,fallback){
+  return [o.timestamp,o.ts].find(v=>typeof v==='number'&&Number.isFinite(v))??fallback;
+}
+function decodeDirectMessagePayload(s){
+  const payload=decodeChatPayload(s);
+  const d=fromMsgV1(payload);
+  if(!d)return null;
+  if(payload.schema==='x0x.msg.v1'&&d.type==='reaction')d.text=(d.action==='remove'?'Removed reaction ':'Reacted ')+d.emoji;
+  if(typeof d.text!=='string'||!d.text)return null;
+  if(typeof d.ts!=='number')d.ts=chatTimestamp(d);
+  return d;
 }
 
 function handleWsMsg(m){
@@ -1466,7 +1527,7 @@ function handleWsMsg(m){
   if(m.type==='message'){
     const isSignedPubTopic=!!(signedPublicTopic&&(m.topic===signedPublicTopic||m.topic===SIGNED_PUBLIC_GLOBAL_TOPIC));
     if(m.origin===S.get('agentId')&&!isSignedPubTopic)return;
-    const decoded=b64d(m.payload);
+    const decoded=isSignedPubTopic?b64d(m.payload):decodeChatPayload(m.payload);
     if(isSignedPubTopic&&!decoded){
       if(S.get('view')==='space'&&currentSpaceConfidentiality==='signed_public'){
         const targetSid=signedPublicSpaceId||S.get('spaceId');
@@ -2224,7 +2285,7 @@ function toggleReaction(chatKey,msgId,emoji){
   if(r[emoji].length===0)delete r[emoji];
   saveReactions(chatKey);
   if(currentChannelTopic){
-    publishSpaceGossip(S.get('spaceId'),currentChannelTopic,{type:'reaction',msg_id:msgId,emoji,sender_id:me,sender_name:LS.get('display_name','')||short(me),action:idx>=0?'remove':'add',timestamp:Date.now()});
+    publishSpaceGossip(S.get('spaceId'),currentChannelTopic,buildMsgV1('reaction',emoji,{parent_id:msgId,emoji,action:idx>=0?'remove':'add'}));
   }
   renderReactionsOnMsg(chatKey,msgId);
 }
@@ -2380,7 +2441,7 @@ async function confirmEdit(chatKey,msgId){
   const newText=inp.value.trim();
   if(!newText)return;
   if(currentChannelTopic){
-    const ok=await publishSpaceGossip(S.get('spaceId'),currentChannelTopic,{type:'edit',msg_id:msgId,text:newText,sender_id:S.get('agentId'),timestamp:Date.now()});
+    const ok=await publishSpaceGossip(S.get('spaceId'),currentChannelTopic,buildMsgV1('edit',newText,{replaces_id:msgId}));
     if(!ok)return;
   }
   const msgs=chatHistory[chatKey]||[];
@@ -3507,7 +3568,7 @@ async function decryptSpaceGossip(sid,data){
     body:JSON.stringify(decBody)
   });
   if(!r||!r.ok||!r.payload_b64)return null;
-  try{return JSON.parse(u8decode(r.payload_b64))}catch(e){return null}
+  return decodeChatPayload(r.payload_b64);
 }
 
 function renderSpace(){
@@ -3713,16 +3774,16 @@ async function sendSpaceChat(){
     return;
   }
   if(!currentChannelTopic)return;
-  const name=LS.get('display_name','')||short(S.get('agentId'));
-  const msgId=generateMsgId();
-  const msg={id:msgId,text:t,sender_name:name,sender_id:S.get('agentId'),timestamp:Date.now(),channel:chan};
-  if(quoteMsg){msg.quote_id=quoteMsg.id;msg.quote_text=quoteMsg.text;msg.quote_name=quoteMsg.sender_name}
+  const quote=quoteMsg?{quote_id:quoteMsg.id,quote_text:quoteMsg.text,quote_name:quoteMsg.sender_name}:{};
+  const fields={channel:chan,...quote};
+  if(quoteMsg)fields.parent_id=quoteMsg.id;
+  const msg=buildMsgV1('text',t,fields);
   const ok=await publishSpaceGossip(sid,currentChannelTopic,msg);
   if(!ok)return;
   if(spaceChatTopic&&spaceChatTopic!==currentChannelTopic){
     await publishSpaceGossip(sid,spaceChatTopic,msg);
   }
-  addChatMsg(sid+'_'+chan,{...msg,own:true});
+  addChatMsg(sid+'_'+chan,{...fromMsgV1(msg),...quote,own:true});
   inp.value='';inp.focus();
   clearQuote();
   if(isMentioned(t))toast('You mentioned yourself','info');
@@ -4033,7 +4094,7 @@ function appendChatMsg(container,m,spaceId){
   const isBroadcast=m.broadcast&&m.thread_root;
   const isOwn=m.own||(m.sender_id===S.get('agentId'));
   const isSignedPub=!!m.signed_public||(spaceId&&currentSpaceConfidentiality==='signed_public'&&spaceId===S.get('spaceId'));
-  const isEdited=!isSignedPub&&editedMsgs[chatKey]&&editedMsgs[chatKey][msgId];
+  const isEdited=!isSignedPub&&(m.edited||(editedMsgs[chatKey]&&editedMsgs[chatKey][msgId]));
   const bodyText=isDeleted?'<em>This message was deleted</em>':renderMd(m.text||'')+(isEdited?'<span class="edited-tag">(edited)</span>':'');
   const quoteHtml=m.quote_id&&m.quote_text?'<div class="msg-quote" onclick="scrollToMsg(\''+escJs(m.quote_id)+'\')"><div class="q-who">'+esc(m.quote_name||'')+'</div>'+esc(m.quote_text)+'</div>':'';
   // SignedPublic messages are immutable authority-verified records: expose Thread only once the canonical 64-hex msg_id is known (no unsigned reactions/edit/delete/pin).
@@ -5469,9 +5530,8 @@ async function sendDm(){
   const target=S.get('dmTarget');
   const inp=document.getElementById('dm-in');
   const t=inp.value.trim();if(!t||!target)return;
-  const name=LS.get('display_name','')||short(S.get('agentId'));
-  const now=Date.now();
-  const payload=u8encode(JSON.stringify({text:t,sender_name:name,ts:now}));
+  const env=buildMsgV1('text',t);
+  const payload=u8encode(JSON.stringify(env));
   const ackBox=document.getElementById('dm-require-ack');
   const body={agent_id:target,payload};
   // ADR 0030 §4: require_gossip_ack was removed from /direct/send and now
@@ -5480,7 +5540,7 @@ async function sendDm(){
   // this used to request. The checkbox keeps its remaining job, the
   // post-send liveness probe.
   if(ackBox&&ackBox.checked){body.require_ack_ms=5000}
-  const msg={text:t,sender_name:name,sender_id:S.get('agentId'),timestamp:now,own:true,pk:dmPk(S.get('agentId')||'',payload),state:'sending'};
+  const msg={text:t,sender_name:env.sender_name,sender_id:S.get('agentId'),timestamp:env.ts,own:true,pk:dmPk(S.get('agentId')||'',payload),state:'sending'};
   dmSendingInFlight.add(msg);
   addDmMsg(target,msg);
   inp.value='';inp.focus();
@@ -5552,7 +5612,8 @@ function addDmMsg(agentId,msg){
 
 function onDirectMessage(sender,data){
   refreshUnsettledDm(sender,250);
-  const msg={text:data.text,sender_name:data.sender_name||short(sender),sender_id:sender,timestamp:data.ts||Date.now(),own:false};
+  const msg={text:data.text,sender_name:data.sender_name||short(sender),sender_id:sender,timestamp:data.ts||Date.now(),own:false,...replyQuote('',data.reply_to)};
+  if(data.edited)msg.edited=true;
   if(data._b64)msg.pk=dmPk(sender,data._b64);
   if(addDmMsg(sender,msg)===false)return;
   if(S.get('view')!=='dm'||S.get('dmTarget')!==sender){
@@ -5604,7 +5665,8 @@ async function hydrateDm(target){
       }
       continue;
     }
-    const item={text:d.text,sender_name:d.sender_name||(out?(LS.get('display_name','')||short(me)):short(sender)),sender_id:sender,timestamp:ts,own:out,msg_id:row.msg_id,pk};
+    const item={text:d.text,sender_name:d.sender_name||(out?(LS.get('display_name','')||short(me)):short(sender)),sender_id:sender,timestamp:ts,own:out,msg_id:row.msg_id,pk,...replyQuote('',d.reply_to)};
+    if(d.edited)item.edited=true;
     if(rowState)item.state=rowState;
     arr.push(item);ch=true;domChanged=true;
   }
@@ -5624,15 +5686,15 @@ async function hydrateDm(target){
 }
 // History scopes use the stable group id; the GUI's space id is the MLS group id.
 const stableGroupIds={};
-async function normalizeChannelHistoryRow(sid,chan,row,me,fromTopic){
+async function normalizeChannelHistoryRow(sid,chan,row,me,fromTopic,topicChan){
   if(!row||!row.msg_id||!row.payload)return null;
   if(row.replace_key||row.signed||row.content_type==='application/x0x-delegation+json')return null;
-  let raw;try{raw=JSON.parse(u8decode(row.payload))}catch(e){return null}
+  const raw=fromTopic?decodeChatPayload(row.payload):b64d(row.payload);
   if(!raw||typeof raw!=='object'||Array.isArray(raw))return null;
-  const o=fromTopic?await unwrapSpaceGossip(sid,raw):raw;
+  const o=fromMsgV1(fromTopic?await unwrapSpaceGossip(sid,raw):raw);
   if(!o||typeof o!=='object'||Array.isArray(o))return null;
   if(o.type||(o.thread_root&&!o.broadcast))return null;
-  if((o.channel||'general')!==chan)return null;
+  if((topicChan||o.channel||'general')!==chan)return null;
   const isSecureEnv=typeof o.text!=='string'&&typeof o.body==='string'&&o.body.length>0&&(
     o.content_type==='application/x0x-secure-group-msg+json'||
     row.content_type==='application/x0x-secure-group-msg+json'||
@@ -5646,7 +5708,7 @@ async function normalizeChannelHistoryRow(sid,chan,row,me,fromTopic){
     if(Array.isArray(o.mentions)&&o.mentions.length)base.mentions=o.mentions;
   }else if(typeof o.text==='string'&&o.text.length>0){
     text=o.text;
-    ts=(typeof o.timestamp==='number'&&Number.isFinite(o.timestamp))?o.timestamp:row.sent_at_ms;
+    ts=chatTimestamp(o,row.sent_at_ms);
     base={...o};
   }else{
     return null;
@@ -5665,6 +5727,7 @@ async function normalizeChannelHistoryRow(sid,chan,row,me,fromTopic){
       id,
       hmid:row.msg_id,
       quote_id:quoteId,
+      ...replyQuote(sid+'_'+chan,o.reply_to),
       sender_id:from,
       sender_name:senderName,
       unverified:!from,
@@ -5683,12 +5746,12 @@ async function hydrateChannel(sid,chan){
   const scopes=[];
   if(stableGroupIds[sid])scopes.push({scope:'group:'+stableGroupIds[sid],fromTopic:false});
   const chanTopic=getChannelTopic(sid,chan);
-  if(chanTopic)scopes.push({scope:'topic:'+chanTopic,fromTopic:true});
+  if(chanTopic)scopes.push({scope:'topic:'+chanTopic,fromTopic:true,topicChan:chan});
   if(S.get('spaceId')===sid&&spaceChatTopic&&spaceChatTopic!==chanTopic){
     scopes.push({scope:'topic:'+spaceChatTopic,fromTopic:true});
   }
   if(!scopes.length)return;
-  const batches=await Promise.all(scopes.map(async s=>({fromTopic:s.fromTopic,rows:await historyRecords(s.scope)})));
+  const batches=await Promise.all(scopes.map(async s=>({...s,rows:await historyRecords(s.scope)})));
   const chatKey=sid+'_'+chan;
   if(!chatHistory[chatKey])chatHistory[chatKey]=LS.get('chat_'+chatKey,[]);
   const arr=chatHistory[chatKey],seenHmids=new Set();
@@ -5698,7 +5761,7 @@ async function hydrateChannel(sid,chan){
       if(!row||!row.msg_id||seenHmids.has(row.msg_id))continue;
       seenHmids.add(row.msg_id);
       if(arr.some(x=>x&&x.hmid===row.msg_id))continue;
-      const norm=await normalizeChannelHistoryRow(sid,chan,row,me,batch.fromTopic);
+      const norm=await normalizeChannelHistoryRow(sid,chan,row,me,batch.fromTopic,batch.topicChan);
       if(!norm)continue;
       const {msg:m,hasRemoteId}=norm;
       const from=m.sender_id||'';
@@ -5719,8 +5782,13 @@ async function hydrateChannel(sid,chan){
           }
         }
       }else{
+        // Plain text has no id or send time, so the live copy has the arrival time.
         const h=msgHash(m);
-        if(arr.some(x=>x&&msgHash(x)===h))continue;
+        const ex=arr.find(x=>x&&(msgHash(x)===h||(!x.hmid&&(x.sender_id||'')===from&&x.text===m.text&&Math.abs((x.timestamp||0)-m.timestamp)<=5000)));
+        if(ex){
+          if(!ex.hmid){ex.hmid=m.hmid;ch=true}
+          continue;
+        }
       }
       cacheMsg(m);seenMsgHashes.add(msgHash(m));arr.push(m);ch=true;domChanged=true;
     }
@@ -7368,19 +7436,17 @@ async function sendThreadReply(){
     }
     return;
   }
-  const name=LS.get('display_name','')||short(S.get('agentId'));
-  const msgId=generateMsgId();
-  const msg={id:msgId,text:t,sender_name:name,sender_id:S.get('agentId'),timestamp:Date.now(),thread_root:threadId,channel:chan};
+  const msg=buildMsgV1('text',t,{parent_id:threadId,thread_root:threadId,channel:chan});
   const threadTopic=getThreadTopic(spaceId,threadId);
   const ok=await publishSpaceGossip(spaceId,threadTopic,msg);
   if(!ok)return;
-  addThreadReply(threadId,{...msg,own:true});
+  addThreadReply(threadId,{...fromMsgV1(msg),own:true});
   const broadcast=document.getElementById('thread-broadcast');
   if(broadcast&&broadcast.checked){
     const broadcastMsg={...msg,broadcast:true};
     await publishSpaceGossip(spaceId,currentChannelTopic,broadcastMsg);
     if(spaceChatTopic&&spaceChatTopic!==currentChannelTopic)await publishSpaceGossip(spaceId,spaceChatTopic,broadcastMsg);
-    addChatMsg(spaceId+'_'+chan,{...broadcastMsg,own:true});
+    addChatMsg(spaceId+'_'+chan,{...fromMsgV1(broadcastMsg),own:true});
   }
   inp.value='';inp.focus();
 }
@@ -8621,7 +8687,8 @@ async function importCardModal(){
 /* ═══════════════════════════════════════════════════════════════════
    JS SECTION 15: GOSSIP MESSAGE HANDLER
    ═══════════════════════════════════════════════════════════════════ */
-function applySpaceChannelPayload(groupId,chanName,topic,origin,data){
+function applySpaceChannelPayload(groupId,chanName,topic,origin,payload){
+  const data=fromMsgV1(payload);
   if(!data)return;
   const chatKey=groupId+'_'+chanName;
   if(data.type==='reaction'&&data.msg_id){
@@ -8648,7 +8715,7 @@ function applySpaceChannelPayload(groupId,chanName,topic,origin,data){
     const safeId=isSafeRemoteId(data.id)?data.id:generateMsgId();
     const safeQuoteId=isSafeRemoteId(data.quote_id)?data.quote_id:'';
     const knownName=resolveKnownSenderName(groupId,origin);
-    const msg={...data,id:safeId,quote_id:safeQuoteId,sender_id:origin,sender_name:knownName||data.sender_name||short(origin),own:false,channel:chanName};
+    const msg={...data,id:safeId,quote_id:safeQuoteId,...replyQuote(chatKey,data.reply_to),timestamp:chatTimestamp(data,Date.now()),sender_id:origin,sender_name:knownName||data.sender_name||short(origin),own:false,channel:chanName};
     addChatMsg(chatKey,msg);
     if(isMentioned(data.text)){
       toast((msg.sender_name||short(origin))+' mentioned you in #'+chanName,'info');
@@ -8708,11 +8775,11 @@ async function onGossipMessage(topic,origin,data){
     // Fail-closed: drop group-scoped frames if the group is not loaded yet.
     if(topic.startsWith('x0x.group.')&&!match)return;
     if(match&&isSignedPublicSpace(match))return;
-    const payload=match?await unwrapSpaceGossip(match.group_id,data):data;
+    const payload=fromMsgV1(match?await unwrapSpaceGossip(match.group_id,data):data);
     if(threadId&&isSafeRemoteId(threadId)&&payload&&payload.text){
       const safeId=isSafeRemoteId(payload.id)?payload.id:generateMsgId();
       const knownName=match?resolveKnownSenderName(match.group_id,origin):'';
-      addThreadReply(threadId,{...payload,id:safeId,sender_id:origin,sender_name:knownName||payload.sender_name||short(origin),own:false});
+      addThreadReply(threadId,{...payload,id:safeId,timestamp:chatTimestamp(payload,Date.now()),sender_id:origin,sender_name:knownName||payload.sender_name||short(origin),own:false});
     }
     return;
   }

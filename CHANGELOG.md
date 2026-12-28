@@ -27,6 +27,9 @@ All notable changes to this project will be documented in this file.
 - **`rtcp` frames are at most 64 KiB:** the limit was 1 MiB. A larger frame from the client closes its socket with 1009, and one from a peer ends that stream. Other types do not change.
 - **`POST /calls/:id/accept` reads its body:** an empty body still works. A body that is not valid JSON, or has an unknown field, now gets `400`. Before, the daemon ignored it.
 - **Rust API:** `CallRegistry::accept` takes the accepted video codecs. `CallFrame::Invite`, `CallFrame::Accept` and `CallSnapshot` have new fields. `X0xLinkTransport` starts each video or screen stream at a keyframe and does not replay those lanes; without an open stream, a frame that is not a keyframe is an error.
+### Added
+
+- **`x0x.msg.v1` chat envelope (#2909):** the web app now sends this versioned format in Spaces and DMs, and reads it, the old GUI JSON and plain text. GUIs up to v0.71 can still read the messages. See `docs/chat-envelope.md`.
 
 ## [0.71.0] - 2026-12-27
 

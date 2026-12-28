@@ -2226,7 +2226,7 @@ fn gui_dm_delivery_state_tracks_send_hydration_and_polling() {
   const els=new Map();
   const getEl=id=>{if(!els.has(id))els.set(id,makeEl());return els.get(id);};
   const ctx=vm.createContext({
-    console,setTimeout,clearTimeout,setInterval:()=>0,clearInterval(){},
+    console,crypto,setTimeout,clearTimeout,setInterval:()=>0,clearInterval(){},
     URL,URLSearchParams,TextEncoder,TextDecoder,Uint8Array,ArrayBuffer,
     localStorage:{
       getItem:k=>storage.has(k)?storage.get(k):null,
@@ -2667,7 +2667,7 @@ fn gui_push_events_replace_setinterval_polling() {
 
   const registeredIntervals=[];
   const ctx=vm.createContext({
-    console,
+    console,crypto,
     Date:FakeDate,
     setTimeout:fakeSetTimeout,
     clearTimeout:fakeClearTimeout,
@@ -4370,5 +4370,244 @@ function boot(fetchImpl){
   console.log('PASS gui_issue2438_pairing_push_no_polling_behavior');
 })().catch(e=>{console.error(e);process.exit(1);});
 "#,
+    );
+}
+
+/// Issue #2909: Space and DM messages use `x0x.msg.v1` on the wire, keep the
+/// aliases that GUIs up to v0.71 read, and all three inbound formats render.
+#[test]
+fn gui_issue2909_chat_envelope_round_trip() {
+    run_gui_node_behavior(
+        "x0x.msg.v1 chat envelope check",
+        r##"const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+const html=fs.readFileSync(process.env.X0X_GUI_HTML_PATH,'utf8');
+const script=html.match(/<script>([\s\S]*?)<\/script>/)[1].split('// Apply theme on startup')[0];
+function makeEl(id=''){
+  return {
+    id,innerHTML:'',textContent:'',value:'',style:{},children:[],
+    classList:{add(){},remove(){},toggle(){},contains(){return false}},
+    appendChild(c){this.children.push(c);return c},remove(){},focus(){},
+    querySelector(){return null},querySelectorAll(){return []},addEventListener(){},
+    setAttribute(){},getAttribute(){return null},removeAttribute(){},
+    scrollTop:0,scrollHeight:0,clientHeight:0,
+  };
+}
+const b64=s=>Buffer.from(s,'utf8').toString('base64');
+const b64Json=o=>b64(JSON.stringify(o));
+const unb64=s=>JSON.parse(Buffer.from(s,'base64').toString('utf8'));
+const settle=async()=>{for(let i=0;i<20;i++)await Promise.resolve()};
+(async()=>{
+  const els=new Map();
+  const getEl=id=>{if(!els.has(id))els.set(id,makeEl(id));return els.get(id)};
+  const store=new Map();
+  const storage={getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)};
+  const ctx=vm.createContext({
+    console,crypto,URL,URLSearchParams,Intl,TextDecoder,TextEncoder,
+    setTimeout:()=>0,clearTimeout:()=>{},setInterval:()=>0,clearInterval:()=>{},
+    location:{origin:'http://127.0.0.1:12700',href:'http://127.0.0.1:12700/gui',hash:'',search:'',pathname:'/gui'},
+    history:{replaceState(){}},localStorage:storage,sessionStorage:storage,
+    navigator:{clipboard:{writeText:async()=>{}}},
+    matchMedia:()=>({matches:false,addEventListener(){}}),
+    document:{
+      getElementById:getEl,querySelector:()=>null,querySelectorAll:()=>[],
+      createElement:()=>makeEl(),documentElement:{setAttribute(){}},addEventListener(){},visibilityState:'visible',
+    },
+    confirm:()=>true,prompt:()=>null,fetch:async()=>{throw new Error('unexpected fetch')},WebSocket:function(){},
+    btoa:s=>Buffer.from(s,'binary').toString('base64'),atob:s=>Buffer.from(s,'base64').toString('binary'),
+  });
+  ctx.window=ctx;ctx.globalThis=ctx;
+  vm.runInContext(script,ctx);
+  const S=vm.runInContext('S',ctx),LS=vm.runInContext('LS',ctx);
+  const dmHistory=vm.runInContext('dmHistory',ctx),chatHistory=vm.runInContext('chatHistory',ctx);
+  const threadReplies=vm.runInContext('threadReplies',ctx);
+  const ME='00'.repeat(32),ALICE='aa'.repeat(32),MALLORY='cc'.repeat(32);
+  const SID='33'.repeat(32),GID='44'.repeat(32),ENC='55'.repeat(32);
+  S.set('agentId',ME);
+  LS.set('display_name','Me');
+  S.set('groups',[
+    {group_id:SID,name:'Plain',policy:{confidentiality:'none'}},
+    {group_id:ENC,name:'Encrypted',policy:{confidentiality:'mls_encrypted'}},
+  ]);
+  ctx.isEncryptedSpace=sid=>sid===ENC;
+  ctx.renderSidebar=()=>{};ctx.toast=()=>{};
+  ctx.refreshUnsettledDm=()=>{};
+  const published=[];
+  ctx.wsPub=(topic,obj)=>published.push({topic,obj});
+  const history=new Map();
+  let sentDm=null;
+  ctx.api=async(path,opt)=>{
+    if(path==='/direct/send'){sentDm=JSON.parse(opt.body).payload;return {ok:true,outcome:'delivered'}}
+    if(path==='/groups/'+SID+'/state')return {ok:true,group_id:GID};
+    if(path.startsWith('/history?'))return {ok:true,records:history.get(new URL('http://l'+path).searchParams.get('scope'))||[]};
+    if(path.endsWith('/secure/decrypt'))return {ok:true,payload_b64:JSON.parse(opt.body).ciphertext_b64};
+    return {ok:true};
+  };
+
+  const topic=ctx.getChannelTopic(SID,'dev');
+  vm.runInContext('currentChannelTopic='+JSON.stringify(topic),ctx);
+  S.set('view','space');S.set('spaceApp','chat');S.set('spaceId',SID);S.set('channel','dev');
+  const key=SID+'_dev';
+  const inbound=async(origin,payload,on=topic)=>{
+    ctx.handleWsMsg({type:'message',topic:on,origin,payload:typeof payload==='string'?b64(payload):b64Json(payload)});
+    await settle();
+  };
+  const last=()=>chatHistory[key][chatHistory[key].length-1];
+  const v1=f=>({schema:'x0x.msg.v1',ts:1000,...f});
+
+  // Outbound Space text.
+  getEl('chat-in').value='first 🌍';
+  await ctx.sendSpaceChat();
+  const sent=published.pop().obj;
+  assert.equal(sent.schema,'x0x.msg.v1');
+  assert.equal(sent.kind,'text');
+  assert.equal(sent.body,'first 🌍');
+  assert.equal(sent.channel,'dev');
+  assert.equal(sent.sender_id,ME);
+  assert.equal(sent.sender_name,'Me');
+  assert.equal(typeof sent.ts,'number');
+  assert.equal(sent.text,sent.body,'transition alias');
+  assert.equal(sent.timestamp,sent.ts,'transition alias');
+  assert.equal(last().text,'first 🌍');
+  assert.equal(last().own,true);
+
+  // The emitted envelope reads back; the verified origin wins over sender_id.
+  await inbound(ALICE,{...sent,id:'a-1',sender_id:ME,own:true});
+  assert.equal(last().text,'first 🌍');
+  assert.equal(last().sender_id,ALICE);
+  assert.equal(last().own,false);
+
+  // Replies quote the local parent, not text the replier supplies.
+  await inbound(ALICE,v1({id:'a-2',kind:'text',body:'a reply',parent_id:'a-1',quote_text:'forged',quote_name:'forged'}));
+  assert.equal(last().quote_id,'a-1');
+  assert.equal(last().quote_text,'first 🌍');
+  await inbound(ALICE,v1({id:'a-3',kind:'text',body:'orphan reply',parent_id:'gone'}));
+  assert.equal(last().quote_text,'Earlier message');
+
+  ctx.setQuote('a-1');
+  getEl('chat-in').value='quoting';
+  await ctx.sendSpaceChat();
+  const reply=published.pop().obj;
+  assert.equal(reply.parent_id,'a-1');
+  assert.equal(reply.quote_id,'a-1');
+  assert.equal(last().quote_text,'first 🌍');
+
+  // Edits: only the verified author of the target may replace it.
+  await inbound(MALLORY,v1({id:'x-1',kind:'edit',body:'hijack',replaces_id:'a-1',sender_id:ALICE}));
+  assert.equal(chatHistory[key].find(m=>m.id==='a-1').text,'first 🌍');
+  await inbound(ALICE,v1({id:'a-4',kind:'edit',body:'fixed',replaces_id:'a-1'}));
+  assert.equal(chatHistory[key].find(m=>m.id==='a-1').text,'fixed');
+  await inbound(ALICE,{type:'edit',msg_id:'a-1',text:'fixed again'});
+  assert.equal(chatHistory[key].find(m=>m.id==='a-1').text,'fixed again');
+
+  // Reactions.
+  await inbound(ALICE,v1({id:'a-5',kind:'reaction',body:'👍',emoji:'👍',parent_id:'a-1'}));
+  assert.equal(ctx.getReactions(key,'a-1')['👍'].join(),ALICE);
+  await inbound(ALICE,v1({id:'a-6',kind:'reaction',body:'👍',emoji:'👍',parent_id:'a-1',action:'remove'}));
+  assert.equal(ctx.getReactions(key,'a-1')['👍'],undefined);
+  ctx.toggleReaction(key,'a-1','🎉');
+  const rxn=published.pop().obj;
+  assert.equal(rxn.schema,'x0x.msg.v1');
+  assert.deepEqual([rxn.kind,rxn.parent_id,rxn.emoji,rxn.action,rxn.body],['reaction','a-1','🎉','add','🎉']);
+  assert.deepEqual([rxn.type,rxn.msg_id,rxn.text],['reaction','a-1',undefined]);
+  getEl('edit-'+sent.id).value='first, edited';
+  await ctx.confirmEdit(key,sent.id);
+  const edit=published.pop().obj;
+  assert.deepEqual([edit.kind,edit.replaces_id,edit.body],['edit',sent.id,'first, edited']);
+  assert.deepEqual([edit.type,edit.msg_id,edit.text],['edit',sent.id,'first, edited']);
+
+  // Unknown kinds show their body, or nothing.
+  await inbound(ALICE,v1({id:'a-7',kind:'poll',body:'Lunch?'}));
+  assert.equal(last().text,'Lunch?');
+  const count=chatHistory[key].length;
+  await inbound(ALICE,v1({id:'a-8',kind:'poll'}));
+  assert.equal(chatHistory[key].length,count);
+
+  // Unversioned GUI JSON and plain text.
+  await inbound(ALICE,{id:'l-1',text:'legacy',sender_id:ALICE,sender_name:'Alice',timestamp:2000,channel:'dev'});
+  assert.equal(last().text,'legacy');
+  assert.equal(last().timestamp,2000);
+  await inbound(ALICE,'plain group text');
+  assert.equal(last().text,'plain group text');
+  assert.equal(typeof last().timestamp,'number');
+
+  // An unversioned object cannot smuggle in an unchecked reply target, and a
+  // reply must not bring back deleted text.
+  await inbound(ALICE,{id:'l-2',text:'bad target',reply_to:'<x>',timestamp:2100});
+  assert.equal(last().quote_id,'');
+  await inbound(ALICE,v1({id:'del-1',kind:'text',body:'secret'}));
+  await inbound(ALICE,{type:'delete',msg_id:'del-1'});
+  await inbound(ALICE,v1({id:'del-2',kind:'text',body:'about that',parent_id:'del-1'}));
+  assert.equal(last().quote_text,'Earlier message');
+
+  // Threads.
+  S.set('threadId','a-1');
+  getEl('thread-in').value='in thread';
+  getEl('thread-broadcast').checked=false;
+  await ctx.sendThreadReply();
+  const threaded=published.pop();
+  assert.equal(threaded.topic,ctx.getThreadTopic(SID,'a-1'));
+  assert.deepEqual([threaded.obj.parent_id,threaded.obj.thread_root],['a-1','a-1']);
+  await inbound(ALICE,v1({id:'t-1',kind:'text',body:'thread answer',parent_id:'a-1'}),threaded.topic);
+  assert.equal(threadReplies['a-1'].map(m=>m.text).join(),'in thread,thread answer');
+
+  // An encrypted Space still refuses every frame that is not encrypted.
+  const encTopic=ctx.getChannelTopic(ENC,'general');
+  await inbound(MALLORY,'plain spoof',encTopic);
+  await inbound(MALLORY,v1({id:'e-0',kind:'text',body:'v1 spoof'}),encTopic);
+  assert.equal(chatHistory[ENC+'_general'],undefined);
+  await inbound(ALICE,{v:1,enc:true,ciphertext_b64:b64Json(v1({id:'e-1',kind:'text',body:'sealed'}))},encTopic);
+  assert.equal(chatHistory[ENC+'_general'].map(m=>m.text).join(),'sealed');
+
+  // Channel history. A v1 message may omit channel; its topic decides.
+  delete chatHistory[key];store.clear();
+  const row=(msg_id,sent_at_ms,payload)=>({msg_id,direction:'Inbound',author_agent:ALICE,sent_at_ms,payload});
+  history.set('topic:'+topic,[
+    row('h-5',5000,b64Json(v1({id:'c-5',kind:'reaction',emoji:'👍',body:'👍',parent_id:'c-1'}))),
+    row('h-4',4000,b64('plain in history')),
+    row('h-3',3000,b64Json({id:'c-3',text:'legacy in history',timestamp:3000,channel:'dev'})),
+    row('h-2',2000,b64Json(v1({id:'c-2',kind:'text',body:'v1 reply',parent_id:'c-1',ts:2000}))),
+    row('h-1',1000,b64Json(v1({id:'c-1',kind:'text',body:'v1 in history'}))),
+  ]);
+  await ctx.hydrateChannel(SID,'dev');
+  assert.equal(chatHistory[key].map(m=>m.text).join('|'),'v1 in history|v1 reply|legacy in history|plain in history');
+  assert.equal(chatHistory[key][1].quote_text,'v1 in history');
+
+  // A plain-text message received live is not repeated by its history row.
+  await inbound(ALICE,'live plain');
+  history.set('topic:'+topic,[row('h-6',last().timestamp-2000,b64('live plain'))]);
+  await ctx.hydrateChannel(SID,'dev');
+  assert.equal(chatHistory[key].filter(m=>m.text==='live plain').length,1);
+
+  // DMs: send, then adopt the history row and suppress the redelivery.
+  S.set('view','dm');S.set('dmTarget',ALICE);
+  getEl('dm-in').value='dm hello';
+  await ctx.sendDm();
+  const dm=unb64(sentDm);
+  assert.deepEqual([dm.schema,dm.kind,dm.body,dm.text],['x0x.msg.v1','text','dm hello','dm hello']);
+  assert.equal(typeof dm.ts,'number');
+  history.set('dm:'+ALICE,[
+    row('d-2',dm.ts+1,b64Json(v1({id:'d-2',kind:'text',body:'dm reply',parent_id:dm.id,ts:dm.ts+1}))),
+    {msg_id:'d-1',direction:'Outbound',author_agent:ME,sent_at_ms:dm.ts,payload:sentDm,delivery_state:'delivered'},
+  ]);
+  await ctx.hydrateDm(ALICE);
+  assert.equal(dmHistory[ALICE].map(m=>m.text).join('|'),'dm hello|dm reply');
+  assert.equal(dmHistory[ALICE][1].quote_id,dm.id);
+  const receive=payload=>ctx.handleWsMsg({type:'direct_message',sender:ALICE,payload,received_at:dm.ts+10});
+  receive(history.get('dm:'+ALICE)[0].payload);
+  assert.equal(dmHistory[ALICE].length,2);
+  receive(b64Json(v1({id:'d-3',kind:'edit',body:'dm edit',replaces_id:'d-2'})));
+  assert.equal(dmHistory[ALICE][2].edited,true);
+  receive(b64Json(v1({id:'d-4',kind:'poll',body:'<img src=x>'})));
+  receive(b64Json({text:'dm legacy',sender_name:'Alice',ts:9}));
+  receive(b64('dm plain'));
+  assert.equal(dmHistory[ALICE].slice(3).map(m=>m.text).join('|'),'<img src=x>|dm legacy|dm plain');
+  const box=makeEl();
+  dmHistory[ALICE].forEach(m=>ctx.appendChatMsg(box,m));
+  const rendered=box.children.map(c=>c.innerHTML).join('');
+  assert(rendered.includes('(edited)')&&rendered.includes('&lt;img src=x&gt;')&&!rendered.includes('<img src=x>'));
+
+  console.log('PASS gui_issue2909_chat_envelope_round_trip');
+})().catch(e=>{console.error(e);process.exit(1)});
+"##,
     );
 }
