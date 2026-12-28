@@ -7,6 +7,7 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - **`x0x restart` and supervisor hand-over authenticate the shutdown request again (#2437):** since v0.68.0, `--api` never uses the local `api-token` file. The local restart path passed its own discovered address as an API override, so its `POST /shutdown` had no token and got `401`. Unix fell back to `SIGTERM`; Windows had no fallback. This path now uses the token of the local instance when the address is that of the instance. `--api` still never reads the local `api-token` file. No wire format, public API or config change.
+- **Help text says where a group display name goes (#2499):** `x0x group add-member --help` and `x0x group join --help` now say that `--display-name` stays on the local daemon for a `Hidden` or `MlsEncrypted` group, and is sent in plaintext only for a listed `SignedPublic` group. `x0x group create --help` says that only a listed `SignedPublic` group announces its name on its chat topic. The old `add-member` text said that only "public discoverable" groups publish it, which was wrong for `public_request_secure`. `docs/api-reference.md` says the same for `POST /groups/:id/members`. New tests check the `POST /groups` chat announcement and `MemberAdded` for `public_request_secure` and for a `Hidden` `SignedPublic` group. No wire format, public API or config change.
 
 ## [0.72.0] - 2026-12-28
 
