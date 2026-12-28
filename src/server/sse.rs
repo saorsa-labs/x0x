@@ -818,6 +818,9 @@ pub(super) async fn direct_events_sse(
     actor: Option<axum::extract::Extension<super::rider_auth::ActorContext>>,
     axum::extract::Query(params): axum::extract::Query<DirectEventsParams>,
 ) -> Sse<impl tokio_stream::Stream<Item = Result<Event, std::convert::Infallible>>> {
+    if let Some(axum::extract::Extension(ref actor)) = actor {
+        state.record_owner_history_read(actor);
+    }
     tracing::info!("[6/6 x0xd] SSE client connected to /direct/events");
     // Live taps FIRST (ADR-0023 seam rule), then the stored backfill.
     let mut rx = state.agent.subscribe_direct();

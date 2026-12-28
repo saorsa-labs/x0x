@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Breaking and behaviour changes
+
+- **Reader-aware `history.db` age retention (90 d with reader, 7 d without) — BEHAVIOUR CHANGE & ADDITIVE API:** Daemon message history (`history.db`) now ages out after `90` days when at least one reader is registered (`[history] reader_max_age_days`, daemon default `90`), or `7` days when no agent or owner app is reading (`[history] no_reader_max_age_days`, daemon default `7`). Read messages are not deleted early: they stay searchable until the effective age limit. On upgrade, the first retention pass deletes rows older than the effective window (fork-quarantined scopes and replaceable rows remain exempt as before). Set `[history] reader_max_age_days` / `no_reader_max_age_days` (`0` = keep) to adjust either window, or `max_age_days > 0` to override both states; library defaults (`HistoryConfig::default()`) stay `0` / `0` so embedders see no behaviour change. A reader counts as present when a live (non-revoked, non-expired, non-rotated, family-live) rider token holds `inbox:read` or `dm:read`, or when an owner-authenticated message-history or backfill read occurred within `no_reader_max_age_days` (initialized to daemon start time on boot). `GET /history/stats` adds `effective_max_age_days` (`0` = none), `readers_present`, `retention.reader_max_age_days`, and `retention.no_reader_max_age_days`. No wire change.
+
 ## [0.73.0] - 2026-12-28
 
 ### Fixed
