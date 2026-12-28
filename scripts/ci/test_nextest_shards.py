@@ -184,6 +184,20 @@ class Workflow(unittest.TestCase):
             if 'actions/cache/save@' in step:
                 self.assertIn("if: github.ref == 'refs/heads/main' && ", step)
 
+    def test_workspace_crates_job_partition_and_safety(self):
+        build = self.job('test-build')
+        ws = self.job('test-workspace-crates')
+        self.assertIn('if: *run-unless-member-draft', ws)
+        self.assertNotIn('actions/cache/save@', ws)
+        self.assertNotIn('actions/cache@', ws)
+        self.assertIn('actions/cache/restore@v5', ws)
+        self.assertIn('--package x0x --all-features --lib', build)
+        self.assertIn('--workspace --exclude x0x --all-features --lib', ws)
+        self.assertIn('--no-tests=fail', ws)
+        self.assertIn('sudo swapon /x0x-build.swap', ws)
+        self.assertIn('toolchain: 1.95.0', ws)
+        self.assertIn('tool: nextest@0.9.151', ws)
+
 
 if __name__ == '__main__':
     unittest.main()
