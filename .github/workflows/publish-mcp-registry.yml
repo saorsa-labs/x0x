@@ -1,0 +1,78 @@
+name: Publish to MCP Registry
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish, for example v0.65.0"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: mcp-registry
+    env:
+      MCP_PUBLISHER_VERSION: "v1.8.33"
+      MCP_PUBLISHER_SHA256: "826bc9bcb14468966d32860c3009b1f47457ada2a07315d33e7a48efebb423d2"
+    steps:
+      - name: Validate release tag input
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid tag '$TAG'; expected vX.Y.Z"
+            exit 1
+          fi
+
+      - name: Checkout release tag
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+
+      - name: Verify server.json matches released bundle
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/ci/sync-mcp-listing.py --check
+          tag_version="${TAG#v}"
+          server_version=$(python3 -c 'import json; print(json.load(open("server.json"))["version"])')
+          if [ "$server_version" != "$tag_version" ]; then
+            echo "::error::server.json version '$server_version' does not match tag '$TAG' ($tag_version)"
+            exit 1
+          fi
+          curl -fsSLO "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/x0x.mcpb"
+          expected=$(python3 -c 'import json; print(json.load(open("server.json"))["packages"][0]["fileSha256"])')
+          actual=$(sha256sum x0x.mcpb | cut -d' ' -f1)
+          if [ "$expected" != "$actual" ]; then
+            echo "::error::x0x.mcpb SHA-256 $actual does not match server.json $expected"
+            exit 1
+          fi
+          rm -f x0x.mcpb
+
+      - name: Install verified mcp-publisher
+        run: |
+          set -euo pipefail
+          if [ "$(uname -s)" != "Linux" ] || [ "$(uname -m)" != "x86_64" ]; then
+            echo "::error::Unsupported runner architecture $(uname -s)/$(uname -m)"
+            exit 1
+          fi
+          archive="mcp-publisher_linux_amd64.tar.gz"
+          url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/${archive}"
+          curl -fsSL "$url" -o "$archive"
+          printf '%s  %s\n' "$MCP_PUBLISHER_SHA256" "$archive" | sha256sum -c -
+          tar -xzf "$archive" mcp-publisher
+          rm -f "$archive"
+
+      - name: Authenticate to MCP Registry (GitHub OIDC)
+        run: ./mcp-publisher login github-oidc
+
+      - name: Publish server to MCP Registry
+        run: ./mcp-publisher publish
