@@ -69,26 +69,29 @@ impl AgentKemKeypair {
     }
 
     /// Load a keypair from disk, or generate a fresh one and persist it if no
-    /// existing file is present. Sets mode 0600 on Unix.
+    /// file exists. The write is atomic, with mode 0600 on Unix.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when an existing file cannot be read or decoded; the
+    /// file is left as it is.
     pub async fn load_or_generate<P: AsRef<std::path::Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
-        if crate::w3h_inline::fs::try_exists(path)
-            .await
-            .unwrap_or(false)
-        {
-            let bytes = crate::w3h_inline::fs::read(path)
-                .await
-                .map_err(IdentityError::from)?;
-            let kp: AgentKemKeypair = bincode::deserialize(&bytes)
-                .map_err(|e| IdentityError::Serialization(format!("ML-KEM load: {e}")))?;
-            if kp.public_bytes.len() != KEM_VARIANT.public_key_size() {
-                return Err(IdentityError::Serialization(format!(
-                    "ML-KEM public-key size {} != expected {}",
-                    kp.public_bytes.len(),
-                    KEM_VARIANT.public_key_size()
-                )));
+        match crate::w3h_inline::fs::read(path).await {
+            Ok(bytes) => {
+                let kp: AgentKemKeypair = bincode::deserialize(&bytes)
+                    .map_err(|e| IdentityError::Serialization(format!("ML-KEM load: {e}")))?;
+                if kp.public_bytes.len() != KEM_VARIANT.public_key_size() {
+                    return Err(IdentityError::Serialization(format!(
+                        "ML-KEM public-key size {} != expected {}",
+                        kp.public_bytes.len(),
+                        KEM_VARIANT.public_key_size()
+                    )));
+                }
+                return Ok(kp);
             }
-            return Ok(kp);
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(IdentityError::from(e)),
         }
         let kp = Self::generate()?;
         let bytes = bincode::serialize(&kp)
@@ -378,6 +381,7 @@ mod tests {
             .unwrap();
         let result = AgentKemKeypair::load_or_generate(&path).await;
         assert!(result.is_err(), "corrupted file should fail");
+        assert_eq!(std::fs::read(&path).unwrap(), b"not-a-valid-keypair");
     }
 
     #[tokio::test]
