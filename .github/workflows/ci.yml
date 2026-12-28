@@ -81,6 +81,11 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      - name: Check test time-hygiene ratchet
+        run: |
+          python3 scripts/ci/check-time-hygiene.py --self-test
+          python3 scripts/ci/check-time-hygiene.py
+
   clippy:
     name: Clippy Lint
     if: *run-unless-member-draft
