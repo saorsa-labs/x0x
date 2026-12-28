@@ -134,12 +134,14 @@ jobs:
           path: target
           key: ${{ steps.target_cache.outputs.cache-primary-key }}
 
-  # `Test Suite` runs the x0x library unit tests only: a hosted runner (4
-  # vCPUs, 16 GB of RAM) cannot build the full workspace test graph. It is one
-  # build, three shards of that build, the installer script tests, and the
-  # `Test Suite` job that requires all of them. docs/cicd.md has the
-  # measurements. The build, shard and `Test Suite` job limits add up to
-  # 85 min, inside the 90 min that release.yml `require-green-ci` polls.
+  # `Test Suite` runs the x0x library unit tests and the sibling workspace
+  # crate library tests: a hosted runner (4 vCPUs, 16 GB of RAM) cannot build
+  # the full workspace test graph in one job. It is one `x0x` lib build, three
+  # shards of that build, the parallel `test-workspace-crates` job, the
+  # installer script tests, and the `Test Suite` job that requires all of them.
+  # docs/cicd.md has the measurements. The build, shard and `Test Suite` job
+  # limits add up to 85 min, inside the 90 min that release.yml
+  # `require-green-ci` polls.
   test-build:
     name: Test Suite build
     if: *run-unless-member-draft
@@ -235,16 +237,18 @@ jobs:
           free -m
           df -h /
 
-      # `--build-jobs 2` bounds a cold build. No memory cap here: rustc needs
-      # the swap.
+      # `--build-jobs 4` uses all 4 vCPUs for dependency compilation; the final
+      # `x0x` lib crate is a single rustc unit either way. No memory cap here:
+      # rustc needs the swap. Sibling workspace crate lib tests run in parallel
+      # in `test-workspace-crates`.
       - name: Build library unit tests once
         id: build
         env:
           X0X_PREPARED_SCRATCH_FILE: ${{ runner.temp }}/x0x-prepared-scratch
         run: |
           bash scripts/ci/run-with-resources.sh -- \
-            bash scripts/ci/nextest-isolated.sh --locked --workspace --all-features --lib \
-            --build-jobs 2 --cargo-profile ci-hosted --
+            bash scripts/ci/nextest-isolated.sh --locked --package x0x --all-features --lib \
+            --build-jobs 4 --cargo-profile ci-hosted --
           echo "scratch=$(cat "$X0X_PREPARED_SCRATCH_FILE")" >> "$GITHUB_OUTPUT"
 
       # The full list, from the same filter as the shards. `Test Suite`
@@ -282,6 +286,66 @@ jobs:
         with:
           path: target
           key: ${{ steps.target_cache.outputs.cache-primary-key }}
+
+  test-workspace-crates:
+    name: Test Suite workspace crates
+    if: *run-unless-member-draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust 1.95.0
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+
+      - name: Restore cargo registry
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+
+      - name: Restore cargo index
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/.cargo/git
+          key: ${{ runner.os }}-cargo-git-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-git-
+
+      - name: Restore target directory
+        uses: actions/cache/restore@v5
+        with:
+          path: target
+          key: ${{ runner.os }}-rust-1.95.0-target-ci-hosted-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-rust-1.95.0-target-ci-hosted-
+
+      - name: Install nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest@0.9.151  # exact pin: floating latest can silently change CI behaviour (refs #673)
+
+      # `tests/harness` depends on the `x0x` library crate, so swap keeps a
+      # peak above 16 GB from stopping the runner (#1789).
+      - name: Add build swap
+        run: |
+          sudo fallocate -l 12G /x0x-build.swap
+          sudo chmod 600 /x0x-build.swap
+          sudo mkswap /x0x-build.swap
+          sudo swapon /x0x-build.swap
+          free -m
+          df -h /
+
+      - name: Test sibling workspace crate libs
+        run: |
+          bash scripts/ci/run-with-resources.sh -- \
+            bash scripts/ci/nextest-isolated.sh --locked --workspace --exclude x0x --all-features --lib \
+            --build-jobs 4 --cargo-profile ci-hosted -- \
+            --no-tests=fail -E "not test(/(^|::)w3h_/) and not (${X0X_HOSTED_SKIP})"
 
   # The W3-H cases (`(^|::)w3h_`, the same set as the `w3h-gate` default
   # filter) run 20 times each in the ci-full.yml shards, so these shards skip
@@ -392,7 +456,7 @@ jobs:
   test:
     name: Test Suite
     if: ${{ always() && !(github.event_name == 'pull_request' && github.event.pull_request.draft && !startsWith(github.head_ref, 'train/') && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["dirvine"]'), github.event.pull_request.user.login)) }}
-    needs: [test-build, test-shard, installer-tests]
+    needs: [test-build, test-shard, test-workspace-crates, installer-tests]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -400,12 +464,13 @@ jobs:
         env:
           BUILD: ${{ needs.test-build.result }}
           SHARDS: ${{ needs.test-shard.result }}
+          WORKSPACE_CRATES: ${{ needs.test-workspace-crates.result }}
           INSTALLER: ${{ needs.installer-tests.result }}
         run: |
-          echo "build=${BUILD} shards=${SHARDS} installer=${INSTALLER}"
-          for result in "$BUILD" "$SHARDS" "$INSTALLER"; do
+          echo "build=${BUILD} shards=${SHARDS} workspace_crates=${WORKSPACE_CRATES} installer=${INSTALLER}"
+          for result in "$BUILD" "$SHARDS" "$WORKSPACE_CRATES" "$INSTALLER"; do
             if [ "$result" != success ]; then
-              echo "::error::Test Suite needs build, shards and installer tests to succeed"
+              echo "::error::Test Suite needs build, shards, workspace crates and installer tests to succeed"
               exit 1
             fi
           done
