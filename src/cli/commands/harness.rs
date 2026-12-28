@@ -5062,7 +5062,7 @@ mod enrol_owner_tests {
 
         let report = who_in_dir(dir.path(), base_url).await;
         assert!(
-            mock.seen.lock().unwrap().is_empty(),
+            mock.requests.lock().unwrap().is_empty(),
             "mock host must receive no requests"
         );
         assert!(
