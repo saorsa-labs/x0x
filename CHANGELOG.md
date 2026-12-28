@@ -13,6 +13,13 @@ All notable changes to this project will be documented in this file.
   - Any other trusted caller is now told. Its call ends with the new `reason: "not_verified"`, and its daemon announces its identity again, so a retry can ring. An older caller sees `remote_hangup`. Callers that are not trusted still get no answer.
   - `GET /calls/:id/media` still needs the peer's announcement, so it can return `403 not_verified` for a call answered soon after a restart.
   - Rust: `calls::EndReason::NotVerified` and `calls::NOT_VERIFIED_REASON` are new. An exhaustive `match` on `EndReason` needs an arm for it.
+### Added
+
+- **Seed links in `GET /network/status` — ADDITIVE API:** a new `seed_links` object shows the bootstrap seed links that the last 15 s check saw and why each stays open (`keep_reason`: `operator_pinned`, `relay_host`, `relay_session`, `shed_recently`, `last_seed_link`, `compiled_in_seed` or `listens_on_seed_address`). A seed node shows `kept_all_reason`. Operators no longer need `debug` logs to see this. See `docs/api-reference.md`.
+
+### Fixed
+
+- **A closed seed link no longer comes straight back (#2892):** ant-quic picks hole-punch coordinators from its known peers, which are the seeds, and dialled a seed that was not connected. That reopened a seed link within seconds of the node closing it. The node now blocks a closed seed's addresses as ant-quic bootstrap nodes, and lifts the block when the seed is connected again or when it allows seed redials again. Direct dials to the seed still work. A relay fallback can still pick a closed seed from ant-quic's bootstrap cache. No wire format, public API or config change.
 
 ## [0.72.0] - 2026-12-28
 

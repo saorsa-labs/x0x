@@ -67103,18 +67103,33 @@ mod bootstrap_happy_eyeballs_tests {
         let seed_id = seed.peer_id();
         let (node, _) = loopback_node().await;
         node.connect_addr(seed_addr).await.unwrap();
+        let other_addr: std::net::SocketAddr = "192.0.2.1:5483".parse().unwrap();
 
-        node.shed_seed_link(&seed_id).await.unwrap();
+        node.shed_seed_link(&seed_id, &[seed_addr, other_addr])
+            .await
+            .unwrap();
 
         assert!(!node.is_connected(&seed_id).await);
         assert!(node.is_seed_link_shed(seed_id.0));
+        assert!(node.is_bootstrap_addr_blocked(seed_addr).await);
         assert!(
             !node.is_reconnect_suppressed(seed_id.0),
             "shedding must not write a #292 tombstone"
         );
         assert_eq!(node.connect_addr(seed_addr).await.unwrap(), seed_id);
-        node.clear_shed_seed_links();
+        node.shed_seed_link(&seed_id, &[seed_addr]).await.unwrap();
+        assert!(
+            node.is_bootstrap_addr_blocked(other_addr).await,
+            "a second shed keeps the first shed's addresses blocked"
+        );
+        assert_eq!(node.connect_addr(seed_addr).await.unwrap(), seed_id);
+        node.clear_shed_seed_links().await;
         assert!(!node.is_seed_link_shed(seed_id.0));
+        assert!(!node.is_bootstrap_addr_blocked(seed_addr).await);
+        assert!(
+            !node.is_bootstrap_addr_blocked(other_addr).await,
+            "a second shed must not leak a permanent block"
+        );
 
         let _ = node.shutdown().await;
         let _ = seed.shutdown().await;

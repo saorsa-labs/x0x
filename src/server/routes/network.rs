@@ -69,9 +69,7 @@ pub(in crate::server) async fn network_status(
         }
     }
 
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
+    let mut body = serde_json::json!({
             "ok": true,
             "local_addr": status.local_addr.to_string(),
             "external_addrs": all_addrs,
@@ -88,8 +86,13 @@ pub(in crate::server) async fn network_status(
             "coordination_sessions": status.coordination_sessions,
             "avg_rtt_ms": status.avg_rtt.as_millis() as u64,
             "uptime_secs": status.uptime.as_secs(),
-        })),
-    )
+    });
+    if let (Some(seed_links), Some(obj)) = (network.seed_links(), body.as_object_mut()) {
+        if let Ok(value) = serde_json::to_value(seed_links) {
+            obj.insert("seed_links".to_string(), value);
+        }
+    }
+    (StatusCode::OK, Json(body))
 }
 
 /// GET /peers
