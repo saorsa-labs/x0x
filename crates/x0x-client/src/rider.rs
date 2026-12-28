@@ -610,8 +610,7 @@ mod tests {
             "http://localhost:12700",
         ] {
             let err = RiderClient::open(None, Some(url), "claude")
-                .err()
-                .expect("expected --api to be rejected for local rider token");
+                .expect_err("expected --api to be rejected for local rider token");
             assert!(
                 err.to_string().contains("`--api`"),
                 "unexpected error for {url}: {err}"

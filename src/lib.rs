@@ -42533,8 +42533,20 @@ mod tests {
             cutoff,
             now
         ));
+        assert!(discovered_agent_matches_user(
+            &make(Some(user_id), Some(now - 300), now),
+            user_id,
+            cutoff,
+            now
+        ));
         assert!(!discovered_agent_matches_user(
             &make(Some(user_id), Some(now - 301), now),
+            user_id,
+            cutoff,
+            now
+        ));
+        assert!(!discovered_agent_matches_user(
+            &make(None, Some(now + 100), now),
             user_id,
             cutoff,
             now

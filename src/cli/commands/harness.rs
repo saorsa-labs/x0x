@@ -5050,6 +5050,32 @@ mod enrol_owner_tests {
     }
 
     #[tokio::test]
+    async fn who_refuses_api_override_without_sending_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = vec!["inbox:read".to_string()];
+        seed_enrolled_state(dir.path(), "claude", vec!["g1".to_string()], inbox);
+        let mock = recording_server(vec![]).await;
+
+        let base_url = who_base_url(None, Some(&mock.url));
+        let err = base_url.as_ref().expect_err("must reject --api");
+        assert!(err.to_string().contains("`--api`"), "{err}");
+
+        let report = who_in_dir(dir.path(), base_url).await;
+        assert!(
+            mock.seen.lock().unwrap().is_empty(),
+            "mock host must receive no requests"
+        );
+        assert!(
+            report
+                .local_only_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("`--api`")),
+            "{:?}",
+            report.local_only_reason
+        );
+    }
+
+    #[tokio::test]
     async fn who_falls_back_to_files_labelled_local_only() {
         let dir = tempfile::tempdir().unwrap();
         let inbox = vec!["inbox:read".to_string()];
@@ -6352,6 +6378,15 @@ struct WhoReport {
     local_only_reason: Option<String>,
 }
 
+fn who_base_url(instance: Option<&str>, api_override: Option<&str>) -> Result<String> {
+    if api_override.is_some() {
+        bail!(
+            "`--api` cannot be used with a local rider token; omit `--api` (or use `--name <instance>`) so local rider tokens are never sent to another host or port"
+        );
+    }
+    resolve_daemon_base_url(instance, None)
+}
+
 /// `x0x harness who` — list the owner's harnesses on every machine (`GET /rider/directory`).
 ///
 /// Falls back to this machine's files when no enrolled harness can read the directory.
@@ -6361,7 +6396,7 @@ pub async fn who(
     format: OutputFormat,
 ) -> Result<()> {
     let data_dir = resolve_data_dir(instance)?;
-    let report = who_in_dir(&data_dir, resolve_daemon_base_url(instance, api_override)).await;
+    let report = who_in_dir(&data_dir, who_base_url(instance, api_override)).await;
     println!("{}", render_who(&report, format)?);
     Ok(())
 }
