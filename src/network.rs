@@ -3512,8 +3512,10 @@ pub struct NetworkNode {
     /// Bootstrap seed links this node closed because it no longer needs them
     /// (#2892). A marker, not a #292 tombstone: it only stops this node's own
     /// background redials. Inbound sessions, demand dials and seed fallback
-    /// dials ignore it.
-    shed_seed_links: Arc<Mutex<std::collections::HashSet<[u8; 32]>>>,
+    /// dials ignore it. Holds the addresses blocked in ant-quic for the seed.
+    shed_seed_links: Arc<Mutex<HashMap<[u8; 32], Vec<SocketAddr>>>>,
+    /// What the last seed-shedding check saw (#2892), for `/network/status`.
+    seed_links: Arc<Mutex<Option<crate::seed_links::SeedLinksSnapshot>>>,
     /// #1112: live seed-pin rejections, scoped to the address that
     /// mismatched (never the whole identity) and expiring after
     /// [`SEED_PIN_REJECTION_TTL`] — a bounded backoff, not a
@@ -4107,7 +4109,8 @@ impl NetworkNode {
             reconnect_suppressions: Arc::new(Mutex::new(HashMap::new())),
             last_disconnect_reasons: Arc::new(Mutex::new(HashMap::new())),
             feeler_probe_closes: Arc::new(Mutex::new(HashMap::new())),
-            shed_seed_links: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            shed_seed_links: Arc::new(Mutex::new(HashMap::new())),
+            seed_links: Arc::new(Mutex::new(None)),
             seed_pin_rejections: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
@@ -6980,13 +6983,47 @@ impl NetworkNode {
     /// Close a bootstrap seed link this node no longer needs (#2892).
     ///
     /// Writes no reconnect-suppression tombstone, so a node that loses its
-    /// other peers can dial the seed again at once.
-    pub(crate) async fn shed_seed_link(&self, peer_id: &AntPeerId) -> NetworkResult<()> {
+    /// other peers can dial the seed again at once. It does block `addrs` as
+    /// ant-quic bootstrap nodes: ant-quic picks hole-punch coordinators from
+    /// its known peers (the seeds) and dials one that is not connected, which
+    /// reopened a shed link within seconds. The block leaves direct dials to
+    /// the seed alone.
+    pub(crate) async fn shed_seed_link(
+        &self,
+        peer_id: &AntPeerId,
+        addrs: &[SocketAddr],
+    ) -> NetworkResult<()> {
         let node = self.require_node().await?;
         // Marked before the close so both disconnect watchers see it.
-        self.lock_shed_seed_links().insert(peer_id.0);
+        let earlier = {
+            let mut shed = self.lock_shed_seed_links();
+            let earlier = shed.get(&peer_id.0).cloned();
+            let mut blocked = earlier.clone().unwrap_or_default();
+            for addr in addrs {
+                if !blocked.contains(addr) {
+                    blocked.push(*addr);
+                }
+            }
+            shed.insert(peer_id.0, blocked);
+            earlier
+        };
+        if let Some(quic) = node.quic() {
+            for addr in addrs {
+                quic.block_bootstrap_node(*addr, None);
+            }
+        }
         if let Err(e) = node.disconnect(peer_id).await {
-            self.lock_shed_seed_links().remove(&peer_id.0);
+            let kept = earlier.as_deref().unwrap_or_default();
+            if let Some(quic) = node.quic() {
+                for addr in addrs.iter().filter(|addr| !kept.contains(addr)) {
+                    quic.unblock_bootstrap_node(*addr);
+                }
+            }
+            let mut shed = self.lock_shed_seed_links();
+            match earlier {
+                Some(kept) => shed.insert(peer_id.0, kept),
+                None => shed.remove(&peer_id.0),
+            };
             return Err(NetworkError::ConnectionFailed(e.to_string()));
         }
         self.emit_event(NetworkEvent::PeerDisconnected {
@@ -7008,20 +7045,75 @@ impl NetworkNode {
     /// Whether background redials of `peer_id` are off because its seed link
     /// was shed and the node has stayed healthy since.
     pub(crate) fn is_seed_link_shed(&self, peer_id: [u8; 32]) -> bool {
-        self.lock_shed_seed_links().contains(&peer_id)
+        self.lock_shed_seed_links().contains_key(&peer_id)
     }
 
-    /// Allow background redials of shed seeds again.
-    pub(crate) fn clear_shed_seed_links(&self) {
-        self.lock_shed_seed_links().clear();
+    /// Lift the ant-quic block on a shed seed that is connected again, so the
+    /// link it keeps can still serve as a hole-punch coordinator. The seed
+    /// stays marked shed, so background redials stay off if the link drops.
+    pub(crate) async fn unblock_reconnected_seed(&self, peer_id: &AntPeerId) {
+        let addrs = match self.lock_shed_seed_links().get_mut(&peer_id.0) {
+            Some(addrs) if !addrs.is_empty() => std::mem::take(addrs),
+            _ => return,
+        };
+        let Some(node) = self.node.read().await.as_ref().cloned() else {
+            return;
+        };
+        if let Some(quic) = node.quic() {
+            for addr in addrs {
+                quic.unblock_bootstrap_node(addr);
+            }
+        }
+    }
+
+    /// Allow background redials of shed seeds again, ant-quic's included.
+    pub(crate) async fn clear_shed_seed_links(&self) {
+        let shed = std::mem::take(&mut *self.lock_shed_seed_links());
+        if shed.is_empty() {
+            return;
+        }
+        let Some(node) = self.node.read().await.as_ref().cloned() else {
+            return;
+        };
+        if let Some(quic) = node.quic() {
+            for addr in shed.values().flatten() {
+                quic.unblock_bootstrap_node(*addr);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn is_bootstrap_addr_blocked(&self, addr: SocketAddr) -> bool {
+        self.node
+            .read()
+            .await
+            .as_ref()
+            .and_then(LinkNode::quic)
+            .is_some_and(|quic| quic.is_bootstrap_node_blocked(addr))
     }
 
     fn lock_shed_seed_links(
         &self,
-    ) -> std::sync::MutexGuard<'_, std::collections::HashSet<[u8; 32]>> {
+    ) -> std::sync::MutexGuard<'_, HashMap<[u8; 32], Vec<SocketAddr>>> {
         self.shed_seed_links
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn record_seed_links(&self, snapshot: crate::seed_links::SeedLinksSnapshot) {
+        *self
+            .seed_links
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(snapshot);
+    }
+
+    /// The seed links the last shedding check saw, and why each stays open.
+    /// `None` before the first check, or when no seeds are configured.
+    pub(crate) fn seed_links(&self) -> Option<crate::seed_links::SeedLinksSnapshot> {
+        self.seed_links
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Whether the live connection to `peer_id` carries a MASQUE relay

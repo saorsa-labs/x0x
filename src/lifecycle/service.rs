@@ -1438,7 +1438,14 @@ async fn stop_unsupervised_instance(
     let mut old_client = None;
 
     if let Some(base_url) = reachable_base_url(name).await? {
-        if let Ok(client) = DaemonClient::new(name, Some(&base_url), OutputFormat::Text) {
+        // An API override never gets the local token file. A configured data dir
+        // can make the two lookups differ, and then the token file belongs to
+        // another daemon.
+        let client = match DaemonClient::new(name, None, OutputFormat::Text) {
+            Ok(local) if local.base_url() == base_url => Ok(local),
+            _ => DaemonClient::new(name, Some(&base_url), OutputFormat::Text),
+        };
+        if let Ok(client) = client {
             uptime_before = client
                 .get("/health")
                 .await

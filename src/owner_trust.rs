@@ -44,6 +44,17 @@ use crate::revocation::RevocationSet;
 use crate::trust::{TrustContext, TrustDecision, TrustEvaluator};
 use crate::DiscoveredAgent;
 
+/// Longest time one call gate may wait for the evidence store. The call
+/// listener is a single task, so a slow read delays every other call frame.
+const CALL_EVIDENCE_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The machine a usable ADR 0089 record gives for an agent (#2913).
+pub(crate) struct EvidencePairing {
+    pub(crate) machine: MachineId,
+    /// `None` when no certificate expiry is known.
+    pub(crate) cert_not_after: Option<u64>,
+}
+
 /// Unix-seconds clock held by [`OwnerTrust`]. Injected at construction so
 /// grant/cert expiry cannot take a caller-supplied stamp (tests and production
 /// share one source). Distinct from `forward::teardown::Clock` (unix ms) to
@@ -1173,6 +1184,97 @@ impl OwnerTrust {
             Ok(view) => NonblockingEval::Done(view.map(|view| view.announcement.machine_id)),
             Err(()) => NonblockingEval::Busy,
         }
+    }
+
+    /// #2913: the pairing that a usable ADR 0089 record gives for `agent`,
+    /// for the call gates when the discovery cache has no entry for it.
+    /// `None` when there is no such record, the store cannot answer in time,
+    /// or a live binding names another machine.
+    pub(crate) async fn evidence_pairing(&self, agent: &AgentId) -> Option<EvidencePairing> {
+        let (runtime, deadline) = self.evidence_reader().await?;
+        let view = runtime
+            .usable_before(*agent, None, deadline)
+            .await
+            .ok()
+            .flatten()?;
+        self.live_checked_pairing(&view).await
+    }
+
+    /// #2913: every agent that ADR 0089 records place on `machine`, with its
+    /// certificate expiry, when `caller` has a usable record there. Revoked
+    /// and expired co-residents are included, so the gate can deny on them
+    /// (#192). Empty when the store cannot give a complete answer.
+    pub(crate) async fn evidence_agents_on_machine(
+        &self,
+        caller: &AgentId,
+        machine: &MachineId,
+    ) -> Vec<(AgentId, Option<u64>)> {
+        let Some((runtime, deadline)) = self.evidence_reader().await else {
+            return Vec::new();
+        };
+        let views = runtime
+            .residents_with_before(*caller, *machine, deadline)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let mut agents = Vec::with_capacity(views.len());
+        for view in views {
+            if let Some(pairing) = self.live_checked_pairing(&view).await {
+                agents.push((view.announcement.agent_id, pairing.cert_not_after));
+            }
+        }
+        agents
+    }
+
+    /// The loaded evidence store and the deadline for one read of it. The
+    /// wait for the startup load spends the same [`CALL_EVIDENCE_BUDGET`].
+    async fn evidence_reader(
+        &self,
+    ) -> Option<(
+        Arc<crate::peer_evidence::EvidenceRuntime>,
+        tokio::time::Instant,
+    )> {
+        let runtime = self.evidence()?;
+        let deadline = tokio::time::Instant::now() + CALL_EVIDENCE_BUDGET;
+        let loaded = tokio::time::timeout_at(deadline, runtime.wait(0)).await;
+        (loaded == Ok(true)).then_some((runtime, deadline))
+    }
+
+    /// `view`'s pairing with the earliest certificate expiry known for it, or
+    /// `None` when a live binding names another machine: a live source always
+    /// wins over the stored record.
+    async fn live_checked_pairing(
+        &self,
+        view: &crate::peer_evidence::EvidenceView,
+    ) -> Option<EvidencePairing> {
+        let agent = &view.announcement.agent_id;
+        let machine = view.announcement.machine_id;
+        let attested = self.bindings.read().await.peek(agent);
+        let announced = match self.announced_bindings() {
+            Some(store) => store.read().await.peek(agent),
+            None => None,
+        };
+        if crate::identity_authority::authority_machine(announced, attested)
+            .is_some_and(|bound| bound != machine)
+        {
+            return None;
+        }
+        let cert_not_after = [announced, attested]
+            .into_iter()
+            .flatten()
+            .filter(|binding| binding.machine_id == machine)
+            .filter_map(|binding| binding.cert_not_after)
+            .chain(
+                view.certificate
+                    .as_ref()
+                    .and_then(AgentCertificate::not_after),
+            )
+            .min();
+        Some(EvidencePairing {
+            machine,
+            cert_not_after,
+        })
     }
 
     /// Look up and verify the sender's `AgentCertificate` from

@@ -3151,7 +3151,9 @@ enum GroupSub {
         /// Group description.
         #[arg(long)]
         description: Option<String>,
-        /// Your display name in this group.
+        /// Your display name in this group, stored in this daemon's roster. A
+        /// listed SignedPublic group announces its group name in plaintext on
+        /// its chat topic; a Hidden or MlsEncrypted group does not.
         #[arg(long)]
         display_name: Option<String>,
         /// Policy preset: private_secure | public_request_secure | public_open | public_announce.
@@ -3182,9 +3184,12 @@ enum GroupSub {
         group_id: String,
         /// Agent ID.
         agent_id: String,
-        /// Optional display name for that member (kept local for hidden or
-        /// encrypted groups; published in metadata events for public
-        /// discoverable groups).
+        /// Optional display name for that member. This daemon always keeps it
+        /// in its own roster. For a Hidden or MlsEncrypted group (for example
+        /// `private_secure` or `public_request_secure`) it is never sent to
+        /// other peers. For a listed SignedPublic group (`public_open`,
+        /// `public_announce`) it is published in plaintext in the
+        /// `MemberAdded` event on the group's metadata topic.
         #[arg(long)]
         display_name: Option<String>,
         /// Base64 TreeKEM key package for direct-add to encrypted groups
@@ -3212,7 +3217,10 @@ enum GroupSub {
     Join {
         /// Invite link (x0x://invite/...) or raw base64 token.
         invite: String,
-        /// Your display name in this group.
+        /// Your display name in this group. For a Hidden or MlsEncrypted group
+        /// it stays on this daemon. For a listed SignedPublic group it is sent
+        /// in plaintext in the signed join event and the `joined`
+        /// announcement on the group's chat topic.
         #[arg(long)]
         display_name: Option<String>,
         /// Join this invite's group as your Home space (ADR-0038

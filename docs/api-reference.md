@@ -2117,11 +2117,45 @@ or an illegal placement; `501` ceremony disabled.
 | GET | `/presence/status/:id` | `x0x presence status <agent_id>` | One agent's presence status (local cache) |
 | GET | `/presence/find/:id` | `x0x presence find <agent_id>` | Find a specific agent by ID via FOAF random walk |
 | GET | `/presence/events` | `x0x presence events` | Server-Sent Events stream of presence online/offline and machine-removed events |
-| GET | `/network/status` | `x0x network status` | NAT and connectivity diagnostics |
+| GET | `/network/status` | `x0x network status` | NAT and connectivity diagnostics. Carries `seed_links` once the seed-link check has run (see below) |
 | GET | `/network/bootstrap-cache` | `x0x network cache` | Bootstrap cache stats |
 | GET | `/peers/:peer_id/health` | `x0x peer health <peer_id>` | Connection health snapshot for a peer |
 | POST | `/peers/:peer_id/probe` | `x0x peer probe <peer_id>` | Active `probe_peer` liveness + RTT check. `200` `{"ok":true,"rtt_ms","rtt_us","source","timeout_ms"}`. `source: "probe"`: the RTTs are measured. `source: "recent_activity"`: recent traffic already proved the peer live, no probe was sent, and `rtt_ms` and `rtt_us` are `null` (#2659) |
 | GET | `/peers/events` | `x0x peer events` | SSE stream of peer lifecycle events |
+
+### `/network/status` `seed_links`
+
+The node checks its bootstrap seed links every 15 s (#2892). `seed_links` is
+what the last check saw. It is absent before the first check and when no seeds
+are configured.
+
+```json
+"seed_links": {
+  "connected_seeds": 2,
+  "non_seed_peers": 17,
+  "seeds": [
+    { "peer_id": "3d515950…", "keep_reason": "relay_session" },
+    { "peer_id": "d52e23d0…", "keep_reason": "shed_recently" }
+  ]
+}
+```
+
+- `connected_seeds`: seed links open after the check.
+- `non_seed_peers`: admitted peers that are not seeds. The node closes a seed
+  link only after it has held at least 6 of them for 60 s.
+- `kept_all_reason`: present only on a seed, which keeps every seed link:
+  `compiled_in_seed` or `listens_on_seed_address`.
+- `seeds[].peer_id`: the seed's peer ID, as the full 64-character hex string.
+- `seeds[].keep_reason`: why the link stays open. Absent when the node can
+  close it once it has enough peers.
+  - `operator_pinned`: the seed is in `pinned_bootstrap_peers`.
+  - `relay_host`: the seed hosts this node's relay address.
+  - `relay_session`: the link carries a relay session. ant-quic never clears
+    this mark on a connection, so it can stay after the relay is gone.
+  - `shed_recently`: the node closed this link in the last 30 min and it came
+    back. While it is connected, ant-quic can use it as a coordinator again.
+  - `last_seed_link`: the node always keeps one seed link.
+  - `compiled_in_seed` or `listens_on_seed_address`: as `kept_all_reason`.
 
 ### `/network/bootstrap-cache` response
 
@@ -3133,7 +3167,7 @@ For encrypted messaging, create a named group with confidentiality
 | GET | `/groups` | `x0x group list` | List named groups |
 | GET | `/groups/:id` | `x0x group info <group_id>` | Get group info (includes `tags`, `stable_group_id`, `state_revision`, `state_hash`, `prev_state_hash`). `membership_state` is `active`, `awaiting_keys` (a TreeKEM seat without local keys), `pending`, `pending_authority_commit` or `not_member`; `keys_state` is `ready`, `awaiting_keys` or `not_applicable` (see **Keys state**). When `membership_state` is `pending_authority_commit` or `awaiting_keys`, the response carries only `ok`, `group_id`, `stable_group_id`, `membership_state`, `keys_state`, `state_revision`, `state_hash`, and `prev_state_hash` (no `name`, `tags`, `roster_revision`, or `policy_revision`, preserving the #821 Hidden boundary). `own_join_request` is this daemon's own pending join request on the group, or its newest request when an admin rejected that one and this daemon has no seat, or `null`: `request_id`, `created_at` and `status` (`pending`, `refused` or `rejected`). When the group's authority refused the request (#1840), `refusal` gives `reason` (`stale`, `already_member`, `banned`, `pending_exists`, `invalid` or `unknown`), `retryable` and `refused_at` (Unix ms; the time this daemon received the refusal, not the time the authority refused). A refused request is not sent again. Cancel it before you file a new one. `retryable` is `true` only for `stale`: this daemon's copy of the group is not current, and a new request made from a current group card can succeed. When both daemons advertise `join_request_head_v1`, a `stale` refusal normally does not show here: the authority sends its current group state with it, this daemon signs the same request again over that state and offers it, and `status` stays `pending` (A08 amendment of 15 Nov 2026). If this daemon loses the stored refusal (its offer store is over its limit), `status` reads `pending` again |
 | GET | `/groups/:id/members` | `x0x group members <group_id>` | List named-group members |
-| POST | `/groups/:id/members` | `x0x group add-member <group_id> <agent_id> [--display-name <n>] [--key-package <b64>]` | Admin-authored member add (propagates to subscribed peers). `--key-package` carries the base64 TreeKEM key package required for direct adds to encrypted groups |
+| POST | `/groups/:id/members` | `x0x group add-member <group_id> <agent_id> [--display-name <n>] [--key-package <b64>]` | Admin-authored member add (propagates to subscribed peers). `--key-package` carries the base64 TreeKEM key package required for direct adds to encrypted groups. `display_name` is always kept in the local roster; the `MemberAdded` event carries it only for a group that is neither `Hidden` nor `MlsEncrypted` (#2499) |
 | DELETE | `/groups/:id/members/:agent_id` | `x0x group remove-member <group_id> <agent_id>` | Admin-authored member removal (propagates to subscribed peers) |
 | POST | `/groups/:id/invite` | `x0x group invite <group_id>` | Generate a SIGNED invite link — v4 with the roster inline up to 20 Active+Banned members, v6 (content-addressed) past that; version 5 is reserved for the archived ADR 0112 addressed-invite design and is refused as unsupported. Body `{"expiry_secs":u64,"intended_joiner":"<64-hex agent id, optional>"}`. Home placements keep the 20 cap (an over-20-placement Home refuses at mint). Owner-axis (Home-capable) groups additionally require the durable owner's loaded user key (else 409 `owner_key_unavailable`). Typed 413 `invite_too_large` (per-field caps + final encoded size; rosters up to 20 Active+Banned members ride the link inline as v4; larger rosters mint a v6 link that carries the roster's content address — the joiner fetches the projection from the inviter as a single DM up to 128 entries or up to 8 chunks of 128 entries for 129..=1,024 entries when advertising `accepts_chunks`, #646 / A08 27 Nov 2026) and 429 `invite_cap_reached` (256 live unconsumed records/group). **Invites are single-use**: the link carries a one-time secret that the issuing daemon consumes on the first validated `MemberJoined` (before it publishes the authority-signed `MemberAdded`). A replay's fate depends on where it lands: after the authority validated the original join, a replayed secret is rejected `invite_secret_consumed` and never seated; if the authority has NOT validated yet (event still in flight, or it restarted first) the secret is unburned; a replay by an already-active member is refused earlier as an idempotent no-op (and a same-node duplicate join is an idempotent local success, #188); an addressed invite replayed by the wrong joiner is refused without consuming the secret. None of these paths proves YOUR seat — mint a fresh invite instead. `expiry_secs` only bounds how long an *unconsumed* invite stays valid |
 | POST | `/groups/:id/stores` | `x0x group store create <GROUP_ID> <NAME>` | Open or idempotently re-open a creator-anchored group store: signed plaintext for `SignedPublic`, encrypted for `MlsEncrypted` GSS; current group policy gates writes |
@@ -6030,6 +6064,13 @@ A refused invite raises a local `call.state` event (`reason: refused`) at most
 once per minute for each peer. The daemon tracks at most 64 such peers at a time;
 refusals from further peers raise no event. `stats.invites_refused` counts every
 refusal, and `stats.refused_events_suppressed` counts those with no event.
+
+A callee that restarted may not be able to verify a trusted caller yet. Its
+daemon then ends the call, and the caller's call object shows `state: ended` with
+`reason: not_verified`. The caller's daemon also announces its identity again, at
+most once every 30 seconds, so the call can be retried after a short pause. A
+caller on an older version sees `reason: remote_hangup`. A caller that the callee
+does not trust gets no answer, and its call ends as `missed` after 30 seconds.
 
 #### Video codec negotiation
 

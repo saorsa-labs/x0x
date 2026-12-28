@@ -50,7 +50,9 @@ impl Mock {
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { continue };
-                serve(stream, require_auth, &sink);
+                if serve(stream, require_auth, &sink) {
+                    break;
+                }
             }
         });
         Self { addr, seen }
@@ -65,7 +67,8 @@ impl Mock {
     }
 }
 
-fn serve(mut stream: TcpStream, require_auth: bool, sink: &Mutex<Vec<Seen>>) {
+/// Answer one request. Returns whether it was an accepted `/shutdown`.
+fn serve(mut stream: TcpStream, require_auth: bool, sink: &Mutex<Vec<Seen>>) -> bool {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -96,7 +99,8 @@ fn serve(mut stream: TcpStream, require_auth: bool, sink: &Mutex<Vec<Seen>>) {
         auth: auth.clone(),
     });
     let bare_path = path.split('?').next().unwrap_or("");
-    let (code, body) = if require_auth && auth.is_none() && bare_path != "/health" {
+    let refused = require_auth && auth.is_none() && bare_path != "/health";
+    let (code, body) = if refused {
         (
             "401 Unauthorized",
             "{\"ok\":false,\"error\":\"unauthorized\"}",
@@ -110,6 +114,7 @@ fn serve(mut stream: TcpStream, require_auth: bool, sink: &Mutex<Vec<Seen>>) {
     );
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
+    !refused && bare_path == "/shutdown"
 }
 
 /// Scratch home holding a default and a named local instance, each with a
@@ -344,4 +349,58 @@ fn without_api_override_local_token_file_is_still_used() {
             .any(|s| s.auth.as_deref() == Some(format!("Bearer {NAMED_SECRET}").as_str())),
         "named instance must still read its own api-token: {seen:?}"
     );
+}
+
+#[test]
+fn restart_without_api_override_authenticates_shutdown_with_local_token() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (name, secret) in [(None, LOCAL_SECRET), (Some("alice"), NAMED_SECRET)] {
+        let mock = Mock::start(true);
+        let scratch = Scratch::new(&mock.addr);
+
+        // `restart` starts the `x0xd` next to its own executable. Run a
+        // renamed copy beside a stub so that no real daemon starts.
+        let bin = scratch.home.join("bin");
+        std::fs::create_dir(&bin).expect("mkdir bin");
+        let cli = bin.join("x0xd-under-test");
+        std::fs::copy(env!("CARGO_BIN_EXE_x0xd"), &cli).expect("copy x0xd");
+        let stub = bin.join("x0xd");
+        std::fs::write(&stub, "#!/bin/sh\nexit 1\n").expect("write stub");
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod stub");
+
+        let mut cmd = Command::new(&cli);
+        cmd.env_clear()
+            .env("HOME", &scratch.home)
+            .env("X0X_HOME", scratch.home.join(".x0x"))
+            .env("XDG_DATA_HOME", &scratch.data_base)
+            .env("PATH", &bin)
+            .args(["service", "restart"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(name) = name {
+            cmd.args(["--name", name]);
+        }
+        let mut child = cmd.spawn().expect("spawn restart");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let shutdown = loop {
+            let found = mock.requests().into_iter().find(|s| s.path == "/shutdown");
+            if found.is_some() || std::time::Instant::now() >= deadline {
+                break found;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let shutdown = shutdown.expect("restart must ask the local daemon to shut down");
+        assert_eq!(
+            shutdown.auth.as_deref(),
+            Some(format!("Bearer {secret}").as_str()),
+            "instance {name:?}"
+        );
+    }
 }

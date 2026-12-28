@@ -34,6 +34,14 @@
 //! accept is sent. A callee that fails only on trust is admitted when it
 //! holds a live `Call` ShareGrant (#1120). Revocation, expiry, pairing
 //! and an Enabled connect ACL stay in force.
+//!
+//! After a restart the discovery cache is empty, so both gates also accept a
+//! usable ADR 0089 evidence record as proof of the peer's machine (#2913).
+//! The media gate does not.
+//!
+//! A refused caller is told nothing, with one exception: a locally trusted
+//! caller refused as `not_verified` gets a hangup with the reason
+//! [`crate::calls::NOT_VERIFIED_REASON`], so that it does not keep ringing.
 
 use std::collections::HashMap;
 
@@ -47,6 +55,10 @@ pub use crate::history::classify::VOICE_SIGNALING_DM_PREFIX as CALL_FRAME_PREFIX
 
 /// Unanswered invites end as `missed` after this long (ADR-0073 §3).
 pub const INVITE_TIMEOUT_MS: u64 = 30_000;
+
+/// `reason` of the hangup that tells a trusted caller its invite could not
+/// be verified yet. Peers that do not know it see an ordinary hangup.
+pub const NOT_VERIFIED_REASON: &str = "not_verified";
 
 /// Maximum concurrently live (not ended) calls. Bounds memory against an
 /// invite flood from gate-passing peers; excess invites are dropped and
@@ -269,6 +281,9 @@ pub enum EndReason {
     Rejected,
     /// The peer declined our invite.
     RemoteRejected,
+    /// The peer could not verify us yet, so our invite did not ring. This
+    /// can happen soon after the peer restarts; the call can be retried.
+    NotVerified,
     /// Nobody answered within [`INVITE_TIMEOUT_MS`].
     Missed,
     /// The caller failed the access-control gate; it never rang.
@@ -561,8 +576,9 @@ impl CallRegistry {
     /// real identity + connect-ACL gates). A refused caller never rings:
     /// no `call.incoming` is produced, the refusal is counted, and only a
     /// local `call.state{ended: refused}` event is returned, at most once
-    /// per peer per [`REFUSED_EVENT_INTERVAL_MS`]. Nothing is sent back to a
-    /// refused caller (no trust-state leak).
+    /// per peer per [`REFUSED_EVENT_INTERVAL_MS`]. This sends nothing to the
+    /// refused caller (no trust-state leak); the daemon tells only a trusted
+    /// caller that it is not verified yet ([`NOT_VERIFIED_REASON`]).
     pub fn on_invite<'a>(
         &mut self,
         caller: AgentId,
@@ -840,15 +856,20 @@ impl CallRegistry {
                 }
                 FrameOutcome::default()
             }
-            CallFrame::Hangup { .. } => {
+            CallFrame::Hangup { reason, .. } => {
                 if state == CallState::Ended {
                     return FrameOutcome::default();
                 }
+                let unverified = direction == CallDirection::Outgoing
+                    && state == CallState::Ringing
+                    && reason.as_deref() == Some(NOT_VERIFIED_REASON);
+                let end_reason = if unverified {
+                    EndReason::NotVerified
+                } else {
+                    EndReason::RemoteHangup
+                };
                 FrameOutcome {
-                    events: self
-                        .end(call_id, EndReason::RemoteHangup, now_ms)
-                        .into_iter()
-                        .collect(),
+                    events: self.end(call_id, end_reason, now_ms).into_iter().collect(),
                     reply: None,
                 }
             }
@@ -1024,6 +1045,33 @@ impl crate::Agent {
         Ok(())
     }
 
+    /// Whether a caller refused as [`CallRefusal::NotVerified`] may be told
+    /// so. The claimed agent can be false, so only a contact that this
+    /// daemon already accepts qualifies, and never a revoked one. Strangers,
+    /// `Known` and blocked callers learn nothing.
+    pub(crate) async fn may_notify_unverified_caller(
+        contact_store: &tokio::sync::RwLock<crate::contacts::ContactStore>,
+        revocation_set: &tokio::sync::RwLock<crate::revocation::RevocationSet>,
+        caller: &AgentId,
+        machine: &MachineId,
+    ) -> bool {
+        let decision = {
+            let contacts = contact_store.read().await;
+            crate::trust::TrustEvaluator::new(&contacts).evaluate(&crate::trust::TrustContext {
+                agent_id: caller,
+                machine_id: machine,
+            })
+        };
+        if decision != crate::trust::TrustDecision::Accept {
+            return false;
+        }
+        let revoked = revocation_set.read().await;
+        !revoked.revocation_resync_required()
+            && !revoked.is_agent_revoked(caller)
+            && !revoked.is_machine_revoked(machine)
+            && !revoked.is_binding_revoked(caller, machine)
+    }
+
     /// Media gate: the gates the peer's media streams hit in both
     /// directions. Stricter than the call gates, because a `Call` grant
     /// rings but does not open a media lane.
@@ -1067,12 +1115,19 @@ impl crate::Agent {
         // a network.
         let routing = {
             let cache = self.identity_discovery_cache.read().await;
-            match cache.get(callee) {
-                Some(entry) => entry.machine_id,
-                None => return Err(CallRefusal::NotVerified),
+            cache.get(callee).map(|entry| entry.machine_id)
+        };
+        let (machine, evidence) = match routing {
+            Some(routing) => (
+                self.authorized_routing_machine(callee, Some(routing)).await,
+                None,
+            ),
+            None => {
+                let evidence = self.owner_trust.evidence_pairing(callee).await;
+                (evidence.as_ref().map(|pairing| pairing.machine), evidence)
             }
         };
-        let Some(machine) = self.authorized_routing_machine(callee, Some(routing)).await else {
+        let Some(machine) = machine else {
             return Err(CallRefusal::NotVerified);
         };
         Self::call_gate_outbound_with(
@@ -1084,12 +1139,14 @@ impl crate::Agent {
             &self.owner_trust,
             callee,
             &machine,
+            evidence,
         )
         .await
     }
 
     /// [`Self::call_gate_outbound`] for a machine the ADR 0115 routing
-    /// check already authorised. Unit tests drive this directly.
+    /// check already authorised. Unit tests drive this directly. `evidence`
+    /// is used only when the discovery cache has no entry for the callee.
     ///
     /// Gate order matches `gate_peer_outbound`: revocation, then cert
     /// expiry, then trust, then ADR-0043 pairing, then the connect ACL.
@@ -1109,12 +1166,24 @@ impl crate::Agent {
         owner_trust: &crate::owner_trust::OwnerTrust,
         callee: &AgentId,
         machine: &MachineId,
+        evidence: Option<crate::owner_trust::EvidencePairing>,
     ) -> Result<(), CallRefusal> {
-        let cert_not_after = {
+        let cached = {
             let cache = discovery_cache.read().await;
-            match cache.get(callee) {
-                Some(entry) => entry.cert_not_after,
-                None => return Err(CallRefusal::NotVerified),
+            cache.get(callee).map(|entry| entry.cert_not_after)
+        };
+        let cert_not_after = match cached {
+            Some(expiry) => expiry,
+            // #2913: evidence is read for this one verdict and never cached.
+            // An incomplete revocation set cannot vouch for a stored record.
+            None => {
+                if revocation_set.read().await.revocation_resync_required() {
+                    return Err(CallRefusal::NotVerified);
+                }
+                match evidence {
+                    Some(pairing) if pairing.machine == *machine => pairing.cert_not_after,
+                    _ => return Err(CallRefusal::NotVerified),
+                }
             }
         };
         let expired = crate::identity::is_expired(cert_not_after, Self::unix_timestamp_secs());
@@ -1838,6 +1907,432 @@ mod tests {
         }
     }
 
+    // WHY: a trusted caller must stop ringing when the callee could not
+    // verify it, and an app must be able to tell that from a normal hangup.
+    // Only a ringing outgoing call can end this way.
+    #[test]
+    fn not_verified_hangup_ends_only_our_ringing_invite_with_its_own_reason() {
+        let peer = agent(0x51);
+        let notice = |call_id: &str| CallFrame::Hangup {
+            call_id: call_id.to_owned(),
+            media: AV,
+            reason: Some(NOT_VERIFIED_REASON.to_owned()),
+        };
+
+        let mut caller = CallRegistry::new();
+        let (invite, _) = caller.start_outgoing(peer, AV, T0).expect("start");
+        let frame = CallFrame::decode(&notice(invite.call_id()).encode().expect("encode"))
+            .expect("notice decodes");
+        assert!(
+            caller
+                .on_remote_frame(agent(0x52), &frame, T0 + 1)
+                .events
+                .is_empty(),
+            "a third party cannot end the call"
+        );
+        let out = caller.on_remote_frame(peer, &frame, T0 + 1);
+        assert_eq!(
+            out.events[0].snapshot().reason,
+            Some(EndReason::NotVerified)
+        );
+        assert_eq!(
+            serde_json::to_value(EndReason::NotVerified).expect("json"),
+            "not_verified"
+        );
+
+        let mut callee = CallRegistry::new();
+        callee.on_invite(peer, Ok(()), &id(0x53), AV, T0);
+        let out = callee.on_remote_frame(peer, &notice(&id(0x53)), T0 + 1);
+        assert_eq!(
+            out.events[0].snapshot().reason,
+            Some(EndReason::RemoteHangup)
+        );
+    }
+
+    /// #2913: the callee restarted, so its discovery cache and bindings are
+    /// empty and only the persisted ADR 0089 record places the caller on its
+    /// machine. The tests drive the real gates over a record read back from
+    /// disk; no network.
+    mod restart_cold {
+        use super::*;
+        use crate::connect::ConnectPolicy;
+        use crate::identity::{AgentCertificate, AgentKeypair, MachineKeypair, UserKeypair};
+        use crate::owner_trust::OwnerTrust;
+        use crate::peer_evidence::{
+            record_for_test, record_with_certificate_for_test, EvidenceConfig, EvidenceRuntime,
+            IngestSource, PeerEvidenceStore, RuntimePolicy,
+        };
+        use crate::revocation::{RevocationRecord, RevocationSet, RevokedSubject};
+        use std::sync::Arc;
+        use tokio::sync::RwLock;
+
+        struct Peer {
+            agent: AgentKeypair,
+            machine: MachineId,
+        }
+
+        struct Restarted {
+            _dir: tempfile::TempDir,
+            contacts: Arc<RwLock<ContactStore>>,
+            cache: Arc<RwLock<HashMap<AgentId, crate::DiscoveredAgent>>>,
+            revocations: Arc<RwLock<RevocationSet>>,
+            bindings: crate::dm_inbox::AuthenticatedMachineBindings,
+            trust: OwnerTrust,
+            evidence: Arc<EvidenceRuntime>,
+        }
+
+        /// `agents` agents that share one machine.
+        fn peers(agents: usize) -> (MachineKeypair, Vec<Peer>) {
+            let machine = MachineKeypair::generate().expect("machine");
+            let peers = (0..agents)
+                .map(|_| Peer {
+                    agent: AgentKeypair::generate().expect("agent"),
+                    machine: machine.machine_id(),
+                })
+                .collect();
+            (machine, peers)
+        }
+
+        impl Restarted {
+            /// A callee that stored a record for each of `known` before the
+            /// restart, and shares a group with all of them.
+            async fn new(machine: &MachineKeypair, known: &[Peer]) -> Self {
+                let dir = tempfile::tempdir().expect("tmpdir");
+                let bindings = crate::dm_inbox::AuthenticatedMachineBindings::default();
+                let trust = OwnerTrust::new(None, Arc::clone(&bindings));
+                let revocations = Arc::new(RwLock::new(RevocationSet::new()));
+                let policy = Arc::new(RuntimePolicy::new(
+                    AgentKeypair::generate().expect("local").agent_id(),
+                    trust.clone(),
+                    Arc::clone(&revocations),
+                ));
+                policy.set_groups(Arc::new(|_| Some(true)));
+                let now = crate::dm_capability::now_unix_ms();
+                {
+                    let store = PeerEvidenceStore::open(
+                        dir.path(),
+                        EvidenceConfig::default(),
+                        policy.clone(),
+                        now,
+                    )
+                    .expect("store");
+                    for peer in known {
+                        store
+                            .ingest(
+                                record_for_test(&peer.agent, machine, now, now),
+                                IngestSource::Hello,
+                                now,
+                            )
+                            .expect("ingest");
+                    }
+                    store.flush(now, true).expect("flush");
+                }
+                let evidence = Arc::new(EvidenceRuntime::default());
+                trust.install_evidence(&evidence);
+                evidence.start(
+                    dir.path().to_owned(),
+                    EvidenceConfig::default(),
+                    policy,
+                    Arc::default(),
+                );
+                assert!(evidence.wait(0).await, "evidence store must load");
+                let contacts = ContactStore::new(dir.path().join("contacts.json"));
+                Self {
+                    _dir: dir,
+                    contacts: Arc::new(RwLock::new(contacts)),
+                    cache: Arc::default(),
+                    revocations,
+                    bindings,
+                    trust,
+                    evidence,
+                }
+            }
+
+            async fn set_trust(&self, peer: &Peer, level: TrustLevel) {
+                self.contacts
+                    .write()
+                    .await
+                    .set_trust(&peer.agent.agent_id(), level);
+            }
+
+            /// Give `peer`'s stored record a certificate that was valid when
+            /// the record was stored and has expired since.
+            fn expire_record_certificate(&self, machine: &MachineKeypair, peer: &Peer) {
+                let now_ms = crate::dm_capability::now_unix_ms();
+                let expired = now_ms / 1000 - crate::identity::EXPIRY_CLOCK_SKEW_SECS - 10;
+                let owner = UserKeypair::generate().expect("owner");
+                let cert = AgentCertificate::issue_with_expiry(&owner, &peer.agent, Some(expired))
+                    .expect("certificate");
+                self.evidence
+                    .store()
+                    .expect("store")
+                    .ingest(
+                        record_with_certificate_for_test(
+                            &peer.agent,
+                            machine,
+                            Some(&cert),
+                            now_ms,
+                            now_ms,
+                        ),
+                        IngestSource::Hello,
+                        now_ms - 20_000,
+                    )
+                    .expect("ingest");
+            }
+
+            async fn revoke(&self, peer: &Peer) {
+                let record = RevocationRecord::sign(
+                    RevokedSubject::Agent(peer.agent.agent_id()),
+                    peer.agent.public_key(),
+                    peer.agent.secret_key(),
+                    crate::dm_capability::now_unix_ms() / 1000,
+                    None,
+                )
+                .expect("sign revocation");
+                self.revocations
+                    .write()
+                    .await
+                    .verify_and_insert(record, None)
+                    .expect("revoke");
+            }
+
+            async fn ring_from(
+                &self,
+                peer: &Peer,
+                machine: &MachineId,
+                dm_verified: bool,
+            ) -> Result<(), CallRefusal> {
+                crate::Agent::call_gate_inbound_with(
+                    &self.cache,
+                    &self.contacts,
+                    &self.revocations,
+                    &Arc::default(),
+                    &Arc::new(std::sync::RwLock::new(Arc::new(ConnectPolicy::default()))),
+                    &self.trust,
+                    &peer.agent.agent_id(),
+                    machine,
+                    dm_verified,
+                )
+                .await
+            }
+
+            async fn ring(&self, peer: &Peer) -> Result<(), CallRefusal> {
+                self.ring_from(peer, &peer.machine, true).await
+            }
+
+            async fn answer(&self, peer: &Peer) -> Result<(), CallRefusal> {
+                crate::Agent::call_gate_outbound_with(
+                    &self.cache,
+                    &self.contacts,
+                    &self.revocations,
+                    &Arc::default(),
+                    &Arc::new(std::sync::RwLock::new(Arc::new(ConnectPolicy::default()))),
+                    &self.trust,
+                    &peer.agent.agent_id(),
+                    &peer.machine,
+                    self.trust.evidence_pairing(&peer.agent.agent_id()).await,
+                )
+                .await
+            }
+
+            async fn may_notify(&self, peer: &Peer) -> bool {
+                crate::Agent::may_notify_unverified_caller(
+                    &self.contacts,
+                    &self.revocations,
+                    &peer.agent.agent_id(),
+                    &peer.machine,
+                )
+                .await
+            }
+        }
+
+        // WHY: the #2913 regression. Fails with `NotVerified` if either gate
+        // needs a warm discovery cache.
+        #[tokio::test]
+        async fn trusted_caller_rings_and_can_be_answered() {
+            let (machine, peers) = peers(1);
+            let callee = Restarted::new(&machine, &peers).await;
+            callee.set_trust(&peers[0], TrustLevel::Trusted).await;
+
+            let verdict = callee.ring(&peers[0]).await;
+            assert_eq!(verdict, Ok(()));
+            let mut reg = CallRegistry::new();
+            let events = reg.on_invite(peers[0].agent.agent_id(), verdict, &id(0x60), AV, T0);
+            assert!(has_incoming(&events), "the call must ring");
+            assert_eq!(callee.answer(&peers[0]).await, Ok(()));
+            assert!(
+                callee.cache.read().await.is_empty(),
+                "evidence must never be copied into the discovery cache"
+            );
+        }
+
+        // WHY: the record proves only the machine. It must not stand in for
+        // trust, for a verified DM, or for another machine.
+        #[tokio::test]
+        async fn evidence_alone_does_not_admit() {
+            let (machine, peers) = peers(1);
+            let callee = Restarted::new(&machine, &peers).await;
+            for level in [None, Some(TrustLevel::Known), Some(TrustLevel::Blocked)] {
+                if let Some(level) = level {
+                    callee.set_trust(&peers[0], level).await;
+                }
+                assert_eq!(
+                    callee.ring(&peers[0]).await,
+                    Err(CallRefusal::Untrusted),
+                    "{level:?}"
+                );
+                assert_eq!(
+                    callee.answer(&peers[0]).await,
+                    Err(CallRefusal::Untrusted),
+                    "{level:?}"
+                );
+            }
+            callee.set_trust(&peers[0], TrustLevel::Trusted).await;
+            assert_eq!(
+                callee.ring_from(&peers[0], &peers[0].machine, false).await,
+                Err(CallRefusal::NotVerified),
+                "an unverified DM never rings"
+            );
+            assert_eq!(
+                callee
+                    .ring_from(&peers[0], &MachineId([0x77; 32]), true)
+                    .await,
+                Err(CallRefusal::NotVerified),
+                "the record names another machine"
+            );
+        }
+
+        // WHY: a trusted contact with no record stays unverified. It must be
+        // told, and nobody else may be.
+        #[tokio::test]
+        async fn trusted_caller_without_evidence_is_refused_and_only_it_is_told() {
+            let (machine, peers) = peers(1);
+            let callee = Restarted::new(&machine, &[]).await;
+            assert!(!callee.may_notify(&peers[0]).await, "stranger");
+            callee.set_trust(&peers[0], TrustLevel::Known).await;
+            assert!(!callee.may_notify(&peers[0]).await, "known");
+            callee.set_trust(&peers[0], TrustLevel::Blocked).await;
+            assert!(!callee.may_notify(&peers[0]).await, "blocked");
+            callee.set_trust(&peers[0], TrustLevel::Trusted).await;
+            assert_eq!(callee.ring(&peers[0]).await, Err(CallRefusal::NotVerified));
+            assert_eq!(
+                callee.answer(&peers[0]).await,
+                Err(CallRefusal::NotVerified)
+            );
+            assert!(callee.may_notify(&peers[0]).await, "trusted");
+        }
+
+        #[tokio::test]
+        async fn revoked_caller_is_refused_and_not_told() {
+            let (machine, peers) = peers(1);
+            let callee = Restarted::new(&machine, &peers).await;
+            callee.set_trust(&peers[0], TrustLevel::Trusted).await;
+            assert_eq!(callee.ring(&peers[0]).await, Ok(()), "control");
+            callee.revoke(&peers[0]).await;
+            assert_eq!(callee.ring(&peers[0]).await, Err(CallRefusal::NotVerified));
+            assert_eq!(
+                callee.answer(&peers[0]).await,
+                Err(CallRefusal::NotVerified)
+            );
+            assert!(!callee.may_notify(&peers[0]).await);
+        }
+
+        // WHY: a live source beats the stored record, for the machine and
+        // for the certificate expiry.
+        #[tokio::test]
+        async fn live_binding_overrides_the_record() {
+            let (machine, peers) = peers(1);
+            let now = crate::dm_capability::now_unix_ms() / 1000;
+            let expired = now - crate::identity::EXPIRY_CLOCK_SKEW_SECS - 10;
+            for (bound, expiry) in [
+                (peers[0].machine, Some(expired)),
+                (MachineId([0x77; 32]), None),
+            ] {
+                let callee = Restarted::new(&machine, &peers).await;
+                callee.set_trust(&peers[0], TrustLevel::Trusted).await;
+                crate::dm_inbox::record_authenticated_machine_binding_with_expiry(
+                    &callee.bindings,
+                    peers[0].agent.agent_id(),
+                    bound,
+                    now,
+                    expiry,
+                )
+                .await;
+                assert_eq!(callee.ring(&peers[0]).await, Err(CallRefusal::NotVerified));
+                assert_eq!(
+                    callee.answer(&peers[0]).await,
+                    Err(CallRefusal::NotVerified)
+                );
+            }
+        }
+
+        // WHY: #192. A blocked agent on the caller's machine denies the
+        // machine with a warm cache, so it must also deny it when only
+        // evidence knows it.
+        #[tokio::test]
+        async fn blocked_co_resident_known_from_evidence_denies_the_machine() {
+            let (machine, peers) = peers(2);
+            let callee = Restarted::new(&machine, &peers).await;
+            callee.set_trust(&peers[0], TrustLevel::Trusted).await;
+            callee.set_trust(&peers[1], TrustLevel::Trusted).await;
+            assert_eq!(callee.ring(&peers[0]).await, Ok(()), "control");
+            callee.set_trust(&peers[1], TrustLevel::Blocked).await;
+            assert_eq!(callee.ring(&peers[0]).await, Err(CallRefusal::Untrusted));
+        }
+
+        // WHY: #192. A revoked or expired record is not usable, but its agent
+        // is still on the machine and must deny it, as with a warm cache.
+        #[tokio::test]
+        async fn revoked_or_expired_co_resident_denies_the_machine() {
+            let (machine, peers) = peers(2);
+            for revoke in [true, false] {
+                let callee = Restarted::new(&machine, &peers).await;
+                callee.set_trust(&peers[0], TrustLevel::Trusted).await;
+                callee.set_trust(&peers[1], TrustLevel::Trusted).await;
+                assert_eq!(callee.ring(&peers[0]).await, Ok(()), "control");
+                let refusal = if revoke {
+                    callee.revoke(&peers[1]).await;
+                    CallRefusal::Revoked
+                } else {
+                    callee.expire_record_certificate(&machine, &peers[1]);
+                    CallRefusal::NotVerified
+                };
+                assert_eq!(callee.ring(&peers[0]).await, Err(refusal));
+            }
+        }
+
+        // WHY: the certificate inside the record can expire while the record
+        // itself is still fresh.
+        #[tokio::test]
+        async fn expired_certificate_in_the_record_refuses() {
+            let (machine, peers) = peers(1);
+            let callee = Restarted::new(&machine, &peers).await;
+            callee.set_trust(&peers[0], TrustLevel::Trusted).await;
+            assert_eq!(callee.ring(&peers[0]).await, Ok(()), "control");
+            callee.expire_record_certificate(&machine, &peers[0]);
+            assert_eq!(callee.ring(&peers[0]).await, Err(CallRefusal::NotVerified));
+            assert_eq!(
+                callee.answer(&peers[0]).await,
+                Err(CallRefusal::NotVerified)
+            );
+        }
+
+        #[tokio::test]
+        async fn incomplete_revocation_set_refuses() {
+            let (machine, peers) = peers(1);
+            let callee = Restarted::new(&machine, &peers).await;
+            callee.set_trust(&peers[0], TrustLevel::Trusted).await;
+            assert_eq!(callee.ring(&peers[0]).await, Ok(()), "control");
+            *callee.revocations.write().await =
+                RevocationSet::quarantined_carrier(crate::revocation::REVOCATION_CARRIER_V3);
+            assert_eq!(callee.ring(&peers[0]).await, Err(CallRefusal::NotVerified));
+            assert_eq!(
+                callee.answer(&peers[0]).await,
+                Err(CallRefusal::NotVerified)
+            );
+        }
+    }
+
     /// #980 (ADR-0073 × ADR-0070): the inbound call gate admits a caller
     /// that fails ONLY on trust when it holds a live `Call` ShareGrant for
     /// this daemon's agent — and nothing else. Every test drives the real
@@ -2078,6 +2573,7 @@ mod tests {
                     trust,
                     &self.b1,
                     &self.mb,
+                    None,
                 )
                 .await
             }

@@ -27817,6 +27817,10 @@ impl Agent {
     /// still pass on its own, and an Enabled connect ACL must still list the
     /// caller. `None` adds nothing: the accept loop and datagram lane pass
     /// `None`, so a `Call` grant opens no stream or media lane.
+    ///
+    /// A `call_caller` with no discovery entry is also looked up in the ADR
+    /// 0089 evidence store (#2913). The record only places the agent on the
+    /// machine; every gate above still applies.
     #[allow(clippy::too_many_arguments)]
     async fn gate_peer_machine_inbound_with_call_grant(
         discovery_cache: &std::sync::Arc<
@@ -27872,15 +27876,39 @@ impl Agent {
     ) -> Result<Vec<identity::AgentId>, crate::forward::PeerGateError> {
         use crate::owner_trust::{InboundTrustRule, NonblockingEval};
         let evidence_only = rule == InboundTrustRule::EvidenceRelationship;
+        // #2913: a restart empties the cache, so a call from an uncached
+        // caller may use ADR 0089 evidence. Co-resident agents known only
+        // from evidence are judged too, because one denied agent must still
+        // deny the machine (#192).
+        let uncached_caller = match call_caller {
+            Some(caller) if !discovery_cache.read().await.contains_key(caller) => Some(caller),
+            _ => None,
+        };
+        let mut known = Vec::new();
+        if let Some(caller) = uncached_caller {
+            known = owner_trust
+                .evidence_agents_on_machine(caller, machine_id)
+                .await;
+            if !known.iter().any(|(agent, _)| agent == caller) {
+                known.clear();
+            }
+        }
         // Identity gate — resolve ALL agents on this machine from the
         // discovery cache, then check each (revoked → trust). A single
         // non-Accept agent denies the traffic (fail-closed, #192).
         let agents: Vec<(identity::AgentId, Option<u64>)> = {
+            // One snapshot, taken after the evidence read: an agent cached
+            // during that read must still be judged.
             let cache = discovery_cache.read().await;
             let mut found: Vec<(identity::AgentId, Option<u64>)> = cache
                 .values()
                 .filter(|a| a.machine_id == *machine_id)
                 .map(|a| (a.agent_id, a.cert_not_after))
+                .chain(
+                    known
+                        .into_iter()
+                        .filter(|(agent, _)| !cache.contains_key(agent)),
+                )
                 .collect();
             // Deterministic order so logging / per-peer concurrency
             // keying are stable across HashMap iteration orders.
@@ -67075,18 +67103,33 @@ mod bootstrap_happy_eyeballs_tests {
         let seed_id = seed.peer_id();
         let (node, _) = loopback_node().await;
         node.connect_addr(seed_addr).await.unwrap();
+        let other_addr: std::net::SocketAddr = "192.0.2.1:5483".parse().unwrap();
 
-        node.shed_seed_link(&seed_id).await.unwrap();
+        node.shed_seed_link(&seed_id, &[seed_addr, other_addr])
+            .await
+            .unwrap();
 
         assert!(!node.is_connected(&seed_id).await);
         assert!(node.is_seed_link_shed(seed_id.0));
+        assert!(node.is_bootstrap_addr_blocked(seed_addr).await);
         assert!(
             !node.is_reconnect_suppressed(seed_id.0),
             "shedding must not write a #292 tombstone"
         );
         assert_eq!(node.connect_addr(seed_addr).await.unwrap(), seed_id);
-        node.clear_shed_seed_links();
+        node.shed_seed_link(&seed_id, &[seed_addr]).await.unwrap();
+        assert!(
+            node.is_bootstrap_addr_blocked(other_addr).await,
+            "a second shed keeps the first shed's addresses blocked"
+        );
+        assert_eq!(node.connect_addr(seed_addr).await.unwrap(), seed_id);
+        node.clear_shed_seed_links().await;
         assert!(!node.is_seed_link_shed(seed_id.0));
+        assert!(!node.is_bootstrap_addr_blocked(seed_addr).await);
+        assert!(
+            !node.is_bootstrap_addr_blocked(other_addr).await,
+            "a second shed must not leak a permanent block"
+        );
 
         let _ = node.shutdown().await;
         let _ = seed.shutdown().await;
