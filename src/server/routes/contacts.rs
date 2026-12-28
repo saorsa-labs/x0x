@@ -382,6 +382,8 @@ pub(in crate::server) struct UpdateContactRequest {
     trust_level: Option<String>,
     /// New identity type: "anonymous", "known", "trusted", or "pinned".
     identity_type: Option<String>,
+    /// New local label. An empty string clears the label.
+    label: Option<String>,
 }
 
 /// POST /contacts/trust request body (quick trust shorthand).
@@ -408,6 +410,35 @@ pub(in crate::server) async fn list_contacts(
         .collect();
     let mut entries = Vec::with_capacity(contacts.len());
     let mut evidence_busy = false;
+    let discovery_snapshot: std::collections::HashMap<
+        x0x::identity::AgentId,
+        x0x::DiscoveredAgent,
+    > = {
+        let cache = state.agent.identity_discovery_cache();
+        let cache = cache.read().await;
+        contacts
+            .iter()
+            .filter_map(|c| {
+                cache
+                    .get(&c.agent_id)
+                    .cloned()
+                    .map(|seen| (c.agent_id, seen))
+            })
+            .collect()
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let revoked_agents: std::collections::HashSet<x0x::identity::AgentId> = {
+        let revocations = state.agent.revocation_set();
+        let set = revocations.read().await;
+        contacts
+            .iter()
+            .filter(|c| set.is_agent_revoked(&c.agent_id))
+            .map(|c| c.agent_id)
+            .collect()
+    };
     for c in contacts {
         // One busy read can take the whole evidence budget, so the rest of
         // the list must not each wait for it again.
@@ -417,14 +448,43 @@ pub(in crate::server) async fn list_contacts(
             dm_standing(&state, &c.agent_id).await
         };
         evidence_busy |= standing == DmStanding::EvidenceBusy;
+        let seen = discovery_snapshot.get(&c.agent_id);
+        let self_name = seen
+            .and_then(|s| s.self_name.clone())
+            .filter(|s| !s.trim().is_empty());
+        let user_id_raw = seen.and_then(|s| s.user_id);
+        let user_id = user_id_raw.map(|u| hex::encode(u.as_bytes()));
+        let machine_id = seen
+            .map(|s| s.machine_id)
+            .filter(|m| m.0 != [0u8; 32])
+            .map(|m| hex::encode(m.0));
+        let owner_label = match (user_id_raw, seen.and_then(|s| s.agent_certificate.as_ref())) {
+            (Some(uid), Some(cert))
+                if x0x::owner_trust::certificate_chains_to_owner(
+                    &uid,
+                    &c.agent_id,
+                    cert,
+                    revoked_agents.contains(&c.agent_id),
+                    now,
+                ) =>
+            {
+                state.names.label_for(&uid).await.ok().flatten()
+            }
+            _ => None,
+        };
         entries.push(ContactEntry {
             agent_id: hex::encode(c.agent_id.0),
             trust_level: c.trust_level.to_string(),
+            identity_type: c.identity_type.to_string(),
             label: c.label,
             added_at: c.added_at,
             last_seen: c.last_seen,
             dm_allowed: standing.allows_dm(),
             dm_standing: standing,
+            self_name,
+            user_id,
+            machine_id,
+            owner_label,
         });
     }
     Json(serde_json::json!({ "ok": true, "contacts": entries }))
@@ -537,11 +597,33 @@ pub(in crate::server) async fn update_contact(
         None
     };
 
+    let validated_label = if let Some(ref raw) = req.label {
+        match x0x::contacts::validate_contact_label(raw) {
+            Ok(cleaned) => Some(cleaned),
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "ok": false, "error": e })),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
     if let Some(trust_level) = trust_level {
         store.set_trust(&agent_id, trust_level);
     }
     if let Some(identity_type) = identity_type {
         store.set_identity_type(&agent_id, identity_type);
+    }
+    if let Some(label) = validated_label {
+        if let Err(e) = store.set_label(&agent_id, label) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": e })),
+            );
+        }
     }
 
     drop(store);
@@ -704,12 +786,21 @@ pub(in crate::server) async fn list_revocations(
 pub(in crate::server) struct ContactEntry {
     agent_id: String,
     trust_level: String,
+    identity_type: String,
     label: Option<String>,
     added_at: u64,
     last_seen: Option<u64>,
     /// Whether this daemon delivers direct messages from the contact now.
     dm_allowed: bool,
     dm_standing: DmStanding,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    self_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    machine_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner_label: Option<String>,
 }
 
 /// Why direct messages from a contact are, or are not, delivered.

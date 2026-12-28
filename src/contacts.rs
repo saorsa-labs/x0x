@@ -342,6 +342,35 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Maximum UTF-8 byte length for a local contact label.
+pub const MAX_CONTACT_LABEL_BYTES: usize = 128;
+
+/// Validate and normalize a local contact label.
+///
+/// Trims surrounding whitespace. Empty or whitespace-only input returns
+/// `Ok(None)` (clear). Rejects labels longer than [`MAX_CONTACT_LABEL_BYTES`]
+/// bytes or containing control characters.
+///
+/// # Errors
+///
+/// Returns an error string when the trimmed label exceeds
+/// [`MAX_CONTACT_LABEL_BYTES`] bytes or contains control characters.
+pub fn validate_contact_label(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_CONTACT_LABEL_BYTES {
+        return Err(format!(
+            "label exceeds maximum length of {MAX_CONTACT_LABEL_BYTES} bytes"
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("label must not contain control characters".to_string());
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 impl ContactStore {
     /// Create a new contact store backed by the given file path.
     ///
@@ -1110,6 +1139,42 @@ impl ContactStore {
         let _ = self.save();
     }
 
+    /// Set or clear the local user's label for a contact without modifying
+    /// any other field. An empty or whitespace-only label clears it without
+    /// creating a phantom contact when `agent_id` is absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string when the trimmed label exceeds
+    /// [`MAX_CONTACT_LABEL_BYTES`] bytes or contains control characters.
+    pub fn set_label(&mut self, agent_id: &AgentId, label: Option<String>) -> Result<(), String> {
+        let cleaned = match label.as_deref() {
+            Some(raw) => validate_contact_label(raw)?,
+            None => None,
+        };
+        if cleaned.is_none() && !self.contacts.contains_key(&agent_id.0) {
+            return Ok(());
+        }
+        let contact = self.contacts.entry(agent_id.0).or_insert_with(|| Contact {
+            agent_id: *agent_id,
+            trust_level: TrustLevel::Unknown,
+            label: None,
+            added_at: now_secs(),
+            last_seen: None,
+            identity_type: IdentityType::default(),
+            machines: Vec::new(),
+            dm_capabilities: None,
+        });
+        if cleaned.is_some() {
+            self.local_labels.insert(agent_id.0);
+        } else {
+            self.local_labels.remove(&agent_id.0);
+        }
+        contact.label = cleaned;
+        let _ = self.save();
+        Ok(())
+    }
+
     /// Persist contacts and revocations to disk.
     fn save(&mut self) -> std::io::Result<()> {
         if let Some(notify) = &self.change_notify {
@@ -1649,6 +1714,67 @@ mod tests {
             store.get(&agent).expect("exists").identity_type,
             IdentityType::Trusted
         );
+    }
+
+    #[test]
+    fn test_set_label_preserves_fields_and_clears() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let mut store = ContactStore::new(dir.path().join("contacts.json"));
+        let agent = test_agent_id();
+        let machine = test_machine_id();
+        let caps = crate::dm::DmCapabilities::pending();
+        store.add(Contact {
+            agent_id: agent,
+            trust_level: TrustLevel::Trusted,
+            label: Some("card-name".to_string()),
+            added_at: 1234,
+            last_seen: Some(5678),
+            identity_type: IdentityType::Pinned,
+            machines: vec![MachineRecord::new(machine, Some("laptop".to_string()))],
+            dm_capabilities: Some(caps.clone()),
+        });
+
+        store
+            .set_label(&agent, Some("  Alice  ".to_string()))
+            .expect("valid trimmed label");
+        let after = store.get(&agent).expect("exists");
+        assert_eq!(after.label.as_deref(), Some("Alice"));
+        assert_eq!(store.local_label(&agent), Some("Alice"));
+        assert_eq!(after.trust_level, TrustLevel::Trusted);
+        assert_eq!(after.identity_type, IdentityType::Pinned);
+        assert_eq!(after.added_at, 1234);
+        assert_eq!(after.last_seen, Some(5678));
+        assert_eq!(after.machines.len(), 1);
+        assert_eq!(after.dm_capabilities.as_ref(), Some(&caps));
+
+        store
+            .set_label(&agent, Some("   ".to_string()))
+            .expect("whitespace clears");
+        let cleared = store.get(&agent).expect("exists");
+        assert_eq!(cleared.label, None);
+        assert_eq!(store.local_label(&agent), None);
+        assert_eq!(cleared.machines.len(), 1);
+
+        let absent = AgentId([0x99; 32]);
+        store
+            .set_label(&absent, Some(String::new()))
+            .expect("clearing absent succeeds");
+        assert!(store.get(&absent).is_none());
+        store
+            .set_label(&absent, Some("   ".to_string()))
+            .expect("clearing absent with whitespace succeeds");
+        assert!(store.get(&absent).is_none());
+
+        assert!(store
+            .set_label(&agent, Some("a".repeat(MAX_CONTACT_LABEL_BYTES + 1)))
+            .is_err());
+        assert!(store
+            .set_label(&agent, Some("bad\nlabel".to_string()))
+            .is_err());
+        assert!(store
+            .set_label(&agent, Some("bad\u{0000}label".to_string()))
+            .is_err());
+        assert_eq!(store.get(&agent).expect("exists").label, None);
     }
 
     #[test]

@@ -2194,6 +2194,12 @@
             "in": "body",
             "name": "identity_type",
             "required": false
+          },
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "label",
+            "required": false
           }
         ],
         "kind": "fields"

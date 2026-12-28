@@ -1392,7 +1392,11 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "contacts update",
         description: "Update contact trust",
         category: "contacts",
-        request: RequestSpec::Fields(&[RequestField::body_as("trust_level", false, "--trust"), RequestField::body_as("identity_type", false, "--identity-type")]),
+        request: RequestSpec::Fields(&[
+            RequestField::body_as("trust_level", false, "--trust"),
+            RequestField::body_as("identity_type", false, "--identity-type"),
+            RequestField::body("label", false),
+        ]),
         retry_safe: true,
     },
     EndpointDef {
