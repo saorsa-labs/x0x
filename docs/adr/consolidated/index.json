@@ -12,7 +12,7 @@
       "revision": 1,
       "path": "A01-r01-purpose-and-product-limits.md",
       "title": "Purpose and Product Limits",
-      "sha256": "a30197cd2ca44ef24139f1670526eaa1a05d34ef0ef5452ae7c0bf3d2aa41ed4"
+      "sha256": "820c298b312813730c46fa58b4fa8064cb2a4241be89cefcf79947d9812035bf"
     },
     {
       "id": "A02",
@@ -40,7 +40,7 @@
       "revision": 1,
       "path": "A05-r01-connectivity-discovery-and-names.md",
       "title": "Connectivity Discovery and Names",
-      "sha256": "dfba175382ebc9e2a9183381cd4bf0b86612475abbc57876982d784ad5c0a9b3"
+      "sha256": "c1b07bdae19469f57c8a83c76ae7fef60d6033a5f2a8612bc891bbf91ed903d1"
     },
     {
       "id": "A06",
@@ -96,7 +96,7 @@
       "revision": 1,
       "path": "A13-r01-voice-and-video.md",
       "title": "Voice and Video",
-      "sha256": "0b5e520e64c2982a9f87a3295e178c4db21dd2994ce3f738d4b32653f988b8cb"
+      "sha256": "f8fe131c3cae70cc37cf3333b3d65ae16784a2dac18fd99eb97f4daddf0bbcf6"
     },
     {
       "id": "A14",

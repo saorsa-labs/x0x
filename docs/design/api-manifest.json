@@ -2194,6 +2194,12 @@
             "in": "body",
             "name": "identity_type",
             "required": false
+          },
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "label",
+            "required": false
           }
         ],
         "kind": "fields"
@@ -2862,6 +2868,12 @@
             "in": "body",
             "name": "video",
             "required": false
+          },
+          {
+            "cli": "--video-codec",
+            "in": "body",
+            "name": "video_codecs",
+            "required": false
           }
         ],
         "kind": "fields"
@@ -2894,7 +2906,15 @@
       "method": "POST",
       "path": "/calls/:id/accept",
       "request": {
-        "kind": "none"
+        "fields": [
+          {
+            "cli": "--video-codec",
+            "in": "body",
+            "name": "video_codecs",
+            "required": false
+          }
+        ],
+        "kind": "fields"
       }
     },
     {
@@ -2920,7 +2940,7 @@
     {
       "category": "calls",
       "cli_name": "call media",
-      "description": "WebSocket carrying one accepted call's audio, data or rtcp frames; requires the durable owner token; 501 without the voice feature",
+      "description": "WebSocket carrying one accepted call's audio, video, screen, data or rtcp frames; requires the durable owner token; 501 without the voice feature",
       "method": "GET",
       "path": "/calls/:id/media",
       "request": {

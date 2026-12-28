@@ -892,7 +892,9 @@ announce and a verified `AgentCertificate`. The owner records consent with
 A receiver accepts the pair only when the certificate verifies, names the
 announcing agent, and names the same user. A `user_id` without a certificate
 is rejected. A certificate without a `user_id` is rejected.
-`GET /agents/discovered` then reports the `user_id`. `POST /names/resolve`
+`GET /agents/discovered` then reports the `user_id` and, when the certificate
+has an expiry, `cert_not_after` (Unix seconds). It reports `user_id: null` once
+that certificate is expired. `POST /names/resolve`
 reports `owner_user_id` only for an agent whose valid, unexpired, unrevoked
 `AgentCertificate` chains to the owner. A name that nothing claims returns
 `unknown_name` (404). A name that is claimed but not verified returns
@@ -2323,6 +2325,24 @@ or `0` for immediate cache check without waiting; `x0x agents get <agent_id> --w
 A value above 300 is clamped to 300, not refused. `wait_secs` takes precedence
 over `wait`: `wait_secs=0` with `wait=true` does not wait.
 
+Each agent entry carries `user_id` (64-hex, or `null`) and, when the agent's
+`AgentCertificate` has an expiry, `cert_not_after`: the certificate's
+`not_after` as an integer in **Unix seconds** (not milliseconds). The field is
+left out when there is no certificate or the certificate never expires.
+`user_id` is `null` once the certificate is expired, which is when the current
+time is more than 300 s (`EXPIRY_CLOCK_SKEW_SECS`) past `cert_not_after`; an
+expired certificate links no owner. `cert_not_after` stays in the entry so an
+app can see why. An app that treats "expired means unlinked" can drop the owner
+link itself when its clock passes `cert_not_after`, without polling again.
+The same entry shape appears in `GET /presence`, `GET /presence/online`,
+`GET /presence/foaf`, `GET /presence/find/:id`, `GET /presence/status/:id` and
+the `presence.agent_discovered` event.
+
+```json
+{"agent_id":"…","machine_id":"…","user_id":"…","cert_not_after":1830000000,
+ "addresses":["203.0.113.5:5483"],"announced_at":1800000000,"last_seen":1800000010}
+```
+
 ## Contacts, machines, and trust
 
 ### Contacts
@@ -2333,7 +2353,7 @@ over `wait`: `wait_secs=0` with `wait=true` does not wait.
 | POST | `/contacts` | `x0x contacts add ...` | Add a contact |
 | POST | `/contacts/trust` | `x0x trust set ...` | Quick trust update |
 | POST | `/contacts/prune` | `x0x contacts prune [--dry-run <BOOL>] [--older-than-secs <SECONDS>]` | Count or remove unused `Unknown` contacts (durable owner token required). See [Who is a contact](#who-is-a-contact) |
-| PATCH | `/contacts/:agent_id` | `x0x contacts update ...` | Update trust or identity type |
+| PATCH | `/contacts/:agent_id` | `x0x contacts update ...` | Update trust, identity type, or local label (`""` clears) |
 | DELETE | `/contacts/:agent_id` | `x0x contacts remove <agent_id>` | Remove a contact |
 | POST | `/contacts/:agent_id/revoke` | `x0x contacts revoke ...` | Revoke a contact |
 | GET | `/contacts/:agent_id/revocations` | `x0x contacts revocations <agent_id>` | List revocations |
@@ -2550,6 +2570,9 @@ Identity types: `anonymous`, `known`, `trusted`, `pinned`
 | GET | `/direct/requests` | `x0x direct requests list [--sender-agent-id <HEX>] [--sender-user-id <HEX>] [--limit <N>]` | List pending inbound DM requests from cert-verified non-trusted senders (owner-only; riders rejected 403). Optional filters `sender_agent_id` (64 hex), `sender_user_id` (64 hex), and `limit` (1–512, default 100). `preview` is `null` for a non-text payload and for an A2A-over-x0x (`a2a/1`) envelope. |
 | POST | `/direct/requests/:id/accept` | `x0x direct requests accept <id> [--trust-sender <BOOL>] [--allow-dm] [--accept-all-from-sender]` | Approve a pending DM request (32-hex `id`; durable owner token required). Optional JSON body `{"trust_sender": false, "allow_dm": false, "accept_all_from_sender": false}` (`trust_sender` defaults to `false`; bare accept delivers that request once without changing contact trust; pass `"trust_sender": true` / `--trust-sender true` to promote to `Trusted` for ongoing DMs, or issue a `dm` share grant). `"allow_dm": true` / `--allow-dm` accepts the sender's future DMs without trusting it: it stores a [DM-allow record](#allow-direct-messages-only) bound to the owner that the request was held under, and works without a `user.key`. `allow_dm` and `trust_sender` both `true` is a 400. The response and the event carry `dm_allowed`. A 0.68 daemon refuses the `allow_dm` field with 400. Other queued requests of the sender stay queued unless `accept_all_from_sender` is `true`. Commits accepted rows to `history.db`, promotes the sender to `Trusted` when `trust_sender` is `true`, fans out to live DM subscribers, and emits local `direct.request.accepted` on `/events`, `/direct/events`, `/ws`, and `/ws/direct`. Returns 403 for revoked senders/machines, 409 for blocked senders regardless of `trust_sender` (Blocked is sticky; unblock via `PATCH /contacts/:agent_id` or `x0x contacts update` / `x0x trust set` first, or drop the request), 404 when absent or expired. Under `accept_all_from_sender: true`, a partial batch where some rows commit and a later row is revoked, blocked, or fails storage returns 403, 409, or 500 with `accepted_count > 0`, `accepted_ids`, and `failed` (each entry includes `"restored": true\|false`); clients should inspect `accepted_ids` and `failed` rather than only the HTTP status code. Restored revoked or blocked rows remain listed in `GET /direct/requests` until deleted with `DELETE /direct/requests/:id` or expired (7-day TTL). |
 | DELETE | `/direct/requests/:id` | `x0x direct requests drop <id> [--block-sender]` | Drop a pending DM request without writing to history or delivering to subscribers (32-hex `id`; durable owner token required). Optional JSON body `{"block_sender": false}`; when `true`, sets the sender to `Blocked` and purges remaining queued requests from that sender. Emits local `direct.request.dropped` on `/events`, `/direct/events`, `/ws`, and `/ws/direct`. |
+
+The daemon does not interpret chat payloads. Chat apps should use the shared
+[`x0x.msg.v1` chat envelope](chat-envelope.md).
 
 ### Direct send request body
 
@@ -5993,13 +6016,13 @@ cargo feature. Default builds answer `501`.
 
 | Method | Endpoint | CLI | Purpose |
 |---|---|---|---|
-| POST | `/calls` | `x0x call <agent_id> [--video]` | Ring an agent (audio, optionally video); the callee must pass trust and connect-ACL gates. Body: `{"agent_id":"<64-hex>","video":false}` |
+| POST | `/calls` | `x0x call <agent_id> [--video] [--video-codec <CODEC>]...` | Ring an agent (audio, optionally video); the callee must pass trust and connect-ACL gates. Body: `{"agent_id":"<64-hex>","video":false,"video_codecs":["vp8"]}`; `video_codecs` is optional |
 | GET | `/calls` | `x0x call list` | List calls with gate and lifecycle counters |
 | GET | `/calls/:id` | `x0x call show <call_id>` | Show one call's lifecycle state |
-| POST | `/calls/:id/accept` | `x0x call accept <call_id>` | Answer a ringing incoming call |
+| POST | `/calls/:id/accept` | `x0x call accept <call_id> [--video-codec <CODEC>]...` | Answer a ringing incoming call. Optional body: `{"video_codecs":["vp8"]}`. An empty body works. Invalid JSON or an unknown field now gets `400`; v0.71 and older ignored the body |
 | POST | `/calls/:id/reject` | `x0x call reject <call_id>` | Decline a ringing incoming call |
 | POST | `/calls/:id/hangup` | `x0x call hangup <call_id>` | End or cancel a call |
-| GET | `/calls/:id/media` | `x0x call media <call_id> [--type audio\|data\|rtcp]` | WebSocket that carries one accepted call's media (the CLI prints the URL). Durable owner token only |
+| GET | `/calls/:id/media` | `x0x call media <call_id> [--type audio\|video\|screen\|data\|rtcp]` | WebSocket that carries one accepted call's media (the CLI prints the URL). Durable owner token only |
 
 One peer may have at most 2 incoming calls ringing at once. The daemon drops
 more invites from that peer and counts them in `stats.invites_dropped_peer_limit`.
@@ -6008,9 +6031,22 @@ once per minute for each peer. The daemon tracks at most 64 such peers at a time
 refusals from further peers raise no event. `stats.invites_refused` counts every
 refusal, and `stats.refused_events_suppressed` counts those with no event.
 
+#### Video codec negotiation
+
+`video_codecs` is an ordered list, best first. The caller sends its list in the
+invite. The callee answers with the codecs it chose. Both sides see the lists on
+the call object as `video_codecs` (offered) and `accepted_video_codecs`. An
+absent list means that side named no codecs, as an older peer does.
+
+The daemon does not read the names. Use `vp8`, `h264` and `av1`, or a WebCodecs
+string such as `avc1.42E01F`. A list has at most 16 names of 1 to 64 characters:
+ASCII letters, digits, `.`, `-` and `_`. The daemon answers `400` to any other
+list from its own client, and ignores one from a peer. `x0xd` has no video
+codec: applications encode and decode.
+
 #### Call media WebSocket
 
-`GET /calls/:id/media?type=audio|data|rtcp` (default `audio`) attaches to an
+`GET /calls/:id/media?type=audio|video|screen|data|rtcp` (default `audio`) attaches to an
 accepted call. The peer comes from the call record, so there is no peer
 parameter.
 
@@ -6018,24 +6054,47 @@ parameter.
   header. Session and rider tokens get `403`. A `?token=` query gets `401`. If
   the request has an `Origin` header, it must be a literal loopback IP address
   (`http://127.0.0.1:<port>`); `localhost` is refused.
-- **Frames:** one binary message is one frame of 1 byte to 1 MiB. An `audio`
-  message must be an `AudioDatagram` of at most 1188 bytes: version `1` (u8),
-  flags (u8), sequence (u32), capture time in ms (u48), all big-endian, then the
-  Opus payload. The daemon does not encode, decode or reorder audio, so the
-  client needs a jitter buffer.
+- **Frames:** one binary message is one frame of 1 byte to 1 MiB, or to 64 KiB
+  (65,536 bytes) on `rtcp`. An `audio` message must be an `AudioDatagram` of at
+  most 1188 bytes: version `1` (u8), flags (u8), sequence (u32), capture time in
+  ms (u48), all big-endian, then the Opus payload. The daemon does not encode,
+  decode or reorder audio, so the client needs a jitter buffer.
+- **Video and screen frames:** one message is one encoded picture. It has the
+  same 12-byte header as audio, then the codec payload. Set flag bit 1 (`0x02`)
+  on a keyframe, which is a picture that decodes without any earlier one. Leave
+  the other flag bits at 0. The whole message can be up to 1 MiB.
 - **Delivery:** audio uses QUIC datagrams when both daemons support them, and a
-  reliable stream otherwise. `data` and `rtcp` use a reliable stream between the
-  daemons. Each direction queues at most 64 frames and 4 MiB. When a queue is
-  full, the oldest frames are dropped on every type, `data` included. Frames sent
-  before the peer attaches can be lost.
-- **One session:** a daemon has one media session at a time, for one type. Both
-  sides must attach with the same `type`; frames of another type are dropped.
+  reliable stream otherwise. The other types use one reliable stream each
+  between the daemons. Each direction of each socket queues at most 64 frames and
+  4 MiB. When an `audio`, `data` or `rtcp` queue is full, the oldest frames are
+  dropped. Frames sent before the peer attaches can be lost.
+- **Dropped video:** a full `video` or `screen` queue drops up to the next
+  keyframe. If it holds none, it drops every frame until a keyframe arrives. The
+  same happens after a send to the peer fails, except that a failed keyframe is
+  sent again after a short pause if no newer keyframe is queued. So each
+  socket starts at a keyframe, and never gets a frame whose keyframe the daemon
+  dropped.
+- **Keyframe requests:** send standard RTCP PLI or FIR packets on the `rtcp`
+  type. The daemon carries them and does not read or create them. The receiver
+  must ask for a keyframe when it attaches, when `seq` skips, and when no frame
+  arrives for a while. The daemon does not tell the sender about a drop, so a
+  sender that makes no regular keyframes depends on these requests.
+- **Priority:** each type has its own socket, queue and stream, so queued video
+  does not hold up `rtcp`. On a shared connection the daemon sends queued
+  `audio` and `rtcp` data before `video`, `screen` and `data`.
+- **Sessions:** open one socket for each type. Calls with different peers can
+  carry media at the same time. The media wire names a type but no call, so one
+  type can be open only once for each peer machine. A second attach gets
+  `409 media_busy`. Both sides must attach with the same `type`; a stream for a
+  type that is not open is reset.
+- **Audio-only calls:** `video` and `screen` can be opened on any accepted call,
+  so an application can add them during the call. Nothing is captured or shown
+  unless an application on that side opens the type.
 - **State:** the call goes from `connecting` to `active` when the first frame is
   sent or received. This does not show that the peer plays audio.
 - **Reconnect:** closing the socket does not end the call. Attach again, or
   hang up. The daemon needs a moment to release the old session, so an attach
   straight after a close can get `409 media_busy`. Retry after a short pause.
-- Video is not available.
 
 | Status | `reason` | Meaning |
 |---|---|---|
@@ -6044,7 +6103,7 @@ parameter.
 | 403 | `revoked`, `not_verified`, `untrusted`, `not_in_connect_acl` | The peer does not pass the media gates. A `Call` grant alone rings but does not open media |
 | 404 | — | Unknown call |
 | 409 | `call_not_accepted` | The call is ringing or has ended |
-| 409 | `media_busy` | Another media session is open on this daemon, or the last one is still closing |
+| 409 | `media_busy` | This type is already open with this peer machine, or its last session is still closing |
 | 501 | `voice_not_built` | The daemon was built without the `voice` feature |
 | 503 | — | The media link could not start, or the daemon is shutting down |
 
@@ -6054,9 +6113,9 @@ parameter.
 | 1001 | The daemon is shutting down |
 | 1002 | A message was unreadable, or larger than 1 MiB |
 | 1003 | A message was not binary |
-| 1007 | A frame was empty, or an audio header was invalid |
+| 1007 | A frame was empty, or an audio or video header was invalid |
 | 1008 | The peer was revoked, or no longer passes the media gates. The daemon checks at each revocation and every second |
-| 1009 | An audio frame was too large |
+| 1009 | An `audio` or `rtcp` frame was too large |
 | 1011 | The media link closed |
 
 The media plane (what the accepted call carries):
@@ -6068,13 +6127,16 @@ The media plane (what the accepted call carries):
   ADR-0023 taxonomy — control traffic, not conversation history — and are
   omitted from `/direct/events` and `/ws/direct` unless the client opts in
   with `?include_protocol=true` and the durable owner token.
-- **Media** ride `WebRtcV1` (0x04) byte-streams (u32-BE records), audio only.
+- **Media** ride `WebRtcV1` (0x04) byte-streams: one lane byte, then u32-BE
+  length records. The lane bytes are `audio` 0x20, `video` 0x21, `screen` 0x22,
+  `rtcp` 0x23 and `data` 0x24.
   The unreliable-datagram lane is **opt-in** via a mutual capability advert
   exchanged over the signaling DMs; until (and unless) the peer advertises
   back, audio keeps the reliable stream. Calls inherit ordinary identity,
   trust, and ACL gates.
-- **One active 1:1 call per agent:** a second call gets `SessionConflict` via
-  `start_lane` or `IoError` via `start()`. Demo: `--example voice_call`.
+- **Library sessions:** an `X0xLinkTransport` carries all five lanes, or one
+  after `with_lane`. A second session for the same lane and peer machine gets
+  `SessionConflict`. Demo: `--example voice_call`.
 - **Multi-party mesh** (ADR-0042 design-bounds it at four participants), SFU,
   and browser access are recorded **ADR follow-ups**, not shipped.
 - **Media surface today:** `GET /calls/:id/media` above, and the `x0x::voice`

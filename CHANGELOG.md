@@ -4,6 +4,40 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Healthy nodes close their unneeded seed links (#2907):** no wire format, public API or config change.
+  - Only a seed keeps all its seed links: a node with a compiled-in seed identity, or one that listens on a seed address. A `Full` node that is not a seed now closes unneeded links like any other node, and still keeps at least one.
+  - When a node cannot tell which peer hosts its relay address, it no longer keeps every seed link. It still keeps each link that carries a relay session.
+  - When the last seed link drops, background redials of the closed seeds are allowed again.
+  - The log says why seed links stay open: `info` when the node is a seed, and `debug` with a `reason` for each link kept.
+### Added
+
+- **Video and screen sharing for accepted calls — ADDITIVE API:** `GET /calls/:id/media` and `x0x call media` now accept `type=video` and `type=screen`. `x0xd` carries encoded pictures and has no video codec, so applications encode and decode.
+  - Each picture has the 12-byte header that audio uses. Flag bit 1 (`0x02`) marks a keyframe.
+  - A full video queue drops up to the next keyframe, so a client never gets a picture whose keyframe was dropped. A keyframe that fails to send is sent again if no newer one is queued.
+  - Media streams fail after 5 s without progress, not 5 s for a whole frame, so a large keyframe can use a slow uplink.
+  - Applications request keyframes with RTCP PLI or FIR on `type=rtcp`. Audio and `rtcp` data go ahead of queued video.
+- **Video codec negotiation — ADDITIVE API AND WIRE:** `POST /calls` and `POST /calls/:id/accept` take an optional `video_codecs` list, and `x0x call` and `x0x call accept` take `--video-codec`. The call object shows `video_codecs` and `accepted_video_codecs`. Older peers ignore the field. A name has only ASCII letters, digits, `.`, `-` and `_`.
+- Rust: `voice::VideoFrameHeader`, `voice::is_video_lane`, `X0xLinkTransport::with_lane` and `calls::CallOffer` are new.
+
+### Changed
+
+- **More than one media session:** one call can have a socket open for each type, and calls with different peers can carry media at the same time. `409 media_busy` now means that this type is already open with this peer machine.
+- **`rtcp` frames are at most 64 KiB:** the limit was 1 MiB. A larger frame from the client closes its socket with 1009, and one from a peer ends that stream. Other types do not change.
+- **`POST /calls/:id/accept` reads its body:** an empty body still works. A body that is not valid JSON, or has an unknown field, now gets `400`. Before, the daemon ignored it.
+- **Rust API:** `CallRegistry::accept` takes the accepted video codecs. `CallFrame::Invite`, `CallFrame::Accept` and `CallSnapshot` have new fields. `X0xLinkTransport` starts each video or screen stream at a keyframe and does not replay those lanes; without an open stream, a frame that is not a keyframe is an error.
+### Added
+
+- **`x0x.msg.v1` chat envelope (#2909):** the web app now sends this versioned format in Spaces and DMs, and reads it, the old GUI JSON and plain text. GUIs up to v0.71 can still read the messages. See `docs/chat-envelope.md`.
+### Added
+
+- **Certificate expiry in discovered agents — ADDITIVE API:** `GET /agents/discovered` and `GET /agents/discovered/:agent_id` entries carry `cert_not_after`, the `not_after` of the agent's `AgentCertificate` in Unix seconds. It is left out when there is no certificate or the certificate never expires. The same entries in `GET /presence*` and the `presence.agent_discovered` event carry it too.
+
+### Fixed
+
+- **Expired certificates no longer show an owner in discovery:** a cached discovered agent whose certificate expired after it was announced still reported its `user_id` until the cache entry aged out. Once the time is more than 300 s past `cert_not_after`, the entry reports `user_id: null`.
+
 ## [0.71.0] - 2026-12-27
 
 ### Added

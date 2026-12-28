@@ -1175,6 +1175,9 @@ pub struct Agent {
     /// surfacing inbound [`streams::PeerStream`]s that have cleared the
     /// identity gate, plus an idempotent started-flag for the accept loop.
     stream_accept: std::sync::Arc<streams::StreamAccept>,
+    /// Media sessions sharing the `WebRtcV1` acceptor.
+    #[cfg(feature = "voice")]
+    media_mux: std::sync::Arc<voice::MediaMux>,
     /// Connect ACL (#131) consulted by the inbound byte-stream accept loop
     /// (#132): with an `Enabled` policy, every announced agent on the peer
     /// machine must be pair-listed or the stream is reset
@@ -21798,10 +21801,6 @@ impl Agent {
             ));
             self.spawn_tracked(seed_links::run_seed_shedding_loop(
                 std::sync::Arc::clone(network),
-                self.gossip_runtime
-                    .as_ref()
-                    .map(|runtime| runtime.config().resolved_participation())
-                    .unwrap_or_default(),
                 self.shutdown_token.clone(),
             ));
         }
@@ -33683,6 +33682,8 @@ impl AgentBuilder {
             relay_candidates,
             revocation_group_seen: RevocationGroupSeenSlot::default(),
             stream_accept: std::sync::Arc::new(streams::StreamAccept::new(256)),
+            #[cfg(feature = "voice")]
+            media_mux: std::sync::Arc::default(),
             connect_policy: std::sync::Arc::new(std::sync::RwLock::new(std::sync::Arc::new(
                 connect::ConnectPolicy::default(),
             ))),

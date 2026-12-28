@@ -11,7 +11,6 @@ use rand::seq::SliceRandom;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::gossip::ParticipationMode;
 use crate::network::{normalize_v4_mapped_addr, NetworkNode, PeerOrigin, SeedPeerPin};
 
 /// Ports every seed host listens on. A seed IP with any other port is a relay
@@ -154,12 +153,35 @@ struct LinkedPeer {
     peer_id: PeerId,
     seed: bool,
     admitted: bool,
-    /// Pinned by the operator, carrying a relay session, or shed recently.
-    keep: bool,
+    keep: Option<KeepReason>,
+}
+
+/// Why shedding leaves a seed link open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeepReason {
+    OperatorPinned,
+    ShedRecently,
+    RelayHost,
+    RelaySession,
+}
+
+impl KeepReason {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::OperatorPinned => "operator_pinned",
+            Self::ShedRecently => "shed_recently",
+            Self::RelayHost => "relay_host",
+            Self::RelaySession => "relay_session",
+        }
+    }
 }
 
 fn admitted_non_seed_peers(peers: &[LinkedPeer]) -> usize {
     peers.iter().filter(|p| p.admitted && !p.seed).count()
+}
+
+fn connected_seeds(peers: &[LinkedPeer]) -> usize {
+    peers.iter().filter(|p| p.seed).count()
 }
 
 /// The seed link to close now, if any. `healthy_for` is how long the node has
@@ -168,21 +190,24 @@ fn admitted_non_seed_peers(peers: &[LinkedPeer]) -> usize {
 fn seed_link_to_shed(peers: &[LinkedPeer], healthy_for: Duration) -> Option<PeerId> {
     if healthy_for < SHED_STABILITY_WINDOW
         || admitted_non_seed_peers(peers) < SHED_MIN_NON_SEED_PEERS
-        || peers.iter().filter(|p| p.seed).count() <= 1
+        || connected_seeds(peers) <= 1
     {
         return None;
     }
-    peers.iter().find(|p| p.seed && !p.keep).map(|p| p.peer_id)
+    peers
+        .iter()
+        .find(|p| p.seed && p.keep.is_none())
+        .map(|p| p.peer_id)
 }
 
 /// The connected peers that may host this node's relay address `relay`.
 ///
 /// A dual-stack seed can serve an IPv4 relay address over an IPv6 link, so its
-/// pinned identities count too. If no peer matches, any of them may be the
-/// relay host.
+/// pinned identities count too. The result can be empty: a relay host that this
+/// cannot identify is still kept by [`NetworkNode::carries_relay_session`].
 fn relay_hosts(relay: IpAddr, peers: &[PeerOrigin], pins: &[SeedPeerPin]) -> HashSet<PeerId> {
     let ids_at_relay = pinned_ids(pins, |addr| addr.ip() == relay);
-    let hosts: HashSet<PeerId> = peers
+    peers
         .iter()
         .filter(|peer| {
             ids_at_relay.contains(&peer.peer_id.0)
@@ -192,30 +217,21 @@ fn relay_hosts(relay: IpAddr, peers: &[PeerOrigin], pins: &[SeedPeerPin]) -> Has
                     }))
         })
         .map(|peer| peer.peer_id)
-        .collect();
-    if hosts.is_empty() {
-        peers.iter().map(|peer| peer.peer_id).collect()
-    } else {
-        hosts
-    }
+        .collect()
 }
 
-/// Seeds and backbone nodes keep their seed links.
-async fn keeps_seed_links(
-    network: &NetworkNode,
-    seeds: &SeedIndex,
-    participation: ParticipationMode,
-) -> bool {
-    if participation == ParticipationMode::Full || network.is_pinned_seed() {
-        return true;
+/// Why this node keeps all its seed links, if it does. Only a seed does; a
+/// `Full` participation mode does not make a node a seed (#2907).
+async fn keeps_seed_links(network: &NetworkNode, seeds: &SeedIndex) -> Option<&'static str> {
+    if network.is_pinned_seed() {
+        return Some("compiled_in_seed");
     }
-    let Some(bound) = network.bound_addr().await else {
-        return false;
-    };
-    seeds.is_seed_addr(bound)
+    let bound = network.bound_addr().await?;
+    let listens_on_seed_addr = seeds.is_seed_addr(bound)
         || crate::collect_local_interface_addrs(bound.port())
             .into_iter()
-            .any(|addr| seeds.is_seed_addr(addr))
+            .any(|addr| seeds.is_seed_addr(addr));
+    listens_on_seed_addr.then_some("listens_on_seed_address")
 }
 
 async fn linked_peers(
@@ -233,13 +249,22 @@ async fn linked_peers(
     for origin in &origins {
         let peer_id = origin.peer_id;
         let seed = seeds.is_seed_origin(origin);
-        let keep = seed
-            && (network.config().pinned_bootstrap_peers.contains(&peer_id.0)
-                || recently_shed
-                    .get(&peer_id)
-                    .is_some_and(|at| at.elapsed() < SHED_RETRY_INTERVAL)
-                || relay_hosts.contains(&peer_id)
-                || network.carries_relay_session(&peer_id).await);
+        let keep = if !seed {
+            None
+        } else if network.config().pinned_bootstrap_peers.contains(&peer_id.0) {
+            Some(KeepReason::OperatorPinned)
+        } else if relay_hosts.contains(&peer_id) {
+            Some(KeepReason::RelayHost)
+        } else if network.carries_relay_session(&peer_id).await {
+            Some(KeepReason::RelaySession)
+        } else if recently_shed
+            .get(&peer_id)
+            .is_some_and(|at| at.elapsed() < SHED_RETRY_INTERVAL)
+        {
+            Some(KeepReason::ShedRecently)
+        } else {
+            None
+        };
         peers.push(LinkedPeer {
             peer_id,
             seed,
@@ -250,45 +275,49 @@ async fn linked_peers(
     peers
 }
 
-/// Close unneeded bootstrap seed links while the node is healthy, one per
-/// check. Reads local state only; it sends nothing until it closes a link.
-pub(crate) async fn run_seed_shedding_loop(
-    network: Arc<NetworkNode>,
-    participation: ParticipationMode,
-    stop: CancellationToken,
-) {
-    let pins = crate::network::dial_pin_table();
-    let seeds = SeedIndex::new(&network.config().bootstrap_nodes, pins);
-    if seeds.addrs.is_empty() || keeps_seed_links(&network, &seeds, participation).await {
-        return;
-    }
-    let mut interval = tokio::time::interval(SHED_CHECK_INTERVAL);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut healthy_since: Option<Instant> = None;
-    let mut recently_shed: HashMap<PeerId, Instant> = HashMap::new();
-    loop {
-        tokio::select! {
-            biased;
-            () = stop.cancelled() => return,
-            _ = interval.tick() => {}
-        }
-        let peers = linked_peers(&network, &seeds, pins, &recently_shed).await;
+/// What the shedding loop remembers between checks.
+#[derive(Debug, Default)]
+struct SeedShedder {
+    healthy_since: Option<Instant>,
+    recently_shed: HashMap<PeerId, Instant>,
+}
+
+impl SeedShedder {
+    /// Close at most one unneeded seed link.
+    async fn check(
+        &mut self,
+        network: &NetworkNode,
+        seeds: &SeedIndex,
+        pins: &[SeedPeerPin],
+        stop: &CancellationToken,
+    ) {
+        let peers = linked_peers(network, seeds, pins, &self.recently_shed).await;
         let non_seed_peers = admitted_non_seed_peers(&peers);
-        if non_seed_peers < SHED_MIN_NON_SEED_PEERS {
-            healthy_since = None;
+        if connected_seeds(&peers) == 0 || non_seed_peers < SHED_MIN_NON_SEED_PEERS {
             network.clear_shed_seed_links();
-            continue;
         }
-        let since = *healthy_since.get_or_insert_with(Instant::now);
+        if non_seed_peers < SHED_MIN_NON_SEED_PEERS {
+            self.healthy_since = None;
+            return;
+        }
+        for (peer, reason) in peers.iter().filter_map(|p| p.keep.map(|keep| (p, keep))) {
+            tracing::debug!(
+                target: "x0x::connect",
+                peer_id_prefix = %crate::network::hex_prefix(&peer.peer_id.0, 4),
+                reason = reason.as_str(),
+                "keeping a bootstrap seed link"
+            );
+        }
+        let since = *self.healthy_since.get_or_insert_with(Instant::now);
         let Some(peer_id) = seed_link_to_shed(&peers, since.elapsed()) else {
-            continue;
+            return;
         };
         if stop.is_cancelled() {
             return;
         }
         match network.shed_seed_link(&peer_id).await {
             Ok(()) => {
-                recently_shed.insert(peer_id, Instant::now());
+                self.recently_shed.insert(peer_id, Instant::now());
                 tracing::info!(
                     target: "x0x::connect",
                     peer_id_prefix = %crate::network::hex_prefix(&peer_id.0, 4),
@@ -303,6 +332,35 @@ pub(crate) async fn run_seed_shedding_loop(
                 "could not close a bootstrap seed link"
             ),
         }
+    }
+}
+
+/// Close unneeded bootstrap seed links while the node is healthy, one per
+/// check. Reads local state only; it sends nothing until it closes a link.
+pub(crate) async fn run_seed_shedding_loop(network: Arc<NetworkNode>, stop: CancellationToken) {
+    let pins = crate::network::dial_pin_table();
+    let seeds = SeedIndex::new(&network.config().bootstrap_nodes, pins);
+    if seeds.addrs.is_empty() {
+        return;
+    }
+    if let Some(reason) = keeps_seed_links(&network, &seeds).await {
+        tracing::info!(
+            target: "x0x::connect",
+            reason,
+            "this node is a bootstrap seed and keeps all its seed links"
+        );
+        return;
+    }
+    let mut interval = tokio::time::interval(SHED_CHECK_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut shedder = SeedShedder::default();
+    loop {
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => return,
+            _ = interval.tick() => {}
+        }
+        shedder.check(&network, &seeds, pins, &stop).await;
     }
 }
 
@@ -342,7 +400,7 @@ mod tests {
             peer_id: peer(n),
             seed,
             admitted: true,
-            keep: false,
+            keep: None,
         }
     }
 
@@ -500,7 +558,7 @@ mod tests {
         assert_eq!(seed_link_to_shed(&peers, held), None, "no seed link");
 
         peers.push(LinkedPeer {
-            keep: true,
+            keep: Some(KeepReason::RelaySession),
             ..linked(100, true)
         });
         assert_eq!(seed_link_to_shed(&peers, held), None);
@@ -523,13 +581,131 @@ mod tests {
     }
 
     #[test]
-    fn unidentified_relay_host_keeps_every_link() {
+    fn unidentified_relay_host_keeps_no_link() {
         let relay: IpAddr = "192.0.2.77".parse().unwrap();
         let peers = [
             origin(PeerId(SEED_443), "203.0.113.10:443", true),
+            origin(PeerId(SEED_5483), "203.0.113.10:5483", true),
             origin(peer(9), "198.51.100.7:5483", true),
         ];
-        assert_eq!(relay_hosts(relay, &peers, PINS).len(), 2);
+        assert!(relay_hosts(relay, &peers, PINS).is_empty());
+    }
+
+    fn loopback_config(bootstrap_nodes: Vec<SocketAddr>) -> crate::network::NetworkConfig {
+        crate::network::NetworkConfig {
+            bind_addr: Some(sa("127.0.0.1:0")),
+            bootstrap_nodes,
+            port_mapping_enabled: false,
+            mdns_enabled: false,
+            ..crate::network::NetworkConfig::default()
+        }
+    }
+
+    async fn loopback_nodes(count: usize) -> Vec<(NetworkNode, SocketAddr)> {
+        let mut nodes = Vec::new();
+        for _ in 0..count {
+            let node = NetworkNode::new(loopback_config(Vec::new()), None, None)
+                .await
+                .unwrap();
+            let port = node.bound_addr().await.unwrap().port();
+            nodes.push((node, SocketAddr::from(([127, 0, 0, 1], port))));
+        }
+        nodes
+    }
+
+    async fn connected(network: &NetworkNode, nodes: &[(NetworkNode, SocketAddr)]) -> Vec<PeerId> {
+        let mut ids = Vec::new();
+        for (node, _) in nodes {
+            if network.is_connected(&node.peer_id()).await {
+                ids.push(node.peer_id());
+            }
+        }
+        ids
+    }
+
+    #[tokio::test]
+    async fn full_node_sheds_to_one_seed_and_forgets_shed_links_when_it_drops() {
+        let seed_nodes = loopback_nodes(3).await;
+        let others = loopback_nodes(SHED_MIN_NON_SEED_PEERS).await;
+        let seed_addrs: Vec<SocketAddr> = seed_nodes.iter().map(|(_, addr)| *addr).collect();
+        let seeds = SeedIndex::new(&seed_addrs, &[]);
+        let dir = tempfile::tempdir().unwrap();
+        let agent = crate::Agent::builder()
+            .with_network_config(loopback_config(seed_addrs))
+            .with_gossip_config(crate::gossip::GossipConfig {
+                relay: true,
+                ..crate::gossip::GossipConfig::default()
+            })
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .with_peer_cache_dir(dir.path().join("peers"))
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(
+            agent
+                .gossip_runtime
+                .as_ref()
+                .unwrap()
+                .config()
+                .resolved_participation(),
+            crate::gossip::ParticipationMode::Full
+        );
+        let network = agent.network().unwrap().clone();
+        assert_eq!(keeps_seed_links(&network, &seeds).await, None);
+        for (_, addr) in seed_nodes.iter().chain(&others) {
+            network.connect_addr(*addr).await.unwrap();
+        }
+
+        let stop = CancellationToken::new();
+        let mut shedder = SeedShedder::default();
+        shedder.check(&network, &seeds, &[], &stop).await;
+        assert_eq!(connected(&network, &seed_nodes).await.len(), 3);
+
+        shedder.healthy_since = Instant::now().checked_sub(SHED_STABILITY_WINDOW);
+        assert!(shedder.healthy_since.is_some());
+        for left in [2, 1, 1] {
+            shedder.check(&network, &seeds, &[], &stop).await;
+            assert_eq!(connected(&network, &seed_nodes).await.len(), left);
+        }
+        assert_eq!(connected(&network, &others).await.len(), others.len());
+        let shed: Vec<PeerId> = shedder.recently_shed.keys().copied().collect();
+        assert_eq!(shed.len(), 2);
+        assert!(shed.iter().all(|id| network.is_seed_link_shed(id.0)));
+
+        let last = connected(&network, &seed_nodes).await[0];
+        for (node, _) in &seed_nodes {
+            if node.peer_id() == last {
+                let _ = node.shutdown().await;
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while network.is_connected(&last).await {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        shedder.check(&network, &seeds, &[], &stop).await;
+        assert_eq!(connected(&network, &others).await.len(), others.len());
+        assert!(shed.iter().all(|id| !network.is_seed_link_shed(id.0)));
+
+        let _ = agent.shutdown().await;
+        for (node, _) in seed_nodes.iter().chain(&others) {
+            let _ = node.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_node_on_a_seed_address_keeps_its_seed_links() {
+        let nodes = loopback_nodes(1).await;
+        let (node, addr) = &nodes[0];
+        let seeds = SeedIndex::new(&[*addr], &[]);
+        assert_eq!(
+            keeps_seed_links(node, &seeds).await,
+            Some("listens_on_seed_address")
+        );
+        let _ = node.shutdown().await;
     }
 
     #[test]

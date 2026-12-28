@@ -1188,7 +1188,12 @@ pub(in crate::server) async fn import_agent_card(
         let contact = x0x::contacts::Contact {
             agent_id,
             trust_level: eff,
-            label: local_label.or_else(|| Some(card.display_name.clone())),
+            label: local_label.or_else(|| {
+                x0x::contacts::validate_contact_label(&card.display_name)
+                    .ok()
+                    .flatten()
+                    .or_else(|| existing.as_ref().and_then(|c| c.label.clone()))
+            }),
             // Preserve provenance from any prior add.
             added_at: existing.as_ref().map_or(now, |c| c.added_at),
             last_seen: existing.as_ref().and_then(|c| c.last_seen),

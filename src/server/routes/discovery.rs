@@ -19,6 +19,9 @@ pub(in crate::server) struct DiscoveredAgentEntry {
     pub(in crate::server) agent_id: String,
     pub(in crate::server) machine_id: String,
     pub(in crate::server) user_id: Option<String>,
+    /// `not_after` of the agent's certificate, in Unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::server) cert_not_after: Option<u64>,
     pub(in crate::server) addresses: Vec<String>,
     pub(in crate::server) announced_at: u64,
     pub(in crate::server) last_seen: u64,
@@ -78,10 +81,27 @@ pub(in crate::server) struct DiscoveredMachineQuery {
 pub(in crate::server) fn discovered_agent_entry(
     agent: x0x::DiscoveredAgent,
 ) -> DiscoveredAgentEntry {
+    let now_unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    discovered_agent_entry_at(agent, now_unix_secs)
+}
+
+fn discovered_agent_entry_at(
+    agent: x0x::DiscoveredAgent,
+    now_unix_secs: u64,
+) -> DiscoveredAgentEntry {
+    // The ingest gate drops announces with an expired cert, but a cached
+    // entry can expire before TTL eviction; an expired cert links no owner.
+    let cert_expired = x0x::identity::is_expired(agent.cert_not_after, now_unix_secs);
     DiscoveredAgentEntry {
         agent_id: hex::encode(agent.agent_id.as_bytes()),
         machine_id: hex::encode(agent.machine_id.as_bytes()),
-        user_id: agent.user_id.map(|id| hex::encode(id.as_bytes())),
+        user_id: agent
+            .user_id
+            .filter(|_| !cert_expired)
+            .map(|id| hex::encode(id.as_bytes())),
+        cert_not_after: agent.cert_not_after,
         addresses: agent.addresses.into_iter().map(|a| a.to_string()).collect(),
         announced_at: agent.announced_at,
         last_seen: agent.last_seen,
@@ -348,3 +368,76 @@ pub(in crate::server) async fn agent_reachability(
 // ---------------------------------------------------------------------------
 // Contact trust extension handlers
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use x0x::identity::{AgentId, MachineId, UserId, EXPIRY_CLOCK_SKEW_SECS};
+
+    const NOW: u64 = 1_800_000_000;
+
+    fn agent(user_id: Option<UserId>, cert_not_after: Option<u64>) -> x0x::DiscoveredAgent {
+        x0x::DiscoveredAgent {
+            agent_id: AgentId([0x01; 32]),
+            machine_id: MachineId([0x02; 32]),
+            user_id,
+            addresses: Vec::new(),
+            announced_at: NOW,
+            last_seen: NOW,
+            machine_public_key: Vec::new(),
+            nat_type: None,
+            can_receive_direct: None,
+            is_relay: None,
+            is_coordinator: None,
+            reachable_via: Vec::new(),
+            relay_candidates: Vec::new(),
+            self_name: None,
+            cert_digest: None,
+            cert_not_after,
+            agent_certificate: None,
+            agent_public_key: Vec::new(),
+        }
+    }
+
+    fn entry_json(agent: x0x::DiscoveredAgent) -> serde_json::Value {
+        serde_json::to_value(discovered_agent_entry_at(agent, NOW)).expect("serialize entry")
+    }
+
+    #[test]
+    fn discovery_entry_valid_cert_exposes_user_id_and_cert_not_after() {
+        let not_after = NOW + 3_600;
+        let json = entry_json(agent(Some(UserId([0x03; 32])), Some(not_after)));
+        assert_eq!(json["user_id"], hex::encode([0x03; 32]));
+        assert_eq!(json["cert_not_after"], not_after);
+    }
+
+    #[test]
+    fn discovery_entry_cert_within_clock_skew_stays_linked() {
+        let not_after = NOW - EXPIRY_CLOCK_SKEW_SECS;
+        let json = entry_json(agent(Some(UserId([0x03; 32])), Some(not_after)));
+        assert_eq!(json["user_id"], hex::encode([0x03; 32]));
+        assert_eq!(json["cert_not_after"], not_after);
+    }
+
+    #[test]
+    fn discovery_entry_expired_cert_drops_user_id_keeps_cert_not_after() {
+        let not_after = NOW - EXPIRY_CLOCK_SKEW_SECS - 1;
+        let json = entry_json(agent(Some(UserId([0x03; 32])), Some(not_after)));
+        assert!(json["user_id"].is_null());
+        assert_eq!(json["cert_not_after"], not_after);
+    }
+
+    #[test]
+    fn discovery_entry_cert_without_expiry_omits_cert_not_after() {
+        let json = entry_json(agent(Some(UserId([0x03; 32])), None));
+        assert_eq!(json["user_id"], hex::encode([0x03; 32]));
+        assert!(json.get("cert_not_after").is_none());
+    }
+
+    #[test]
+    fn discovery_entry_no_cert_omits_both() {
+        let json = entry_json(agent(None, None));
+        assert!(json["user_id"].is_null());
+        assert!(json.get("cert_not_after").is_none());
+    }
+}

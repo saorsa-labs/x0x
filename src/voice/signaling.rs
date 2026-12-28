@@ -300,10 +300,12 @@ mod tests {
             CallFrame::Invite {
                 call_id: call_id.clone(),
                 media,
+                video_codecs: vec!["vp8".to_owned()],
             },
             CallFrame::Accept {
                 call_id: call_id.clone(),
                 media,
+                video_codecs: vec!["vp8".to_owned()],
             },
             CallFrame::Reject {
                 call_id: call_id.clone(),

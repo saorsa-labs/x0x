@@ -961,6 +961,9 @@ enum Commands {
         /// Request video as well as audio.
         #[arg(long)]
         video: bool,
+        /// Video codec your app can use, such as `vp8`. Repeat, best first.
+        #[arg(long = "video-codec", value_name = "CODEC")]
+        video_codecs: Vec<String>,
         /// `list` / `show` / `accept` / `reject` / `hangup` sub-actions.
         #[command(subcommand)]
         sub: Option<CallSub>,
@@ -2531,6 +2534,9 @@ enum CallSub {
     Accept {
         /// Call id.
         call_id: String,
+        /// Video codec chosen from the caller's list. Repeat, best first.
+        #[arg(long = "video-codec", value_name = "CODEC")]
+        video_codecs: Vec<String>,
     },
     /// Decline a ringing incoming call.
     Reject {
@@ -2546,8 +2552,8 @@ enum CallSub {
     Media {
         /// Call id.
         call_id: String,
-        /// Media lane: `audio`, `data` or `rtcp`.
-        #[arg(long = "type", value_name = "TYPE", default_value = "audio", value_parser = ["audio", "data", "rtcp"])]
+        /// Media lane: `audio`, `video`, `screen`, `data` or `rtcp`.
+        #[arg(long = "type", value_name = "TYPE", default_value = "audio", value_parser = ["audio", "video", "screen", "data", "rtcp"])]
         media_type: String,
     },
 }
@@ -2664,7 +2670,7 @@ enum ContactsSub {
         #[arg(long)]
         label: Option<String>,
     },
-    /// Update a contact's trust level or identity type.
+    /// Update a contact's trust level, identity type, or local label.
     Update {
         /// Agent ID (hex).
         agent_id: String,
@@ -2674,6 +2680,9 @@ enum ContactsSub {
         /// New identity type.
         #[arg(long)]
         identity_type: Option<String>,
+        /// New local label (empty string clears).
+        #[arg(long)]
+        label: Option<String>,
     },
     /// Remove a contact.
     Remove {
@@ -5149,12 +5158,14 @@ async fn run(
                 agent_id,
                 trust,
                 identity_type,
+                label,
             }) => {
                 commands::contacts::update(
                     &client,
                     &agent_id,
                     trust.as_deref(),
                     identity_type.as_deref(),
+                    label.as_deref(),
                 )
                 .await
             }
@@ -5310,13 +5321,15 @@ async fn run(
         Commands::Call {
             agent_id,
             video,
+            video_codecs,
             sub,
         } => match sub {
             Some(CallSub::List) => commands::call::list(&client).await,
             Some(CallSub::Show { call_id }) => commands::call::show(&client, &call_id).await,
-            Some(CallSub::Accept { call_id }) => {
-                commands::call::action(&client, &call_id, "accept").await
-            }
+            Some(CallSub::Accept {
+                call_id,
+                video_codecs,
+            }) => commands::call::accept(&client, &call_id, &video_codecs).await,
             Some(CallSub::Reject { call_id }) => {
                 commands::call::action(&client, &call_id, "reject").await
             }
@@ -5331,7 +5344,7 @@ async fn run(
                 let Some(agent_id) = agent_id else {
                     anyhow::bail!("usage: x0x call <agent_id> [--video] | x0x call list|show|accept|reject|hangup|media <call_id>");
                 };
-                commands::call::create(&client, &agent_id, video).await
+                commands::call::create(&client, &agent_id, video, &video_codecs).await
             }
         },
         Commands::Direct { sub } => match sub {
@@ -7428,10 +7441,10 @@ mod tests {
     fn call_media_type_is_validated() {
         with_cli_stack(|| {
             let parse = |lane| Cli::try_parse_from(["x0x", "call", "media", "id", "--type", lane]);
-            for lane in ["audio", "data", "rtcp"] {
+            for lane in ["audio", "video", "screen", "data", "rtcp"] {
                 assert!(parse(lane).is_ok(), "{lane}");
             }
-            assert!(parse("video").is_err());
+            assert!(parse("signaling").is_err());
         });
     }
 

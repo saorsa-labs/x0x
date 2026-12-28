@@ -9,7 +9,10 @@
 use super::super::sse::SseEvent;
 use super::super::state::AppState;
 use super::super::{api_error, parse_agent_id_hex};
-use crate::calls::{CallError, CallEvent, CallFrame, CallRefusal, CallRegistry, MediaKinds};
+use crate::calls::{
+    valid_video_codecs, CallError, CallEvent, CallFrame, CallOffer, CallRefusal, CallRegistry,
+    MediaKinds, MAX_VIDEO_CODECS, MAX_VIDEO_CODEC_LEN,
+};
 use crate::identity::AgentId;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -31,6 +34,38 @@ pub(in crate::server) struct CallCreateRequest {
     /// Request video as well as audio.
     #[serde(default)]
     video: bool,
+    /// Video codecs this side can use, best first.
+    #[serde(default)]
+    video_codecs: Vec<String>,
+}
+
+/// Optional POST /calls/:id/accept request body.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CallAcceptRequest {
+    /// Video codecs chosen from the caller's `video_codecs`, best first.
+    #[serde(default)]
+    video_codecs: Vec<String>,
+}
+
+fn parse_accept(body: &[u8]) -> Result<CallAcceptRequest, String> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(CallAcceptRequest::default());
+    }
+    let req: CallAcceptRequest =
+        serde_json::from_slice(body).map_err(|e| format!("invalid JSON request body: {e}"))?;
+    check_video_codecs(&req.video_codecs)?;
+    Ok(req)
+}
+
+fn check_video_codecs(codecs: &[String]) -> Result<(), String> {
+    if valid_video_codecs(codecs) {
+        return Ok(());
+    }
+    Err(format!(
+        "video_codecs must be at most {MAX_VIDEO_CODECS} names of 1 to {MAX_VIDEO_CODEC_LEN} \
+         ASCII letters, digits, '.', '-' or '_'"
+    ))
 }
 
 pub(super) fn now_ms() -> u64 {
@@ -146,18 +181,24 @@ pub(in crate::server) async fn call_create(
         Ok(id) => id,
         Err(e) => return api_error(StatusCode::BAD_REQUEST, e).into_response(),
     };
+    if let Err(e) = check_video_codecs(&req.video_codecs) {
+        return api_error(StatusCode::BAD_REQUEST, e).into_response();
+    }
     if let Err(refusal) = state.agent.call_gate_outbound(&callee).await {
         return refusal_response(refusal);
     }
-    let media = MediaKinds {
-        audio: true,
-        video: req.video,
+    let offer = CallOffer {
+        media: MediaKinds {
+            audio: true,
+            video: req.video,
+        },
+        video_codecs: &req.video_codecs,
     };
     let started = state
         .calls
         .lock()
         .await
-        .start_outgoing(callee, media, now_ms());
+        .start_outgoing(callee, offer, now_ms());
     let (invite, events) = match started {
         Ok(v) => v,
         Err(e) => return call_error_response(&e),
@@ -205,9 +246,9 @@ pub(in crate::server) async fn call_get(
 }
 
 /// Which local action a lifecycle route performs.
-#[derive(Clone, Copy)]
 enum Action {
-    Accept,
+    /// Answer, naming the accepted video codecs.
+    Accept(Vec<String>),
     Reject,
     Hangup,
 }
@@ -215,7 +256,7 @@ enum Action {
 async fn lifecycle(state: Arc<AppState>, id: String, action: Action) -> axum::response::Response {
     // Accept re-checks the caller against the gates: trust may have been
     // revoked while the call was ringing (ADR-0073 decision 4 — no bypass).
-    if matches!(action, Action::Accept) {
+    if matches!(action, Action::Accept(_)) {
         let peer = match state.calls.lock().await.get(&id) {
             Some(snap) => snap.peer,
             None => return call_error_response(&CallError::NotFound),
@@ -230,8 +271,8 @@ async fn lifecycle(state: Arc<AppState>, id: String, action: Action) -> axum::re
     let result = {
         let mut reg = state.calls.lock().await;
         let now = now_ms();
-        match action {
-            Action::Accept => reg.accept(&id, now),
+        match &action {
+            Action::Accept(video_codecs) => reg.accept(&id, video_codecs, now),
             Action::Reject => reg.reject(&id, now),
             Action::Hangup => reg.hangup(&id, now),
         }
@@ -242,7 +283,7 @@ async fn lifecycle(state: Arc<AppState>, id: String, action: Action) -> axum::re
     };
     broadcast_call_events(&state, events);
     let delivered = send_frame(&state, &peer, &frame).await;
-    if let (Action::Accept, Err(e)) = (action, &delivered) {
+    if let (Action::Accept(_), Err(e)) = (&action, &delivered) {
         let events = state.calls.lock().await.fail(&id, now_ms());
         broadcast_call_events(&state, events);
         return api_error(
@@ -269,8 +310,12 @@ async fn lifecycle(state: Arc<AppState>, id: String, action: Action) -> axum::re
 pub(in crate::server) async fn call_accept(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    body: axum::body::Bytes,
 ) -> axum::response::Response {
-    lifecycle(state, id, Action::Accept).await
+    match parse_accept(&body) {
+        Ok(req) => lifecycle(state, id, Action::Accept(req.video_codecs)).await,
+        Err(e) => api_error(StatusCode::BAD_REQUEST, e).into_response(),
+    }
 }
 
 /// POST /calls/:id/reject — decline a ringing incoming call.
@@ -319,7 +364,11 @@ pub(in crate::server) async fn run_call_listener(state: Arc<AppState>) {
         };
         let now = now_ms();
         let (events, reply) = match &frame {
-            CallFrame::Invite { call_id, media } => {
+            CallFrame::Invite {
+                call_id,
+                media,
+                video_codecs,
+            } => {
                 if let Err(refusal) = gate {
                     tracing::debug!(
                         target: "x0x::calls",
@@ -328,11 +377,15 @@ pub(in crate::server) async fn run_call_listener(state: Arc<AppState>) {
                         "call invite refused at gate (did not ring)"
                     );
                 }
+                let offer = CallOffer {
+                    media: *media,
+                    video_codecs,
+                };
                 let events = state
                     .calls
                     .lock()
                     .await
-                    .on_invite(msg.sender, gate, call_id, *media, now);
+                    .on_invite(msg.sender, gate, call_id, offer, now);
                 (events, None)
             }
             _ if gate.is_err() => continue,
@@ -402,6 +455,25 @@ mod tests {
         .is_err());
     }
 
+    #[test]
+    fn accept_body_is_optional_and_checked() {
+        for empty in ["", " \n", "{}"] {
+            let req = parse_accept(empty.as_bytes()).expect("no codecs");
+            assert!(req.video_codecs.is_empty());
+        }
+        let req = parse_accept(br#"{"video_codecs":["vp8","av1"]}"#).expect("codecs");
+        assert_eq!(req.video_codecs, ["vp8", "av1"]);
+        for bad in [
+            r#"{"video_codecs":[""]}"#,
+            r#"{"video_codecs":["<vp8>"]}"#,
+            r#"{"video_codecs":"vp8"}"#,
+            r#"{"codecs":["vp8"]}"#,
+            "not json",
+        ] {
+            assert!(parse_accept(bad.as_bytes()).is_err(), "{bad}");
+        }
+    }
+
     // WHY: a refused outbound call tells the caller which gate refused it
     // with a stable machine-readable `reason`.
     #[tokio::test]
@@ -440,6 +512,7 @@ mod tests {
                 audio: true,
                 video: false,
             },
+            video_codecs: Vec::new(),
         }
     }
 
