@@ -78,6 +78,16 @@ mod test_halves {
             }
         }
 
+        /// Send this stream's data ahead of lower priorities (ant-quic
+        /// `SendStream::set_priority`). Simulated halves have no scheduler.
+        #[cfg(feature = "voice")]
+        pub fn set_priority(&self, priority: i32) -> io::Result<()> {
+            match self {
+                Self::Quic(send) => send.set_priority(priority).map_err(io::Error::other),
+                Self::Sim(_send) => Ok(()),
+            }
+        }
+
         /// Gracefully end the stream (ant-quic `SendStream::finish`).
         pub fn finish(&mut self) -> io::Result<()> {
             match self {

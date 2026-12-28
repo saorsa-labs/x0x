@@ -103,7 +103,8 @@ coordinate through each other, or to keep that efficient and self-sustaining.
   (loro). Both are reconsidered after the core is efficient and proven.
   Amended 27 Dec 2026 (David): call audio and voice in release builds are in
   scope ([A13](../adr/consolidated/A13-r01-voice-and-video.md)); the browser
-  media gateway and video stay parked.
+  media gateway stays parked. Call video and screen sharing are also in scope
+  from the same date; `x0xd` relays them and has no video codec.
 - **Out of scope:** providing, hosting or running AI agents; MCP tool
   semantics; A2A task semantics beyond serving a card (#112 deferred); any
   global DHT for user data ([ADR 0006](../adr/0006-no-global-dht-for-user-and-group-data.md))

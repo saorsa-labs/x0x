@@ -9,6 +9,8 @@ use serde::Serialize;
 struct CallCreateBody<'a> {
     agent_id: &'a str,
     video: bool,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    video_codecs: &'a [String],
 }
 
 /// Print where media for a call will play (the embedded GUI). The
@@ -23,11 +25,19 @@ fn print_gui_hint(client: &DaemonClient) {
     }
 }
 
-/// `x0x call <agent> [--video]` — POST /calls.
-pub async fn create(client: &DaemonClient, agent_id: &str, video: bool) -> Result<()> {
-    let resp = client
-        .post("/calls", &CallCreateBody { agent_id, video })
-        .await?;
+/// `x0x call <agent> [--video] [--video-codec <CODEC>]...` — POST /calls.
+pub async fn create(
+    client: &DaemonClient,
+    agent_id: &str,
+    video: bool,
+    video_codecs: &[String],
+) -> Result<()> {
+    let body = CallCreateBody {
+        agent_id,
+        video,
+        video_codecs,
+    };
+    let resp = client.post("/calls", &body).await?;
     print_value(client.format(), &resp);
     print_gui_hint(client);
     Ok(())
@@ -47,13 +57,24 @@ pub async fn show(client: &DaemonClient, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// `x0x call accept|reject|hangup <id>` — `POST /calls/:id/<action>`.
+/// `x0x call accept <id> [--video-codec <CODEC>]...` — `POST /calls/:id/accept`.
+pub async fn accept(client: &DaemonClient, id: &str, video_codecs: &[String]) -> Result<()> {
+    let path = format!("/calls/{id}/accept");
+    let resp = if video_codecs.is_empty() {
+        client.post_empty(&path).await?
+    } else {
+        let body = serde_json::json!({ "video_codecs": video_codecs });
+        client.post(&path, &body).await?
+    };
+    print_value(client.format(), &resp);
+    print_gui_hint(client);
+    Ok(())
+}
+
+/// `x0x call reject|hangup <id>` — `POST /calls/:id/<action>`.
 pub async fn action(client: &DaemonClient, id: &str, action: &str) -> Result<()> {
     let resp = client.post_empty(&format!("/calls/{id}/{action}")).await?;
     print_value(client.format(), &resp);
-    if action == "accept" {
-        print_gui_hint(client);
-    }
     Ok(())
 }
 
