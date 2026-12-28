@@ -892,7 +892,9 @@ announce and a verified `AgentCertificate`. The owner records consent with
 A receiver accepts the pair only when the certificate verifies, names the
 announcing agent, and names the same user. A `user_id` without a certificate
 is rejected. A certificate without a `user_id` is rejected.
-`GET /agents/discovered` then reports the `user_id`. `POST /names/resolve`
+`GET /agents/discovered` then reports the `user_id` and, when the certificate
+has an expiry, `cert_not_after` (Unix seconds). It reports `user_id: null` once
+that certificate is expired. `POST /names/resolve`
 reports `owner_user_id` only for an agent whose valid, unexpired, unrevoked
 `AgentCertificate` chains to the owner. A name that nothing claims returns
 `unknown_name` (404). A name that is claimed but not verified returns
@@ -2322,6 +2324,24 @@ daemon with no gossip runtime answers at once with an error);
 or `0` for immediate cache check without waiting; `x0x agents get <agent_id> --wait-secs <SECS>`).
 A value above 300 is clamped to 300, not refused. `wait_secs` takes precedence
 over `wait`: `wait_secs=0` with `wait=true` does not wait.
+
+Each agent entry carries `user_id` (64-hex, or `null`) and, when the agent's
+`AgentCertificate` has an expiry, `cert_not_after`: the certificate's
+`not_after` as an integer in **Unix seconds** (not milliseconds). The field is
+left out when there is no certificate or the certificate never expires.
+`user_id` is `null` once the certificate is expired, which is when the current
+time is more than 300 s (`EXPIRY_CLOCK_SKEW_SECS`) past `cert_not_after`; an
+expired certificate links no owner. `cert_not_after` stays in the entry so an
+app can see why. An app that treats "expired means unlinked" can drop the owner
+link itself when its clock passes `cert_not_after`, without polling again.
+The same entry shape appears in `GET /presence`, `GET /presence/online`,
+`GET /presence/foaf`, `GET /presence/find/:id`, `GET /presence/status/:id` and
+the `presence.agent_discovered` event.
+
+```json
+{"agent_id":"…","machine_id":"…","user_id":"…","cert_not_after":1830000000,
+ "addresses":["203.0.113.5:5483"],"announced_at":1800000000,"last_seen":1800000010}
+```
 
 ## Contacts, machines, and trust
 
