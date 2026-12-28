@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.72.0] - 2026-12-28
+
 ### Fixed
 
 - **Healthy nodes close their unneeded seed links (#2907):** no wire format, public API or config change.
