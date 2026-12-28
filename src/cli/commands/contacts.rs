@@ -275,7 +275,7 @@ mod tests {
         let mock_resp = serde_json::json!({"ok": true});
         let (url, _shutdown) = start_mock_server(mock_resp).await;
         let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
-        let result = update(&client, "agent-123", Some("known"), None).await;
+        let result = update(&client, "agent-123", Some("known"), None, None).await;
         assert!(result.is_ok(), "update should succeed: {:?}", result);
     }
 
