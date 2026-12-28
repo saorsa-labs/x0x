@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Certificate expiry in discovered agents — ADDITIVE API:** `GET /agents/discovered` and `GET /agents/discovered/:agent_id` entries carry `cert_not_after`, the `not_after` of the agent's `AgentCertificate` in Unix seconds. It is left out when there is no certificate or the certificate never expires. The same entries in `GET /presence*` and the `presence.agent_discovered` event carry it too.
+
+### Fixed
+
+- **Expired certificates no longer show an owner in discovery:** a cached discovered agent whose certificate expired after it was announced still reported its `user_id` until the cache entry aged out. Once the time is more than 300 s past `cert_not_after`, the entry reports `user_id: null`.
+
 ## [0.71.0] - 2026-12-27
 
 ### Added
