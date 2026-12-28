@@ -150,6 +150,14 @@ const FILE_CHUNK_WINDOW: u64 = 8;
 /// QUIC return path is the slow leg.
 const FILE_CHUNK_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// #2647: while the sender waits for a chunk ack, re-send the chunks that are
+/// still unacked after this long without ack progress. The chunk send itself
+/// can succeed while the receiver's chunk ack is lost or fails on a slow or
+/// NAT-hard reverse path; the receiver re-acks a duplicate chunk, so the
+/// re-send lets the sender recover instead of failing at
+/// FILE_CHUNK_ACK_TIMEOUT. The wait still fails at that overall deadline.
+const FILE_CHUNK_ACK_RETRANSMIT_AFTER: Duration = Duration::from_secs(5);
+
 /// Maximum number of concurrent detached outbound file chunk ACK sends.
 pub(in crate::server) const FILE_ACK_MAX_IN_FLIGHT: usize = 16;
 
@@ -341,6 +349,14 @@ impl FileChunkAckSlot {
     }
 }
 
+/// Everything the sender needs to re-send unacked chunks while it waits.
+struct ChunkRetransmit<'a> {
+    state: &'a Arc<AppState>,
+    transfer_id: &'a str,
+    agent_id: &'a AgentId,
+    unacked: &'a mut UnackedSentChunks,
+}
+
 /// Block until `last_acked >= n.saturating_sub(FILE_CHUNK_WINDOW)`, i.e.
 /// until the sender's in-flight count would drop back to (or below) the
 /// window. For the first `FILE_CHUNK_WINDOW` chunks this returns immediately
@@ -349,11 +365,42 @@ pub(in crate::server) async fn wait_for_chunk_window(
     slot: &FileChunkAckSlot,
     n: u64,
 ) -> std::result::Result<(), String> {
-    if n < FILE_CHUNK_WINDOW {
+    wait_for_chunk_ack(slot, n.checked_sub(FILE_CHUNK_WINDOW), "file chunk", None).await
+}
+
+async fn wait_for_chunk_window_with_retransmit(
+    slot: &FileChunkAckSlot,
+    n: u64,
+    retransmit: Option<&mut ChunkRetransmit<'_>>,
+) -> std::result::Result<(), String> {
+    wait_for_chunk_ack(
+        slot,
+        n.checked_sub(FILE_CHUNK_WINDOW),
+        "file chunk",
+        retransmit,
+    )
+    .await
+}
+
+/// Wait until the receiver's high-water ack reaches required.
+///
+/// required == None means nothing has to be acked yet. When retransmit is
+/// set, the unacked chunks are re-sent whenever no ack progress arrives for
+/// chunk_ack_retransmit_after(), and the wait still fails at
+/// chunk_ack_timeout() measured from the start of this wait.
+async fn wait_for_chunk_ack(
+    slot: &FileChunkAckSlot,
+    required: Option<u64>,
+    what: &str,
+    mut retransmit: Option<&mut ChunkRetransmit<'_>>,
+) -> std::result::Result<(), String> {
+    let Some(required) = required else {
         return Ok(());
-    }
-    let required = n - FILE_CHUNK_WINDOW;
-    let deadline = tokio::time::Instant::now() + FILE_CHUNK_ACK_TIMEOUT;
+    };
+    let deadline = tokio::time::Instant::now() + chunk_ack_timeout();
+    let stall = chunk_ack_retransmit_after();
+    let mut seen_acked = slot.last_acked.load(Ordering::SeqCst);
+    let mut stall_deadline = tokio::time::Instant::now() + stall;
     loop {
         let acked = slot.last_acked.load(Ordering::SeqCst);
         if acked != u64::MAX && acked >= required {
@@ -362,7 +409,7 @@ pub(in crate::server) async fn wait_for_chunk_window(
         let now = tokio::time::Instant::now();
         if now >= deadline {
             return Err(format!(
-                "timeout waiting for file chunk ack >= {required}; last_acked={}",
+                "timeout waiting for {what} ack >= {required}; last_acked={}",
                 if acked == u64::MAX {
                     "<none>".to_string()
                 } else {
@@ -370,11 +417,31 @@ pub(in crate::server) async fn wait_for_chunk_window(
                 }
             ));
         }
+        if acked != seen_acked {
+            // Progress: give the receiver a fresh stall interval.
+            seen_acked = acked;
+            stall_deadline = now + stall;
+        }
         let notified = slot.notify.notified();
         tokio::pin!(notified);
+        let can_retransmit = retransmit.is_some();
+        if can_retransmit && now >= stall_deadline {
+            if let Some(ctx) = retransmit.as_deref_mut() {
+                ctx.unacked
+                    .retransmit(ctx.state, ctx.transfer_id, ctx.agent_id, slot, deadline)
+                    .await;
+            }
+            stall_deadline = tokio::time::Instant::now() + stall;
+            continue;
+        }
+        let wake_at = if can_retransmit {
+            stall_deadline.min(deadline)
+        } else {
+            deadline
+        };
         tokio::select! {
             _ = notified.as_mut() => {}
-            _ = tokio::time::sleep_until(deadline) => {}
+            _ = tokio::time::sleep_until(wake_at) => {}
         }
     }
 }
@@ -433,6 +500,8 @@ struct FileRouteTestHook {
     egress_sent: Option<Arc<std::sync::Mutex<Vec<x0x::files::FileMessage>>>>,
     chunk_retry_base_backoff: Option<Duration>,
     chunk_retry_budget: Option<Duration>,
+    chunk_ack_timeout: Option<Duration>,
+    chunk_ack_retransmit_after: Option<Duration>,
 }
 
 #[cfg(test)]
@@ -452,6 +521,8 @@ impl Default for FileRouteTestHook {
             egress_sent: None,
             chunk_retry_base_backoff: None,
             chunk_retry_budget: None,
+            chunk_ack_timeout: None,
+            chunk_ack_retransmit_after: None,
         }
     }
 }
@@ -560,6 +631,103 @@ fn chunk_retry_budget() -> Duration {
 #[cfg(not(test))]
 fn chunk_retry_budget() -> Duration {
     FILE_CHUNK_RETRY_BUDGET
+}
+
+#[cfg(test)]
+fn chunk_ack_timeout() -> Duration {
+    file_route_test_hook()
+        .and_then(|hook| hook.chunk_ack_timeout)
+        .unwrap_or(FILE_CHUNK_ACK_TIMEOUT)
+}
+
+#[cfg(not(test))]
+fn chunk_ack_timeout() -> Duration {
+    FILE_CHUNK_ACK_TIMEOUT
+}
+
+#[cfg(test)]
+fn chunk_ack_retransmit_after() -> Duration {
+    file_route_test_hook()
+        .and_then(|hook| hook.chunk_ack_retransmit_after)
+        .unwrap_or(FILE_CHUNK_ACK_RETRANSMIT_AFTER)
+}
+
+#[cfg(not(test))]
+fn chunk_ack_retransmit_after() -> Duration {
+    FILE_CHUNK_ACK_RETRANSMIT_AFTER
+}
+
+fn slot_acked_at_least(slot: &FileChunkAckSlot, sequence: u64) -> bool {
+    let acked = slot.last_acked.load(Ordering::SeqCst);
+    acked != u64::MAX && acked >= sequence
+}
+
+/// #2647: chunks the sender has sent successfully but that the receiver has
+/// not acked yet, keyed by sequence, kept so they can be re-sent when the
+/// receiver's ack does not arrive. Bounded by FILE_CHUNK_WINDOW because the
+/// sender never runs further ahead than the window.
+#[derive(Default)]
+struct UnackedSentChunks {
+    chunks: std::collections::BTreeMap<u64, x0x::files::FileMessage>,
+}
+
+impl UnackedSentChunks {
+    fn record(&mut self, sequence: u64, msg: x0x::files::FileMessage) {
+        self.chunks.insert(sequence, msg);
+    }
+
+    /// Forget every chunk the receiver's high-water ack now covers.
+    fn drop_acked(&mut self, slot: &FileChunkAckSlot) {
+        let acked = slot.last_acked.load(Ordering::SeqCst);
+        if acked != u64::MAX {
+            self.chunks = self.chunks.split_off(&acked.saturating_add(1));
+        }
+    }
+
+    /// Re-send each still-unacked chunk once. A failed re-send is logged and
+    /// ignored: the next stall interval tries again, and the overall ack
+    /// deadline still bounds the wait.
+    async fn retransmit(
+        &mut self,
+        state: &Arc<AppState>,
+        transfer_id: &str,
+        agent_id: &AgentId,
+        slot: &FileChunkAckSlot,
+        deadline: tokio::time::Instant,
+    ) {
+        self.drop_acked(slot);
+        for (sequence, msg) in &self.chunks {
+            if state.shutdown_started.is_cancelled() {
+                return;
+            }
+            if slot_acked_at_least(slot, *sequence) {
+                // Acks are a high-water mark, so this only happens when an
+                // ack landed mid-round; skip this chunk and keep going.
+                continue;
+            }
+            tracing::warn!(
+                transfer_id,
+                sequence,
+                "no file chunk ack progress; re-sending unacked chunk"
+            );
+            // Bound the re-send by the overall ack deadline and shutdown so a
+            // slow re-send cannot stretch the wait past the deadline.
+            let result = tokio::select! {
+                biased;
+                _ = state.shutdown_started.cancelled() => return,
+                _ = tokio::time::sleep_until(deadline) => return,
+                result = send_file_chunk_message(state, agent_id, msg) => result,
+            };
+            if let Err(error) = result {
+                tracing::warn!(
+                    transfer_id,
+                    sequence,
+                    error = %error.into_message(),
+                    "re-sending unacked file chunk failed"
+                );
+            }
+        }
+    }
 }
 
 enum FileSendError {
@@ -1941,6 +2109,9 @@ async fn stream_file_chunks(
 
     let mut buf = vec![0u8; x0x::files::DEFAULT_CHUNK_SIZE];
     let mut sequence: u64 = 0;
+    // #2647: keep sent-but-unacked chunks so a lost receiver ack can be
+    // recovered by re-sending them while waiting.
+    let mut unacked = UnackedSentChunks::default();
 
     loop {
         let n = match file.read(&mut buf).await {
@@ -1956,7 +2127,15 @@ async fn stream_file_chunks(
 
         // Apply windowed back-pressure before sending: never have more than
         // FILE_CHUNK_WINDOW chunks ahead of the receiver's last ack.
-        if let Err(e) = wait_for_chunk_window(&ack_slot, sequence).await {
+        let mut retransmit = ChunkRetransmit {
+            state,
+            transfer_id,
+            agent_id,
+            unacked: &mut unacked,
+        };
+        if let Err(e) =
+            wait_for_chunk_window_with_retransmit(&ack_slot, sequence, Some(&mut retransmit)).await
+        {
             tracing::error!("Chunk window wait failed for {transfer_id}: {e}");
             mark_transfer_failed(state, transfer_id, e).await;
             state.file_chunk_acks.write().await.remove(transfer_id);
@@ -1996,6 +2175,11 @@ async fn stream_file_chunks(
         }
         schedule_file_progress(state, transfer_id);
 
+        unacked.record(sequence, chunk_msg);
+        // #2647: forget chunks the receiver has already acked, so the re-send
+        // buffer stays bounded by the window even when acks arrive promptly
+        // and no re-send ever happens.
+        unacked.drop_acked(&ack_slot);
         sequence += 1;
     }
 
@@ -2006,7 +2190,15 @@ async fn stream_file_chunks(
     // "file complete arrived before final chunk; deferring finalize".
     if sequence > 0 {
         let last_seq = sequence - 1;
-        if let Err(e) = wait_for_final_acks(&ack_slot, last_seq).await {
+        let mut retransmit = ChunkRetransmit {
+            state,
+            transfer_id,
+            agent_id,
+            unacked: &mut unacked,
+        };
+        if let Err(e) =
+            wait_for_final_acks_with_retransmit(&ack_slot, last_seq, Some(&mut retransmit)).await
+        {
             tracing::error!("Final chunk ack wait failed for {transfer_id}: {e}");
             mark_transfer_failed(state, transfer_id, e).await;
             state.file_chunk_acks.write().await.remove(transfer_id);
@@ -2070,30 +2262,15 @@ pub(in crate::server) async fn wait_for_final_acks(
     slot: &FileChunkAckSlot,
     last_seq: u64,
 ) -> std::result::Result<(), String> {
-    let deadline = tokio::time::Instant::now() + FILE_CHUNK_ACK_TIMEOUT;
-    loop {
-        let acked = slot.last_acked.load(Ordering::SeqCst);
-        if acked != u64::MAX && acked >= last_seq {
-            return Ok(());
-        }
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return Err(format!(
-                "timeout waiting for final chunk ack >= {last_seq}; last_acked={}",
-                if acked == u64::MAX {
-                    "<none>".to_string()
-                } else {
-                    acked.to_string()
-                }
-            ));
-        }
-        let notified = slot.notify.notified();
-        tokio::pin!(notified);
-        tokio::select! {
-            _ = notified.as_mut() => {}
-            _ = tokio::time::sleep_until(deadline) => {}
-        }
-    }
+    wait_for_chunk_ack(slot, Some(last_seq), "final chunk", None).await
+}
+
+async fn wait_for_final_acks_with_retransmit(
+    slot: &FileChunkAckSlot,
+    last_seq: u64,
+    retransmit: Option<&mut ChunkRetransmit<'_>>,
+) -> std::result::Result<(), String> {
+    wait_for_chunk_ack(slot, Some(last_seq), "final chunk", retransmit).await
 }
 
 /// Handle an incoming reject — mark the sending transfer as rejected.
@@ -5696,6 +5873,316 @@ mod tests {
         assert!(
             (1..5).contains(&budget_attempts),
             "expected fewer than 5 attempts before budget expiry, got {budget_attempts}"
+        );
+    }
+
+    fn count_sent_chunks(
+        log: &Arc<std::sync::Mutex<Vec<x0x::files::FileMessage>>>,
+        sequence: u64,
+    ) -> usize {
+        log.lock()
+            .expect("egress log")
+            .iter()
+            .filter(|m| matches!(m, x0x::files::FileMessage::Chunk(c) if c.sequence == sequence))
+            .count()
+    }
+
+    async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !cond() {
+            if tokio::time::Instant::now() >= deadline {
+                panic!("timed out waiting for {what}");
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn insert_sending_transfer(
+        state: &Arc<AppState>,
+        transfer_id: &str,
+        peer: &x0x::identity::AgentId,
+        source_path: &str,
+        payload: &[u8],
+        sha256: &str,
+    ) {
+        state.file_transfers.write().await.insert(
+            transfer_id.to_string(),
+            x0x::files::TransferState {
+                transfer_id: transfer_id.to_string(),
+                direction: x0x::files::TransferDirection::Sending,
+                remote_agent_id: hex::encode(peer.as_bytes()),
+                filename: "lost-ack.bin".to_string(),
+                total_size: payload.len() as u64,
+                bytes_transferred: 0,
+                status: x0x::files::TransferStatus::InProgress,
+                sha256: sha256.to_string(),
+                error: None,
+                started_at: 0,
+                started_at_unix_ms: 0,
+                completed_at_unix_ms: None,
+                source_path: Some(source_path.to_string()),
+                output_path: None,
+                chunk_size: x0x::files::DEFAULT_CHUNK_SIZE,
+                total_chunks: x0x::files::total_chunks_for_size(
+                    payload.len() as u64,
+                    x0x::files::DEFAULT_CHUNK_SIZE,
+                ),
+                accept_dispatched: false,
+                chunk_admit_held: false,
+            },
+        );
+    }
+
+    async fn deliver_chunk_ack(
+        state: &Arc<AppState>,
+        peer: &x0x::identity::AgentId,
+        transfer_id: &str,
+        sequence: u64,
+    ) {
+        handle_file_message(
+            state,
+            peer,
+            None,
+            x0x::files::FileMessage::ChunkAck {
+                transfer_id: transfer_id.to_string(),
+                sequence,
+            },
+            Some(x0x::trust::TrustDecision::Accept),
+            false,
+        )
+        .await;
+    }
+
+    async fn transfer_status(
+        state: &Arc<AppState>,
+        transfer_id: &str,
+    ) -> (x0x::files::TransferStatus, Option<String>) {
+        let transfers = state.file_transfers.read().await;
+        let t = transfers.get(transfer_id).expect("transfer");
+        (t.status, t.error.clone())
+    }
+
+    /// #2647: the chunk was delivered but its ack was lost. The sender must
+    /// re-send the unacked chunk so the receiver's duplicate re-ack can finish
+    /// the transfer, instead of failing at the ack timeout.
+    #[tokio::test]
+    async fn issue2647_lost_final_chunk_ack_is_recovered_by_resending_chunk() {
+        let _hook_tests = FILE_ROUTE_HOOK_TEST_LOCK.lock().await;
+        let (state, dir) = route_state().await;
+        let peer = x0x::identity::AgentId([51; 32]);
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let payload = b"lost final ack";
+        let sha256 = hex::encode(Sha256::digest(payload));
+        let source_path = dir.path().join("lost-final-ack.bin");
+        tokio::fs::write(&source_path, payload)
+            .await
+            .expect("write source");
+        let source_path_str = source_path.to_string_lossy().into_owned();
+        insert_sending_transfer(
+            &state,
+            &transfer_id,
+            &peer,
+            &source_path_str,
+            payload,
+            &sha256,
+        )
+        .await;
+
+        let sent_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _hook = install_file_route_hook(FileRouteTestHook {
+            stub_egress: true,
+            egress_sent: Some(Arc::clone(&sent_log)),
+            chunk_ack_timeout: Some(Duration::from_millis(1500)),
+            chunk_ack_retransmit_after: Some(Duration::from_millis(50)),
+            ..FileRouteTestHook::default()
+        });
+
+        let task_state = Arc::clone(&state);
+        let task_tid = transfer_id.clone();
+        let task_sha = sha256.clone();
+        let stream_task = tokio::spawn(async move {
+            stream_file_chunks(&task_state, &task_tid, &source_path_str, &task_sha, &peer).await;
+        });
+
+        // The first ack for chunk 0 is "lost": never deliver it. Wait for the
+        // sender to re-send chunk 0.
+        wait_until("chunk 0 to be re-sent after its ack went missing", || {
+            count_sent_chunks(&sent_log, 0) >= 2
+        })
+        .await;
+        // The receiver re-acks the duplicate.
+        deliver_chunk_ack(&state, &peer, &transfer_id, 0).await;
+
+        tokio::time::timeout(Duration::from_secs(5), stream_task)
+            .await
+            .expect("stream task must finish")
+            .expect("stream task join");
+        let (status, error) = transfer_status(&state, &transfer_id).await;
+        assert_eq!(status, x0x::files::TransferStatus::Complete, "{error:?}");
+    }
+
+    /// #2647: same lost-ack recovery while the sender is blocked on the
+    /// in-flight window rather than on the final ack.
+    #[tokio::test]
+    async fn issue2647_lost_window_ack_is_recovered_by_resending_unacked_chunks() {
+        let _hook_tests = FILE_ROUTE_HOOK_TEST_LOCK.lock().await;
+        let (state, dir) = route_state().await;
+        let peer = x0x::identity::AgentId([52; 32]);
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let chunk = x0x::files::DEFAULT_CHUNK_SIZE;
+        let payload = vec![b'w'; chunk * (FILE_CHUNK_WINDOW as usize + 1)];
+        let sha256 = hex::encode(Sha256::digest(&payload));
+        let source_path = dir.path().join("lost-window-ack.bin");
+        tokio::fs::write(&source_path, &payload)
+            .await
+            .expect("write source");
+        let source_path_str = source_path.to_string_lossy().into_owned();
+        insert_sending_transfer(
+            &state,
+            &transfer_id,
+            &peer,
+            &source_path_str,
+            &payload,
+            &sha256,
+        )
+        .await;
+
+        let sent_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _hook = install_file_route_hook(FileRouteTestHook {
+            stub_egress: true,
+            egress_sent: Some(Arc::clone(&sent_log)),
+            chunk_ack_timeout: Some(Duration::from_millis(1500)),
+            chunk_ack_retransmit_after: Some(Duration::from_millis(50)),
+            ..FileRouteTestHook::default()
+        });
+
+        let task_state = Arc::clone(&state);
+        let task_tid = transfer_id.clone();
+        let task_sha = sha256.clone();
+        let stream_task = tokio::spawn(async move {
+            stream_file_chunks(&task_state, &task_tid, &source_path_str, &task_sha, &peer).await;
+        });
+
+        // No acks at all: chunks 0..WINDOW-1 go out, then the sender blocks
+        // before chunk WINDOW. It must re-send the unacked window.
+        wait_until("the unacked window to be re-sent", || {
+            (0..FILE_CHUNK_WINDOW).all(|seq| count_sent_chunks(&sent_log, seq) >= 2)
+        })
+        .await;
+        assert_eq!(
+            count_sent_chunks(&sent_log, FILE_CHUNK_WINDOW),
+            0,
+            "window must still hold the next chunk back"
+        );
+        deliver_chunk_ack(&state, &peer, &transfer_id, FILE_CHUNK_WINDOW - 1).await;
+        wait_until("chunk WINDOW after the window ack", || {
+            count_sent_chunks(&sent_log, FILE_CHUNK_WINDOW) >= 1
+        })
+        .await;
+        deliver_chunk_ack(&state, &peer, &transfer_id, FILE_CHUNK_WINDOW).await;
+
+        tokio::time::timeout(Duration::from_secs(5), stream_task)
+            .await
+            .expect("stream task must finish")
+            .expect("stream task join");
+        let (status, error) = transfer_status(&state, &transfer_id).await;
+        assert_eq!(status, x0x::files::TransferStatus::Complete, "{error:?}");
+    }
+
+    /// #2647: re-sending must stay bounded. If no ack ever arrives the sender
+    /// still fails at the ack timeout.
+    #[tokio::test]
+    async fn issue2647_resend_still_fails_when_no_ack_ever_arrives() {
+        let _hook_tests = FILE_ROUTE_HOOK_TEST_LOCK.lock().await;
+        let (state, dir) = route_state().await;
+        let peer = x0x::identity::AgentId([53; 32]);
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let payload = b"never acked";
+        let sha256 = hex::encode(Sha256::digest(payload));
+        let source_path = dir.path().join("never-acked.bin");
+        tokio::fs::write(&source_path, payload)
+            .await
+            .expect("write source");
+        let source_path_str = source_path.to_string_lossy().into_owned();
+        insert_sending_transfer(
+            &state,
+            &transfer_id,
+            &peer,
+            &source_path_str,
+            payload,
+            &sha256,
+        )
+        .await;
+
+        let sent_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _hook = install_file_route_hook(FileRouteTestHook {
+            stub_egress: true,
+            egress_sent: Some(Arc::clone(&sent_log)),
+            chunk_ack_timeout: Some(Duration::from_millis(400)),
+            chunk_ack_retransmit_after: Some(Duration::from_millis(50)),
+            ..FileRouteTestHook::default()
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            stream_file_chunks(&state, &transfer_id, &source_path_str, &sha256, &peer),
+        )
+        .await
+        .expect("ack timeout must end the stream");
+        let (status, error) = transfer_status(&state, &transfer_id).await;
+        assert_eq!(status, x0x::files::TransferStatus::Failed);
+        assert!(
+            error
+                .as_deref()
+                .unwrap_or("")
+                .contains("timeout waiting for final chunk ack"),
+            "{error:?}"
+        );
+    }
+
+    /// #2647: the re-send buffer must not grow with the file when acks keep
+    /// up; acked chunks are forgotten as the sender records new ones.
+    #[test]
+    fn issue2647_resend_buffer_drops_acked_chunks() {
+        let slot = FileChunkAckSlot::for_chunk_transfer(x0x::identity::AgentId([54; 32]), 64);
+        let mut unacked = UnackedSentChunks::default();
+        for sequence in 0..64u64 {
+            unacked.record(
+                sequence,
+                x0x::files::FileMessage::Chunk(x0x::files::FileChunk {
+                    transfer_id: "buffer".to_string(),
+                    sequence,
+                    data: String::new(),
+                }),
+            );
+            slot.record_ack(sequence);
+            unacked.drop_acked(&slot);
+            assert!(
+                unacked.chunks.is_empty(),
+                "acked chunk {sequence} must be dropped, {} kept",
+                unacked.chunks.len()
+            );
+        }
+        // Nothing acked yet: everything still unacked is kept for re-send.
+        let fresh = FileChunkAckSlot::new();
+        let mut pending = UnackedSentChunks::default();
+        for sequence in 0..FILE_CHUNK_WINDOW {
+            pending.record(
+                sequence,
+                x0x::files::FileMessage::Chunk(x0x::files::FileChunk {
+                    transfer_id: "buffer".to_string(),
+                    sequence,
+                    data: String::new(),
+                }),
+            );
+        }
+        pending.drop_acked(&fresh);
+        assert_eq!(pending.chunks.len(), FILE_CHUNK_WINDOW as usize);
+        fresh.record_ack(3);
+        pending.drop_acked(&fresh);
+        assert_eq!(
+            pending.chunks.keys().copied().collect::<Vec<_>>(),
+            (4..FILE_CHUNK_WINDOW).collect::<Vec<_>>()
         );
     }
 
