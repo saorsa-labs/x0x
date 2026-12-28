@@ -2145,15 +2145,15 @@ are configured.
   link only after it has held at least 6 of them for 60 s.
 - `kept_all_reason`: present only on a seed, which keeps every seed link:
   `compiled_in_seed` or `listens_on_seed_address`.
-- `seeds[].peer_id`: the seed's peer ID, hex.
+- `seeds[].peer_id`: the seed's peer ID, as the full 64-character hex string.
 - `seeds[].keep_reason`: why the link stays open. Absent when the node can
-  close it.
+  close it once it has enough peers.
   - `operator_pinned`: the seed is in `pinned_bootstrap_peers`.
   - `relay_host`: the seed hosts this node's relay address.
   - `relay_session`: the link carries a relay session. ant-quic never clears
     this mark on a connection, so it can stay after the relay is gone.
   - `shed_recently`: the node closed this link in the last 30 min and it came
-    back.
+    back. While it is connected, ant-quic can use it as a coordinator again.
   - `last_seed_link`: the node always keeps one seed link.
   - `compiled_in_seed` or `listens_on_seed_address`: as `kept_all_reason`.
 

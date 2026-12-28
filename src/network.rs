@@ -6995,9 +6995,18 @@ impl NetworkNode {
     ) -> NetworkResult<()> {
         let node = self.require_node().await?;
         // Marked before the close so both disconnect watchers see it.
-        let earlier = self
-            .lock_shed_seed_links()
-            .insert(peer_id.0, addrs.to_vec());
+        let earlier = {
+            let mut shed = self.lock_shed_seed_links();
+            let earlier = shed.get(&peer_id.0).cloned();
+            let mut blocked = earlier.clone().unwrap_or_default();
+            for addr in addrs {
+                if !blocked.contains(addr) {
+                    blocked.push(*addr);
+                }
+            }
+            shed.insert(peer_id.0, blocked);
+            earlier
+        };
         if let Some(quic) = node.quic() {
             for addr in addrs {
                 quic.block_bootstrap_node(*addr, None);
@@ -7037,6 +7046,24 @@ impl NetworkNode {
     /// was shed and the node has stayed healthy since.
     pub(crate) fn is_seed_link_shed(&self, peer_id: [u8; 32]) -> bool {
         self.lock_shed_seed_links().contains_key(&peer_id)
+    }
+
+    /// Lift the ant-quic block on a shed seed that is connected again, so the
+    /// link it keeps can still serve as a hole-punch coordinator. The seed
+    /// stays marked shed, so background redials stay off if the link drops.
+    pub(crate) async fn unblock_reconnected_seed(&self, peer_id: &AntPeerId) {
+        let addrs = match self.lock_shed_seed_links().get_mut(&peer_id.0) {
+            Some(addrs) if !addrs.is_empty() => std::mem::take(addrs),
+            _ => return,
+        };
+        let Some(node) = self.node.read().await.as_ref().cloned() else {
+            return;
+        };
+        if let Some(quic) = node.quic() {
+            for addr in addrs {
+                quic.unblock_bootstrap_node(addr);
+            }
+        }
     }
 
     /// Allow background redials of shed seeds again, ant-quic's included.

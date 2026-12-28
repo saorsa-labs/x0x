@@ -351,6 +351,9 @@ impl SeedShedder {
         stop: &CancellationToken,
     ) {
         let peers = linked_peers(network, seeds, pins, &self.recently_shed).await;
+        for peer in &peers {
+            network.unblock_reconnected_seed(&peer.peer_id).await;
+        }
         let shed = self.shed_one(network, seeds, &peers, stop).await;
         let open: Vec<LinkedPeer> = peers
             .into_iter()
@@ -851,6 +854,65 @@ mod tests {
 
         let _ = agent.shutdown().await;
         for (node, _) in seed_nodes.iter().chain(&others) {
+            let _ = node.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reconnected_shed_seed_is_unblocked_and_can_be_the_last_seed_link() {
+        let seed_nodes = loopback_nodes(2).await;
+        let others = loopback_nodes(SHED_MIN_NON_SEED_PEERS).await;
+        let seed_addrs: Vec<SocketAddr> = seed_nodes.iter().map(|(_, addr)| *addr).collect();
+        let seeds = SeedIndex::new(&seed_addrs, &[]);
+        let nodes = loopback_nodes(1).await;
+        let network = &nodes[0].0;
+        for (_, addr) in seed_nodes.iter().chain(&others) {
+            network.connect_addr(*addr).await.unwrap();
+        }
+
+        let stop = CancellationToken::new();
+        let mut shedder = SeedShedder {
+            healthy_since: Instant::now().checked_sub(SHED_STABILITY_WINDOW),
+            ..SeedShedder::default()
+        };
+        assert!(shedder.healthy_since.is_some());
+        shedder.check(network, &seeds, &[], &stop).await;
+        let shed: Vec<PeerId> = shedder.recently_shed.keys().copied().collect();
+        assert_eq!(shed.len(), 1);
+        let shed_id = shed[0];
+        let (shed_addr, kept_addr) = if seed_nodes[0].0.peer_id() == shed_id {
+            (seed_addrs[0], seed_addrs[1])
+        } else {
+            (seed_addrs[1], seed_addrs[0])
+        };
+        assert!(network.is_bootstrap_addr_blocked(shed_addr).await);
+        assert!(!network.is_bootstrap_addr_blocked(kept_addr).await);
+
+        assert_eq!(network.connect_addr(shed_addr).await.unwrap(), shed_id);
+        shedder.check(network, &seeds, &[], &stop).await;
+
+        assert!(network.is_connected(&shed_id).await);
+        assert_eq!(connected(network, &seed_nodes).await, vec![shed_id]);
+        assert!(
+            network.is_seed_link_shed(shed_id.0),
+            "background redials of the shed seed stay off"
+        );
+        assert!(
+            !network.is_bootstrap_addr_blocked(shed_addr).await,
+            "a reconnected shed seed must be usable as a coordinator"
+        );
+        assert!(network.is_bootstrap_addr_blocked(kept_addr).await);
+        let seen = network.seed_links().unwrap();
+        assert_eq!(seen.connected_seeds, 1);
+        assert_eq!(
+            seen.seeds,
+            vec![SeedLinkState {
+                peer_id: hex::encode(shed_id.0),
+                keep_reason: Some("shed_recently"),
+            }]
+        );
+
+        for (node, _) in nodes.iter().chain(&seed_nodes).chain(&others) {
             let _ = node.shutdown().await;
         }
     }
