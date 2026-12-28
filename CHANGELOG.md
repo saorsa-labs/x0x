@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.73.0] - 2026-12-28
+
 ### Fixed
 
 - **`x0x restart` and supervisor hand-over authenticate the shutdown request again (#2437):** since v0.68.0, `--api` never uses the local `api-token` file. The local restart path passed its own discovered address as an API override, so its `POST /shutdown` had no token and got `401`. Unix fell back to `SIGTERM`; Windows had no fallback. This path now uses the token of the local instance when the address is that of the instance. `--api` still never reads the local `api-token` file. No wire format, public API or config change.
