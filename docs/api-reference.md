@@ -2117,11 +2117,45 @@ or an illegal placement; `501` ceremony disabled.
 | GET | `/presence/status/:id` | `x0x presence status <agent_id>` | One agent's presence status (local cache) |
 | GET | `/presence/find/:id` | `x0x presence find <agent_id>` | Find a specific agent by ID via FOAF random walk |
 | GET | `/presence/events` | `x0x presence events` | Server-Sent Events stream of presence online/offline and machine-removed events |
-| GET | `/network/status` | `x0x network status` | NAT and connectivity diagnostics |
+| GET | `/network/status` | `x0x network status` | NAT and connectivity diagnostics. Carries `seed_links` once the seed-link check has run (see below) |
 | GET | `/network/bootstrap-cache` | `x0x network cache` | Bootstrap cache stats |
 | GET | `/peers/:peer_id/health` | `x0x peer health <peer_id>` | Connection health snapshot for a peer |
 | POST | `/peers/:peer_id/probe` | `x0x peer probe <peer_id>` | Active `probe_peer` liveness + RTT check. `200` `{"ok":true,"rtt_ms","rtt_us","source","timeout_ms"}`. `source: "probe"`: the RTTs are measured. `source: "recent_activity"`: recent traffic already proved the peer live, no probe was sent, and `rtt_ms` and `rtt_us` are `null` (#2659) |
 | GET | `/peers/events` | `x0x peer events` | SSE stream of peer lifecycle events |
+
+### `/network/status` `seed_links`
+
+The node checks its bootstrap seed links every 15 s (#2892). `seed_links` is
+what the last check saw. It is absent before the first check and when no seeds
+are configured.
+
+```json
+"seed_links": {
+  "connected_seeds": 2,
+  "non_seed_peers": 17,
+  "seeds": [
+    { "peer_id": "3d515950…", "keep_reason": "relay_session" },
+    { "peer_id": "d52e23d0…", "keep_reason": "shed_recently" }
+  ]
+}
+```
+
+- `connected_seeds`: seed links open after the check.
+- `non_seed_peers`: admitted peers that are not seeds. The node closes a seed
+  link only after it has held at least 6 of them for 60 s.
+- `kept_all_reason`: present only on a seed, which keeps every seed link:
+  `compiled_in_seed` or `listens_on_seed_address`.
+- `seeds[].peer_id`: the seed's peer ID, hex.
+- `seeds[].keep_reason`: why the link stays open. Absent when the node can
+  close it.
+  - `operator_pinned`: the seed is in `pinned_bootstrap_peers`.
+  - `relay_host`: the seed hosts this node's relay address.
+  - `relay_session`: the link carries a relay session. ant-quic never clears
+    this mark on a connection, so it can stay after the relay is gone.
+  - `shed_recently`: the node closed this link in the last 30 min and it came
+    back.
+  - `last_seed_link`: the node always keeps one seed link.
+  - `compiled_in_seed` or `listens_on_seed_address`: as `kept_all_reason`.
 
 ### `/network/bootstrap-cache` response
 

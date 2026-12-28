@@ -67076,17 +67076,19 @@ mod bootstrap_happy_eyeballs_tests {
         let (node, _) = loopback_node().await;
         node.connect_addr(seed_addr).await.unwrap();
 
-        node.shed_seed_link(&seed_id).await.unwrap();
+        node.shed_seed_link(&seed_id, &[seed_addr]).await.unwrap();
 
         assert!(!node.is_connected(&seed_id).await);
         assert!(node.is_seed_link_shed(seed_id.0));
+        assert!(node.is_bootstrap_addr_blocked(seed_addr).await);
         assert!(
             !node.is_reconnect_suppressed(seed_id.0),
             "shedding must not write a #292 tombstone"
         );
         assert_eq!(node.connect_addr(seed_addr).await.unwrap(), seed_id);
-        node.clear_shed_seed_links();
+        node.clear_shed_seed_links().await;
         assert!(!node.is_seed_link_shed(seed_id.0));
+        assert!(!node.is_bootstrap_addr_blocked(seed_addr).await);
 
         let _ = node.shutdown().await;
         let _ = seed.shutdown().await;
