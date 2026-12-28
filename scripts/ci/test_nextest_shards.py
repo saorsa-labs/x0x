@@ -161,8 +161,11 @@ class Workflow(unittest.TestCase):
         job = self.job('test')
         self.assertIn('    name: Test Suite\n', job)
         self.assertIn('    if: ${{ always() && !(', job)
-        self.assertIn('    needs: [test-build, test-shard, installer-tests]\n', job)
-        for part in ('test-build', 'test-shard', 'installer-tests'):
+        self.assertIn(
+            '    needs: [test-build, test-shard, test-workspace-crates, installer-tests]\n',
+            job,
+        )
+        for part in ('test-build', 'test-shard', 'test-workspace-crates', 'installer-tests'):
             self.assertIn('${{ needs.' + part + '.result }}', job)
         self.assertEqual(self.text.count('    name: Test Suite\n'), 1)
 
