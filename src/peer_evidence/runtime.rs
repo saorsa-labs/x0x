@@ -479,6 +479,24 @@ impl EvidenceRuntime {
         .await
     }
 
+    /// [`PeerEvidenceStore::residents_with`], read as in
+    /// [`Self::usable_before`].
+    pub(crate) async fn residents_with_before(
+        self: &Arc<Self>,
+        agent: AgentId,
+        machine: MachineId,
+        deadline: tokio::time::Instant,
+    ) -> std::result::Result<Option<Vec<Arc<EvidenceView>>>, ()> {
+        self.read_before(deadline, move |runtime| {
+            if !runtime.is_ready() {
+                return None;
+            }
+            let now = crate::dm_capability::now_unix_ms();
+            runtime.store()?.residents_with(agent, machine, now)
+        })
+        .await
+    }
+
     /// Admission, the synchronous read and its result share one deadline.
     /// Both read kinds retain the existing 16-reader cap, cancellation guard
     /// and shutdown custody, including when a running read cannot stop yet.

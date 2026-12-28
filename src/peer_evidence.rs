@@ -135,6 +135,9 @@ pub const RECORD_BYTES_CAP: usize = 30 * 1024;
 pub const FILE_CAP: usize = 16 * 1024 * 1024;
 /// Maximum records.
 pub const RECORD_CAP: usize = 512;
+/// Maximum records on one machine that [`PeerEvidenceStore::residents_with`]
+/// judges. A larger machine is refused, not truncated.
+const MACHINE_RESIDENT_CAP: usize = 256;
 /// Maximum move watermarks.
 pub const WATERMARK_CAP: usize = 4096;
 /// Frozen V1 body discriminator.
@@ -993,6 +996,37 @@ impl PeerEvidenceStore {
                     .collect()
             })
             .unwrap_or_default()
+    }
+    /// Every stored record on `machine`, when `agent`'s own record there is
+    /// usable. The other records are not checked for usability: a revoked or
+    /// expired co-resident must reach the caller's #192 sweep, not vanish
+    /// from it. Agents that are moving away are left out. `None` when `agent`
+    /// has no usable record or the machine has more than
+    /// [`MACHINE_RESIDENT_CAP`] records.
+    pub(crate) fn residents_with(
+        &self,
+        agent: AgentId,
+        machine: MachineId,
+        now: u64,
+    ) -> Option<Vec<Arc<EvidenceView>>> {
+        self.usable(agent, machine, now)?;
+        let state = self.state.lock().ok()?;
+        let agents: Vec<_> = state
+            .by_machine
+            .range((machine.0, [0; 32])..=(machine.0, [255; 32]))
+            .take(MACHINE_RESIDENT_CAP + 1)
+            .map(|(_, a)| AgentId(*a))
+            .collect();
+        if agents.len() > MACHINE_RESIDENT_CAP {
+            return None;
+        }
+        Some(
+            agents
+                .iter()
+                .filter(|a| !state.suspended.contains(a))
+                .filter_map(|a| state.verified.get(a).cloned())
+                .collect(),
+        )
     }
     /// Whether a currently usable relationship record names this machine.
     pub(crate) fn has_machine(&self, machine: MachineId, now: u64) -> bool {
@@ -2017,6 +2051,28 @@ mod tests {
         let store =
             PeerEvidenceStore::open(dir.path(), EvidenceConfig::default(), p.clone(), NOW).unwrap();
         (dir, p, store)
+    }
+    // WHY (#2913): a truncated list could hide the co-resident that must deny
+    // the machine, so a machine over the cap gives no answer at all.
+    #[test]
+    fn residents_over_the_cap_are_refused_not_truncated() {
+        let p = Peer::new();
+        let (_dir, _policy, store) = setup(&p);
+        store
+            .ingest(p.record(NOW, NOW), IngestSource::Hello, NOW)
+            .unwrap();
+        let fill = |count: usize| {
+            let mut state = store.lock().unwrap();
+            for n in 0..count {
+                let mut id = [0; 32];
+                id[..8].copy_from_slice(&(n as u64).to_be_bytes());
+                state.by_machine.insert((p.m().0, id));
+            }
+        };
+        fill(MACHINE_RESIDENT_CAP - 1);
+        assert!(store.residents_with(p.a(), p.m(), NOW).is_some());
+        fill(MACHINE_RESIDENT_CAP);
+        assert!(store.residents_with(p.a(), p.m(), NOW).is_none());
     }
     /// WHY (x0x #1150 r7c, Codex NEW 3): the non-blocking point-of-use
     /// check is the pinned seam's and the bounded resolution's. Its policy
