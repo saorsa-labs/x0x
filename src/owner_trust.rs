@@ -44,6 +44,10 @@ use crate::revocation::RevocationSet;
 use crate::trust::{TrustContext, TrustDecision, TrustEvaluator};
 use crate::DiscoveredAgent;
 
+/// Longest time one call gate may wait for the evidence store. The call
+/// listener is a single task, so a slow read delays every other call frame.
+const CALL_EVIDENCE_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// The machine a usable ADR 0089 record gives for an agent (#2913).
 pub(crate) struct EvidencePairing {
     pub(crate) machine: MachineId,
@@ -1196,18 +1200,23 @@ impl OwnerTrust {
         self.live_checked_pairing(&view).await
     }
 
-    /// #2913: every agent that usable ADR 0089 records place on `machine`,
-    /// with its certificate expiry. Empty when the store cannot answer.
+    /// #2913: every agent that ADR 0089 records place on `machine`, with its
+    /// certificate expiry, when `caller` has a usable record there. Revoked
+    /// and expired co-residents are included, so the gate can deny on them
+    /// (#192). Empty when the store cannot give a complete answer.
     pub(crate) async fn evidence_agents_on_machine(
         &self,
+        caller: &AgentId,
         machine: &MachineId,
     ) -> Vec<(AgentId, Option<u64>)> {
         let Some((runtime, deadline)) = self.evidence_reader().await else {
             return Vec::new();
         };
         let views = runtime
-            .usable_on_machine_before(*machine, deadline)
+            .residents_with_before(*caller, *machine, deadline)
             .await
+            .ok()
+            .flatten()
             .unwrap_or_default();
         let mut agents = Vec::with_capacity(views.len());
         for view in views {
@@ -1218,7 +1227,8 @@ impl OwnerTrust {
         agents
     }
 
-    /// The loaded evidence store and the deadline for one read of it.
+    /// The loaded evidence store and the deadline for one read of it. The
+    /// wait for the startup load spends the same [`CALL_EVIDENCE_BUDGET`].
     async fn evidence_reader(
         &self,
     ) -> Option<(
@@ -1226,11 +1236,9 @@ impl OwnerTrust {
         tokio::time::Instant,
     )> {
         let runtime = self.evidence()?;
-        if !runtime.wait(0).await {
-            return None;
-        }
-        let deadline = tokio::time::Instant::now() + crate::dm::dm_attempt_timeout(None);
-        Some((runtime, deadline))
+        let deadline = tokio::time::Instant::now() + CALL_EVIDENCE_BUDGET;
+        let loaded = tokio::time::timeout_at(deadline, runtime.wait(0)).await;
+        (loaded == Ok(true)).then_some((runtime, deadline))
     }
 
     /// `view`'s pairing with the earliest certificate expiry known for it, or

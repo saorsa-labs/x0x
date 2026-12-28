@@ -479,22 +479,20 @@ impl EvidenceRuntime {
         .await
     }
 
-    /// Every usable record that names `machine`, read as in
+    /// [`PeerEvidenceStore::residents_with`], read as in
     /// [`Self::usable_before`].
-    pub(crate) async fn usable_on_machine_before(
+    pub(crate) async fn residents_with_before(
         self: &Arc<Self>,
+        agent: AgentId,
         machine: MachineId,
         deadline: tokio::time::Instant,
-    ) -> std::result::Result<Vec<Arc<EvidenceView>>, ()> {
+    ) -> std::result::Result<Option<Vec<Arc<EvidenceView>>>, ()> {
         self.read_before(deadline, move |runtime| {
+            if !runtime.is_ready() {
+                return None;
+            }
             let now = crate::dm_capability::now_unix_ms();
-            runtime
-                .store()
-                .map(|store| store.agents_on_machine(machine, usize::MAX))
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|agent| runtime.usable(agent, machine, now))
-                .collect()
+            runtime.store()?.residents_with(agent, machine, now)
         })
         .await
     }

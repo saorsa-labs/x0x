@@ -27880,14 +27880,16 @@ impl Agent {
         // caller may use ADR 0089 evidence. Co-resident agents known only
         // from evidence are judged too, because one denied agent must still
         // deny the machine (#192).
-        let caller_uncached = match call_caller {
-            Some(caller) => !discovery_cache.read().await.contains_key(caller),
-            None => false,
+        let uncached_caller = match call_caller {
+            Some(caller) if !discovery_cache.read().await.contains_key(caller) => Some(caller),
+            _ => None,
         };
         let mut known = Vec::new();
-        if caller_uncached {
-            known = owner_trust.evidence_agents_on_machine(machine_id).await;
-            if !known.iter().any(|(agent, _)| Some(agent) == call_caller) {
+        if let Some(caller) = uncached_caller {
+            known = owner_trust
+                .evidence_agents_on_machine(caller, machine_id)
+                .await;
+            if !known.iter().any(|(agent, _)| agent == caller) {
                 known.clear();
             }
         }

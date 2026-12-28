@@ -344,15 +344,16 @@ const UNVERIFIED_NOTICE_INTERVAL_MS: u64 = 1_000;
 /// notices, since each one goes to the whole network.
 const UNVERIFIED_REANNOUNCE_INTERVAL_MS: u64 = 30_000;
 
-/// Admit one `not_verified` notice to `caller`. Only trusted contacts reach
-/// this, which bounds the map.
-fn admit_unverified_notice(sent: &mut HashMap<AgentId, u64>, caller: AgentId, now_ms: u64) -> bool {
+/// Whether a `not_verified` notice to `caller` is due. The listener records
+/// the notice in `sent` only after the trust check, so that strangers can
+/// neither grow the map nor use up a trusted caller's notice.
+fn admit_unverified_notice(
+    sent: &mut HashMap<AgentId, u64>,
+    caller: &AgentId,
+    now_ms: u64,
+) -> bool {
     sent.retain(|_, at| now_ms.saturating_sub(*at) < UNVERIFIED_NOTICE_INTERVAL_MS);
-    if sent.contains_key(&caller) {
-        return false;
-    }
-    sent.insert(caller, now_ms);
-    true
+    !sent.contains_key(caller)
 }
 
 /// Announce our identity after a peer could not verify us, so that a retry
@@ -425,14 +426,17 @@ pub(in crate::server) async fn run_call_listener(state: Arc<AppState>) {
                 // not end the call that a verified copy started.
                 let notify = !known
                     && gate == Err(CallRefusal::NotVerified)
+                    && admit_unverified_notice(&mut notices, &msg.sender, now)
                     && crate::Agent::may_notify_unverified_caller(
                         state.agent.contacts(),
                         &state.agent.revocation_set(),
                         &msg.sender,
                         &msg.machine_id,
                     )
-                    .await
-                    && admit_unverified_notice(&mut notices, msg.sender, now);
+                    .await;
+                if notify {
+                    notices.insert(msg.sender, now);
+                }
                 let reply = notify.then(|| CallFrame::Hangup {
                     call_id: call_id.clone(),
                     media: *media,
@@ -593,10 +597,12 @@ mod tests {
     fn unverified_notice_is_limited_per_caller() {
         let (a, b) = (AgentId([1; 32]), AgentId([2; 32]));
         let mut sent = HashMap::new();
-        assert!(admit_unverified_notice(&mut sent, a, 10_000));
-        assert!(!admit_unverified_notice(&mut sent, a, 10_999));
-        assert!(admit_unverified_notice(&mut sent, b, 10_999));
-        assert!(admit_unverified_notice(&mut sent, a, 11_000));
+        assert!(admit_unverified_notice(&mut sent, &a, 10_000));
+        assert!(sent.is_empty(), "the check alone must not record a notice");
+        sent.insert(a, 10_000);
+        assert!(!admit_unverified_notice(&mut sent, &a, 10_999));
+        assert!(admit_unverified_notice(&mut sent, &b, 10_999));
+        assert!(admit_unverified_notice(&mut sent, &a, 11_000));
     }
 
     // WHY: at the in-flight cap a frame is shed without a task, and the
