@@ -584,6 +584,10 @@ pub struct DaemonConfig {
     /// Network transport limits (`[network]`).
     #[serde(default)]
     pub network: DaemonNetworkConfig,
+
+    /// Optional out-of-process companion plugin configurations (`[plugins.*]`).
+    #[serde(default)]
+    pub plugins: x0x_api::plugins::PluginsConfig,
 }
 
 /// Network transport settings (`[network]` in the daemon TOML).
@@ -1190,6 +1194,7 @@ impl Default for DaemonConfig {
             notify: super::webhook::NotifyConfig::default(),
             report: DaemonReportConfig::default(),
             network: DaemonNetworkConfig::default(),
+            plugins: x0x_api::plugins::PluginsConfig::default(),
         }
     }
 }

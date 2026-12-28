@@ -712,4 +712,26 @@ enabled = false
             "unexpected named path: {named_path:?}"
         );
     }
+
+    #[test]
+    fn plugins_fae_and_personal_helper_alias_parse_cleanly() {
+        for section in ["fae", "personal_helper"] {
+            let cfg_toml = format!(
+                "[plugins.{section}]\n\
+                 enabled = true\n\
+                 trigger_mode = \"wake_word\"\n\
+                 wake_word = \"hey fae\"\n\
+                 speaker = \"Chelsie\"\n"
+            );
+            let (cfg, findings) = analyze(&cfg_toml).expect("analyze config");
+            assert!(
+                findings.is_clean(),
+                "expected clean findings for [plugins.{section}], got: {:?}",
+                findings
+            );
+            let fae = cfg.plugins.fae.expect("plugins.fae parsed");
+            assert!(fae.enabled);
+            assert_eq!(fae.wake_word, "hey fae");
+        }
+    }
 }
