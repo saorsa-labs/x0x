@@ -426,6 +426,19 @@ pub(in crate::server) async fn list_contacts(
             })
             .collect()
     };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let revoked_agents: std::collections::HashSet<x0x::identity::AgentId> = {
+        let revocations = state.agent.revocation_set();
+        let set = revocations.read().await;
+        contacts
+            .iter()
+            .filter(|c| set.is_agent_revoked(&c.agent_id))
+            .map(|c| c.agent_id)
+            .collect()
+    };
     for c in contacts {
         // One busy read can take the whole evidence budget, so the rest of
         // the list must not each wait for it again.
@@ -438,16 +451,26 @@ pub(in crate::server) async fn list_contacts(
         let seen = discovery_snapshot.get(&c.agent_id);
         let self_name = seen
             .and_then(|s| s.self_name.clone())
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.trim().is_empty());
         let user_id_raw = seen.and_then(|s| s.user_id);
         let user_id = user_id_raw.map(|u| hex::encode(u.as_bytes()));
         let machine_id = seen
             .map(|s| s.machine_id)
             .filter(|m| m.0 != [0u8; 32])
             .map(|m| hex::encode(m.0));
-        let owner_label = match user_id_raw {
-            Some(uid) => state.names.label_for(&uid).await.ok().flatten(),
-            None => None,
+        let owner_label = match (user_id_raw, seen.and_then(|s| s.agent_certificate.as_ref())) {
+            (Some(uid), Some(cert))
+                if x0x::owner_trust::certificate_chains_to_owner(
+                    &uid,
+                    &c.agent_id,
+                    cert,
+                    revoked_agents.contains(&c.agent_id),
+                    now,
+                ) =>
+            {
+                state.names.label_for(&uid).await.ok().flatten()
+            }
+            _ => None,
         };
         entries.push(ContactEntry {
             agent_id: hex::encode(c.agent_id.0),
@@ -574,14 +597,33 @@ pub(in crate::server) async fn update_contact(
         None
     };
 
+    let validated_label = if let Some(ref raw) = req.label {
+        match x0x::contacts::validate_contact_label(raw) {
+            Ok(cleaned) => Some(cleaned),
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "ok": false, "error": e })),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
     if let Some(trust_level) = trust_level {
         store.set_trust(&agent_id, trust_level);
     }
     if let Some(identity_type) = identity_type {
         store.set_identity_type(&agent_id, identity_type);
     }
-    if let Some(label) = req.label {
-        store.set_label(&agent_id, Some(label));
+    if let Some(label) = validated_label {
+        if let Err(e) = store.set_label(&agent_id, label) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": e })),
+            );
+        }
     }
 
     drop(store);

@@ -1189,7 +1189,7 @@ pub(in crate::server) async fn import_agent_card(
             agent_id,
             trust_level: eff,
             label: local_label.or_else(|| {
-                if card.display_name.is_empty() {
+                if card.display_name.trim().is_empty() {
                     existing.as_ref().and_then(|c| c.label.clone())
                 } else {
                     Some(card.display_name.clone())

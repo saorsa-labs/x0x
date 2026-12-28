@@ -2333,7 +2333,7 @@ over `wait`: `wait_secs=0` with `wait=true` does not wait.
 | POST | `/contacts` | `x0x contacts add ...` | Add a contact |
 | POST | `/contacts/trust` | `x0x trust set ...` | Quick trust update |
 | POST | `/contacts/prune` | `x0x contacts prune [--dry-run <BOOL>] [--older-than-secs <SECONDS>]` | Count or remove unused `Unknown` contacts (durable owner token required). See [Who is a contact](#who-is-a-contact) |
-| PATCH | `/contacts/:agent_id` | `x0x contacts update ...` | Update trust or identity type |
+| PATCH | `/contacts/:agent_id` | `x0x contacts update ...` | Update trust, identity type, or local label (`""` clears) |
 | DELETE | `/contacts/:agent_id` | `x0x contacts remove <agent_id>` | Remove a contact |
 | POST | `/contacts/:agent_id/revoke` | `x0x contacts revoke ...` | Revoke a contact |
 | GET | `/contacts/:agent_id/revocations` | `x0x contacts revocations <agent_id>` | List revocations |

@@ -4709,15 +4709,18 @@ fn named_group_member_values(
     members
         .into_iter()
         .map(|m| {
-            serde_json::json!({
+            let mut row = serde_json::json!({
                 "agent_id": m.agent_id,
-                "user_id": m.user_id,
                 "role": m.role,
                 "state": m.state,
                 "display_name": m.display_name.clone().unwrap_or_else(|| info.display_name(&m.agent_id)),
                 "joined_at": m.joined_at,
                 "added_by": m.added_by,
-            })
+            });
+            if let Some(user_id) = &m.user_id {
+                row["user_id"] = serde_json::json!(user_id);
+            }
+            row
         })
         .collect()
 }
@@ -4741,9 +4744,8 @@ fn named_group_member_values_all(
     members
         .into_iter()
         .map(|m| {
-            serde_json::json!({
+            let mut row = serde_json::json!({
                 "agent_id": m.agent_id,
-                "user_id": m.user_id,
                 "role": m.role,
                 "state": m.state,
                 "display_name": m.display_name.clone().unwrap_or_else(|| info.display_name(&m.agent_id)),
@@ -4751,7 +4753,11 @@ fn named_group_member_values_all(
                 "added_by": m.added_by,
                 "removed_by": m.removed_by,
                 "updated_at": m.updated_at,
-            })
+            });
+            if let Some(user_id) = &m.user_id {
+                row["user_id"] = serde_json::json!(user_id);
+            }
+            row
         })
         .collect()
 }
