@@ -351,14 +351,14 @@ impl SeedShedder {
         stop: &CancellationToken,
     ) {
         let peers = linked_peers(network, seeds, pins, &self.recently_shed).await;
-        for peer in &peers {
-            network.unblock_reconnected_seed(&peer.peer_id).await;
-        }
         let shed = self.shed_one(network, seeds, &peers, stop).await;
         let open: Vec<LinkedPeer> = peers
             .into_iter()
             .filter(|p| Some(p.peer_id) != shed)
             .collect();
+        for peer in &open {
+            network.unblock_reconnected_seed(&peer.peer_id).await;
+        }
         network.record_seed_links(snapshot(&open, None));
     }
 
