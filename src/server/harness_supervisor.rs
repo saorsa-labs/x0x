@@ -14136,17 +14136,11 @@ mod tests {
             std::io::ErrorKind::InvalidInput,
             "batch file arguments are invalid",
         );
-        let msg = format_harness_spawn_error(
-            Path::new(
-                r"C:
-pm\claude.cmd",
-            ),
-            &err,
-        );
+        let msg = format_harness_spawn_error(Path::new(r"C:\npm\claude.cmd"), &err);
         assert!(msg.contains("Windows batch shim"), "{msg}");
         assert!(msg.contains("batch file arguments are invalid"), "{msg}");
 
-        let plain = format_harness_spawn_error(Path::new(r"C:in\claude.exe"), &err);
+        let plain = format_harness_spawn_error(Path::new(r"C:\bin\claude.exe"), &err);
         assert_eq!(plain, "batch file arguments are invalid");
 
         let report = format_wake_failure(

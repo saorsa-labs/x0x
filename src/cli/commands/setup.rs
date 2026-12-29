@@ -1587,13 +1587,17 @@ pub(crate) async fn run_with_runner<D: DaemonControl>(
     }
 
     if let Some((from, to)) = plan.test {
-        send_test_message(host, client.base_url(), from, to).await?;
-        writeln!(out, "Test message delivered: {from} → {to}.")?;
-        report.test_message = Some(TestReport {
-            from,
-            to,
-            delivered: true,
-        });
+        let from_connected = report.agents.iter().any(|a| a.label == from);
+        let to_connected = report.agents.iter().any(|a| a.label == to);
+        if from_connected && to_connected {
+            send_test_message(host, client.base_url(), from, to).await?;
+            writeln!(out, "Test message delivered: {from} → {to}.")?;
+            report.test_message = Some(TestReport {
+                from,
+                to,
+                delivered: true,
+            });
+        }
     }
     let int_outcome = integrations::apply(
         &int_env,
