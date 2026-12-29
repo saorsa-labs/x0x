@@ -1626,6 +1626,16 @@ enum HarnessSub {
         #[arg(long)]
         remove: bool,
     },
+    /// Probe a local ACP stdio agent binary via `initialize` (protocol v1) and print advertised `authMethods`.
+    AcpProbe {
+        /// Absolute path to the ACP agent executable.
+        bin_path: String,
+    },
+    /// Look up an agent in the ACP Registry and print its metadata without downloading or executing code.
+    Add {
+        /// Registry agent identifier (e.g. `goose`).
+        registry_id: String,
+    },
 }
 
 /// `x0x names` sub-actions.
@@ -4784,6 +4794,12 @@ async fn run(
             HarnessSub::Wakes { limit } => return commands::harness::wakes(name, *limit, format),
             HarnessSub::Setup { target, remove } => {
                 return commands::harness::setup(target, *remove)
+            }
+            HarnessSub::AcpProbe { bin_path } => {
+                return commands::harness::acp_probe(bin_path, format).await;
+            }
+            HarnessSub::Add { registry_id } => {
+                return commands::harness::add_from_registry(registry_id, format).await;
             }
             HarnessSub::Send {
                 from,

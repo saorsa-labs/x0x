@@ -42,6 +42,14 @@ Notes:
   - `droid` (0.53.0): only model-specific denylist `--disabled-tools`, no flag to disable MCP, plugins, hooks, or sessions, and `FACTORY_API_KEY` is in `NEVER_PASS_EXACT`.
   - `amp` (unverified, not installed) and `legacy` (`cursor`, frozen).
 
+### Deprecation ladder
+
+As `acp-stdio` matures for generic same-owner agent launches, built-in adapters follow this ladder:
+
+1. **Retained for cross-owner `text-only`:** `claude`, `pi`, and opt-in `omp` remain supported for verified cross-owner `text-only` wakes.
+2. **Deprecated first:** `legacy` (`cursor`) is frozen and deprecated first.
+3. **Deprecated after `acp-stdio` parity:** same-owner-only built-ins (`gemini`, `agy`, `codex`, `grok`, `droid`, and `amp`) will be deprecated once `acp-stdio` parity is proven. `acp-stdio` is strictly same-owner only.
+
 ## Choosing an adapter at enrol
 
 ```
