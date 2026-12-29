@@ -891,7 +891,7 @@ pub fn sole_member_in_being(members: &BTreeMap<String, GroupMember>, agent_hex: 
             GroupMemberState::Active | GroupMemberState::Pending
         ) {
             non_terminal += 1;
-            hit = hit || m.agent_id == agent_hex;
+            hit = hit || m.agent_id.eq_ignore_ascii_case(agent_hex);
         }
     }
     non_terminal == 1 && hit
@@ -924,7 +924,7 @@ pub fn sole_member_in_being_excluding_join_markers(
             GroupMemberState::Active | GroupMemberState::Pending
         ) {
             non_terminal += 1;
-            hit = hit || m.agent_id == agent_hex;
+            hit = hit || m.agent_id.eq_ignore_ascii_case(agent_hex);
         }
     }
     non_terminal == 1 && hit
@@ -2737,9 +2737,23 @@ impl GroupInfo {
         }
     }
 
+    fn resolve_member_key<'a>(&'a self, agent_id_hex: &str) -> Option<&'a str> {
+        if let Some((key, _)) = self.members_v2.get_key_value(agent_id_hex) {
+            return Some(key.as_str());
+        }
+        self.members_v2
+            .iter()
+            .find(|(key, member)| {
+                key.eq_ignore_ascii_case(agent_id_hex)
+                    || member.agent_id.eq_ignore_ascii_case(agent_id_hex)
+            })
+            .map(|(key, _)| key.as_str())
+    }
+
     /// Mark a member as Removed (soft delete — entry retained for audit).
     pub fn remove_member(&mut self, agent_id_hex: &str, removed_by: Option<String>) {
-        if let Some(m) = self.members_v2.get_mut(agent_id_hex) {
+        let key = self.resolve_member_key(agent_id_hex).map(str::to_string);
+        if let Some(m) = key.and_then(|k| self.members_v2.get_mut(&k)) {
             m.state = GroupMemberState::Removed;
             m.updated_at = now_millis();
             m.removed_by = removed_by;
@@ -2800,8 +2814,8 @@ impl GroupInfo {
     /// Check that a member is present and Active.
     #[must_use]
     pub fn has_active_member(&self, agent_id_hex: &str) -> bool {
-        self.members_v2
-            .get(agent_id_hex)
+        self.resolve_member_key(agent_id_hex)
+            .and_then(|k| self.members_v2.get(k))
             .is_some_and(GroupMember::is_active)
     }
 
@@ -2887,8 +2901,8 @@ impl GroupInfo {
     /// Returns the caller's effective role if they are an active member.
     #[must_use]
     pub fn caller_role(&self, agent_id_hex: &str) -> Option<GroupRole> {
-        self.members_v2
-            .get(agent_id_hex)
+        self.resolve_member_key(agent_id_hex)
+            .and_then(|k| self.members_v2.get(k))
             .filter(|m| m.is_active())
             .map(|m| m.role)
     }
@@ -3488,6 +3502,73 @@ mod tests {
         assert_eq!(
             leave_disposition(&info, &creator_hex),
             LeaveDisposition::SoleMemberDelete
+        );
+    }
+
+    #[test]
+    fn issue2935_member_lookup_matches_non_canonical_key_for_sole_owner() {
+        let creator_hex = hex::encode([1u8; 32]);
+        let creator_upper = creator_hex.to_ascii_uppercase();
+        let mut info = GroupInfo::new("T".into(), String::new(), agent(1), "aa".repeat(16));
+        let mut owner = info.members_v2.remove(&creator_hex).expect("creator entry");
+        owner.role = GroupRole::Owner;
+        owner.agent_id = creator_upper.clone();
+        info.members_v2.insert(creator_upper, owner);
+
+        assert!(info.has_active_member(&creator_hex));
+        assert_eq!(info.caller_role(&creator_hex), Some(GroupRole::Owner));
+        assert_eq!(
+            leave_disposition(&info, &creator_hex),
+            LeaveDisposition::SoleMemberDelete
+        );
+
+        let mut mismatched = GroupInfo::new("T".into(), String::new(), agent(1), "bb".repeat(16));
+        let mut owner = mismatched
+            .members_v2
+            .remove(&creator_hex)
+            .expect("creator entry");
+        owner.role = GroupRole::Owner;
+        mismatched
+            .members_v2
+            .insert("legacy-owner-key".to_string(), owner);
+
+        assert!(mismatched.has_active_member(&creator_hex));
+        assert_eq!(mismatched.caller_role(&creator_hex), Some(GroupRole::Owner));
+        assert_eq!(
+            leave_disposition(&mismatched, &creator_hex),
+            LeaveDisposition::SoleMemberDelete
+        );
+        mismatched.remove_member(&creator_hex, Some(creator_hex.clone()));
+        assert!(!mismatched.has_active_member(&creator_hex));
+    }
+
+    #[test]
+    fn issue2936_moderator_can_leave_when_owner_or_admin_remains() {
+        let owner_hex = hex::encode([1u8; 32]);
+        let mod_hex = hex::encode([2u8; 32]);
+
+        let mut with_owner = GroupInfo::new("T".into(), String::new(), agent(1), "aa".repeat(16));
+        with_owner.set_member_role(&owner_hex, GroupRole::Owner);
+        with_owner.add_member(
+            mod_hex.clone(),
+            GroupRole::Moderator,
+            Some(owner_hex.clone()),
+            None,
+        );
+        assert_eq!(
+            leave_disposition(&with_owner, &mod_hex),
+            LeaveDisposition::Proceed
+        );
+        assert_eq!(
+            leave_disposition(&with_owner, &owner_hex),
+            LeaveDisposition::LastAdminBlocked
+        );
+
+        let mut with_admin = with_owner.clone();
+        with_admin.set_member_role(&owner_hex, GroupRole::Admin);
+        assert_eq!(
+            leave_disposition(&with_admin, &mod_hex),
+            LeaveDisposition::Proceed
         );
     }
 
