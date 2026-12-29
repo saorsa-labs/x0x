@@ -33,6 +33,14 @@ pub(crate) struct BandwidthStats {
     pub(crate) card_withheld_withdrawn_cutoff: AtomicU64,
     /// Cards refused at ingest because they had already expired.
     pub(crate) card_refused_expired: AtomicU64,
+    /// Cards refused at ingest because their timestamps were malformed or out of bounds.
+    pub(crate) card_refused_invalid_timestamp: AtomicU64,
+    /// Cards refused at ingest by authority, delegation, or revision rules.
+    pub(crate) card_refused_authority: AtomicU64,
+    /// Cards dropped because they did not map to the shard topic they arrived on.
+    pub(crate) card_refused_shard_mismatch: AtomicU64,
+    /// Cards refused because the signer already held its per-shard quota.
+    pub(crate) card_refused_quota_refused: AtomicU64,
     pub(crate) outbox_retries: AtomicU64,
     /// Obligations made due at once because the member reconnected.
     pub(crate) outbox_reconnect_retries: AtomicU64,

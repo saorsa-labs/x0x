@@ -233,6 +233,7 @@ async fn an_expired_digest_entry_is_not_pulled() -> Result<()> {
         revision: 1,
         state_hash: "00".repeat(32),
         expires_at,
+        proven: false,
     };
     let digest = DirectoryMessage::Digest {
         shard,
@@ -326,6 +327,7 @@ async fn a_member_answers_a_pull_with_the_owners_card_or_not_at_all() -> Result<
         &hex::encode(state.agent.agent_id().as_bytes()),
         GroupRole::Admin,
     );
+    info.state_revision = info.state_revision.saturating_add(1);
     delegate_to_local(&mut info, &state, &owner);
     hold(&state, &info).await;
     respond_to_pull(&state, ShardKind::Id, shard, &ids, None).await;

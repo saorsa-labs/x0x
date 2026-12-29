@@ -64,6 +64,7 @@ fn make_card(
         signature: String::new(),
         delegation: None,
         delegation_floor: None,
+        creation_nonce: None,
     }
 }
 
@@ -274,18 +275,21 @@ fn pull_targets_finds_missing_and_stale() {
             revision: 5,
             state_hash: "h5".into(),
             expires_at: 100_000,
+            proven: false,
         },
         DigestEntry {
             group_id: "g2".into(), // local rev 3, peer rev 7 → pull stale
             revision: 7,
             state_hash: "h7".into(),
             expires_at: 100_000,
+            proven: false,
         },
         DigestEntry {
             group_id: "g3".into(), // unknown locally → pull missing
             revision: 1,
             state_hash: "h1".into(),
             expires_at: 100_000,
+            proven: false,
         },
     ];
     let pulls = cache.pull_targets(ShardKind::Tag, 1, &peer);
@@ -333,6 +337,7 @@ fn directory_message_roundtrip_all_variants() {
             revision: 1,
             state_hash: "h1".into(),
             expires_at: 100_000,
+            proven: false,
         }],
     };
     let parsed = DirectoryMessage::decode(&digest_msg.encode()).unwrap();

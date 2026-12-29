@@ -557,15 +557,30 @@ class InstallManifestVerifyTests(unittest.TestCase):
             fake_bin / "curl",
             f"""#!/usr/bin/env sh
 OUT=""
+HDR=""
 URL=""
 while [ $# -gt 0 ]; do
     case "$1" in
         -o) shift; OUT="$1" ;;
+        -D) shift; HDR="$1" ;;
         http*) URL="$1" ;;
     esac
     shift
 done
-{log_line}if [ -n "$OUT" ]; then
+{log_line}if [ -n "$HDR" ]; then
+    case "$URL" in
+        *github.com/*/releases/latest)
+            LATEST_TAG="{tag or ''}"
+            if [ -n "$LATEST_TAG" ]; then
+                printf "HTTP/2 302\r\nlocation: https://github.com/saorsa-labs/x0x/releases/tag/%s\r\n\r\n" "$LATEST_TAG" > "$HDR"
+            else
+                printf "HTTP/2 200\r\n\r\n" > "$HDR"
+            fi
+            exit 0
+            ;;
+    esac
+fi
+if [ -n "$OUT" ]; then
     case "$URL" in
 {tag_serve}{missing_patterns}{serve}        *) exit 1 ;;
     esac
@@ -944,8 +959,8 @@ esac
         # (offline, rate-limited) or answers without a tag_name: nothing is
         # installed and no release byte executes.
         for tag, needle in (
-            (None, "download failed"),
-            ("", "could not resolve the latest release tag"),
+            (None, "could not find the latest x0x release"),
+            ("", "could not find the latest x0x release"),
         ):
             with self.subTest(tag=tag or "empty"), tempfile.TemporaryDirectory() as tmpdir:
                 rc, output, probe_calls, bin_dir = self.run_installer(

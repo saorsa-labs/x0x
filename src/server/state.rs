@@ -383,6 +383,12 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub(super) skip_legacy_dm_bus: bool,
 
+    /// Re-enable publishing signed public group cards to the legacy global
+    /// discovery topic (`x0x.discovery.groups`). Default `false`; the listener
+    /// stays active to ingest cards from older peers.
+    #[serde(default)]
+    pub(super) legacy_group_discovery_publish: bool,
+
     /// Reveal parked / post-launch features in CLI help, tree, and GUI (`show_parked`).
     /// Default `false`. Overridden by `X0X_SHOW_PARKED`.
     #[serde(default)]
@@ -1172,6 +1178,7 @@ impl Default for DaemonConfig {
             observed_prefix_enabled: false,
             typing_indicators_enabled: false,
             skip_legacy_dm_bus: false,
+            legacy_group_discovery_publish: false,
             show_parked: false,
             update: DaemonUpdateConfig::default(),
             history: default_history_config(),
@@ -2171,6 +2178,8 @@ pub(super) struct AppState {
     pub(super) ws_slow_close_flush: Duration,
     /// #2879: sender opt-in for `POST /direct/typing`.
     pub(super) typing_indicators_enabled: bool,
+    /// Opt-in to publish signed public group cards to `x0x.discovery.groups`.
+    pub(super) legacy_group_discovery_publish: bool,
     pub(super) api_address: SocketAddr,
     /// Daemon data directory — where the upgrade handoff/intent file and
     /// `UPGRADE_FAILED` artifact live (#261).

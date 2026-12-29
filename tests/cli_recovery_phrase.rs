@@ -187,3 +187,70 @@ fn cli_recovery_piped_stdin_recover_inspect_verify_and_from_seed_stdin() {
     let argv_err = String::from_utf8_lossy(&argv_out.stderr);
     assert!(argv_err.contains("deprecated"), "{argv_err}");
 }
+
+#[test]
+fn cli_user_id_inspect_verify_phrase_fails_when_key_missing() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let plain = run_x0x(dir.path(), &["user-id", "inspect"], None);
+    assert!(
+        plain.status.success(),
+        "plain inspect on fresh install must succeed: {}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+    let plain_out = String::from_utf8_lossy(&plain.stdout);
+    assert!(plain_out.contains("no owner key yet"), "{plain_out}");
+
+    for args in [
+        &["user-id", "inspect", "--verify-phrase"][..],
+        &["--json", "user-id", "inspect", "--verify-phrase"][..],
+    ] {
+        let out = run_x0x(dir.path(), args, None);
+        assert!(
+            !out.status.success(),
+            "expected {args:?} to fail when user.key is missing; stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stderr.contains("no user identity file"), "{stderr}");
+        assert!(!stdout.contains("no owner key yet"), "{stdout}");
+    }
+}
+
+#[test]
+fn cli_user_id_inspect_errors_when_owned_install_is_missing_user_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let x0x_home = dir.path().join(".x0x");
+    std::fs::create_dir_all(&x0x_home).unwrap();
+    std::fs::write(
+        x0x_home.join("owner.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "user_id": "0deee5c515e8d6b885d6ca771ea602c86b5e4d75873bfedf25f071c1e2092c59",
+            "key_source": "phrase-v1"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    for args in [
+        &["user-id", "inspect"][..],
+        &["--json", "user-id", "inspect"][..],
+        &["user-id", "inspect", "--verify-phrase"][..],
+    ] {
+        let out = run_x0x(dir.path(), args, None);
+        assert!(
+            !out.status.success(),
+            "expected {args:?} to fail when owner.json exists without user.key; stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stderr.contains("install is owned by 0deee5c515e8"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("user key is missing"), "{stderr}");
+        assert!(!stdout.contains("no owner key yet"), "{stdout}");
+    }
+}

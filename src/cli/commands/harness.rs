@@ -8624,15 +8624,277 @@ impl HookTarget {
     }
 }
 
-fn default_fallback_bin_dirs(home: &Path) -> Vec<PathBuf> {
+pub(crate) fn user_fallback_bin_dirs(home: &Path) -> Vec<PathBuf> {
     vec![
         home.join(".local/bin"),
         home.join(".claude/local"),
         home.join(".bun/bin"),
         home.join(".antigravity/antigravity/bin"),
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/usr/local/bin"),
     ]
+}
+
+pub(crate) fn default_fallback_bin_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut dirs = user_fallback_bin_dirs(home);
+    dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    dirs.push(PathBuf::from("/usr/local/bin"));
+    dirs
+}
+
+#[cfg(all(unix, not(test)))]
+const LOGIN_SHELL_PROBE_TIMEOUT_SECS: u64 = 5;
+
+#[cfg(all(unix, not(test)))]
+static LOGIN_SHELL_BIN_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<String, Option<PathBuf>>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(unix)]
+fn is_safe_bare_bin_name(bin: &str) -> bool {
+    let bytes = bin.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+#[cfg(unix)]
+fn is_safe_probed_bin_target(bin_path: &Path) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let Ok(canonical) = std::fs::canonicalize(bin_path) else {
+        return false;
+    };
+    let Ok(meta) = std::fs::metadata(&canonical) else {
+        return false;
+    };
+    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+        return false;
+    }
+    if meta.permissions().mode() & 0o002 != 0 {
+        return false;
+    }
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid && meta.uid() != 0 {
+        return false;
+    }
+    let Some(canonical_parent) = canonical.parent() else {
+        return false;
+    };
+    let Ok(canonical_parent_meta) = std::fs::metadata(canonical_parent) else {
+        return false;
+    };
+    if canonical_parent_meta.permissions().mode() & 0o002 != 0 {
+        return false;
+    }
+    if let Some(link_parent) = bin_path.parent() {
+        if link_parent != canonical_parent {
+            let Ok(link_parent_meta) = std::fs::metadata(link_parent) else {
+                return false;
+            };
+            if link_parent_meta.permissions().mode() & 0o002 != 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
+fn validate_probed_harness_bin(bin: &str, bin_path: &Path) -> bool {
+    if !x0x_api::harness::is_builtin_bin_exact(bin) || !bin_path.is_absolute() {
+        return false;
+    }
+    if bin_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    x0x_api::harness::harness_bin_name_matches(bin_path, bin)
+        && is_executable_file(bin_path)
+        && is_safe_probed_bin_target(bin_path)
+}
+
+#[cfg(unix)]
+fn build_login_shell_probe_args(bin: &str) -> Option<Vec<std::ffi::OsString>> {
+    if !x0x_api::harness::is_builtin_bin_exact(bin) || !is_safe_bare_bin_name(bin) {
+        return None;
+    }
+    Some(vec![
+        std::ffi::OsString::from("-lc"),
+        std::ffi::OsString::from(r#"command -v -- "$1""#),
+        std::ffi::OsString::from("x0x"),
+        std::ffi::OsString::from(bin),
+    ])
+}
+
+#[cfg(unix)]
+fn parse_login_shell_probe_output(bin: &str, stdout: &[u8]) -> Option<PathBuf> {
+    if !x0x_api::harness::is_builtin_bin_exact(bin) {
+        return None;
+    }
+    let text = std::str::from_utf8(stdout).ok()?;
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.len() != 1 {
+        return None;
+    }
+    let candidate = PathBuf::from(lines[0]);
+    validate_probed_harness_bin(bin, &candidate).then_some(candidate)
+}
+
+#[cfg(all(unix, not(test)))]
+fn resolve_login_shell() -> PathBuf {
+    if let Some(shell) = std::env::var_os("SHELL") {
+        let p = PathBuf::from(shell);
+        if p.is_absolute() && is_executable_file(&p) {
+            return p;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let zsh = PathBuf::from("/bin/zsh");
+        if is_executable_file(&zsh) {
+            return zsh;
+        }
+    }
+    PathBuf::from("/bin/sh")
+}
+
+#[cfg(unix)]
+fn run_login_shell_probe_blocking(
+    shell: &Path,
+    bin: &str,
+    timeout: std::time::Duration,
+) -> Option<PathBuf> {
+    use std::io::Read as _;
+
+    let args = build_login_shell_probe_args(bin)?;
+    let mut child = std::process::Command::new(shell)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.take(4096).read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let status = status?;
+    if !status.success() {
+        return None;
+    }
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let output = rx.recv_timeout(remaining).ok()?;
+    parse_login_shell_probe_output(bin, &output)
+}
+
+#[cfg(all(unix, not(test)))]
+fn probe_login_shell_bin_blocking(bin: &str) -> Option<PathBuf> {
+    if !x0x_api::harness::is_builtin_bin_exact(bin) {
+        return None;
+    }
+    let cache = LOGIN_SHELL_BIN_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let cached = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(bin)
+        .cloned();
+    if let Some(entry) = cached {
+        match entry {
+            Some(path) if validate_probed_harness_bin(bin, &path) => return Some(path),
+            None => return None,
+            Some(_) => {
+                cache.lock().unwrap_or_else(|e| e.into_inner()).remove(bin);
+            }
+        }
+    }
+    let shell = resolve_login_shell();
+    let found = run_login_shell_probe_blocking(
+        &shell,
+        bin,
+        std::time::Duration::from_secs(LOGIN_SHELL_PROBE_TIMEOUT_SECS),
+    );
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(bin.to_string(), found.clone());
+    found
+}
+
+#[cfg(not(all(unix, not(test))))]
+fn probe_login_shell_bin_blocking(_bin: &str) -> Option<PathBuf> {
+    None
+}
+
+pub(crate) fn harness_bin_findable_for_wake_with<F>(
+    bin: &str,
+    path_env: Option<&OsStr>,
+    fallback_dirs: &[PathBuf],
+    probe: F,
+) -> bool
+where
+    F: FnOnce(&str) -> Option<PathBuf>,
+{
+    if find_bin_in_search_dirs(bin, path_env, fallback_dirs) {
+        return true;
+    }
+    probe(bin).is_some_and(|found| {
+        #[cfg(unix)]
+        {
+            validate_probed_harness_bin(bin, &found)
+        }
+        #[cfg(not(unix))]
+        {
+            found.is_absolute()
+                && profile_bin_name_matches(&found, bin)
+                && is_executable_file(&found)
+        }
+    })
+}
+
+pub(crate) fn harness_bin_findable_for_wake_in(
+    bin: &str,
+    path_env: Option<&OsStr>,
+    fallback_dirs: &[PathBuf],
+    allow_login_shell_probe: bool,
+) -> bool {
+    harness_bin_findable_for_wake_with(bin, path_env, fallback_dirs, |b| {
+        if allow_login_shell_probe {
+            probe_login_shell_bin_blocking(b)
+        } else {
+            None
+        }
+    })
 }
 
 pub(crate) fn harness_bin_findable_for_wake(bin: &str) -> bool {
@@ -8647,7 +8909,7 @@ pub(crate) fn harness_bin_findable_for_wake(bin: &str) -> bool {
                 PathBuf::from("/usr/local/bin"),
             ]
         });
-    find_bin_in_search_dirs(bin, path_env.as_deref(), &fallback_dirs)
+    harness_bin_findable_for_wake_in(bin, path_env.as_deref(), &fallback_dirs, true)
 }
 
 fn find_bin_in_search_dirs(bin: &str, path_env: Option<&OsStr>, fallback_dirs: &[PathBuf]) -> bool {
@@ -9540,6 +9802,167 @@ mod tests {
             &[],
             false
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn harness_bin_findable_for_wake_uses_login_shell_probe_only_after_search_dirs_miss() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let empty_path = temp.path().join("empty-path");
+        let fallback_dir = temp.path().join("fallback");
+        let probed_dir = temp.path().join("nvm/bin");
+        std::fs::create_dir_all(&empty_path).unwrap();
+        std::fs::create_dir_all(&fallback_dir).unwrap();
+        std::fs::create_dir_all(&probed_dir).unwrap();
+
+        let probed_bin = probed_dir.join("gemini");
+        std::fs::write(&probed_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&probed_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut probe_calls = 0usize;
+        assert!(!harness_bin_findable_for_wake_with(
+            "gemini",
+            Some(empty_path.as_os_str()),
+            std::slice::from_ref(&fallback_dir),
+            |_| {
+                probe_calls += 1;
+                None
+            },
+        ));
+        assert_eq!(probe_calls, 1);
+
+        assert!(harness_bin_findable_for_wake_with(
+            "gemini",
+            Some(empty_path.as_os_str()),
+            std::slice::from_ref(&fallback_dir),
+            |_| {
+                probe_calls += 1;
+                Some(probed_bin.clone())
+            },
+        ));
+        assert_eq!(probe_calls, 2);
+
+        let wrong_bin = probed_dir.join("claude");
+        std::fs::write(&wrong_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&wrong_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!harness_bin_findable_for_wake_with(
+            "gemini",
+            Some(empty_path.as_os_str()),
+            std::slice::from_ref(&fallback_dir),
+            |_| Some(wrong_bin.clone()),
+        ));
+
+        let fallback_bin = fallback_dir.join("gemini");
+        std::fs::write(&fallback_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fallback_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(harness_bin_findable_for_wake_with(
+            "gemini",
+            Some(empty_path.as_os_str()),
+            std::slice::from_ref(&fallback_dir),
+            |_| {
+                panic!("probe must not run when fallback dir already resolves the binary");
+            },
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocking_login_shell_probe_bounds_grandchild_holding_stdout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let target_dir = temp.path().join("custom/bin");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let target_bin = target_dir.join("gemini");
+        std::fs::write(&target_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&target_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_shell = temp.path().join("fake-grandchild-shell.sh");
+        std::fs::write(
+            &fake_shell,
+            format!(
+                "#!/bin/sh\nsleep 5 &\nprintf '%s\\n' '{}'\nexit 0\n",
+                target_bin.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let found = run_login_shell_probe_blocking(
+                &fake_shell,
+                "gemini",
+                std::time::Duration::from_millis(200),
+            );
+            let _ = tx.send(found);
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(2)),
+            Ok(None),
+            "grandchild holding stdout must time out promptly"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocking_login_shell_probe_returns_found_bin_and_enforces_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let target_dir = temp.path().join("custom/bin");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let target_bin = target_dir.join("gemini");
+        std::fs::write(&target_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&target_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_shell = temp.path().join("fake-shell.sh");
+        std::fs::write(
+            &fake_shell,
+            format!(
+                "#!/bin/sh\nif [ \"$4\" = \"gemini\" ]; then\n  printf '%s\\n' '{}'\n  exit 0\nfi\nexit 1\n",
+                target_bin.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(
+            run_login_shell_probe_blocking(
+                &fake_shell,
+                "gemini",
+                std::time::Duration::from_secs(2)
+            ),
+            Some(target_bin)
+        );
+        assert_eq!(
+            run_login_shell_probe_blocking(
+                &fake_shell,
+                "claude",
+                std::time::Duration::from_secs(2)
+            ),
+            None
+        );
+
+        let slow_shell = temp.path().join("slow-shell.sh");
+        std::fs::write(&slow_shell, "#!/bin/sh\nexec sleep 5\n").unwrap();
+        std::fs::set_permissions(&slow_shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let found = run_login_shell_probe_blocking(
+                &slow_shell,
+                "gemini",
+                std::time::Duration::from_millis(120),
+            );
+            let _ = tx.send(found);
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(2)),
+            Ok(None),
+            "blocking probe must honour timeout"
+        );
     }
 
     #[cfg(unix)]

@@ -131,6 +131,12 @@ pub(crate) struct Host {
     /// Holds the agents' config files.
     home: PathBuf,
     path_var: Option<OsString>,
+    /// Extra directories checked when deciding if a wake can find an agent
+    /// binary that is not on `path_var`.
+    wake_fallback_dirs: Vec<PathBuf>,
+    /// Whether wake lookup may run the Unix login-shell probe after `path_var`
+    /// and `wake_fallback_dirs` miss.
+    allow_login_shell_probe: bool,
     cwd: PathBuf,
     exe: Option<PathBuf>,
     env: BTreeMap<String, String>,
@@ -145,6 +151,7 @@ impl Host {
             None => user_id::default_user_key_path()?,
         };
         let home = dirs::home_dir().context("cannot determine home directory")?;
+        let wake_fallback_dirs = harness::default_fallback_bin_dirs(&home);
         Ok(Self {
             instance: instance.map(str::to_string),
             api: api.map(str::to_string),
@@ -152,12 +159,23 @@ impl Host {
             data_dir: resolve_data_dir(instance)?,
             home,
             path_var: std::env::var_os("PATH"),
+            wake_fallback_dirs,
+            allow_login_shell_probe: true,
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             exe: harness::current_x0x_exe().ok(),
             env: integrations::snapshot_relevant_env(),
             owner_load_wait: Duration::from_secs(10),
             test_timeout: Duration::from_secs(15),
         })
+    }
+
+    fn harness_bin_findable_for_wake(&self, bin: &str) -> bool {
+        harness::harness_bin_findable_for_wake_in(
+            bin,
+            self.path_var.as_deref(),
+            &self.wake_fallback_dirs,
+            self.allow_login_shell_probe,
+        )
     }
 
     pub(crate) fn integration_env(&self) -> integrations::IntegrationEnv {
@@ -695,11 +713,18 @@ struct Agent {
     target: &'static HookTarget,
     bin: String,
     cli: Option<PathBuf>,
+    wake_findable: bool,
 }
 
 impl Agent {
     fn label(&self) -> &'static str {
         self.target.label
+    }
+
+    /// True when the program cannot be found for a wake and there is no
+    /// active/unchecked enrolment to preserve, so setup will skip it.
+    fn will_skip(&self, state: &Enrolment) -> bool {
+        !self.wake_findable && matches!(state, Enrolment::None | Enrolment::Stale(_))
     }
 }
 
@@ -744,7 +769,13 @@ fn select_agents(host: &Host, requested: &[String]) -> Result<Selection> {
             selection.not_found.push(target.label);
             continue;
         }
-        selection.agents.push(Agent { target, bin, cli });
+        let wake_findable = cli.is_some() || host.harness_bin_findable_for_wake(&bin);
+        selection.agents.push(Agent {
+            target,
+            bin,
+            cli,
+            wake_findable,
+        });
     }
     Ok(selection)
 }
@@ -934,6 +965,7 @@ struct Plan {
     workdirs: Vec<(&'static str, PathBuf)>,
     wake_off: Vec<&'static str>,
     hooks: Vec<PathBuf>,
+    skipped_agents: Vec<(&'static str, String)>,
     test: Option<(&'static str, &'static str)>,
 }
 
@@ -978,7 +1010,14 @@ fn make_plan(
     let mut enrol = Vec::new();
     let mut workdirs = Vec::new();
     let mut wake_off = Vec::new();
+    let mut skipped_agents = Vec::new();
+    let mut active_labels = Vec::new();
     for (agent, state) in selection.agents.iter().zip(&looked.enrolments) {
+        if agent.will_skip(state) {
+            skipped_agents.push((agent.label(), agent.bin.clone()));
+            continue;
+        }
+        active_labels.push(agent.label());
         match state {
             Enrolment::None | Enrolment::Stale(_) => {
                 enrol.push(agent.label());
@@ -997,16 +1036,19 @@ fn make_plan(
             Enrolment::Active { .. } | Enrolment::Unchecked => {}
         }
     }
-    let hooks = looked
-        .hooks
+    let hooks = selection
+        .agents
         .iter()
-        .filter_map(|hook| match hook {
+        .zip(&looked.enrolments)
+        .zip(&looked.hooks)
+        .filter(|((agent, state), _)| !agent.will_skip(state))
+        .filter_map(|((_, _), hook)| match hook {
             HookPlan::MigrateRemove(path) => Some(path.clone()),
             _ => None,
         })
         .collect();
-    let test = match selection.agents.as_slice() {
-        [from, to, ..] if !options.no_test => Some((from.label(), to.label())),
+    let test = match active_labels.as_slice() {
+        [from, to, ..] if !options.no_test => Some((*from, *to)),
         _ => None,
     };
     Plan {
@@ -1018,6 +1060,7 @@ fn make_plan(
         workdirs,
         wake_off,
         hooks,
+        skipped_agents,
         test,
     }
 }
@@ -1210,6 +1253,9 @@ fn print_looked(
     for agent in &selection.agents {
         let place = match &agent.cli {
             Some(cli) => cli.display().to_string(),
+            None if agent.wake_findable => {
+                format!("`{}` is not on PATH (available for wake)", agent.bin)
+            }
             None => format!(
                 "`{}` is not on PATH; skipped unless already enrolled",
                 agent.bin
@@ -1263,6 +1309,7 @@ fn print_plan(
     host: &Host,
     plan: &Plan,
     looked: &Looked,
+    selection: &Selection,
     options: &Options,
 ) -> Result<()> {
     let mut steps: Vec<String> = Vec::new();
@@ -1357,7 +1404,21 @@ fn print_plan(
             }
         }
     }
-    for hook in &looked.hooks {
+    for (label, bin) in &plan.skipped_agents {
+        writeln!(
+            out,
+            "Setup will skip {label}: the program `{bin}` is not installed on this computer."
+        )?;
+    }
+    for ((agent, state), hook) in selection
+        .agents
+        .iter()
+        .zip(&looked.enrolments)
+        .zip(&looked.hooks)
+    {
+        if agent.will_skip(state) {
+            continue;
+        }
         if let HookPlan::Unreadable(path, why) = hook {
             writeln!(
                 out,
@@ -1366,7 +1427,7 @@ fn print_plan(
             )?;
         }
     }
-    if looked.enrolments.is_empty() {
+    if plan.skipped_agents.len() == looked.enrolments.len() {
         let has_owner_key = matches!(looked.key, OwnerKey::Present { .. });
         writeln!(out)?;
         writeln!(
@@ -1503,7 +1564,7 @@ pub(crate) async fn run_with_runner<D: DaemonControl>(
         OwnerPlan::Existing
     };
     let plan = make_plan(host, &looked, &selection, options, owner_plan);
-    print_plan(out, host, &plan, &looked, options)?;
+    print_plan(out, host, &plan, &looked, &selection, options)?;
     let planned_integrations =
         integrations::plan_and_print(&int_env, options, effective_interactive, out)?;
 
@@ -1515,7 +1576,7 @@ pub(crate) async fn run_with_runner<D: DaemonControl>(
         report.dry_run = true;
         report.agents = planned_agents(host, &selection, &looked, options);
         report.integrations = planned_integrations;
-        if selection.agents.is_empty() {
+        if report.agents.is_empty() {
             let x0x = host.x0x_command();
             let has_owner_key = matches!(looked.key, OwnerKey::Present { .. });
             report
@@ -1640,6 +1701,7 @@ fn planned_agents(
         .iter()
         .zip(&looked.enrolments)
         .zip(&looked.hooks)
+        .filter(|((agent, state), _)| !agent.will_skip(state))
         .map(|((agent, state), hook)| {
             let (enrolled, auto_wake, existing_cwd) = match state {
                 Enrolment::Active { auto_wake, entry } => (
@@ -2000,10 +2062,7 @@ async fn connect_agent(
     // Setup can be asked for an agent by name even when its program is not
     // installed. Enrolling it would report an agent that cannot answer, so
     // skip it with a clear line and carry on with the other agents.
-    if agent.cli.is_none()
-        && matches!(enrolment_state, Enrolment::None | Enrolment::Stale(_))
-        && !crate::cli::commands::harness::harness_bin_findable_for_wake(&agent.bin)
-    {
+    if agent.will_skip(&enrolment_state) {
         writeln!(
             out,
             "Skipped {label}: the program `{}` is not installed on this computer, so {label} was not connected. Install it, then run `{} setup` again.",
@@ -2824,6 +2883,7 @@ mod tests {
         }
         let world = Arc::new(Mutex::new(World::default()));
         let (url, shutdown) = serve(Arc::clone(&world)).await;
+        let wake_fallback_dirs = harness::user_fallback_bin_dirs(&home);
         let host = Host {
             instance: None,
             api: None,
@@ -2831,6 +2891,8 @@ mod tests {
             data_dir: dir.path().join("data"),
             home,
             path_var: Some(bin.clone().into_os_string()),
+            wake_fallback_dirs,
+            allow_login_shell_probe: false,
             cwd: dir.path().to_path_buf(),
             exe: Some(bin.join("x0x")),
             env: BTreeMap::new(),
@@ -3580,6 +3642,7 @@ mod tests {
             out.contains("Skipped gemini: the program `gemini` is not installed"),
             "{out}"
         );
+        assert!(!out.contains("Enrol gemini"), "{out}");
         assert!(!out.contains("connected because you named it"), "{out}");
 
         let options = Options {
@@ -3590,6 +3653,85 @@ mod tests {
         let (result, _) = rig.run(&options, &mut Script::default()).await;
         let error = format!("{:#}", result.unwrap_err());
         assert!(error.contains("unknown agent \"codex\""), "{error}");
+    }
+
+    #[tokio::test]
+    async fn missing_named_agent_is_not_planned_on_dry_run_and_does_not_prompt_when_nothing_else_changes(
+    ) {
+        let mut fresh = rig(&["x0x"]).await;
+        let dry_run = Options {
+            dry_run: true,
+            agents: vec!["gemini".to_string()],
+            ..Options::default()
+        };
+        let (result, out) = fresh.run(&dry_run, &mut Script::default()).await;
+        let report = result.unwrap();
+        assert!(report.dry_run);
+        assert!(
+            report.agents.is_empty(),
+            "missing agent must not be Planned: {:?}",
+            report.agents
+        );
+        assert!(
+            out.contains("Setup will skip gemini: the program `gemini` is not installed"),
+            "{out}"
+        );
+        assert!(!out.contains("Enrol gemini"), "{out}");
+
+        fresh.run_yes().await;
+        let mut script = Script::default();
+        let non_interactive = Options {
+            agents: vec!["gemini".to_string()],
+            ..Options::default()
+        };
+        let (result, out) = fresh.run(&non_interactive, &mut script).await;
+        let report = result.unwrap();
+        assert!(
+            script.asked.is_empty(),
+            "must not prompt: {:?}",
+            script.asked
+        );
+        assert!(report.agents.is_empty());
+        assert!(
+            out.contains("Everything is in place. Nothing to change."),
+            "{out}"
+        );
+        assert!(
+            out.contains("Skipped gemini: the program `gemini` is not installed"),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn named_agent_in_fallback_dir_is_planned_and_enrolled() {
+        let mut rig = rig(&["x0x"]).await;
+        let local = rig.dir.path().join("home/.claude/local");
+        std::fs::create_dir_all(&local).unwrap();
+        executable(&local.join("claude"));
+
+        let dry_run = Options {
+            dry_run: true,
+            agents: vec!["claude".to_string()],
+            ..Options::default()
+        };
+        let (result, out) = rig.run(&dry_run, &mut Script::default()).await;
+        let report = result.unwrap();
+        assert_eq!(report.agents.len(), 1);
+        assert_eq!(report.agents[0].label, "claude");
+        assert_eq!(report.agents[0].enrolled, Enrolled::Planned);
+        assert!(out.contains("Enrol claude as your agent."), "{out}");
+
+        let apply = Options {
+            yes: true,
+            agents: vec!["claude".to_string()],
+            ..Options::default()
+        };
+        let (result, out) = rig.run(&apply, &mut Script::default()).await;
+        let report = result.unwrap();
+        assert_eq!(report.agents.len(), 1);
+        assert_eq!(report.agents[0].label, "claude");
+        assert_eq!(report.agents[0].enrolled, Enrolled::New);
+        assert!(out.contains("claude enrolled."), "{out}");
     }
 
     #[tokio::test]
@@ -4513,13 +4655,17 @@ mod tests {
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         executable(&bin.join("x0x"));
+        let home = dir.path().join("home");
+        let wake_fallback_dirs = harness::user_fallback_bin_dirs(&home);
         let host = Host {
             instance: None,
             api: None,
             user_key: dir.path().join("user.key"),
             data_dir: dir.path().join("data"),
-            home: dir.path().join("home"),
+            home,
             path_var: Some(bin.clone().into_os_string()),
+            wake_fallback_dirs,
+            allow_login_shell_probe: false,
             cwd: dir.path().to_path_buf(),
             exe: Some(bin.join("x0x")),
             env: BTreeMap::new(),

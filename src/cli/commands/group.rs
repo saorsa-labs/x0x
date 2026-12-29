@@ -1407,6 +1407,7 @@ pub async fn open_join(
     display_name: Option<&str>,
     wait: bool,
     timeout_secs: Option<u64>,
+    allow_unproven_legacy: bool,
 ) -> Result<()> {
     client.ensure_running().await?;
     let sse_resp = if wait && !client.dumping_requests() {
@@ -1417,6 +1418,9 @@ pub async fn open_join(
     let mut body = json!({});
     if let Some(dn) = display_name {
         body["display_name"] = Value::String(dn.to_string());
+    }
+    if allow_unproven_legacy {
+        body["allow_unproven_legacy"] = Value::Bool(true);
     }
     let resp = client
         .post(&format!("/groups/{group_id}/open-join"), &body)
@@ -3032,7 +3036,7 @@ mod tests {
                 }),
             ));
         });
-        open_join(&client, "pub-open", None, true, Some(5))
+        open_join(&client, "pub-open", None, true, Some(5), false)
             .await
             .expect("open_join --wait should succeed");
 

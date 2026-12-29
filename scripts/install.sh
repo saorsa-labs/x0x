@@ -45,6 +45,8 @@ NAME=""
 NAME_SET=false
 AUTOSTART=false
 VERIFY_ONLY=false
+VERSION_ARG_SET=false
+VERSION_ARG=""
 NO_START=false
 # Saorsa Labs release signing key (primary fingerprint of SAORSA_PUBLIC_KEY.asc).
 # Rotate only with a reviewed installer change.
@@ -68,6 +70,8 @@ Options:
                   or hyphens, starting with a letter or digit)
   --no-start      Install, but do not start the daemon
   --verify-only   Download and verify the release; install nothing
+  --version TAG   Install this stable release (vX.Y.Z or X.Y.Z) instead of
+                  the latest one; no latest-release lookup is made
   --autostart     Also start the daemon on boot
   -h, --help      Show this help and exit
 
@@ -82,6 +86,19 @@ while [ $# -gt 0 ]; do
         -h|--help)
             usage
             exit 0
+            ;;
+        --version)
+            shift
+            VERSION_ARG="${1-}"
+            VERSION_ARG_SET=true
+            if [ $# -gt 0 ]; then
+                shift
+            fi
+            ;;
+        --version=*)
+            VERSION_ARG="${1#--version=}"
+            VERSION_ARG_SET=true
+            shift
             ;;
         --autostart)
             AUTOSTART=true
@@ -116,6 +133,17 @@ while [ $# -gt 0 ]; do
             ;;
     esac
 done
+
+if [ "$VERSION_ARG_SET" = true ]; then
+    case "$VERSION_ARG" in
+        v*) VERSION_TAG="$VERSION_ARG" ;;
+        *) VERSION_TAG="v$VERSION_ARG" ;;
+    esac
+    if ! printf '%s' "$VERSION_TAG" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+        echo "Error: invalid --version '$VERSION_ARG': expected a stable release tag vX.Y.Z or X.Y.Z" >&2
+        exit 2
+    fi
+fi
 
 if [ "$NAME_SET" = true ]; then
     if [ -z "$NAME" ] || [ ${#NAME} -gt 64 ]; then
@@ -297,8 +325,8 @@ fetch() {
     AUTH=""
     case "$1" in
         https://api.github.com/*)
-            if [ -n "${GITHUB_TOKEN:-}" ]; then
-                AUTH="Authorization: Bearer $GITHUB_TOKEN"
+            if [ -n "${GITHUB_TOKEN:-${GH_TOKEN:-}}" ]; then
+                AUTH="Authorization: Bearer ${GITHUB_TOKEN:-${GH_TOKEN:-}}"
             fi
             ;;
     esac
@@ -338,6 +366,79 @@ fetch() {
     done
 }
 
+# ── Latest-release lookup without the GitHub API ────────────────────────────
+#
+# api.github.com allows only 60 unauthenticated requests an hour per IP, and
+# that limit broke real installs. github.com itself has no such limit:
+# GET https://github.com/<repo>/releases/latest answers 302 with
+# "Location: https://github.com/<repo>/releases/tag/<tag>". The API is kept
+# only as a last resort when the redirect gives no usable tag.
+
+# Print the release tag named by a releases/tag Location header on stdin.
+# Accepts absolute or relative Locations, a trailing slash, a query or
+# fragment, and any header-name case. Prints nothing when there is none.
+release_tag_from_location() {
+    tr -d '\r' | awk '
+        {
+            line = $0
+            sub(/^[ \t]+/, "", line)
+            if (tolower(substr(line, 1, 9)) == "location:") {
+                loc = substr(line, 10)
+                gsub(/^[ \t]+|[ \t]+$/, "", loc)
+                sub(/[?#].*$/, "", loc)
+                sub(/\/$/, "", loc)
+                n = split(loc, part, "/")
+                if (n >= 3 && part[n - 2] == "releases" && part[n - 1] == "tag" && part[n] != "") {
+                    print part[n]
+                    exit
+                }
+            }
+        }
+    '
+}
+
+# Fetch the releases/latest redirect headers into $1. curl does not follow the
+# redirect. wget writes both response headers and its own progress and error
+# messages to stderr, so its output counts only if wget succeeded and recorded
+# an HTTP status or a Location header.
+fetch_latest_redirect_headers() {
+    LATEST_URL="https://github.com/$REPO/releases/latest"
+    if [ "$DOWNLOADER" = "curl" ]; then
+        curl -sf --max-time 30 -D "$1" -o /dev/null "$LATEST_URL" >/dev/null 2>&1 || true
+    else
+        LC_ALL=C wget -S -T 30 -O /dev/null "$LATEST_URL" >/dev/null 2>"$1" || return 1
+        tr -d '\r' < "$1" | awk '
+            {
+                line = $0
+                sub(/^[ \t]+/, "", line)
+                if (line ~ /^HTTP\/[0-9]/ || tolower(substr(line, 1, 9)) == "location:") {
+                    found = 1
+                }
+            }
+            END { exit !found }
+        ' || return 1
+    fi
+    return 0
+}
+
+# Print the tag_name of a GitHub API releases/latest reply in $1.
+api_tag_from_json() {
+    tr -d '\n\r' < "$1" | awk '{
+        if (match($0, /"tag_name": *"[^"]*"/)) {
+            tag = substr($0, RSTART, RLENGTH)
+            sub(/"tag_name": *"/, "", tag)
+            sub(/"$/, "", tag)
+            print tag
+            exit
+        }
+    }'
+}
+
+latest_release_failed() {
+    echo "Error: could not find the latest x0x release ($1). This is usually GitHub rate-limiting or a network problem. Nothing was installed. Try again in a few minutes, or pass an explicit version, for example: sh install.sh --version v0.73.0" >&2
+    exit 1
+}
+
 verify_failed() {
     echo "" >&2
     echo "Error: VERIFICATION FAILED for $ARCHIVE: $1" >&2
@@ -348,7 +449,7 @@ verify_failed() {
 unpack_failed() {
     echo "" >&2
     echo "Error: $1" >&2
-    echo "The download passed its checksum and signature checks; this is a local extraction problem. Nothing was installed." >&2
+    echo "The archive matched its published checksum; unpacking failed locally (see the error above). Nothing was installed." >&2
     exit 1
 }
 
@@ -431,34 +532,67 @@ elif [ -n "${X0X_INSTALL_TEST_ALLOW_PRERELEASE:-}" ]; then
 fi
 
 # Resolve the release tag first (stamped into release-attached copies, or
-# resolved through the same API the updater uses for unstamped checkouts), and
+# resolved through the same github.com redirect the updater uses for unstamped checkouts), and
 # download every file from that tag. This keeps the tag and the assets from
 # disagreeing when a release is published mid-install, and the manifest's
 # version and channel must match the tag below, so a manifest from one release
 # cannot be served for another. The tag for unstamped runs comes from an
-# unauthenticated API, so this is not downgrade protection: the updater's
+# unauthenticated github.com redirect (or the API fallback), so this is not downgrade protection: the updater's
 # newer-version and manifest-age checks (src/upgrade/monitor.rs) are what
 # refuse an older release, and this installer does not replicate them.
 STABLE_TAG_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 PRERELEASE_TAG_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
 TAG=""
+if [ "$VERSION_ARG_SET" = true ]; then
+    PINNED_TAG="$VERSION_TAG"
+fi
 case "$PINNED_TAG" in
     @*@|"")
         echo "Resolving the latest release..."
         if [ -n "$TEST_BASE_URL" ]; then
             fetch "$TEST_BASE_URL/latest.json" "$TMP/latest.json"
+            TAG=$(api_tag_from_json "$TMP/latest.json")
         else
-            fetch "https://api.github.com/repos/$REPO/releases/latest" "$TMP/latest.json"
+            TAG=""
+            REDIRECT_NOTE="the releases/latest redirect could not be read"
+            : > "$TMP/latest.headers"
+            if fetch_latest_redirect_headers "$TMP/latest.headers" && [ -s "$TMP/latest.headers" ]; then
+                TAG=$(release_tag_from_location < "$TMP/latest.headers")
+                if [ -n "$TAG" ] && ! printf '%s' "$TAG" | grep -Eq "$STABLE_TAG_RE"; then
+                    REDIRECT_NOTE="the releases/latest redirect named '$TAG', not a stable vX.Y.Z tag"
+                    TAG=""
+                elif [ -z "$TAG" ]; then
+                    REDIRECT_NOTE="the releases/latest redirect had no release tag in its Location header"
+                fi
+            fi
+            if [ -z "$TAG" ]; then
+                # Last resort only: the GitHub API, authenticated when
+                # GITHUB_TOKEN or GH_TOKEN is set. A failure here is reported
+                # by latest_release_failed below, not by fetch.
+                echo "  $REDIRECT_NOTE; trying the GitHub API..." >&2
+                API_TOKEN="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
+                if [ "$DOWNLOADER" = "curl" ]; then
+                    if [ -n "$API_TOKEN" ]; then
+                        curl -sfL -H "Authorization: Bearer $API_TOKEN" "https://api.github.com/repos/$REPO/releases/latest" -o "$TMP/latest.json" >/dev/null 2>&1 || true
+                    else
+                        curl -sfL "https://api.github.com/repos/$REPO/releases/latest" -o "$TMP/latest.json" >/dev/null 2>&1 || true
+                    fi
+                else
+                    if [ -n "$API_TOKEN" ]; then
+                        wget -qO "$TMP/latest.json" --header="Authorization: Bearer $API_TOKEN" "https://api.github.com/repos/$REPO/releases/latest" >/dev/null 2>&1 || true
+                    else
+                        wget -qO "$TMP/latest.json" "https://api.github.com/repos/$REPO/releases/latest" >/dev/null 2>&1 || true
+                    fi
+                fi
+                if [ -s "$TMP/latest.json" ]; then
+                    TAG=$(api_tag_from_json "$TMP/latest.json")
+                fi
+                if [ -z "$TAG" ]; then
+                    latest_release_failed "$REDIRECT_NOTE, and the GitHub API gave no release tag"
+                fi
+                echo "  Using $TAG from the GitHub API"
+            fi
         fi
-        TAG=$(tr -d '\n\r' < "$TMP/latest.json" | awk '{
-            if (match($0, /"tag_name": *"[^"]*"/)) {
-                tag = substr($0, RSTART, RLENGTH)
-                sub(/"tag_name": *"/, "", tag)
-                sub(/"$/, "", tag)
-                print tag
-                exit
-            }
-        }')
         ;;
     *)
         if [ "$TEST_ALLOW_PRERELEASE" = true ]; then
@@ -684,9 +818,10 @@ echo "  Archive hash matches the manifest entry ($TARGET_TRIPLE)"
 # archive is refused before anything under it is used.
 EXTRACT="$TMP/extract"
 unpack_release() {
-    # mkdir and tar failures happen after the checksum, manifest and
-    # signature checks have passed, so they are local extraction problems
-    # and must not be reported as a tampered download.
+    # mkdir and tar failures happen after the archive matched its published
+    # checksum (on first install, before codesign and the manifest signature
+    # probe run), so report them as local extraction failures rather than
+    # tampering or verified signatures.
     mkdir "$EXTRACT" || unpack_failed "could not create the unpack folder"
     tar -xzf "$TMP/$ARCHIVE" -C "$EXTRACT" || unpack_failed "could not unpack $ARCHIVE (see the tar error above)"
     if [ -L "$EXTRACT/x0x-${PLATFORM}" ] || [ ! -d "$EXTRACT/x0x-${PLATFORM}" ]; then
