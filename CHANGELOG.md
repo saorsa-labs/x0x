@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **MCP directory listing files, bundle builder, and manual registry workflow:** adds `server.json` (`io.github.saorsa-labs/x0x`), the launcher-only MCPB bundle under `mcp/bundle/` (`manifest.json`, `README.md`, and POSIX `sh` launcher `server/x0x-mcp` that invokes the local `x0x mcp` or prints install instructions and exits `127` when missing), `mcp/Dockerfile` (builds on `ubuntu:24.04`, downloads the tagged Linux release archive for `TARGETARCH` — `x0x-linux-x64-musl.tar.gz` or `x0x-linux-arm64-gnu.tar.gz` — and its `.sha256`, verifies with `sha256sum -c`, extracts `x0x` into `/usr/local/bin/x0x`, and starts `x0x mcp`), and `mcp/README.md`. Adds `scripts/ci/sync-mcp-listing.py` (`--check`, `--write`, `--build`, `--self-test`) wired into `scripts/bump-version.sh`, CI (`ci.yml`), and `release.yml` (verifies `x0x.mcpb` SHA-256 against `server.json` and attaches `x0x.mcpb`, `x0x.mcpb.sha256`, and `server.json`). Adds manual `workflow_dispatch`-only `.github/workflows/publish-mcp-registry.yml` gated on the `mcp-registry` environment using GitHub OIDC (`mcp-publisher login github-oidc`) and SHA-256-verified tool download (first publish gated until after `0.65` with maintainer go).
+
 ## [0.73.0] - 2026-12-28
 
 ### Fixed
