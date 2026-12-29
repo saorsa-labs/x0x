@@ -18,7 +18,7 @@ In the table, `P` is the wake prompt and `S` is a private scratch directory that
 | `claude` | `claude` | `claude --permission-mode dontAsk --disallowedTools Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,Task,Agent --strict-mcp-config -p P`, plus `.claude/settings.json` in the workdir | argv (`-p`) | stdout | **text-only** | 2.1.319 |
 | `gemini` | `gemini` | `gemini --approval-mode default -p P` | argv (`-p`) | stdout | none (refused) | 0.46.0 |
 | `grok` | `grok` | `grok --permission-mode dontAsk --disable-web-search --no-subagents --disallowed-tools run_terminal_command,search_replace,web_search,web_fetch,Agent --deny Bash --deny Edit --deny Write --deny WebFetch --deny WebSearch --deny MCPTool --max-turns 8 -p P`, plus `.grok/config.toml` in the workdir | argv (`-p`) | stdout | none (refused) | 1.0.3 |
-| `agy` | `agy` | `agy --disable-slash-commands -p P` | argv (`-p`) | stdout | none (refused) | 1.6.1 |
+| `agy` | `agy` | `agy --disable-slash-commands -p P` | argv (`-p`) | stdout | none (refused) | 1.6.5 |
 | `pi` | `pi` | `pi --mode text --no-session --no-approve --offline --tools read,grep,find,ls -p P` | argv (`-p`) | stdout | **text-only** (other flags, see [Cross-owner policy](#cross-owner-policy)) | 0.80.3 |
 | `omp` | `omp` | `omp --mode=text --no-session --no-title --no-lsp --no-tools --tools=read,grep,glob -p P` | argv (`-p`) | stdout | **text-only**, off by default (other flags, see [Cross-owner policy](#cross-owner-policy)) | 19.6.1 |
 | `codex` | `codex` | `codex exec --sandbox read-only --skip-git-repo-check --ephemeral --color never --output-last-message S/reply.txt -` | stdin | file (`--output-last-message`) | none (refused) | 0.159.2 |
@@ -32,12 +32,16 @@ Notes:
 - gemini runs with `--approval-mode default` (pinning deny-on-ask in headless `-p` mode against a user `settings.json` that sets `yolo` or `auto_edit`) and agy runs with `--disable-slash-commands` (no verified lockdown flag for tools, shell, or edit).
 - In amp's execute mode, amp runs tools without asking for approval. x0x has not tested amp. Its row comes from amp's published docs only.
 - `legacy` exists only so that existing `cursor` entries keep working. It is never chosen for a new CLI.
-- agy, amp and legacy same-owner wakes have no verified tool, shell or edit lockdown. For agy, "verified" means its flags were checked, not that tools are off. Follow-up: [#2744](https://github.com/saorsa-labs/x0x/issues/2744).
+- agy, amp and legacy same-owner wakes have no verified tool, shell or edit lockdown. For agy, "verified" means its flags were checked, not that tools are off. Live probe against `agy` 1.6.5 (macOS, `-p`, `--no-server`, stdin `/dev/null`):
+  - `--sandbox` still allowed `run_command` (`echo`) and `write_file` both inside and outside cwd (and shell redirection outside cwd). `curl https://example.com` exited 0 with HTTP 403.
+  - Headless `-p` did not hang on a denied permission: under `--mode plan` without `--disable-slash-commands`, it exited 0 after printing that the `"command"` permission was auto-denied (no file created).
+  - With `--disable-slash-commands`, `--mode plan` printed `warning: --mode plan has no effect while slash command expansion is disabled.` (reply still reached stdout).
+  - `agy` remains same-owner only with `agy --disable-slash-commands -p P` ([#2744](https://github.com/saorsa-labs/x0x/issues/2744)).
 - `claude`, `pi` and `omp` have verified cross-owner text-only specs. `omp` is off by default (#2382): omp 19.6.1 with `--no-tools` still puts the contents of an `@/abs/path` mention into the prompt. x0x escapes `@` in untrusted text, but the other prompt syntax of omp is not checked, so you must turn it on yourself.
 - All other adapters refuse cross-owner wakes:
   - `grok` (1.0.3): `--tools ""` does not turn tools off. In a live probe the model was still offered `write`, `monitor`, `use_tool` and others, and grok put the contents of an `@/abs/path` mention into the prompt.
   - `gemini` (0.46.0): headless `-p` also expands `@path` mentions outside the tool registry, and the system policy directory cannot be overridden.
-  - `agy` (1.6.1): no documented `--no-tools` / tool-disable flag or session-persistence disable in `agy --help`; `--settings` JSON schema is undocumented; auth uses the local account store.
+  - `agy` (1.6.5): no documented `--no-tools` / tool-disable flag or session-persistence disable in `agy --help`; `--sandbox` still allowed `run_command` and `write_file`; `--settings` JSON schema is undocumented; auth uses the local account store.
   - `codex` (0.159.2): `codex exec` has no `--no-tools` / empty tool allowlist, and `--sandbox read-only` still allows reading host files outside `temp_cwd`.
   - `droid` (0.53.0): only model-specific denylist `--disabled-tools`, no flag to disable MCP, plugins, hooks, or sessions, and `FACTORY_API_KEY` is in `NEVER_PASS_EXACT`.
   - `amp` (unverified, not installed) and `legacy` (`cursor`, frozen).
