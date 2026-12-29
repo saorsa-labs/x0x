@@ -190,7 +190,6 @@ fn parse_batch_shim(content: &str, shim_dir: &Path) -> Option<ParsedShim> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut saw_dp0_set = false;
     let mut saw_prog_is_node = false;
-    let mut saw_prog_other = false;
     let mut env_set: Vec<(OsString, OsString)> = Vec::new();
     let mut env_remove: Vec<OsString> = Vec::new();
     let mut commands: Vec<ParsedShimCommand> = Vec::new();
@@ -198,8 +197,13 @@ fn parse_batch_shim(content: &str, shim_dir: &Path) -> Option<ParsedShim> {
     for raw_line in content.lines() {
         let trimmed = raw_line.trim();
         let line = trimmed.strip_prefix('@').unwrap_or(trimmed).trim();
-        if line.is_empty() || line.starts_with("::") || is_batch_rem(line) || line.starts_with(':')
-        {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("::") || is_batch_rem(line) || line.starts_with(':') {
+            if line.contains(')') || (is_batch_rem(line) && line.ends_with('^')) {
+                return None;
+            }
             continue;
         }
         if strip_ascii_keyword(line, "if").is_some() {
@@ -221,7 +225,7 @@ fn parse_batch_shim(content: &str, shim_dir: &Path) -> Option<ParsedShim> {
             let value = value.trim();
             if assign
                 .chars()
-                .any(|c| matches!(c, '&' | '|' | '>' | '<' | '^' | '"'))
+                .any(|c| matches!(c, '&' | '|' | '>' | '<' | '^' | '"' | '(' | ')'))
             {
                 return None;
             }
@@ -235,10 +239,9 @@ fn parse_batch_shim(content: &str, shim_dir: &Path) -> Option<ParsedShim> {
             if name.eq_ignore_ascii_case("_prog") {
                 if is_node_prog_value(value, saw_dp0_set) {
                     saw_prog_is_node = true;
-                } else {
-                    saw_prog_other = true;
+                    continue;
                 }
-                continue;
+                return None;
             }
             if name.eq_ignore_ascii_case("pathext") {
                 continue;
@@ -262,13 +265,7 @@ fn parse_batch_shim(content: &str, shim_dir: &Path) -> Option<ParsedShim> {
 
         let exec_line = strip_cmd_shim_exec_prefix(line).unwrap_or(line);
         let tokens = tokenize_batch_command(exec_line)?;
-        let cmd = parse_exec_command(
-            tokens,
-            shim_dir,
-            saw_dp0_set,
-            saw_prog_is_node,
-            saw_prog_other,
-        )?;
+        let cmd = parse_exec_command(tokens, shim_dir, saw_dp0_set, saw_prog_is_node)?;
         commands.push(cmd);
     }
 
@@ -315,7 +312,6 @@ fn parse_exec_command(
     shim_dir: &Path,
     saw_dp0_set: bool,
     saw_prog_is_node: bool,
-    saw_prog_other: bool,
 ) -> Option<ParsedShimCommand> {
     if tokens.len() < 2 {
         return None;
@@ -330,7 +326,7 @@ fn parse_exec_command(
     let cmd_token = &cmd_token.value;
 
     if cmd_token.eq_ignore_ascii_case("%_prog%") {
-        if !saw_prog_is_node || saw_prog_other {
+        if !saw_prog_is_node {
             return None;
         }
         let prefix_args = expand_args(rest_tokens, shim_dir, saw_dp0_set)?;
@@ -584,10 +580,13 @@ fn is_ignored_batch_control(line: &str) -> bool {
             && third.is_none();
     }
     if first.eq_ignore_ascii_case("goto") {
-        return second.is_some() && third.is_none();
+        return second.is_some_and(|target| !target.chars().any(|c| matches!(c, '(' | ')' | '"')))
+            && third.is_none();
     }
     if first.eq_ignore_ascii_case("call") {
-        return second.is_some_and(|s| s.starts_with(':')) && third.is_none();
+        return second.is_some_and(|target| {
+            target.starts_with(':') && !target.chars().any(|c| matches!(c, '(' | ')' | '"'))
+        }) && third.is_none();
     }
     if first.eq_ignore_ascii_case("exit") {
         let valid_code = third.is_none_or(|code| {
@@ -658,7 +657,7 @@ fn tokenize_batch_command(line: &str) -> Option<Vec<BatchToken>> {
             if !in_quotes && ch.is_ascii_whitespace() {
                 break;
             }
-            if !in_quotes && matches!(ch, '&' | '|' | '>' | '<' | '^') {
+            if !in_quotes && matches!(ch, '&' | '|' | '>' | '<' | '^' | '(' | ')') {
                 return None;
             }
             value.push(ch);
@@ -1017,5 +1016,86 @@ mod tests {
             &shim_dir
         )
         .is_none());
+    }
+
+    #[test]
+    fn rejects_paren_block_escapes_and_allows_quoted_parens() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        touch(&shim_dir.join("cli.js"));
+
+        assert!(!is_ignored_batch_control("GOTO a)ELSE(evil.exe"));
+        assert!(!is_ignored_batch_control("CALL :a)ELSE(evil.exe"));
+        assert!(!is_ignored_batch_control(r#"GOTO "start""#));
+        assert!(!is_ignored_batch_control(r#"CALL ":find_dp0""#));
+        assert!(is_ignored_batch_control("GOTO start"));
+        assert!(is_ignored_batch_control("CALL :find_dp0"));
+
+        for (name, body) in [
+            (
+                "set_pathext_escape",
+                "@echo off\r\nIF EXIST \"%~dp0\\node.exe\" (\r\n  SET PATHEXT=x) ELSE (evil.exe\r\n)\r\nnode \"%~dp0\\cli.js\" %*\r\n",
+            ),
+            (
+                "set_prog_escape",
+                "@echo off\r\nIF EXIST \"%~dp0\\node.exe\" (\r\n  SET _prog=x) ELSE (evil.exe\r\n)\r\nnode \"%~dp0\\cli.js\" %*\r\n",
+            ),
+            (
+                "set_prog_sh_with_direct_node",
+                "@echo off\r\nSET _prog=sh\r\nnode \"%~dp0\\cli.js\" %*\r\n",
+            ),
+            (
+                "goto_escape",
+                "@echo off\r\nIF EXIST \"%~dp0\\node.exe\" (\r\n  GOTO a)ELSE(evil.exe\r\n)\r\nnode \"%~dp0\\cli.js\" %*\r\n",
+            ),
+            (
+                "call_escape",
+                "@echo off\r\nIF EXIST \"%~dp0\\node.exe\" (\r\n  CALL :a)ELSE(evil.exe\r\n)\r\nnode \"%~dp0\\cli.js\" %*\r\n",
+            ),
+            (
+                "rem_escape",
+                "@echo off\r\nIF EXIST \"%~dp0\\node.exe\" (\r\n  REM x) ELSE (evil.exe\r\n)\r\nnode \"%~dp0\\cli.js\" %*\r\n",
+            ),
+            (
+                "double_colon_escape",
+                "@echo off\r\nIF EXIST \"%~dp0\\node.exe\" (\r\n  :: x) ELSE (evil.exe\r\n)\r\nnode \"%~dp0\\cli.js\" %*\r\n",
+            ),
+            (
+                "label_escape",
+                "@echo off\r\nIF EXIST \"%~dp0\\node.exe\" (\r\n  :lbl) ELSE (evil.exe\r\n)\r\nnode \"%~dp0\\cli.js\" %*\r\n",
+            ),
+            (
+                "rem_trailing_caret",
+                "@echo off\r\nREM continue ^\r\nnode \"%~dp0\\cli.js\" %*\r\n",
+            ),
+            (
+                "unquoted_token_escape",
+                "@echo off\r\nIF EXIST \"%~dp0\\node.exe\" (\r\n  \"%~dp0\\tool.exe\" x) ELSE (evil.exe %*\r\n)\r\n",
+            ),
+        ] {
+            assert!(
+                parse_batch_shim(body, &shim_dir).is_none(),
+                "expected {name} to be rejected"
+            );
+        }
+
+        let tokens =
+            tokenize_batch_command(r#""C:\Program Files (x86)\nodejs\node.exe" "%~dp0\cli.js" %*"#)
+                .expect("quoted parens in Program Files (x86) must remain allowed");
+        assert_eq!(tokens[0].value, r"C:\Program Files (x86)\nodejs\node.exe");
+        assert!(tokens[0].was_quoted);
+        let quoted_paren_node = shim_dir.join("Program Files (x86)").join("node.exe");
+        touch(&quoted_paren_node);
+        let quoted_paren_shim = format!(
+            "@echo off\r\n\"{}\" \"%~dp0\\cli.js\" %*\r\n",
+            quoted_paren_node.display()
+        );
+        let parsed = parse_batch_shim(&quoted_paren_shim, &shim_dir)
+            .expect("quoted parens in absolute executable path must parse cleanly");
+        assert_eq!(
+            parsed.command.program,
+            ShimProgram::ExplicitExe(quoted_paren_node)
+        );
     }
 }
