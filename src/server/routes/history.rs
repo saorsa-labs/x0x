@@ -743,15 +743,14 @@ pub(in crate::server) fn readers_present_at(state: &AppState, now_ms: u64) -> bo
         .history()
         .map(|h| h.age_limits().no_reader_max_age_days)
         .unwrap_or(state.history_config.no_reader_max_age_days);
-    if no_reader_days == 0 {
-        return true;
-    }
-    let window_ms = no_reader_days.saturating_mul(86_400_000);
-    let last_owner_ms = state
-        .last_owner_read_ms
-        .load(std::sync::atomic::Ordering::Relaxed);
-    if now_ms.saturating_sub(last_owner_ms) < window_ms {
-        return true;
+    if no_reader_days > 0 {
+        let window_ms = no_reader_days.saturating_mul(86_400_000);
+        let last_owner_ms = state
+            .last_owner_read_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if now_ms.saturating_sub(last_owner_ms) < window_ms {
+            return true;
+        }
     }
     let now_unix = now_ms / 1_000;
     match state.rider_tokens.try_lock() {
@@ -4571,7 +4570,8 @@ mod reader_presence_tests {
         assert!(state.last_owner_read_ms.load(Ordering::Relaxed) >= now_ms);
         assert!(readers_present_at(&state, now_ms));
 
-        // no_reader_max_age_days = 0 treats owner presence as always present.
+        // no_reader_max_age_days = 0 disables the owner-read presence window
+        // so AgeLimits::effective(false) can return 0 (eviction disabled).
         let dir_zero = tempfile::tempdir()?;
         let state_zero = state_with(
             dir_zero.path(),
@@ -4588,7 +4588,7 @@ mod reader_presence_tests {
         state_zero
             .last_owner_read_ms
             .store(stale_ms, Ordering::Relaxed);
-        assert!(readers_present_at(&state_zero, now_ms + 365 * DAY_MS));
+        assert!(!readers_present_at(&state_zero, now_ms + 365 * DAY_MS));
         Ok(())
     }
 
