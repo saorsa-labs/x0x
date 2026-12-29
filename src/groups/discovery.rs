@@ -74,6 +74,23 @@ pub const MAX_TAGS_PER_GROUP: usize = 16;
 /// Maximum number of name words a group may fan out on.
 pub const MAX_NAME_WORDS: usize = 8;
 
+/// Internal refusal distinguishing per-signer quota refusals from card
+/// authority refusals without altering the public `CardRefusal` enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InsertRefusal {
+    Card(CardRefusal),
+    QuotaRefused,
+}
+
+impl InsertRefusal {
+    fn into_card_refusal(self) -> CardRefusal {
+        match self {
+            Self::Card(refusal) => refusal,
+            Self::QuotaRefused => CardRefusal::Authority,
+        }
+    }
+}
+
 /// Kind of directory shard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -623,9 +640,34 @@ impl DirectoryShardCache {
         revocations: &RevocationSet,
         floors: &DelegationFloorRegister,
     ) -> Result<CardVerdict, CardRefusal> {
+        self.insert_checked_with_stub_owner_detailed(
+            kind,
+            shard,
+            card,
+            stub_genesis_owner,
+            roster_admins,
+            now_ms,
+            revocations,
+            floors,
+        )
+        .map_err(InsertRefusal::into_card_refusal)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn insert_checked_with_stub_owner_detailed(
+        &mut self,
+        kind: ShardKind,
+        shard: u32,
+        card: GroupCard,
+        stub_genesis_owner: Option<&str>,
+        roster_admins: Option<&BTreeSet<String>>,
+        now_ms: u64,
+        revocations: &RevocationSet,
+        floors: &DelegationFloorRegister,
+    ) -> Result<CardVerdict, InsertRefusal> {
         // An expired withdrawal still removes a listing and stores nothing.
         if !card.withdrawn && card.is_expired_at(now_ms) {
-            return Err(CardRefusal::Expired);
+            return Err(InsertRefusal::Card(CardRefusal::Expired));
         }
         let verdict_for = |cached: Option<&GroupCard>, cached_trust: Option<&CachedCardTrust>| {
             if card.withdrawn {
@@ -684,7 +726,7 @@ impl DirectoryShardCache {
                     .and_then(|t| t.get(&card.group_id));
                 let verdict = verdict_for(Some(cached), trust);
                 if let CardReplacement::Refused(refusal) = verdict.replacement {
-                    return Err(refusal);
+                    return Err(InsertRefusal::Card(refusal));
                 }
                 if verdict.admitted_trust.is_some() {
                     admitted_trust = verdict.admitted_trust;
@@ -719,7 +761,7 @@ impl DirectoryShardCache {
         if !any_live {
             let verdict = verdict_for(None, None);
             if let CardReplacement::Refused(refusal) = verdict.replacement {
-                return Err(refusal);
+                return Err(InsertRefusal::Card(refusal));
             }
             admitted_trust = verdict.admitted_trust;
         }
@@ -737,7 +779,7 @@ impl DirectoryShardCache {
             && !replaces_same_signer
             && self.signer_count(&key, &incoming_signer) >= self.per_signer_cap
         {
-            return Err(CardRefusal::Authority);
+            return Err(InsertRefusal::QuotaRefused);
         }
 
         let mut force_replace = false;
@@ -763,7 +805,7 @@ impl DirectoryShardCache {
                     }
                     return Ok(verdict);
                 }
-                CardReplacement::Refused(refusal) => return Err(refusal),
+                CardReplacement::Refused(refusal) => return Err(InsertRefusal::Card(refusal)),
             }
         }
 

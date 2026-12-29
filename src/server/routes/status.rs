@@ -263,6 +263,17 @@ pub(in crate::server) struct ApiResponse<T: Serialize> {
     pub(in crate::server) data: T,
 }
 
+/// Per-reason counts of directory GroupCards refused at ingest, for tuning
+/// directory rate and quota limits. Additive field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(in crate::server) struct DirectoryCardRefusals {
+    pub(in crate::server) expired: u64,
+    pub(in crate::server) invalid_timestamp: u64,
+    pub(in crate::server) authority: u64,
+    pub(in crate::server) shard_mismatch: u64,
+    pub(in crate::server) quota_refused: u64,
+}
+
 /// Health response.
 #[derive(Debug, Serialize)]
 pub(in crate::server) struct HealthData {
@@ -283,6 +294,9 @@ pub(in crate::server) struct HealthData {
     /// GroupCards this process refused at discovery, shard, contact, and
     /// metadata ingress because the signature did not verify (#1224).
     unsigned_group_cards_refused: u64,
+    /// Per-reason counts of directory GroupCards refused at ingest. Additive field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    directory_card_refusals: Option<DirectoryCardRefusals>,
     /// M1 structured verdict `ok|degraded|error` with its ten inputs
     /// (#1380, ADR 0096 §6). Additive: `status`/`degraded_reason` above
     /// keep their exact legacy semantics — the watchdog and the fleet
@@ -490,6 +504,7 @@ pub(in crate::server) async fn health(
             degraded_reason,
             warnings: Vec::new(),
             unsigned_group_cards_refused: super::named_groups::unsigned_group_cards_refused(),
+            directory_card_refusals: Some(super::named_groups::directory_card_refusals()),
             verdict,
         },
     };
@@ -832,6 +847,7 @@ mod tests {
             degraded_reason,
             warnings: Vec::new(),
             unsigned_group_cards_refused: 0,
+            directory_card_refusals: None,
             verdict: health_verdict::classify(&sample),
         };
         let json =
@@ -1779,6 +1795,7 @@ mod tests {
                     degraded_reason: None,
                     warnings: Vec::new(),
                     unsigned_group_cards_refused: 0,
+                    directory_card_refusals: None,
                     verdict: classify_with_detail(&sample, DetailAccess::Full),
                 },
             };
@@ -1890,6 +1907,56 @@ mod tests {
             let payload = get_status(&state).await;
             assert_eq!(payload["ok"], true);
             assert_eq!(payload["show_parked"], true);
+        }
+
+        #[test]
+        fn directory_card_refusal_counters_increment_by_reason() {
+            use crate::groups::directory::CardRefusal;
+            use crate::groups::{GroupInfo, GroupPolicyPreset};
+            use crate::identity::AgentKeypair;
+            use crate::server::routes::named_groups::{
+                directory_card_refusals, note_group_card_quota_refusal, note_group_card_refusal,
+                note_group_card_shard_mismatch,
+            };
+
+            let owner = AgentKeypair::generate().expect("generate owner");
+            let now_ms = 1_700_000_000_000_u64;
+            let mut info = GroupInfo::with_policy(
+                "Refusal counter test".to_string(),
+                "fixture".to_string(),
+                owner.agent_id(),
+                hex::encode(blake3::hash(b"refusal-counter-test").as_bytes()),
+                GroupPolicyPreset::PublicRequestSecure.to_policy(),
+            );
+            info.seal_commit(&owner, now_ms).expect("seal commit");
+            let card = info
+                .to_signed_group_card_at(&owner, now_ms)
+                .expect("sign card")
+                .expect("listable card");
+            let before = directory_card_refusals();
+
+            note_group_card_refusal("test", &card, CardRefusal::Expired);
+            note_group_card_refusal("test", &card, CardRefusal::InvalidTimestamp);
+            note_group_card_refusal("test", &card, CardRefusal::Authority);
+            note_group_card_refusal("test", &card, CardRefusal::Delegation);
+            note_group_card_refusal("test", &card, CardRefusal::RevisionCeiling);
+            note_group_card_refusal("test", &card, CardRefusal::RevisionStep);
+            note_group_card_shard_mismatch();
+            note_group_card_quota_refusal();
+
+            let after = directory_card_refusals();
+            assert_eq!(after.expired - before.expired, 1);
+            assert_eq!(after.invalid_timestamp - before.invalid_timestamp, 1);
+            assert_eq!(after.authority - before.authority, 4);
+            assert_eq!(after.shard_mismatch - before.shard_mismatch, 1);
+            assert_eq!(after.quota_refused - before.quota_refused, 1);
+
+            let serialized = serde_json::to_value(after).expect("serializes");
+            assert!(serialized.get("expired").is_some());
+            assert!(serialized.get("invalid_timestamp").is_some());
+            assert!(serialized.get("authority").is_some());
+            assert!(serialized.get("shard_mismatch").is_some());
+            assert!(serialized.get("quota_refused").is_some());
         }
     }
 }

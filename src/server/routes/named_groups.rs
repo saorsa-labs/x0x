@@ -1292,15 +1292,27 @@ static GROUP_CARD_REFUSAL_LOGGED_AT_MS: std::sync::atomic::AtomicU64 =
 const GROUP_CARD_REFUSAL_LOG_INTERVAL_MS: u64 = 30_000;
 
 /// Count one refused card and write a rate-limited debug line.
-fn note_group_card_refusal(
+pub(in crate::server) fn note_group_card_refusal(
     surface: &'static str,
     card: &x0x::groups::GroupCard,
     refusal: x0x::groups::directory::CardRefusal,
 ) {
+    let stats = crate::bandwidth_stats::stats();
     if refusal == x0x::groups::directory::CardRefusal::Expired {
-        let stats = crate::bandwidth_stats::stats();
         crate::bandwidth_stats::bump(&stats.card_refused_expired);
         return;
+    }
+    match refusal {
+        x0x::groups::directory::CardRefusal::InvalidTimestamp => {
+            crate::bandwidth_stats::bump(&stats.card_refused_invalid_timestamp);
+        }
+        x0x::groups::directory::CardRefusal::Authority
+        | x0x::groups::directory::CardRefusal::Delegation
+        | x0x::groups::directory::CardRefusal::RevisionCeiling
+        | x0x::groups::directory::CardRefusal::RevisionStep => {
+            crate::bandwidth_stats::bump(&stats.card_refused_authority);
+        }
+        x0x::groups::directory::CardRefusal::Expired => {}
     }
     let total = GROUP_CARD_AUTHORITY_REFUSALS
         .fetch_add(1, Ordering::Relaxed)
@@ -5221,6 +5233,25 @@ fn group_card_has_signature_material(card: &x0x::groups::GroupCard) -> bool {
     !card.signature.is_empty() && !card.authority_public_key.is_empty()
 }
 
+pub(in crate::server) fn note_group_card_shard_mismatch() {
+    crate::bandwidth_stats::bump(&crate::bandwidth_stats::stats().card_refused_shard_mismatch);
+}
+
+pub(in crate::server) fn note_group_card_quota_refusal() {
+    crate::bandwidth_stats::bump(&crate::bandwidth_stats::stats().card_refused_quota_refused);
+}
+
+pub(in crate::server) fn directory_card_refusals() -> super::status::DirectoryCardRefusals {
+    let stats = crate::bandwidth_stats::stats();
+    super::status::DirectoryCardRefusals {
+        expired: stats.card_refused_expired.load(Ordering::Relaxed),
+        invalid_timestamp: stats.card_refused_invalid_timestamp.load(Ordering::Relaxed),
+        authority: stats.card_refused_authority.load(Ordering::Relaxed),
+        shard_mismatch: stats.card_refused_shard_mismatch.load(Ordering::Relaxed),
+        quota_refused: stats.card_refused_quota_refused.load(Ordering::Relaxed),
+    }
+}
+
 /// Process-local count of GroupCards refused at ingress. `GET /health`
 /// publishes it.
 pub(in crate::server) fn unsigned_group_cards_refused() -> u64 {
@@ -5919,6 +5950,7 @@ pub(in crate::server) async fn handle_directory_message(
     match msg {
         x0x::groups::DirectoryMessage::Card { card } => {
             if !x0x::groups::card_matches_shard(&card, kind, shard) {
+                note_group_card_shard_mismatch();
                 tracing::debug!(
                     group_id = %card.group_id,
                     ?kind,
@@ -5983,7 +6015,7 @@ pub(in crate::server) async fn handle_directory_message(
                 let floors = state.delegation_floors.read().await;
                 let mut cache = state.directory_cache.write().await;
                 let prior = cache.get_in_shard(kind, shard, &card.group_id).cloned();
-                let verdict = cache.insert_checked_with_stub_owner(
+                let verdict = cache.insert_checked_with_stub_owner_detailed(
                     kind,
                     shard,
                     (*card).clone(),
@@ -6012,8 +6044,12 @@ pub(in crate::server) async fn handle_directory_message(
                 Ok(verdict) => {
                     verdict.replacement == x0x::groups::directory::CardReplacement::Replace
                 }
-                Err(refusal) => {
+                Err(x0x::groups::discovery::InsertRefusal::Card(refusal)) => {
                     note_group_card_refusal("shard", &card, refusal);
+                    false
+                }
+                Err(x0x::groups::discovery::InsertRefusal::QuotaRefused) => {
+                    note_group_card_quota_refusal();
                     false
                 }
             };
