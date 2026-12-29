@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 pub(crate) const EXTENSION_ID: &str = "io.modelcontextprotocol/tasks";
+pub(crate) const TASK_STORE_FILENAME: &str = "mcp-tasks.sqlite";
 
 /// Settings advertised under `capabilities.extensions["io.modelcontextprotocol/tasks"]`.
 pub(crate) fn extension_settings() -> Value {
@@ -213,6 +214,60 @@ impl TaskStore {
         stmt.query_row(params![task_id], row_to_task)
             .optional()
             .map_err(TaskStoreError::from)
+    }
+
+    pub(crate) fn list_for_owner(
+        &self,
+        origin_agent_id: &str,
+    ) -> Result<Vec<TaskRecord>, TaskStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT task_id, origin_agent_id, rider_token_id, service_url, upstream_task_id,
+                    args_sha256, idempotency_key, state, outcome_unknown, poll_interval_ms,
+                    ttl_ms, result_json, error_message, created_at_ms, updated_at_ms
+             FROM mcp_tasks
+             WHERE origin_agent_id = ?1
+             ORDER BY created_at_ms DESC",
+        )?;
+        let rows = stmt.query_map(params![origin_agent_id], row_to_task)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(TaskStoreError::from)
+    }
+
+    /// Atomically cancel a non-terminal task owned by `origin_agent_id`.
+    /// Returns `NotFound` for both unknown tasks and tasks owned by another agent.
+    pub(crate) fn cancel_for_owner(
+        &self,
+        task_id: &str,
+        origin_agent_id: &str,
+        now_ms: i64,
+    ) -> Result<TaskRecord, TaskStoreError> {
+        let Some(mut current) = self.get(task_id)? else {
+            return Err(TaskStoreError::NotFound(task_id.to_string()));
+        };
+        if current.origin_agent_id != origin_agent_id {
+            return Err(TaskStoreError::NotFound(task_id.to_string()));
+        }
+        if !current.state.can_transition_to(TaskState::Cancelled) {
+            return Err(TaskStoreError::InvalidTransition {
+                from: current.state.as_str().to_string(),
+                to: TaskState::Cancelled.as_str().to_string(),
+            });
+        }
+        let changed = self.conn.execute(
+            "UPDATE mcp_tasks
+             SET state = 'cancelled', updated_at_ms = ?2
+             WHERE task_id = ?1 AND origin_agent_id = ?3 AND state = ?4",
+            params![task_id, now_ms, origin_agent_id, current.state.as_str()],
+        )?;
+        if changed == 0 {
+            return Err(TaskStoreError::InvalidTransition {
+                from: "concurrent_change".to_string(),
+                to: TaskState::Cancelled.as_str().to_string(),
+            });
+        }
+        current.state = TaskState::Cancelled;
+        current.updated_at_ms = now_ms;
+        Ok(current)
     }
 
     pub(crate) fn attach_upstream_task_id(

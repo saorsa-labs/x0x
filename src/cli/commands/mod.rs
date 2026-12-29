@@ -43,6 +43,7 @@ pub mod presence;
 pub mod purge;
 pub mod recovery_io;
 pub mod report;
+pub mod service;
 pub mod setup;
 pub mod show;
 pub mod store;

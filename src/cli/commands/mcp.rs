@@ -32,6 +32,9 @@ use crate::cli::commands::mcp_events::{
     self, DirectSendFrame, EventStreams, SeenKeySet, TaskChangedFrame,
 };
 use crate::cli::commands::mcp_protocol::{self, ProtocolVersion};
+use crate::cli::commands::mcp_tasks::{self, TaskRecord, TaskStore, TaskStoreError};
+
+const TASK_NOT_FOUND_CODE: i64 = -32023;
 
 const SSE_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
 const SSE_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(5);
@@ -232,6 +235,14 @@ enum RpcAction {
         name: String,
         args: Value,
     },
+    TaskGet {
+        id: Value,
+        params: Value,
+    },
+    TaskCancel {
+        id: Value,
+        params: Value,
+    },
 }
 
 fn validate_inbox_resource_uri(
@@ -299,6 +310,14 @@ fn classify_request(req: &Value, session: &mut McpSessionState) -> RpcAction {
             id,
             name: req["params"]["name"].as_str().unwrap_or("").to_string(),
             args: req["params"].get("arguments").cloned().unwrap_or(json!({})),
+        },
+        "tasks/get" => RpcAction::TaskGet {
+            id,
+            params: req.get("params").cloned().unwrap_or_else(|| json!({})),
+        },
+        "tasks/cancel" => RpcAction::TaskCancel {
+            id,
+            params: req.get("params").cloned().unwrap_or_else(|| json!({})),
         },
         "resources/list" => RpcAction::Respond(Some(ok_response(
             id,
@@ -400,6 +419,101 @@ fn read_inbox_resource_response(id: Value, uri: &str, outcome: Result<Value>) ->
     }
 }
 
+fn now_unix_ms() -> i64 {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    i64::try_from(ms).unwrap_or(i64::MAX)
+}
+
+fn task_to_json(record: &TaskRecord) -> Value {
+    let mut obj = json!({
+        "taskId": record.task_id,
+        "status": record.state.as_str(),
+        "pollInterval": record.poll_interval_ms,
+        "ttl": record.ttl_ms,
+        "outcomeUnknown": record.outcome_unknown,
+        "createdAtMs": record.created_at_ms,
+        "updatedAtMs": record.updated_at_ms,
+    });
+    if let Some(status_message) = &record.error_message {
+        obj["statusMessage"] = json!(status_message);
+    }
+    if let Some(raw_result) = &record.result_json {
+        if let Ok(parsed) = serde_json::from_str::<Value>(raw_result) {
+            obj["result"] = parsed;
+        }
+    }
+    obj
+}
+
+fn extract_task_id<'a>(id: &Value, params: &'a Value) -> std::result::Result<&'a str, Value> {
+    params
+        .get("taskId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| err_response(id.clone(), -32602, "missing required parameter: taskId"))
+}
+
+fn handle_tasks_get(store: &TaskStore, caller_agent_id: &str, id: Value, params: &Value) -> Value {
+    let task_id = match extract_task_id(&id, params) {
+        Ok(v) => v,
+        Err(reply) => return reply,
+    };
+    match store.get(task_id) {
+        Ok(Some(record)) if record.origin_agent_id == caller_agent_id => {
+            ok_response(id, task_to_json(&record))
+        }
+        Ok(Some(_)) | Ok(None) => err_response(
+            id,
+            TASK_NOT_FOUND_CODE,
+            &format!("unknown task id: {task_id}"),
+        ),
+        Err(e) => err_response(id, -32603, &e.to_string()),
+    }
+}
+
+fn handle_tasks_cancel(
+    store: &TaskStore,
+    caller_agent_id: &str,
+    id: Value,
+    params: &Value,
+    now_ms: i64,
+) -> Value {
+    let task_id = match extract_task_id(&id, params) {
+        Ok(v) => v,
+        Err(reply) => return reply,
+    };
+    match store.cancel_for_owner(task_id, caller_agent_id, now_ms) {
+        Ok(record) => ok_response(id, task_to_json(&record)),
+        Err(TaskStoreError::NotFound(_)) => err_response(
+            id,
+            TASK_NOT_FOUND_CODE,
+            &format!("unknown task id: {task_id}"),
+        ),
+        Err(TaskStoreError::InvalidTransition { from, to }) => err_response(
+            id,
+            -32602,
+            &format!("cannot transition task from {from} to {to}"),
+        ),
+        Err(e) => err_response(id, -32603, &e.to_string()),
+    }
+}
+
+fn dispatch_task_action(rc: &RiderClient, id: Value, params: &Value, cancel: bool) -> Value {
+    let path = rc.data_dir().join(mcp_tasks::TASK_STORE_FILENAME);
+    let store = match TaskStore::open(&path) {
+        Ok(store) => store,
+        Err(e) => return err_response(id, -32603, &e.to_string()),
+    };
+    if cancel {
+        handle_tasks_cancel(&store, &rc.state.sub_agent_id, id, params, now_unix_ms())
+    } else {
+        handle_tasks_get(&store, &rc.state.sub_agent_id, id, params)
+    }
+}
+
 /// Dispatch one JSON-RPC 2.0 request using a rider-only client.
 pub async fn handle_rpc(rc: &mut RiderClient, req: &Value) -> Option<Value> {
     let mut session = McpSessionState::new(rc.label());
@@ -417,6 +531,8 @@ pub async fn handle_rpc(rc: &mut RiderClient, req: &Value) -> Option<Value> {
             add_push_status(&name, &mut outcome, false, 0);
             Some(tool_call_response(id, outcome))
         }
+        RpcAction::TaskGet { id, params } => Some(dispatch_task_action(rc, id, &params, false)),
+        RpcAction::TaskCancel { id, params } => Some(dispatch_task_action(rc, id, &params, true)),
     }
 }
 
@@ -799,6 +915,14 @@ impl McpSession {
                     add_push_status(&name, &mut outcome, started, self.events.open_count());
                     tool_call_response(id, outcome)
                 }
+                RpcAction::TaskGet { id, params } => match rider.get_or_open() {
+                    Ok(rc) => dispatch_task_action(rc, id, &params, false),
+                    Err(e) => err_response(id, -32603, &e.to_string()),
+                },
+                RpcAction::TaskCancel { id, params } => match rider.get_or_open() {
+                    Ok(rc) => dispatch_task_action(rc, id, &params, true),
+                    Err(e) => err_response(id, -32603, &e.to_string()),
+                },
             }
         };
         if version.is_modern() {
@@ -3606,5 +3730,174 @@ mod tests {
         );
         client_full.stdin.take();
         client_full.server.await.unwrap().unwrap();
+    }
+
+    fn test_task_record(task_id: &str, owner: &str, state: mcp_tasks::TaskState) -> TaskRecord {
+        TaskRecord {
+            task_id: task_id.to_string(),
+            origin_agent_id: owner.to_string(),
+            rider_token_id: 1,
+            service_url: "https://mcp.example.com/v1/".to_string(),
+            upstream_task_id: Some("up-1".to_string()),
+            args_sha256: "00".repeat(32),
+            idempotency_key: format!("idem-{task_id}"),
+            state,
+            outcome_unknown: false,
+            poll_interval_ms: 2_000,
+            ttl_ms: 60_000,
+            result_json: Some("{\"ok\":true}".to_string()),
+            error_message: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        }
+    }
+
+    #[test]
+    fn tasks_get_returns_owned_task_and_denies_missing_or_cross_agent() {
+        let store = TaskStore::open_in_memory().unwrap();
+        store
+            .insert(&test_task_record(
+                "task-owned",
+                "agent-a",
+                mcp_tasks::TaskState::Working,
+            ))
+            .unwrap();
+        store
+            .insert(&test_task_record(
+                "task-other",
+                "agent-b",
+                mcp_tasks::TaskState::Working,
+            ))
+            .unwrap();
+
+        let ok = handle_tasks_get(
+            &store,
+            "agent-a",
+            json!(1),
+            &json!({ "taskId": "task-owned" }),
+        );
+        assert_eq!(ok["result"]["taskId"], "task-owned");
+        assert_eq!(ok["result"]["status"], "working");
+        assert_eq!(ok["result"]["result"], json!({ "ok": true }));
+
+        let cross = handle_tasks_get(
+            &store,
+            "agent-a",
+            json!(2),
+            &json!({ "taskId": "task-other" }),
+        );
+        assert_eq!(cross["error"]["code"], TASK_NOT_FOUND_CODE);
+
+        let missing =
+            handle_tasks_get(&store, "agent-a", json!(3), &json!({ "taskId": "missing" }));
+        assert_eq!(missing["error"]["code"], TASK_NOT_FOUND_CODE);
+
+        let bad_params = handle_tasks_get(&store, "agent-a", json!(4), &json!({}));
+        assert_eq!(bad_params["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn tasks_cancel_transitions_owned_task_and_denies_cross_agent_and_terminal() {
+        let store = TaskStore::open_in_memory().unwrap();
+        store
+            .insert(&test_task_record(
+                "task-1",
+                "agent-a",
+                mcp_tasks::TaskState::Working,
+            ))
+            .unwrap();
+        store
+            .insert(&test_task_record(
+                "task-2",
+                "agent-b",
+                mcp_tasks::TaskState::Working,
+            ))
+            .unwrap();
+
+        let cross = handle_tasks_cancel(
+            &store,
+            "agent-a",
+            json!(1),
+            &json!({ "taskId": "task-2" }),
+            2_000,
+        );
+        assert_eq!(cross["error"]["code"], TASK_NOT_FOUND_CODE);
+        assert_eq!(
+            store.get("task-2").unwrap().unwrap().state,
+            mcp_tasks::TaskState::Working
+        );
+
+        let ok = handle_tasks_cancel(
+            &store,
+            "agent-a",
+            json!(2),
+            &json!({ "taskId": "task-1" }),
+            2_500,
+        );
+        assert_eq!(ok["result"]["taskId"], "task-1");
+        assert_eq!(ok["result"]["status"], "cancelled");
+        assert_eq!(ok["result"]["updatedAtMs"], 2_500);
+
+        let already_terminal = handle_tasks_cancel(
+            &store,
+            "agent-a",
+            json!(3),
+            &json!({ "taskId": "task-1" }),
+            3_000,
+        );
+        assert_eq!(already_terminal["error"]["code"], -32602);
+    }
+
+    #[tokio::test]
+    async fn handle_rpc_routes_tasks_get_and_cancel_against_data_dir_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rc = offline_rider_client(dir.path());
+        let store = TaskStore::open(&rc.data_dir().join(mcp_tasks::TASK_STORE_FILENAME)).unwrap();
+        store
+            .insert(&test_task_record(
+                "rpc-owned",
+                &rc.state.sub_agent_id,
+                mcp_tasks::TaskState::Working,
+            ))
+            .unwrap();
+        store
+            .insert(&test_task_record(
+                "rpc-other",
+                "ff".repeat(32).as_str(),
+                mcp_tasks::TaskState::Working,
+            ))
+            .unwrap();
+
+        let get_ok = handle_rpc(
+            &mut rc,
+            &rpc_request(10, "tasks/get", json!({ "taskId": "rpc-owned" })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(get_ok["result"]["status"], "working");
+
+        let get_denied = handle_rpc(
+            &mut rc,
+            &rpc_request(11, "tasks/get", json!({ "taskId": "rpc-other" })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(get_denied["error"]["code"], TASK_NOT_FOUND_CODE);
+
+        let cancel_ok = handle_rpc(
+            &mut rc,
+            &rpc_request(12, "tasks/cancel", json!({ "taskId": "rpc-owned" })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cancel_ok["result"]["status"], "cancelled");
+
+        let cancel_denied = handle_rpc(
+            &mut rc,
+            &rpc_request(13, "tasks/cancel", json!({ "taskId": "rpc-other" })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cancel_denied["error"]["code"], TASK_NOT_FOUND_CODE);
     }
 }
