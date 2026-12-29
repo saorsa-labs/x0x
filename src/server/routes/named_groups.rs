@@ -243,11 +243,7 @@ const GROUP_CARD_CACHE_CAP: usize = 8_192;
 const DEFAULT_GROUP_CARD_CACHE_PER_OWNER_CAP: usize = 64;
 
 fn group_card_owner_key(card: &x0x::groups::GroupCard) -> String {
-    if !card.owner_agent_id.is_empty() {
-        card.owner_agent_id.to_ascii_lowercase()
-    } else {
-        card.authority_agent_id.to_ascii_lowercase()
-    }
+    card.authority_agent_id.to_ascii_lowercase()
 }
 
 fn group_card_expiry_millis(card: &x0x::groups::GroupCard) -> u64 {
@@ -336,10 +332,6 @@ fn enforce_group_card_cache_cap_with_held(
         }
         remove_count -= 1;
     }
-}
-
-fn enforce_group_card_cache_cap(cache: &mut HashMap<String, x0x::groups::GroupCard>) {
-    enforce_group_card_cache_cap_with_held(cache, None);
 }
 
 fn enforce_group_card_cache_cap_with_trust_and_held(
@@ -661,32 +653,35 @@ async fn admit_remote_group_card_for_state(
         .as_deref()
         .is_some_and(|owner| card.owner_agent_id.eq_ignore_ascii_case(owner));
 
-    if card.is_expired_at(now_ms) {
-        let refusal = x0x::groups::directory::CardRefusal::Expired;
+    if let Err(refusal) =
+        x0x::groups::directory::validate_card_timestamps(card.issued_at, card.expires_at, now_ms)
+    {
         note_group_card_refusal(surface, &card, refusal);
         // A delegation floor only rises, so the floor of an expired card counts.
-        let cached_owner_matches =
-            state
-                .group_card_cache
-                .read()
-                .await
-                .get(&key)
-                .is_some_and(|cached| {
-                    !cached.owner_agent_id.is_empty()
-                        && card
-                            .owner_agent_id
-                            .eq_ignore_ascii_case(&cached.owner_agent_id)
-                });
-        maybe_record_floor_from_card(
-            state,
-            &card,
-            false,
-            cached_owner_matches,
-            stub_genesis_owner_matches,
-            now_ms,
-            surface == "import",
-        )
-        .await;
+        if refusal == x0x::groups::directory::CardRefusal::Expired {
+            let cached_owner_matches =
+                state
+                    .group_card_cache
+                    .read()
+                    .await
+                    .get(&key)
+                    .is_some_and(|cached| {
+                        !cached.owner_agent_id.is_empty()
+                            && card
+                                .owner_agent_id
+                                .eq_ignore_ascii_case(&cached.owner_agent_id)
+                    });
+            maybe_record_floor_from_card(
+                state,
+                &card,
+                false,
+                cached_owner_matches,
+                stub_genesis_owner_matches,
+                now_ms,
+                surface == "import",
+            )
+            .await;
+        }
         return x0x::groups::CardVerdict::refused(refusal, None);
     }
 
@@ -723,7 +718,7 @@ async fn admit_remote_group_card_for_state(
     };
 
     let held_keys = held_group_card_keys(state).await;
-    let (mut verdict, cached_owner_matches) = {
+    let (verdict, cached_owner_matches) = {
         let revocation_set = state.agent.revocation_set();
         let revocations = revocation_set.read().await;
         let floors = state.delegation_floors.read().await;
@@ -1222,9 +1217,10 @@ fn prune_and_bound_group_card_cache_with_trust(
     cache: &mut HashMap<String, x0x::groups::GroupCard>,
     trust: &mut HashMap<String, x0x::groups::CachedCardTrust>,
     now_ms: u64,
+    held_keys: Option<&HashSet<String>>,
 ) {
     prune_expired_group_cards_with_trust(cache, trust, now_ms);
-    enforce_group_card_cache_cap_with_trust(cache, trust);
+    enforce_group_card_cache_cap_with_trust_and_held(cache, trust, held_keys);
 }
 
 pub(in crate::server) async fn remove_cached_group_cards<'a>(
@@ -1252,6 +1248,7 @@ async fn cache_local_group_cards_with_trust(
     entries: Vec<(String, x0x::groups::GroupCard)>,
     now_ms: u64,
 ) {
+    let held_keys = held_group_card_keys(state).await;
     let mut cache = state.group_card_cache.write().await;
     let mut trust = state.group_card_trust.write().await;
     prune_expired_group_cards_with_trust(&mut cache, &mut trust, now_ms);
@@ -1261,7 +1258,7 @@ async fn cache_local_group_cards_with_trust(
             trust.insert(key, inferred);
         }
     }
-    enforce_group_card_cache_cap_with_trust(&mut cache, &mut trust);
+    enforce_group_card_cache_cap_with_trust_and_held(&mut cache, &mut trust, Some(&held_keys));
 }
 
 /// Group cards from other nodes that were refused by the card authority
@@ -5525,11 +5522,11 @@ pub(super) fn pull_card_record<'a>(
 const PULL_RESPONSE_COOLDOWN: Duration = Duration::from_secs(30);
 /// Hard cap on [`PullResponseCooldown`] entries (A06 bounds).
 const PULL_RESPONSE_COOLDOWN_MAX_ENTRIES: usize = 4_096;
-/// Least spacing between two expiry sweeps of a full cooldown table, so a
-/// full table costs at most one O(n) pass per second, not one per message.
 const MAX_INCOMING_DIGEST_ENTRIES: usize = 256;
 const MAX_INCOMING_PULL_GROUP_IDS: usize = 32;
 const MAX_PULL_RESPONSE_BYTES: usize = 128 * 1024;
+/// Least spacing between two expiry sweeps of a full cooldown table, so a
+/// full table costs at most one O(n) pass per second, not one per message.
 const PULL_RESPONSE_COOLDOWN_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 
 type PullResponseKey = (String, String, u64);
@@ -5584,16 +5581,6 @@ impl PullResponseCooldown {
     fn len(&self) -> usize {
         self.entries.len()
     }
-}
-
-fn card_belongs_on_shard(
-    card: &x0x::groups::GroupCard,
-    kind: x0x::groups::ShardKind,
-    shard: u32,
-) -> bool {
-    x0x::groups::shards_for_public(&card.tags, &card.name, &card.group_id)
-        .iter()
-        .any(|(k, s, _)| *k == kind && *s == shard)
 }
 
 async fn serve_pull_with_cooldown<F, Fut, E>(
@@ -5740,7 +5727,7 @@ async fn respond_to_pull(
                     continue;
                 }
             } else if let Ok(Some(card)) = info.to_signed_group_card_at(signing_kp, now_ms) {
-                if !card_belongs_on_shard(&card, kind, shard) {
+                if !x0x::groups::card_matches_shard(&card, kind, shard) {
                     continue;
                 }
                 let rev = card.revision;
@@ -5762,7 +5749,7 @@ async fn respond_to_pull(
                 .get(gid)
                 .filter(|cached| !cached.is_expired_at(now_ms))
             {
-                if !card_belongs_on_shard(cached, kind, shard) {
+                if !x0x::groups::card_matches_shard(cached, kind, shard) {
                     continue;
                 }
                 let rev = cached.revision;
@@ -5882,6 +5869,7 @@ pub(in crate::server) async fn handle_directory_message(
                 card.expires_at,
                 now_ms,
             ) {
+                note_group_card_refusal("shard", &card, refusal);
                 tracing::debug!(
                     group_id = %card.group_id,
                     ?kind,
@@ -9405,6 +9393,7 @@ pub(in crate::server) async fn refresh_group_card_cache_from_info(
     key: &str,
     info: &x0x::groups::GroupInfo,
 ) {
+    let held_keys = held_group_card_keys(state).await;
     let mut cache = state.group_card_cache.write().await;
     let mut trust = state.group_card_trust.write().await;
     let now_ms = now_millis_u64();
@@ -9438,7 +9427,11 @@ pub(in crate::server) async fn refresh_group_card_cache_from_info(
             if cache_local_group_card(&mut cache, stable_key.clone(), card) {
                 trust.insert(stable_key, inferred);
             }
-            enforce_group_card_cache_cap_with_trust(&mut cache, &mut trust);
+            enforce_group_card_cache_cap_with_trust_and_held(
+                &mut cache,
+                &mut trust,
+                Some(&held_keys),
+            );
         }
         Ok(None) => {
             cache.remove(key);
@@ -15800,9 +15793,9 @@ pub(in crate::server) async fn replay_pending_causal_approvals(
             // membership guard keeps the replay serialized until the queue
             // sidecar is persisted below.
             {
-                let groups = state.named_groups.read().await;
-                if let Some(info) = groups.get(group_id) {
-                    refresh_group_card_cache_from_info(state, group_id, info).await;
+                let info = state.named_groups.read().await.get(group_id).cloned();
+                if let Some(info) = info {
+                    refresh_group_card_cache_from_info(state, group_id, &info).await;
                 }
             }
             remember_treekem_membership_event(state, &pending.event).await;
@@ -31476,19 +31469,26 @@ pub(in crate::server) async fn open_join_named_group(
         Err(resp) => return resp,
     };
     let local_hex = hex::encode(state.agent.agent_id().as_bytes());
-    let cached_card = {
-        let mut card = {
+    let (cached_card, cached_trust) = {
+        let (mut card, mut card_trust) = {
             let cache = state.group_card_cache.read().await;
-            cache
-                .get(&id)
-                .cloned()
-                .or_else(|| cache.values().find(|c| c.group_id == id).cloned())
+            let trust = state.group_card_trust.read().await;
+            match cache
+                .get_key_value(&id)
+                .or_else(|| cache.iter().find(|(_, c)| c.group_id == id))
+            {
+                Some((k, c)) => (Some(c.clone()), trust.get(k).cloned()),
+                None => (None, None),
+            }
         };
         if card.is_none() {
             let dir_cache = state.directory_cache.read().await;
-            card = dir_cache.iter_all().find(|c| c.group_id == id).cloned();
+            if let Some(c) = dir_cache.iter_all().find(|c| c.group_id == id) {
+                card = Some(c.clone());
+                card_trust = None;
+            }
         }
-        card
+        (card, card_trust)
     };
 
     let mut resolved: Option<(String, AgentId, x0x::groups::GroupPolicy)> = None;
@@ -31519,6 +31519,22 @@ pub(in crate::server) async fn open_join_named_group(
                     StatusCode::CONFLICT,
                     "local group record holds a prior membership seat (removed/left); remove the local record before requesting open-join again",
                     "open_join_prior_seat_present",
+                );
+            }
+            let is_unproven_stub = info.shared_secret.is_none()
+                && info.genesis.as_ref().is_none_or(|g| {
+                    g.creation_nonce.is_empty()
+                        || x0x::groups::state_commit::GroupGenesis::derive_group_id(
+                            &g.creator_agent_id,
+                            g.created_at,
+                            &g.creation_nonce,
+                        ) != g.group_id
+                });
+            if is_unproven_stub && req.allow_unproven_legacy != Some(true) {
+                return api_error_with_reason(
+                    StatusCode::CONFLICT,
+                    "local group stub lacks a verified creation_nonce; pass allow_unproven_legacy: true to join a legacy unproven card",
+                    "group_card_unproven_genesis",
                 );
             }
             // Prefer a verified cached card's active-admin signer, then any
@@ -31563,10 +31579,17 @@ pub(in crate::server) async fn open_join_named_group(
                     "cached group card failed signature verification",
                 );
             }
-            if !card.is_genesis_proven() && req.allow_unproven_legacy != Some(true) {
+            let trust_ok = matches!(
+                cached_trust,
+                Some(
+                    x0x::groups::CachedCardTrust::OwnerSigned
+                        | x0x::groups::CachedCardTrust::Delegated { .. }
+                )
+            );
+            if (!card.is_genesis_proven() || !trust_ok) && req.allow_unproven_legacy != Some(true) {
                 return api_error_with_reason(
                     StatusCode::CONFLICT,
-                    "cached group card lacks a verified creation_nonce; pass allow_unproven_legacy: true to join a legacy unproven card",
+                    "cached group card lacks a verified creation_nonce or trusted signer; pass allow_unproven_legacy: true to join a legacy unproven card",
                     "group_card_unproven_genesis",
                 );
             }
@@ -44643,11 +44666,15 @@ pub(in crate::server) async fn discover_groups(
     {
         let groups = state.named_groups.read().await;
         let signing_kp = state.agent.identity().agent_keypair();
+        let local_hex = hex::encode(signing_kp.agent_id().as_bytes());
         for info in groups.values() {
             if !group_card_is_listable(info) {
                 continue;
             }
             if group_recovery::is_card_held_back(&state, info.stable_group_id()) {
+                continue;
+            }
+            if !info.card_signer_role(&local_hex, now_ms).may_publish() {
                 continue;
             }
             if let Ok(Some(card)) = info.to_signed_group_card(signing_kp) {
@@ -44688,6 +44715,7 @@ pub(in crate::server) async fn discover_groups(
         }
     };
 
+    let held_keys = held_group_card_keys(&state).await;
     {
         let mut card_cache = state.group_card_cache.write().await;
         let mut card_trust = state.group_card_trust.write().await;
@@ -44695,6 +44723,7 @@ pub(in crate::server) async fn discover_groups(
             &mut card_cache,
             &mut card_trust,
             now_millis_u64(),
+            Some(&held_keys),
         );
         for card in card_cache.values() {
             merge_card(card);
@@ -44894,14 +44923,17 @@ pub(in crate::server) async fn get_group_card(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    // Prefer the locally held group record over any cached card.
+    // Prefer the locally held group record over any cached card when we may sign it.
+    let now_ms = now_millis_u64();
+    let signing_kp = state.agent.identity().agent_keypair();
+    let local_hex = hex::encode(signing_kp.agent_id().as_bytes());
     {
         let groups = state.named_groups.read().await;
-        if let Some(info) = groups
-            .get(&id)
-            .filter(|info| !group_recovery::is_card_held_back(&state, info.stable_group_id()))
-        {
-            match info.to_signed_group_card(state.agent.identity().agent_keypair()) {
+        if let Some(info) = groups.get(&id).filter(|info| {
+            !group_recovery::is_card_held_back(&state, info.stable_group_id())
+                && info.card_signer_role(&local_hex, now_ms).may_publish()
+        }) {
+            match info.to_signed_group_card(signing_kp) {
                 Ok(Some(card)) => {
                     return Json(serde_json::to_value(&card).unwrap_or(serde_json::Value::Null))
                         .into_response();
@@ -44917,9 +44949,10 @@ pub(in crate::server) async fn get_group_card(
             }
         }
     }
+    let held_keys = held_group_card_keys(&state).await;
     let mut cache = state.group_card_cache.write().await;
     let mut trust = state.group_card_trust.write().await;
-    prune_and_bound_group_card_cache_with_trust(&mut cache, &mut trust, now_millis_u64());
+    prune_and_bound_group_card_cache_with_trust(&mut cache, &mut trust, now_ms, Some(&held_keys));
     if let Some(card) = cache.get(&id) {
         if group_card_has_signature_material(card) {
             return Json(serde_json::to_value(card).unwrap_or(serde_json::Value::Null))
@@ -44966,6 +44999,19 @@ fn import_card_into_groups(
     admitted_trust: Option<&x0x::groups::CachedCardTrust>,
 ) -> Result<bool, x0x::groups::directory::CardRefusal> {
     let group_id = card.group_id.clone();
+    let verified_creation_nonce = card
+        .creation_nonce
+        .as_deref()
+        .filter(|nonce| {
+            !nonce.is_empty()
+                && x0x::groups::state_commit::GroupGenesis::derive_group_id(
+                    &card.owner_agent_id,
+                    card.created_at,
+                    nonce,
+                ) == card.group_id
+        })
+        .map(str::to_string)
+        .unwrap_or_default();
     imported_card_authority(
         group_card_roster_admins(groups, &group_id, local_agent_hex).as_ref(),
         card,
@@ -44994,7 +45040,7 @@ fn import_card_into_groups(
                 group_id,
                 card.owner_agent_id.clone(),
                 card.created_at,
-                String::new(),
+                verified_creation_nonce,
             ));
             stub.created_at = card.created_at;
             stub.updated_at = card.updated_at;
@@ -45044,6 +45090,13 @@ fn import_card_into_groups(
             existing.prev_state_hash = card.prev_state_hash.clone();
             existing.withdrawn = card.withdrawn;
             if is_non_member_stub {
+                if !verified_creation_nonce.is_empty() {
+                    if let Some(genesis) = existing.genesis.as_mut() {
+                        if genesis.creation_nonce.is_empty() {
+                            genesis.creation_nonce = verified_creation_nonce;
+                        }
+                    }
+                }
                 rebuild_stub_members_from_card(existing, card, admitted_trust);
             } else {
                 if existing
@@ -45056,7 +45109,7 @@ fn import_card_into_groups(
                             group_id,
                             card.owner_agent_id.clone(),
                             card.created_at,
-                            String::new(),
+                            verified_creation_nonce,
                         ));
                 }
                 existing
@@ -63062,6 +63115,7 @@ pub(in crate::server) mod tests {
 
         let mut honest = sample_group_card("honest-24h", 1, 10_000);
         honest.owner_agent_id = "aa".repeat(32);
+        honest.authority_agent_id = "aa".repeat(32);
         honest.expires_at = 10_000 + 86_400_000;
         cache.insert("honest-24h".to_string(), honest);
         trust.insert(
@@ -63074,6 +63128,7 @@ pub(in crate::server) mod tests {
             let group_id = format!("spam-{idx}");
             let mut spam = sample_group_card(&group_id, 1, 10_000 + idx as u64);
             spam.owner_agent_id = spam_owner.clone();
+            spam.authority_agent_id = spam_owner.clone();
             spam.expires_at = u64::MAX / 2;
             cache.insert(group_id.clone(), spam);
             trust.insert(group_id, x0x::groups::CachedCardTrust::OwnerSigned);
@@ -63096,6 +63151,7 @@ pub(in crate::server) mod tests {
             let group_id = format!("g-{idx}");
             let mut card = sample_group_card(&group_id, 1, 1_000 + idx as u64);
             card.owner_agent_id = owner.clone();
+            card.authority_agent_id = owner.clone();
             cache.insert(group_id.clone(), card);
             trust.insert(group_id, x0x::groups::CachedCardTrust::OwnerSigned);
         }
@@ -63116,8 +63172,12 @@ pub(in crate::server) mod tests {
         card.name = "Alpha".to_string();
         let expected = x0x::groups::shards_for_public(&card.tags, &card.name, &card.group_id);
         let (kind, shard, _) = expected[0];
-        assert!(card_belongs_on_shard(&card, kind, shard));
-        assert!(!card_belongs_on_shard(&card, kind, shard.wrapping_add(1)));
+        assert!(x0x::groups::card_matches_shard(&card, kind, shard));
+        assert!(!x0x::groups::card_matches_shard(
+            &card,
+            kind,
+            shard.wrapping_add(1)
+        ));
     }
 
     #[tokio::test]

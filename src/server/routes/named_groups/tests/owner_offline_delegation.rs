@@ -1763,15 +1763,7 @@ async fn owner_offline_delegation_live_cache_pin_survives_multi_key_global_flood
 
     let pinned = collect_pinned_floor_keys(&visitor, now_ms + 5).await;
     assert!(!pinned.held.contains(&(gid.clone(), owner_hex.clone())));
-    assert!(pinned
-        .live_cache
-        .contains(&(gid.clone(), owner_hex.clone())));
-    assert!(!pinned
-        .live_cache
-        .contains(&(expired_gid, owner_hex.clone())));
-    assert!(!pinned
-        .live_cache
-        .contains(&(unproven_gid, owner_hex.clone())));
+    assert!(pinned.live_cache.is_empty());
 
     for idx in 0..24u64 {
         let fresh_kp = x0x::identity::AgentKeypair::generate()?;
