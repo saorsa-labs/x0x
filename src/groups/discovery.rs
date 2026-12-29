@@ -266,7 +266,7 @@ impl DigestEntry {
             revision: card.revision,
             state_hash: card.state_hash.clone(),
             expires_at: card.expires_at,
-            proven: false,
+            proven: card.is_genesis_proven() && card.is_signed(),
         }
     }
 }
@@ -863,7 +863,8 @@ impl DirectoryShardCache {
     }
 
     /// Given a peer's digest, return the `group_id`s we should pull
-    /// (peer has newer revision than us, or we don't have it at all).
+    /// (peer has newer revision than us, peer advertises a proven card while
+    /// our cached copy is unproven, or we don't have it at all).
     #[must_use]
     pub fn pull_targets(
         &self,
@@ -875,7 +876,9 @@ impl DirectoryShardCache {
         peer_digest
             .iter()
             .filter(|entry| match slot.and_then(|s| s.get(&entry.group_id)) {
-                Some(local) => entry.revision > local.revision,
+                Some(local) => {
+                    entry.revision > local.revision || (entry.proven && !local.is_genesis_proven())
+                }
                 None => true,
             })
             .map(|e| e.group_id.clone())

@@ -5822,6 +5822,7 @@ pub(in crate::server) fn group_card_change_is_visible(
     resigned.updated_at = card.updated_at;
     resigned.issued_at = card.issued_at;
     resigned.expires_at = card.expires_at;
+    resigned.creation_nonce.clone_from(&card.creation_nonce);
     resigned.signature.clone_from(&card.signature);
     resigned != *card
 }
@@ -5866,6 +5867,30 @@ pub(in crate::server) async fn handle_directory_message(
     };
     match msg {
         x0x::groups::DirectoryMessage::Card { card } => {
+            if !x0x::groups::card_matches_shard(&card, kind, shard) {
+                tracing::debug!(
+                    group_id = %card.group_id,
+                    ?kind,
+                    shard,
+                    "C.2: dropped card that does not map to this shard"
+                );
+                return;
+            }
+            let now_ms = now_millis_u64();
+            if let Err(refusal) = x0x::groups::directory::validate_card_timestamps(
+                card.issued_at,
+                card.expires_at,
+                now_ms,
+            ) {
+                tracing::debug!(
+                    group_id = %card.group_id,
+                    ?kind,
+                    shard,
+                    ?refusal,
+                    "C.2: dropped card with invalid timestamps"
+                );
+                return;
+            }
             // #1224: the directory plane is authority-signed. An unsigned or
             // unverifiable card is dropped before the shard cache.
             if !group_card_signature_accepted(&card) {
@@ -5900,7 +5925,6 @@ pub(in crate::server) async fn handle_directory_message(
             } else {
                 None
             };
-            let now_ms = now_millis_u64();
             let shard_verdict = {
                 let revocation_set = state.agent.revocation_set();
                 let revocations = revocation_set.read().await;
@@ -6019,11 +6043,14 @@ pub(in crate::server) async fn handle_directory_message(
                 .take(MAX_INCOMING_DIGEST_ENTRIES)
                 .filter(|entry| !entry.is_expired_at(now_ms))
                 .collect();
-            let pulls = state
+            let pulls: Vec<String> = state
                 .directory_cache
                 .read()
                 .await
-                .pull_targets(kind, shard, &live);
+                .pull_targets(kind, shard, &live)
+                .into_iter()
+                .take(x0x::groups::MAX_PULL_GROUP_IDS)
+                .collect();
             if !pulls.is_empty() {
                 let req = x0x::groups::DirectoryMessage::Pull {
                     shard,
@@ -31360,6 +31387,8 @@ const MAX_PENDING_OPEN_JOINS: usize = 64;
 pub(in crate::server) struct OpenJoinRequestBody {
     #[serde(default)]
     display_name: Option<String>,
+    #[serde(default)]
+    allow_unproven_legacy: Option<bool>,
 }
 
 pub(in crate::server) fn has_pending_open_join(
@@ -31532,6 +31561,13 @@ pub(in crate::server) async fn open_join_named_group(
                 return api_error(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "cached group card failed signature verification",
+                );
+            }
+            if !card.is_genesis_proven() && req.allow_unproven_legacy != Some(true) {
+                return api_error_with_reason(
+                    StatusCode::CONFLICT,
+                    "cached group card lacks a verified creation_nonce; pass allow_unproven_legacy: true to join a legacy unproven card",
+                    "group_card_unproven_genesis",
                 );
             }
             if let Some(authority) = resolve_card_authority(&card) {
