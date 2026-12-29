@@ -27,6 +27,9 @@ pub const GATED_HEALTH_DETAIL: &[(&str, &[&str])] = &[
 /// loopback `/health` body before embedding it in the owner-local
 /// diagnostic bundle (#1354).
 pub fn redact_health_detail(payload: &mut serde_json::Value) {
+    if let Some(root) = payload.as_object_mut() {
+        root.remove("directory_card_refusals");
+    }
     let Some(inputs) = payload
         .get_mut("verdict")
         .and_then(|verdict| verdict.get_mut("inputs"))
@@ -54,6 +57,7 @@ mod tests {
     fn redact_health_detail_removes_gated_fields_and_keeps_neighbours() {
         let mut payload = serde_json::json!({
             "ok": true,
+            "directory_card_refusals": { "expired": 1, "quota_refused": 2 },
             "verdict": {
                 "inputs": {
                     "disk": { "state": "ok", "free_bytes": 1, "total_bytes": 2 },
@@ -68,6 +72,7 @@ mod tests {
         redact_health_detail(&mut payload);
 
         for absent in [
+            "/directory_card_refusals",
             "/verdict/inputs/disk/free_bytes",
             "/verdict/inputs/disk/total_bytes",
             "/verdict/inputs/upgrade/latest_version",

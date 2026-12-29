@@ -225,8 +225,11 @@ async fn subscribed_peer_sees_no_public_broadcast_for_hidden_withdrawal() -> Res
         .subscribe(GLOBAL_GROUP_DISCOVERY_TOPIC)
         .await?;
 
-    let owner_state =
+    let mut owner_state =
         secure_endpoint_test_state_at(owner_dir.path(), Arc::clone(&owner_agent)).await?;
+    Arc::get_mut(&mut owner_state)
+        .expect("unique test state Arc")
+        .legacy_group_discovery_publish = true;
     let hidden_id = "e1".repeat(16);
     let public_id = "f2".repeat(16);
     let group = |name: &str, id: &str, discoverability: x0x::groups::GroupDiscoverability| {
