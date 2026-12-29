@@ -1582,6 +1582,15 @@ pub(crate) async fn run_with_runner<D: DaemonControl>(
         if let Some(agent_report) =
             connect_agent(host, options, &client, &registry, agent, hook, out).await?
         {
+            if agent.label() == "claude" {
+                if let Some(cli) = agent.cli.as_deref() {
+                    if claude_signed_in(cli).await == Some(false) {
+                        report
+                            .warnings
+                            .push(claude_signed_out_warning(agent.label()));
+                    }
+                }
+            }
             report.agents.push(agent_report);
         }
     }
@@ -1940,6 +1949,41 @@ async fn ensure_owner_loaded<D: DaemonControl>(
             }
         }
     }
+}
+
+/// How long setup waits for `claude auth status` before giving up quietly.
+const CLAUDE_AUTH_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Read `loggedIn` from the JSON printed by `claude auth status`.
+/// `None` when the output is not JSON or has no boolean `loggedIn`.
+fn parse_claude_logged_in(stdout: &[u8]) -> Option<bool> {
+    let text = std::str::from_utf8(stdout).ok()?;
+    let start = text.find('{')?;
+    let value: serde_json::Value = serde_json::from_str(text[start..].trim()).ok()?;
+    value.get("loggedIn").and_then(serde_json::Value::as_bool)
+}
+
+/// Ask the installed Claude Code whether it is signed in.
+/// `Some(false)` only when it clearly says it is not signed in; `None` when
+/// the check cannot run, fails, or times out, so setup says nothing then.
+async fn claude_signed_in(cli: &Path) -> Option<bool> {
+    let mut cmd = tokio::process::Command::new(cli);
+    cmd.args(["auth", "status"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(CLAUDE_AUTH_STATUS_TIMEOUT, cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    parse_claude_logged_in(&output.stdout)
+}
+
+fn claude_signed_out_warning(label: &str) -> String {
+    format!(
+        "{label} is installed but not signed in. It cannot answer messages until someone runs `claude` and signs in."
+    )
 }
 
 async fn connect_agent(
@@ -3072,6 +3116,31 @@ mod tests {
         assert!(error.contains("--yes"), "{error}");
         assert!(!rig.host.user_key.exists());
         assert!(rig.world.lock().unwrap().writes().is_empty());
+    }
+
+    #[test]
+    fn parse_claude_logged_in_reads_the_logged_in_field() {
+        assert_eq!(
+            parse_claude_logged_in(br#"{"loggedIn": false, "authMethod": "none"}"#),
+            Some(false)
+        );
+        assert_eq!(
+            parse_claude_logged_in(
+                b"\n{\n  \"loggedIn\": true,\n  \"authMethod\": \"claude.ai\"\n}\n"
+            ),
+            Some(true)
+        );
+        assert_eq!(parse_claude_logged_in(b"Not logged in"), None);
+        assert_eq!(parse_claude_logged_in(br#"{"authMethod": "none"}"#), None);
+        assert_eq!(parse_claude_logged_in(br#"{"loggedIn": "no"}"#), None);
+        assert_eq!(parse_claude_logged_in(b""), None);
+    }
+
+    #[test]
+    fn claude_signed_out_warning_is_plain() {
+        let warning = claude_signed_out_warning("claude");
+        assert!(warning.contains("not signed in"), "{warning}");
+        assert!(warning.contains("runs `claude` and signs in"), "{warning}");
     }
 
     #[tokio::test]

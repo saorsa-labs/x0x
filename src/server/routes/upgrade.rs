@@ -1060,6 +1060,16 @@ pub(in crate::server) async fn run_startup_update_check(
         }
         Ok(x0x::upgrade::UpgradeResult::NoUpgrade) => Ok(None),
         Err(e) => {
+            // Only an error that is itself a shutdown cancellation is
+            // downgraded; any other failure stays an error even if the
+            // daemon happens to be shutting down at the same moment.
+            let message = e.to_string();
+            let cancelled_by_shutdown = message.contains("staging cancelled by shutdown")
+                || message.contains("upgrade cancelled by shutdown");
+            if cancelled_by_shutdown {
+                tracing::info!(error = %e, "Startup upgrade cancelled during daemon shutdown");
+                return Ok(None);
+            }
             tracing::error!(error = %e, "Startup upgrade failed: {e}");
             if let (Some(lock), Some(shutdown)) = (apply_lock.as_ref(), shutdown_watch.as_ref()) {
                 schedule_probe_retry(

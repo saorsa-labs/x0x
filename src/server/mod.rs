@@ -264,10 +264,115 @@ async fn drain_http_server(
     }
 }
 
+/// True when `Agent::try_shutdown` failed *only* because ant-quic's
+/// post-drop UDP rebind probe timed out with every observed socket already
+/// released by this process (`weak_gone_but_address_in_use`).
+///
+/// ant-quic binds its UDP socket with `SO_REUSEADDR`, so startup succeeds
+/// even when another local process holds an overlapping address (for example
+/// a VM or container port forward on `127.0.0.1:5483` while x0xd binds
+/// `[::]:5483`). Its shutdown probe is a bare bind without `SO_REUSEADDR`,
+/// so that same external holder makes the probe fail with `EADDRINUSE` for
+/// the whole settle timeout, although this process no longer owns the socket.
+/// The standalone daemon exits right after shutdown, and the kernel closes
+/// any descriptor it still held, so this probe-only conflict must not fail
+/// the acknowledged upgrade flush and record a permanent release hold.
+///
+/// The match is deliberately narrow. Every observation in the timeout must be
+/// `released_and_probe_bound` or `weak_gone_but_address_in_use`, with at
+/// least one of the latter. A socket whose owner is still live, or one that
+/// was never observed because an earlier socket timed out first, keeps the
+/// failure. So does any other shutdown error reported alongside it
+/// (unfinished peer evidence workers, a history writer that still owns the
+/// store, a gossip runtime error, or a failed bootstrap cache save).
+fn is_external_udp_socket_probe_conflict(error: &x0x::error::NetworkError) -> bool {
+    use std::collections::BTreeSet;
+    use std::net::SocketAddr;
+
+    const OTHER_SHUTDOWN_FAILURES: [&str; 4] = [
+        "peer evidence workers unfinished",
+        "history writer still owns the store",
+        "gossip runtime:",
+        "bootstrap cache:",
+    ];
+    let msg = error.to_string();
+    if OTHER_SHUTDOWN_FAILURES
+        .iter()
+        .any(|failure| msg.contains(failure))
+    {
+        return false;
+    }
+    if msg.matches("shutdown socket release timeout:").count() != 1
+        || msg.matches("last_observations=[").count() != 1
+    {
+        return false;
+    }
+    let Some((_, after_timeout)) = msg.split_once("shutdown socket release timeout: [") else {
+        return false;
+    };
+    let Some((addrs_str, after_addrs)) = after_timeout.split_once("]; last_observations=[") else {
+        return false;
+    };
+    let Some(obs_str) = after_addrs.trim_end().strip_suffix(']') else {
+        return false;
+    };
+    let mut expected = BTreeSet::new();
+    for raw in addrs_str.split(',') {
+        let Ok(addr) = raw.trim().parse::<SocketAddr>() else {
+            return false;
+        };
+        if !expected.insert(addr) {
+            return false;
+        }
+    }
+    if expected.is_empty() {
+        return false;
+    }
+    let Some(inner) = obs_str.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
+        return false;
+    };
+    let mut observed = BTreeSet::new();
+    let mut saw_external_conflict = false;
+    for entry in inner.split("), (") {
+        let Some((raw_addr, status_quoted)) = entry.split_once(", ") else {
+            return false;
+        };
+        let Ok(addr) = raw_addr.parse::<SocketAddr>() else {
+            return false;
+        };
+        if !observed.insert(addr) {
+            return false;
+        }
+        let Some(status) = status_quoted
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+        else {
+            return false;
+        };
+        match status {
+            "weak_gone_but_address_in_use" => saw_external_conflict = true,
+            "released_and_probe_bound" => {}
+            _ => return false,
+        }
+    }
+    saw_external_conflict && observed == expected
+}
+
 fn combine_server_shutdown_results(
     server: anyhow::Result<()>,
     agent_shutdown: x0x::error::NetworkResult<()>,
 ) -> anyhow::Result<()> {
+    let agent_shutdown = match agent_shutdown {
+        Err(ref shutdown) if is_external_udp_socket_probe_conflict(shutdown) => {
+            tracing::warn!(
+                error = %shutdown,
+                "agent released all owned UDP sockets, but the post-drop rebind probe \
+                 observed an external address-in-use conflict; continuing daemon shutdown"
+            );
+            Ok(())
+        }
+        other => other,
+    };
     match (server, agent_shutdown) {
         (Ok(()), Ok(())) => Ok(()),
         (Ok(()), Err(shutdown)) => Err(anyhow::Error::new(shutdown)
@@ -309,6 +414,130 @@ mod typed_shutdown_result_tests {
         let chain = format!("{both:#}");
         assert!(chain.contains("server failed"));
         assert!(chain.contains("socket release failed"));
+    }
+
+    #[test]
+    fn external_udp_socket_probe_conflict_does_not_fail_daemon_shutdown() {
+        let probe_conflict = NetworkError::NodeError(
+            "network shutdown failed: NAT traversal error: network error: \
+             shutdown socket release timeout: [[::]:5483]; \
+             last_observations=[([::]:5483, \"weak_gone_but_address_in_use\")]"
+                .to_string(),
+        );
+        assert!(combine_server_shutdown_results(Ok(()), Err(probe_conflict)).is_ok());
+
+        let still_live = NetworkError::NodeError(
+            "network shutdown failed: NAT traversal error: network error: \
+             shutdown socket release timeout: [[::]:5483]; \
+             last_observations=[([::]:5483, \"weak_socket_owner_still_live\")]"
+                .to_string(),
+        );
+        assert!(combine_server_shutdown_results(Ok(()), Err(still_live)).is_err());
+
+        let mixed_with_history = NetworkError::NodeError(
+            "history writer still owns the store after the shutdown grace; \
+             network: weak_gone_but_address_in_use"
+                .to_string(),
+        );
+        assert!(combine_server_shutdown_results(Ok(()), Err(mixed_with_history)).is_err());
+
+        let second_timeout = NetworkError::NodeError(
+            "network shutdown failed: shutdown socket release timeout: [[::]:5483]; \
+             last_observations=[([::]:5483, \"weak_gone_but_address_in_use\")]; \
+             shutdown socket release timeout: [[::]:5484]; last_observations=[]"
+                .to_string(),
+        );
+        assert!(combine_server_shutdown_results(Ok(()), Err(second_timeout)).is_err());
+
+        let count_mismatch = NetworkError::NodeError(
+            "network shutdown failed: shutdown socket release timeout: [[::]:5483, [::]:5484]; \
+             last_observations=[([::]:5483, \"weak_gone_but_address_in_use\")]"
+                .to_string(),
+        );
+        assert!(combine_server_shutdown_results(Ok(()), Err(count_mismatch)).is_err());
+
+        let odd_quote = NetworkError::NodeError(
+            "network shutdown failed: shutdown socket release timeout: [[::]:5483]; \
+             last_observations=[([::]:5483, \"weak_gone_but_address_in_use)]"
+                .to_string(),
+        );
+        assert!(combine_server_shutdown_results(Ok(()), Err(odd_quote)).is_err());
+
+        let trailing_error = NetworkError::NodeError(
+            "network shutdown failed: shutdown socket release timeout: [[::]:5483]; \
+             last_observations=[([::]:5483, \"weak_gone_but_address_in_use\")]; \
+             unexpected failure"
+                .to_string(),
+        );
+        assert!(combine_server_shutdown_results(Ok(()), Err(trailing_error)).is_err());
+
+        for bad in [
+            "network shutdown failed: shutdown socket release timeout: [[::]:5483, ]; last_observations=[([::]:5483, \"weak_gone_but_address_in_use\")]",
+            "network shutdown failed: shutdown socket release timeout: [[::]:5483]; other failure; last_observations=[([::]:5483, \"weak_gone_but_address_in_use\")]",
+            "network shutdown failed: shutdown socket release timeout: [[::]:5483, [::]:5484]; last_observations=[([::]:5483, \"weak_gone_but_address_in_use\"), ([::]:5483, \"released_and_probe_bound\")]",
+            "network shutdown failed: shutdown socket release timeout: [[::]:5483]; last_observations=[([::]:5484, \"weak_gone_but_address_in_use\")]",
+            "network shutdown failed: shutdown socket release timeout: [[::]:5483]; last_observations=[[::]:5483, \"weak_gone_but_address_in_use\"]",
+            "network shutdown failed: shutdown socket release timeout: [[::]:5483]; last_observations=[(, \"weak_gone_but_address_in_use\")]",
+            "network shutdown failed: last_observations=[]; shutdown socket release timeout: [[::]:5483]; last_observations=[([::]:5483, \"weak_gone_but_address_in_use\")]",
+        ] {
+            let err = NetworkError::NodeError(bad.to_string());
+            assert!(
+                combine_server_shutdown_results(Ok(()), Err(err)).is_err(),
+                "must reject malformed error: {bad}"
+            );
+        }
+
+        // A bootstrap cache save that failed next to the probe conflict is a
+        // durability failure and must still fail shutdown.
+        let mixed_with_cache = NetworkError::NodeError(
+            "agent shutdown incomplete: network node: network shutdown failed: \
+             shutdown socket release timeout: [[::]:5483]; \
+             last_observations=[([::]:5483, \"weak_gone_but_address_in_use\")]; \
+             bootstrap cache: cache save threshold would skip the final snapshot"
+                .to_string(),
+        );
+        assert!(combine_server_shutdown_results(Ok(()), Err(mixed_with_cache)).is_err());
+
+        // Several released sockets: one probed free, one blocked by an
+        // external holder. Every socket was observed and none is still owned.
+        let multi_released = NetworkError::NodeError(
+            "agent shutdown incomplete: network node: network shutdown failed: \
+             shutdown socket release timeout: [[::]:5483, [::]:5484]; \
+             last_observations=[([::]:5483, \"released_and_probe_bound\"), \
+             ([::]:5484, \"weak_gone_but_address_in_use\")]"
+                .to_string(),
+        );
+        assert!(combine_server_shutdown_results(Ok(()), Err(multi_released)).is_ok());
+
+        // The first socket hit the external conflict and timed out before the
+        // second was observed; the second may still be owned. Fail closed.
+        let unobserved = NetworkError::NodeError(
+            "agent shutdown incomplete: network node: network shutdown failed: \
+             shutdown socket release timeout: [[::]:5483, [::]:5484]; \
+             last_observations=[([::]:5483, \"weak_gone_but_address_in_use\"), \
+             ([::]:5484, \"not_yet_observed\")]"
+                .to_string(),
+        );
+        assert!(combine_server_shutdown_results(Ok(()), Err(unobserved)).is_err());
+
+        // A timeout without an observation list is not proof of release.
+        let no_observations = NetworkError::NodeError(
+            "shutdown socket release timeout: [[::]:5483] weak_gone_but_address_in_use".to_string(),
+        );
+        assert!(combine_server_shutdown_results(Ok(()), Err(no_observations)).is_err());
+
+        // A server-side failure still fails shutdown even when the agent
+        // error is only the external probe conflict.
+        let probe_only = NetworkError::NodeError(
+            "shutdown socket release timeout: [[::]:5483]; \
+             last_observations=[([::]:5483, \"weak_gone_but_address_in_use\")]"
+                .to_string(),
+        );
+        assert!(combine_server_shutdown_results(
+            Err(anyhow::anyhow!("history writer still owns the store")),
+            Err(probe_only)
+        )
+        .is_err());
     }
 }
 use ws::{serve_gui, ws_diagnostics, ws_direct_handler, ws_handler, ws_sessions, WsOutboundStats};
