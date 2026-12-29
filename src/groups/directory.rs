@@ -5278,12 +5278,21 @@ mod tests {
             validate_card_timestamps(now + 10, now + 5, now),
             Err(CardRefusal::InvalidTimestamp)
         );
+        assert_eq!(validate_card_timestamps(now - 10_000, now, now), Ok(()));
         assert_eq!(
-            validate_card_timestamps(now - 10_000, now, now),
+            validate_card_timestamps(
+                now - MAX_CARD_CLOCK_SKEW_MS - 10_000,
+                now - MAX_CARD_CLOCK_SKEW_MS,
+                now
+            ),
             Err(CardRefusal::Expired)
         );
         assert_eq!(
-            validate_card_timestamps(now - 10_000, now - 1, now),
+            validate_card_timestamps(
+                now - MAX_CARD_CLOCK_SKEW_MS - 10_000,
+                now - MAX_CARD_CLOCK_SKEW_MS - 1,
+                now
+            ),
             Err(CardRefusal::Expired)
         );
         assert_eq!(

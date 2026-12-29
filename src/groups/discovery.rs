@@ -241,7 +241,7 @@ pub struct DigestEntry {
     pub revision: u64,
     pub state_hash: String,
     pub expires_at: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub proven: bool,
 }
 

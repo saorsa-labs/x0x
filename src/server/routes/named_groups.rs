@@ -44955,8 +44955,25 @@ pub(in crate::server) async fn get_group_card(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    // Prefer the locally held group record over any cached card when we may sign it.
+    // Prefer the locally held group record over any untrusted/spoofed cached
+    // card when we may sign it, while keeping an already-published card from an
+    // authorized roster signer intact until the recovery worker refreshes (#1570).
     let now_ms = now_millis_u64();
+    let held_keys = held_group_card_keys(&state).await;
+    let cached_card = {
+        let mut cache = state.group_card_cache.write().await;
+        let mut trust = state.group_card_trust.write().await;
+        prune_and_bound_group_card_cache_with_trust(
+            &mut cache,
+            &mut trust,
+            now_ms,
+            Some(&held_keys),
+        );
+        cache
+            .get(&id)
+            .filter(|card| group_card_has_signature_material(card))
+            .cloned()
+    };
     let signing_kp = state.agent.identity().agent_keypair();
     let local_hex = hex::encode(signing_kp.agent_id().as_bytes());
     {
@@ -44965,31 +44982,35 @@ pub(in crate::server) async fn get_group_card(
             !group_recovery::is_card_held_back(&state, info.stable_group_id())
                 && info.card_signer_role(&local_hex, now_ms).may_publish()
         }) {
-            match info.to_signed_group_card(signing_kp) {
-                Ok(Some(card)) => {
-                    return Json(serde_json::to_value(&card).unwrap_or(serde_json::Value::Null))
+            let cached_from_roster_admin = cached_card.as_ref().is_some_and(|card| {
+                !card.authority_agent_id.is_empty()
+                    && info
+                        .card_signer_role(&card.authority_agent_id, now_ms)
+                        .may_publish()
+            });
+            if !cached_from_roster_admin {
+                match info.to_signed_group_card(signing_kp) {
+                    Ok(Some(card)) => {
+                        return Json(
+                            serde_json::to_value(&card).unwrap_or(serde_json::Value::Null),
+                        )
                         .into_response();
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    return api_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("card sign failed: {e}"),
-                    )
-                    .into_response();
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        return api_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("card sign failed: {e}"),
+                        )
+                        .into_response();
+                    }
                 }
             }
         }
     }
-    let held_keys = held_group_card_keys(&state).await;
-    let mut cache = state.group_card_cache.write().await;
-    let mut trust = state.group_card_trust.write().await;
-    prune_and_bound_group_card_cache_with_trust(&mut cache, &mut trust, now_ms, Some(&held_keys));
-    if let Some(card) = cache.get(&id) {
-        if group_card_has_signature_material(card) {
-            return Json(serde_json::to_value(card).unwrap_or(serde_json::Value::Null))
-                .into_response();
-        }
+    if let Some(card) = cached_card {
+        return Json(serde_json::to_value(&card).unwrap_or(serde_json::Value::Null))
+            .into_response();
     }
     not_found("card not found").into_response()
 }
