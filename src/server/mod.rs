@@ -286,6 +286,9 @@ async fn drain_http_server(
 /// (unfinished peer evidence workers, a history writer that still owns the
 /// store, a gossip runtime error, or a failed bootstrap cache save).
 fn is_external_udp_socket_probe_conflict(error: &x0x::error::NetworkError) -> bool {
+    use std::collections::BTreeSet;
+    use std::net::SocketAddr;
+
     const OTHER_SHUTDOWN_FAILURES: [&str; 4] = [
         "peer evidence workers unfinished",
         "history writer still owns the store",
@@ -299,45 +302,45 @@ fn is_external_udp_socket_probe_conflict(error: &x0x::error::NetworkError) -> bo
     {
         return false;
     }
+    if msg.matches("shutdown socket release timeout:").count() != 1
+        || msg.matches("last_observations=[").count() != 1
+    {
+        return false;
+    }
     let Some((_, after_timeout)) = msg.split_once("shutdown socket release timeout: [") else {
         return false;
     };
-    // Reject multiple timeout clauses.
-    if after_timeout.contains("shutdown socket release timeout:") {
-        return false;
-    }
     let Some((addrs_str, after_addrs)) = after_timeout.split_once("]; last_observations=[") else {
         return false;
     };
-    // Reject multiple observation lists and any unexpected suffix after `]`.
-    if after_addrs.contains("last_observations=[") {
-        return false;
-    }
     let Some(obs_str) = after_addrs.trim_end().strip_suffix(']') else {
         return false;
     };
-    let addrs: Vec<&str> = addrs_str
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if addrs.is_empty() {
+    let mut expected = BTreeSet::new();
+    for raw in addrs_str.split(',') {
+        let Ok(addr) = raw.trim().parse::<SocketAddr>() else {
+            return false;
+        };
+        if !expected.insert(addr) {
+            return false;
+        }
+    }
+    if expected.is_empty() {
         return false;
     }
-    // Each observation must be strictly `(<addr>, "<status>")`, separated by `, `.
-    // Split on `), (` after verifying outer parens.
     let Some(inner) = obs_str.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
         return false;
     };
+    let mut observed = BTreeSet::new();
     let mut saw_external_conflict = false;
-    let mut obs_count = 0usize;
     for entry in inner.split("), (") {
-        // Reject stray quotes or unbalanced tuple delimiters inside an entry.
-        let Some((addr, status_quoted)) = entry.split_once(", ") else {
+        let Some((raw_addr, status_quoted)) = entry.split_once(", ") else {
             return false;
         };
-        if addr.trim().is_empty() || addr.contains('"') || addr.contains('(') || addr.contains(')')
-        {
+        let Ok(addr) = raw_addr.parse::<SocketAddr>() else {
+            return false;
+        };
+        if !observed.insert(addr) {
             return false;
         }
         let Some(status) = status_quoted
@@ -346,17 +349,13 @@ fn is_external_udp_socket_probe_conflict(error: &x0x::error::NetworkError) -> bo
         else {
             return false;
         };
-        if status.contains('"') {
-            return false;
-        }
         match status {
             "weak_gone_but_address_in_use" => saw_external_conflict = true,
             "released_and_probe_bound" => {}
             _ => return false,
         }
-        obs_count += 1;
     }
-    saw_external_conflict && obs_count == addrs.len()
+    saw_external_conflict && observed == expected
 }
 
 fn combine_server_shutdown_results(
@@ -471,6 +470,22 @@ mod typed_shutdown_result_tests {
                 .to_string(),
         );
         assert!(combine_server_shutdown_results(Ok(()), Err(trailing_error)).is_err());
+
+        for bad in [
+            "network shutdown failed: shutdown socket release timeout: [[::]:5483, ]; last_observations=[([::]:5483, \"weak_gone_but_address_in_use\")]",
+            "network shutdown failed: shutdown socket release timeout: [[::]:5483]; other failure; last_observations=[([::]:5483, \"weak_gone_but_address_in_use\")]",
+            "network shutdown failed: shutdown socket release timeout: [[::]:5483, [::]:5484]; last_observations=[([::]:5483, \"weak_gone_but_address_in_use\"), ([::]:5483, \"released_and_probe_bound\")]",
+            "network shutdown failed: shutdown socket release timeout: [[::]:5483]; last_observations=[([::]:5484, \"weak_gone_but_address_in_use\")]",
+            "network shutdown failed: shutdown socket release timeout: [[::]:5483]; last_observations=[[::]:5483, \"weak_gone_but_address_in_use\"]",
+            "network shutdown failed: shutdown socket release timeout: [[::]:5483]; last_observations=[(, \"weak_gone_but_address_in_use\")]",
+            "network shutdown failed: last_observations=[]; shutdown socket release timeout: [[::]:5483]; last_observations=[([::]:5483, \"weak_gone_but_address_in_use\")]",
+        ] {
+            let err = NetworkError::NodeError(bad.to_string());
+            assert!(
+                combine_server_shutdown_results(Ok(()), Err(err)).is_err(),
+                "must reject malformed error: {bad}"
+            );
+        }
 
         // A bootstrap cache save that failed next to the probe conflict is a
         // durability failure and must still fail shutdown.
