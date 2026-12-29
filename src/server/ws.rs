@@ -907,6 +907,7 @@ pub(super) async fn ws_direct_handler(
         return rider_denied_response();
     }
     let durable_owner = actor.is_durable_owner();
+    state.record_owner_history_read(&actor);
     let (visible_gui, session_token) = crate::gui::parse_gui_ws_query(raw.as_deref());
     let socket_tx = detach_ws_session(
         state,
@@ -3322,6 +3323,11 @@ async fn handle_ws_command_with_dedupe(
             backfill,
             publishers,
         } => {
+            if backfill.is_some() {
+                state.record_owner_history_read(&crate::server::rider_auth::ActorContext::Owner {
+                    durable: durable_owner,
+                });
+            }
             // #2473: per-session publisher policy. WS sessions share one
             // gossip subscription per topic, so the filter runs in this
             // session's own forwarder and backfill.

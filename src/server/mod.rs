@@ -1732,6 +1732,7 @@ async fn serve_with_options_inner(
         key_move_ceremony_enabled: config.key_move.ceremony_enabled,
         history_record_topics: config.history.record_topics.clone(),
         history_config: config.history.clone(),
+        last_owner_read_ms: std::sync::atomic::AtomicU64::new(state::unix_now_ms()),
         groups_config: config.groups.clone(),
         report_config: config.report.clone(),
         a2a_tracker: Arc::new(a2a_events::A2aEventTracker::new()),
@@ -2033,6 +2034,9 @@ async fn serve_with_options_inner(
 
     if routes::history::ReaperQuarantinePins::install(&state) {
         tracing::debug!("[history] fork-quarantine pin source installed (ADR-0068 D1)");
+    }
+    if routes::history::ReaperReaderPresence::install(&state) {
+        tracing::debug!("[history] reader-presence source installed");
     }
 
     if let Err(error) = migrate_unsplit_home_suite_store_if_needed(&state).await {
