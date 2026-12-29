@@ -32,8 +32,12 @@ pub(crate) fn is_windows_batch_shim(program: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
 }
 
+fn is_unc_bytes(bytes: &[u8]) -> bool {
+    matches!(bytes, [b'\\' | b'/', b'\\' | b'/', ..])
+}
+
 fn is_unc_prefix(s: &str) -> bool {
-    matches!(s.as_bytes(), [b'\\' | b'/', b'\\' | b'/', ..])
+    is_unc_bytes(s.as_bytes())
 }
 
 /// Finds `node.exe` on `path_env`, ignoring `.cmd`/`.bat` shims.
@@ -42,7 +46,7 @@ pub(crate) fn find_node_exe_in_path(path_env: Option<&OsStr>) -> Option<PathBuf>
     for dir in std::env::split_paths(raw) {
         if dir.as_os_str().is_empty()
             || !dir.is_absolute()
-            || dir.to_str().is_some_and(is_unc_prefix)
+            || is_unc_bytes(dir.as_os_str().as_encoded_bytes())
         {
             continue;
         }
@@ -199,7 +203,7 @@ fn parse_batch_shim(content: &str, shim_dir: &Path) -> Option<ParsedShim> {
             continue;
         }
         if strip_ascii_keyword(line, "if").is_some() {
-            if is_node_exist_if(line) {
+            if is_node_exist_if(line, saw_dp0_set) {
                 continue;
             }
             return None;
@@ -223,7 +227,7 @@ fn parse_batch_shim(content: &str, shim_dir: &Path) -> Option<ParsedShim> {
                 return None;
             }
             if name.eq_ignore_ascii_case("_prog") {
-                if is_node_prog_value(value) {
+                if is_node_prog_value(value, saw_dp0_set) {
                     saw_prog_is_node = true;
                 } else {
                     saw_prog_other = true;
@@ -231,6 +235,12 @@ fn parse_batch_shim(content: &str, shim_dir: &Path) -> Option<ParsedShim> {
                 continue;
             }
             if name.eq_ignore_ascii_case("pathext") {
+                if value
+                    .chars()
+                    .any(|c| matches!(c, '&' | '|' | '>' | '<' | '^' | '"'))
+                {
+                    return None;
+                }
                 continue;
             }
             if name.eq_ignore_ascii_case("electron_run_as_node") && value == "1" {
@@ -479,17 +489,17 @@ fn join_normalized_rel(base: &Path, rel: &str) -> Option<PathBuf> {
     Some(out)
 }
 
-fn is_dp0_node_exe(value: &str) -> bool {
-    strip_dp0_prefix(value, true).is_some_and(|rel| {
+fn is_dp0_node_exe(value: &str, saw_dp0_set: bool) -> bool {
+    strip_dp0_prefix(value, saw_dp0_set).is_some_and(|rel| {
         rel.trim_start_matches(['\\', '/'])
             .eq_ignore_ascii_case("node.exe")
     })
 }
 
-fn is_node_prog_value(value: &str) -> bool {
+fn is_node_prog_value(value: &str, saw_dp0_set: bool) -> bool {
     value.eq_ignore_ascii_case("node")
         || value.eq_ignore_ascii_case("node.exe")
-        || is_dp0_node_exe(value)
+        || is_dp0_node_exe(value, saw_dp0_set)
 }
 
 fn is_node_exe_path(path: &Path) -> bool {
@@ -519,7 +529,7 @@ fn strip_ascii_keyword<'a>(line: &'a str, keyword: &str) -> Option<&'a str> {
     Some(tail.trim_start())
 }
 
-fn is_node_exist_if(line: &str) -> bool {
+fn is_node_exist_if(line: &str, saw_dp0_set: bool) -> bool {
     let Some(rest) = strip_ascii_keyword(line, "if") else {
         return false;
     };
@@ -533,10 +543,17 @@ fn is_node_exist_if(line: &str) -> bool {
         .strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
         .unwrap_or(cond);
-    is_dp0_node_exe(unquoted)
+    is_dp0_node_exe(unquoted, saw_dp0_set)
+}
+
+fn has_batch_meta(s: &str) -> bool {
+    s.chars().any(|c| matches!(c, '&' | '|' | '>' | '<' | '^'))
 }
 
 fn is_ignored_batch_control(line: &str) -> bool {
+    if has_batch_meta(line) {
+        return false;
+    }
     let mut parts = line.split_ascii_whitespace();
     let Some(first) = parts.next() else {
         return true;
@@ -573,7 +590,11 @@ fn is_ignored_batch_control(line: &str) -> bool {
         return second.is_some_and(|s| s.starts_with(':')) && third.is_none();
     }
     if first.eq_ignore_ascii_case("exit") {
-        return second.is_some_and(|s| s.eq_ignore_ascii_case("/b"));
+        let valid_code = third.is_none_or(|code| {
+            code.eq_ignore_ascii_case("%errorlevel%")
+                || (!code.is_empty() && code.bytes().all(|b| b.is_ascii_digit()))
+        });
+        return second.is_some_and(|s| s.eq_ignore_ascii_case("/b")) && valid_code;
     }
     false
 }
@@ -969,5 +990,22 @@ mod tests {
 
         assert!(find_node_exe_in_path(Some(OsStr::new("relative\\bin"))).is_none());
         assert!(find_node_exe_in_path(Some(OsStr::new("."))).is_none());
+        assert!(is_unc_bytes(b"\\\\server\\share\\bin"));
+        assert!(is_unc_bytes(b"\\/server/share/bin"));
+
+        assert!(!is_dp0_node_exe(r"%dp0%\node.exe", false));
+        assert!(is_dp0_node_exe(r"%dp0%\node.exe", true));
+        assert!(!is_node_exist_if(r#"IF EXIST "%dp0%\node.exe" ("#, false));
+        assert!(is_node_exist_if(r#"IF EXIST "%dp0%\node.exe" ("#, true));
+        assert!(!is_ignored_batch_control("GOTO start&evil"));
+        assert!(!is_ignored_batch_control("CALL :find_dp0&evil"));
+        assert!(!is_ignored_batch_control("EXIT /b 0&evil"));
+        assert!(is_ignored_batch_control("EXIT /b 0"));
+        assert!(is_ignored_batch_control("EXIT /b %errorlevel%"));
+        assert!(parse_batch_shim(
+            "@echo off\r\nSET PATHEXT=%PATHEXT:;.JS;=;% & evil.exe\r\nnode \"%~dp0\\cli.js\" %*\r\n",
+            &shim_dir
+        )
+        .is_none());
     }
 }
