@@ -28336,7 +28336,7 @@ impl Agent {
     }
 
     /// Call-media variant of [`Self::open_peer_datagram_lane`] (#2913): uses
-    /// [`Self::call_media_gate_machine`] so a cold restart can open a media
+    /// `call_media_gate_machine` so a cold restart can open a media
     /// lane for a peer backed by ADR 0089 evidence without waiting for a
     /// fresh announcement. A `Call` grant still rings only and never opens a
     /// media lane.
