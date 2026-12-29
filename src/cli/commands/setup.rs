@@ -1579,9 +1579,11 @@ pub(crate) async fn run_with_runner<D: DaemonControl>(
     let registry = registered_agents(&client).await?;
     harness::sweep_pending_hook_acks(&host.data_dir);
     for (agent, hook) in selection.agents.iter().zip(looked.hooks) {
-        let agent_report =
-            connect_agent(host, options, &client, &registry, agent, hook, out).await?;
-        report.agents.push(agent_report);
+        if let Some(agent_report) =
+            connect_agent(host, options, &client, &registry, agent, hook, out).await?
+        {
+            report.agents.push(agent_report);
+        }
     }
 
     if let Some((from, to)) = plan.test {
@@ -1944,9 +1946,25 @@ async fn connect_agent(
     agent: &Agent,
     hook: HookPlan,
     out: &mut dyn Write,
-) -> Result<AgentReport> {
+) -> Result<Option<AgentReport>> {
     let label = agent.label();
-    let (enrolled, auto_wake, workdir) = match enrolment(host, client, registry, label).await? {
+    let enrolment_state = enrolment(host, client, registry, label).await?;
+    // Setup can be asked for an agent by name even when its program is not
+    // installed. Enrolling it would report an agent that cannot answer, so
+    // skip it with a clear line and carry on with the other agents.
+    if agent.cli.is_none()
+        && matches!(enrolment_state, Enrolment::None | Enrolment::Stale(_))
+        && !crate::server::harness_supervisor::harness_bin_findable_for_wake(&agent.bin)
+    {
+        writeln!(
+            out,
+            "Skipped {label}: the program `{}` is not installed on this computer, so {label} was not connected. Install it, then run `{} setup` again.",
+            agent.bin,
+            host.x0x_command()
+        )?;
+        return Ok(None);
+    }
+    let (enrolled, auto_wake, workdir) = match enrolment_state {
         Enrolment::Active { auto_wake, entry } => {
             let workdir = entry["cwd"]
                 .as_str()
@@ -2062,7 +2080,7 @@ async fn connect_agent(
         path: path.display().to_string(),
         state,
     };
-    Ok(AgentReport {
+    Ok(Some(AgentReport {
         label,
         tool: agent.target.tool,
         cli: agent.cli.as_ref().map(|cli| cli.display().to_string()),
@@ -2070,7 +2088,7 @@ async fn connect_agent(
         enrolled,
         auto_wake,
         hook,
-    })
+    }))
 }
 
 /// Send one message from `from` to `to` through the daemon and wait until

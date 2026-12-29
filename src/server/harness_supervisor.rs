@@ -212,6 +212,22 @@ fn validate_harness_bin_path(bin: &str, bin_path: &Path) -> bool {
         && is_safe_harness_bin_target(bin_path)
 }
 
+/// Whether a headless wake could find the built-in harness program `bin`:
+/// on `PATH` or in one of the fallback folders the wake searches.
+pub(crate) fn harness_bin_findable_for_wake(bin: &str) -> bool {
+    let path_env = std::env::var_os("PATH");
+    let home = dirs::home_dir();
+    harness_bin_findable_for_wake_in(bin, path_env.as_deref(), home.as_deref())
+}
+
+fn harness_bin_findable_for_wake_in(
+    bin: &str,
+    path_env: Option<&OsStr>,
+    home: Option<&Path>,
+) -> bool {
+    resolve_harness_bin_in(bin, None, path_env, &fallback_bin_dirs(home)).is_ok()
+}
+
 fn fallback_bin_dirs(home: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = vec![
         PathBuf::from("/opt/homebrew/bin"),
@@ -11304,6 +11320,32 @@ mod tests {
             std::fs::create_dir_all(parent).unwrap();
         }
         std::fs::write(path, "").unwrap();
+    }
+
+    #[test]
+    fn harness_bin_findable_for_wake_checks_path_and_fallback_dirs() {
+        let home = tempfile::tempdir().unwrap();
+        let path_dir = tempfile::tempdir().unwrap();
+        let empty_path = path_dir.path().as_os_str();
+        assert!(!harness_bin_findable_for_wake_in(
+            "codex",
+            Some(empty_path),
+            Some(home.path())
+        ));
+        let local_bin = home.path().join(".local/bin");
+        write_executable(&local_bin.join("codex"));
+        assert!(harness_bin_findable_for_wake_in(
+            "codex",
+            Some(empty_path),
+            Some(home.path())
+        ));
+        let on_path = tempfile::tempdir().unwrap();
+        write_executable(&on_path.path().join("pi"));
+        assert!(harness_bin_findable_for_wake_in(
+            "pi",
+            Some(on_path.path().as_os_str()),
+            Some(home.path())
+        ));
     }
 
     #[test]

@@ -1374,6 +1374,10 @@ struct HarnessEnrolArgs {
     /// Override per-harness daily wake cap (default: 200; soak/test use).
     #[arg(long, value_name = "N")]
     max_wakes_per_day: Option<usize>,
+    /// Enrol even if the harness program is not installed yet. Without this,
+    /// `x0x harness enrol` stops when it cannot find the program.
+    #[arg(long)]
+    allow_missing: bool,
 }
 
 /// `x0x harness` sub-actions.
@@ -6418,6 +6422,7 @@ async fn run(
                     sender_wake_budgets,
                     max_wakes_per_hour,
                     max_wakes_per_day,
+                    allow_missing,
                 } = *args;
                 let effective_bin = bin
                     .as_deref()
@@ -6455,6 +6460,7 @@ async fn run(
                     &scopes,
                     &wake_budgets,
                     &adapter_opts,
+                    allow_missing,
                 )
                 .await
             }
