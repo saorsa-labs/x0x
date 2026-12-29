@@ -33,6 +33,7 @@ pub(crate) const DEFAULT_CANCEL_GRACE: Duration = Duration::from_secs(2);
 const REQUEST_ID_INIT: u64 = 1;
 const REQUEST_ID_SESSION_NEW: u64 = 2;
 const REQUEST_ID_SESSION_PROMPT: u64 = 3;
+#[cfg(not(unix))]
 const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Per-turn timeouts for an `acp-stdio` launch.
@@ -177,14 +178,14 @@ fn validate_prompt(prompt: &str) -> Result<(), AcpRunnerError> {
 /// Guards a spawned Unix process group so it is never left behind if the turn future is dropped.
 ///
 /// The leader must not be reaped before signalling, so the kernel keeps the `pgid` reserved.
-struct ProcessGroupGuard {
+pub(crate) struct ProcessGroupGuard {
     #[cfg(unix)]
     pgid: Option<libc::pid_t>,
 }
 
 impl ProcessGroupGuard {
     #[cfg(unix)]
-    fn of(child: &Child) -> Self {
+    pub(crate) fn of(child: &Child) -> Self {
         Self {
             pgid: child
                 .id()
@@ -194,7 +195,7 @@ impl ProcessGroupGuard {
     }
 
     #[cfg(not(unix))]
-    fn of(_child: &Child) -> Self {
+    pub(crate) fn of(_child: &Child) -> Self {
         Self {}
     }
 
@@ -214,40 +215,55 @@ impl ProcessGroupGuard {
         }
     }
 
-    async fn shutdown_and_reap(mut self, child: &mut Child, grace: Duration) {
-        if let Ok(Some(_)) = child.try_wait() {
-            self.disarm();
-            return;
-        }
-
-        let deadline = tokio::time::Instant::now() + grace;
-        while tokio::time::Instant::now() < deadline {
-            if let Ok(Some(_)) = child.try_wait() {
-                self.disarm();
-                return;
-            }
-            tokio::time::sleep(EXIT_POLL_INTERVAL).await;
-        }
-
+    pub(crate) async fn shutdown_and_reap(mut self, child: &mut Child, grace: Duration) {
         #[cfg(unix)]
         {
-            self.send_signal(libc::SIGTERM);
-            let term_deadline = tokio::time::Instant::now() + grace;
-            while tokio::time::Instant::now() < term_deadline {
+            if let Some(pgid) = self.pgid {
+                match tokio::time::timeout(grace, super::version::wait_exited_unreaped(pgid)).await
+                {
+                    Ok(Err(e)) if e.raw_os_error() == Some(libc::ECHILD) => {
+                        self.disarm();
+                        return;
+                    }
+                    Ok(Ok(())) => {
+                        self.send_signal(libc::SIGKILL);
+                        self.disarm();
+                        let _ = child.wait().await;
+                        return;
+                    }
+                    Ok(Err(_)) | Err(_) => {}
+                }
+
+                self.send_signal(libc::SIGTERM);
+                match tokio::time::timeout(grace, super::version::wait_exited_unreaped(pgid)).await
+                {
+                    Ok(Err(e)) if e.raw_os_error() == Some(libc::ECHILD) => {
+                        self.disarm();
+                        return;
+                    }
+                    _ => {
+                        self.send_signal(libc::SIGKILL);
+                    }
+                }
+            }
+            self.disarm();
+            let _ = child.wait().await;
+        }
+
+        #[cfg(not(unix))]
+        {
+            let deadline = tokio::time::Instant::now() + grace;
+            while tokio::time::Instant::now() < deadline {
                 if let Ok(Some(_)) = child.try_wait() {
                     self.disarm();
                     return;
                 }
                 tokio::time::sleep(EXIT_POLL_INTERVAL).await;
             }
-            self.send_signal(libc::SIGKILL);
+            let _ = child.start_kill();
+            self.disarm();
+            let _ = child.wait().await;
         }
-
-        #[cfg(not(unix))]
-        let _ = child.start_kill();
-
-        self.disarm();
-        let _ = child.wait().await;
     }
 }
 
@@ -347,21 +363,24 @@ where
         phase: "session/new",
     })??;
 
-    write_frame(
-        writer,
-        &session_prompt_request(
-            REQUEST_ID_SESSION_PROMPT,
-            &session_id,
-            request.prompt,
-            request.idempotency_key,
-        ),
-    )
-    .await?;
-
+    let prompt_frame = session_prompt_request(
+        REQUEST_ID_SESSION_PROMPT,
+        &session_id,
+        request.prompt,
+        request.idempotency_key,
+    );
     let mut acc = ReplyAccumulator::default();
     let mut denied_permissions = 0usize;
 
     let stop_reason = match tokio::time::timeout(config.turn_timeout, async {
+        tokio::select! {
+            () = wait_for_shutdown(&mut shutdown) => {
+                return Err(AcpRunnerError::Cancelled);
+            }
+            res = write_frame(writer, &prompt_frame) => {
+                res?;
+            }
+        }
         loop {
             let frame = tokio::select! {
                 () = wait_for_shutdown(&mut shutdown) => {
@@ -385,7 +404,12 @@ where
                             denied_permissions = denied_permissions.saturating_add(1);
                         }
                     }
-                    _ => {}
+                    other => {
+                        if let Some(req_id) = frame.get("id") {
+                            let resp = method_not_found_response(req_id, other);
+                            write_frame(writer, &resp).await?;
+                        }
+                    }
                 }
                 continue;
             }
@@ -403,12 +427,20 @@ where
         Ok(Ok(stop_reason)) => stop_reason,
         Ok(Err(err)) => {
             if matches!(err, AcpRunnerError::Cancelled) {
-                let _ = write_frame(writer, &session_cancel_notification(&session_id)).await;
+                let _ = tokio::time::timeout(
+                    config.cancel_grace,
+                    write_frame(writer, &session_cancel_notification(&session_id)),
+                )
+                .await;
             }
             return Err(err);
         }
         Err(_) => {
-            let _ = write_frame(writer, &session_cancel_notification(&session_id)).await;
+            let _ = tokio::time::timeout(
+                config.cancel_grace,
+                write_frame(writer, &session_cancel_notification(&session_id)),
+            )
+            .await;
             return Err(AcpRunnerError::Timeout {
                 phase: "session/prompt",
             });
@@ -495,9 +527,13 @@ where
             }
         };
 
-        if frame.get("method").and_then(Value::as_str) == Some("session/request_permission") {
+        if let Some(req_method) = frame.get("method").and_then(Value::as_str) {
             if let Some(req_id) = frame.get("id") {
-                let resp = deny_permission_response(req_id, &frame["params"]);
+                let resp = if req_method == "session/request_permission" {
+                    deny_permission_response(req_id, &frame["params"])
+                } else {
+                    method_not_found_response(req_id, req_method)
+                };
                 write_frame(writer, &resp).await?;
             }
             continue;
@@ -523,6 +559,17 @@ async fn wait_for_shutdown(shutdown: &mut Option<watch::Receiver<bool>>) {
             return;
         }
     }
+}
+
+fn method_not_found_response(id: &Value, method: &str) -> Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": -32601,
+            "message": format!("method not supported: {method}"),
+        }
+    })
 }
 
 fn is_response_for_id(frame: &Value, expected_id: u64) -> bool {
@@ -1135,5 +1182,202 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, AcpRunnerError::InvalidPrompt(_)));
+    }
+
+    #[tokio::test]
+    async fn unsupported_agent_request_gets_method_not_found() {
+        let (client_io, agent_io) = duplex(16 * 1024);
+        let (client_r, mut client_w) = tokio::io::split(client_io);
+        let (agent_r, mut agent_w) = tokio::io::split(agent_io);
+        let mut client_r = BufReader::new(client_r);
+        let mut agent_r = BufReader::new(agent_r);
+
+        let agent = tokio::spawn(async move {
+            let init = read_frame(&mut agent_r, MAX_ACP_LINE_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            write_frame(
+                &mut agent_w,
+                &json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }),
+            )
+            .await
+            .unwrap();
+
+            let new_sess = read_frame(&mut agent_r, MAX_ACP_LINE_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            write_frame(
+                &mut agent_w,
+                &json!({ "jsonrpc": "2.0", "id": new_sess["id"], "result": { "sessionId": "s-req" } }),
+            )
+            .await
+            .unwrap();
+
+            let prompt = read_frame(&mut agent_r, MAX_ACP_LINE_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            write_frame(
+                &mut agent_w,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 55,
+                    "method": "fs/read_text_file",
+                    "params": { "path": "/etc/passwd" }
+                }),
+            )
+            .await
+            .unwrap();
+            let err_resp = read_frame(&mut agent_r, MAX_ACP_LINE_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(err_resp["id"], 55);
+            assert_eq!(err_resp["error"]["code"], -32601);
+
+            write_frame(
+                &mut agent_w,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": { "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "ok" } } }
+                }),
+            )
+            .await
+            .unwrap();
+            write_frame(
+                &mut agent_w,
+                &json!({ "jsonrpc": "2.0", "id": prompt["id"], "result": { "stopReason": "end_turn" } }),
+            )
+            .await
+            .unwrap();
+        });
+
+        let out = run_acp_turn_on_streams(
+            &mut client_r,
+            &mut client_w,
+            AcpTurnRequest {
+                cwd: "/work",
+                prompt: "hello",
+                idempotency_key: None,
+            },
+            &AcpTurnConfig::default(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        agent.await.unwrap();
+        assert_eq!(out.reply, "ok");
+    }
+
+    #[tokio::test]
+    async fn non_reading_peer_times_out_on_prompt_and_cancel_writes() {
+        let (client_io, agent_io) = duplex(256);
+        let (client_r, mut client_w) = tokio::io::split(client_io);
+        let (agent_r, mut agent_w) = tokio::io::split(agent_io);
+        let mut client_r = BufReader::new(client_r);
+        let mut agent_r = BufReader::new(agent_r);
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let agent = tokio::spawn(async move {
+            let init = read_frame(&mut agent_r, MAX_ACP_LINE_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            write_frame(
+                &mut agent_w,
+                &json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }),
+            )
+            .await
+            .unwrap();
+
+            let new_sess = read_frame(&mut agent_r, MAX_ACP_LINE_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            write_frame(
+                &mut agent_w,
+                &json!({ "jsonrpc": "2.0", "id": new_sess["id"], "result": { "sessionId": "s-stall" } }),
+            )
+            .await
+            .unwrap();
+
+            // Hold both halves open without reading so prompt & cancel writes fill the buffer.
+            let _ = stop_rx.await;
+            drop((agent_r, agent_w));
+        });
+
+        let cfg = AcpTurnConfig {
+            init_timeout: Duration::from_secs(2),
+            turn_timeout: Duration::from_millis(80),
+            cancel_grace: Duration::from_millis(80),
+        };
+        let large_prompt = "x".repeat(2048);
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_acp_turn_on_streams(
+                &mut client_r,
+                &mut client_w,
+                AcpTurnRequest {
+                    cwd: "/work",
+                    prompt: &large_prompt,
+                    idempotency_key: None,
+                },
+                &cfg,
+                None,
+            ),
+        )
+        .await
+        .expect("turn must not hang when peer stops reading")
+        .unwrap_err();
+
+        let _ = stop_tx.send(());
+        agent.await.unwrap();
+        assert!(matches!(
+            err,
+            AcpRunnerError::Timeout {
+                phase: "session/prompt"
+            }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn process_group_guard_kills_descendants_when_leader_exits_first() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 30 & echo $!; exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .process_group(0);
+
+        let mut child = cmd.spawn().unwrap();
+        let guard = ProcessGroupGuard::of(&child);
+        let stdout = child.stdout.take().unwrap();
+        let mut lines = BufReader::new(stdout).lines();
+        let descendant_pid: libc::pid_t =
+            lines.next_line().await.unwrap().unwrap().parse().unwrap();
+
+        guard
+            .shutdown_and_reap(&mut child, Duration::from_secs(2))
+            .await;
+
+        let mut alive = true;
+        for _ in 0..40 {
+            // SAFETY: signal 0 only checks process existence.
+            if unsafe { libc::kill(descendant_pid, 0) } != 0 {
+                alive = false;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            !alive,
+            "descendant pid {descendant_pid} survived group teardown"
+        );
     }
 }

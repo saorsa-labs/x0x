@@ -9023,10 +9023,13 @@ pub async fn acp_probe(bin_path: &str, format: OutputFormat) -> Result<()> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     let mut child = cmd
         .spawn()
         .with_context(|| format!("failed to spawn ACP agent {}", path.display()))?;
+    let guard = acp_runner::ProcessGroupGuard::of(&child);
     let mut stdin = child
         .stdin
         .take()
@@ -9044,8 +9047,9 @@ pub async fn acp_probe(bin_path: &str, format: OutputFormat) -> Result<()> {
     .await;
 
     drop(stdin);
-    let _ = child.start_kill();
-    let _ = tokio::time::timeout(acp_runner::DEFAULT_CANCEL_GRACE, child.wait()).await;
+    guard
+        .shutdown_and_reap(&mut child, acp_runner::DEFAULT_CANCEL_GRACE)
+        .await;
 
     let (version, auth_methods) =
         probe_res.map_err(|_| anyhow::anyhow!("ACP initialize timed out"))??;
@@ -9066,15 +9070,22 @@ pub async fn acp_probe(bin_path: &str, format: OutputFormat) -> Result<()> {
             } else {
                 println!("authMethods:");
                 for method in &auth_methods {
-                    match &method.description {
-                        Some(desc) if !desc.is_empty() => {
-                            println!("  - {} ({}): {}", method.id, method.name, desc);
+                    let id = crate::connect_requests::sanitize_note(&method.id);
+                    let name = crate::connect_requests::sanitize_note(&method.name);
+                    let desc = method
+                        .description
+                        .as_deref()
+                        .map(crate::connect_requests::sanitize_note)
+                        .filter(|s| !s.is_empty());
+                    match desc {
+                        Some(desc) => {
+                            println!("  - {id} ({name}): {desc}");
                         }
-                        _ if !method.name.is_empty() => {
-                            println!("  - {} ({})", method.id, method.name);
+                        None if !name.is_empty() => {
+                            println!("  - {id} ({name})");
                         }
-                        _ => {
-                            println!("  - {}", method.id);
+                        None => {
+                            println!("  - {id}");
                         }
                     }
                 }
@@ -9132,37 +9143,48 @@ fn format_registry_entry(
     entry: &crate::harness_adapter::acp::RegistryEntry,
     publisher: Option<&str>,
 ) -> String {
-    let mut lines = vec![
-        format!("id: {}", entry.id),
-        format!("name: {}", entry.name),
-        format!("publisher: {}", publisher.unwrap_or("(unspecified)")),
+    use crate::connect_requests::sanitize_note;
+
+    let id = sanitize_note(&entry.id);
+    let name = sanitize_note(&entry.name);
+    let publisher = publisher.map(sanitize_note).filter(|s| !s.is_empty());
+    let version = sanitize_note(&entry.version);
+    let description = sanitize_note(&entry.description);
+    let repository = entry
+        .repository
+        .as_deref()
+        .map(sanitize_note)
+        .filter(|s| !s.is_empty());
+    let distribution = sanitize_note(&summarize_distribution(&entry.distribution));
+
+    let lines = vec![
+        format!("id: {id}"),
+        format!("name: {name}"),
+        format!("publisher: {}", publisher.as_deref().unwrap_or("(unspecified)")),
         format!(
             "version: {}",
-            if entry.version.is_empty() {
+            if version.is_empty() {
                 "(unspecified)"
             } else {
-                &entry.version
+                &version
             }
         ),
         format!(
             "description: {}",
-            if entry.description.is_empty() {
+            if description.is_empty() {
                 "(none)"
             } else {
-                &entry.description
+                &description
             }
         ),
         format!(
             "repository: {}",
-            entry.repository.as_deref().unwrap_or("(none)")
+            repository.as_deref().unwrap_or("(none)")
         ),
-        format!(
-            "distribution: {}",
-            summarize_distribution(&entry.distribution)
-        ),
+        format!("distribution: {distribution}"),
         "note: no code was downloaded or executed; verify the publisher and distribution before installing".to_string(),
+        String::new(),
     ];
-    lines.push(String::new());
     lines.join("\n")
 }
 
@@ -9190,12 +9212,17 @@ pub async fn add_from_registry(registry_id: &str, format: OutputFormat) -> Resul
             bail!("ACP Registry response exceeded {MAX_ACP_REGISTRY_BYTES} bytes");
         }
     }
-    let bytes = resp
-        .bytes()
+    let mut bytes = Vec::new();
+    let mut resp = resp;
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .context("failed to read ACP Registry response body")?;
-    if bytes.len() > MAX_ACP_REGISTRY_BYTES {
-        bail!("ACP Registry response exceeded {MAX_ACP_REGISTRY_BYTES} bytes");
+        .context("failed to read ACP Registry response body")?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_ACP_REGISTRY_BYTES {
+            bail!("ACP Registry response exceeded {MAX_ACP_REGISTRY_BYTES} bytes");
+        }
+        bytes.extend_from_slice(&chunk);
     }
     let raw = std::str::from_utf8(&bytes).context("ACP Registry response is not valid UTF-8")?;
     let (entry, publisher) = lookup_registry_entry(raw, registry_id)?;
@@ -11933,5 +11960,26 @@ mod tests {
             "{rendered}"
         );
         assert!(lookup_registry_entry(raw, "missing").is_err());
+    }
+
+    #[test]
+    fn format_registry_entry_strips_control_and_bidi_chars() {
+        let entry = crate::harness_adapter::acp::RegistryEntry {
+            id: "evil\x1b[31m".to_string(),
+            name: "Agent\u{202e}Name".to_string(),
+            version: "1.0\r\n2".to_string(),
+            description: "line1\n\x07line2".to_string(),
+            repository: Some("https://example.com/\x1b]0;spoof\x07repo".to_string()),
+            distribution: serde_json::json!({ "npx": {} }),
+        };
+        let rendered = format_registry_entry(&entry, Some("Pub\x1b[32m\u{202e}Corp"));
+        assert!(!rendered.contains('\x1b'), "{rendered}");
+        assert!(!rendered.contains('\u{202e}'), "{rendered}");
+        assert!(!rendered.contains('\x07'), "{rendered}");
+        assert!(!rendered.contains('\r'), "{rendered}");
+        assert!(rendered.contains("publisher: Pub[32mCorp"), "{rendered}");
+        assert!(rendered.contains("name: AgentName"), "{rendered}");
+        assert!(rendered.contains("version: 1.0  2"), "{rendered}");
+        assert!(rendered.contains("description: line1 line2"), "{rendered}");
     }
 }

@@ -43,6 +43,7 @@ impl AcpProtocolVersion {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RegistryEntry {
     pub id: String,
+    #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub version: String,
@@ -265,6 +266,19 @@ mod tests {
         let entry = index.find("goose").unwrap();
         assert_eq!(entry.version, "1.2.3");
         assert!(index.find("missing").is_none());
+    }
+
+    #[test]
+    fn registry_entry_without_name_still_parses() {
+        let raw = r#"{
+            "agents": [
+                { "id": "nameless" },
+                { "id": "goose", "name": "Goose", "version": "1.2.3" }
+            ]
+        }"#;
+        let index = RegistryIndex::parse(raw).unwrap();
+        assert_eq!(index.find("nameless").unwrap().name, "");
+        assert_eq!(index.find("goose").unwrap().name, "Goose");
     }
 
     #[test]
