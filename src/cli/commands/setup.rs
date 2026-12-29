@@ -362,6 +362,11 @@ impl DaemonControl for LocalDaemon {
             .await
             .context("the daemon refused the shutdown request")?;
         wait_until_gone(&old, uptime_before, asked, &self.x0x).await?;
+        // Health stops answering before the old daemon has finished exiting.
+        // A new x0xd started while the old one still holds the data-directory
+        // lock, or still listens on the API port, exits at once. Wait
+        // (bounded) until both are released before starting the new one.
+        wait_until_released(instance_dir.as_deref()).await;
 
         match strategy {
             SetupRestartStrategy::InstalledSupervisor => {
@@ -462,6 +467,45 @@ async fn wait_until_gone(
         }
         tokio::time::sleep(POLL).await;
     }
+}
+
+/// Whether something accepts TCP connections on the address in `api.port`.
+fn api_port_open(port_file: &Path) -> bool {
+    let Ok(addr) = std::fs::read_to_string(port_file) else {
+        return false;
+    };
+    let Ok(addr) = addr.trim().parse::<std::net::SocketAddr>() else {
+        return false;
+    };
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
+}
+
+/// Bounded wait until the stopped daemon has released its data directory:
+/// its `instance.lock` is no longer held and nothing listens on the API port
+/// recorded in `api.port` (a missing port file counts as closed).
+async fn wait_until_released(instance_dir: Option<&Path>) {
+    const RELEASE_TIMEOUT: Duration = Duration::from_secs(20);
+    let Some(dir) = instance_dir else {
+        return;
+    };
+    let deadline = Instant::now() + RELEASE_TIMEOUT;
+    loop {
+        let lock_held = crate::file_lock::is_locked(&dir.join("instance.lock")).unwrap_or(false);
+        let port_open = api_port_open(&dir.join("api.port"));
+        if setup_restart_released(lock_held, port_open) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// The stopped daemon has released its data directory once neither its lock
+/// is held nor its API port accepts connections.
+fn setup_restart_released(lock_held: bool, port_open: bool) -> bool {
+    !lock_held && !port_open
 }
 
 /// Owner setup intent chosen interactively when no owner key exists yet.
@@ -2353,6 +2397,14 @@ fn finish(
 #[cfg(all(test, unix))]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    #[test]
+    fn setup_restart_waits_for_lock_and_api_port_release() {
+        assert!(setup_restart_released(false, false));
+        assert!(!setup_restart_released(true, false));
+        assert!(!setup_restart_released(false, true));
+        assert!(!setup_restart_released(true, true));
+    }
 
     use std::collections::HashMap;
     use std::os::unix::fs::PermissionsExt;

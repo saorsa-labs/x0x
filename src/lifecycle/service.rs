@@ -192,7 +192,12 @@ pub(crate) enum BackgroundDaemon {
     /// when the parent's Job Object forbids breakaway), so there is no direct
     /// child handle to poll.
     #[cfg(windows)]
-    Detached,
+    Detached {
+        /// Process id of the started process, when the launch reported it.
+        /// The WMI path starts `cmd.exe`, which stays alive exactly as long
+        /// as the x0xd it runs, so its exit means x0xd exited.
+        pid: Option<u32>,
+    },
 }
 
 impl BackgroundDaemon {
@@ -200,8 +205,39 @@ impl BackgroundDaemon {
         match self {
             Self::Child(child) => child.try_wait(),
             #[cfg(windows)]
-            Self::Detached => Ok(None),
+            Self::Detached { pid } => Ok(pid.and_then(windows_detached_exit_status)),
         }
+    }
+}
+
+/// Whether the process `pid` has exited, as an exit status. `None` while it
+/// runs or when its state cannot be read.
+#[cfg(windows)]
+fn windows_detached_exit_status(pid: u32) -> Option<std::process::ExitStatus> {
+    use std::ffi::c_void;
+    use std::os::windows::process::ExitStatusExt as _;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_OBJECT_0: u32 = 0;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
+        fn GetExitCodeProcess(handle: *mut c_void, code: *mut u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    // SAFETY: OpenProcess returns an owned handle or null; it is only used
+    // for the wait and exit-code queries and closed once below.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let exited = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
+        let mut code = 0_u32;
+        let got_code = exited && GetExitCodeProcess(handle, &mut code) != 0;
+        CloseHandle(handle);
+        got_code.then(|| std::process::ExitStatus::from_raw(code))
     }
 }
 
@@ -292,18 +328,37 @@ fn format_windows_command_line(
 /// Spawn `x0xd` outside the caller's Windows Job Object via WMI (`Win32_Process.Create`).
 /// The command line travels through `X0X_SPAWN_CMDLINE` so PowerShell never parses it.
 #[cfg(windows)]
-fn try_spawn_windows_via_wmi(x0xd_path: &Path, name: Option<&str>, config: Option<&Path>) -> bool {
+fn try_spawn_windows_via_wmi(
+    x0xd_path: &Path,
+    name: Option<&str>,
+    config: Option<&Path>,
+) -> Option<Option<u32>> {
     let Ok(cmdline) = format_windows_command_line(x0xd_path, name, config) else {
-        return false;
+        return None;
+    };
+    // Run x0xd under `cmd.exe`, which WMI starts, so that x0xd's stderr goes
+    // to a log file instead of nowhere: a daemon that exits at startup (for
+    // example because the previous one still holds the data directory) then
+    // leaves its error behind. cmd.exe waits for x0xd, so its exit is x0xd's.
+    // `cmd /S /C "..."` strips the outer quotes and runs the rest verbatim.
+    let log = crate::server::resolve_daemon_data_dir(name).join("x0xd-start.log");
+    let cmdline = match log.to_str() {
+        Some(log) if !log.contains('"') && std::fs::create_dir_all(log_parent(log)).is_ok() => {
+            format!("cmd.exe /D /S /C \"{cmdline} 2>>\"{log}\"\"")
+        }
+        _ => cmdline,
     };
     let script = concat!(
         "$si = New-CimInstance -ClassName Win32_ProcessStartup ",
         "-Property @{ ShowWindow = [uint16]0 } -ClientOnly; ",
         "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create ",
         "-Arguments @{ CommandLine = $env:X0X_SPAWN_CMDLINE; ProcessStartupInformation = $si }; ",
-        "if ($r.ReturnValue -ne 0) { exit 1 }"
+        "if ($r.ReturnValue -ne 0) { exit 1 }; ",
+        "Write-Output $r.ProcessId"
     );
-    std::process::Command::new("powershell.exe")
+    // stdout is a pipe this process reads; the WMI-created process does not
+    // inherit it, and powershell exits as soon as it has printed the pid.
+    let out = std::process::Command::new("powershell.exe")
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -314,10 +369,26 @@ fn try_spawn_windows_via_wmi(x0xd_path: &Path, name: Option<&str>, config: Optio
         ])
         .env("X0X_SPAWN_CMDLINE", cmdline)
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u32>()
+            .ok(),
+    )
+}
+
+#[cfg(windows)]
+fn log_parent(log: &str) -> std::path::PathBuf {
+    Path::new(log)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
 }
 
 /// Start the installed `x0xd` scheduled task (default instance only).
@@ -362,7 +433,7 @@ fn spawn_windows_detached_without_inherited_handles(
     name: Option<&str>,
     config: Option<&Path>,
     creation_flags: u32,
-) -> std::io::Result<()> {
+) -> std::io::Result<u32> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt as _;
 
@@ -581,7 +652,7 @@ fn spawn_windows_detached_without_inherited_handles(
         CloseHandle(info.process);
     }
     drop(cleanup);
-    Ok(())
+    Ok(info.process_id)
 }
 
 /// Start `x0xd` for this instance in the background. Does not wait for it.
@@ -623,8 +694,8 @@ pub(crate) fn spawn_background(
         // PowerShell or SSH session open after `x0x` exits.
         // WMI does not hand back a child handle; the caller's health wait
         // after start covers that (`BackgroundDaemon::Detached`).
-        if try_spawn_windows_via_wmi(&x0xd_path, name, config) {
-            return Ok(BackgroundDaemon::Detached);
+        if let Some(pid) = try_spawn_windows_via_wmi(&x0xd_path, name, config) {
+            return Ok(BackgroundDaemon::Detached { pid });
         }
         // WMI is unavailable. Break away from the job directly, inheriting
         // only the NUL device as standard streams.
@@ -634,13 +705,13 @@ pub(crate) fn spawn_background(
             config,
             WINDOWS_BREAKAWAY_FLAGS,
         ) {
-            Ok(()) => Ok(BackgroundDaemon::Detached),
+            Ok(pid) => Ok(BackgroundDaemon::Detached { pid: Some(pid) }),
             Err(err) if is_windows_breakaway_denied(&err) => {
                 // The parent Job Object does not allow CREATE_BREAKAWAY_FROM_JOB.
                 // Try the x0xd scheduled task, which the Task Scheduler starts
                 // outside the job, before falling back to a plain detached child.
                 if try_spawn_windows_via_schtasks(name, config) {
-                    Ok(BackgroundDaemon::Detached)
+                    Ok(BackgroundDaemon::Detached { pid: None })
                 } else {
                     spawn_windows_detached_without_inherited_handles(
                         &x0xd_path,
@@ -649,7 +720,7 @@ pub(crate) fn spawn_background(
                         WINDOWS_DETACH_FLAGS,
                     )
                     .context("failed to spawn x0xd")
-                    .map(|()| BackgroundDaemon::Detached)
+                    .map(|pid| BackgroundDaemon::Detached { pid: Some(pid) })
                 }
             }
             Err(err) => Err(err).context("failed to spawn x0xd"),
@@ -5213,20 +5284,11 @@ fn windows_autostart_task_running() -> bool {
         .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "Running")
 }
 
-/// Whether any `x0xd.exe` process exists, so autostart never starts a second
-/// daemon even when the running one does not answer `/health` yet.
-#[cfg(target_os = "windows")]
-fn windows_x0xd_process_present() -> bool {
-    std::process::Command::new("tasklist")
-        .args(["/FI", "IMAGENAME eq x0xd.exe", "/FO", "CSV", "/NH"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .is_ok_and(|out| {
-            String::from_utf8_lossy(&out.stdout)
-                .to_ascii_lowercase()
-                .contains("\"x0xd.exe\"")
-        })
+/// Whether a daemon counts as running for the Windows autostart follow-up:
+/// only when this instance's daemon answers `/health` at its API port file.
+#[cfg(any(test, target_os = "windows"))]
+fn windows_autostart_daemon_running(health_answers: bool) -> bool {
+    health_answers
 }
 
 /// Poll `/health` for this instance for up to `secs` seconds.
@@ -5250,8 +5312,11 @@ async fn windows_wait_for_health(name: Option<&str>, secs: u64) -> Option<String
 /// start it, say so, because that daemon is not restarted by the task.
 #[cfg(target_os = "windows")]
 async fn windows_autostart_start_now(name: Option<&str>) {
-    let healthy = matches!(reachable_base_url(name).await, Ok(Some(_)));
-    let daemon_running = healthy || windows_x0xd_process_present();
+    // Only a daemon that answers counts as running: the API port file plus
+    // `/health`, as `x0x health` checks. Counting `x0xd.exe` processes would
+    // count this command's own `x0xd.exe service autostart` child.
+    let daemon_running =
+        windows_autostart_daemon_running(matches!(reachable_base_url(name).await, Ok(Some(_))));
     let task_running = windows_autostart_task_running();
     match windows_autostart_followup(daemon_running, task_running) {
         WindowsAutostartFollowup::AlreadyManaged => {
@@ -12583,6 +12648,24 @@ mod tests {
 #[cfg(test)]
 mod windows_background_spawn_tests {
     use super::*;
+
+    #[test]
+    fn windows_autostart_counts_only_a_daemon_that_answers() {
+        // With the daemon stopped, autostart must start the task even though
+        // its own child x0xd.exe service autostart is running: only a daemon
+        // that answers /health counts as running.
+        assert!(!windows_autostart_daemon_running(false));
+        assert_eq!(
+            windows_autostart_followup(windows_autostart_daemon_running(false), false),
+            WindowsAutostartFollowup::StartTask
+        );
+        // A plain daemon that answers still counts as running and is left alone.
+        assert!(windows_autostart_daemon_running(true));
+        assert_eq!(
+            windows_autostart_followup(windows_autostart_daemon_running(true), false),
+            WindowsAutostartFollowup::RunningUnmanaged
+        );
+    }
 
     #[test]
     fn windows_autostart_followup_starts_only_when_nothing_runs() {
