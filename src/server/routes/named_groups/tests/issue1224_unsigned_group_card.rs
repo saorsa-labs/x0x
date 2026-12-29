@@ -213,13 +213,14 @@ async fn shard_delivery_refuses_unsigned_and_damaged_cards() -> Result<()> {
     let before = super::super::unsigned_group_cards_refused();
 
     for card in [&unsigned, &damaged] {
+        let shard = x0x::groups::shard_of(x0x::groups::ShardKind::Id, &card.group_id);
         let message = x0x::groups::DirectoryMessage::Card {
             card: Box::new(card.clone()),
         };
         super::super::handle_directory_message(
             &state,
             x0x::groups::ShardKind::Id,
-            0,
+            shard,
             &message.encode(),
             None,
         )
@@ -236,13 +237,14 @@ async fn shard_delivery_refuses_unsigned_and_damaged_cards() -> Result<()> {
         "shard delivery counted {refused} from {before}"
     );
 
+    let signed_shard = x0x::groups::shard_of(x0x::groups::ShardKind::Id, &signed.group_id);
     let message = x0x::groups::DirectoryMessage::Card {
         card: Box::new(signed.clone()),
     };
     super::super::handle_directory_message(
         &state,
         x0x::groups::ShardKind::Id,
-        0,
+        signed_shard,
         &message.encode(),
         None,
     )

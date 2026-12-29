@@ -2329,6 +2329,7 @@ mod group_topic_label_tests {
             signature: String::new(),
             delegation: None,
             delegation_floor: None,
+            creation_nonce: None,
         }
     }
 

@@ -121,6 +121,7 @@ fn signed_test_card(
         signature: String::new(),
         delegation: None,
         delegation_floor: None,
+        creation_nonce: None,
     };
     card.sign(signer).expect("sign test card");
     serde_json::to_value(card).expect("test card json")

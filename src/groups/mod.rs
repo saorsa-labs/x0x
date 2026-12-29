@@ -49,11 +49,12 @@ pub use self::directory::{
     FLOOR_REGISTER_TTL_MS, MAX_CLOCK_SKEW_MS, MAX_DELEGATION_VALIDITY_MS,
 };
 pub use self::discovery::{
-    may_publish_to_public_shards, name_words, normalize_tag, shard_of, shards_for_public,
-    topic_for, DigestEntry, DirectoryMessage, DirectoryShardCache, ListedToContactsCard,
-    ListedToContactsDigest, ListedToContactsPull, ShardKind, SubscriptionRecord, SubscriptionSet,
+    card_matches_shard, may_publish_to_public_shards, name_words, normalize_tag, shard_of,
+    shards_for_public, topic_for, DigestEntry, DirectoryMessage, DirectoryShardCache,
+    ListedToContactsCard, ListedToContactsDigest, ListedToContactsPull, ShardKind,
+    SubscriptionRecord, SubscriptionSet, DEFAULT_MAX_CARDS_PER_SIGNER_PER_SHARD,
     DEFAULT_MAX_ENTRIES_PER_SHARD, DEFAULT_MAX_SUBSCRIPTIONS, DIRECTORY_TOPIC_PREFIX,
-    MAX_NAME_WORDS, MAX_TAGS_PER_GROUP, SHARD_COUNT,
+    MAX_DIGEST_ENTRIES, MAX_NAME_WORDS, MAX_PULL_GROUP_IDS, MAX_TAGS_PER_GROUP, SHARD_COUNT,
 };
 pub use self::kv_context::{
     GssKvSecureContext, PublicGroupKvContext, TreeKemKvAuthorizationContext,
@@ -2988,8 +2989,22 @@ impl GroupInfo {
         let owner = self.card_owner_agent_id();
         let expires_at =
             issued_at.saturating_add(state_commit::DEFAULT_CARD_TTL_SECS.saturating_mul(1_000));
+        let group_id = self.stable_group_id().to_string();
+        let creation_nonce = self.genesis.as_ref().and_then(|g| {
+            if state_commit::GroupGenesis::derive_group_id(
+                &owner,
+                self.created_at,
+                &g.creation_nonce,
+            )
+            .eq_ignore_ascii_case(&group_id)
+            {
+                Some(g.creation_nonce.clone())
+            } else {
+                None
+            }
+        });
         Some(GroupCard {
-            group_id: self.stable_group_id().to_string(),
+            group_id,
             name: self.name.clone(),
             description: self.description.clone(),
             avatar_url: self.avatar_url.clone(),
@@ -3014,6 +3029,7 @@ impl GroupInfo {
             signature: String::new(),
             delegation: None,
             delegation_floor: None,
+            creation_nonce,
         })
     }
 

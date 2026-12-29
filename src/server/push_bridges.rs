@@ -1872,6 +1872,7 @@ pub(in crate::server) mod tests {
                 signature: String::new(),
                 delegation: None,
                 delegation_floor: None,
+                creation_nonce: None,
             };
             card.sign(&authority).expect("sign card rev 1");
             let msg_v1 = DirectoryMessage::Card {

@@ -46,6 +46,12 @@ pub const MAX_DELEGATION_VALIDITY_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 /// Maximum tolerated future clock skew on [`CardDelegation::issued_at`] (15 min).
 pub const MAX_CLOCK_SKEW_MS: u64 = 15 * 60 * 1_000;
 
+/// Maximum permitted card TTL on admission (24 hours).
+pub const MAX_CARD_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
+
+/// Maximum tolerated future clock skew on [`GroupCard::issued_at`] (15 min).
+pub const MAX_CARD_CLOCK_SKEW_MS: u64 = MAX_CLOCK_SKEW_MS;
+
 /// Entry TTL in [`DelegationFloorRegister`] (>= [`MAX_DELEGATION_VALIDITY_MS`]).
 pub const FLOOR_REGISTER_TTL_MS: u64 = MAX_DELEGATION_VALIDITY_MS + MAX_CLOCK_SKEW_MS;
 
@@ -75,6 +81,8 @@ pub enum CardRefusal {
     Delegation,
     /// The card had already expired when it arrived.
     Expired,
+    /// The card timestamps are malformed, too far in the future, or exceed [`MAX_CARD_TTL_MS`].
+    InvalidTimestamp,
 }
 
 impl CardRefusal {
@@ -87,8 +95,53 @@ impl CardRefusal {
             Self::Authority => "authority",
             Self::Delegation => "delegation",
             Self::Expired => "expired",
+            Self::InvalidTimestamp => "invalid_timestamp",
         }
     }
+}
+
+/// Validate a card's `(issued_at, expires_at)` against `now_ms` before
+/// running ML-DSA-65 signature verification.
+pub fn validate_card_timestamps(
+    issued_at: u64,
+    expires_at: u64,
+    now_ms: u64,
+) -> Result<(), CardRefusal> {
+    if expires_at == 0 || expires_at <= issued_at {
+        return Err(CardRefusal::InvalidTimestamp);
+    }
+    if expires_at.saturating_add(MAX_CARD_CLOCK_SKEW_MS) <= now_ms {
+        return Err(CardRefusal::Expired);
+    }
+    if issued_at > now_ms.saturating_add(MAX_CARD_CLOCK_SKEW_MS) {
+        return Err(CardRefusal::InvalidTimestamp);
+    }
+    if expires_at
+        > now_ms
+            .saturating_add(MAX_CARD_TTL_MS)
+            .saturating_add(MAX_CARD_CLOCK_SKEW_MS)
+    {
+        return Err(CardRefusal::InvalidTimestamp);
+    }
+    Ok(())
+}
+
+/// Verify that `card.creation_nonce` proves `card.group_id` derives from
+/// `(card.owner_agent_id, card.created_at, nonce)`.
+#[must_use]
+pub fn verify_creation_nonce(card: &GroupCard) -> bool {
+    let Some(nonce) = card.creation_nonce.as_deref() else {
+        return false;
+    };
+    if nonce.is_empty() || card.owner_agent_id.is_empty() {
+        return false;
+    }
+    crate::groups::state_commit::GroupGenesis::derive_group_id(
+        &card.owner_agent_id,
+        card.created_at,
+        nonce,
+    )
+    .eq_ignore_ascii_case(&card.group_id)
 }
 
 /// Specific reason a [`CardDelegation`] failed verification.
@@ -213,6 +266,7 @@ impl CardVerdict {
                 .map(DelegationFailure::as_detail)
                 .unwrap_or("delegation_invalid"),
             CardReplacement::Refused(CardRefusal::Expired) => "card_expired",
+            CardReplacement::Refused(CardRefusal::InvalidTimestamp) => "card_invalid_timestamp",
             CardReplacement::Refused(CardRefusal::RevisionStep) => "revision_step",
             CardReplacement::Refused(CardRefusal::RevisionCeiling) => "revision_ceiling",
             CardReplacement::Refused(CardRefusal::Authority)
@@ -589,6 +643,7 @@ impl CardDelegation {
             signature: String::new(),
             delegation: None,
             delegation_floor: None,
+            creation_nonce: None,
         };
         self.verify(
             &synthetic,
@@ -1271,6 +1326,11 @@ pub struct GroupCard {
     /// or carried on a non-owner card.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation_floor: Option<u64>,
+    /// Optional 32-byte hex genesis nonce proving `group_id` derives from
+    /// `(owner_agent_id, created_at, creation_nonce)`. Excluded from ML-DSA
+    /// signable bytes so existing peers continue to verify signatures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation_nonce: Option<String>,
 }
 
 impl GroupCard {
@@ -1469,6 +1529,13 @@ impl GroupCard {
         !self.signature.is_empty() && !self.authority_public_key.is_empty()
     }
 
+    /// True when `creation_nonce` proves `group_id` derives from
+    /// `(owner_agent_id, created_at, creation_nonce)`.
+    #[must_use]
+    pub fn is_genesis_proven(&self) -> bool {
+        verify_creation_nonce(self)
+    }
+
     /// Unix milliseconds after which this card is no longer live. A card
     /// without a usable `expires_at` lives one default TTL from `issued_at`.
     #[must_use]
@@ -1557,7 +1624,8 @@ impl GroupCard {
     /// Full delegation- and floor-aware replacement verdict (design §4.5).
     ///
     /// Pass `roster_admins = Some(admins)` when this node is an active member
-    /// (member path; delegation is never consulted), and `None` for non-members.
+    /// (authority is checked against `roster_admins`, with valid delegations
+    /// verified only to record `Delegated` trust provenance), and `None` for non-members.
     #[must_use]
     pub fn replacement_verdict_with_delegation(
         &self,
@@ -1646,9 +1714,29 @@ impl GroupCard {
             return CardVerdict::refused(CardRefusal::RevisionCeiling, None);
         }
 
-        // Member path: own roster is authoritative; delegation is never consulted.
+        // Member path: own roster is authoritative; delegation is only checked
+        // to record verified Delegated trust provenance and avoid digest re-pulls.
         if let Some(admins) = roster_admins {
-            return self.member_authority_verdict(cached, admins, is_newer);
+            let mut verdict = self.member_authority_verdict(cached, admins, is_newer);
+            if verdict.replacement == CardReplacement::Replace
+                && self.is_signed()
+                && !self.owner_agent_id.is_empty()
+                && !self
+                    .authority_agent_id
+                    .eq_ignore_ascii_case(&self.owner_agent_id)
+            {
+                if let Some(del) = self.delegation.as_ref() {
+                    let ctx = DelegationContext {
+                        cached_card: cached,
+                        cached_trust,
+                        stub_genesis_owner,
+                    };
+                    if del.verify(self, &ctx, now_ms, revocations, floors).is_ok() {
+                        verdict.admitted_trust = Some(delegated_trust(del));
+                    }
+                }
+            }
+            return verdict;
         }
 
         // Non-member path global precondition: incoming signer not in RevocationSet.
@@ -1827,6 +1915,37 @@ impl GroupCard {
             .cloned()
             .unwrap_or_else(|| CachedCardTrust::inferred_without_delegation(cached));
 
+        let cached_is_proven = cached.is_signed()
+            && cached.is_genesis_proven()
+            && matches!(
+                effective_cached_trust,
+                CachedCardTrust::OwnerSigned | CachedCardTrust::Delegated { .. }
+            );
+        if cached_is_proven && !self.is_genesis_proven() {
+            return CardVerdict::refused(CardRefusal::Authority, None);
+        }
+        if !cached_is_proven && self.is_genesis_proven() {
+            let same_owner = !cached.owner_agent_id.is_empty()
+                && !self.owner_agent_id.is_empty()
+                && self
+                    .owner_agent_id
+                    .eq_ignore_ascii_case(&cached.owner_agent_id)
+                && matches!(
+                    effective_cached_trust,
+                    CachedCardTrust::OwnerSigned | CachedCardTrust::Delegated { .. }
+                );
+            let allows_displacement = !same_owner
+                || (self.revision, self.issued_at) >= (cached.revision, cached.issued_at);
+            if allows_displacement {
+                if is_owner_self {
+                    return CardVerdict::replace(CachedCardTrust::OwnerSigned);
+                }
+                if let Some(Ok(del)) = eval_delegation(None, None) {
+                    return CardVerdict::replace(delegated_trust(del));
+                }
+            }
+        }
+
         let is_same_key = self
             .authority_agent_id
             .eq_ignore_ascii_case(&cached.authority_agent_id)
@@ -1939,7 +2058,12 @@ impl GroupCard {
         is_newer: impl Fn(&GroupCard, &GroupCard) -> bool,
     ) -> CardVerdict {
         let Some(cached) = cached else {
-            return CardVerdict::replace(CachedCardTrust::inferred_without_delegation(self));
+            if self.is_signed()
+                && roster_contains_case_insensitive(roster_admins, &self.authority_agent_id)
+            {
+                return CardVerdict::replace(CachedCardTrust::inferred_without_delegation(self));
+            }
+            return CardVerdict::refused(CardRefusal::Authority, None);
         };
         if !self.group_id.eq_ignore_ascii_case(&cached.group_id) {
             return CardVerdict::stale();
@@ -2218,6 +2342,7 @@ mod tests {
             signature: String::new(),
             delegation: None,
             delegation_floor: None,
+            creation_nonce: None,
         }
     }
 
@@ -4087,6 +4212,7 @@ mod tests {
                     signature: self.signature,
                     delegation: None,
                     delegation_floor: None,
+                    creation_nonce: None,
                 }
             }
         }
@@ -5135,5 +5261,265 @@ mod tests {
             del.verify(&incoming, &ctx, TEST_NOW_MS + 1, &revocations, &reg),
             Err(DelegationFailure::Invalid)
         );
+    }
+
+    #[test]
+    fn validate_card_timestamps_enforces_bounds() {
+        let now = 1_700_000_000_000u64;
+        assert_eq!(
+            validate_card_timestamps(now, 0, now),
+            Err(CardRefusal::InvalidTimestamp)
+        );
+        assert_eq!(
+            validate_card_timestamps(now, now, now),
+            Err(CardRefusal::InvalidTimestamp)
+        );
+        assert_eq!(
+            validate_card_timestamps(now + 10, now + 5, now),
+            Err(CardRefusal::InvalidTimestamp)
+        );
+        assert_eq!(validate_card_timestamps(now - 10_000, now, now), Ok(()));
+        assert_eq!(
+            validate_card_timestamps(
+                now - MAX_CARD_CLOCK_SKEW_MS - 10_000,
+                now - MAX_CARD_CLOCK_SKEW_MS,
+                now
+            ),
+            Err(CardRefusal::Expired)
+        );
+        assert_eq!(
+            validate_card_timestamps(
+                now - MAX_CARD_CLOCK_SKEW_MS - 10_000,
+                now - MAX_CARD_CLOCK_SKEW_MS - 1,
+                now
+            ),
+            Err(CardRefusal::Expired)
+        );
+        assert_eq!(
+            validate_card_timestamps(u64::MAX, u64::MAX, now),
+            Err(CardRefusal::InvalidTimestamp)
+        );
+        assert_eq!(
+            validate_card_timestamps(now, u64::MAX, now),
+            Err(CardRefusal::InvalidTimestamp)
+        );
+        assert_eq!(
+            validate_card_timestamps(now + MAX_CARD_CLOCK_SKEW_MS + 1, now + MAX_CARD_TTL_MS, now),
+            Err(CardRefusal::InvalidTimestamp)
+        );
+        assert_eq!(
+            validate_card_timestamps(now, now + MAX_CARD_TTL_MS + MAX_CARD_CLOCK_SKEW_MS + 1, now),
+            Err(CardRefusal::InvalidTimestamp)
+        );
+        assert_eq!(
+            validate_card_timestamps(now, now + MAX_CARD_TTL_MS, now),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn member_empty_slot_requires_roster_admin() {
+        let admin = AgentKeypair::generate().unwrap();
+        let stranger = AgentKeypair::generate().unwrap();
+        let mut admins = BTreeSet::new();
+        admins.insert(agent_hex(&admin));
+        let gid = "c1".repeat(32);
+
+        let stranger_card = card_for(
+            &gid,
+            &agent_hex(&stranger),
+            1,
+            TEST_NOW_MS,
+            &stranger,
+            None,
+            None,
+        );
+        assert_eq!(
+            stranger_card.replacement_verdict(None, &admins),
+            CardReplacement::Refused(CardRefusal::Authority)
+        );
+
+        let admin_card = card_for(&gid, &agent_hex(&admin), 1, TEST_NOW_MS, &admin, None, None);
+        assert_eq!(
+            admin_card.replacement_verdict(None, &admins),
+            CardReplacement::Replace
+        );
+    }
+
+    #[test]
+    fn creation_nonce_serde_signable_bytes_and_displacement() {
+        let owner = AgentKeypair::generate().unwrap();
+        let delegate = AgentKeypair::generate().unwrap();
+        let squatter = AgentKeypair::generate().unwrap();
+        let owner_hex = agent_hex(&owner);
+        let delegate_hex = agent_hex(&delegate);
+        let created_at = TEST_NOW_MS - 60_000;
+        let genesis = crate::groups::state_commit::GroupGenesis::new(owner_hex.clone(), created_at);
+        let gid = genesis.group_id.clone();
+        let nonce = genesis.creation_nonce.clone();
+
+        // Serde round-trip: omitted when None, preserved when Some.
+        let mut card = card_for(&gid, &owner_hex, 1, TEST_NOW_MS, &owner, None, None);
+        card.created_at = created_at;
+        let before_signable = card.signable_bytes();
+        let json_none = serde_json::to_string(&card).unwrap();
+        assert!(!json_none.contains("creation_nonce"));
+
+        card.creation_nonce = Some(nonce.clone());
+        assert_eq!(card.signable_bytes(), before_signable);
+        let json_some = serde_json::to_string(&card).unwrap();
+        assert!(json_some.contains("creation_nonce"));
+        let decoded: GroupCard = serde_json::from_str(&json_some).unwrap();
+        assert_eq!(decoded.creation_nonce.as_deref(), Some(nonce.as_str()));
+        assert!(verify_creation_nonce(&decoded));
+
+        // Mismatched owner fails nonce check.
+        let mut wrong_owner = decoded.clone();
+        wrong_owner.owner_agent_id = agent_hex(&squatter);
+        assert!(!verify_creation_nonce(&wrong_owner));
+
+        // Signable bytes unchanged means a signature created without nonce still verifies.
+        let mut signed_without_nonce =
+            card_for(&gid, &owner_hex, 1, TEST_NOW_MS, &owner, None, None);
+        signed_without_nonce.created_at = created_at;
+        signed_without_nonce.sign(&owner).unwrap();
+        signed_without_nonce.creation_nonce = Some(nonce.clone());
+        signed_without_nonce.verify_signature().unwrap();
+        assert!(signed_without_nonce.is_genesis_proven());
+
+        // Valid delegate passes verify_creation_nonce using owner_agent_id (not signer).
+        let del = CardDelegation::mint(
+            &owner,
+            &gid,
+            &delegate_hex,
+            1,
+            TEST_NOW_MS,
+            DEFAULT_DELEGATION_VALIDITY_MS,
+        )
+        .unwrap();
+        let mut delegate_card = card_for(
+            &gid,
+            &owner_hex,
+            2,
+            TEST_NOW_MS + 1,
+            &delegate,
+            Some(del),
+            None,
+        );
+        delegate_card.created_at = created_at;
+        delegate_card.creation_nonce = Some(nonce.clone());
+        delegate_card.sign(&delegate).unwrap();
+        assert!(verify_creation_nonce(&delegate_card));
+
+        // Proven owner card displaces unproven squatter even with lower revision and huge step.
+        let revocations = RevocationSet::default();
+        let floors = DelegationFloorRegister::default();
+        let mut squatter_card = card_for(
+            &gid,
+            &agent_hex(&squatter),
+            10_000_000,
+            TEST_NOW_MS + 5,
+            &squatter,
+            None,
+            None,
+        );
+        squatter_card.created_at = created_at;
+        squatter_card.sign(&squatter).unwrap();
+        assert!(!squatter_card.is_genesis_proven());
+
+        let verdict = signed_without_nonce.replacement_verdict_with_delegation(
+            Some(&squatter_card),
+            Some(&CachedCardTrust::OwnerSigned),
+            None,
+            TEST_NOW_MS + 10,
+            &revocations,
+            &floors,
+        );
+        assert_eq!(verdict.replacement, CardReplacement::Replace);
+        assert_eq!(verdict.admitted_trust, Some(CachedCardTrust::OwnerSigned));
+
+        // Proven delegate card also displaces unproven squatter.
+        let del_verdict = delegate_card.replacement_verdict_with_delegation(
+            Some(&squatter_card),
+            Some(&CachedCardTrust::OwnerSigned),
+            None,
+            TEST_NOW_MS + 10,
+            &revocations,
+            &floors,
+        );
+        assert_eq!(del_verdict.replacement, CardReplacement::Replace);
+        assert!(matches!(
+            del_verdict.admitted_trust,
+            Some(CachedCardTrust::Delegated { .. })
+        ));
+
+        // Monotonic proof: missing creation_nonce cannot downgrade an already-proven card.
+        let mut unproven_update =
+            card_for(&gid, &owner_hex, 5, TEST_NOW_MS + 20, &owner, None, None);
+        unproven_update.created_at = created_at;
+        unproven_update.sign(&owner).unwrap();
+        assert!(!unproven_update.is_genesis_proven());
+        let mono_verdict = unproven_update.replacement_verdict_with_delegation(
+            Some(&signed_without_nonce),
+            Some(&CachedCardTrust::OwnerSigned),
+            None,
+            TEST_NOW_MS + 25,
+            &revocations,
+            &floors,
+        );
+        assert_eq!(
+            mono_verdict.replacement,
+            CardReplacement::Refused(CardRefusal::Authority)
+        );
+    }
+
+    #[test]
+    fn same_owner_proven_older_card_cannot_roll_back_newer_unproven_card() {
+        let owner = AgentKeypair::generate().unwrap();
+        let owner_hex = agent_hex(&owner);
+        let created_at = TEST_NOW_MS - 1_000;
+        let nonce = "cc".repeat(32);
+        let gid = crate::groups::state_commit::GroupGenesis::derive_group_id(
+            &owner_hex, created_at, &nonce,
+        );
+        let revocations = RevocationSet::default();
+        let floors = DelegationFloorRegister::default();
+
+        let mut newer_unproven =
+            card_for(&gid, &owner_hex, 5, TEST_NOW_MS + 20, &owner, None, None);
+        newer_unproven.created_at = created_at;
+        newer_unproven.sign(&owner).unwrap();
+        assert!(!newer_unproven.is_genesis_proven());
+
+        let mut older_proven = card_for(&gid, &owner_hex, 2, TEST_NOW_MS + 5, &owner, None, None);
+        older_proven.created_at = created_at;
+        older_proven.creation_nonce = Some(nonce.clone());
+        older_proven.sign(&owner).unwrap();
+        assert!(older_proven.is_genesis_proven());
+
+        let rollback = older_proven.replacement_verdict_with_delegation(
+            Some(&newer_unproven),
+            Some(&CachedCardTrust::OwnerSigned),
+            None,
+            TEST_NOW_MS + 25,
+            &revocations,
+            &floors,
+        );
+        assert_eq!(rollback.replacement, CardReplacement::Stale);
+
+        let mut equal_proven = card_for(&gid, &owner_hex, 5, TEST_NOW_MS + 20, &owner, None, None);
+        equal_proven.created_at = created_at;
+        equal_proven.creation_nonce = Some(nonce);
+        equal_proven.sign(&owner).unwrap();
+        let upgrade = equal_proven.replacement_verdict_with_delegation(
+            Some(&newer_unproven),
+            Some(&CachedCardTrust::OwnerSigned),
+            None,
+            TEST_NOW_MS + 25,
+            &revocations,
+            &floors,
+        );
+        assert_eq!(upgrade.replacement, CardReplacement::Replace);
+        assert_eq!(upgrade.admitted_trust, Some(CachedCardTrust::OwnerSigned));
     }
 }
