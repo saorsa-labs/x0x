@@ -3506,10 +3506,12 @@ mod tests {
         };
         let mut lone = self::rig(&["x0x"]).await;
         let (result, out) = lone.run(&options, &mut Script::default()).await;
-        assert_eq!(result.unwrap().agents[0].cli, None);
-        assert!(out.contains("`gemini` is not on PATH; connected because you named it"));
-        assert!(out.contains("x0x harness enrol gemini --bin-path <ABS_PATH>"));
-        assert!(!out.contains("re-run with --bin-path"));
+        assert!(result.unwrap().agents.is_empty());
+        assert!(
+            out.contains("Skipped gemini: the program `gemini` is not installed"),
+            "{out}"
+        );
+        assert!(!out.contains("connected because you named it"), "{out}");
 
         let options = Options {
             yes: true,
