@@ -273,7 +273,7 @@ impl UpgradeMonitor {
         };
         fallback.map_err(|api_error| {
             ReleaseError::ManifestFetchFailed(format!(
-                "could not find the latest release: {primary_error}; GitHub API fallback failed: {api_error}. This is usually GitHub rate-limiting or a network problem; try again in a few minutes, or install an explicit version with the installer (for example --version v0.73.0)"
+                "could not find the latest release: {primary_error}; GitHub API fallback failed: {api_error}. This is usually GitHub rate-limiting or a network problem; try again in a few minutes, or install an explicit version with the installer (--version v0.73.0 with install.sh, -Version v0.73.0 with install.ps1)"
             ))
         })
     }
@@ -1156,7 +1156,8 @@ mod tests {
             "GitHub rate-limiting",
             "network problem",
             "try again in a few minutes",
-            "--version v0.73.0",
+            "--version v0.73.0 with install.sh",
+            "-Version v0.73.0 with install.ps1",
         ] {
             assert!(err.contains(text), "{err}");
         }

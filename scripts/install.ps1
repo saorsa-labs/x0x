@@ -77,6 +77,18 @@ $Asset = "x0x-windows-x64.zip"
 # reviewed installer change.
 $TrustedFingerprint = "CEB3506E7DCB8A2DD2D679E8EDDA4827D89C0F29"
 
+# A saved script can print a plain error and exit. Under irm | iex, exit would
+# close the caller's shell, so keep throwing there.
+$InstallerRunsAsFile = -not [string]::IsNullOrEmpty($PSCommandPath)
+
+function Stop-Installer([string]$Message) {
+    if ($InstallerRunsAsFile) {
+        [Console]::Error.WriteLine("Error: $Message")
+        exit 1
+    }
+    throw $Message
+}
+
 function Get-Download([string]$Url, [string]$OutFile) {
     # Bounded retry with backoff: GitHub's release downloads return
     # transient 504s under load, and one such answer should not fail an
@@ -87,7 +99,12 @@ function Get-Download([string]$Url, [string]$OutFile) {
             Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing
             return
         } catch {
-            if ($attempt -eq 4) { throw }
+            if ($attempt -eq 4) {
+                if ($InstallerRunsAsFile) {
+                    Stop-Installer "download failed: $Url. $($_.Exception.Message) Nothing was installed."
+                }
+                throw
+            }
             Write-Host "  download failed (attempt $attempt of 4), retrying: $Url"
             Start-Sleep -Seconds (2 * $attempt)
         }
@@ -285,14 +302,14 @@ if ($resolveLatest) {
             }
         }
         if (-not $Tag) {
-            throw ("Could not find the latest x0x release. GitHub did not return the latest release tag " +
+            Stop-Installer ("Could not find the latest x0x release. GitHub did not return the latest release tag " +
                 "($redirectNote, and the GitHub API gave no release tag). This is usually GitHub " +
                 "rate-limiting or a network problem. Nothing was installed. Try again in a few minutes, " +
                 "or install a specific version, for example: install.ps1 -Version v0.73.0")
         }
     }
     if ($Tag -cnotmatch $StableTagPattern) {
-        throw "Resolved latest release tag '$Tag' is not a valid stable tag vX.Y.Z."
+        Stop-Installer "Resolved latest release tag '$Tag' is not a valid stable tag vX.Y.Z."
     }
 }
 $BaseUrl = "https://github.com/$Repo/releases/download/$Tag"

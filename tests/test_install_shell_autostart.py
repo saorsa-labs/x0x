@@ -3633,6 +3633,91 @@ class InstallShellReleaseRedirectTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertEqual(urls, [])
 
+    def test_wget_reports_unreadable_redirect(self) -> None:
+        # wget writes its own diagnostics to stderr, where the installer
+        # records response headers. Those diagnostics are not a response.
+        cases = (
+            ("network error", "wget: unable to resolve host address 'github.com'\n", 4,
+             "the releases/latest redirect could not be read"),
+            ("nonzero with headers", "  HTTP/1.1 503 Service Unavailable\r\n", 8,
+             "the releases/latest redirect could not be read"),
+            ("success without headers", "Resolving github.com... done\n", 0,
+             "the releases/latest redirect could not be read"),
+            ("empty", "", 0,
+             "the releases/latest redirect could not be read"),
+            ("response without location", "  HTTP/1.1 200 OK\r\n", 0,
+             "the releases/latest redirect had no release tag in its Location header"),
+            ("location without tag", "  Location: https://github.com/saorsa-labs/x0x/releases\r\n", 0,
+             "the releases/latest redirect had no release tag in its Location header"),
+        )
+        for name, output, code, expected in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                fake_bin = tmp / "bin"
+                fake_bin.mkdir()
+                home = tmp / "home"
+                home.mkdir()
+                fake_uname(fake_bin)
+                response = tmp / "response"
+                with response.open("w", encoding="utf-8", newline="") as f:
+                    f.write(output)
+                write_executable(
+                    fake_bin / "wget",
+                    "#!/bin/sh\n"
+                    'case " $* " in\n'
+                    f"  *' -S '*) cat {shlex.quote(str(response))} >&2; exit {code} ;;\n"
+                    "esac\n"
+                    "exit 1\n",
+                )
+                result = subprocess.run(
+                    ["sh", str(INSTALL_SH), "--verify-only"],
+                    env={
+                        "HOME": str(home),
+                        "X0X_HOME": str(home / ".x0x"),
+                        "PATH": f"{fake_bin}{os.pathsep}{installer_tools(tmp)}",
+                        "TMPDIR": str(tmp),
+                    },
+                    stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=30,
+                )
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(
+                    f"could not find the latest x0x release ({expected}, and the GitHub API",
+                    result.stderr,
+                )
+
+    def test_wget_reads_redirect_location(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            fake_bin = tmp / "bin"
+            fake_bin.mkdir()
+            home = tmp / "home"
+            home.mkdir()
+            fake_uname(fake_bin)
+            log = tmp / "wget.log"
+            write_executable(
+                fake_bin / "wget",
+                "#!/bin/sh\n"
+                f"printf '%s\\n' \"$*\" >> {shlex.quote(str(log))}\n"
+                'case " $* " in\n'
+                "  *' -S '*) printf '  HTTP/1.1 302 Found\\r\\n  Location: https://github.com/saorsa-labs/x0x/releases/tag/v0.73.0\\r\\n' >&2; exit 0 ;;\n"
+                "esac\n"
+                "exit 1\n",
+            )
+            write_executable(fake_bin / "sleep", "#!/bin/sh\nexit 0\n")
+            result = subprocess.run(
+                ["sh", str(INSTALL_SH), "--verify-only"],
+                env={
+                    "HOME": str(home),
+                    "X0X_HOME": str(home / ".x0x"),
+                    "PATH": f"{fake_bin}{os.pathsep}{installer_tools(tmp)}",
+                    "TMPDIR": str(tmp),
+                },
+                stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=30,
+            )
+            calls = log.read_text(encoding="utf-8")
+            self.assertIn("/releases/download/v0.73.0/", calls, result.stdout + result.stderr)
+            self.assertNotIn("api.github.com", calls)
+
 
 if __name__ == "__main__":
     unittest.main()

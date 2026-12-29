@@ -968,6 +968,51 @@ class InstallPs1ReleaseRedirectTests(unittest.TestCase):
             [expected if expected is not None else "<none>" for _, expected in cases],
         )
 
+    def test_lookup_and_download_failures_are_plain_for_saved_script(self) -> None:
+        source = install_script().read_text(encoding="utf-8")
+        start = source.index("$InstallerRunsAsFile =")
+        end = source.index("function Find-Gpg")
+        helper = source[start:end]
+        with scratch_directory() as tmp:
+            script = tmp / "fail.ps1"
+            for mode, body in (
+                ("lookup", "Stop-Installer 'Could not find the latest x0x release.'"),
+                ("download", "Get-Download 'https://example.invalid/file' 'unused'"),
+            ):
+                script.write_text(
+                    "$ErrorActionPreference = 'Stop'\n"
+                    "function Start-Sleep { param($Seconds) }\n"
+                    "function Invoke-WebRequest { throw 'The remote server returned an error: (404) Not Found.' }\n"
+                    + helper
+                    + "try { " + body + " } finally { [Console]::WriteLine('cleanup') }\n",
+                    encoding="utf-8",
+                )
+                with self.subTest(mode=mode):
+                    saved = subprocess.run(
+                        [self.pwsh, "-NoProfile", "-File", str(script)],
+                        capture_output=True, text=True, timeout=60,
+                    )
+                    self.assertEqual(saved.returncode, 1, saved.stdout + saved.stderr)
+                    self.assertIn("cleanup", saved.stdout)
+                    self.assertIn("Error:", saved.stderr)
+                    self.assertNotIn("FullyQualifiedErrorId", saved.stderr)
+                    if mode == "download":
+                        self.assertIn("404", saved.stderr)
+
+                    # irm | iex must keep throwing and leave the caller running.
+                    command = (
+                        "try { Invoke-Expression (Get-Content -LiteralPath $env:X0X_TEST_SCRIPT -Raw) } "
+                        "catch { [Console]::WriteLine('caught') }; [Console]::WriteLine('still running')"
+                    )
+                    env = os.environ.copy()
+                    env["X0X_TEST_SCRIPT"] = str(script)
+                    invoked = subprocess.run(
+                        [self.pwsh, "-NoProfile", "-Command", command],
+                        capture_output=True, text=True, timeout=60, env=env,
+                    )
+                    self.assertIn("caught", invoked.stdout, invoked.stdout + invoked.stderr)
+                    self.assertIn("still running", invoked.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

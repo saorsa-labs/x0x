@@ -398,14 +398,25 @@ release_tag_from_location() {
 }
 
 # Fetch the releases/latest redirect headers into $1. curl does not follow the
-# redirect. wget prints the headers and returns nonzero if it stops at a
-# redirect, so the caller reads the recorded Location header either way.
+# redirect. wget writes both response headers and its own progress and error
+# messages to stderr, so its output counts only if wget succeeded and recorded
+# an HTTP status or a Location header.
 fetch_latest_redirect_headers() {
     LATEST_URL="https://github.com/$REPO/releases/latest"
     if [ "$DOWNLOADER" = "curl" ]; then
         curl -sf --max-time 30 -D "$1" -o /dev/null "$LATEST_URL" >/dev/null 2>&1 || true
     else
-        LC_ALL=C wget -S -T 30 -O /dev/null "$LATEST_URL" >/dev/null 2>"$1" || true
+        LC_ALL=C wget -S -T 30 -O /dev/null "$LATEST_URL" >/dev/null 2>"$1" || return 1
+        tr -d '\r' < "$1" | awk '
+            {
+                line = $0
+                sub(/^[ \t]+/, "", line)
+                if (line ~ /^HTTP\/[0-9]/ || tolower(substr(line, 1, 9)) == "location:") {
+                    found = 1
+                }
+            }
+            END { exit !found }
+        ' || return 1
     fi
     return 0
 }
