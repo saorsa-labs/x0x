@@ -1211,7 +1211,7 @@ fn print_looked(
         let place = match &agent.cli {
             Some(cli) => cli.display().to_string(),
             None => format!(
-                "`{}` is not on PATH; connected because you named it",
+                "`{}` is not on PATH; skipped unless already enrolled",
                 agent.bin
             ),
         };
