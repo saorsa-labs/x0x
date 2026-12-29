@@ -2608,23 +2608,39 @@ esac
             "echo 'tar: Exiting with failure status due to previous errors' >&2\n"
             "exit 2\n"
         )
-        with tempfile.TemporaryDirectory() as tmpdir:
-            result, home, _fetched = self._run_install_with_env(
-                Path(tmpdir),
-                platform="linux-x64-gnu",
-                target_triple="x86_64-unknown-linux-gnu",
-                args=["--no-start"],
-                glibc="2.39",
-                tar_script=tar_script,
-            )
-            output = result.stdout + result.stderr
-            self.assertEqual(result.returncode, 1, output)
-            self.assertIn("Cannot change ownership", result.stderr)
-            self.assertIn("could not unpack", result.stderr)
-            self.assertIn("local extraction problem", result.stderr)
-            self.assertNotIn("tampered", output)
-            self.assertNotIn("VERIFICATION FAILED", output)
-            self.assertFalse((home / ".local" / "bin" / "x0x").exists())
+        installed_verifier = "#!/usr/bin/env sh\n# existing-x0x\nexit 0\n"
+        for label, installed_script in (
+            ("first_install", None),
+            ("upgrade_after_probe", installed_verifier),
+        ):
+            with self.subTest(path=label), tempfile.TemporaryDirectory() as tmpdir:
+                result, home, _fetched = self._run_install_with_env(
+                    Path(tmpdir),
+                    platform="linux-x64-gnu",
+                    target_triple="x86_64-unknown-linux-gnu",
+                    args=["--no-start"],
+                    glibc="2.39",
+                    installed_x0x_script=installed_script,
+                    tar_script=tar_script,
+                )
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 1, output)
+                self.assertIn("Cannot change ownership", result.stderr)
+                self.assertIn("could not unpack", result.stderr)
+                self.assertIn("matched its published checksum", result.stderr)
+                self.assertIn("unpacking failed locally", result.stderr)
+                self.assertIn("Nothing was installed.", result.stderr)
+                self.assertNotIn("signature checks", output)
+                self.assertNotIn("tampered", output)
+                self.assertNotIn("VERIFICATION FAILED", output)
+                installed_bin = home / ".local" / "bin" / "x0x"
+                if installed_script is None:
+                    self.assertFalse(installed_bin.exists())
+                else:
+                    self.assertEqual(
+                        installed_bin.read_text(encoding="utf-8"),
+                        installed_script,
+                    )
 
 
 class InstallShellSupervisorHandoverTests(unittest.TestCase):

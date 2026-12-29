@@ -214,14 +214,24 @@ fn validate_harness_bin_path(bin: &str, bin_path: &Path) -> bool {
 }
 
 /// Whether a headless wake could find the built-in harness program `bin`:
-/// on `PATH` or in one of the fallback folders the wake searches.
+/// on `PATH`, in one of the fallback folders, or via the Unix login-shell probe.
 #[cfg(test)]
-fn harness_bin_findable_for_wake_in(
+fn harness_bin_findable_for_wake_in<F>(
     bin: &str,
     path_env: Option<&OsStr>,
-    home: Option<&Path>,
-) -> bool {
-    resolve_harness_bin_in(bin, None, path_env, &fallback_bin_dirs(home)).is_ok()
+    fallback_dirs: &[PathBuf],
+    probe: F,
+) -> bool
+where
+    F: FnOnce(&str) -> Option<PathBuf>,
+{
+    if !crate::harness_adapter::builtin::is_builtin_bin_exact(bin) {
+        return false;
+    }
+    if resolve_harness_bin_in(bin, None, path_env, fallback_dirs).is_ok() {
+        return true;
+    }
+    probe(bin).is_some_and(|found| validate_harness_bin_path(bin, &found))
 }
 
 fn fallback_bin_dirs(home: Option<&Path>) -> Vec<PathBuf> {
@@ -11463,24 +11473,42 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let path_dir = tempfile::tempdir().unwrap();
         let empty_path = path_dir.path().as_os_str();
+        let hermetic_fallbacks = vec![
+            home.path().join("no-brew"),
+            home.path().join("no-usr-local"),
+            home.path().join(".local/bin"),
+            home.path().join(".claude/local"),
+            home.path().join(".bun/bin"),
+        ];
         assert!(!harness_bin_findable_for_wake_in(
             "codex",
             Some(empty_path),
-            Some(home.path())
+            &hermetic_fallbacks,
+            |_| None,
+        ));
+        let probed_bin = home.path().join("nvm/bin/codex");
+        write_executable(&probed_bin);
+        assert!(harness_bin_findable_for_wake_in(
+            "codex",
+            Some(empty_path),
+            &hermetic_fallbacks,
+            |_| Some(probed_bin.clone()),
         ));
         let local_bin = home.path().join(".local/bin");
         write_executable(&local_bin.join("codex"));
         assert!(harness_bin_findable_for_wake_in(
             "codex",
             Some(empty_path),
-            Some(home.path())
+            &hermetic_fallbacks,
+            |_| panic!("probe must not run when fallback dir already resolves codex"),
         ));
         let on_path = tempfile::tempdir().unwrap();
         write_executable(&on_path.path().join("pi"));
         assert!(harness_bin_findable_for_wake_in(
             "pi",
             Some(on_path.path().as_os_str()),
-            Some(home.path())
+            &hermetic_fallbacks,
+            |_| panic!("probe must not run when PATH already resolves pi"),
         ));
     }
 

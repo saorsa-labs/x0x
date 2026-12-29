@@ -449,7 +449,7 @@ verify_failed() {
 unpack_failed() {
     echo "" >&2
     echo "Error: $1" >&2
-    echo "The download passed its checksum and signature checks; this is a local extraction problem. Nothing was installed." >&2
+    echo "The archive matched its published checksum; unpacking failed locally (see the error above). Nothing was installed." >&2
     exit 1
 }
 
@@ -818,9 +818,10 @@ echo "  Archive hash matches the manifest entry ($TARGET_TRIPLE)"
 # archive is refused before anything under it is used.
 EXTRACT="$TMP/extract"
 unpack_release() {
-    # mkdir and tar failures happen after the checksum, manifest and
-    # signature checks have passed, so they are local extraction problems
-    # and must not be reported as a tampered download.
+    # mkdir and tar failures happen after the archive matched its published
+    # checksum (on first install, before codesign and the manifest signature
+    # probe run), so report them as local extraction failures rather than
+    # tampering or verified signatures.
     mkdir "$EXTRACT" || unpack_failed "could not create the unpack folder"
     tar -xzf "$TMP/$ARCHIVE" -C "$EXTRACT" || unpack_failed "could not unpack $ARCHIVE (see the tar error above)"
     if [ -L "$EXTRACT/x0x-${PLATFORM}" ] || [ ! -d "$EXTRACT/x0x-${PLATFORM}" ]; then

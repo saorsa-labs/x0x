@@ -4557,7 +4557,7 @@ async fn run(
                     }
                     (None, None) => None,
                 };
-                if !explicit_path {
+                if !explicit_path && !*verify_phrase {
                     let default_path = match &input {
                         Some(p) => p.clone(),
                         None => commands::user_id::default_user_key_path()?,
