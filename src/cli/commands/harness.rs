@@ -107,7 +107,7 @@ fn profile_bin_name_matches_for_platform(
     let Some((stem, ext)) = file_name.rsplit_once('.') else {
         return false;
     };
-    ext.eq_ignore_ascii_case("exe") && stem.eq_ignore_ascii_case(expected_bin)
+    x0x_api::harness::is_windows_harness_bin_ext(ext) && stem.eq_ignore_ascii_case(expected_bin)
 }
 
 fn profile_bin_name_matches(path: &Path, expected_bin: &str) -> bool {
@@ -784,6 +784,36 @@ pub struct EnrolWakeBudgets {
     pub foreign_sender_overrides: Vec<ForeignSenderWakeOverride>,
 }
 
+/// Refuse an explicit `x0x harness enrol` when the built-in harness program
+/// cannot be found on `PATH` or in the folders a wake searches, unless the
+/// caller passed `--allow-missing`. Custom adapters manage their own program.
+fn refuse_missing_harness_bin(
+    data_dir: &Path,
+    label: &str,
+    adapter_opts: &EnrolAdapterOptions<'_>,
+    bin: Option<&str>,
+) -> Result<()> {
+    validate_label(label)?;
+    let resolved = resolve_enrol_adapter(
+        data_dir,
+        label,
+        adapter_opts.adapter,
+        bin,
+        None,
+        adapter_opts.accept_unverified,
+    )?;
+    if resolved.is_custom {
+        return Ok(());
+    }
+    let program = resolved.bin.as_str();
+    if harness_bin_findable_for_wake(program) {
+        return Ok(());
+    }
+    bail!(
+        "cannot enrol {label}: the program {program:?} was not found on PATH or in the folders x0x checks when it starts an agent. Install {program}, or give its full path with --bin-path <ABS_PATH>. To enrol {label} anyway, for example before installing it, run the same command with --allow-missing."
+    )
+}
+
 /// `x0x harness enrol <label>` — one-command enrollment using the owner token.
 #[allow(clippy::too_many_arguments)]
 pub async fn enrol(
@@ -801,8 +831,12 @@ pub async fn enrol(
     extra_scopes: &[String],
     wake_budgets: &EnrolWakeBudgets,
     adapter_opts: &EnrolAdapterOptions<'_>,
+    allow_missing: bool,
 ) -> Result<()> {
     let data_dir = resolve_data_dir(instance)?;
+    if !allow_missing && bin_path.is_none() {
+        refuse_missing_harness_bin(&data_dir, label, adapter_opts, bin)?;
+    }
     enrol_in_dir(
         client,
         &data_dir,
@@ -8601,6 +8635,21 @@ fn default_fallback_bin_dirs(home: &Path) -> Vec<PathBuf> {
     ]
 }
 
+pub(crate) fn harness_bin_findable_for_wake(bin: &str) -> bool {
+    let path_env = std::env::var_os("PATH");
+    let home = dirs::home_dir();
+    let fallback_dirs = home
+        .as_deref()
+        .map(default_fallback_bin_dirs)
+        .unwrap_or_else(|| {
+            vec![
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/local/bin"),
+            ]
+        });
+    find_bin_in_search_dirs(bin, path_env.as_deref(), &fallback_dirs)
+}
+
 fn find_bin_in_search_dirs(bin: &str, path_env: Option<&OsStr>, fallback_dirs: &[PathBuf]) -> bool {
     let mut dirs = Vec::new();
     if let Some(raw) = path_env {
@@ -8616,7 +8665,12 @@ fn find_bin_in_search_dirs(bin: &str, path_env: Option<&OsStr>, fallback_dirs: &
         }
     }
     let candidates: Vec<String> = if cfg!(windows) {
-        vec![bin.to_string(), format!("{bin}.exe")]
+        vec![
+            bin.to_string(),
+            format!("{bin}.exe"),
+            format!("{bin}.cmd"),
+            format!("{bin}.bat"),
+        ]
     } else {
         vec![bin.to_string()]
     };
@@ -9142,20 +9196,84 @@ mod tests {
         assert!(mentions_short.is_empty());
     }
 
+    #[test]
+    fn profile_bin_name_matches_for_platform_accepts_windows_cmd_and_bat_shims() {
+        assert!(profile_bin_name_matches_for_platform(
+            "claude", "claude", false
+        ));
+        assert!(!profile_bin_name_matches_for_platform(
+            "claude.cmd",
+            "claude",
+            false
+        ));
+        assert!(!profile_bin_name_matches_for_platform(
+            "claude.bat",
+            "claude",
+            false
+        ));
+
+        assert!(profile_bin_name_matches_for_platform(
+            "claude.exe",
+            "claude",
+            true
+        ));
+        assert!(profile_bin_name_matches_for_platform(
+            "claude.cmd",
+            "claude",
+            true
+        ));
+        assert!(profile_bin_name_matches_for_platform(
+            "Claude.CMD",
+            "claude",
+            true
+        ));
+        assert!(profile_bin_name_matches_for_platform(
+            "claude.bat",
+            "claude",
+            true
+        ));
+        assert!(profile_bin_name_matches_for_platform(
+            "cursor.cmd",
+            "cursor",
+            true
+        ));
+        assert!(!profile_bin_name_matches_for_platform(
+            "claude.ps1",
+            "claude",
+            true
+        ));
+        assert!(!profile_bin_name_matches_for_platform(
+            "claude.cmd.exe",
+            "claude",
+            true
+        ));
+        assert!(!profile_bin_name_matches_for_platform(
+            "other.cmd",
+            "claude",
+            true
+        ));
+    }
+
     #[cfg(windows)]
     #[test]
-    fn resolve_enrol_bin_path_accepts_windows_exe() {
+    fn resolve_enrol_bin_path_accepts_windows_exe_cmd_and_bat() {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("claude.exe");
         std::fs::write(&exe, "").unwrap();
+        let cmd = dir.path().join("claude.cmd");
+        std::fs::write(&cmd, "").unwrap();
         let bat = dir.path().join("claude.bat");
         std::fs::write(&bat, "").unwrap();
+        let ps1 = dir.path().join("claude.ps1");
+        std::fs::write(&ps1, "").unwrap();
 
-        let (resolved, warn) = resolve_enrol_bin_path("claude", exe.to_str()).unwrap();
-        assert_eq!(resolved.as_deref(), exe.to_str());
-        assert!(warn.is_none());
+        for valid in [&exe, &cmd, &bat] {
+            let (resolved, warn) = resolve_enrol_bin_path("claude", valid.to_str()).unwrap();
+            assert_eq!(resolved.as_deref(), valid.to_str());
+            assert!(warn.is_none());
+        }
 
-        assert!(resolve_enrol_bin_path("claude", bat.to_str()).is_err());
+        assert!(resolve_enrol_bin_path("claude", ps1.to_str()).is_err());
     }
 
     #[tokio::test]

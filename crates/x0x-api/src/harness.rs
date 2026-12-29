@@ -524,6 +524,16 @@ pub fn validate_harness_bin(bin: &str) -> bool {
     is_builtin_bin_exact(bin)
 }
 
+/// Windows executable/shim extensions accepted for harness binaries (in preference order).
+pub const WINDOWS_HARNESS_BIN_EXTS: &[&str] = &["exe", "cmd", "bat"];
+
+/// Returns whether `ext` is an accepted Windows harness binary or shim extension.
+pub fn is_windows_harness_bin_ext(ext: &str) -> bool {
+    WINDOWS_HARNESS_BIN_EXTS
+        .iter()
+        .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+}
+
 /// Returns whether `file_name` matches `expected_bin` under Unix or Windows naming rules.
 pub fn harness_bin_name_matches_for_platform(
     file_name: &str,
@@ -545,7 +555,7 @@ pub fn harness_bin_name_matches_for_platform(
     let Some((stem, ext)) = file_name.rsplit_once('.') else {
         return false;
     };
-    ext.eq_ignore_ascii_case("exe")
+    is_windows_harness_bin_ext(ext)
         && stem.eq_ignore_ascii_case(expected_bin)
         && validate_harness_bin(&stem.to_ascii_lowercase())
 }
@@ -720,16 +730,42 @@ mod tests {
             "claude",
             true
         ));
-        assert!(!harness_bin_name_matches_for_platform(
+        assert!(harness_bin_name_matches_for_platform(
+            "claude.cmd",
+            "claude",
+            true
+        ));
+        assert!(harness_bin_name_matches_for_platform(
+            "Claude.CMD",
+            "claude",
+            true
+        ));
+        assert!(harness_bin_name_matches_for_platform(
             "claude.bat",
+            "claude",
+            true
+        ));
+        assert!(harness_bin_name_matches_for_platform(
+            "Claude.BAT",
             "claude",
             true
         ));
         assert!(!harness_bin_name_matches_for_platform(
             "claude.cmd",
             "claude",
+            false
+        ));
+        assert!(!harness_bin_name_matches_for_platform(
+            "claude.bat",
+            "claude",
+            false
+        ));
+        assert!(!harness_bin_name_matches_for_platform(
+            "claude.ps1",
+            "claude",
             true
         ));
+        assert!(!harness_bin_name_matches_for_platform("sh.cmd", "sh", true));
         assert!(!harness_bin_name_matches_for_platform(
             "claude.exe.exe",
             "claude",

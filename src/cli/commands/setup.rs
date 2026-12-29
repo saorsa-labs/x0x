@@ -1211,7 +1211,7 @@ fn print_looked(
         let place = match &agent.cli {
             Some(cli) => cli.display().to_string(),
             None => format!(
-                "`{}` is not on PATH; connected because you named it",
+                "`{}` is not on PATH; skipped unless already enrolled",
                 agent.bin
             ),
         };
@@ -1239,7 +1239,7 @@ fn daemon_dm_block(x0x: &str, indent: &str, has_owner_key: bool) -> String {
             "With an owner key and no agent CLI, link your machines under the same owner or exchange daemon DMs:\n\
              {indent}Run `x0x user-id create --recover` (or `x0x setup --recover`) on each additional machine. Copy user.key (mode 600) onto a second machine before running {x0x} setup there if your key has no recovery phrase\n\
              {indent}Restart x0xd on that machine after installing/copying user.key so it loads the owner key\n\
-             {indent}{x0x} announce --include-user --consent — announce your owner certificate (enrol is automatic once #2656 lands; until then run x0x sync enroll <MACHINE_ID> on both sides)\n\
+             {indent}{x0x} announce --include-user --consent — announce your owner certificate. Machines under the same owner then enrol each other automatically. If they do not, run x0x sync enroll <MACHINE_ID> on both sides\n\
              {indent}{x0x} direct send <agent_id> \"hello\" — send a DM (x0x trust set <agent_id> trusted is only for strangers)\n\
              {indent}{x0x} direct events — watch incoming DMs (the payload field is base64)\n\
              {indent}A plain daemon DM never wakes an agent when no agent CLI is enrolled."
@@ -1579,19 +1579,25 @@ pub(crate) async fn run_with_runner<D: DaemonControl>(
     let registry = registered_agents(&client).await?;
     harness::sweep_pending_hook_acks(&host.data_dir);
     for (agent, hook) in selection.agents.iter().zip(looked.hooks) {
-        let agent_report =
-            connect_agent(host, options, &client, &registry, agent, hook, out).await?;
-        report.agents.push(agent_report);
+        if let Some(agent_report) =
+            connect_agent(host, options, &client, &registry, agent, hook, out).await?
+        {
+            report.agents.push(agent_report);
+        }
     }
 
     if let Some((from, to)) = plan.test {
-        send_test_message(host, client.base_url(), from, to).await?;
-        writeln!(out, "Test message delivered: {from} → {to}.")?;
-        report.test_message = Some(TestReport {
-            from,
-            to,
-            delivered: true,
-        });
+        let from_connected = report.agents.iter().any(|a| a.label == from);
+        let to_connected = report.agents.iter().any(|a| a.label == to);
+        if from_connected && to_connected {
+            send_test_message(host, client.base_url(), from, to).await?;
+            writeln!(out, "Test message delivered: {from} → {to}.")?;
+            report.test_message = Some(TestReport {
+                from,
+                to,
+                delivered: true,
+            });
+        }
     }
     let int_outcome = integrations::apply(
         &int_env,
@@ -1944,9 +1950,25 @@ async fn connect_agent(
     agent: &Agent,
     hook: HookPlan,
     out: &mut dyn Write,
-) -> Result<AgentReport> {
+) -> Result<Option<AgentReport>> {
     let label = agent.label();
-    let (enrolled, auto_wake, workdir) = match enrolment(host, client, registry, label).await? {
+    let enrolment_state = enrolment(host, client, registry, label).await?;
+    // Setup can be asked for an agent by name even when its program is not
+    // installed. Enrolling it would report an agent that cannot answer, so
+    // skip it with a clear line and carry on with the other agents.
+    if agent.cli.is_none()
+        && matches!(enrolment_state, Enrolment::None | Enrolment::Stale(_))
+        && !crate::cli::commands::harness::harness_bin_findable_for_wake(&agent.bin)
+    {
+        writeln!(
+            out,
+            "Skipped {label}: the program `{}` is not installed on this computer, so {label} was not connected. Install it, then run `{} setup` again.",
+            agent.bin,
+            host.x0x_command()
+        )?;
+        return Ok(None);
+    }
+    let (enrolled, auto_wake, workdir) = match enrolment_state {
         Enrolment::Active { auto_wake, entry } => {
             let workdir = entry["cwd"]
                 .as_str()
@@ -2062,7 +2084,7 @@ async fn connect_agent(
         path: path.display().to_string(),
         state,
     };
-    Ok(AgentReport {
+    Ok(Some(AgentReport {
         label,
         tool: agent.target.tool,
         cli: agent.cli.as_ref().map(|cli| cli.display().to_string()),
@@ -2070,7 +2092,7 @@ async fn connect_agent(
         enrolled,
         auto_wake,
         hook,
-    })
+    }))
 }
 
 /// Send one message from `from` to `to` through the daemon and wait until
@@ -3316,6 +3338,14 @@ mod tests {
             !text.contains("without an owner key"),
             "unexpected \"without an owner key\" in:\n{text}"
         );
+        assert!(
+            !text.contains("#2656"),
+            "next steps must not cite an internal pull request number:\n{text}"
+        );
+        assert!(
+            text.contains("enrol each other automatically"),
+            "next steps must say same-owner machines enrol each other automatically:\n{text}"
+        );
         let mut cursor = 0;
         for needle in [
             "Copy user.key",
@@ -3476,10 +3506,12 @@ mod tests {
         };
         let mut lone = self::rig(&["x0x"]).await;
         let (result, out) = lone.run(&options, &mut Script::default()).await;
-        assert_eq!(result.unwrap().agents[0].cli, None);
-        assert!(out.contains("`gemini` is not on PATH; connected because you named it"));
-        assert!(out.contains("x0x harness enrol gemini --bin-path <ABS_PATH>"));
-        assert!(!out.contains("re-run with --bin-path"));
+        assert!(result.unwrap().agents.is_empty());
+        assert!(
+            out.contains("Skipped gemini: the program `gemini` is not installed"),
+            "{out}"
+        );
+        assert!(!out.contains("connected because you named it"), "{out}");
 
         let options = Options {
             yes: true,

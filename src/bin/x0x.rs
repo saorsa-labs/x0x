@@ -1374,6 +1374,10 @@ struct HarnessEnrolArgs {
     /// Override per-harness daily wake cap (default: 200; soak/test use).
     #[arg(long, value_name = "N")]
     max_wakes_per_day: Option<usize>,
+    /// Enrol even if the harness program is not installed yet. Without this,
+    /// `x0x harness enrol` stops when it cannot find the program.
+    #[arg(long)]
+    allow_missing: bool,
 }
 
 /// `x0x harness` sub-actions.
@@ -4545,6 +4549,7 @@ async fn run(
             } => {
                 // Issue #456: honor the global `--name <instance>` selector
                 // symmetrically with create.
+                let explicit_path = path.is_some();
                 let input = match (path, name) {
                     (Some(p), _) => Some(p.clone()),
                     (None, Some(instance)) => {
@@ -4552,6 +4557,30 @@ async fn run(
                     }
                     (None, None) => None,
                 };
+                if !explicit_path {
+                    let default_path = match &input {
+                        Some(p) => p.clone(),
+                        None => commands::user_id::default_user_key_path()?,
+                    };
+                    if commands::user_id::user_key_is_missing(&default_path) {
+                        match format {
+                            OutputFormat::Json => {
+                                x0x::cli::print_value(
+                                    format,
+                                    &serde_json::json!({
+                                        "path": default_path.display().to_string(),
+                                        "present": false,
+                                        "message": commands::user_id::NO_OWNER_KEY_YET,
+                                    }),
+                                );
+                            }
+                            OutputFormat::Text => {
+                                println!("{}", commands::user_id::NO_OWNER_KEY_YET);
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
                 let mut tty_secret = commands::recovery_io::TtySecretPrompter;
                 let report =
                     commands::user_id::inspect_with_verify(input, *verify_phrase, &mut tty_secret)
@@ -6418,6 +6447,7 @@ async fn run(
                     sender_wake_budgets,
                     max_wakes_per_hour,
                     max_wakes_per_day,
+                    allow_missing,
                 } = *args;
                 let effective_bin = bin
                     .as_deref()
@@ -6455,6 +6485,7 @@ async fn run(
                     &scopes,
                     &wake_budgets,
                     &adapter_opts,
+                    allow_missing,
                 )
                 .await
             }
