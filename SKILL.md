@@ -37,9 +37,9 @@ For an agent setting up x0x for a non-developer. Use plain words and run every c
 - Never print, copy, move, or delete a `.key` file. Only the human copies `~/.x0x/user.key`; `x0x user-id adopt`, with their approval, is the one path that installs a key.
 - Never ask for, handle, or display a recovery phrase.
 - If a link, checksum, or signature check fails, stop and quote the error. Never try another source.
-- Never install in a web chat, phone app, desktop chat without a shell, or cloud sandbox. Offer to set x0x up on a linked computer if there is one. Otherwise point the person to an AI agent on their computer that can run commands (such as Claude Code or the Code tab in Claude Desktop) and say to paste the same prompt there, or walk them through it step by step.
+- Never install in a web chat, phone app, shell-less desktop chat, or cloud sandbox. Point the person to a local AI agent with a shell (e.g., Claude Code) or walk them through it step by step.
 
-**Consent.** The pasted request plus `you have my go-ahead` covers install, start (now and at login), connecting the assistants you find, and default names. Show no plan, wait for no OK, and ask nothing about other computers yet. Stop only if there is no shell on their computer, verification fails, `sudo` is needed, the platform is unsupported, or the owner key is broken or mismatched. Ask before anything public or access-granting: `x0x announce --include-user --consent`, `x0x grant dm`, trust changes, unverified adapters.
+**Consent.** The request plus `you have my go-ahead` covers install, start (now and at login), connecting found assistants, and default names. Ask before anything public or access-granting: `x0x announce --include-user --consent`, `x0x grant dm`, trust changes, unverified adapters.
 
 **Steps.** Start every `x0x` command with `export PATH="$HOME/.local/bin:$PATH";` (macOS/Linux) or `$env:PATH = "$env:LOCALAPPDATA\x0x\bin;$env:PATH";` (PowerShell).
 
@@ -134,7 +134,7 @@ Continue only if the check printed `install.sh: OK`; otherwise stop and download
 sh install.sh --no-start   # omit --no-start only when startup is authorized
 ```
 
-Flags: `--name <NAME>`, `--no-start`, `--version <TAG>`, `--verify-only`, `--autostart`, `-h`/`--help`.
+Flags: `--name <NAME>` (named instance), `--no-start` (install without starting), `--version <TAG>` (install a specific stable release), `--verify-only` (download and verify only), `--autostart` (start on boot), `-h`/`--help`.
 
 **Option B: Python installer** — [`scripts/install.py`](https://github.com/saorsa-labs/x0x/blob/main/scripts/install.py) installs `SKILL.md` and `x0xd` with pinned GPG verification (requires `gpg`) and does not start the daemon.
 

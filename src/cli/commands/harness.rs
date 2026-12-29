@@ -9890,17 +9890,19 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&fake_shell, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let started = std::time::Instant::now();
-        let found = run_login_shell_probe_blocking(
-            &fake_shell,
-            "gemini",
-            std::time::Duration::from_millis(200),
-        );
-        assert_eq!(found, None, "grandchild holding stdout must time out");
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
-            "probe must not block on grandchild EOF: {:?}",
-            started.elapsed()
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let found = run_login_shell_probe_blocking(
+                &fake_shell,
+                "gemini",
+                std::time::Duration::from_millis(200),
+            );
+            let _ = tx.send(found);
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(2)),
+            Ok(None),
+            "grandchild holding stdout must time out promptly"
         );
     }
 
@@ -9947,19 +9949,19 @@ mod tests {
         let slow_shell = temp.path().join("slow-shell.sh");
         std::fs::write(&slow_shell, "#!/bin/sh\nexec sleep 5\n").unwrap();
         std::fs::set_permissions(&slow_shell, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let started = std::time::Instant::now();
-        assert_eq!(
-            run_login_shell_probe_blocking(
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let found = run_login_shell_probe_blocking(
                 &slow_shell,
                 "gemini",
-                std::time::Duration::from_millis(120)
-            ),
-            None
-        );
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
-            "blocking probe must honour timeout, took {:?}",
-            started.elapsed()
+                std::time::Duration::from_millis(120),
+            );
+            let _ = tx.send(found);
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(2)),
+            Ok(None),
+            "blocking probe must honour timeout"
         );
     }
 
