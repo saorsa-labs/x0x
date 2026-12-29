@@ -27877,6 +27877,37 @@ impl Agent {
     /// With `local_authority_only`, confirmation and grant evaluation use
     /// non-blocking local evidence only (ADR-0074 §4 reauth); contended
     /// reads return Busy.
+    #[allow(clippy::too_many_arguments)]
+    async fn gate_peer_machine_inbound_for_evidence(
+        discovery_cache: &std::sync::Arc<
+            tokio::sync::RwLock<std::collections::HashMap<identity::AgentId, DiscoveredAgent>>,
+        >,
+        contact_store: &std::sync::Arc<tokio::sync::RwLock<contacts::ContactStore>>,
+        revocation_set: &std::sync::Arc<tokio::sync::RwLock<revocation::RevocationSet>>,
+        move_state: &std::sync::Arc<tokio::sync::RwLock<key_move::MoveState>>,
+        connect_policy: &std::sync::Arc<std::sync::RwLock<std::sync::Arc<connect::ConnectPolicy>>>,
+        owner_trust: &owner_trust::OwnerTrust,
+        machine_id: &identity::MachineId,
+        call_caller: Option<&identity::AgentId>,
+        rule: owner_trust::InboundTrustRule,
+        local_authority_only: bool,
+    ) -> Result<Vec<identity::AgentId>, crate::forward::PeerGateError> {
+        Self::gate_peer_machine_inbound_for_evidence_inner(
+            discovery_cache,
+            contact_store,
+            revocation_set,
+            move_state,
+            connect_policy,
+            owner_trust,
+            machine_id,
+            call_caller,
+            call_caller.is_some(),
+            rule,
+            local_authority_only,
+        )
+        .await
+    }
+
     /// Media variant of [`Self::gate_peer_machine_inbound_with_call_grant`]
     /// (#2913): consults ADR 0089 evidence for an uncached peer (plus its
     /// co-residents on `machine_id`, fail-closed), but never promotes a
@@ -27910,37 +27941,6 @@ impl Agent {
         )
         .await
         .map_err(|e| e.fail_closed_admission(machine_id.0))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn gate_peer_machine_inbound_for_evidence(
-        discovery_cache: &std::sync::Arc<
-            tokio::sync::RwLock<std::collections::HashMap<identity::AgentId, DiscoveredAgent>>,
-        >,
-        contact_store: &std::sync::Arc<tokio::sync::RwLock<contacts::ContactStore>>,
-        revocation_set: &std::sync::Arc<tokio::sync::RwLock<revocation::RevocationSet>>,
-        move_state: &std::sync::Arc<tokio::sync::RwLock<key_move::MoveState>>,
-        connect_policy: &std::sync::Arc<std::sync::RwLock<std::sync::Arc<connect::ConnectPolicy>>>,
-        owner_trust: &owner_trust::OwnerTrust,
-        machine_id: &identity::MachineId,
-        call_caller: Option<&identity::AgentId>,
-        rule: owner_trust::InboundTrustRule,
-        local_authority_only: bool,
-    ) -> Result<Vec<identity::AgentId>, crate::forward::PeerGateError> {
-        Self::gate_peer_machine_inbound_for_evidence_inner(
-            discovery_cache,
-            contact_store,
-            revocation_set,
-            move_state,
-            connect_policy,
-            owner_trust,
-            machine_id,
-            call_caller,
-            call_caller.is_some(),
-            rule,
-            local_authority_only,
-        )
-        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -28354,7 +28354,6 @@ impl Agent {
                 },
                 calls::CallRefusal::Untrusted => error::NetworkError::PeerTrustRejected {
                     agent_id: agent_id.0,
-                    decision: "untrusted".to_string(),
                 },
                 calls::CallRefusal::NotInConnectAcl => error::NetworkError::PeerNotInConnectAcl {
                     agent_id: agent_id.0,
