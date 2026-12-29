@@ -45107,20 +45107,6 @@ pub(in crate::server) async fn discover_groups(
             .then_with(|| b.revision.cmp(&a.revision))
             .then_with(|| a.group_id.cmp(&b.group_id))
     });
-    if query.limit.is_none() {
-        let mut tier3_kept = 0usize;
-        list.retain(|c| {
-            if tiers.get(&c.group_id).copied().unwrap_or(3) < 3 {
-                return true;
-            }
-            if tier3_kept < DISCOVER_GROUPS_TIER3_UNBOUNDED_CAP {
-                tier3_kept += 1;
-                true
-            } else {
-                false
-            }
-        });
-    }
     if let Some(cursor) = query.after.as_deref() {
         if let Some(pos) = list.iter().position(|c| c.group_id.as_str() == cursor) {
             list.drain(..=pos);
@@ -45134,11 +45120,28 @@ pub(in crate::server) async fn discover_groups(
             );
         }
     }
+    let mut tier3_truncated = false;
+    if query.limit.is_none() {
+        let mut tier3_kept = 0usize;
+        list.retain(|c| {
+            if tiers.get(&c.group_id).copied().unwrap_or(3) < 3 {
+                return true;
+            }
+            if tier3_kept < DISCOVER_GROUPS_TIER3_UNBOUNDED_CAP {
+                tier3_kept += 1;
+                true
+            } else {
+                tier3_truncated = true;
+                false
+            }
+        });
+    }
     let next_after = match query.limit {
         Some(lim) if list.len() > lim => {
             list.truncate(lim);
             list.last().map(|c| c.group_id.clone())
         }
+        None if tier3_truncated => list.last().map(|c| c.group_id.clone()),
         _ => None,
     };
     (
