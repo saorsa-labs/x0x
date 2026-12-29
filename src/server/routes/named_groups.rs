@@ -23008,7 +23008,8 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                     // would feed the downstream removed-seat logic a
                     // seat main never has.
                     if next.join_seat_key_marker_only(&agent_id) {
-                        next.members_v2.remove(&agent_id);
+                        next.members_v2
+                            .retain(|key, _| !key.eq_ignore_ascii_case(&agent_id));
                     }
                     next.remove_member(&agent_id, Some(actor.clone()));
                     if let Some((_, epoch)) = treekem_payload.as_ref() {
@@ -34392,6 +34393,7 @@ pub(in crate::server) async fn remove_named_group_member(
             );
         }
     };
+    let agent_id_hex = hex::encode(agent_id.as_bytes());
     let local_agent_hex = hex::encode(state.agent.agent_id().as_bytes());
     // F1 §1: self-removal is a leave, not a remove. Reject before the
     // membership lock — `leave_group` re-acquires the same per-group lock and
@@ -42154,6 +42156,10 @@ pub(in crate::server) async fn update_member_role(
     if let Some(resp) = home_mutation_requires_durable(&state, &actor, &id).await {
         return resp;
     }
+    let agent_id_hex = match parse_agent_id_hex(&agent_id_hex) {
+        Ok(agent_id) => hex::encode(agent_id.as_bytes()),
+        Err(_) => agent_id_hex,
+    };
     let caller_hex = hex::encode(state.agent.agent_id().as_bytes());
     let signing_kp = state.agent.identity().agent_keypair();
     let now_ms = now_millis_u64();
@@ -42307,6 +42313,10 @@ pub(in crate::server) async fn ban_group_member(
     if let Some(resp) = home_mutation_requires_durable(&state, &actor, &id).await {
         return resp;
     }
+    let agent_id_hex = match parse_agent_id_hex(&agent_id_hex) {
+        Ok(agent_id) => hex::encode(agent_id.as_bytes()),
+        Err(_) => agent_id_hex,
+    };
     // ADR 0110 §4 (D75, D126): see `s4_no_eligible_admin_refusal`.
     if let Some(resp) = revocation_eviction::s4_no_eligible_admin_refusal(&state, &id).await {
         return resp;
