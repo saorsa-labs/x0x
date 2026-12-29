@@ -48,5 +48,8 @@ pub mod onboard;
 /// Shared foreign-owner quarantine report and hook boundary for CLI and core.
 pub mod owner_quarantine;
 
+/// Shared companion plugin configuration, registry lockfile, and path helpers.
+pub mod plugins;
+
 /// The `x0xd service --version` probe line shared by x0xd and the x0x CLI.
 pub mod service_contract;

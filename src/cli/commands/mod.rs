@@ -34,6 +34,7 @@ pub mod names;
 pub mod network;
 pub mod onboard;
 pub mod owner_unlink;
+pub mod plugin;
 pub mod presence;
 pub mod purge;
 pub mod recovery_io;
@@ -44,6 +45,7 @@ pub mod store;
 pub mod tasks;
 pub mod upgrade;
 pub mod user_id;
+pub mod voice;
 pub mod ws;
 
 #[cfg(test)]

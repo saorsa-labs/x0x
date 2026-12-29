@@ -876,6 +876,10 @@ async fn load_config_with_explicit_ports(
         .socks
         .validate()
         .map_err(|e| anyhow::anyhow!("invalid [socks] configuration: {e}"))?;
+    config
+        .plugins
+        .validate()
+        .map_err(|e| anyhow::anyhow!("invalid [plugins] configuration: {e}"))?;
     Ok((config, findings.warning_lines(), explicit))
 }
 

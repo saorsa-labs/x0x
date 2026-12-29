@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **MCP directory listing files, bundle builder, and manual registry workflow:** adds `server.json` (`io.github.saorsa-labs/x0x`), the launcher-only MCPB bundle under `mcp/bundle/` (`manifest.json`, `README.md`, and POSIX `sh` launcher `server/x0x-mcp` that invokes the local `x0x mcp` or prints install instructions and exits `127` when missing), `mcp/Dockerfile` (builds on `ubuntu:24.04`, downloads the tagged Linux release archive for `TARGETARCH` — `x0x-linux-x64-musl.tar.gz` or `x0x-linux-arm64-gnu.tar.gz` — and its `.sha256`, verifies with `sha256sum -c`, extracts `x0x` into `/usr/local/bin/x0x`, and starts `x0x mcp`), and `mcp/README.md`. Adds `scripts/ci/sync-mcp-listing.py` (`--check`, `--write`, `--build`, `--self-test`) wired into `scripts/bump-version.sh`, CI (`ci.yml`), and `release.yml` (verifies `x0x.mcpb` SHA-256 against `server.json` and attaches `x0x.mcpb`, `x0x.mcpb.sha256`, and `server.json`). Adds manual `workflow_dispatch`-only `.github/workflows/publish-mcp-registry.yml` gated on the `mcp-registry` environment using GitHub OIDC (`mcp-publisher login github-oidc`) and SHA-256-verified tool download (first publish gated until after `0.65` with maintainer go).
+### Breaking and behaviour changes
+
+- **Reader-aware `history.db` age retention (90 d with reader, 7 d without) — BEHAVIOUR CHANGE & ADDITIVE API:** Daemon message history (`history.db`) now ages out after `90` days when at least one reader is registered (`[history] reader_max_age_days`, daemon default `90`), or `7` days when no agent or owner app is reading (`[history] no_reader_max_age_days`, daemon default `7`). Read messages are not deleted early: they stay searchable until the effective age limit. On upgrade, the first retention pass deletes rows older than the effective window (fork-quarantined scopes and replaceable rows remain exempt as before). Set `[history] reader_max_age_days` / `no_reader_max_age_days` (`0` = keep) to adjust either window, or `max_age_days > 0` to override both states; library defaults (`HistoryConfig::default()`) stay `0` / `0` so embedders see no behaviour change. A reader counts as present when a live (non-revoked, non-expired, non-rotated, family-live) rider token holds `inbox:read` or `dm:read`, or when an owner-authenticated message-history or backfill read occurred within `no_reader_max_age_days` (initialized to daemon start time on boot). `GET /history/stats` adds `effective_max_age_days` (`0` = none), `readers_present`, `retention.reader_max_age_days`, and `retention.no_reader_max_age_days`. No wire change.
+
 ## [0.73.0] - 2026-12-28
 
 ### Fixed
