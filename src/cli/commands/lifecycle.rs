@@ -74,12 +74,16 @@ pub(crate) enum LinuxLockState {
 /// by another program counts as gone.
 #[cfg(target_os = "linux")]
 fn linux_pid_is_live_x0xd(pid: u32) -> bool {
-    if pid == 0 {
+    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if raw_pid <= 0 {
         return false;
     }
     // SAFETY: signal 0 sends nothing; it only checks that the pid exists and
-    // may be signalled.
-    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    // may be signalled. `raw_pid > 0` guarantees we never target a process
+    // group or all processes.
+    let rc = unsafe { libc::kill(raw_pid, 0) };
     if rc != 0
         && !matches!(
             std::io::Error::last_os_error().raw_os_error(),
@@ -115,7 +119,7 @@ fn linux_lock_holder_pid(instance_dir: &Path) -> Option<u32> {
         .trim()
         .parse::<u32>()
         .ok()
-        .filter(|pid| *pid != 0)
+        .filter(|pid| *pid != 0 && i32::try_from(*pid).is_ok())
 }
 
 /// Non-blocking exclusive `flock`, the same lock the daemon takes on
@@ -1232,11 +1236,57 @@ mod tests {
     use crate::cli::commands::test_support::start_mock_server;
     #[tokio::test]
     async fn stop_sends_shutdown_request() {
-        let mock_resp = serde_json::json!({"ok": true});
-        let (url, _shutdown) = start_mock_server(mock_resp).await;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}");
+        let shutdown_seen = Arc::new(AtomicBool::new(false));
+        let shutdown_flag = Arc::clone(&shutdown_seen);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let is_shutdown = req.starts_with("POST /shutdown ");
+                let is_health = req.starts_with("GET /health ");
+                if is_shutdown {
+                    shutdown_flag.store(true, Ordering::SeqCst);
+                    let body = r#"{"ok":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                    break;
+                }
+                if is_health {
+                    let body = r#"{"ok":true,"uptime_secs":10}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                }
+            }
+        });
+
         let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
         let result = stop(&client).await;
         assert!(result.is_ok(), "stop should succeed: {:?}", result);
+        assert!(
+            shutdown_seen.load(Ordering::SeqCst),
+            "stop must send POST /shutdown"
+        );
+        let _ = server.await;
     }
 
     #[test]

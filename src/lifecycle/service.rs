@@ -1962,31 +1962,23 @@ async fn execute_stop_plan(
             let client = DaemonClient::new(name, None, format)?;
             client.ensure_running().await?;
             #[cfg(target_os = "linux")]
-            let resolved_instance_dir = crate::server::resolve_daemon_data_dir_in(
-                dirs::config_dir().as_deref(),
-                dirs::data_dir().as_deref(),
-                name,
-            );
-            #[cfg(target_os = "linux")]
-            let snapshot = crate::cli::commands::lifecycle::linux_stop_snapshot(
-                &client,
-                Some(&resolved_instance_dir),
-            )
-            .await;
+            let snapshot =
+                crate::cli::commands::lifecycle::linux_stop_snapshot(&client, Some(instance_dir))
+                    .await;
             crate::cli::commands::lifecycle::request_shutdown(&client).await?;
             #[cfg(target_os = "linux")]
-            crate::cli::commands::lifecycle::wait_until_linux_daemon_gone(
-                &client,
-                Some(&resolved_instance_dir),
-                &snapshot,
-            )
-            .await?;
+            {
+                let _ = (old_pid, wait_for_exit);
+                crate::cli::commands::lifecycle::wait_until_linux_daemon_gone(
+                    &client,
+                    Some(instance_dir),
+                    &snapshot,
+                )
+                .await?;
+            }
             #[cfg(not(target_os = "linux"))]
             if *wait_for_exit {
                 wait_for_x0xd_pid_exit(old_pid, Duration::from_secs(15)).await?;
-            }
-            if *wait_for_exit && cfg!(target_os = "linux") {
-                let _ = old_pid;
             }
             if let Some(msg) = stop_message_for_plan(plan, name) {
                 println!("{msg}");
