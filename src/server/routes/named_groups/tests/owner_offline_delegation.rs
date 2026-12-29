@@ -1765,6 +1765,7 @@ async fn owner_offline_delegation_live_cache_pin_survives_multi_key_global_flood
     assert!(!pinned.held.contains(&(gid.clone(), owner_hex.clone())));
     assert!(pinned.live_cache.is_empty());
 
+    let flood_base_ms = now_millis_u64().saturating_add(1_000);
     for idx in 0..24u64 {
         let fresh_kp = x0x::identity::AgentKeypair::generate()?;
         let fresh_owner = hex::encode(fresh_kp.agent_id().as_bytes());
@@ -1774,8 +1775,8 @@ async fn owner_offline_delegation_live_cache_pin_survives_multi_key_global_flood
         flood_card.owner_agent_id = fresh_owner;
         flood_card.revision = 1;
         flood_card.delegation_floor = Some(1);
-        flood_card.issued_at = now_ms + 10 + idx;
-        flood_card.expires_at = now_ms + 86_400_000;
+        flood_card.issued_at = flood_base_ms + idx;
+        flood_card.expires_at = flood_base_ms + 86_400_000;
         flood_card.sign(&fresh_kp)?;
         maybe_record_floor_from_card(
             &visitor,
@@ -1783,7 +1784,7 @@ async fn owner_offline_delegation_live_cache_pin_survives_multi_key_global_flood
             true,
             false,
             false,
-            now_ms + 10 + idx,
+            flood_base_ms + idx,
             false,
         )
         .await;

@@ -770,11 +770,7 @@ impl DirectoryShardCache {
         for (other_kind, other_shard) in evict_other_shards {
             self.remove(other_kind, other_shard, &card.group_id);
         }
-        if admitted_trust.is_none()
-            && !card.withdrawn
-            && card.delegation.is_some()
-            && roster_admins.is_none()
-        {
+        if admitted_trust.is_none() && !card.withdrawn && card.delegation.is_some() {
             // When another shard already holds the same or newer revision,
             // cross-shard checks return `Stale` (`admitted_trust: None`).
             // Evaluate against an empty slot so this shard records verified

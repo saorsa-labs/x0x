@@ -1624,7 +1624,8 @@ impl GroupCard {
     /// Full delegation- and floor-aware replacement verdict (design §4.5).
     ///
     /// Pass `roster_admins = Some(admins)` when this node is an active member
-    /// (member path; delegation is never consulted), and `None` for non-members.
+    /// (authority is checked against `roster_admins`, with valid delegations
+    /// verified only to record `Delegated` trust provenance), and `None` for non-members.
     #[must_use]
     pub fn replacement_verdict_with_delegation(
         &self,

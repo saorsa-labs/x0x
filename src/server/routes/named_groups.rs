@@ -5467,8 +5467,23 @@ async fn unsubscribe_shard(state: &AppState, kind: x0x::groups::ShardKind, shard
     }
 }
 
-static DIGEST_ROTATION_CURSOR: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static DIGEST_ROTATION_CURSORS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::BTreeMap<(x0x::groups::ShardKind, u32), usize>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
+
+fn next_digest_rotation_start(kind: x0x::groups::ShardKind, shard: u32, len: usize) -> usize {
+    if len <= MAX_INCOMING_DIGEST_ENTRIES {
+        return 0;
+    }
+    let mut map = match DIGEST_ROTATION_CURSORS.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let cursor = map.entry((kind, shard)).or_insert(0);
+    let start = *cursor % len;
+    *cursor = start.wrapping_add(MAX_INCOMING_DIGEST_ENTRIES) % len;
+    start
+}
 
 fn cap_and_rotate_digest_entries(
     mut entries: Vec<x0x::groups::DigestEntry>,
@@ -5496,10 +5511,7 @@ async fn emit_shard_digest(state: &AppState, kind: x0x::groups::ShardKind, shard
         return; // nothing to advertise yet
     }
     let entries = if entries.len() > MAX_INCOMING_DIGEST_ENTRIES {
-        let start = DIGEST_ROTATION_CURSOR.fetch_add(
-            MAX_INCOMING_DIGEST_ENTRIES,
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        let start = next_digest_rotation_start(kind, shard, entries.len());
         cap_and_rotate_digest_entries(entries, start, MAX_INCOMING_DIGEST_ENTRIES)
     } else {
         entries
