@@ -1036,6 +1036,15 @@ pub struct InspectReport {
     pub phrase_matches: Option<bool>,
 }
 
+/// True when `path` does not exist. Used by `x0x user-id inspect` so a fresh
+/// install, which has no owner key until `x0x setup`, is not reported as an error.
+pub fn user_key_is_missing(path: &Path) -> bool {
+    matches!(std::fs::metadata(path), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Plain message for `x0x user-id inspect` on a fresh install with no owner key.
+pub const NO_OWNER_KEY_YET: &str = "no owner key yet; `x0x setup` creates one";
+
 /// `x0x user-id inspect [PATH]` — read and validate a user identity file.
 ///
 /// Pure local file operation: deserialises the file as a [`UserKeypair`] and
@@ -1062,7 +1071,7 @@ pub async fn inspect_with_verify(
         Ok(keypair) => keypair,
         Err(KeyError::Storage(err)) if err.kind() == std::io::ErrorKind::NotFound => {
             anyhow::bail!(
-                "no user identity file at {}; create one with `x0x user-id create --phrase` (new owner) or `x0x user-id create --recover` (existing owner), or run `x0x setup`",
+                "no user identity file at {}; run `x0x setup` to create one, or `x0x user-id create --recover` for an existing owner",
                 path.display()
             );
         }
@@ -1530,13 +1539,28 @@ mod tests {
             "missing file error must report absence clearly: {msg}"
         );
         assert!(
-            msg.contains("x0x user-id create"),
-            "missing file error must mention create command: {msg}"
+            msg.contains("x0x setup"),
+            "missing file error must mention setup: {msg}"
+        );
+        assert!(
+            !msg.contains("--phrase"),
+            "missing file error must not suggest a recovery phrase: {msg}"
         );
         assert!(
             !msg.contains("invalid user identity file"),
             "missing file must not be reported as invalid: {msg}"
         );
+    }
+
+    #[test]
+    fn default_missing_owner_key_is_detected_without_treating_a_present_file_as_missing() {
+        let temp_dir = tempfile::tempdir().expect("tmpdir");
+        let missing = temp_dir.path().join("user.key");
+        assert!(user_key_is_missing(&missing));
+        std::fs::write(&missing, b"present").expect("write");
+        assert!(!user_key_is_missing(&missing));
+        assert!(NO_OWNER_KEY_YET.contains("x0x setup"));
+        assert!(!NO_OWNER_KEY_YET.contains("--phrase"));
     }
 
     #[tokio::test]
