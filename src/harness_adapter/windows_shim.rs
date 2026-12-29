@@ -714,6 +714,7 @@ mod tests {
         let cursor_exe = dir.path().join("app/Cursor.exe");
         let cli_js = dir.path().join("app/resources/app/out/cli.js");
         let shim = bin_dir.join("cursor.cmd");
+        std::fs::create_dir_all(&bin_dir).unwrap();
         touch(&cursor_exe);
         touch(&cli_js);
 
