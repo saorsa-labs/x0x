@@ -1216,6 +1216,17 @@ fn prune_and_bound_group_card_cache_with_trust(
     enforce_group_card_cache_cap_with_trust_and_held(cache, trust, held_keys);
 }
 
+fn update_directory_card_pin(
+    cache: &mut x0x::groups::DirectoryShardCache,
+    card: &x0x::groups::GroupCard,
+) {
+    if card.withdrawn {
+        cache.unpin_group_id(&card.group_id);
+    } else {
+        cache.pin_group_id(card.group_id.clone());
+    }
+}
+
 async fn unpin_unheld_directory_groups(state: &AppState, keys: &[&str]) {
     if keys.is_empty() {
         return;
@@ -5116,11 +5127,7 @@ async fn publish_group_card_to_discovery_inner(
             state.directory_tasks.read().await.keys().copied().collect();
         {
             let mut cache = state.directory_cache.write().await;
-            if signed_card.withdrawn {
-                cache.unpin_group_id(&signed_card.group_id);
-            } else {
-                cache.pin_group_id(signed_card.group_id.clone());
-            }
+            update_directory_card_pin(&mut cache, &signed_card);
             for (kind, shard, _) in &shards {
                 let prior = cache
                     .get_in_shard(*kind, *shard, &signed_card.group_id)
@@ -5997,11 +6004,7 @@ pub(in crate::server) async fn handle_directory_message(
                     v.replacement == x0x::groups::directory::CardReplacement::Replace
                 });
                 if replaced && roster_admins.is_some() {
-                    if card.withdrawn {
-                        cache.unpin_group_id(&card.group_id);
-                    } else {
-                        cache.pin_group_id(card.group_id.clone());
-                    }
+                    update_directory_card_pin(&mut cache, &card);
                 }
                 if replaced && group_card_change_is_visible(prior.as_ref(), &card, now_ms) {
                     emit_group_discovered_event(state, kind, shard, &card);
@@ -38236,7 +38239,7 @@ async fn leave_treekem_group(
             .remove(alias);
     }
     let _ = prune_treekem_cache_groups(&state, &cache_aliases, "treekem_leave").await;
-    remove_cached_group_cards(&state, [id.as_str()]).await;
+    remove_cached_group_cards(&state, [id.as_str(), event_group_id.as_str()]).await;
     state.mls_groups.write().await.remove(&id);
     state.treekem_groups.write().await.remove(&id);
     remove_treekem_persistence_for_group_id(&state, &id, "treekem_leave").await;
@@ -39959,7 +39962,11 @@ pub(in crate::server) async fn leave_group(
     // which reads `named_groups`. Another path holds `named_groups` while it
     // waits for this cache (`refresh_group_card_cache_from_info`), so
     // holding both here in the other order could deadlock.
+    let stable_group_id = named_group_metadata_event_group_id(&event);
     prune_and_remove_cached_group_card(&state, &id, now_millis_u64()).await;
+    if stable_group_id != id {
+        remove_cached_group_cards(&state, [stable_group_id]).await;
+    }
     state.mls_groups.write().await.remove(&id);
     // ADR-0012: drop the live TreeKEM group and wipe at-rest TreeKEM
     // persistence (snapshot plus replay journal, both containing private key
@@ -45027,7 +45034,6 @@ pub(in crate::server) async fn get_group_card(
             !group_recovery::is_card_held_back(&state, info.stable_group_id())
                 && info.card_signer_role(&local_hex, now_ms).may_publish()
         }) {
-            // Skip re-signing if the cached card's signer already has permission to publish.
             let cached_signer_may_publish = cached_card.as_ref().is_some_and(|card| {
                 !card.authority_agent_id.is_empty()
                     && info
@@ -90058,6 +90064,11 @@ mod cas_rollback_470 {
              left as an orphan record"
         );
     }
+}
+
+#[cfg(test)]
+mod digest_rotation_tests {
+    use crate as x0x;
 
     #[test]
     fn digest_rotation_covers_two_oversized_shards_independently() {
@@ -90104,5 +90115,152 @@ mod cas_rollback_470 {
         assert_eq!(seen_a.len(), count);
         assert_eq!(seen_b.len(), count);
         assert_eq!(seen_a.intersection(&seen_b).count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod directory_pin_lifecycle_tests {
+    use super::tests::secure_endpoint_test_state;
+    use super::{unpin_unheld_directory_groups, update_directory_card_pin};
+    use crate as x0x;
+
+    #[tokio::test]
+    async fn unpin_unheld_directory_groups_respects_live_and_removed_entries() {
+        let (state, _dir) = secure_endpoint_test_state().await.expect("test state");
+        let routing_key = "routing-key-pin-test".to_string();
+        let stable_id = "stable-id-pin-test".to_string();
+        let info = x0x::groups::GroupInfo::new(
+            "pin-test".to_string(),
+            String::new(),
+            x0x::identity::AgentId([0x42; 32]),
+            stable_id.clone(),
+        );
+        state
+            .named_groups
+            .write()
+            .await
+            .insert(routing_key.clone(), info);
+
+        {
+            let mut dir = state.directory_cache.write().await;
+            dir.pin_group_id(routing_key.clone());
+            dir.pin_group_id(stable_id.clone());
+        }
+
+        unpin_unheld_directory_groups(&state, &[routing_key.as_str(), stable_id.as_str()]).await;
+        {
+            let dir = state.directory_cache.read().await;
+            assert!(
+                dir.is_pinned(&routing_key),
+                "live routing key must stay pinned"
+            );
+            assert!(
+                dir.is_pinned(&stable_id),
+                "live stable_group_id must stay pinned"
+            );
+        }
+
+        if let Some(entry) = state.named_groups.write().await.get_mut(&routing_key) {
+            entry.withdrawn = true;
+        }
+        unpin_unheld_directory_groups(&state, &[routing_key.as_str(), stable_id.as_str()]).await;
+        {
+            let dir = state.directory_cache.read().await;
+            assert!(
+                !dir.is_pinned(&routing_key),
+                "withdrawn routing key must be unpinned"
+            );
+            assert!(
+                !dir.is_pinned(&stable_id),
+                "withdrawn stable_group_id must be unpinned"
+            );
+        }
+
+        {
+            let mut dir = state.directory_cache.write().await;
+            dir.pin_group_id(routing_key.clone());
+            dir.pin_group_id(stable_id.clone());
+        }
+        state.named_groups.write().await.remove(&routing_key);
+        unpin_unheld_directory_groups(&state, &[routing_key.as_str(), stable_id.as_str()]).await;
+        {
+            let dir = state.directory_cache.read().await;
+            assert!(
+                !dir.is_pinned(&routing_key),
+                "removed routing key must be unpinned"
+            );
+            assert!(
+                !dir.is_pinned(&stable_id),
+                "removed stable_group_id must be unpinned"
+            );
+        }
+    }
+
+    #[test]
+    fn withdrawn_card_insert_leaves_directory_pin_cleared() {
+        let mut cache = x0x::groups::DirectoryShardCache::default();
+        let group_id = "aa".repeat(32);
+        let owner_hex = "bb".repeat(32);
+        let now_ms = 1_700_000_000_000u64;
+        let card = x0x::groups::GroupCard {
+            group_id: group_id.clone(),
+            name: "Withdrawn Pin Test".to_string(),
+            description: String::new(),
+            avatar_url: None,
+            banner_url: None,
+            tags: Vec::new(),
+            policy_summary: x0x::groups::GroupPolicySummary {
+                discoverability: x0x::groups::GroupDiscoverability::PublicDirectory,
+                admission: x0x::groups::GroupAdmission::OpenJoin,
+                confidentiality: x0x::groups::GroupConfidentiality::SignedPublic,
+                read_access: x0x::groups::GroupReadAccess::Public,
+                write_access: x0x::groups::GroupWriteAccess::MembersOnly,
+            },
+            owner_agent_id: owner_hex.clone(),
+            admin_count: 1,
+            member_count: 1,
+            created_at: now_ms,
+            updated_at: now_ms,
+            request_access_enabled: false,
+            metadata_topic: None,
+            revision: 2,
+            state_hash: "state-2".to_string(),
+            prev_state_hash: None,
+            issued_at: now_ms,
+            expires_at: now_ms + 60_000,
+            authority_agent_id: owner_hex,
+            authority_public_key: String::new(),
+            signature: String::new(),
+            withdrawn: true,
+            delegation: None,
+            delegation_floor: None,
+            creation_nonce: None,
+        };
+        let shard = x0x::groups::shard_of(x0x::groups::ShardKind::Id, &group_id);
+        let mut live_card = card.clone();
+        live_card.revision = 1;
+        live_card.state_hash = "state-1".to_string();
+        live_card.withdrawn = false;
+
+        update_directory_card_pin(&mut cache, &live_card);
+        let _ = cache.insert_with_verified_trust(
+            x0x::groups::ShardKind::Id,
+            shard,
+            live_card,
+            x0x::groups::CachedCardTrust::inferred_without_delegation(&card),
+        );
+        assert!(cache.is_pinned(&group_id), "live card should be pinned");
+
+        update_directory_card_pin(&mut cache, &card);
+        let _ = cache.insert_with_verified_trust(
+            x0x::groups::ShardKind::Id,
+            shard,
+            card.clone(),
+            x0x::groups::CachedCardTrust::inferred_without_delegation(&card),
+        );
+        assert!(
+            !cache.is_pinned(&group_id),
+            "withdrawn card must clear directory pin"
+        );
     }
 }
