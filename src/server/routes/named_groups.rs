@@ -12028,9 +12028,13 @@ mod issue506_local_discovery {
 
         let contact_hex = hex::encode(contact_kp.agent_id().as_bytes());
         let proven_hex = hex::encode(proven_kp.agent_id().as_bytes());
+        let blocked_hex = hex::encode(blocked_kp.agent_id().as_bytes());
+        let unproven_hex = hex::encode(unproven_kp.agent_id().as_bytes());
         let now_ms = now_millis_u64();
         let g_low = GroupGenesis::new(proven_hex.clone(), now_ms.saturating_sub(20_000));
         let g_high = GroupGenesis::new(proven_hex, now_ms.saturating_sub(10_000));
+        let g_blocked_delegated =
+            GroupGenesis::new(blocked_hex.clone(), now_ms.saturating_sub(5_000));
 
         let contact_card = make_card(&contact_kp, "Tier1Contact", "ee".repeat(16), 1, None)?;
         let proven_low_rev = make_card(
@@ -12060,10 +12064,27 @@ mod issue506_local_discovery {
             99,
             None,
         )?;
-        blocked_spoofed_owner_card.owner_agent_id = contact_hex;
+        blocked_spoofed_owner_card.owner_agent_id = contact_hex.clone();
+        let mut blocked_owner_known_delegate = make_card(
+            &contact_kp,
+            "Tier3BlockedOwnerKnownDelegate",
+            "0c".repeat(16),
+            98,
+            None,
+        )?;
+        blocked_owner_known_delegate.owner_agent_id = blocked_hex.clone();
+        let mut blocked_owner_unknown_delegate_proven = make_card(
+            &unproven_kp,
+            "Tier3BlockedOwnerUnknownDelegateProven",
+            g_blocked_delegated.group_id.clone(),
+            97,
+            Some(g_blocked_delegated),
+        )?;
+        blocked_owner_unknown_delegate_proven.owner_agent_id = blocked_hex;
 
         assert!(proven_high_rev.is_genesis_proven());
         assert!(proven_low_rev.is_genesis_proven());
+        assert!(blocked_owner_unknown_delegate_proven.is_genesis_proven());
         assert!(!contact_card.is_genesis_proven());
         assert!(!unproven_a.is_genesis_proven());
 
@@ -12079,6 +12100,22 @@ mod issue506_local_discovery {
                 (&blocked_card, CachedCardTrust::Unproven),
                 (&spoofed_owner_card, CachedCardTrust::Unproven),
                 (&blocked_spoofed_owner_card, CachedCardTrust::OwnerSigned),
+                (
+                    &blocked_owner_known_delegate,
+                    CachedCardTrust::Delegated {
+                        delegate: contact_hex,
+                        granted_at_revision: 1,
+                        expires_at: now_ms.saturating_add(60_000),
+                    },
+                ),
+                (
+                    &blocked_owner_unknown_delegate_proven,
+                    CachedCardTrust::Delegated {
+                        delegate: unproven_hex,
+                        granted_at_revision: 1,
+                        expires_at: now_ms.saturating_add(60_000),
+                    },
+                ),
             ] {
                 cache.insert(card.group_id.clone(), card.clone());
                 trust.insert(card.group_id.clone(), t);
@@ -12103,6 +12140,8 @@ mod issue506_local_discovery {
                 "Tier2ProvenLow",
                 "Tier3Blocked",
                 "Tier3BlockedSpoofedOwner",
+                "Tier3BlockedOwnerKnownDelegate",
+                "Tier3BlockedOwnerUnknownDelegateProven",
                 "Tier3SpoofedOwner",
                 "Tier3UnprovenA",
                 "Tier3UnprovenB",
@@ -45171,7 +45210,9 @@ pub(in crate::server) async fn discover_groups(
                 );
                 let tier = if is_local {
                     0
-                } else if is_blocked_contact(&contacts, &c.authority_agent_id) {
+                } else if is_blocked_contact(&contacts, &c.authority_agent_id)
+                    || is_blocked_contact(&contacts, &c.owner_agent_id)
+                {
                     3
                 } else {
                     let is_contact = is_trusted_or_known_contact(&contacts, &c.authority_agent_id)
