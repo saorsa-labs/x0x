@@ -806,7 +806,7 @@ fn refuse_missing_harness_bin(
         return Ok(());
     }
     let program = resolved.bin.as_str();
-    if crate::server::harness_supervisor::harness_bin_findable_for_wake(program) {
+    if harness_bin_findable_for_wake(program) {
         return Ok(());
     }
     bail!(
@@ -8635,6 +8635,21 @@ fn default_fallback_bin_dirs(home: &Path) -> Vec<PathBuf> {
     ]
 }
 
+pub(crate) fn harness_bin_findable_for_wake(bin: &str) -> bool {
+    let path_env = std::env::var_os("PATH");
+    let home = dirs::home_dir();
+    let fallback_dirs = home
+        .as_deref()
+        .map(default_fallback_bin_dirs)
+        .unwrap_or_else(|| {
+            vec![
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/local/bin"),
+            ]
+        });
+    find_bin_in_search_dirs(bin, path_env.as_deref(), &fallback_dirs)
+}
+
 fn find_bin_in_search_dirs(bin: &str, path_env: Option<&OsStr>, fallback_dirs: &[PathBuf]) -> bool {
     let mut dirs = Vec::new();
     if let Some(raw) = path_env {
@@ -8650,7 +8665,12 @@ fn find_bin_in_search_dirs(bin: &str, path_env: Option<&OsStr>, fallback_dirs: &
         }
     }
     let candidates: Vec<String> = if cfg!(windows) {
-        vec![bin.to_string(), format!("{bin}.exe")]
+        vec![
+            bin.to_string(),
+            format!("{bin}.exe"),
+            format!("{bin}.cmd"),
+            format!("{bin}.bat"),
+        ]
     } else {
         vec![bin.to_string()]
     };

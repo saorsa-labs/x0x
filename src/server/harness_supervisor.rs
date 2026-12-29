@@ -214,12 +214,7 @@ fn validate_harness_bin_path(bin: &str, bin_path: &Path) -> bool {
 
 /// Whether a headless wake could find the built-in harness program `bin`:
 /// on `PATH` or in one of the fallback folders the wake searches.
-pub(crate) fn harness_bin_findable_for_wake(bin: &str) -> bool {
-    let path_env = std::env::var_os("PATH");
-    let home = dirs::home_dir();
-    harness_bin_findable_for_wake_in(bin, path_env.as_deref(), home.as_deref())
-}
-
+#[cfg(test)]
 fn harness_bin_findable_for_wake_in(
     bin: &str,
     path_env: Option<&OsStr>,

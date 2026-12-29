@@ -1954,7 +1954,7 @@ async fn connect_agent(
     // skip it with a clear line and carry on with the other agents.
     if agent.cli.is_none()
         && matches!(enrolment_state, Enrolment::None | Enrolment::Stale(_))
-        && !crate::server::harness_supervisor::harness_bin_findable_for_wake(&agent.bin)
+        && !crate::cli::commands::harness::harness_bin_findable_for_wake(&agent.bin)
     {
         writeln!(
             out,
