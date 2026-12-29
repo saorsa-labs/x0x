@@ -1216,6 +1216,26 @@ fn prune_and_bound_group_card_cache_with_trust(
     enforce_group_card_cache_cap_with_trust_and_held(cache, trust, held_keys);
 }
 
+async fn unpin_unheld_directory_groups(state: &AppState, keys: &[&str]) {
+    if keys.is_empty() {
+        return;
+    }
+    let live_ids: HashSet<String> = {
+        let groups = state.named_groups.read().await;
+        groups
+            .iter()
+            .filter(|(_, info)| !info.withdrawn)
+            .flat_map(|(k, info)| [k.clone(), info.stable_group_id().to_string()])
+            .collect()
+    };
+    let mut dir_cache = state.directory_cache.write().await;
+    for key in keys {
+        if !live_ids.contains(*key) {
+            dir_cache.unpin_group_id(key);
+        }
+    }
+}
+
 pub(in crate::server) async fn remove_cached_group_cards<'a>(
     state: &AppState,
     keys: impl IntoIterator<Item = &'a str>,
@@ -1229,10 +1249,7 @@ pub(in crate::server) async fn remove_cached_group_cards<'a>(
             trust.remove(*key);
         }
     }
-    let mut dir_cache = state.directory_cache.write().await;
-    for key in keys {
-        dir_cache.unpin_group_id(key);
-    }
+    unpin_unheld_directory_groups(state, &keys).await;
 }
 
 async fn prune_and_remove_cached_group_card(state: &AppState, key: &str, now_ms: u64) {
@@ -1243,7 +1260,7 @@ async fn prune_and_remove_cached_group_card(state: &AppState, key: &str, now_ms:
         cache.remove(key);
         trust.remove(key);
     }
-    state.directory_cache.write().await.unpin_group_id(key);
+    unpin_unheld_directory_groups(state, &[key]).await;
 }
 
 async fn cache_local_group_cards_with_trust(
