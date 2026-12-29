@@ -12073,6 +12073,7 @@ mod issue506_local_discovery {
             None,
         )?;
         blocked_owner_known_delegate.owner_agent_id = blocked_hex.clone();
+        let blocked_delegated_nonce = g_blocked_delegated.creation_nonce.clone();
         let mut blocked_owner_unknown_delegate_proven = make_card(
             &unproven_kp,
             "Tier3BlockedOwnerUnknownDelegateProven",
@@ -12081,6 +12082,8 @@ mod issue506_local_discovery {
             Some(g_blocked_delegated),
         )?;
         blocked_owner_unknown_delegate_proven.owner_agent_id = blocked_hex;
+        blocked_owner_unknown_delegate_proven.creation_nonce = Some(blocked_delegated_nonce);
+        blocked_owner_unknown_delegate_proven.sign(&unproven_kp)?;
 
         assert!(proven_high_rev.is_genesis_proven());
         assert!(proven_low_rev.is_genesis_proven());
