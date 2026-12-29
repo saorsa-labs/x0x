@@ -11,6 +11,7 @@ pub(crate) mod reply;
 #[cfg(test)]
 mod tests;
 pub(crate) mod version;
+pub(crate) mod windows_shim;
 
 use std::path::{Path, PathBuf};
 
