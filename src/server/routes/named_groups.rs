@@ -90068,6 +90068,8 @@ mod cas_rollback_470 {
 
 #[cfg(test)]
 mod digest_rotation_tests {
+    use crate as x0x;
+
     #[test]
     fn digest_rotation_covers_two_oversized_shards_independently() {
         let count = 512usize;
