@@ -7955,12 +7955,12 @@ pub fn format_inbox_output(
         lines.append(&mut foreign_reply_hints);
         if has_same_owner {
             lines.push(format!(
-                "Reply to same-owner peers via `x0x harness send --as {label} <peer> <msg>`."
+                "Reply to same-owner peers via `x0x harness dm --as {label} <peer> <msg>`."
             ));
         }
     } else {
         lines.push(format!(
-            "Reply via `x0x harness send --as {label} <peer> <msg>`."
+            "Reply via `x0x harness dm --as {label} <peer> <msg>`."
         ));
     }
     Some(lines.join("\n"))
@@ -9007,7 +9007,7 @@ mod tests {
         assert!(out.contains("owner"), "{out}");
         assert!(!out.contains("unknown"), "{out}");
         assert!(
-            out.contains("Reply via `x0x harness send --as claude <peer> <msg>`."),
+            out.contains("Reply via `x0x harness dm --as claude <peer> <msg>`."),
             "{out}"
         );
     }
