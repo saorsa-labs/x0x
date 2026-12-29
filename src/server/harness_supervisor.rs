@@ -180,15 +180,10 @@ fn harness_bin_candidates_for_platform(bin: &str, windows: bool) -> Vec<String> 
     }
 }
 
-fn is_windows_batch_shim(program: &Path) -> bool {
-    program
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
-}
-
 fn format_harness_spawn_error(program: &Path, err: &std::io::Error) -> String {
-    if is_windows_batch_shim(program) && err.kind() == std::io::ErrorKind::InvalidInput {
+    if crate::harness_adapter::windows_shim::is_windows_batch_shim(program)
+        && err.kind() == std::io::ErrorKind::InvalidInput
+    {
         format!(
             "Windows batch shim rejected unsafe arguments (for example a newline in the prompt): {err}; use a native .exe binary or an adapter that passes prompts via stdin or a file"
         )
@@ -8896,7 +8891,21 @@ where
         };
     }
 
-    let mut cmd = tokio::process::Command::new(&plan.program);
+    let resolved_shim =
+        crate::harness_adapter::windows_shim::resolve_windows_batch_shim_for_plan(plan);
+    let effective_program = resolved_shim
+        .as_ref()
+        .map_or(plan.program.as_path(), |shim| shim.program.as_path());
+    let mut cmd = tokio::process::Command::new(effective_program);
+    if let Some(ref shim) = resolved_shim {
+        for key in &shim.env_remove {
+            cmd.env_remove(key);
+        }
+        for (k, v) in &shim.env_set {
+            cmd.env(k, v);
+        }
+        cmd.args(&shim.prefix_args);
+    }
     plan.apply(&mut cmd);
     cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -8906,8 +8915,9 @@ where
         return HarnessChildOutcome::ShutdownInterrupted;
     }
 
-    // Rust's Command escapes .cmd/.bat arguments safely since 1.77 (CVE-2024-24576)
-    // and returns InvalidInput if an argument cannot be escaped (e.g. contains newlines).
+    // Rust's Command escapes .cmd/.bat arguments since 1.77.2 (CVE-2024-24576) and
+    // rejects unescaped characters such as \r/\n with InvalidInput. Unresolved shims
+    // still hit cmd.exe caveats (newline rejection and the ~8 KiB command-line limit).
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -8915,7 +8925,7 @@ where
                 kind: WakeFailureKind::SpawnError,
                 exit_code: None,
                 stderr: String::new(),
-                spawn_error: Some(format_harness_spawn_error(&plan.program, &e)),
+                spawn_error: Some(format_harness_spawn_error(effective_program, &e)),
             };
         }
     };
@@ -14238,6 +14248,152 @@ mod tests {
 
         let resolved_explicit = resolve_harness_bin_in("claude", cmd_bin.to_str(), None, &[]);
         assert_eq!(resolved_explicit, Ok(cmd_bin));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_cmd_shim_spawns_with_multiline_wake_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim_dir = dir.path().join("npm");
+        let work_dir = dir.path().join("work");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let prompt = build_wake_prompt_for_channel_with_owner(
+            "claude",
+            "peer-agent",
+            "line 1\nline 2 with & | %PATH% \"quotes\"",
+            true,
+            true,
+            None,
+            &[],
+        );
+        assert!(prompt.contains('\n'), "wake prompt must contain newlines");
+
+        let shim_path = shim_dir.join("claude.cmd");
+        let path_env = std::env::var_os("PATH");
+        if crate::harness_adapter::windows_shim::find_node_exe_in_path(path_env.as_deref())
+            .is_some()
+        {
+            let script_dir = shim_dir.join("node_modules/@anthropic-ai/claude-code");
+            std::fs::create_dir_all(&script_dir).unwrap();
+            let script_path = script_dir.join("cli.js");
+            std::fs::write(
+                &script_path,
+                "const args = process.argv.slice(2);\n\
+                 const idx = args.indexOf('-p');\n\
+                 if (idx === -1 || idx + 1 >= args.length) process.exit(2);\n\
+                 process.stdout.write(args[idx + 1]);\n",
+            )
+            .unwrap();
+            std::fs::write(
+                &shim_path,
+                "@ECHO off\r\n\
+                 GOTO start\r\n\
+                 :find_dp0\r\n\
+                 SET dp0=%~dp0\r\n\
+                 EXIT /b\r\n\
+                 :start\r\n\
+                 SETLOCAL\r\n\
+                 CALL :find_dp0\r\n\
+                 \r\n\
+                 IF EXIST \"%dp0%\\node.exe\" (\r\n\
+                   SET \"_prog=%dp0%\\node.exe\"\r\n\
+                 ) ELSE (\r\n\
+                   SET \"_prog=node\"\r\n\
+                   SET PATHEXT=%PATHEXT:;.JS;=;%\r\n\
+                 )\r\n\
+                 \r\n\
+                 endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\cli.js\" %*\r\n",
+            )
+            .unwrap();
+        } else {
+            let system_root = std::env::var_os("SYSTEMROOT")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+            let ps_exe = system_root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+            let script_path = shim_dir.join("echo.ps1");
+            std::fs::write(
+                &script_path,
+                "for ($i = 0; $i -lt $args.Count; $i++) {\r\n\
+                 if ($args[$i] -eq '-p' -and ($i + 1) -lt $args.Count) {\r\n\
+                 [Console]::Out.Write($args[$i + 1])\r\n\
+                 exit 0\r\n\
+                 }\r\n\
+                 }\r\n\
+                 exit 2\r\n",
+            )
+            .unwrap();
+            std::fs::write(
+                &shim_path,
+                format!(
+                    "@echo off\r\n\"{}\" -NoProfile -ExecutionPolicy Bypass -File \"%~dp0\\echo.ps1\" %*\r\n",
+                    ps_exe.display()
+                ),
+            )
+            .unwrap();
+        }
+
+        let builtin = crate::harness_adapter::find_builtin("claude").unwrap();
+        let profile = crate::harness_adapter::ResolvedProfile::from_builtin(builtin);
+        let child_path = build_child_path_with(&shim_path, path_env.as_deref(), &[]);
+        let plan = canonicalize_and_plan_launch(
+            &profile,
+            &shim_path,
+            &prompt,
+            child_path.as_deref(),
+            None,
+            &work_dir,
+            None,
+            &|key| std::env::var_os(key),
+        )
+        .unwrap();
+
+        let (_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let outcome = run_harness_child_with_shutdown(
+            &plan,
+            Duration::from_secs(30),
+            &mut shutdown_rx,
+            || async {},
+        )
+        .await;
+        match outcome {
+            HarnessChildOutcome::Success { stdout } => {
+                assert_eq!(stdout, prompt.trim());
+            }
+            other => panic!("expected resolved .cmd shim wake to succeed, got: {other:?}"),
+        }
+
+        let unresolvable_shim = shim_dir.join("unresolvable.cmd");
+        std::fs::write(&unresolvable_shim, "@echo off\r\necho %*\r\n").unwrap();
+        let unresolvable_plan = canonicalize_and_plan_launch(
+            &profile,
+            &unresolvable_shim,
+            &prompt,
+            child_path.as_deref(),
+            None,
+            &work_dir,
+            None,
+            &|key| std::env::var_os(key),
+        )
+        .unwrap();
+        let failed = run_harness_child_with_shutdown(
+            &unresolvable_plan,
+            Duration::from_secs(10),
+            &mut shutdown_rx,
+            || async {},
+        )
+        .await;
+        match failed {
+            HarnessChildOutcome::Failed {
+                kind: WakeFailureKind::SpawnError,
+                spawn_error: Some(err),
+                ..
+            } => {
+                assert!(err.contains("Windows batch shim"), "{err}");
+            }
+            other => panic!("expected unresolved .cmd shim SpawnError, got: {other:?}"),
+        }
     }
 
     #[tokio::test]
