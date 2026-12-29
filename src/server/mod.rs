@@ -293,31 +293,70 @@ fn is_external_udp_socket_probe_conflict(error: &x0x::error::NetworkError) -> bo
         "bootstrap cache:",
     ];
     let msg = error.to_string();
-    if !msg.contains("shutdown socket release timeout:")
-        || OTHER_SHUTDOWN_FAILURES
-            .iter()
-            .any(|failure| msg.contains(failure))
+    if OTHER_SHUTDOWN_FAILURES
+        .iter()
+        .any(|failure| msg.contains(failure))
     {
         return false;
     }
-    let Some((_, observations)) = msg.split_once("last_observations=[") else {
+    let Some((_, after_timeout)) = msg.split_once("shutdown socket release timeout: [") else {
         return false;
     };
-    // The list ends at the LAST ']': each IPv6 address inside it contains
-    // brackets of its own (`[::]:5483`).
-    let Some((observations, _)) = observations.rsplit_once(']') else {
+    // Reject multiple timeout clauses.
+    if after_timeout.contains("shutdown socket release timeout:") {
+        return false;
+    }
+    let Some((addrs_str, after_addrs)) = after_timeout.split_once("]; last_observations=[") else {
         return false;
     };
-    // Each observation is `(<address>, "<status>")`; addresses carry no quotes.
-    let statuses: Vec<&str> = observations.split('"').skip(1).step_by(2).collect();
-    !statuses.is_empty()
-        && statuses.contains(&"weak_gone_but_address_in_use")
-        && statuses.iter().all(|status| {
-            matches!(
-                *status,
-                "weak_gone_but_address_in_use" | "released_and_probe_bound"
-            )
-        })
+    // Reject multiple observation lists and any unexpected suffix after `]`.
+    if after_addrs.contains("last_observations=[") {
+        return false;
+    }
+    let Some(obs_str) = after_addrs.trim_end().strip_suffix(']') else {
+        return false;
+    };
+    let addrs: Vec<&str> = addrs_str
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if addrs.is_empty() {
+        return false;
+    }
+    // Each observation must be strictly `(<addr>, "<status>")`, separated by `, `.
+    // Split on `), (` after verifying outer parens.
+    let Some(inner) = obs_str.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
+        return false;
+    };
+    let mut saw_external_conflict = false;
+    let mut obs_count = 0usize;
+    for entry in inner.split("), (") {
+        // Reject stray quotes or unbalanced tuple delimiters inside an entry.
+        let Some((addr, status_quoted)) = entry.split_once(", ") else {
+            return false;
+        };
+        if addr.trim().is_empty() || addr.contains('"') || addr.contains('(') || addr.contains(')')
+        {
+            return false;
+        }
+        let Some(status) = status_quoted
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+        else {
+            return false;
+        };
+        if status.contains('"') {
+            return false;
+        }
+        match status {
+            "weak_gone_but_address_in_use" => saw_external_conflict = true,
+            "released_and_probe_bound" => {}
+            _ => return false,
+        }
+        obs_count += 1;
+    }
+    saw_external_conflict && obs_count == addrs.len()
 }
 
 fn combine_server_shutdown_results(
@@ -402,6 +441,36 @@ mod typed_shutdown_result_tests {
                 .to_string(),
         );
         assert!(combine_server_shutdown_results(Ok(()), Err(mixed_with_history)).is_err());
+
+        let second_timeout = NetworkError::NodeError(
+            "network shutdown failed: shutdown socket release timeout: [[::]:5483]; \
+             last_observations=[([::]:5483, \"weak_gone_but_address_in_use\")]; \
+             shutdown socket release timeout: [[::]:5484]; last_observations=[]"
+                .to_string(),
+        );
+        assert!(combine_server_shutdown_results(Ok(()), Err(second_timeout)).is_err());
+
+        let count_mismatch = NetworkError::NodeError(
+            "network shutdown failed: shutdown socket release timeout: [[::]:5483, [::]:5484]; \
+             last_observations=[([::]:5483, \"weak_gone_but_address_in_use\")]"
+                .to_string(),
+        );
+        assert!(combine_server_shutdown_results(Ok(()), Err(count_mismatch)).is_err());
+
+        let odd_quote = NetworkError::NodeError(
+            "network shutdown failed: shutdown socket release timeout: [[::]:5483]; \
+             last_observations=[([::]:5483, \"weak_gone_but_address_in_use)]"
+                .to_string(),
+        );
+        assert!(combine_server_shutdown_results(Ok(()), Err(odd_quote)).is_err());
+
+        let trailing_error = NetworkError::NodeError(
+            "network shutdown failed: shutdown socket release timeout: [[::]:5483]; \
+             last_observations=[([::]:5483, \"weak_gone_but_address_in_use\")]; \
+             unexpected failure"
+                .to_string(),
+        );
+        assert!(combine_server_shutdown_results(Ok(()), Err(trailing_error)).is_err());
 
         // A bootstrap cache save that failed next to the probe conflict is a
         // durability failure and must still fail shutdown.
