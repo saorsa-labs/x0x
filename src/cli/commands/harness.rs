@@ -107,7 +107,7 @@ fn profile_bin_name_matches_for_platform(
     let Some((stem, ext)) = file_name.rsplit_once('.') else {
         return false;
     };
-    ext.eq_ignore_ascii_case("exe") && stem.eq_ignore_ascii_case(expected_bin)
+    x0x_api::harness::is_windows_harness_bin_ext(ext) && stem.eq_ignore_ascii_case(expected_bin)
 }
 
 fn profile_bin_name_matches(path: &Path, expected_bin: &str) -> bool {
@@ -9142,20 +9142,84 @@ mod tests {
         assert!(mentions_short.is_empty());
     }
 
+    #[test]
+    fn profile_bin_name_matches_for_platform_accepts_windows_cmd_and_bat_shims() {
+        assert!(profile_bin_name_matches_for_platform(
+            "claude", "claude", false
+        ));
+        assert!(!profile_bin_name_matches_for_platform(
+            "claude.cmd",
+            "claude",
+            false
+        ));
+        assert!(!profile_bin_name_matches_for_platform(
+            "claude.bat",
+            "claude",
+            false
+        ));
+
+        assert!(profile_bin_name_matches_for_platform(
+            "claude.exe",
+            "claude",
+            true
+        ));
+        assert!(profile_bin_name_matches_for_platform(
+            "claude.cmd",
+            "claude",
+            true
+        ));
+        assert!(profile_bin_name_matches_for_platform(
+            "Claude.CMD",
+            "claude",
+            true
+        ));
+        assert!(profile_bin_name_matches_for_platform(
+            "claude.bat",
+            "claude",
+            true
+        ));
+        assert!(profile_bin_name_matches_for_platform(
+            "cursor.cmd",
+            "cursor",
+            true
+        ));
+        assert!(!profile_bin_name_matches_for_platform(
+            "claude.ps1",
+            "claude",
+            true
+        ));
+        assert!(!profile_bin_name_matches_for_platform(
+            "claude.cmd.exe",
+            "claude",
+            true
+        ));
+        assert!(!profile_bin_name_matches_for_platform(
+            "other.cmd",
+            "claude",
+            true
+        ));
+    }
+
     #[cfg(windows)]
     #[test]
-    fn resolve_enrol_bin_path_accepts_windows_exe() {
+    fn resolve_enrol_bin_path_accepts_windows_exe_cmd_and_bat() {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("claude.exe");
         std::fs::write(&exe, "").unwrap();
+        let cmd = dir.path().join("claude.cmd");
+        std::fs::write(&cmd, "").unwrap();
         let bat = dir.path().join("claude.bat");
         std::fs::write(&bat, "").unwrap();
+        let ps1 = dir.path().join("claude.ps1");
+        std::fs::write(&ps1, "").unwrap();
 
-        let (resolved, warn) = resolve_enrol_bin_path("claude", exe.to_str()).unwrap();
-        assert_eq!(resolved.as_deref(), exe.to_str());
-        assert!(warn.is_none());
+        for valid in [&exe, &cmd, &bat] {
+            let (resolved, warn) = resolve_enrol_bin_path("claude", valid.to_str()).unwrap();
+            assert_eq!(resolved.as_deref(), valid.to_str());
+            assert!(warn.is_none());
+        }
 
-        assert!(resolve_enrol_bin_path("claude", bat.to_str()).is_err());
+        assert!(resolve_enrol_bin_path("claude", ps1.to_str()).is_err());
     }
 
     #[tokio::test]
