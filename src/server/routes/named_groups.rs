@@ -12108,6 +12108,82 @@ mod issue506_local_discovery {
         );
         Ok(())
     }
+
+    #[tokio::test]
+    async fn discover_groups_tier3_cap_cursor_and_stale_cursor() -> anyhow::Result<()> {
+        use axum::extract::{Query, State};
+        use axum::response::IntoResponse;
+        use x0x::groups::{CachedCardTrust, GroupDiscoverability::PublicDirectory};
+
+        let (state, _dir) = tests::secure_endpoint_test_state().await?;
+        let kp = x0x::identity::AgentKeypair::generate()?;
+        let now_ms = now_millis_u64();
+        let total = DISCOVER_GROUPS_TIER3_UNBOUNDED_CAP + 5;
+        {
+            let mut cache = state.group_card_cache.write().await;
+            let mut trust = state.group_card_trust.write().await;
+            for idx in 0..total {
+                let mut info = x0x::groups::GroupInfo::with_policy(
+                    format!("Unproven-{idx:03}"),
+                    String::new(),
+                    kp.agent_id(),
+                    format!("seed-{idx:03}"),
+                    x0x::groups::GroupPolicyPreset::PublicRequestSecure.to_policy(),
+                );
+                info.policy.discoverability = PublicDirectory;
+                info.state_revision = 1;
+                let mut card = info.to_signed_group_card_at(&kp, now_ms)?.expect("card");
+                card.creation_nonce = None;
+                let gid = card.group_id.clone();
+                cache.insert(gid.clone(), card);
+                trust.insert(gid, CachedCardTrust::Unproven);
+            }
+        }
+        let call = |after: Option<String>| {
+            let state = Arc::clone(&state);
+            async move {
+                let params: Vec<(String, String)> = after
+                    .into_iter()
+                    .map(|a| ("after".to_string(), a))
+                    .collect();
+                let resp = discover_groups(State(state), Query(params))
+                    .await
+                    .into_response();
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .expect("body bytes");
+                let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+                (status, body)
+            }
+        };
+
+        let (status1, body1) = call(None).await;
+        assert_eq!(status1, axum::http::StatusCode::OK);
+        let page1 = body1["groups"].as_array().expect("page1");
+        assert_eq!(page1.len(), DISCOVER_GROUPS_TIER3_UNBOUNDED_CAP);
+        let cursor = body1["next_after"]
+            .as_str()
+            .expect("next_after set")
+            .to_string();
+        assert_eq!(
+            cursor,
+            page1.last().expect("last")["group_id"]
+                .as_str()
+                .expect("gid")
+        );
+
+        let (status2, body2) = call(Some(cursor)).await;
+        assert_eq!(status2, axum::http::StatusCode::OK);
+        let page2 = body2["groups"].as_array().expect("page2");
+        assert_eq!(page2.len(), 5);
+        assert!(body2["next_after"].is_null());
+
+        let (status3, body3) = call(Some("missing-cursor".to_string())).await;
+        assert_eq!(status3, axum::http::StatusCode::CONFLICT);
+        assert_eq!(body3["error"], "stale_cursor");
+        Ok(())
+    }
 }
 
 async fn maybe_publish_group_card_after_state_change(state: &AppState, group_id: &str) {
