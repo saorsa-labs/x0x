@@ -28,9 +28,273 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// `x0x stop` — POST /shutdown
 pub async fn stop(client: &DaemonClient) -> Result<()> {
     client.ensure_running().await?;
+    // #2660: on Linux, remember the daemon's pid and uptime before asking it
+    // to stop, then wait until it has exited and released its instance lock.
+    // `--dump-request` contacts no daemon, so it never waits.
+    #[cfg(target_os = "linux")]
+    let snapshot = if client.dumping_requests() {
+        None
+    } else {
+        Some(linux_stop_snapshot(client, client.instance_dir()).await)
+    };
     request_shutdown(client).await?;
+    #[cfg(target_os = "linux")]
+    if let Some(snapshot) = snapshot.as_ref() {
+        wait_until_linux_daemon_gone(client, client.instance_dir(), snapshot).await?;
+    }
     println!("Daemon shutting down.");
     Ok(())
+}
+
+/// How long `x0x stop` (and the Linux `autostart` takeover) waits for the
+/// daemon to exit. Matches `x0x setup`: the stopped daemon drains before it
+/// releases its instance lock.
+#[cfg(target_os = "linux")]
+const LINUX_STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(45);
+#[cfg(target_os = "linux")]
+const LINUX_STOP_POLL: Duration = Duration::from_millis(200);
+#[cfg(any(test, target_os = "linux"))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const LINUX_UPTIME_SLACK_SECS: u64 = 3;
+
+/// What the instance lock says about the daemon that holds it.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinuxLockState {
+    /// The lock file is missing or can be locked: no daemon holds it.
+    Free,
+    /// A live daemon holds the lock; the pid is the one it recorded, if any.
+    Held { holder: Option<u32> },
+    /// There is no local instance directory (`--api`), or the lock could not
+    /// be checked.
+    Unknown,
+}
+
+/// Whether `pid` is still a live (non-zombie) `x0xd`. A pid that was reused
+/// by another program counts as gone.
+#[cfg(target_os = "linux")]
+fn linux_pid_is_live_x0xd(pid: u32) -> bool {
+    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if raw_pid <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 sends nothing; it only checks that the pid exists and
+    // may be signalled. `raw_pid > 0` guarantees we never target a process
+    // group or all processes.
+    let rc = unsafe { libc::kill(raw_pid, 0) };
+    if rc != 0
+        && !matches!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM)
+        )
+    {
+        return false;
+    }
+    let dir = PathBuf::from(format!("/proc/{pid}"));
+    if std::fs::read_to_string(dir.join("stat"))
+        .ok()
+        .is_some_and(|stat| proc_stat_is_zombie(&stat))
+    {
+        return false;
+    }
+    if let Ok(exe) = std::fs::read_link(dir.join("exe")) {
+        let text = exe.to_string_lossy();
+        let clean = text.strip_suffix(" (deleted)").unwrap_or(&text);
+        return Path::new(clean).file_name() == Some(OsStr::new("x0xd"));
+    }
+    if let Ok(comm) = std::fs::read_to_string(dir.join("comm")) {
+        return comm.trim() == "x0xd";
+    }
+    // Alive, but its identity cannot be read: never report a false "gone".
+    true
+}
+
+/// The pid recorded in `<instance_dir>/instance.lock`, if any.
+#[cfg(all(unix, any(test, target_os = "linux")))]
+fn linux_lock_holder_pid(instance_dir: &Path) -> Option<u32> {
+    std::fs::read_to_string(instance_dir.join("instance.lock"))
+        .ok()?
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|pid| *pid != 0 && i32::try_from(*pid).is_ok())
+}
+
+/// Non-blocking exclusive `flock`, the same lock the daemon takes on
+/// `instance.lock`. `Ok(false)` means another open file description holds
+/// it. Kept local to the CLI so new CLI code does not reach into the core
+/// `file_lock` module (crate-direction check).
+#[cfg(all(unix, any(test, target_os = "linux")))]
+fn linux_try_lock_exclusive(file: &std::fs::File) -> std::io::Result<bool> {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: `flock` operates on our own open fd and never invalidates it;
+    // LOCK_NB makes contention return EWOULDBLOCK instead of blocking.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    if err.kind() == std::io::ErrorKind::WouldBlock {
+        return Ok(false);
+    }
+    Err(err)
+}
+
+/// Probe the instance lock without changing it. A lock that is taken by the
+/// probe is released again at once, so the next `x0x start` is not blocked.
+#[cfg(all(unix, any(test, target_os = "linux")))]
+pub(crate) fn linux_instance_lock_state(instance_dir: Option<&Path>) -> LinuxLockState {
+    use std::os::unix::io::AsRawFd;
+
+    let Some(instance_dir) = instance_dir else {
+        return LinuxLockState::Unknown;
+    };
+    let path = instance_dir.join("instance.lock");
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return LinuxLockState::Free,
+        Err(_) => return LinuxLockState::Unknown,
+    };
+    let holder = linux_lock_holder_pid(instance_dir);
+    match linux_try_lock_exclusive(&file) {
+        Ok(true) => {
+            // SAFETY: the fd is our own open file; unlocking it releases only
+            // the lock this probe just took.
+            unsafe {
+                libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+            }
+            LinuxLockState::Free
+        }
+        Ok(false) => LinuxLockState::Held { holder },
+        Err(_) => LinuxLockState::Unknown,
+    }
+}
+
+#[cfg(all(not(unix), test))]
+pub(crate) fn linux_instance_lock_state(_instance_dir: Option<&Path>) -> LinuxLockState {
+    LinuxLockState::Unknown
+}
+
+/// Whether the daemon that was asked to stop has exited: the pid it recorded
+/// is gone (or is no longer an `x0xd`), and its instance lock is free or is
+/// held by a different, readable pid (a supervisor already started a new
+/// daemon). A held lock whose holder pid cannot be read still counts as
+/// held.
+/// Without a local lock (for example `--api`), fall back to `/health`:
+/// nothing answers, or a newer process does (its uptime restarted).
+#[cfg(any(test, target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn linux_stop_wait_done(
+    asked_pid: Option<u32>,
+    asked_pid_alive: bool,
+    lock: LinuxLockState,
+    health_ok: bool,
+    uptime_before: Option<u64>,
+    uptime_now: Option<u64>,
+    elapsed_secs: u64,
+    uptime_slack_secs: u64,
+) -> bool {
+    if asked_pid.is_some() && asked_pid_alive {
+        return false;
+    }
+    let newer_process = matches!(
+        (uptime_before, uptime_now),
+        (Some(before), Some(now)) if now + uptime_slack_secs < before + elapsed_secs
+    );
+    let health_gone_or_replaced = !health_ok || newer_process;
+    match lock {
+        LinuxLockState::Held { holder: None } => newer_process,
+        LinuxLockState::Held {
+            holder: Some(holder),
+        } => {
+            if asked_pid == Some(holder) {
+                return false;
+            }
+            match asked_pid {
+                Some(_) => true,
+                None => newer_process,
+            }
+        }
+        LinuxLockState::Free => asked_pid.is_some() || health_gone_or_replaced,
+        LinuxLockState::Unknown => health_gone_or_replaced,
+    }
+}
+
+/// What `x0x stop` records about the daemon before it asks it to shut down.
+#[cfg(target_os = "linux")]
+pub(crate) struct LinuxStopSnapshot {
+    asked_pid: Option<u32>,
+    uptime_before: Option<u64>,
+    asked: std::time::Instant,
+}
+
+#[cfg(target_os = "linux")]
+const LINUX_HEALTH_POLL_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[cfg(target_os = "linux")]
+async fn linux_health_uptime(client: &DaemonClient) -> (bool, Option<u64>) {
+    match client
+        .get_with_timeout("/health", LINUX_HEALTH_POLL_TIMEOUT)
+        .await
+    {
+        Ok(value) => (true, value["uptime_secs"].as_u64()),
+        Err(_) => (false, None),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn linux_stop_snapshot(
+    client: &DaemonClient,
+    instance_dir: Option<&Path>,
+) -> LinuxStopSnapshot {
+    let asked_pid = instance_dir.and_then(linux_lock_holder_pid);
+    let (_, uptime_before) = linux_health_uptime(client).await;
+    LinuxStopSnapshot {
+        asked_pid,
+        uptime_before,
+        asked: std::time::Instant::now(),
+    }
+}
+
+/// Wait (bounded) until the daemon in `snapshot` has exited and released its
+/// instance lock, so a following `x0x start` does not race it. Fails when it
+/// is still running after the stop wait timeout.
+#[cfg(target_os = "linux")]
+pub(crate) async fn wait_until_linux_daemon_gone(
+    client: &DaemonClient,
+    instance_dir: Option<&Path>,
+    snapshot: &LinuxStopSnapshot,
+) -> Result<()> {
+    loop {
+        let asked_pid_alive = snapshot.asked_pid.is_some_and(linux_pid_is_live_x0xd);
+        let lock = linux_instance_lock_state(instance_dir);
+        let (health_ok, uptime_now) = linux_health_uptime(client).await;
+        if linux_stop_wait_done(
+            snapshot.asked_pid,
+            asked_pid_alive,
+            lock,
+            health_ok,
+            snapshot.uptime_before,
+            uptime_now,
+            snapshot.asked.elapsed().as_secs(),
+            LINUX_UPTIME_SLACK_SECS,
+        ) {
+            return Ok(());
+        }
+        if snapshot.asked.elapsed() >= LINUX_STOP_WAIT_TIMEOUT {
+            anyhow::bail!(
+                "the daemon did not stop within {} seconds",
+                LINUX_STOP_WAIT_TIMEOUT.as_secs()
+            );
+        }
+        tokio::time::sleep(LINUX_STOP_POLL).await;
+    }
 }
 
 /// `x0x stop [--for-good]` for a local instance — runs `x0xd service stop`
@@ -664,6 +928,129 @@ pub fn find_running_x0xd_pids() -> Result<Vec<u32>> {
 }
 
 #[cfg(test)]
+mod linux_stop_wait_tests {
+    use super::*;
+
+    const HELD_OLD: LinuxLockState = LinuxLockState::Held { holder: Some(41) };
+    const FREE: LinuxLockState = LinuxLockState::Free;
+    const UNKNOWN: LinuxLockState = LinuxLockState::Unknown;
+
+    fn done(
+        asked: Option<u32>,
+        alive: bool,
+        lock: LinuxLockState,
+        health_ok: bool,
+        before: Option<u64>,
+        now: Option<u64>,
+    ) -> bool {
+        linux_stop_wait_done(asked, alive, lock, health_ok, before, now, 5, 3)
+    }
+
+    #[test]
+    fn health_down_but_pid_alive_is_not_done() {
+        assert!(!done(Some(41), true, FREE, false, Some(10), None));
+    }
+
+    #[test]
+    fn health_down_and_pid_gone_but_lock_still_held_by_it_is_not_done() {
+        assert!(!done(Some(41), false, HELD_OLD, false, Some(10), None));
+    }
+
+    #[test]
+    fn pid_gone_lock_free_and_health_down_is_done() {
+        assert!(done(Some(41), false, FREE, false, Some(10), None));
+    }
+
+    #[test]
+    fn pid_gone_and_lock_held_by_a_restarted_daemon_is_done() {
+        assert!(done(
+            Some(41),
+            false,
+            LinuxLockState::Held { holder: Some(77) },
+            true,
+            Some(100),
+            Some(1)
+        ));
+    }
+
+    #[test]
+    fn pid_gone_but_same_process_still_healthy_and_locked_is_not_done() {
+        assert!(!done(Some(41), false, HELD_OLD, true, Some(100), Some(105)));
+    }
+
+    #[test]
+    fn lock_held_with_unreadable_holder_pid_is_not_done_when_old_pid_exited() {
+        let held_unknown = LinuxLockState::Held { holder: None };
+        assert!(!done(Some(41), false, held_unknown, false, Some(10), None));
+        assert!(!done(
+            Some(41),
+            false,
+            held_unknown,
+            true,
+            Some(100),
+            Some(105)
+        ));
+        assert!(!done(None, false, held_unknown, false, Some(10), None));
+        assert!(done(
+            Some(41),
+            false,
+            held_unknown,
+            true,
+            Some(100),
+            Some(1)
+        ));
+    }
+
+    #[test]
+    fn without_a_local_lock_health_down_is_done() {
+        assert!(done(None, false, UNKNOWN, false, Some(10), None));
+        assert!(!done(None, false, UNKNOWN, true, Some(100), Some(105)));
+        assert!(done(None, false, UNKNOWN, true, Some(100), Some(1)));
+    }
+
+    #[test]
+    fn without_a_recorded_pid_a_free_lock_still_waits_for_health() {
+        assert!(!done(None, false, FREE, true, Some(100), Some(105)));
+        assert!(done(None, false, FREE, false, Some(100), None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_probe_sees_a_held_lock_and_releases_what_it_takes() -> Result<()> {
+        use std::os::unix::io::AsRawFd;
+        let dir = tempfile::tempdir()?;
+        assert_eq!(linux_instance_lock_state(Some(dir.path())), FREE);
+        assert!(
+            !dir.path().join("instance.lock").exists(),
+            "probe creates nothing"
+        );
+        assert_eq!(linux_instance_lock_state(None), UNKNOWN);
+
+        let path = dir.path().join("instance.lock");
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        assert!(linux_try_lock_exclusive(&holder)?);
+        std::fs::write(&path, "41")?;
+        assert_eq!(linux_instance_lock_state(Some(dir.path())), HELD_OLD);
+        // SAFETY: unlock our own fd.
+        unsafe {
+            libc::flock(holder.as_raw_fd(), libc::LOCK_UN);
+        }
+        assert_eq!(linux_instance_lock_state(Some(dir.path())), FREE);
+        let next = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        assert!(linux_try_lock_exclusive(&next)?);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -846,14 +1233,59 @@ mod tests {
         assert_eq!(older_x0xd_warning(x0xd, "not-a-version"), None);
     }
 
-    use crate::cli::commands::test_support::start_mock_server;
     #[tokio::test]
     async fn stop_sends_shutdown_request() {
-        let mock_resp = serde_json::json!({"ok": true});
-        let (url, _shutdown) = start_mock_server(mock_resp).await;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}");
+        let shutdown_seen = Arc::new(AtomicBool::new(false));
+        let shutdown_flag = Arc::clone(&shutdown_seen);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let is_shutdown = req.starts_with("POST /shutdown ");
+                let is_health = req.starts_with("GET /health ");
+                if is_shutdown {
+                    shutdown_flag.store(true, Ordering::SeqCst);
+                    let body = r#"{"ok":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                    break;
+                }
+                if is_health {
+                    let body = r#"{"ok":true,"uptime_secs":10}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                }
+            }
+        });
+
         let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
         let result = stop(&client).await;
         assert!(result.is_ok(), "stop should succeed: {:?}", result);
+        assert!(
+            shutdown_seen.load(Ordering::SeqCst),
+            "stop must send POST /shutdown"
+        );
+        let _ = server.await;
     }
 
     #[test]
