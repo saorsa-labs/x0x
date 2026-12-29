@@ -5075,35 +5075,37 @@ async fn publish_group_card_to_discovery_inner(
         return commit;
     }
 
-    // Bridge-topic publish (kept for backward compat with older peers that
-    // haven't migrated to shard subscriptions yet). Only PublicDirectory cards
-    // are allowed onto this public topic.
-    let event = NamedGroupMetadataEvent::GroupCardPublished {
-        group_id: group_id.to_string(),
-        card: signed_card.clone(),
-    };
-    match serde_json::to_vec(&event) {
-        Ok(bytes) => match state
-            .agent
-            .publish(GLOBAL_GROUP_DISCOVERY_TOPIC, bytes)
-            .await
-        {
-            Ok(()) => {
-                tracing::info!(
-                    group_id,
-                    topic = GLOBAL_GROUP_DISCOVERY_TOPIC,
-                    reseal,
-                    "D.3: published signed card to global discovery topic"
-                );
-            }
-            Err(e) => {
-                tracing::warn!(
-                    topic = GLOBAL_GROUP_DISCOVERY_TOPIC,
-                    "failed to publish card: {e}"
-                );
-            }
-        },
-        Err(e) => tracing::debug!("failed to serialize discovery card: {e}"),
+    // Legacy bridge-topic publish is opt-in (default off); the listener stays
+    // active to ingest cards from older peers. Only PublicDirectory cards are
+    // allowed onto this public topic.
+    if state.legacy_group_discovery_publish {
+        let event = NamedGroupMetadataEvent::GroupCardPublished {
+            group_id: group_id.to_string(),
+            card: signed_card.clone(),
+        };
+        match serde_json::to_vec(&event) {
+            Ok(bytes) => match state
+                .agent
+                .publish(GLOBAL_GROUP_DISCOVERY_TOPIC, bytes)
+                .await
+            {
+                Ok(()) => {
+                    tracing::info!(
+                        group_id,
+                        topic = GLOBAL_GROUP_DISCOVERY_TOPIC,
+                        reseal,
+                        "D.3: published signed card to global discovery topic"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        topic = GLOBAL_GROUP_DISCOVERY_TOPIC,
+                        "failed to publish card: {e}"
+                    );
+                }
+            },
+            Err(e) => tracing::debug!("failed to serialize discovery card: {e}"),
+        }
     }
 
     let shards =
@@ -64305,6 +64307,7 @@ pub(in crate::server) mod tests {
             ws_outbound_stats: Arc::new(WsOutboundStats::default()),
             ws_slow_close_flush: Duration::from_millis(2000),
             typing_indicators_enabled: false,
+            legacy_group_discovery_publish: false,
             api_address: "127.0.0.1:0".parse().expect("valid test API address"),
             data_dir: data_dir.to_path_buf(),
             start_time: Instant::now(),

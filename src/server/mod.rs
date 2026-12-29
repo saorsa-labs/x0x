@@ -2126,6 +2126,7 @@ async fn serve_with_options_inner(
         ws_outbound_stats: Arc::new(WsOutboundStats::default()),
         ws_slow_close_flush: Duration::from_millis(config.ws.slow_close_flush_ms),
         typing_indicators_enabled: config.typing_indicators_enabled,
+        legacy_group_discovery_publish: config.legacy_group_discovery_publish,
         api_address: actual_api_addr,
         data_dir: config.data_dir.clone(),
         start_time: Instant::now(),

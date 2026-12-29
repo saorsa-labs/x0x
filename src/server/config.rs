@@ -48,6 +48,7 @@ const ROOT_OWNED_KEYS: &[&str] = &[
     "identity_dir",
     "identity_ttl_secs",
     "instance_name",
+    "legacy_group_discovery_publish",
     "log_format",
     "log_level",
     "mdns_enabled",
@@ -568,6 +569,24 @@ enabled = false
         let findings = diagnose_section_placement(&root("[gossip]\nskip_legacy_dm_bus = true\n"));
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].key, "skip_legacy_dm_bus");
+    }
+
+    #[test]
+    fn legacy_group_discovery_publish_is_a_recognised_root_key() {
+        let (default_config, default_ignored) =
+            parse_with_ignored_keys("").expect("empty config parses");
+        assert!(!default_config.legacy_group_discovery_publish);
+        assert!(default_ignored.is_empty());
+
+        let (config, ignored) =
+            parse_with_ignored_keys("legacy_group_discovery_publish = true\n").expect("parses");
+        assert!(config.legacy_group_discovery_publish);
+        assert!(ignored.is_empty(), "got spurious ignored keys: {ignored:?}");
+
+        let findings =
+            diagnose_section_placement(&root("[gossip]\nlegacy_group_discovery_publish = true\n"));
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].key, "legacy_group_discovery_publish");
     }
 
     #[test]
