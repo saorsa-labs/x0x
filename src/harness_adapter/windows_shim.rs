@@ -36,7 +36,7 @@ pub(crate) fn is_windows_batch_shim(program: &Path) -> bool {
 pub(crate) fn find_node_exe_in_path(path_env: Option<&OsStr>) -> Option<PathBuf> {
     let raw = path_env?;
     for dir in std::env::split_paths(raw) {
-        if dir.as_os_str().is_empty() {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
             continue;
         }
         let candidate = dir.join("node.exe");
@@ -355,9 +355,9 @@ fn expand_exe_token(token: &str, shim_dir: &Path) -> Option<PathBuf> {
         if rel.contains('%') {
             return None;
         }
-        join_normalized_rel(shim_dir, rel)
+        join_normalized_rel(shim_dir, rel)?
     } else {
-        if token.contains('%') {
+        if token.contains('%') || token.starts_with(r"\\") || token.starts_with("//") {
             return None;
         }
         let p = PathBuf::from(token);
@@ -390,7 +390,7 @@ fn expand_args(tokens: &[BatchToken], shim_dir: &Path) -> Option<Vec<OsString>> 
             if rel.contains('%') {
                 return None;
             }
-            out.push(join_normalized_rel(shim_dir, rel).into_os_string());
+            out.push(join_normalized_rel(shim_dir, rel)?.into_os_string());
         } else {
             if tok.value.contains('%') {
                 return None;
@@ -402,32 +402,58 @@ fn expand_args(tokens: &[BatchToken], shim_dir: &Path) -> Option<Vec<OsString>> 
 }
 
 fn strip_dp0_prefix(s: &str) -> Option<&str> {
-    for prefix in ["%~dp0", "%dp0%", "%dp0:~0,-1%"] {
+    for prefix in ["%~dp0", "%dp0%"] {
         if s.get(..prefix.len())
             .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
         {
             return s.get(prefix.len()..);
         }
     }
+    let trimmed_prefix = "%dp0:~0,-1%";
+    if s.get(..trimmed_prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(trimmed_prefix))
+    {
+        let rest = s.get(trimmed_prefix.len()..)?;
+        if rest.is_empty() || rest.starts_with(['\\', '/']) {
+            return Some(rest);
+        }
+        return None;
+    }
     None
 }
 
-fn join_normalized_rel(base: &Path, rel: &str) -> PathBuf {
+fn join_normalized_rel(base: &Path, rel: &str) -> Option<PathBuf> {
     let mut out = base.to_path_buf();
+    let mut depth: isize = 0;
     for segment in rel.split(['\\', '/']) {
         match segment {
             "" | "." => {}
             ".." => {
+                if depth <= -1 {
+                    return None;
+                }
                 if matches!(out.components().next_back(), Some(Component::Normal(_))) {
                     out.pop();
+                    depth -= 1;
                 } else {
-                    out.push("..");
+                    return None;
                 }
             }
-            other => out.push(other),
+            other => {
+                // Reject Windows drive prefixes and alternate data streams (`C:`, `foo:bar`).
+                if other.contains(':') {
+                    return None;
+                }
+                let p = Path::new(other);
+                if p.components().any(|c| !matches!(c, Component::Normal(_))) {
+                    return None;
+                }
+                out.push(other);
+                depth += 1;
+            }
         }
     }
-    out
+    Some(out)
 }
 
 fn is_dp0_node_exe(value: &str) -> bool {
@@ -532,21 +558,38 @@ fn is_ignored_batch_control(line: &str) -> bool {
 /// Strips the standard npm `cmd-shim` tail prefix
 /// (`endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & `).
 fn strip_cmd_shim_exec_prefix(line: &str) -> Option<&str> {
-    let lower = line.to_ascii_lowercase();
-    if !lower.starts_with("endlocal") {
-        return None;
+    const TOKENS: [&str; 9] = [
+        "endlocal",
+        "&",
+        "goto",
+        "#_undefined_#",
+        "2>nul",
+        "||",
+        "title",
+        "%comspec%",
+        "&",
+    ];
+    let mut rest = line;
+    for tok in TOKENS {
+        let trimmed = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        let head = trimmed.get(..tok.len())?;
+        if !head.eq_ignore_ascii_case(tok) {
+            return None;
+        }
+        let after = trimmed.get(tok.len()..)?;
+        // Require whitespace or operator boundary after word tokens.
+        if tok.chars().all(|c| c.is_ascii_alphanumeric())
+            && after
+                .chars()
+                .next()
+                .is_some_and(|c| !c.is_ascii_whitespace() && !matches!(c, '&' | '|'))
+        {
+            return None;
+        }
+        rest = after;
     }
-    let title_marker = "title %comspec%";
-    let title_pos = lower.find(title_marker)?;
-    if !lower
-        .get(..title_pos)
-        .is_some_and(|prefix| prefix.contains("goto #_undefined_#"))
-    {
-        return None;
-    }
-    let after_title = line.get(title_pos + title_marker.len()..)?.trim_start();
-    let after_amp = after_title.strip_prefix('&')?.trim_start();
-    (!after_amp.is_empty()).then_some(after_amp)
+    let tail = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    (!tail.is_empty()).then_some(tail)
 }
 
 fn tokenize_batch_command(line: &str) -> Option<Vec<BatchToken>> {
@@ -863,5 +906,37 @@ mod tests {
 
         let cleared_without_path = make_plan(EnvPlan::Cleared { set: Vec::new() });
         assert!(resolve_windows_batch_shim_for_plan(&cleared_without_path).is_none());
+    }
+
+    #[test]
+    fn rejects_chained_commands_path_differentials_and_relative_path_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim_dir = dir.path().join("bin");
+        let node_dir = dir.path().join("node");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        std::fs::create_dir_all(&node_dir).unwrap();
+        touch(&node_dir.join("node.exe"));
+        touch(&shim_dir.join("cli.js"));
+
+        assert!(strip_cmd_shim_exec_prefix(
+            r#"endLocal & other_cmd & goto #_undefined_# 2>NUL || title %COMSPEC% & "node" "cli.js" %*"#
+        )
+        .is_none());
+        assert!(strip_cmd_shim_exec_prefix(
+            r#"endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "node" "cli.js" %*"#
+        )
+        .is_some());
+
+        assert!(strip_dp0_prefix(r"%dp0:~0,-1%foo\cli.js").is_none());
+        assert_eq!(
+            strip_dp0_prefix(r"%dp0:~0,-1%\foo\cli.js"),
+            Some(r"\foo\cli.js")
+        );
+        assert!(join_normalized_rel(&shim_dir, r"\C:\evil.exe").is_none());
+        assert!(join_normalized_rel(&shim_dir, r"\..\..\evil.exe").is_none());
+        assert!(expand_exe_token(r"\\server\share\evil.exe", &shim_dir).is_none());
+
+        assert!(find_node_exe_in_path(Some(OsStr::new("relative\\bin"))).is_none());
+        assert!(find_node_exe_in_path(Some(OsStr::new("."))).is_none());
     }
 }
