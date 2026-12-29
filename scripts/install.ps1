@@ -502,29 +502,51 @@ if ($ShouldStart) {
     } else {
         # No x0xd is running, so any api.port left behind is stale.
         Remove-Item -LiteralPath $portFile -Force -ErrorAction SilentlyContinue
-        Write-Host "Starting: $(Join-Path $InstallDir 'x0xd.exe')"
-        $proc = Start-Process -FilePath (Join-Path $InstallDir "x0xd.exe") -WindowStyle Hidden -PassThru `
-            -RedirectStandardOutput (Join-Path $dataDir "x0xd.log") `
-            -RedirectStandardError (Join-Path $dataDir "x0xd.err.log")
-        $exitedMsg = "x0xd (PID $($proc.Id)) exited during startup. Check: $(Join-Path $dataDir 'x0xd.err.log')"
+        $x0xdExe = Join-Path $InstallDir "x0xd.exe"
+        Write-Host "Starting: $x0xdExe"
+        $proc = $null
+        $daemonPid = $null
+        # On Windows, Start-Process keeps the child inside the caller's Job Object
+        # (e.g. an SSH or AI-agent shell), so Windows terminates x0xd.exe when the
+        # shell exits. Win32_Process.Create spawns x0xd.exe outside the job.
+        if ($env:OS -eq "Windows_NT") {
+            try {
+                $si = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0 } -ClientOnly -ErrorAction Stop
+                $cim = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+                    CommandLine = "`"$x0xdExe`""
+                    ProcessStartupInformation = $si
+                } -ErrorAction Stop
+                if ($cim.ReturnValue -eq 0 -and $cim.ProcessId) {
+                    $daemonPid = [int]$cim.ProcessId
+                    $proc = Get-Process -Id $daemonPid -ErrorAction SilentlyContinue
+                }
+            } catch { }
+        }
+        if (-not $daemonPid) {
+            $proc = Start-Process -FilePath $x0xdExe -WindowStyle Hidden -PassThru `
+                -RedirectStandardOutput (Join-Path $dataDir "x0xd.log") `
+                -RedirectStandardError (Join-Path $dataDir "x0xd.err.log")
+            $daemonPid = $proc.Id
+        }
+        $exitedMsg = "x0xd (PID $daemonPid) exited during startup. Check: $(Join-Path $dataDir 'x0xd.err.log')"
 
         $tries = 0
-        while (-not (Test-Path -LiteralPath $portFile) -and -not $proc.HasExited -and $tries -lt 30) {
+        while (-not (Test-Path -LiteralPath $portFile) -and $proc -and -not $proc.HasExited -and $tries -lt 30) {
             Start-Sleep -Seconds 1
             $tries++
         }
-        if ($proc.HasExited) { throw $exitedMsg }
+        if (-not $proc -or $proc.HasExited) { throw $exitedMsg }
         if (-not (Test-Path -LiteralPath $portFile)) {
             throw "Timeout waiting for x0xd. Check: $(Join-Path $dataDir 'x0xd.err.log')"
         }
         $api = (Get-Content -LiteralPath $portFile -Raw).Trim()
 
         $health = $null
-        for ($i = 0; $i -lt 15 -and -not $health -and -not $proc.HasExited; $i++) {
+        for ($i = 0; $i -lt 15 -and -not $health -and $proc -and -not $proc.HasExited; $i++) {
             try { $health = Invoke-RestMethod -Uri "http://$api/health" -UseBasicParsing } catch { Start-Sleep -Seconds 1 }
         }
         # Health must come from a daemon while our child is still alive.
-        if ($proc.HasExited) { throw $exitedMsg }
+        if (-not $proc -or $proc.HasExited) { throw $exitedMsg }
         if (-not $health) {
             throw "Timeout waiting for a healthy x0xd. Check: $(Join-Path $dataDir 'x0xd.err.log')"
         }
@@ -544,7 +566,7 @@ if ($ShouldStart) {
         Write-Host "  API:    http://$api"
         Write-Host "  Agent:  $agentId"
         Write-Host "  Log:    $(Join-Path $dataDir 'x0xd.log')"
-        Write-Host "  PID:    $($proc.Id)"
+        Write-Host "  PID:    $daemonPid"
     }
 }
 
