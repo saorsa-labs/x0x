@@ -8,21 +8,33 @@
 //! ~80 KB SKILL.md.
 
 /// Release-pinned shell installer published on GitHub Releases.
-pub const INSTALL_SH_URL: &str =
-    "https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh";
+pub const INSTALL_SH_URL: &str = concat!(
+    "https://github.com/saorsa-labs/x0x/releases/download/v",
+    env!("CARGO_PKG_VERSION"),
+    "/install.sh"
+);
 /// SHA-256 checksum published beside the release-pinned shell installer.
 /// It comes from the same release as `install.sh`, so it proves the download
 /// arrived intact; `install.sh` itself checks authenticity (checksums, signed
 /// release manifest, GPG signature) before installing anything.
-pub const INSTALL_SH_SHA256_URL: &str =
-    "https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh.sha256";
+pub const INSTALL_SH_SHA256_URL: &str = concat!(
+    "https://github.com/saorsa-labs/x0x/releases/download/v",
+    env!("CARGO_PKG_VERSION"),
+    "/install.sh.sha256"
+);
 /// Release-pinned Windows installer published on GitHub Releases (binaries,
 /// checksum + signed-manifest verification, user PATH; never needs admin).
-pub const INSTALL_PS1_URL: &str =
-    "https://github.com/saorsa-labs/x0x/releases/latest/download/install.ps1";
+pub const INSTALL_PS1_URL: &str = concat!(
+    "https://github.com/saorsa-labs/x0x/releases/download/v",
+    env!("CARGO_PKG_VERSION"),
+    "/install.ps1"
+);
 /// SHA-256 checksum for the release-pinned Windows installer.
-pub const INSTALL_PS1_SHA256_URL: &str =
-    "https://github.com/saorsa-labs/x0x/releases/latest/download/install.ps1.sha256";
+pub const INSTALL_PS1_SHA256_URL: &str = concat!(
+    "https://github.com/saorsa-labs/x0x/releases/download/v",
+    env!("CARGO_PKG_VERSION"),
+    "/install.ps1.sha256"
+);
 /// Full reference for anything beyond the first DM.
 pub const SKILL_URL: &str = "https://github.com/saorsa-labs/x0x/blob/main/SKILL.md";
 
@@ -297,6 +309,26 @@ mod tests {
     const ID: &str = "ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12";
     const LINK: &str = "x0x://agent/eyJhZ2VudF9pZCI6ImFiMTIifQ";
     const FILE: &str = "x0x-invite-card.txt";
+
+    #[test]
+    fn install_urls_pin_this_crate_version_not_releases_latest() {
+        let pinned = format!(
+            "https://github.com/saorsa-labs/x0x/releases/download/v{}/",
+            env!("CARGO_PKG_VERSION")
+        );
+        for url in [
+            INSTALL_SH_URL,
+            INSTALL_SH_SHA256_URL,
+            INSTALL_PS1_URL,
+            INSTALL_PS1_SHA256_URL,
+        ] {
+            assert!(url.starts_with(&pinned), "{url}");
+            assert!(!url.contains("releases/latest"), "{url}");
+        }
+        let text = recipe_text(ID, &Card::File(FILE));
+        assert!(!text.contains("releases/latest"), "{text}");
+        assert!(text.contains(&pinned), "{text}");
+    }
 
     // A fresh agent given only this output must be able to install, start,
     // record the inviter at `known`, ask its human before allowing incoming
