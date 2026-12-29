@@ -1036,10 +1036,18 @@ pub struct InspectReport {
     pub phrase_matches: Option<bool>,
 }
 
-/// True when `path` does not exist. Used by `x0x user-id inspect` so a fresh
-/// install, which has no owner key until `x0x setup`, is not reported as an error.
+/// True when `path` does not exist and no `owner.json` is recorded beside it.
+/// Used by `x0x user-id inspect` so a fresh install, which has no owner key
+/// until `x0x setup`, is not reported as an error while an owned install whose
+/// `user.key` is missing still fails loudly.
 pub fn user_key_is_missing(path: &Path) -> bool {
-    matches!(std::fs::metadata(path), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
+    let key_not_found =
+        matches!(std::fs::metadata(path), Err(err) if err.kind() == std::io::ErrorKind::NotFound);
+    if !key_not_found {
+        return false;
+    }
+    let owner_path = OwnerProfile::path_for_key(path);
+    matches!(std::fs::metadata(&owner_path), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Plain message for `x0x user-id inspect` on a fresh install with no owner key.
@@ -1070,10 +1078,29 @@ pub async fn inspect_with_verify(
     let keypair = match load_user_keypair_from(&path).await {
         Ok(keypair) => keypair,
         Err(KeyError::Storage(err)) if err.kind() == std::io::ErrorKind::NotFound => {
-            anyhow::bail!(
-                "no user identity file at {}; run `x0x setup` to create one, or `x0x user-id create --recover` for an existing owner",
-                path.display()
-            );
+            let owner_path = OwnerProfile::path_for_key(&path);
+            match OwnerProfile::load_from(&owner_path).await {
+                Ok(Some(owner)) => {
+                    anyhow::bail!(
+                        "install is owned by {} but the user key is missing at {}; restore it from backup or run `x0x user-id create --recover`",
+                        short_id(&owner.user_id),
+                        path.display()
+                    );
+                }
+                Err(owner_err) => {
+                    anyhow::bail!(
+                        "owner profile at {} is unreadable ({owner_err}) and the user key is missing at {}",
+                        owner_path.display(),
+                        path.display()
+                    );
+                }
+                Ok(None) => {
+                    anyhow::bail!(
+                        "no user identity file at {}; run `x0x setup` to create one, or `x0x user-id create --recover` for an existing owner",
+                        path.display()
+                    );
+                }
+            }
         }
         Err(KeyError::Storage(err)) => {
             return Err(anyhow::Error::new(err)
@@ -1557,10 +1584,58 @@ mod tests {
         let temp_dir = tempfile::tempdir().expect("tmpdir");
         let missing = temp_dir.path().join("user.key");
         assert!(user_key_is_missing(&missing));
+
+        let owner_path = OwnerProfile::path_for_key(&missing);
+        std::fs::write(&owner_path, br#"{"user_id":"deadbeef"}"#).expect("write owner.json");
+        assert!(
+            !user_key_is_missing(&missing),
+            "owned install with missing user.key must not be treated as a fresh install"
+        );
+        std::fs::remove_file(&owner_path).expect("remove owner.json");
+        assert!(user_key_is_missing(&missing));
+
         std::fs::write(&missing, b"present").expect("write");
         assert!(!user_key_is_missing(&missing));
         assert!(NO_OWNER_KEY_YET.contains("x0x setup"));
         assert!(!NO_OWNER_KEY_YET.contains("--phrase"));
+    }
+
+    #[tokio::test]
+    async fn inspect_reports_error_when_owner_json_exists_without_user_key() {
+        let temp_dir = tempfile::tempdir().expect("tmpdir");
+        let key_path = temp_dir.path().join("user.key");
+        let owner_path = OwnerProfile::path_for_key(&key_path);
+        let owner = OwnerProfile {
+            user_id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+            human_name: None,
+            key_source: Some(x0x_identity::profile::KEY_SOURCE_PHRASE_V1.to_string()),
+        };
+        owner.save_to(&owner_path).await.expect("save owner.json");
+
+        assert!(!user_key_is_missing(&key_path));
+        let err = inspect(Some(key_path.clone()))
+            .await
+            .expect_err("owned install missing user.key must fail");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("install is owned by 0123456789ab"),
+            "unexpected error: {msg}"
+        );
+        assert!(
+            msg.contains(&format!("user key is missing at {}", key_path.display())),
+            "unexpected error: {msg}"
+        );
+
+        std::fs::write(&owner_path, b"not-json").expect("write corrupt owner.json");
+        assert!(!user_key_is_missing(&key_path));
+        let corrupt_err = inspect(Some(key_path))
+            .await
+            .expect_err("corrupt owner.json with missing user.key must fail");
+        let corrupt_msg = format!("{corrupt_err:#}");
+        assert!(
+            corrupt_msg.contains("unreadable") && corrupt_msg.contains("user key is missing"),
+            "unexpected error: {corrupt_msg}"
+        );
     }
 
     #[tokio::test]

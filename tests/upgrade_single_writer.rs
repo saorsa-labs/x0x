@@ -258,5 +258,5 @@ fn explicit_check_takes_precedence_over_apply() {
     assert!(!String::from_utf8_lossy(&output.stdout).contains("\"method\""));
     assert!(request
         .expect("monitor must use fixture proxy")
-        .starts_with("CONNECT api.github.com:443 "));
+        .starts_with("CONNECT github.com:443 "));
 }

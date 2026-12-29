@@ -107,6 +107,7 @@ const LOGIN_SHELL_PROBE_TIMEOUT_SECS: u64 = 5;
 const MAX_AUTO_REPLY_CHARS: usize = 4_000;
 const MAX_CAPTURED_STDERR_BYTES: usize = 2_048;
 const MAX_CAPTURED_STDOUT_BYTES: usize = 256 * 1024;
+const MAX_STDOUT_DIAGNOSTIC_BYTES: usize = 512;
 const MAX_LOG_STDERR_CHARS: usize = 512;
 const MAX_NOTICE_STDERR_CHARS: usize = 200;
 
@@ -213,14 +214,24 @@ fn validate_harness_bin_path(bin: &str, bin_path: &Path) -> bool {
 }
 
 /// Whether a headless wake could find the built-in harness program `bin`:
-/// on `PATH` or in one of the fallback folders the wake searches.
+/// on `PATH`, in one of the fallback folders, or via the Unix login-shell probe.
 #[cfg(test)]
-fn harness_bin_findable_for_wake_in(
+fn harness_bin_findable_for_wake_in<F>(
     bin: &str,
     path_env: Option<&OsStr>,
-    home: Option<&Path>,
-) -> bool {
-    resolve_harness_bin_in(bin, None, path_env, &fallback_bin_dirs(home)).is_ok()
+    fallback_dirs: &[PathBuf],
+    probe: F,
+) -> bool
+where
+    F: FnOnce(&str) -> Option<PathBuf>,
+{
+    if !crate::harness_adapter::builtin::is_builtin_bin_exact(bin) {
+        return false;
+    }
+    if resolve_harness_bin_in(bin, None, path_env, fallback_dirs).is_ok() {
+        return true;
+    }
+    probe(bin).is_some_and(|found| validate_harness_bin_path(bin, &found))
 }
 
 fn fallback_bin_dirs(home: Option<&Path>) -> Vec<PathBuf> {
@@ -1052,6 +1063,7 @@ enum HarnessChildOutcome {
         kind: WakeFailureKind,
         exit_code: Option<i32>,
         stderr: String,
+        stdout_diagnostic: Option<String>,
         spawn_error: Option<String>,
     },
     ShutdownInterrupted,
@@ -1074,12 +1086,44 @@ fn append_bounded_tail(dst: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) {
     dst.extend_from_slice(chunk);
 }
 
-/// Last few lines of a failed harness's stdout, bounded like captured stderr.
-fn stdout_tail_for_failure(stdout: &[u8]) -> String {
-    let text = bound_stderr_lossy(stdout, MAX_CAPTURED_STDERR_BYTES);
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    let start = lines.len().saturating_sub(3);
-    lines[start..].join("\n")
+// Signed-out or misauthenticated Claude Code prints its error on stdout with empty stderr.
+fn known_stdout_diagnostic(stdout_tail: &[u8], total_bytes: usize) -> Option<&'static str> {
+    if total_bytes == 0
+        || total_bytes > MAX_STDOUT_DIAGNOSTIC_BYTES
+        || total_bytes != stdout_tail.len()
+    {
+        return None;
+    }
+    let trimmed = std::str::from_utf8(stdout_tail).ok()?.trim();
+    if trimmed.is_empty() || trimmed.contains(['\n', '\r']) {
+        return None;
+    }
+    let normalized = trimmed
+        .trim_end_matches('.')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    match normalized.as_str() {
+        "not logged in \u{b7} please run /login"
+        | "not logged in - please run /login"
+        | "not logged in: please run /login"
+        | "not logged in. please run /login" => Some("Not logged in \u{b7} Please run /login"),
+        "invalid api key \u{b7} fix external api key"
+        | "invalid api key - fix external api key"
+        | "invalid api key: fix external api key"
+        | "invalid api key. fix external api key" => {
+            Some("Invalid API key \u{b7} Fix external API key")
+        }
+        "invalid api key \u{b7} please run /login"
+        | "invalid api key - please run /login"
+        | "invalid api key: please run /login"
+        | "invalid api key. please run /login" => Some("Invalid API key \u{b7} Please run /login"),
+        "failed to authenticate. api error: 401 oauth access token is invalid" => {
+            Some("Failed to authenticate (API Error: 401 invalid OAuth credentials)")
+        }
+        _ => None,
+    }
 }
 
 fn bound_stderr_lossy(raw: &[u8], max_bytes: usize) -> String {
@@ -1229,6 +1273,7 @@ fn tail_chars(s: &str, max_chars: usize) -> String {
     format!("...{tail}")
 }
 
+#[cfg(test)]
 fn format_wake_failure(
     label: &str,
     kind: WakeFailureKind,
@@ -1237,10 +1282,42 @@ fn format_wake_failure(
     same_owner: bool,
     extra_context: Option<&str>,
 ) -> WakeFailureReport {
+    format_wake_failure_with_stdout(
+        label,
+        kind,
+        exit_code,
+        stderr,
+        None,
+        same_owner,
+        extra_context,
+    )
+}
+
+fn format_wake_failure_with_stdout(
+    label: &str,
+    kind: WakeFailureKind,
+    exit_code: Option<i32>,
+    stderr: &str,
+    stdout_diagnostic: Option<&str>,
+    same_owner: bool,
+    extra_context: Option<&str>,
+) -> WakeFailureReport {
     let bounded_stderr = bound_stderr_lossy(stderr.as_bytes(), MAX_CAPTURED_STDERR_BYTES);
     let sanitized_stderr = sanitize_and_redact_stderr(&bounded_stderr);
     let log_stderr = tail_chars(&sanitized_stderr, MAX_LOG_STDERR_CHARS);
     let notice_stderr = tail_chars(&sanitized_stderr, MAX_NOTICE_STDERR_CHARS);
+
+    let (log_stdout, notice_stdout) = match stdout_diagnostic {
+        Some(diag) if same_owner && log_stderr.is_empty() => {
+            let bounded = bound_stderr_lossy(diag.as_bytes(), MAX_CAPTURED_STDERR_BYTES);
+            let sanitized = sanitize_and_redact_stderr(&bounded);
+            (
+                tail_chars(&sanitized, MAX_LOG_STDERR_CHARS),
+                tail_chars(&sanitized, MAX_NOTICE_STDERR_CHARS),
+            )
+        }
+        _ => (String::new(), String::new()),
+    };
 
     let code_detail = match (kind, exit_code) {
         (_, Some(code)) => format!(", exit_code={code}"),
@@ -1270,10 +1347,12 @@ fn format_wake_failure(
         ),
     };
 
-    let log_line = if log_stderr.is_empty() {
-        last_wake_error.clone()
-    } else {
+    let log_line = if !log_stderr.is_empty() {
         format!("{last_wake_error}: stderr={log_stderr:?}")
+    } else if !log_stdout.is_empty() {
+        format!("{last_wake_error}: stdout={log_stdout:?}")
+    } else {
+        last_wake_error.clone()
     };
 
     let group_notice_text = match kind {
@@ -1283,14 +1362,20 @@ fn format_wake_failure(
         _ => format!("harness {label} wake failed on this machine"),
     };
 
+    let notice_detail = if !notice_stderr.is_empty() {
+        notice_stderr.as_str()
+    } else {
+        notice_stdout.as_str()
+    };
+
     let owner_dm_text = if same_owner {
         Some(match (kind, clean_context.as_deref()) {
             (WakeFailureKind::BinaryNotFound | WakeFailureKind::SpawnError, Some(ctx)) => format!(
                 "[auto] harness {label} wake failed ({}{code_detail}): {ctx}",
                 kind.as_str()
             ),
-            _ if !notice_stderr.is_empty() => format!(
-                "[auto] harness {label} wake failed ({}{code_detail}): {notice_stderr}",
+            _ if !notice_detail.is_empty() => format!(
+                "[auto] harness {label} wake failed ({}{code_detail}): {notice_detail}",
                 kind.as_str()
             ),
             _ => format!(
@@ -8746,11 +8831,45 @@ async fn report_wake_failure_with_channel<N, NFut>(
     N: FnOnce(WakeFailureNotice) -> NFut,
     NFut: std::future::Future<Output = ()>,
 {
-    let report = format_wake_failure(
+    report_wake_failure_with_channel_and_stdout(
+        registry,
+        label,
+        sender,
+        reply_channel,
+        kind,
+        exit_code,
+        stderr,
+        None,
+        extra_context,
+        now_unix,
+        send_notice,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn report_wake_failure_with_channel_and_stdout<N, NFut>(
+    registry: &Arc<Mutex<HarnessRegistry>>,
+    label: &str,
+    sender: &WakeSender,
+    reply_channel: &ReplyChannel,
+    kind: WakeFailureKind,
+    exit_code: Option<i32>,
+    stderr: &str,
+    stdout_diagnostic: Option<&str>,
+    extra_context: Option<&str>,
+    now_unix: u64,
+    send_notice: N,
+) where
+    N: FnOnce(WakeFailureNotice) -> NFut,
+    NFut: std::future::Future<Output = ()>,
+{
+    let report = format_wake_failure_with_stdout(
         label,
         kind,
         exit_code,
         stderr,
+        stdout_diagnostic,
         sender.same_owner,
         extra_context,
     );
@@ -8858,6 +8977,7 @@ async fn run_harness_child(
                 kind: WakeFailureKind::SpawnError,
                 exit_code: None,
                 stderr: String::new(),
+                stdout_diagnostic: None,
                 spawn_error: Some(e.to_string()),
             };
         }
@@ -8884,6 +9004,7 @@ where
             kind: WakeFailureKind::SpawnError,
             exit_code: None,
             stderr: String::new(),
+            stdout_diagnostic: None,
             spawn_error: Some(format!("failed to prepare config dir: {e}")),
         };
     }
@@ -8892,6 +9013,7 @@ where
             kind: WakeFailureKind::SpawnError,
             exit_code: None,
             stderr: String::new(),
+            stdout_diagnostic: None,
             spawn_error: Some(format!("failed to write prompt file: {e}")),
         };
     }
@@ -8915,6 +9037,7 @@ where
                 kind: WakeFailureKind::SpawnError,
                 exit_code: None,
                 stderr: String::new(),
+                stdout_diagnostic: None,
                 spawn_error: Some(format_harness_spawn_error(&plan.program, &e)),
             };
         }
@@ -8926,6 +9049,7 @@ where
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let stdin_bytes = plan.stdin_bytes();
+    let capture_reply_stdout = plan.reply_file.is_none();
     let stderr_buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     let stderr_buf_reader = Arc::clone(&stderr_buf);
 
@@ -8939,20 +9063,25 @@ where
                 }
             };
             let read_stdout = async {
-                let mut out = Vec::new();
+                let mut reply_buf = Vec::new();
+                let mut tail_buf = Vec::new();
+                let mut total_bytes: usize = 0;
                 if let Some(mut pipe) = stdout_pipe {
                     let mut chunk = [0u8; 4096];
                     while let Ok(n) = tokio::io::AsyncReadExt::read(&mut pipe, &mut chunk).await {
                         if n == 0 {
                             break;
                         }
-                        if out.len() < MAX_CAPTURED_STDOUT_BYTES {
-                            let remaining = MAX_CAPTURED_STDOUT_BYTES - out.len();
-                            out.extend_from_slice(&chunk[..n.min(remaining)]);
+                        let data = &chunk[..n];
+                        total_bytes = total_bytes.saturating_add(n);
+                        if capture_reply_stdout && reply_buf.len() < MAX_CAPTURED_STDOUT_BYTES {
+                            let remaining = MAX_CAPTURED_STDOUT_BYTES - reply_buf.len();
+                            reply_buf.extend_from_slice(&data[..n.min(remaining)]);
                         }
+                        append_bounded_tail(&mut tail_buf, data, MAX_STDOUT_DIAGNOSTIC_BYTES);
                     }
                 }
-                out
+                (reply_buf, tail_buf, total_bytes)
             };
             let read_stderr = async {
                 if let Some(mut pipe) = stderr_pipe {
@@ -8966,9 +9095,9 @@ where
                     }
                 }
             };
-            let (status, (), stdout_bytes, ()) =
+            let (status, (), stdout_capture, ()) =
                 tokio::join!(child.wait(), write_stdin, read_stdout, read_stderr);
-            (status, stdout_bytes)
+            (status, stdout_capture)
         };
 
         tokio::select! {
@@ -8989,24 +9118,22 @@ where
     };
 
     match res {
-        Ok((Ok(status), stdout_bytes)) => {
+        Ok((Ok(status), (stdout_bytes, stdout_tail, stdout_total_bytes))) => {
             let stderr = {
                 let guard = stderr_buf.lock().unwrap_or_else(|e| e.into_inner());
                 bound_stderr_lossy(&guard, MAX_CAPTURED_STDERR_BYTES)
             };
             if !status.success() {
-                // Some harnesses, such as a signed-out Claude Code, print the
-                // reason on stdout and leave stderr empty. Keep a short stdout
-                // tail so the failure notice can show that reason.
-                let stderr = if stderr.trim().is_empty() {
-                    stdout_tail_for_failure(&stdout_bytes)
+                let stdout_diagnostic = if stderr.trim().is_empty() {
+                    known_stdout_diagnostic(&stdout_tail, stdout_total_bytes).map(str::to_string)
                 } else {
-                    stderr
+                    None
                 };
                 return HarnessChildOutcome::Failed {
                     kind: WakeFailureKind::NonZeroExit,
                     exit_code: status.code(),
                     stderr,
+                    stdout_diagnostic,
                     spawn_error: None,
                 };
             }
@@ -9028,6 +9155,7 @@ where
                             kind: WakeFailureKind::EmptyOutput,
                             exit_code: status.code(),
                             stderr: combined,
+                            stdout_diagnostic: None,
                             spawn_error: None,
                         };
                     }
@@ -9041,6 +9169,7 @@ where
                             kind: WakeFailureKind::EmptyOutput,
                             exit_code: status.code(),
                             stderr: combined,
+                            stdout_diagnostic: None,
                             spawn_error: None,
                         };
                     }
@@ -9059,6 +9188,7 @@ where
                         kind: WakeFailureKind::EmptyOutput,
                         exit_code: status.code(),
                         stderr,
+                        stdout_diagnostic: None,
                         spawn_error: None,
                     }
                 }
@@ -9072,6 +9202,7 @@ where
                         kind: WakeFailureKind::EmptyOutput,
                         exit_code: status.code(),
                         stderr: combined,
+                        stdout_diagnostic: None,
                         spawn_error: None,
                     }
                 }
@@ -9086,6 +9217,7 @@ where
                 kind: WakeFailureKind::SpawnError,
                 exit_code: None,
                 stderr,
+                stdout_diagnostic: None,
                 spawn_error: Some(e.to_string()),
             }
         }
@@ -9100,6 +9232,7 @@ where
                 kind: WakeFailureKind::Timeout,
                 exit_code: None,
                 stderr,
+                stdout_diagnostic: None,
                 spawn_error: None,
             }
         }
@@ -10225,6 +10358,7 @@ where
             kind,
             exit_code,
             stderr,
+            stdout_diagnostic,
             spawn_error,
         } => {
             if let Some(spec) = foreign_spec {
@@ -10252,7 +10386,7 @@ where
                 (WakeFailureKind::Timeout, _) => Some(format!("timeout_secs={WAKE_TIMEOUT_SECS}")),
                 _ => None,
             };
-            report_wake_failure_with_channel(
+            report_wake_failure_with_channel_and_stdout(
                 registry,
                 &entry.label,
                 sender,
@@ -10260,6 +10394,7 @@ where
                 kind,
                 exit_code,
                 &stderr,
+                stdout_diagnostic.as_deref().filter(|_| sender.same_owner),
                 extra.as_deref(),
                 now_unix,
                 send_failure_notice,
@@ -11338,24 +11473,42 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let path_dir = tempfile::tempdir().unwrap();
         let empty_path = path_dir.path().as_os_str();
+        let hermetic_fallbacks = vec![
+            home.path().join("no-brew"),
+            home.path().join("no-usr-local"),
+            home.path().join(".local/bin"),
+            home.path().join(".claude/local"),
+            home.path().join(".bun/bin"),
+        ];
         assert!(!harness_bin_findable_for_wake_in(
             "codex",
             Some(empty_path),
-            Some(home.path())
+            &hermetic_fallbacks,
+            |_| None,
+        ));
+        let probed_bin = home.path().join("nvm/bin/codex");
+        write_executable(&probed_bin);
+        assert!(harness_bin_findable_for_wake_in(
+            "codex",
+            Some(empty_path),
+            &hermetic_fallbacks,
+            |_| Some(probed_bin.clone()),
         ));
         let local_bin = home.path().join(".local/bin");
         write_executable(&local_bin.join("codex"));
         assert!(harness_bin_findable_for_wake_in(
             "codex",
             Some(empty_path),
-            Some(home.path())
+            &hermetic_fallbacks,
+            |_| panic!("probe must not run when fallback dir already resolves codex"),
         ));
         let on_path = tempfile::tempdir().unwrap();
         write_executable(&on_path.path().join("pi"));
         assert!(harness_bin_findable_for_wake_in(
             "pi",
             Some(on_path.path().as_os_str()),
-            Some(home.path())
+            &hermetic_fallbacks,
+            |_| panic!("probe must not run when PATH already resolves pi"),
         ));
     }
 
@@ -11736,25 +11889,318 @@ mod tests {
     }
 
     #[test]
-    fn stdout_tail_for_failure_keeps_the_last_lines() {
+    fn known_stdout_diagnostic_matches_only_narrow_pre_reply_diagnostics() {
+        let signed_out = "Not logged in \u{b7} Please run /login\n".as_bytes();
         assert_eq!(
-            stdout_tail_for_failure("Not logged in \u{b7} Please run /login\n".as_bytes()),
-            "Not logged in \u{b7} Please run /login"
+            known_stdout_diagnostic(signed_out, signed_out.len()),
+            Some("Not logged in \u{b7} Please run /login")
         );
-        assert_eq!(stdout_tail_for_failure(b"a\nb\nc\nd\n"), "b\nc\nd");
-        assert_eq!(stdout_tail_for_failure(b""), "");
-        let report = format_wake_failure(
+
+        let crlf = "  Not logged in \u{b7} Please run /login \r\n".as_bytes();
+        assert_eq!(
+            known_stdout_diagnostic(crlf, crlf.len()),
+            Some("Not logged in \u{b7} Please run /login")
+        );
+
+        let bad_key = "Invalid API key \u{b7} Fix external API key\n".as_bytes();
+        assert_eq!(
+            known_stdout_diagnostic(bad_key, bad_key.len()),
+            Some("Invalid API key \u{b7} Fix external API key")
+        );
+
+        let bad_key_login = "Invalid API key \u{b7} Please run /login\n".as_bytes();
+        assert_eq!(
+            known_stdout_diagnostic(bad_key_login, bad_key_login.len()),
+            Some("Invalid API key \u{b7} Please run /login")
+        );
+
+        let bad_oauth = b"Failed to authenticate. API Error: 401 OAuth access token is invalid.\n";
+        assert_eq!(
+            known_stdout_diagnostic(bad_oauth, bad_oauth.len()),
+            Some("Failed to authenticate (API Error: 401 invalid OAuth credentials)")
+        );
+
+        for rejected in [
+            b"".as_slice(),
+            b"   \n\t\n".as_slice(),
+            b"a\nb\nc\nd\n".as_slice(),
+            b"Here is your confidential reply with private prompt text.\n".as_slice(),
+            "Reply mentioning Not logged in \u{b7} Please run /login inside prose\n".as_bytes(),
+            "first line of reply\nNot logged in \u{b7} Please run /login\n".as_bytes(),
+            b"Not logged in\n".as_slice(),
+        ] {
+            assert_eq!(known_stdout_diagnostic(rejected, rejected.len()), None);
+        }
+
+        assert_eq!(
+            known_stdout_diagnostic(signed_out, MAX_CAPTURED_STDOUT_BYTES + 1024),
+            None
+        );
+    }
+
+    #[test]
+    fn format_wake_failure_stdout_diagnostic_labels_stdout_and_gates_foreign_wakes() {
+        let diag = "Not logged in \u{b7} Please run /login";
+
+        let same_owner = format_wake_failure_with_stdout(
             "claude",
             WakeFailureKind::NonZeroExit,
             Some(1),
-            &stdout_tail_for_failure("Not logged in \u{b7} Please run /login\n".as_bytes()),
+            "",
+            Some(diag),
             true,
             None,
         );
-        assert!(report
+        assert_eq!(
+            same_owner.last_wake_error,
+            "harness \"claude\" wake failed (non_zero_exit, exit_code=1)"
+        );
+        assert_eq!(
+            same_owner.group_notice_text,
+            "harness claude wake failed on this machine"
+        );
+        assert_eq!(
+            same_owner.log_line,
+            format!("{}: stdout={diag:?}", same_owner.last_wake_error)
+        );
+        assert!(!same_owner.log_line.contains("stderr="));
+        assert!(same_owner
             .owner_dm_text
             .as_deref()
-            .is_some_and(|t| t.contains("Not logged in")));
+            .is_some_and(|t| t.contains(diag)));
+
+        let foreign = format_wake_failure_with_stdout(
+            "claude",
+            WakeFailureKind::NonZeroExit,
+            Some(1),
+            "",
+            Some(diag),
+            false,
+            None,
+        );
+        assert_eq!(foreign.last_wake_error, same_owner.last_wake_error);
+        assert_eq!(foreign.group_notice_text, same_owner.group_notice_text);
+        assert_eq!(foreign.log_line, foreign.last_wake_error);
+        assert!(!foreign.log_line.contains("stdout="));
+        assert!(!foreign.log_line.contains("Not logged in"));
+        assert!(foreign.owner_dm_text.is_none());
+
+        let with_stderr = format_wake_failure_with_stdout(
+            "claude",
+            WakeFailureKind::NonZeroExit,
+            Some(1),
+            "real stderr line",
+            Some(diag),
+            true,
+            None,
+        );
+        assert!(with_stderr.log_line.contains("stderr=\"real stderr line\""));
+        assert!(!with_stderr.log_line.contains("stdout="));
+        assert!(!with_stderr.log_line.contains("Not logged in"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_harness_child_does_not_leak_arbitrary_stdout_on_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("claude");
+        let script = "#!/bin/sh\n\
+            printf 'Confidential model reply echoing prompt secret_alpha_42\\n'\n\
+            exit 1\n";
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let outcome = run_harness_child(&bin, "ping", None, None, Duration::from_secs(15)).await;
+        let HarnessChildOutcome::Failed {
+            kind,
+            exit_code,
+            stderr,
+            stdout_diagnostic,
+            ..
+        } = outcome
+        else {
+            panic!("expected failure outcome");
+        };
+        assert_eq!(kind, WakeFailureKind::NonZeroExit);
+        assert_eq!(exit_code, Some(1));
+        assert!(stderr.is_empty());
+        assert!(stdout_diagnostic.is_none());
+
+        for same_owner in [true, false] {
+            let report = format_wake_failure_with_stdout(
+                "claude",
+                kind,
+                exit_code,
+                &stderr,
+                stdout_diagnostic.as_deref(),
+                same_owner,
+                None,
+            );
+            assert_eq!(report.log_line, report.last_wake_error);
+            assert!(!report.log_line.contains("Confidential"));
+            assert!(!report.log_line.contains("secret_alpha_42"));
+            assert!(!report.log_line.contains("stdout="));
+            assert!(!report.log_line.contains("stderr="));
+            if let Some(dm) = report.owner_dm_text.as_deref() {
+                assert!(!dm.contains("Confidential"));
+                assert!(!dm.contains("secret_alpha_42"));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_harness_child_surfaces_signed_out_stdout_only_for_same_owner() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("claude");
+        let script = "#!/bin/sh\nprintf 'Not logged in \\302\\267 Please run /login\\n'\nexit 1\n";
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let outcome = run_harness_child(&bin, "ping", None, None, Duration::from_secs(15)).await;
+        let HarnessChildOutcome::Failed {
+            kind,
+            exit_code,
+            stderr,
+            stdout_diagnostic,
+            ..
+        } = outcome
+        else {
+            panic!("expected failure outcome");
+        };
+        assert_eq!(kind, WakeFailureKind::NonZeroExit);
+        assert_eq!(exit_code, Some(1));
+        assert!(stderr.is_empty());
+        assert_eq!(
+            stdout_diagnostic.as_deref(),
+            Some("Not logged in \u{b7} Please run /login")
+        );
+
+        let owner_report = format_wake_failure_with_stdout(
+            "claude",
+            kind,
+            exit_code,
+            &stderr,
+            stdout_diagnostic.as_deref(),
+            true,
+            None,
+        );
+        assert!(owner_report
+            .log_line
+            .contains("stdout=\"Not logged in \u{b7} Please run /login\""));
+        assert!(!owner_report.log_line.contains("stderr="));
+        assert!(owner_report
+            .owner_dm_text
+            .as_deref()
+            .is_some_and(|t| t.contains("Not logged in \u{b7} Please run /login")));
+        assert_eq!(
+            owner_report.last_wake_error,
+            "harness \"claude\" wake failed (non_zero_exit, exit_code=1)"
+        );
+        assert_eq!(
+            owner_report.group_notice_text,
+            "harness claude wake failed on this machine"
+        );
+
+        let foreign_report = format_wake_failure_with_stdout(
+            "claude",
+            kind,
+            exit_code,
+            &stderr,
+            stdout_diagnostic.as_deref(),
+            false,
+            None,
+        );
+        assert_eq!(foreign_report.log_line, foreign_report.last_wake_error);
+        assert!(!foreign_report.log_line.contains("stdout="));
+        assert!(!foreign_report.log_line.contains("Not logged in"));
+        assert!(foreign_report.owner_dm_text.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_harness_child_large_stdout_does_not_surface_middle_text() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("claude");
+        let payload = dir.path().join("large_stdout.txt");
+        let mut bytes = vec![b'a'; MAX_CAPTURED_STDOUT_BYTES - 64];
+        bytes.extend_from_slice(b"\nMIDDLE_MARKER\nNot logged in \xc2\xb7 Please run /login\n");
+        bytes.resize(bytes.len() + 32 * 1024, b'z');
+        bytes.extend_from_slice(b"\nTRAILING_MARKER\n");
+        assert!(bytes.len() > MAX_CAPTURED_STDOUT_BYTES);
+        std::fs::write(&payload, &bytes).unwrap();
+
+        let script = format!("#!/bin/sh\ncat '{}'\nexit 1\n", payload.display());
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let outcome = run_harness_child(&bin, "ping", None, None, Duration::from_secs(15)).await;
+        let HarnessChildOutcome::Failed {
+            kind,
+            exit_code,
+            stderr,
+            stdout_diagnostic,
+            ..
+        } = outcome
+        else {
+            panic!("expected failure outcome");
+        };
+        assert_eq!(kind, WakeFailureKind::NonZeroExit);
+        assert_eq!(exit_code, Some(1));
+        assert!(stderr.is_empty());
+        assert!(stdout_diagnostic.is_none());
+
+        let report = format_wake_failure_with_stdout(
+            "claude",
+            kind,
+            exit_code,
+            &stderr,
+            stdout_diagnostic.as_deref(),
+            true,
+            None,
+        );
+        assert_eq!(report.log_line, report.last_wake_error);
+        for forbidden in [
+            "MIDDLE_MARKER",
+            "TRAILING_MARKER",
+            "Not logged in",
+            "stdout=",
+            "stderr=",
+        ] {
+            assert!(!report.log_line.contains(forbidden));
+            assert!(!report
+                .owner_dm_text
+                .as_deref()
+                .unwrap_or_default()
+                .contains(forbidden));
+        }
+
+        let tail_payload = dir.path().join("large_stdout_tail_diag.txt");
+        let mut tail_bytes = vec![b'b'; MAX_CAPTURED_STDOUT_BYTES + 1024];
+        tail_bytes.extend_from_slice(b"\nNot logged in \xc2\xb7 Please run /login\n");
+        std::fs::write(&tail_payload, &tail_bytes).unwrap();
+        let tail_script = format!("#!/bin/sh\ncat '{}'\nexit 1\n", tail_payload.display());
+        std::fs::write(&bin, tail_script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tail_outcome =
+            run_harness_child(&bin, "ping", None, None, Duration::from_secs(15)).await;
+        let HarnessChildOutcome::Failed {
+            stderr: tail_stderr,
+            stdout_diagnostic: tail_diag,
+            ..
+        } = tail_outcome
+        else {
+            panic!("expected failure outcome");
+        };
+        assert!(tail_stderr.is_empty());
+        assert!(tail_diag.is_none());
     }
 
     #[test]
