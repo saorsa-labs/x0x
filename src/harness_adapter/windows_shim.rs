@@ -32,11 +32,18 @@ pub(crate) fn is_windows_batch_shim(program: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
 }
 
+fn is_unc_prefix(s: &str) -> bool {
+    matches!(s.as_bytes(), [b'\\' | b'/', b'\\' | b'/', ..])
+}
+
 /// Finds `node.exe` on `path_env`, ignoring `.cmd`/`.bat` shims.
 pub(crate) fn find_node_exe_in_path(path_env: Option<&OsStr>) -> Option<PathBuf> {
     let raw = path_env?;
     for dir in std::env::split_paths(raw) {
-        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+        if dir.as_os_str().is_empty()
+            || !dir.is_absolute()
+            || dir.to_str().is_some_and(is_unc_prefix)
+        {
             continue;
         }
         let candidate = dir.join("node.exe");
@@ -177,6 +184,7 @@ fn read_bounded_utf8(path: &Path) -> Option<String> {
 
 fn parse_batch_shim(content: &str, shim_dir: &Path) -> Option<ParsedShim> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let mut saw_dp0_set = false;
     let mut saw_prog_is_node = false;
     let mut saw_prog_other = false;
     let mut env_set: Vec<(OsString, OsString)> = Vec::new();
@@ -209,6 +217,7 @@ fn parse_batch_shim(content: &str, shim_dir: &Path) -> Option<ParsedShim> {
             let value = value.trim();
             if name.eq_ignore_ascii_case("dp0") {
                 if value.eq_ignore_ascii_case("%~dp0") {
+                    saw_dp0_set = true;
                     continue;
                 }
                 return None;
@@ -243,7 +252,13 @@ fn parse_batch_shim(content: &str, shim_dir: &Path) -> Option<ParsedShim> {
 
         let exec_line = strip_cmd_shim_exec_prefix(line).unwrap_or(line);
         let tokens = tokenize_batch_command(exec_line)?;
-        let cmd = parse_exec_command(tokens, shim_dir, saw_prog_is_node, saw_prog_other)?;
+        let cmd = parse_exec_command(
+            tokens,
+            shim_dir,
+            saw_dp0_set,
+            saw_prog_is_node,
+            saw_prog_other,
+        )?;
         commands.push(cmd);
     }
 
@@ -288,6 +303,7 @@ fn parse_batch_shim(content: &str, shim_dir: &Path) -> Option<ParsedShim> {
 fn parse_exec_command(
     mut tokens: Vec<BatchToken>,
     shim_dir: &Path,
+    saw_dp0_set: bool,
     saw_prog_is_node: bool,
     saw_prog_other: bool,
 ) -> Option<ParsedShimCommand> {
@@ -307,7 +323,7 @@ fn parse_exec_command(
         if !saw_prog_is_node || saw_prog_other {
             return None;
         }
-        let prefix_args = expand_args(rest_tokens, shim_dir)?;
+        let prefix_args = expand_args(rest_tokens, shim_dir, saw_dp0_set)?;
         if prefix_args.is_empty() {
             return None;
         }
@@ -320,7 +336,7 @@ fn parse_exec_command(
     }
 
     if cmd_token.eq_ignore_ascii_case("node") || cmd_token.eq_ignore_ascii_case("node.exe") {
-        let prefix_args = expand_args(rest_tokens, shim_dir)?;
+        let prefix_args = expand_args(rest_tokens, shim_dir, saw_dp0_set)?;
         if prefix_args.is_empty() {
             return None;
         }
@@ -332,8 +348,8 @@ fn parse_exec_command(
         });
     }
 
-    let exe_path = expand_exe_token(cmd_token, shim_dir)?;
-    let prefix_args = expand_args(rest_tokens, shim_dir)?;
+    let exe_path = expand_exe_token(cmd_token, shim_dir, saw_dp0_set)?;
+    let prefix_args = expand_args(rest_tokens, shim_dir, saw_dp0_set)?;
     let script_arg_index = if is_node_exe_path(&exe_path) {
         if prefix_args.is_empty() {
             return None;
@@ -350,14 +366,14 @@ fn parse_exec_command(
     })
 }
 
-fn expand_exe_token(token: &str, shim_dir: &Path) -> Option<PathBuf> {
-    let path = if let Some(rel) = strip_dp0_prefix(token) {
+fn expand_exe_token(token: &str, shim_dir: &Path, saw_dp0_set: bool) -> Option<PathBuf> {
+    let path = if let Some(rel) = strip_dp0_prefix(token, saw_dp0_set) {
         if rel.contains('%') {
             return None;
         }
         join_normalized_rel(shim_dir, rel)?
     } else {
-        if token.contains('%') || token.starts_with(r"\\") || token.starts_with("//") {
+        if token.contains('%') || is_unc_prefix(token) {
             return None;
         }
         let p = PathBuf::from(token);
@@ -383,10 +399,10 @@ fn expand_exe_token(token: &str, shim_dir: &Path) -> Option<PathBuf> {
     Some(path)
 }
 
-fn expand_args(tokens: &[BatchToken], shim_dir: &Path) -> Option<Vec<OsString>> {
+fn expand_args(tokens: &[BatchToken], shim_dir: &Path, saw_dp0_set: bool) -> Option<Vec<OsString>> {
     let mut out = Vec::with_capacity(tokens.len());
     for tok in tokens {
-        if let Some(rel) = strip_dp0_prefix(&tok.value) {
+        if let Some(rel) = strip_dp0_prefix(&tok.value, saw_dp0_set) {
             if rel.contains('%') {
                 return None;
             }
@@ -401,13 +417,20 @@ fn expand_args(tokens: &[BatchToken], shim_dir: &Path) -> Option<Vec<OsString>> 
     Some(out)
 }
 
-fn strip_dp0_prefix(s: &str) -> Option<&str> {
-    for prefix in ["%~dp0", "%dp0%"] {
-        if s.get(..prefix.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-        {
-            return s.get(prefix.len()..);
-        }
+fn strip_dp0_prefix(s: &str, saw_dp0_set: bool) -> Option<&str> {
+    if s.get(..5)
+        .is_some_and(|head| head.eq_ignore_ascii_case("%~dp0"))
+    {
+        return s.get(5..);
+    }
+    if !saw_dp0_set {
+        return None;
+    }
+    let dp0 = "%dp0%";
+    if s.get(..dp0.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(dp0))
+    {
+        return s.get(dp0.len()..);
     }
     let trimmed_prefix = "%dp0:~0,-1%";
     if s.get(..trimmed_prefix.len())
@@ -457,7 +480,7 @@ fn join_normalized_rel(base: &Path, rel: &str) -> Option<PathBuf> {
 }
 
 fn is_dp0_node_exe(value: &str) -> bool {
-    strip_dp0_prefix(value).is_some_and(|rel| {
+    strip_dp0_prefix(value, true).is_some_and(|rel| {
         rel.trim_start_matches(['\\', '/'])
             .eq_ignore_ascii_case("node.exe")
     })
@@ -927,14 +950,22 @@ mod tests {
         )
         .is_some());
 
-        assert!(strip_dp0_prefix(r"%dp0:~0,-1%foo\cli.js").is_none());
+        assert!(strip_dp0_prefix(r"%dp0:~0,-1%foo\cli.js", true).is_none());
         assert_eq!(
-            strip_dp0_prefix(r"%dp0:~0,-1%\foo\cli.js"),
+            strip_dp0_prefix(r"%dp0:~0,-1%\foo\cli.js", true),
+            Some(r"\foo\cli.js")
+        );
+        assert!(strip_dp0_prefix(r"%dp0%\foo\cli.js", false).is_none());
+        assert!(strip_dp0_prefix(r"%dp0:~0,-1%\foo\cli.js", false).is_none());
+        assert_eq!(
+            strip_dp0_prefix(r"%~dp0\foo\cli.js", false),
             Some(r"\foo\cli.js")
         );
         assert!(join_normalized_rel(&shim_dir, r"\C:\evil.exe").is_none());
         assert!(join_normalized_rel(&shim_dir, r"\..\..\evil.exe").is_none());
-        assert!(expand_exe_token(r"\\server\share\evil.exe", &shim_dir).is_none());
+        assert!(expand_exe_token(r"\\server\share\evil.exe", &shim_dir, true).is_none());
+        assert!(expand_exe_token(r"\/server/share/evil.exe", &shim_dir, true).is_none());
+        assert!(expand_exe_token(r"/\server\share\evil.exe", &shim_dir, true).is_none());
 
         assert!(find_node_exe_in_path(Some(OsStr::new("relative\\bin"))).is_none());
         assert!(find_node_exe_in_path(Some(OsStr::new("."))).is_none());
