@@ -1239,7 +1239,7 @@ fn daemon_dm_block(x0x: &str, indent: &str, has_owner_key: bool) -> String {
             "With an owner key and no agent CLI, link your machines under the same owner or exchange daemon DMs:\n\
              {indent}Run `x0x user-id create --recover` (or `x0x setup --recover`) on each additional machine. Copy user.key (mode 600) onto a second machine before running {x0x} setup there if your key has no recovery phrase\n\
              {indent}Restart x0xd on that machine after installing/copying user.key so it loads the owner key\n\
-             {indent}{x0x} announce --include-user --consent — announce your owner certificate (enrol is automatic once #2656 lands; until then run x0x sync enroll <MACHINE_ID> on both sides)\n\
+             {indent}{x0x} announce --include-user --consent — announce your owner certificate. Machines under the same owner then enrol each other automatically. If they do not, run x0x sync enroll <MACHINE_ID> on both sides\n\
              {indent}{x0x} direct send <agent_id> \"hello\" — send a DM (x0x trust set <agent_id> trusted is only for strangers)\n\
              {indent}{x0x} direct events — watch incoming DMs (the payload field is base64)\n\
              {indent}A plain daemon DM never wakes an agent when no agent CLI is enrolled."
@@ -3315,6 +3315,14 @@ mod tests {
         assert!(
             !text.contains("without an owner key"),
             "unexpected \"without an owner key\" in:\n{text}"
+        );
+        assert!(
+            !text.contains("#2656"),
+            "next steps must not cite an internal pull request number:\n{text}"
+        );
+        assert!(
+            text.contains("enrol each other automatically"),
+            "next steps must say same-owner machines enrol each other automatically:\n{text}"
         );
         let mut cursor = 0;
         for needle in [
