@@ -366,6 +366,11 @@ const COMMAND_HELP_GROUPS: &[HelpGroup] = &[
                 "Run a stdio MCP server for an enrolled harness rider",
                 CommandSurface::Launch,
             ),
+            (
+                "service",
+                "Manage remote MCP services (RFC 9728 metadata, OS keychain)",
+                CommandSurface::Parked,
+            ),
             ("ai", "Local AI model management", CommandSurface::Parked),
         ],
     },
@@ -1197,6 +1202,11 @@ enum Commands {
         #[arg(long = "as", value_name = "LABEL")]
         label: String,
     },
+    /// Manage remote MCP services (RFC 9728 metadata discovery and OS keychain cleanup).
+    Service {
+        #[command(subcommand)]
+        sub: ServiceSub,
+    },
     /// Local AI model management.
     Ai {
         #[command(subcommand)]
@@ -1212,6 +1222,23 @@ enum Commands {
     Voice {
         #[command(subcommand)]
         sub: VoiceSub,
+    },
+}
+
+/// `x0x service` sub-actions.
+#[derive(Subcommand)]
+enum ServiceSub {
+    /// Validate an HTTPS remote MCP service URL, probe RFC 9728 metadata, and register it.
+    Add {
+        /// HTTPS URL of the remote MCP service.
+        url: String,
+    },
+    /// List configured remote MCP service URLs.
+    List,
+    /// Remove a configured remote MCP service URL and delete its OS keychain entry.
+    Remove {
+        /// HTTPS URL of the remote MCP service.
+        url: String,
     },
 }
 
@@ -4652,6 +4679,20 @@ async fn run(
         Commands::Mcp { label } => {
             return commands::mcp::run_stdio(name, api, label).await;
         }
+        Commands::Service { sub } => {
+            let data_dir = match name {
+                Some(instance) => x0x_identity::storage::default_instance_dir(instance),
+                None => x0x_identity::storage::default_home_dir(),
+            }
+            .ok_or_else(|| {
+                anyhow::anyhow!("could not determine x0x home directory (set X0X_HOME or HOME)")
+            })?;
+            return match sub {
+                ServiceSub::Add { url } => commands::service::add(&data_dir, url, format).await,
+                ServiceSub::List => commands::service::list(&data_dir, format),
+                ServiceSub::Remove { url } => commands::service::remove(&data_dir, url, format),
+            };
+        }
         Commands::Ai { sub } => {
             let models_dir = x0x_identity::storage::default_home_dir()
                 .ok_or_else(|| {
@@ -6551,6 +6592,7 @@ async fn run(
         | Commands::Plugin { .. }
         | Commands::Voice { .. }
         | Commands::Mcp { .. }
+        | Commands::Service { .. }
         | Commands::Tree(_)
         | Commands::Uninstall
         | Commands::Purge
