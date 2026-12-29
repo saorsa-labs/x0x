@@ -669,6 +669,7 @@ pub(crate) fn clear_stale_records(root: &Path) {
     log_failed_release_hold(root);
     if let Ok(Some(hold)) = failed_release_hold(root) {
         super::restart::remove_held_release_handoff(root, &hold.held_version);
+        clear_obsolete_failed_release_hold(root, &hold);
     }
     match std::fs::symlink_metadata(root.join(ROLLBACK_RECORD)) {
         Ok(_) => {
@@ -911,9 +912,51 @@ pub(crate) fn hold_or_retry_started_failure(
     true
 }
 
-/// Announce an active hold at startup, loudly; never remove it here.
+/// True when a failed-upgrade hold names a release the running daemon has
+/// already reached (the same version or a newer one), for example after a
+/// manual upgrade. Such a hold can no longer refuse anything the daemon
+/// would otherwise apply to reach that release, and it only keeps reporting
+/// a failure that is already resolved.
+fn hold_is_obsolete(hold: &HoldRecord) -> bool {
+    let running = semver::Version::parse(env!("CARGO_PKG_VERSION"));
+    let held = semver::Version::parse(&hold.held_version);
+    matches!((running, held), (Ok(running), Ok(held)) if running >= held)
+}
+
+/// Remove a failed-upgrade hold once the running daemon is already at or
+/// newer than the held release, for example after the operator installed
+/// that release manually. A hold for a newer release than the running one
+/// stays: it still stops the automatic retry loop that the hold exists to
+/// prevent. An unreadable hold is left alone and keeps refusing applies.
+fn clear_obsolete_failed_release_hold(root: &Path, hold: &HoldRecord) {
+    if !hold_is_obsolete(hold) {
+        return;
+    }
+    let path = root.join(HOLD_RECORD);
+    match std::fs::remove_file(&path) {
+        Ok(()) => tracing::info!(
+            running_version = env!("CARGO_PKG_VERSION"),
+            held_release = %hold.held_version,
+            hold = %path.display(),
+            "cleared obsolete failed-upgrade hold because the running \
+             daemon is already at or newer than the held release"
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => tracing::warn!(
+            %error,
+            hold = %path.display(),
+            "failed to clear obsolete failed-upgrade hold"
+        ),
+    }
+}
+
+/// Announce an active hold at startup, loudly; never remove it here. A hold
+/// the running daemon has already outgrown is removed later in
+/// [`clear_stale_records`], after the held release's stale handoff has been
+/// cleaned up, so it is not announced as active.
 fn log_failed_release_hold(root: &Path) {
     match failed_release_hold(root) {
+        Ok(Some(hold)) if hold_is_obsolete(&hold) => {}
         Ok(Some(hold)) => tracing::error!(
             held_release = %hold.held_version,
             hold = %root.join(HOLD_RECORD).display(),
@@ -2266,5 +2309,81 @@ mod windows_exec_regressions {
             .check_at(&other_boot, deadline.budget.start_ms, Instant::now())
             .expect_err("a different boot must refuse");
         assert_eq!(refused.kind(), io::ErrorKind::TimedOut);
+    }
+}
+
+#[cfg(test)]
+mod obsolete_hold_tests {
+    use super::*;
+
+    fn write_handoff(root: &Path, to_version: &str) {
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "from_version": "0.0.1",
+            "to_version": to_version,
+            "target_path": root.join("x0xd"),
+            "backup_path": root.join("x0xd.backup"),
+            "argv": ["x0xd"],
+            "cwd": root,
+            "env": {},
+            "old_pid": 123,
+            "api_addr": "127.0.0.1:12700",
+            "started_at": 1,
+            "mode": "SupervisedExit"
+        }))
+        .unwrap();
+        std::fs::write(root.join(super::super::restart::HANDOFF_FILE_NAME), bytes).unwrap();
+    }
+
+    #[test]
+    fn startup_clears_a_hold_for_the_running_release() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        hold_failed_release(root, env!("CARGO_PKG_VERSION"), "injected").unwrap();
+        clear_stale_records(root);
+        assert!(
+            !root.join(HOLD_RECORD).exists(),
+            "a hold for the release already running is obsolete"
+        );
+    }
+
+    #[test]
+    fn startup_clears_a_hold_for_an_older_release_and_its_stale_handoff() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        hold_failed_release(root, "0.0.1", "injected").unwrap();
+        write_handoff(root, "0.0.1");
+        clear_stale_records(root);
+        assert!(!root.join(HOLD_RECORD).exists());
+        assert!(
+            !root.join(super::super::restart::HANDOFF_FILE_NAME).exists(),
+            "the held release's stale handoff is still removed before the hold is cleared"
+        );
+    }
+
+    #[test]
+    fn startup_keeps_a_hold_for_a_newer_release() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        hold_failed_release(root, "999.0.0", "injected").unwrap();
+        clear_stale_records(root);
+        assert!(
+            root.join(HOLD_RECORD).is_file(),
+            "a hold for a release newer than the running daemon still protects against the retry loop"
+        );
+        assert_eq!(
+            release_is_held(root, &semver::Version::new(999, 0, 0))
+                .unwrap()
+                .as_deref(),
+            Some("999.0.0")
+        );
+    }
+
+    #[test]
+    fn startup_leaves_an_unreadable_hold_alone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join(HOLD_RECORD), b"{ not json").unwrap();
+        clear_stale_records(root);
+        assert!(root.join(HOLD_RECORD).is_file());
     }
 }
