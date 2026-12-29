@@ -17070,6 +17070,7 @@ pub(crate) mod tests {
             signature: String::new(),
             delegation: None,
             delegation_floor: None,
+            creation_nonce: None,
         };
         let mut ltc_frame = crate::history::classify::LTC_CARD_FRAME_PREFIX.to_vec();
         ltc_frame.extend_from_slice(&serde_json::to_vec(&ltc_card).expect("card json"));

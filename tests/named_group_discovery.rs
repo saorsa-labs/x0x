@@ -64,6 +64,7 @@ fn make_card(
         signature: String::new(),
         delegation: None,
         delegation_floor: None,
+        creation_nonce: None,
     }
 }
 
