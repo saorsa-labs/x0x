@@ -27892,6 +27892,73 @@ impl Agent {
         rule: owner_trust::InboundTrustRule,
         local_authority_only: bool,
     ) -> Result<Vec<identity::AgentId>, crate::forward::PeerGateError> {
+        Self::gate_peer_machine_inbound_for_evidence_inner(
+            discovery_cache,
+            contact_store,
+            revocation_set,
+            move_state,
+            connect_policy,
+            owner_trust,
+            machine_id,
+            call_caller,
+            call_caller.is_some(),
+            rule,
+            local_authority_only,
+        )
+        .await
+    }
+
+    /// Media variant of [`Self::gate_peer_machine_inbound_with_call_grant`]
+    /// (#2913): consults ADR 0089 evidence for an uncached peer (plus its
+    /// co-residents on `machine_id`, fail-closed), but never promotes a
+    /// `Call` grant to open a media lane.
+    #[cfg(feature = "voice")]
+    #[allow(clippy::too_many_arguments)]
+    async fn gate_peer_machine_inbound_for_call_media(
+        discovery_cache: &std::sync::Arc<
+            tokio::sync::RwLock<std::collections::HashMap<identity::AgentId, DiscoveredAgent>>,
+        >,
+        contact_store: &std::sync::Arc<tokio::sync::RwLock<contacts::ContactStore>>,
+        revocation_set: &std::sync::Arc<tokio::sync::RwLock<revocation::RevocationSet>>,
+        move_state: &std::sync::Arc<tokio::sync::RwLock<key_move::MoveState>>,
+        connect_policy: &std::sync::Arc<std::sync::RwLock<std::sync::Arc<connect::ConnectPolicy>>>,
+        owner_trust: &owner_trust::OwnerTrust,
+        machine_id: &identity::MachineId,
+        peer: &identity::AgentId,
+    ) -> error::NetworkResult<Vec<identity::AgentId>> {
+        Self::gate_peer_machine_inbound_for_evidence_inner(
+            discovery_cache,
+            contact_store,
+            revocation_set,
+            move_state,
+            connect_policy,
+            owner_trust,
+            machine_id,
+            Some(peer),
+            false,
+            owner_trust::InboundTrustRule::AcceptRequired,
+            false,
+        )
+        .await
+        .map_err(|e| e.fail_closed_admission(machine_id.0))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn gate_peer_machine_inbound_for_evidence_inner(
+        discovery_cache: &std::sync::Arc<
+            tokio::sync::RwLock<std::collections::HashMap<identity::AgentId, DiscoveredAgent>>,
+        >,
+        contact_store: &std::sync::Arc<tokio::sync::RwLock<contacts::ContactStore>>,
+        revocation_set: &std::sync::Arc<tokio::sync::RwLock<revocation::RevocationSet>>,
+        move_state: &std::sync::Arc<tokio::sync::RwLock<key_move::MoveState>>,
+        connect_policy: &std::sync::Arc<std::sync::RwLock<std::sync::Arc<connect::ConnectPolicy>>>,
+        owner_trust: &owner_trust::OwnerTrust,
+        machine_id: &identity::MachineId,
+        call_caller: Option<&identity::AgentId>,
+        allow_call_grant: bool,
+        rule: owner_trust::InboundTrustRule,
+        local_authority_only: bool,
+    ) -> Result<Vec<identity::AgentId>, crate::forward::PeerGateError> {
         use crate::owner_trust::{InboundTrustRule, NonblockingEval};
         let evidence_only = rule == InboundTrustRule::EvidenceRelationship;
         // #2913: a restart empties the cache, so a call from an uncached
@@ -28028,7 +28095,7 @@ impl Agent {
             let has_connect_grant = !access.connect_ports.is_empty();
             // ADR-0073 × ADR-0070 (#980): only on the call-signaling gate,
             // and only for the ringing agent itself.
-            let has_call_grant = access.call && call_caller == Some(agent_id);
+            let has_call_grant = allow_call_grant && access.call && call_caller == Some(agent_id);
             if has_connect_grant {
                 grant_connect.push(*agent_id);
                 // A caller admitted by its Call grant is not "Connect-grant
@@ -28264,6 +28331,49 @@ impl Agent {
             agent = %hex::encode(agent_id.as_bytes()),
             machine = %hex::encode(machine_id.as_bytes()),
             "outbound datagram lane opened (identity + ACL gates cleared)"
+        );
+        Ok(conn)
+    }
+
+    /// Call-media variant of [`Self::open_peer_datagram_lane`] (#2913): uses
+    /// `call_media_gate_machine` so a cold restart can open a media
+    /// lane for a peer backed by ADR 0089 evidence without waiting for a
+    /// fresh announcement. A `Call` grant still rings only and never opens a
+    /// media lane.
+    #[cfg(feature = "voice")]
+    pub async fn open_peer_datagram_lane_for_call(
+        &self,
+        agent_id: &identity::AgentId,
+    ) -> error::NetworkResult<ant_quic::P2pLinkConn> {
+        let machine_id = self
+            .call_media_gate_machine(agent_id)
+            .await
+            .map_err(|refusal| match refusal {
+                calls::CallRefusal::Revoked => error::NetworkError::PeerRevoked {
+                    agent_id: agent_id.0,
+                },
+                calls::CallRefusal::Untrusted => error::NetworkError::PeerTrustRejected {
+                    agent_id: agent_id.0,
+                },
+                calls::CallRefusal::NotInConnectAcl => error::NetworkError::PeerNotInConnectAcl {
+                    agent_id: agent_id.0,
+                },
+                calls::CallRefusal::NotVerified => error::NetworkError::PeerNotVerified {
+                    agent_id: agent_id.0,
+                },
+            })?;
+
+        let network = self
+            .network
+            .as_ref()
+            .ok_or_else(|| error::NetworkError::NodeError("network not initialized".to_string()))?;
+        let peer = ant_quic::PeerId(machine_id.0);
+        let conn = network.peer_link_conn(&peer).await?;
+        tracing::info!(
+            target: "x0x::streams",
+            agent = %hex::encode(agent_id.as_bytes()),
+            machine = %hex::encode(machine_id.as_bytes()),
+            "outbound call datagram lane opened (evidence-aware media gate cleared)"
         );
         Ok(conn)
     }

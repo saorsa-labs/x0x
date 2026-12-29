@@ -1075,13 +1075,51 @@ impl crate::Agent {
     /// Media gate: the gates the peer's media streams hit in both
     /// directions. Stricter than the call gates, because a `Call` grant
     /// rings but does not open a media lane.
+    ///
+    /// #2913: consults persisted ADR 0089 evidence when the discovery cache
+    /// is cold after a restart, without promoting `Call` grants.
     #[cfg(feature = "voice")]
     pub(crate) async fn call_media_gate(&self, peer: &AgentId) -> Result<(), CallRefusal> {
-        let machine = self
-            .gate_peer_outbound(peer)
-            .await
-            .map_err(|e| CallRefusal::from_gate_error(&e))?;
-        Self::gate_peer_machine_inbound(
+        self.call_media_gate_machine(peer).await.map(|_| ())
+    }
+
+    /// Evidence-aware media gate returning the cleared peer machine (#2913).
+    #[cfg(feature = "voice")]
+    pub(crate) async fn call_media_gate_machine(
+        &self,
+        peer: &AgentId,
+    ) -> Result<MachineId, CallRefusal> {
+        let routing = {
+            let cache = self.identity_discovery_cache.read().await;
+            cache.get(peer).map(|entry| entry.machine_id)
+        };
+        let (machine, evidence) = match routing {
+            Some(routing) => (
+                self.authorized_routing_machine(peer, Some(routing)).await,
+                None,
+            ),
+            None => {
+                let evidence = self.owner_trust.evidence_pairing(peer).await;
+                (evidence.as_ref().map(|pairing| pairing.machine), evidence)
+            }
+        };
+        let Some(machine) = machine else {
+            return Err(CallRefusal::NotVerified);
+        };
+        Self::call_gate_outbound_with_mode(
+            &self.identity_discovery_cache,
+            &self.contact_store,
+            &self.revocation_set,
+            &self.move_state,
+            &self.connect_policy,
+            &self.owner_trust,
+            peer,
+            &machine,
+            evidence,
+            false,
+        )
+        .await?;
+        Self::gate_peer_machine_inbound_for_call_media(
             &self.identity_discovery_cache,
             &self.contact_store,
             &self.revocation_set,
@@ -1089,9 +1127,10 @@ impl crate::Agent {
             &self.connect_policy,
             &self.owner_trust,
             &machine,
+            peer,
         )
         .await
-        .map(|_| ())
+        .map(|_| machine)
         .map_err(|e| CallRefusal::from_gate_error(&e))
     }
 
@@ -1168,6 +1207,38 @@ impl crate::Agent {
         machine: &MachineId,
         evidence: Option<crate::owner_trust::EvidencePairing>,
     ) -> Result<(), CallRefusal> {
+        Self::call_gate_outbound_with_mode(
+            discovery_cache,
+            contact_store,
+            revocation_set,
+            move_state,
+            connect_policy,
+            owner_trust,
+            callee,
+            machine,
+            evidence,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_gate_outbound_with_mode(
+        discovery_cache: &std::sync::Arc<
+            tokio::sync::RwLock<std::collections::HashMap<AgentId, crate::DiscoveredAgent>>,
+        >,
+        contact_store: &std::sync::Arc<tokio::sync::RwLock<crate::contacts::ContactStore>>,
+        revocation_set: &std::sync::Arc<tokio::sync::RwLock<crate::revocation::RevocationSet>>,
+        move_state: &std::sync::Arc<tokio::sync::RwLock<crate::key_move::MoveState>>,
+        connect_policy: &std::sync::Arc<
+            std::sync::RwLock<std::sync::Arc<crate::connect::ConnectPolicy>>,
+        >,
+        owner_trust: &crate::owner_trust::OwnerTrust,
+        callee: &AgentId,
+        machine: &MachineId,
+        evidence: Option<crate::owner_trust::EvidencePairing>,
+        allow_call_grant: bool,
+    ) -> Result<(), CallRefusal> {
         let cached = {
             let cache = discovery_cache.read().await;
             cache.get(callee).map(|entry| entry.cert_not_after)
@@ -1209,8 +1280,11 @@ impl crate::Agent {
         // `with_owner_trust` raises Unknown and AcceptWithFlag only.
         // Blocked and a machine-pin mismatch stay denied. `grant_access`
         // is already empty for those denials, and for a revoked, expired
-        // or unbound grant.
-        let trust_decision = pair.decision.with_owner_trust(access.call);
+        // or unbound grant. On media gates (`allow_call_grant == false`),
+        // a `Call` grant rings only and never opens a media lane (#2913).
+        let trust_decision = pair
+            .decision
+            .with_owner_trust(allow_call_grant && access.call);
         let (revoked_agent, revoked_machine) = {
             let revoked = revocation_set.read().await;
             (
