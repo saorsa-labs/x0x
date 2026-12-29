@@ -1,4 +1,4 @@
-# x0x installer for Windows (PowerShell 5.1+). Non-interactive; never needs admin.
+﻿# x0x installer for Windows (PowerShell 5.1+). Non-interactive; never needs admin.
 #
 # Usage:
 #   Invoke-WebRequest -UseBasicParsing -Uri https://github.com/saorsa-labs/x0x/releases/latest/download/install.ps1 -OutFile install.ps1
@@ -77,7 +77,7 @@ $Asset = "x0x-windows-x64.zip"
 # reviewed installer change.
 $TrustedFingerprint = "CEB3506E7DCB8A2DD2D679E8EDDA4827D89C0F29"
 
-# A saved script can print a plain error and exit. Under irm | iex, exit would
+# A saved script can print a plain error and exit. Under piped Invoke-Expression, exit would
 # close the caller's shell, so keep throwing there.
 $InstallerRunsAsFile = -not [string]::IsNullOrEmpty($PSCommandPath)
 

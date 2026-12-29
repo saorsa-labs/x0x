@@ -8784,10 +8784,11 @@ fn run_login_shell_probe_blocking(
         .spawn()
         .ok()?;
     let stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stdout.take(4096).read_to_end(&mut buf);
-        buf
+        let _ = tx.send(buf);
     });
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
@@ -8812,7 +8813,8 @@ fn run_login_shell_probe_blocking(
     if !status.success() {
         return None;
     }
-    let output = reader.join().ok()?;
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let output = rx.recv_timeout(remaining).ok()?;
     parse_login_shell_probe_output(bin, &output)
 }
 
@@ -9863,6 +9865,43 @@ mod tests {
                 panic!("probe must not run when fallback dir already resolves the binary");
             },
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocking_login_shell_probe_bounds_grandchild_holding_stdout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let target_dir = temp.path().join("custom/bin");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let target_bin = target_dir.join("gemini");
+        std::fs::write(&target_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&target_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_shell = temp.path().join("fake-grandchild-shell.sh");
+        std::fs::write(
+            &fake_shell,
+            format!(
+                "#!/bin/sh\nsleep 5 &\nprintf '%s\\n' '{}'\nexit 0\n",
+                target_bin.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let started = std::time::Instant::now();
+        let found = run_login_shell_probe_blocking(
+            &fake_shell,
+            "gemini",
+            std::time::Duration::from_millis(200),
+        );
+        assert_eq!(found, None, "grandchild holding stdout must time out");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "probe must not block on grandchild EOF: {:?}",
+            started.elapsed()
+        );
     }
 
     #[cfg(unix)]

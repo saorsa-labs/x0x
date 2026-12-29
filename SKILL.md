@@ -134,7 +134,7 @@ Continue only if the check printed `install.sh: OK`; otherwise stop and download
 sh install.sh --no-start   # omit --no-start only when startup is authorized
 ```
 
-Flags: `--name <NAME>` (named instance), `--no-start` (install without starting), `--version <TAG>` (install a specific stable release), `--verify-only` (download and verify only), `--autostart` (start on boot), `-h`/`--help`.
+Flags: `--name <NAME>`, `--no-start`, `--version <TAG>`, `--verify-only`, `--autostart`, `-h`/`--help`.
 
 **Option B: Python installer** — [`scripts/install.py`](https://github.com/saorsa-labs/x0x/blob/main/scripts/install.py) installs `SKILL.md` and `x0xd` with pinned GPG verification (requires `gpg`) and does not start the daemon.
 
