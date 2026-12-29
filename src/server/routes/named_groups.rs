@@ -343,13 +343,6 @@ fn enforce_group_card_cache_cap_with_trust_and_held(
     trust.retain(|key, _| cache.contains_key(key));
 }
 
-fn enforce_group_card_cache_cap_with_trust(
-    cache: &mut HashMap<String, x0x::groups::GroupCard>,
-    trust: &mut HashMap<String, x0x::groups::CachedCardTrust>,
-) {
-    enforce_group_card_cache_cap_with_trust_and_held(cache, trust, None);
-}
-
 async fn held_group_card_keys(state: &AppState) -> HashSet<String> {
     let groups = state.named_groups.read().await;
     let mut keys = HashSet::with_capacity(groups.len() * 2);
@@ -5474,6 +5467,24 @@ async fn unsubscribe_shard(state: &AppState, kind: x0x::groups::ShardKind, shard
     }
 }
 
+static DIGEST_ROTATION_CURSOR: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn cap_and_rotate_digest_entries(
+    mut entries: Vec<x0x::groups::DigestEntry>,
+    start: usize,
+    cap: usize,
+) -> Vec<x0x::groups::DigestEntry> {
+    if entries.len() <= cap {
+        return entries;
+    }
+    entries.sort_by(|a, b| a.group_id.cmp(&b.group_id));
+    let offset = start % entries.len();
+    entries.rotate_left(offset);
+    entries.truncate(cap);
+    entries
+}
+
 /// Publish a digest of our known entries in a shard (AE summary).
 async fn emit_shard_digest(state: &AppState, kind: x0x::groups::ShardKind, shard: u32) {
     let entries = {
@@ -5484,6 +5495,15 @@ async fn emit_shard_digest(state: &AppState, kind: x0x::groups::ShardKind, shard
     if entries.is_empty() {
         return; // nothing to advertise yet
     }
+    let entries = if entries.len() > MAX_INCOMING_DIGEST_ENTRIES {
+        let start = DIGEST_ROTATION_CURSOR.fetch_add(
+            MAX_INCOMING_DIGEST_ENTRIES,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        cap_and_rotate_digest_entries(entries, start, MAX_INCOMING_DIGEST_ENTRIES)
+    } else {
+        entries
+    };
     let msg = x0x::groups::DirectoryMessage::Digest {
         shard,
         kind,
@@ -31483,9 +31503,9 @@ pub(in crate::server) async fn open_join_named_group(
         };
         if card.is_none() {
             let dir_cache = state.directory_cache.read().await;
-            if let Some(c) = dir_cache.iter_all().find(|c| c.group_id == id) {
+            if let Some((c, t)) = dir_cache.get_with_trust(&id) {
                 card = Some(c.clone());
-                card_trust = None;
+                card_trust = t.cloned();
             }
         }
         (card, card_trust)
@@ -63134,7 +63154,7 @@ pub(in crate::server) mod tests {
             trust.insert(group_id, x0x::groups::CachedCardTrust::OwnerSigned);
         }
 
-        enforce_group_card_cache_cap_with_trust(&mut cache, &mut trust);
+        enforce_group_card_cache_cap_with_trust_and_held(&mut cache, &mut trust, None);
 
         assert_eq!(cache.len(), GROUP_CARD_CACHE_CAP);
         assert_eq!(trust.len(), GROUP_CARD_CACHE_CAP);

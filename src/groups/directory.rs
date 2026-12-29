@@ -1713,9 +1713,29 @@ impl GroupCard {
             return CardVerdict::refused(CardRefusal::RevisionCeiling, None);
         }
 
-        // Member path: own roster is authoritative; delegation is never consulted.
+        // Member path: own roster is authoritative; delegation is only checked
+        // to record verified Delegated trust provenance and avoid digest re-pulls.
         if let Some(admins) = roster_admins {
-            return self.member_authority_verdict(cached, admins, is_newer);
+            let mut verdict = self.member_authority_verdict(cached, admins, is_newer);
+            if verdict.replacement == CardReplacement::Replace
+                && self.is_signed()
+                && !self.owner_agent_id.is_empty()
+                && !self
+                    .authority_agent_id
+                    .eq_ignore_ascii_case(&self.owner_agent_id)
+            {
+                if let Some(del) = self.delegation.as_ref() {
+                    let ctx = DelegationContext {
+                        cached_card: cached,
+                        cached_trust,
+                        stub_genesis_owner,
+                    };
+                    if del.verify(self, &ctx, now_ms, revocations, floors).is_ok() {
+                        verdict.admitted_trust = Some(delegated_trust(del));
+                    }
+                }
+            }
+            return verdict;
         }
 
         // Non-member path global precondition: incoming signer not in RevocationSet.

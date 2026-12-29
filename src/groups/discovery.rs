@@ -847,6 +847,25 @@ impl DirectoryShardCache {
             .max_by_key(|card| (card.revision, card.issued_at))
     }
 
+    /// Look up a card and its recorded trust provenance across all subscribed
+    /// shards, preferring the highest `(revision, issued_at)` and proven trust.
+    #[must_use]
+    pub fn get_with_trust(&self, group_id: &str) -> Option<(&GroupCard, Option<&CachedCardTrust>)> {
+        self.shards
+            .iter()
+            .filter_map(|(key, slot)| {
+                slot.get(group_id)
+                    .map(|card| (card, self.trust.get(key).and_then(|t| t.get(group_id))))
+            })
+            .max_by_key(|(card, trust)| {
+                let trusted = matches!(
+                    trust,
+                    Some(CachedCardTrust::OwnerSigned | CachedCardTrust::Delegated { .. })
+                );
+                (card.revision, card.issued_at, trusted)
+            })
+    }
+
     /// Look up the cached card for `group_id` inside one specific `(kind, shard)`.
     #[must_use]
     pub fn get_in_shard(&self, kind: ShardKind, shard: u32, group_id: &str) -> Option<&GroupCard> {
@@ -1824,6 +1843,77 @@ mod tests {
         let wrong_tag = (tag_shard + 1) % SHARD_COUNT;
         assert!(!card_matches_shard(&card, ShardKind::Tag, wrong_tag));
         assert!(!card_matches_shard(&card, ShardKind::Unknown, id_shard));
+    }
+
+    #[test]
+    fn member_does_not_repull_valid_delegated_card_on_digest() {
+        use crate::identity::AgentKeypair;
+
+        let owner = AgentKeypair::generate().unwrap();
+        let delegate = AgentKeypair::generate().unwrap();
+        let owner_hex = hex::encode(owner.agent_id().as_bytes());
+        let delegate_hex = hex::encode(delegate.agent_id().as_bytes());
+        let created_at = 1_000u64;
+        let now_ms = 2_000u64;
+        let nonce = "cc".repeat(32);
+        let gid = crate::groups::state_commit::GroupGenesis::derive_group_id(
+            &owner_hex, created_at, &nonce,
+        );
+        let del = crate::groups::directory::CardDelegation::mint(
+            &owner,
+            &gid,
+            &delegate_hex,
+            1,
+            now_ms,
+            crate::groups::directory::DEFAULT_DELEGATION_VALIDITY_MS,
+        )
+        .unwrap();
+
+        let mut card = make_card(&gid, 2, false);
+        card.owner_agent_id = owner_hex.clone();
+        card.created_at = created_at;
+        card.creation_nonce = Some(nonce);
+        card.issued_at = now_ms;
+        card.expires_at = now_ms + 86_400_000;
+        card.delegation = Some(del);
+        card.sign(&delegate).unwrap();
+
+        let mut admins = BTreeSet::new();
+        admins.insert(owner_hex);
+        admins.insert(delegate_hex);
+
+        let revocations = RevocationSet::default();
+        let floors = DelegationFloorRegister::default();
+        let mut cache = DirectoryShardCache::default();
+        let verdict = cache
+            .insert_checked_with_delegation(
+                ShardKind::Id,
+                9,
+                card.clone(),
+                Some(&admins),
+                now_ms,
+                &revocations,
+                &floors,
+            )
+            .unwrap();
+        assert_eq!(verdict.replacement, CardReplacement::Replace);
+        assert!(matches!(
+            verdict.admitted_trust,
+            Some(CachedCardTrust::Delegated { .. })
+        ));
+
+        let digest = cache.shard_digest(ShardKind::Id, 9);
+        assert_eq!(digest.len(), 1);
+        assert!(digest[0].proven);
+
+        let peer = vec![DigestEntry {
+            group_id: gid,
+            revision: 2,
+            state_hash: card.state_hash,
+            expires_at: card.expires_at,
+            proven: true,
+        }];
+        assert!(cache.pull_targets(ShardKind::Id, 9, &peer).is_empty());
     }
 
     #[test]
