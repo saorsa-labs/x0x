@@ -345,6 +345,13 @@ verify_failed() {
     exit 1
 }
 
+unpack_failed() {
+    echo "" >&2
+    echo "Error: $1" >&2
+    echo "The download passed its checksum and signature checks; this is a local extraction problem. Nothing was installed." >&2
+    exit 1
+}
+
 # On macOS, require a valid Apple Developer ID Application signature anchored
 # to Apple's root CA and issued to the pinned Saorsa Labs team before any
 # downloaded binary runs or installs. This gives fresh macOS installs an
@@ -677,8 +684,11 @@ echo "  Archive hash matches the manifest entry ($TARGET_TRIPLE)"
 # archive is refused before anything under it is used.
 EXTRACT="$TMP/extract"
 unpack_release() {
-    mkdir "$EXTRACT" || verify_failed "could not create the unpack folder"
-    tar -xzf "$TMP/$ARCHIVE" -C "$EXTRACT" || verify_failed "could not unpack $ARCHIVE"
+    # mkdir and tar failures happen after the checksum, manifest and
+    # signature checks have passed, so they are local extraction problems
+    # and must not be reported as a tampered download.
+    mkdir "$EXTRACT" || unpack_failed "could not create the unpack folder"
+    tar -xzf "$TMP/$ARCHIVE" -C "$EXTRACT" || unpack_failed "could not unpack $ARCHIVE (see the tar error above)"
     if [ -L "$EXTRACT/x0x-${PLATFORM}" ] || [ ! -d "$EXTRACT/x0x-${PLATFORM}" ]; then
         echo "Error: release archive missing directory x0x-${PLATFORM}" >&2
         exit 1
