@@ -3254,6 +3254,11 @@ mod tests {
                             "delivery": ["push"],
                             "methods": ["events/list", "events/stream", "events/unsubscribe"],
                         },
+                        "io.modelcontextprotocol/tasks": {
+                            "polling": true,
+                            "cancel": true,
+                            "update": true,
+                        },
                     },
                 },
                 "instructions": SERVER_INSTRUCTIONS,
