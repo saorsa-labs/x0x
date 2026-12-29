@@ -3036,7 +3036,7 @@ mod tests {
                 }),
             ));
         });
-        open_join(&client, "pub-open", None, true, Some(5))
+        open_join(&client, "pub-open", None, true, Some(5), false)
             .await
             .expect("open_join --wait should succeed");
 
