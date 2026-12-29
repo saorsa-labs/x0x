@@ -1962,11 +1962,25 @@ async fn execute_stop_plan(
             let client = DaemonClient::new(name, None, format)?;
             client.ensure_running().await?;
             #[cfg(target_os = "linux")]
-            let snapshot = crate::cli::commands::lifecycle::linux_stop_snapshot(&client).await;
+            let resolved_instance_dir = crate::server::resolve_daemon_data_dir_in(
+                dirs::config_dir().as_deref(),
+                dirs::data_dir().as_deref(),
+                name,
+            );
+            #[cfg(target_os = "linux")]
+            let snapshot = crate::cli::commands::lifecycle::linux_stop_snapshot(
+                &client,
+                Some(&resolved_instance_dir),
+            )
+            .await;
             crate::cli::commands::lifecycle::request_shutdown(&client).await?;
             #[cfg(target_os = "linux")]
-            crate::cli::commands::lifecycle::wait_until_linux_daemon_gone(&client, &snapshot)
-                .await?;
+            crate::cli::commands::lifecycle::wait_until_linux_daemon_gone(
+                &client,
+                Some(&resolved_instance_dir),
+                &snapshot,
+            )
+            .await?;
             #[cfg(not(target_os = "linux"))]
             if *wait_for_exit {
                 wait_for_x0xd_pid_exit(old_pid, Duration::from_secs(15)).await?;
@@ -4565,7 +4579,15 @@ async fn linux_autostart_start_or_take_over(name: Option<&str>) -> Result<()> {
         name,
     ));
     let supervised = if live.is_some() {
-        instance_dir.as_deref().and_then(respawns_after_exit)
+        let lock_pid = instance_dir
+            .as_deref()
+            .and_then(crate::lifecycle::supervisor::read_live_lock_holder_pid);
+        match probe_linux_supervisor_with(&RealAutostartHost, name, lock_pid) {
+            LinuxSupervisorDecision::AlreadySupervised { .. } => Some(true),
+            LinuxSupervisorDecision::Handover { .. } | LinuxSupervisorDecision::NotInstalled => {
+                lock_pid.and_then(process_respawns_after_exit)
+            }
+        }
     } else {
         None
     };
@@ -4579,9 +4601,9 @@ async fn linux_autostart_start_or_take_over(name: Option<&str>) -> Result<()> {
             println!("Stopping the running daemon so systemd can take it over");
             match DaemonClient::new(name, None, OutputFormat::Text) {
                 Ok(client) => {
-                    let snapshot = linux_stop_snapshot(&client).await;
+                    let snapshot = linux_stop_snapshot(&client, instance_dir.as_deref()).await;
                     crate::cli::commands::lifecycle::request_shutdown(&client).await?;
-                    wait_until_linux_daemon_gone(&client, &snapshot)
+                    wait_until_linux_daemon_gone(&client, instance_dir.as_deref(), &snapshot)
                         .await
                         .context("not starting x0xd.service")?;
                 }

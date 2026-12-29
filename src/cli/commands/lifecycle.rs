@@ -35,12 +35,12 @@ pub async fn stop(client: &DaemonClient) -> Result<()> {
     let snapshot = if client.dumping_requests() {
         None
     } else {
-        Some(linux_stop_snapshot(client).await)
+        Some(linux_stop_snapshot(client, client.instance_dir()).await)
     };
     request_shutdown(client).await?;
     #[cfg(target_os = "linux")]
     if let Some(snapshot) = snapshot.as_ref() {
-        wait_until_linux_daemon_gone(client, snapshot).await?;
+        wait_until_linux_daemon_gone(client, client.instance_dir(), snapshot).await?;
     }
     println!("Daemon shutting down.");
     Ok(())
@@ -108,7 +108,7 @@ fn linux_pid_is_live_x0xd(pid: u32) -> bool {
 }
 
 /// The pid recorded in `<instance_dir>/instance.lock`, if any.
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(all(unix, any(test, target_os = "linux")))]
 fn linux_lock_holder_pid(instance_dir: &Path) -> Option<u32> {
     std::fs::read_to_string(instance_dir.join("instance.lock"))
         .ok()?
@@ -231,16 +231,29 @@ pub(crate) struct LinuxStopSnapshot {
 }
 
 #[cfg(target_os = "linux")]
-async fn linux_uptime_secs(client: &DaemonClient) -> Option<u64> {
-    client.get("/health").await.ok()?["uptime_secs"].as_u64()
+const LINUX_HEALTH_POLL_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[cfg(target_os = "linux")]
+async fn linux_health_uptime(client: &DaemonClient) -> (bool, Option<u64>) {
+    match client
+        .get_with_timeout("/health", LINUX_HEALTH_POLL_TIMEOUT)
+        .await
+    {
+        Ok(value) => (true, value["uptime_secs"].as_u64()),
+        Err(_) => (false, None),
+    }
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) async fn linux_stop_snapshot(client: &DaemonClient) -> LinuxStopSnapshot {
-    let asked_pid = client.instance_dir().and_then(linux_lock_holder_pid);
+pub(crate) async fn linux_stop_snapshot(
+    client: &DaemonClient,
+    instance_dir: Option<&Path>,
+) -> LinuxStopSnapshot {
+    let asked_pid = instance_dir.and_then(linux_lock_holder_pid);
+    let (_, uptime_before) = linux_health_uptime(client).await;
     LinuxStopSnapshot {
         asked_pid,
-        uptime_before: linux_uptime_secs(client).await,
+        uptime_before,
         asked: std::time::Instant::now(),
     }
 }
@@ -251,17 +264,13 @@ pub(crate) async fn linux_stop_snapshot(client: &DaemonClient) -> LinuxStopSnaps
 #[cfg(target_os = "linux")]
 pub(crate) async fn wait_until_linux_daemon_gone(
     client: &DaemonClient,
+    instance_dir: Option<&Path>,
     snapshot: &LinuxStopSnapshot,
 ) -> Result<()> {
     loop {
         let asked_pid_alive = snapshot.asked_pid.is_some_and(linux_pid_is_live_x0xd);
-        let lock = linux_instance_lock_state(client.instance_dir());
-        let health_ok = client.ensure_running().await.is_ok();
-        let uptime_now = if health_ok {
-            linux_uptime_secs(client).await
-        } else {
-            None
-        };
+        let lock = linux_instance_lock_state(instance_dir);
+        let (health_ok, uptime_now) = linux_health_uptime(client).await;
         if linux_stop_wait_done(
             snapshot.asked_pid,
             asked_pid_alive,
