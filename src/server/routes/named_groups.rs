@@ -5099,7 +5099,11 @@ async fn publish_group_card_to_discovery_inner(
             state.directory_tasks.read().await.keys().copied().collect();
         {
             let mut cache = state.directory_cache.write().await;
-            cache.pin_group_id(signed_card.group_id.clone());
+            if signed_card.withdrawn {
+                cache.unpin_group_id(&signed_card.group_id);
+            } else {
+                cache.pin_group_id(signed_card.group_id.clone());
+            }
             for (kind, shard, _) in &shards {
                 let prior = cache
                     .get_in_shard(*kind, *shard, &signed_card.group_id)
@@ -5976,7 +5980,11 @@ pub(in crate::server) async fn handle_directory_message(
                     v.replacement == x0x::groups::directory::CardReplacement::Replace
                 });
                 if replaced && roster_admins.is_some() {
-                    cache.pin_group_id(card.group_id.clone());
+                    if card.withdrawn {
+                        cache.unpin_group_id(&card.group_id);
+                    } else {
+                        cache.pin_group_id(card.group_id.clone());
+                    }
                 }
                 if replaced && group_card_change_is_visible(prior.as_ref(), &card, now_ms) {
                     emit_group_discovered_event(state, kind, shard, &card);

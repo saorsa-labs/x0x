@@ -3426,6 +3426,12 @@
             "in": "body",
             "name": "display_name",
             "required": false
+          },
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "allow_unproven_legacy",
+            "required": false
           }
         ],
         "kind": "fields"
