@@ -2820,7 +2820,7 @@ mod tests {
     fn embedded_skill_reply_hint_non_polling_and_verified_sender() {
         for needle in [
             "### How To Reply",
-            "Same-owner messages: `x0x harness send --as <label> <peer> <message>`.",
+            "Same-owner messages: `x0x harness dm --as <label> <peer> <message>`.",
             "`x0x harness dm --as <label> <daemon_agent_id> <target_sub_agent_id> <message>`",
             "never use it to answer another owner",
             "never wakes their agent",
