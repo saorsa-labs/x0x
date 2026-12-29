@@ -169,9 +169,31 @@ fn is_safe_harness_bin_target(_bin_path: &Path) -> bool {
 
 fn harness_bin_candidates_for_platform(bin: &str, windows: bool) -> Vec<String> {
     if windows {
-        vec![format!("{bin}.exe"), bin.to_string()]
+        vec![
+            format!("{bin}.exe"),
+            format!("{bin}.cmd"),
+            format!("{bin}.bat"),
+            bin.to_string(),
+        ]
     } else {
         vec![bin.to_string()]
+    }
+}
+
+fn is_windows_batch_shim(program: &Path) -> bool {
+    program
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+}
+
+fn format_harness_spawn_error(program: &Path, err: &std::io::Error) -> String {
+    if is_windows_batch_shim(program) && err.kind() == std::io::ErrorKind::InvalidInput {
+        format!(
+            "Windows batch shim rejected unsafe arguments (for example a newline in the prompt): {err}; use a native .exe binary or an adapter that passes prompts via stdin or a file"
+        )
+    } else {
+        err.to_string()
     }
 }
 
@@ -1212,7 +1234,12 @@ fn format_wake_failure(
         .filter(|s| !s.is_empty());
 
     let last_wake_error = match (kind, clean_context.as_deref()) {
-        (WakeFailureKind::BinaryNotFound | WakeFailureKind::ForeignWakeUnsupported, Some(ctx)) => {
+        (
+            WakeFailureKind::BinaryNotFound
+            | WakeFailureKind::ForeignWakeUnsupported
+            | WakeFailureKind::SpawnError,
+            Some(ctx),
+        ) => {
             format!(
                 "harness {label:?} wake failed ({}{code_detail}): {ctx}",
                 kind.as_str()
@@ -1239,7 +1266,7 @@ fn format_wake_failure(
 
     let owner_dm_text = if same_owner {
         Some(match (kind, clean_context.as_deref()) {
-            (WakeFailureKind::BinaryNotFound, Some(ctx)) => format!(
+            (WakeFailureKind::BinaryNotFound | WakeFailureKind::SpawnError, Some(ctx)) => format!(
                 "[auto] harness {label} wake failed ({}{code_detail}): {ctx}",
                 kind.as_str()
             ),
@@ -8860,6 +8887,8 @@ where
         return HarnessChildOutcome::ShutdownInterrupted;
     }
 
+    // Rust's Command escapes .cmd/.bat arguments safely since 1.77 (CVE-2024-24576)
+    // and returns InvalidInput if an argument cannot be escaped (e.g. contains newlines).
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -8867,7 +8896,7 @@ where
                 kind: WakeFailureKind::SpawnError,
                 exit_code: None,
                 stderr: String::new(),
-                spawn_error: Some(e.to_string()),
+                spawn_error: Some(format_harness_spawn_error(&plan.program, &e)),
             };
         }
     };
@@ -14003,13 +14032,23 @@ mod tests {
             "claude",
             true
         ));
-        assert!(!harness_bin_name_matches_for_platform(
+        assert!(harness_bin_name_matches_for_platform(
+            "claude.cmd",
+            "claude",
+            true
+        ));
+        assert!(harness_bin_name_matches_for_platform(
+            "Claude.CMD",
+            "claude",
+            true
+        ));
+        assert!(harness_bin_name_matches_for_platform(
             "claude.bat",
             "claude",
             true
         ));
         assert!(!harness_bin_name_matches_for_platform(
-            "claude.cmd",
+            "claude.ps1",
             "claude",
             true
         ));
@@ -14045,26 +14084,72 @@ mod tests {
         );
         assert_eq!(
             harness_bin_candidates_for_platform("claude", true),
-            vec!["claude.exe".to_string(), "claude".to_string()]
+            vec![
+                "claude.exe".to_string(),
+                "claude.cmd".to_string(),
+                "claude.bat".to_string(),
+                "claude".to_string(),
+            ]
         );
+    }
+
+    #[test]
+    fn batch_shim_invalid_input_spawn_error_is_surfaced_clearly() {
+        let err = std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "batch file arguments are invalid",
+        );
+        let msg = format_harness_spawn_error(
+            Path::new(
+                r"C:
+pm\claude.cmd",
+            ),
+            &err,
+        );
+        assert!(msg.contains("Windows batch shim"), "{msg}");
+        assert!(msg.contains("batch file arguments are invalid"), "{msg}");
+
+        let plain = format_harness_spawn_error(Path::new(r"C:in\claude.exe"), &err);
+        assert_eq!(plain, "batch file arguments are invalid");
+
+        let report = format_wake_failure(
+            "claude",
+            WakeFailureKind::SpawnError,
+            None,
+            "",
+            true,
+            Some(&msg),
+        );
+        assert!(report.last_wake_error.contains("Windows batch shim"));
+        assert!(report
+            .owner_dm_text
+            .as_deref()
+            .is_some_and(|t| t.contains("Windows batch shim")));
     }
 
     #[cfg(windows)]
     #[test]
-    fn windows_validate_and_resolve_accepts_exe_and_rejects_other_extensions() {
+    fn windows_validate_and_resolve_accepts_exe_cmd_and_bat_and_rejects_others() {
         let dir = tempfile::tempdir().unwrap();
         let exe_bin = dir.path().join("bin/claude.exe");
         write_executable(&exe_bin);
+        let cmd_bin = dir.path().join("bin/claude.cmd");
+        write_executable(&cmd_bin);
         let bat_bin = dir.path().join("bin/claude.bat");
         write_executable(&bat_bin);
+        let ps1_bin = dir.path().join("bin/claude.ps1");
+        write_executable(&ps1_bin);
         let sh_exe = dir.path().join("bin/sh.exe");
         write_executable(&sh_exe);
 
         assert!(validate_harness_bin_path("claude", &exe_bin));
-        assert!(!validate_harness_bin_path("claude", &bat_bin));
+        assert!(validate_harness_bin_path("claude", &cmd_bin));
+        assert!(validate_harness_bin_path("claude", &bat_bin));
+        assert!(!validate_harness_bin_path("claude", &ps1_bin));
         assert!(!validate_harness_bin_path("claude", &sh_exe));
         assert!(!validate_harness_bin_path("sh", &sh_exe));
 
+        // .exe wins over .cmd/.bat when both exist in the same directory.
         let resolved = resolve_harness_bin_in(
             "claude",
             None,
@@ -14073,8 +14158,17 @@ mod tests {
         );
         assert_eq!(resolved, Ok(exe_bin.clone()));
 
-        let resolved_explicit = resolve_harness_bin_in("claude", exe_bin.to_str(), None, &[]);
-        assert_eq!(resolved_explicit, Ok(exe_bin));
+        // When only .cmd exists, it is resolved.
+        let cmd_only_dir = dir.path().join("cmd_only");
+        let cmd_only = cmd_only_dir.join("claude.cmd");
+        write_executable(&cmd_only);
+        assert_eq!(
+            resolve_harness_bin_in("claude", None, Some(cmd_only_dir.as_os_str()), &[]),
+            Ok(cmd_only.clone())
+        );
+
+        let resolved_explicit = resolve_harness_bin_in("claude", cmd_bin.to_str(), None, &[]);
+        assert_eq!(resolved_explicit, Ok(cmd_bin));
     }
 
     #[tokio::test]
