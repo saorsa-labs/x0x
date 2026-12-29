@@ -219,6 +219,12 @@ fn parse_batch_shim(content: &str, shim_dir: &Path) -> Option<ParsedShim> {
             let (name, value) = assign.split_once('=')?;
             let name = name.trim();
             let value = value.trim();
+            if assign
+                .chars()
+                .any(|c| matches!(c, '&' | '|' | '>' | '<' | '^' | '"'))
+            {
+                return None;
+            }
             if name.eq_ignore_ascii_case("dp0") {
                 if value.eq_ignore_ascii_case("%~dp0") {
                     saw_dp0_set = true;
@@ -235,12 +241,6 @@ fn parse_batch_shim(content: &str, shim_dir: &Path) -> Option<ParsedShim> {
                 continue;
             }
             if name.eq_ignore_ascii_case("pathext") {
-                if value
-                    .chars()
-                    .any(|c| matches!(c, '&' | '|' | '>' | '<' | '^' | '"'))
-                {
-                    return None;
-                }
                 continue;
             }
             if name.eq_ignore_ascii_case("electron_run_as_node") && value == "1" {
@@ -1004,6 +1004,16 @@ mod tests {
         assert!(is_ignored_batch_control("EXIT /b %errorlevel%"));
         assert!(parse_batch_shim(
             "@echo off\r\nSET PATHEXT=%PATHEXT:;.JS;=;% & evil.exe\r\nnode \"%~dp0\\cli.js\" %*\r\n",
+            &shim_dir
+        )
+        .is_none());
+        assert!(parse_batch_shim(
+            "@echo off\r\nSET _prog=x&side_effect.exe\r\nnode \"%~dp0\\cli.js\" %*\r\n",
+            &shim_dir
+        )
+        .is_none());
+        assert!(parse_batch_shim(
+            "@echo off\r\nSET \"_prog=node\" & \"x.exe\"\r\nnode \"%~dp0\\cli.js\" %*\r\n",
             &shim_dir
         )
         .is_none());
