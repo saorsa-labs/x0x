@@ -837,7 +837,7 @@ impl X0xLinkTransport {
     ) -> Result<(), LinkTransportError> {
         let conn = self
             .agent
-            .open_peer_datagram_lane(&self.remote)
+            .open_peer_datagram_lane_for_call(&self.remote)
             .await
             .map_err(|e| LinkTransportError::IoError(format!("datagram lane gate/open: {e}")))?;
         // The peer's transport parameters must actually enable datagram
