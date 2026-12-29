@@ -24,7 +24,7 @@ pub(crate) fn extension_settings() -> Value {
     json!({
         "polling": true,
         "cancel": true,
-        "update": true,
+        "update": false,
     })
 }
 
@@ -253,20 +253,37 @@ impl TaskStore {
                 to: TaskState::Cancelled.as_str().to_string(),
             });
         }
-        let changed = self.conn.execute(
-            "UPDATE mcp_tasks
-             SET state = 'cancelled', updated_at_ms = ?2
-             WHERE task_id = ?1 AND origin_agent_id = ?3 AND state = ?4",
-            params![task_id, now_ms, origin_agent_id, current.state.as_str()],
-        )?;
-        if changed == 0 {
-            return Err(TaskStoreError::InvalidTransition {
-                from: "concurrent_change".to_string(),
-                to: TaskState::Cancelled.as_str().to_string(),
-            });
+        if current.upstream_task_id.is_none() {
+            let changed = self.conn.execute(
+                "UPDATE mcp_tasks
+                 SET state = 'cancelled', updated_at_ms = ?2
+                 WHERE task_id = ?1 AND origin_agent_id = ?3 AND state = ?4 AND upstream_task_id IS NULL",
+                params![task_id, now_ms, origin_agent_id, current.state.as_str()],
+            )?;
+            if changed == 0 {
+                return Err(TaskStoreError::InvalidTransition {
+                    from: "concurrent_change".to_string(),
+                    to: TaskState::Cancelled.as_str().to_string(),
+                });
+            }
+            current.state = TaskState::Cancelled;
+            current.updated_at_ms = now_ms;
+        } else {
+            let changed = self.conn.execute(
+                "UPDATE mcp_tasks
+                 SET error_message = 'cancel_requested', updated_at_ms = ?2
+                 WHERE task_id = ?1 AND origin_agent_id = ?3 AND state = ?4 AND upstream_task_id IS NOT NULL",
+                params![task_id, now_ms, origin_agent_id, current.state.as_str()],
+            )?;
+            if changed == 0 {
+                return Err(TaskStoreError::InvalidTransition {
+                    from: "concurrent_change".to_string(),
+                    to: TaskState::Cancelled.as_str().to_string(),
+                });
+            }
+            current.error_message = Some("cancel_requested".to_string());
+            current.updated_at_ms = now_ms;
         }
-        current.state = TaskState::Cancelled;
-        current.updated_at_ms = now_ms;
         Ok(current)
     }
 
@@ -450,7 +467,7 @@ pub(crate) fn hash_args(args: &Value) -> Result<String, serde_json::Error> {
     Ok(hex::encode(Sha256::digest(bytes)))
 }
 
-fn parse_strict_https_url(raw: &str, label: &str) -> Result<reqwest::Url, String> {
+pub(crate) fn parse_strict_https_url(raw: &str, label: &str) -> Result<reqwest::Url, String> {
     let parsed = reqwest::Url::parse(raw).map_err(|e| format!("invalid {label}: {e}"))?;
     if parsed.scheme() != "https" {
         return Err(format!("{label} must use https"));
@@ -486,6 +503,15 @@ fn validate_loopback_redirect_uri(redirect_uri: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Normalizes a strict HTTPS remote MCP service URL via `reqwest::Url`.
+pub(crate) fn normalize_service_url(resource_url: &str) -> Result<String, String> {
+    let parsed = parse_strict_https_url(resource_url, "remote MCP service URL")?;
+    if parsed.query().is_some() {
+        return Err("remote MCP service URL must not contain query parameters".to_string());
+    }
+    Ok(parsed.as_str().to_string())
+}
+
 /// Builds the RFC 9728 Protected Resource Metadata well-known URL for `resource_url`.
 pub(crate) fn protected_resource_metadata_url(resource_url: &str) -> Result<String, String> {
     let parsed = parse_strict_https_url(resource_url, "remote MCP service URL")?;
@@ -496,7 +522,11 @@ pub(crate) fn protected_resource_metadata_url(resource_url: &str) -> Result<Stri
         .host_str()
         .ok_or_else(|| "remote MCP service URL is missing host".to_string())?;
     let port_suffix = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
-    let path = parsed.path().trim_end_matches('/');
+    let path = if parsed.path() == "/" {
+        ""
+    } else {
+        parsed.path()
+    };
     if path.is_empty() {
         Ok(format!(
             "https://{host}{port_suffix}/.well-known/oauth-protected-resource"
@@ -719,8 +749,12 @@ mod tests {
     #[test]
     fn rfc9728_and_rfc8707_urls_are_strictly_validated() {
         assert_eq!(
+            protected_resource_metadata_url("https://mcp.heygen.com/").unwrap(),
+            "https://mcp.heygen.com/.well-known/oauth-protected-resource"
+        );
+        assert_eq!(
             protected_resource_metadata_url("https://mcp.heygen.com/mcp/v1/").unwrap(),
-            "https://mcp.heygen.com/.well-known/oauth-protected-resource/mcp/v1"
+            "https://mcp.heygen.com/.well-known/oauth-protected-resource/mcp/v1/"
         );
         assert!(protected_resource_metadata_url("http://mcp.heygen.com/mcp/v1/").is_err());
         assert!(protected_resource_metadata_url("https://user:pass@mcp.heygen.com/").is_err());

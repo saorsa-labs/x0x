@@ -34,7 +34,7 @@ use crate::cli::commands::mcp_events::{
 use crate::cli::commands::mcp_protocol::{self, ProtocolVersion};
 use crate::cli::commands::mcp_tasks::{self, TaskRecord, TaskStore, TaskStoreError};
 
-const TASK_NOT_FOUND_CODE: i64 = -32023;
+const TASK_NOT_FOUND_CODE: i64 = -32602;
 
 const SSE_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
 const SSE_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(5);
@@ -427,15 +427,40 @@ fn now_unix_ms() -> i64 {
     i64::try_from(ms).unwrap_or(i64::MAX)
 }
 
+fn unix_ms_to_iso8601(ms: i64) -> String {
+    let secs = ms.div_euclid(1_000);
+    let millis = ms.rem_euclid(1_000);
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let hour = sod / 3_600;
+    let minute = (sod % 3_600) / 60;
+    let second = sod % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
 fn task_to_json(record: &TaskRecord) -> Value {
     let mut obj = json!({
         "taskId": record.task_id,
         "status": record.state.as_str(),
-        "pollInterval": record.poll_interval_ms,
-        "ttl": record.ttl_ms,
+        "pollIntervalMs": record.poll_interval_ms,
+        "ttlMs": record.ttl_ms,
         "outcomeUnknown": record.outcome_unknown,
-        "createdAtMs": record.created_at_ms,
-        "updatedAtMs": record.updated_at_ms,
+        "createdAt": unix_ms_to_iso8601(record.created_at_ms),
+        "lastUpdatedAt": unix_ms_to_iso8601(record.updated_at_ms),
     });
     if let Some(status_message) = &record.error_message {
         obj["statusMessage"] = json!(status_message);
@@ -486,7 +511,7 @@ fn handle_tasks_cancel(
         Err(reply) => return reply,
     };
     match store.cancel_for_owner(task_id, caller_agent_id, now_ms) {
-        Ok(record) => ok_response(id, task_to_json(&record)),
+        Ok(_record) => ok_response(id, json!({})),
         Err(TaskStoreError::NotFound(_)) => err_response(
             id,
             TASK_NOT_FOUND_CODE,
@@ -3378,11 +3403,6 @@ mod tests {
                             "delivery": ["push"],
                             "methods": ["events/list", "events/stream", "events/unsubscribe"],
                         },
-                        "io.modelcontextprotocol/tasks": {
-                            "polling": true,
-                            "cancel": true,
-                            "update": true,
-                        },
                     },
                 },
                 "instructions": SERVER_INSTRUCTIONS,
@@ -3799,9 +3819,13 @@ mod tests {
     #[test]
     fn tasks_cancel_transitions_owned_task_and_denies_cross_agent_and_terminal() {
         let store = TaskStore::open_in_memory().unwrap();
+        let mut local_only =
+            test_task_record("task-local", "agent-a", mcp_tasks::TaskState::Working);
+        local_only.upstream_task_id = None;
+        store.insert(&local_only).unwrap();
         store
             .insert(&test_task_record(
-                "task-1",
+                "task-upstream",
                 "agent-a",
                 mcp_tasks::TaskState::Working,
             ))
@@ -3827,22 +3851,39 @@ mod tests {
             mcp_tasks::TaskState::Working
         );
 
-        let ok = handle_tasks_cancel(
+        let ok_local = handle_tasks_cancel(
             &store,
             "agent-a",
             json!(2),
-            &json!({ "taskId": "task-1" }),
+            &json!({ "taskId": "task-local" }),
             2_500,
         );
-        assert_eq!(ok["result"]["taskId"], "task-1");
-        assert_eq!(ok["result"]["status"], "cancelled");
-        assert_eq!(ok["result"]["updatedAtMs"], 2_500);
+        assert_eq!(ok_local["result"], json!({}));
+        let local_after = store.get("task-local").unwrap().unwrap();
+        assert_eq!(local_after.state, mcp_tasks::TaskState::Cancelled);
+        assert_eq!(local_after.updated_at_ms, 2_500);
+
+        let ok_upstream = handle_tasks_cancel(
+            &store,
+            "agent-a",
+            json!(3),
+            &json!({ "taskId": "task-upstream" }),
+            2_600,
+        );
+        assert_eq!(ok_upstream["result"], json!({}));
+        let upstream_after = store.get("task-upstream").unwrap().unwrap();
+        assert_eq!(upstream_after.state, mcp_tasks::TaskState::Working);
+        assert_eq!(
+            upstream_after.error_message.as_deref(),
+            Some("cancel_requested")
+        );
+        assert_eq!(upstream_after.updated_at_ms, 2_600);
 
         let already_terminal = handle_tasks_cancel(
             &store,
             "agent-a",
-            json!(3),
-            &json!({ "taskId": "task-1" }),
+            json!(4),
+            &json!({ "taskId": "task-local" }),
             3_000,
         );
         assert_eq!(already_terminal["error"]["code"], -32602);
@@ -3853,13 +3894,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut rc = offline_rider_client(dir.path());
         let store = TaskStore::open(&rc.data_dir().join(mcp_tasks::TASK_STORE_FILENAME)).unwrap();
-        store
-            .insert(&test_task_record(
-                "rpc-owned",
-                &rc.state.sub_agent_id,
-                mcp_tasks::TaskState::Working,
-            ))
-            .unwrap();
+        let mut owned = test_task_record(
+            "rpc-owned",
+            &rc.state.sub_agent_id,
+            mcp_tasks::TaskState::Working,
+        );
+        owned.upstream_task_id = None;
+        store.insert(&owned).unwrap();
         store
             .insert(&test_task_record(
                 "rpc-other",
@@ -3875,6 +3916,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(get_ok["result"]["status"], "working");
+        assert_eq!(get_ok["result"]["pollIntervalMs"], 2_000);
+        assert_eq!(get_ok["result"]["ttlMs"], 60_000);
+        assert_eq!(get_ok["result"]["createdAt"], "1970-01-01T00:00:01.000Z");
+        assert_eq!(
+            get_ok["result"]["lastUpdatedAt"],
+            "1970-01-01T00:00:01.000Z"
+        );
 
         let get_denied = handle_rpc(
             &mut rc,
@@ -3890,7 +3938,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(cancel_ok["result"]["status"], "cancelled");
+        assert_eq!(cancel_ok["result"], json!({}));
+        assert_eq!(
+            store.get("rpc-owned").unwrap().unwrap().state,
+            mcp_tasks::TaskState::Cancelled
+        );
 
         let cancel_denied = handle_rpc(
             &mut rc,

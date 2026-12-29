@@ -57,9 +57,15 @@ fn validate_no_control_chars(label: &str, value: &str) -> Result<(), String> {
 
 fn account_key(service_url: &str) -> Result<String, String> {
     validate_no_control_chars("service_url", service_url)?;
-    let digest = Sha256::digest(service_url.as_bytes());
+    let normalized = reqwest::Url::parse(service_url)
+        .map(|u| u.as_str().to_string())
+        .unwrap_or_else(|_| service_url.to_string());
+    let digest = Sha256::digest(normalized.as_bytes());
     Ok(format!("mcp-{}", hex::encode(digest)))
 }
+
+#[cfg(any(target_os = "macos", test))]
+const MAX_SECURITY_LINE_BYTES: usize = 3_800;
 
 #[cfg(any(target_os = "macos", test))]
 fn escape_security_arg(value: &str) -> Result<String, String> {
@@ -85,9 +91,11 @@ fn format_security_add_command(
     let svc = escape_security_arg(service)?;
     let acct = escape_security_arg(account)?;
     let secret_hex = hex::encode(secret_json.as_bytes());
-    Ok(format!(
-        "add-generic-password -U -s {svc} -a {acct} -w {secret_hex}\n"
-    ))
+    let line = format!("add-generic-password -U -s {svc} -a {acct} -w {secret_hex}\n");
+    if line.len() > MAX_SECURITY_LINE_BYTES {
+        return Err("secret exceeds macOS security -i line limit".to_string());
+    }
+    Ok(line)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -123,40 +131,44 @@ mod platform {
         validate_no_control_chars,
     };
 
+    const SECURITY_BIN: &str = "/usr/bin/security";
+
     pub(super) fn put(service: &str, account: &str, secret_json: &str) -> Result<(), String> {
         let cmd_line = format_security_add_command(service, account, secret_json)?;
-        let mut child = Command::new("security")
+        let mut child = Command::new(SECURITY_BIN)
             .arg("-i")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("failed to launch macOS `security` binary: {e}"))?;
+            .map_err(|e| format!("failed to launch macOS `{SECURITY_BIN}` binary: {e}"))?;
 
         if let Some(mut stdin) = child.stdin.take() {
             stdin
                 .write_all(cmd_line.as_bytes())
-                .map_err(|e| format!("failed to write to macOS `security` stdin: {e}"))?;
+                .map_err(|e| format!("failed to write to macOS `{SECURITY_BIN}` stdin: {e}"))?;
         } else {
-            return Err("failed to open macOS `security` stdin".to_string());
+            return Err(format!("failed to open macOS `{SECURITY_BIN}` stdin"));
         }
 
         let output = child
             .wait_with_output()
-            .map_err(|e| format!("failed waiting for macOS `security`: {e}"))?;
+            .map_err(|e| format!("failed waiting for macOS `{SECURITY_BIN}`: {e}"))?;
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(format!("macOS keychain store failed: {}", stderr.trim()));
+            return Err(match output.status.code() {
+                Some(code) => format!("macOS keychain store failed (exit {code})"),
+                None => "macOS keychain store failed (terminated by signal)".to_string(),
+            });
         }
         Ok(())
     }
 
     pub(super) fn get(service: &str, account: &str) -> Result<Option<String>, String> {
         validate_no_control_chars("service", service)?;
-        let output = Command::new("security")
+        let output = Command::new(SECURITY_BIN)
             .args(["find-generic-password", "-s", service, "-a", account, "-w"])
             .output()
-            .map_err(|e| format!("failed to launch macOS `security` binary: {e}"))?;
+            .map_err(|e| format!("failed to launch macOS `{SECURITY_BIN}` binary: {e}"))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             if is_macos_not_found(output.status.code(), &stderr) {
@@ -171,10 +183,10 @@ mod platform {
 
     pub(super) fn delete(service: &str, account: &str) -> Result<(), String> {
         validate_no_control_chars("service", service)?;
-        let output = Command::new("security")
+        let output = Command::new(SECURITY_BIN)
             .args(["delete-generic-password", "-s", service, "-a", account])
             .output()
-            .map_err(|e| format!("failed to launch macOS `security` binary: {e}"))?;
+            .map_err(|e| format!("failed to launch macOS `{SECURITY_BIN}` binary: {e}"))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             if is_macos_not_found(output.status.code(), &stderr) {
@@ -193,9 +205,11 @@ mod platform {
 
     use super::{trim_single_trailing_newline, validate_no_control_chars};
 
+    const SECRET_TOOL_BIN: &str = "/usr/bin/secret-tool";
+
     pub(super) fn put(service: &str, account: &str, secret_json: &str) -> Result<(), String> {
         validate_no_control_chars("service", service)?;
-        let mut child = Command::new("secret-tool")
+        let mut child = Command::new(SECRET_TOOL_BIN)
             .args([
                 "store",
                 "--label",
@@ -209,32 +223,34 @@ mod platform {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("failed to launch Linux `secret-tool` binary: {e}"))?;
+            .map_err(|e| format!("failed to launch Linux `{SECRET_TOOL_BIN}` binary: {e}"))?;
 
         if let Some(mut stdin) = child.stdin.take() {
             stdin
                 .write_all(secret_json.as_bytes())
-                .map_err(|e| format!("failed to write to `secret-tool` stdin: {e}"))?;
+                .map_err(|e| format!("failed to write to `{SECRET_TOOL_BIN}` stdin: {e}"))?;
         } else {
-            return Err("failed to open `secret-tool` stdin".to_string());
+            return Err(format!("failed to open `{SECRET_TOOL_BIN}` stdin"));
         }
 
         let output = child
             .wait_with_output()
-            .map_err(|e| format!("failed waiting for `secret-tool`: {e}"))?;
+            .map_err(|e| format!("failed waiting for `{SECRET_TOOL_BIN}`: {e}"))?;
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(format!("Linux keyring store failed: {}", stderr.trim()));
+            return Err(match output.status.code() {
+                Some(code) => format!("Linux keyring store failed (exit {code})"),
+                None => "Linux keyring store failed (terminated by signal)".to_string(),
+            });
         }
         Ok(())
     }
 
     pub(super) fn get(service: &str, account: &str) -> Result<Option<String>, String> {
         validate_no_control_chars("service", service)?;
-        let output = Command::new("secret-tool")
+        let output = Command::new(SECRET_TOOL_BIN)
             .args(["lookup", "service", service, "account", account])
             .output()
-            .map_err(|e| format!("failed to launch Linux `secret-tool` binary: {e}"))?;
+            .map_err(|e| format!("failed to launch Linux `{SECRET_TOOL_BIN}` binary: {e}"))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             if stderr.trim().is_empty() && output.stdout.is_empty() {
@@ -249,10 +265,10 @@ mod platform {
 
     pub(super) fn delete(service: &str, account: &str) -> Result<(), String> {
         validate_no_control_chars("service", service)?;
-        let output = Command::new("secret-tool")
+        let output = Command::new(SECRET_TOOL_BIN)
             .args(["clear", "service", service, "account", account])
             .output()
-            .map_err(|e| format!("failed to launch Linux `secret-tool` binary: {e}"))?;
+            .map_err(|e| format!("failed to launch Linux `{SECRET_TOOL_BIN}` binary: {e}"))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             if stderr.trim().is_empty() {
@@ -346,6 +362,29 @@ mod tests {
             "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain."
         ));
         assert!(!is_macos_not_found(Some(36), "user canceled"));
+    }
+
+    #[test]
+    fn account_key_normalizes_url_before_hashing() {
+        let lower = account_key("https://mcp.example.com/v1").unwrap();
+        let upper = account_key("https://MCP.EXAMPLE.COM/v1").unwrap();
+        assert_eq!(lower, upper);
+    }
+
+    #[test]
+    fn security_add_command_rejects_oversized_secret_without_leaking_bytes() {
+        let secret_marker = "secret-tail-marker-";
+        let payload = format!(
+            "{{\"access_token\":\"{}{}\"}}",
+            "a".repeat(4_500),
+            secret_marker
+        );
+        assert!(payload.len() > 4_096);
+        let err = format_security_add_command("svc", "acct", &payload).unwrap_err();
+        assert_eq!(err, "secret exceeds macOS security -i line limit");
+        assert!(!err.contains("aaaa"));
+        assert!(!err.contains(secret_marker));
+        assert!(!err.contains(&hex::encode(secret_marker)));
     }
 
     #[test]

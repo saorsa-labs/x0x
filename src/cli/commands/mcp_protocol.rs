@@ -6,7 +6,7 @@
 
 use serde_json::{json, Map, Value};
 
-use super::{mcp_events, mcp_tasks};
+use super::mcp_events;
 
 const META_PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const META_CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
@@ -132,7 +132,6 @@ pub(super) fn capabilities(version: ProtocolVersion) -> Value {
             "logging": {},
             "extensions": {
                 mcp_events::EXTENSION_ID: mcp_events::extension_settings(),
-                mcp_tasks::EXTENSION_ID: mcp_tasks::extension_settings(),
             },
         })
     } else {
