@@ -11928,6 +11928,132 @@ mod issue506_local_discovery {
         }
         Ok(())
     }
+
+    #[tokio::test]
+    async fn discover_groups_ranks_by_tier_and_tie_breaks_deterministically() -> anyhow::Result<()>
+    {
+        use x0x::groups::state_commit::GroupGenesis;
+        use x0x::groups::{CachedCardTrust, GroupDiscoverability::PublicDirectory};
+
+        let (state, _dir) = tests::secure_endpoint_test_state().await?;
+
+        let contact_kp = x0x::identity::AgentKeypair::generate()?;
+        let proven_kp = x0x::identity::AgentKeypair::generate()?;
+        let unproven_kp = x0x::identity::AgentKeypair::generate()?;
+        let blocked_kp = x0x::identity::AgentKeypair::generate()?;
+
+        {
+            let mut contacts = state.contacts.write().await;
+            contacts.set_trust(&contact_kp.agent_id(), x0x::contacts::TrustLevel::Known);
+            contacts.set_trust(&blocked_kp.agent_id(), x0x::contacts::TrustLevel::Blocked);
+        }
+
+        // Assign IDs intentionally inverted against tier order so lexicographic
+        // sorting alone would put unproven first and held last.
+        let held_key = "ff".repeat(16);
+        let held_info = local_group(&state, "Tier0Held", &held_key, PublicDirectory);
+        let held_stable = held_info.stable_group_id().to_string();
+        {
+            let mut groups = state.named_groups.write().await;
+            groups.insert(held_key, held_info);
+        }
+
+        let make_card = |kp: &x0x::identity::AgentKeypair,
+                         name: &str,
+                         group_id: String,
+                         revision: u64,
+                         genesis: Option<GroupGenesis>|
+         -> anyhow::Result<x0x::groups::GroupCard> {
+            let mut info = x0x::groups::GroupInfo::new(
+                name.to_string(),
+                "ranking test".to_string(),
+                kp.agent_id(),
+                group_id,
+                x0x::groups::GroupPolicy {
+                    discoverability: PublicDirectory,
+                    ..x0x::groups::GroupPolicy::default()
+                },
+            );
+            info.revision = revision;
+            if let Some(g) = genesis {
+                info.created_at = g.created_at;
+                info.genesis = Some(g);
+            }
+            let card = info
+                .to_signed_group_card(kp)?
+                .expect("public group yields signed card");
+            Ok(card)
+        };
+
+        let proven_hex = hex::encode(proven_kp.agent_id().as_bytes());
+        let now_ms = now_millis_u64();
+        let g_low = GroupGenesis::new(proven_hex.clone(), now_ms.saturating_sub(20_000));
+        let g_high = GroupGenesis::new(proven_hex, now_ms.saturating_sub(10_000));
+
+        let contact_card = make_card(&contact_kp, "Tier1Contact", "ee".repeat(16), 1, None)?;
+        let proven_low_rev = make_card(
+            &proven_kp,
+            "Tier2ProvenLow",
+            g_low.group_id.clone(),
+            1,
+            Some(g_low),
+        )?;
+        let proven_high_rev = make_card(
+            &proven_kp,
+            "Tier2ProvenHigh",
+            g_high.group_id.clone(),
+            5,
+            Some(g_high),
+        )?;
+        let unproven_a = make_card(&unproven_kp, "Tier3UnprovenA", "00".repeat(16), 10, None)?;
+        let unproven_b = make_card(&unproven_kp, "Tier3UnprovenB", "11".repeat(16), 10, None)?;
+        let blocked_card = make_card(&blocked_kp, "Tier3Blocked", "0a".repeat(16), 99, None)?;
+
+        assert!(proven_high_rev.is_genesis_proven());
+        assert!(proven_low_rev.is_genesis_proven());
+        assert!(!contact_card.is_genesis_proven());
+        assert!(!unproven_a.is_genesis_proven());
+
+        {
+            let mut cache = state.group_card_cache.write().await;
+            let mut trust = state.group_card_trust.write().await;
+            for (card, t) in [
+                (&contact_card, CachedCardTrust::OwnerSigned),
+                (&proven_low_rev, CachedCardTrust::OwnerSigned),
+                (&proven_high_rev, CachedCardTrust::OwnerSigned),
+                (&unproven_a, CachedCardTrust::Unproven),
+                (&unproven_b, CachedCardTrust::Unproven),
+                (&blocked_card, CachedCardTrust::Unproven),
+            ] {
+                cache.insert(card.group_id.clone(), card.clone());
+                trust.insert(card.group_id.clone(), t);
+            }
+        }
+
+        let (status, body) = discover_groups_response(&state).await?;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let got: Vec<&str> = body["groups"]
+            .as_array()
+            .expect("groups array")
+            .iter()
+            .filter_map(|c| c["name"].as_str())
+            .collect();
+
+        assert_eq!(
+            got,
+            vec![
+                "Tier0Held",
+                "Tier1Contact",
+                "Tier2ProvenHigh",
+                "Tier2ProvenLow",
+                "Tier3Blocked",
+                "Tier3UnprovenA",
+                "Tier3UnprovenB",
+            ],
+            "expected held > contact > proven (rev desc) > unproven/blocked (rev desc, group_id asc); held_stable={held_stable}"
+        );
+        Ok(())
+    }
 }
 
 async fn maybe_publish_group_card_after_state_change(state: &AppState, group_id: &str) {
@@ -44618,6 +44744,43 @@ pub(in crate::server) async fn cancel_join_request(
 }
 
 const DISCOVER_GROUPS_MAX_LIMIT: usize = 500;
+const DISCOVER_GROUPS_TIER3_UNBOUNDED_CAP: usize = 100;
+
+fn is_trusted_or_known_contact(contacts: &x0x::contacts::ContactStore, agent_hex: &str) -> bool {
+    parse_agent_id_hex(agent_hex)
+        .map(|id| {
+            matches!(
+                contacts.trust_level(&id),
+                TrustLevel::Trusted | TrustLevel::Known
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn discover_group_tier(
+    card: &x0x::groups::GroupCard,
+    is_local: bool,
+    is_contact: bool,
+    trust: Option<&x0x::groups::CachedCardTrust>,
+) -> u8 {
+    if is_local {
+        0
+    } else if is_contact {
+        1
+    } else if card.is_genesis_proven()
+        && matches!(
+            trust,
+            Some(
+                x0x::groups::CachedCardTrust::OwnerSigned
+                    | x0x::groups::CachedCardTrust::Delegated { .. }
+            )
+        )
+    {
+        2
+    } else {
+        3
+    }
+}
 
 struct DiscoverGroupsQuery {
     q: Option<String>,
@@ -44738,6 +44901,7 @@ pub(in crate::server) async fn discover_groups(
     };
 
     let mut cards: HashMap<String, x0x::groups::GroupCard> = HashMap::new();
+    let mut card_trusts: HashMap<String, x0x::groups::CachedCardTrust> = HashMap::new();
     let mut local_card_ids: HashSet<String> = HashSet::new();
     let now_ms = now_millis_u64();
     {
@@ -44766,7 +44930,8 @@ pub(in crate::server) async fn discover_groups(
             }
         }
     }
-    let mut merge_card = |card: &x0x::groups::GroupCard| {
+    let mut merge_card = |card: &x0x::groups::GroupCard,
+                          trust: Option<&x0x::groups::CachedCardTrust>| {
         if local_card_ids.contains(&card.group_id) {
             return;
         }
@@ -44783,10 +44948,21 @@ pub(in crate::server) async fn discover_groups(
         match entry {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert(card.clone());
+                if let Some(t) = trust {
+                    card_trusts.insert(card.group_id.clone(), t.clone());
+                }
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
                 if card.supersedes(o.get()) {
                     o.insert(card.clone());
+                    match trust {
+                        Some(t) => {
+                            card_trusts.insert(card.group_id.clone(), t.clone());
+                        }
+                        None => {
+                            card_trusts.remove(&card.group_id);
+                        }
+                    }
                 }
             }
         }
@@ -44802,14 +44978,17 @@ pub(in crate::server) async fn discover_groups(
             now_millis_u64(),
             Some(&held_keys),
         );
-        for card in card_cache.values() {
-            merge_card(card);
+        for (key, card) in card_cache.iter() {
+            merge_card(card, card_trust.get(key));
         }
     }
     {
         let shard_cache = state.directory_cache.read().await;
         for card in shard_cache.iter_all() {
-            merge_card(card);
+            let trust = shard_cache
+                .get_with_trust(&card.group_id)
+                .and_then(|(_, t)| t);
+            merge_card(card, trust);
         }
     }
     let mut list: Vec<x0x::groups::GroupCard> = cards.into_values().collect();
@@ -44834,9 +45013,47 @@ pub(in crate::server) async fn discover_groups(
             })
         });
     }
-    list.sort_by(|a, b| a.group_id.cmp(&b.group_id));
+    let tiers: HashMap<String, u8> = {
+        let contacts = state.contacts.read().await;
+        list.iter()
+            .map(|c| {
+                let is_local = local_card_ids.contains(&c.group_id);
+                let is_contact = is_trusted_or_known_contact(&contacts, &c.authority_agent_id)
+                    || is_trusted_or_known_contact(&contacts, &c.owner_agent_id);
+                let tier =
+                    discover_group_tier(c, is_local, is_contact, card_trusts.get(&c.group_id));
+                (c.group_id.clone(), tier)
+            })
+            .collect()
+    };
+    list.sort_by(|a, b| {
+        let ta = tiers.get(&a.group_id).copied().unwrap_or(3);
+        let tb = tiers.get(&b.group_id).copied().unwrap_or(3);
+        ta.cmp(&tb)
+            .then_with(|| b.revision.cmp(&a.revision))
+            .then_with(|| a.group_id.cmp(&b.group_id))
+    });
+    if query.limit.is_none() {
+        let mut tier3_kept = 0usize;
+        list.retain(|c| {
+            if tiers.get(&c.group_id).copied().unwrap_or(3) < 3 {
+                return true;
+            }
+            if tier3_kept < DISCOVER_GROUPS_TIER3_UNBOUNDED_CAP {
+                tier3_kept += 1;
+                true
+            } else {
+                false
+            }
+        });
+    }
     if let Some(cursor) = query.after.as_deref() {
-        list.retain(|c| c.group_id.as_str() > cursor);
+        if let Some(pos) = list.iter().position(|c| c.group_id.as_str() == cursor) {
+            list.drain(..=pos);
+        } else {
+            // Cursor no longer present: fall back to lexicographic filter so callers never loop.
+            list.retain(|c| c.group_id.as_str() > cursor);
+        }
     }
     let next_after = match query.limit {
         Some(lim) if list.len() > lim => {
