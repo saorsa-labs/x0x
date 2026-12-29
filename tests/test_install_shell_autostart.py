@@ -2245,6 +2245,7 @@ class InstallShellLibcAndAutostartTests(unittest.TestCase):
         probe_script: str | None = None,
         installed_x0x_script: str | None = None,
         autostart_rc: int = 0,
+        tar_script: str | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
         fake_bin = tmp / "fake-bin"
         archive_dir = tmp / "archive" / f"x0x-{platform}"
@@ -2263,6 +2264,8 @@ class InstallShellLibcAndAutostartTests(unittest.TestCase):
             text, code, to_stderr = ldd_output
             fake_ldd(fake_bin, text, exit_code=code, to_stderr=to_stderr)
         write_executable(fake_bin / "sleep", "#!/usr/bin/env sh\nexit 0\n")
+        if tar_script is not None:
+            write_executable(fake_bin / "tar", tar_script)
 
         if installed_x0x_script is not None:
             install_bin = home / ".local" / "bin"
@@ -2518,6 +2521,32 @@ esac
                 self.assertIn("will not start on boot", result.stderr)
                 self.assertIn("Try:", result.stdout)
                 self.assertIn("x0x is not on your PATH yet.", result.stdout)
+
+
+    def test_unpack_failure_is_not_reported_as_tampering(self) -> None:
+        tar_script = (
+            "#!/usr/bin/env sh\n"
+            "echo 'tar: x0x-linux-x64-gnu/x0x: Cannot change ownership to uid 1001, gid 1001: Invalid argument' >&2\n"
+            "echo 'tar: Exiting with failure status due to previous errors' >&2\n"
+            "exit 2\n"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, home, _fetched = self._run_install_with_env(
+                Path(tmpdir),
+                platform="linux-x64-gnu",
+                target_triple="x86_64-unknown-linux-gnu",
+                args=["--no-start"],
+                glibc="2.39",
+                tar_script=tar_script,
+            )
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 1, output)
+            self.assertIn("Cannot change ownership", result.stderr)
+            self.assertIn("could not unpack", result.stderr)
+            self.assertIn("local extraction problem", result.stderr)
+            self.assertNotIn("tampered", output)
+            self.assertNotIn("VERIFICATION FAILED", output)
+            self.assertFalse((home / ".local" / "bin" / "x0x").exists())
 
 
 class InstallShellSupervisorHandoverTests(unittest.TestCase):
