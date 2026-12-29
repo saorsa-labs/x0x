@@ -101,6 +101,7 @@ def render_install_block(facts: dict[str, Any]) -> str:
     desc_map = {
         "--name": "named instance",
         "--no-start": "install without starting",
+        "--version": "install a specific stable release",
         "--verify-only": "download and verify only",
         "--autostart": "start on boot",
     }

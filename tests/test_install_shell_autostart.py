@@ -157,14 +157,32 @@ def fake_curl_script(files_dir: Path, archive: Path, health_result: str) -> str:
     fallback for API GETs."""
     return f"""#!/usr/bin/env sh
 OUT=""
+HDR=""
 URL=""
 while [ $# -gt 0 ]; do
     case "$1" in
         -o) shift; OUT="$1" ;;
+        -D) shift; HDR="$1" ;;
         http*) URL="$1" ;;
     esac
     shift
 done
+if [ -n "$HDR" ]; then
+    case "$URL" in
+        *github.com/*/releases/latest)
+            LATEST_TAG=""
+            if [ -f "{files_dir / 'latest.json'}" ]; then
+                LATEST_TAG=$(awk -F '"' '/"tag_name"/ {{ print $4; exit }}' "{files_dir / 'latest.json'}")
+            fi
+            if [ -n "$LATEST_TAG" ]; then
+                printf "HTTP/2 302\r\nlocation: https://github.com/saorsa-labs/x0x/releases/tag/%s\r\n\r\n" "$LATEST_TAG" > "$HDR"
+            else
+                printf "HTTP/2 200\r\n\r\n" > "$HDR"
+            fi
+            exit 0
+            ;;
+    esac
+fi
 if [ -n "$OUT" ]; then
     case "$URL" in
         *api.github.com/repos/*releases/latest) cat "{files_dir / 'latest.json'}" > "$OUT"; exit 0 ;;
@@ -449,7 +467,7 @@ exit 1
                 result, fetched, _home = self._run_flags_only(args)
                 self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
                 self.assertNotIn("unknown option", result.stderr)
-                self.assertIn("Error: download failed:", result.stderr)
+                self.assertIn("Error: could not find the latest x0x release", result.stderr)
                 self.assertTrue(fetched.exists(), result.stderr + result.stdout)
 
     def test_missing_daemon_binary_fails_before_starting_stale_daemon(self) -> None:
@@ -1420,15 +1438,33 @@ class InstallShellPinnedReleaseTests(unittest.TestCase):
             fake_bin / "curl",
             f"""#!/usr/bin/env sh
 OUT=""
+HDR=""
 URL=""
 while [ $# -gt 0 ]; do
     case "$1" in
         -o) shift; OUT="$1" ;;
+        -D) shift; HDR="$1" ;;
         http*) URL="$1" ;;
     esac
     shift
 done
 printf '%s\\n' "$URL" >> "{urls_log}"
+if [ -n "$HDR" ]; then
+    case "$URL" in
+        *github.com/*/releases/latest)
+            LATEST_TAG=""
+            if [ -f "{files_dir / 'latest.json'}" ]; then
+                LATEST_TAG=$(awk -F '"' '/"tag_name"/ {{ print $4; exit }}' "{files_dir / 'latest.json'}")
+            fi
+            if [ -n "$LATEST_TAG" ]; then
+                printf "HTTP/2 302\r\nlocation: https://github.com/saorsa-labs/x0x/releases/tag/%s\r\n\r\n" "$LATEST_TAG" > "$HDR"
+            else
+                printf "HTTP/2 200\r\n\r\n" > "$HDR"
+            fi
+            exit 0
+            ;;
+    esac
+fi
 case "$URL" in
     *api.github.com*)
         echo "unexpected releases/latest API call: $URL" >&2
@@ -1669,15 +1705,33 @@ class InstallShellTestBaseUrlOverrideTests(unittest.TestCase):
             fake_bin / "curl",
             f"""#!/usr/bin/env sh
 OUT=""
+HDR=""
 URL=""
 while [ $# -gt 0 ]; do
     case "$1" in
         -o) shift; OUT="$1" ;;
+        -D) shift; HDR="$1" ;;
         http*|https*|file*) URL="$1" ;;
     esac
     shift
 done
 printf '%s\\n' "$URL" >> "{urls_log}"
+if [ -n "$HDR" ]; then
+    case "$URL" in
+        *github.com/*/releases/latest)
+            LATEST_TAG=""
+            if [ -f "{files_dir / 'latest.json'}" ]; then
+                LATEST_TAG=$(awk -F '"' '/"tag_name"/ {{ print $4; exit }}' "{files_dir / 'latest.json'}")
+            fi
+            if [ -n "$LATEST_TAG" ]; then
+                printf "HTTP/2 302\r\nlocation: https://github.com/saorsa-labs/x0x/releases/tag/%s\r\n\r\n" "$LATEST_TAG" > "$HDR"
+            else
+                printf "HTTP/2 200\r\n\r\n" > "$HDR"
+            fi
+            exit 0
+            ;;
+    esac
+fi
 if [ -n "$OUT" ]; then
     case "$URL" in
 {missing_cases}        *api.github.com/repos/*/releases/latest|*latest.json) cat "{files_dir / 'latest.json'}" > "$OUT"; exit 0 ;;
@@ -1741,7 +1795,7 @@ exit 1
             self.assertEqual(
                 urls,
                 [
-                    "https://api.github.com/repos/saorsa-labs/x0x/releases/latest",
+                    "https://github.com/saorsa-labs/x0x/releases/latest",
                     f"https://github.com/saorsa-labs/x0x/releases/download/v0.48.0/{archive.name}",
                     f"https://github.com/saorsa-labs/x0x/releases/download/v0.48.0/{archive.name}.sha256",
                     "https://github.com/saorsa-labs/x0x/releases/download/v0.48.0/release-manifest.json",
@@ -2164,7 +2218,13 @@ exit "$rc"
             curl_lines = curl_log.read_text(encoding="utf-8").splitlines()
             self.assertTrue(curl_lines)
             for line in curl_lines:
-                self.assertIn("-sfL", line)
+                if line.endswith("https://github.com/saorsa-labs/x0x/releases/latest"):
+                    # The latest-tag lookup reads the redirect itself.
+                    args = line.split()
+                    self.assertIn("-sf", args)
+                    self.assertNotIn("-sfL", args)
+                else:
+                    self.assertIn("-sfL", line)
                 self.assertNotIn("--max-redirs", line)
                 self.assertNotIn("--proto-redir", line)
 
@@ -2316,15 +2376,33 @@ printf '%s' "test-token" > "$DIR/api-token"
             fake_bin / "curl",
             f"""#!/usr/bin/env sh
 OUT=""
+HDR=""
 URL=""
 while [ $# -gt 0 ]; do
     case "$1" in
         -o) shift; OUT="$1" ;;
+        -D) shift; HDR="$1" ;;
         http*) URL="$1" ;;
     esac
     shift
 done
 printf '%s\\n' "$URL" >> "{fetched}"
+if [ -n "$HDR" ]; then
+    case "$URL" in
+        *github.com/*/releases/latest)
+            LATEST_TAG=""
+            if [ -f "{files_dir / 'latest.json'}" ]; then
+                LATEST_TAG=$(awk -F '"' '/"tag_name"/ {{ print $4; exit }}' "{files_dir / 'latest.json'}")
+            fi
+            if [ -n "$LATEST_TAG" ]; then
+                printf "HTTP/2 302\r\nlocation: https://github.com/saorsa-labs/x0x/releases/tag/%s\r\n\r\n" "$LATEST_TAG" > "$HDR"
+            else
+                printf "HTTP/2 200\r\n\r\n" > "$HDR"
+            fi
+            exit 0
+            ;;
+    esac
+fi
 if [ -n "$OUT" ]; then
     case "$URL" in
         *api.github.com/repos/*releases/latest) cat "{files_dir / 'latest.json'}" > "$OUT"; exit 0 ;;
@@ -3384,6 +3462,176 @@ exit 0
                 self.assertIn("Note: kept existing service supervisor", result.stderr)
                 self.assertNotIn("could not configure autostart on boot", result.stderr)
                 self.assertNotIn("will not start on boot", result.stderr)
+
+
+class InstallShellReleaseRedirectTests(unittest.TestCase):
+    """Latest-release discovery through the github.com redirect."""
+
+    def parse(self, headers: str) -> str:
+        source = INSTALL_SH.read_text(encoding="utf-8")
+        start = source.index("release_tag_from_location() {")
+        end = source.index("\n}\n", start) + 3
+        result = subprocess.run(
+            ["sh", "-c", source[start:end] + "\nrelease_tag_from_location\n"],
+            input=headers,
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip()
+
+    def test_location_header_to_tag(self) -> None:
+        base = "https://github.com/saorsa-labs/x0x/releases/tag/"
+        cases = (
+            (f"HTTP/2 302\r\nlocation: {base}v0.73.0\r\n\r\n", "v0.73.0"),
+            (f"Location: {base}v0.73.0/\r\n", "v0.73.0"),
+            ("LOCATION:/saorsa-labs/x0x/releases/tag/v0.73.0/\n", "v0.73.0"),
+            (f"Location: {base}v0.73.0?from=latest#notes\n", "v0.73.0"),
+            ("HTTP/2 200\r\nserver: github.com\r\n\r\n", ""),
+            ("", ""),
+            ("Location: https://github.com/saorsa-labs/x0x/releases\r\n", ""),
+            ("Location: https://github.com/saorsa-labs/x0x/releases/tag/\r\n", ""),
+            (f"Location: {base}v0.73.0/extra\r\n", ""),
+        )
+        for headers, expected in cases:
+            with self.subTest(headers=headers):
+                self.assertEqual(self.parse(headers), expected)
+
+    def run_lookup(self, *, redirect: str, api: str = "fail", token: dict | None = None,
+                   args: list[str] | None = None, pinned: str | None = None):
+        """Run the installer with a stub curl and stop at the first asset download."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            fake_bin = tmp / "bin"
+            fake_bin.mkdir()
+            home = tmp / "home"
+            home.mkdir()
+            fake_uname(fake_bin)
+            log = tmp / "calls.jsonl"
+            stub = fake_bin / "curl"
+            stub.write_text(
+                f"#!{sys.executable}\n"
+                + "import json, os, sys\n"
+                + "args = sys.argv[1:]\n"
+                + f"log = {str(log)!r}\n"
+                + "with open(log, 'a') as f: f.write(json.dumps(args) + '\\n')\n"
+                + "url = next((a for a in args if a.startswith('http')), '')\n"
+                + "out = args[args.index('-o') + 1] if '-o' in args else None\n"
+                + "if url == 'https://github.com/saorsa-labs/x0x/releases/latest':\n"
+                + "    mode = os.environ['STUB_REDIRECT']\n"
+                + "    if mode == 'fail': sys.exit(7)\n"
+                + "    hdr = args[args.index('-D') + 1]\n"
+                + "    with open(hdr, 'w', newline='') as f:\n"
+                + "        if mode == 'missing': f.write('HTTP/2 200\\r\\n\\r\\n')\n"
+                + "        else: f.write('HTTP/2 302\\r\\nlocation: https://github.com/saorsa-labs/x0x/releases/tag/' + mode + '\\r\\n\\r\\n')\n"
+                + "    sys.exit(0)\n"
+                + "if url == 'https://api.github.com/repos/saorsa-labs/x0x/releases/latest':\n"
+                + "    if os.environ['STUB_API'] == 'fail': sys.exit(22)\n"
+                + "    with open(out, 'w') as f: f.write(json.dumps({'tag_name': os.environ['STUB_API']}))\n"
+                + "    sys.exit(0)\n"
+                + "sys.exit(22)\n",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            write_executable(fake_bin / "sleep", "#!/bin/sh\nexit 0\n")
+            script = INSTALL_SH
+            if pinned is not None:
+                script = tmp / "install.sh"
+                script.write_text(
+                    INSTALL_SH.read_text(encoding="utf-8").replace("@X0X_INSTALL_TAG@", pinned, 1),
+                    encoding="utf-8",
+                )
+            env = {
+                "HOME": str(home),
+                "X0X_HOME": str(home / ".x0x"),
+                "PATH": f"{fake_bin}{os.pathsep}{installer_tools(tmp)}",
+                "TMPDIR": str(tmp),
+                "STUB_REDIRECT": redirect,
+                "STUB_API": api,
+            }
+            env.update(token or {})
+            result = subprocess.run(
+                ["sh", str(script), "--verify-only", *(args or [])],
+                env=env, stdin=subprocess.DEVNULL, text=True,
+                capture_output=True, timeout=30,
+            )
+            calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+            urls = [next((a for a in c if a.startswith("http")), "") for c in calls]
+            return result, calls, urls
+
+    def test_redirect_pins_downloads_without_api(self) -> None:
+        for redirect in ("v0.73.0", "v0.73.0/"):
+            with self.subTest(redirect=redirect):
+                result, calls, urls = self.run_lookup(
+                    redirect=redirect, token={"GITHUB_TOKEN": "test-token"}
+                )
+                self.assertEqual(urls[0], "https://github.com/saorsa-labs/x0x/releases/latest", result.stderr)
+                self.assertIn("-D", calls[0])
+                self.assertFalse(any("L" in a for a in calls[0] if a.startswith("-s")))
+                self.assertFalse(any("api.github.com" in u for u in urls), urls)
+                self.assertTrue(
+                    urls[1].startswith("https://github.com/saorsa-labs/x0x/releases/download/v0.73.0/"),
+                    urls,
+                )
+                self.assertFalse(any("test-token" in a for c in calls for a in c))
+
+    def test_failed_redirect_falls_back_to_authenticated_api(self) -> None:
+        for token, expected in (
+            ({"GITHUB_TOKEN": "first", "GH_TOKEN": "second"}, "Authorization: Bearer first"),
+            ({"GH_TOKEN": "second"}, "Authorization: Bearer second"),
+            ({}, None),
+        ):
+            for redirect in ("fail", "missing"):
+                with self.subTest(token=token, redirect=redirect):
+                    result, calls, urls = self.run_lookup(redirect=redirect, api="v0.72.0", token=token)
+                    self.assertEqual(
+                        urls[:2],
+                        [
+                            "https://github.com/saorsa-labs/x0x/releases/latest",
+                            "https://api.github.com/repos/saorsa-labs/x0x/releases/latest",
+                        ],
+                        result.stderr,
+                    )
+                    auth = [a for a in calls[1] if a.startswith("Authorization:")]
+                    self.assertEqual(auth, [expected] if expected else [])
+                    self.assertTrue(
+                        urls[2].startswith("https://github.com/saorsa-labs/x0x/releases/download/v0.72.0/")
+                    )
+                    self.assertFalse(
+                        any(a.startswith("Authorization:") for i, c in enumerate(calls) if i != 1 for a in c)
+                    )
+
+    def test_all_lookups_failing_prints_one_clear_error(self) -> None:
+        result, _, urls = self.run_lookup(redirect="missing")
+        self.assertNotEqual(result.returncode, 0)
+        errors = [line for line in result.stderr.splitlines() if line.startswith("Error:")]
+        self.assertEqual(len(errors), 1, result.stderr)
+        for text in ("could not find the latest x0x release", "GitHub rate-limiting",
+                     "network problem", "Try again in a few minutes", "--version v0.73.0"):
+            self.assertIn(text, errors[0])
+        self.assertFalse(any("/releases/download/" in u for u in urls))
+
+    def test_pinned_and_explicit_versions_skip_lookup(self) -> None:
+        for args, pinned in (
+            ([], "v0.64.0"),
+            (["--version", "v0.64.0"], None),
+            (["--version=0.64.0"], None),
+        ):
+            with self.subTest(args=args, pinned=pinned):
+                result, _, urls = self.run_lookup(redirect="fail", args=args, pinned=pinned)
+                self.assertTrue(urls, result.stderr)
+                self.assertTrue(
+                    all(u.startswith("https://github.com/saorsa-labs/x0x/releases/download/v0.64.0/") for u in urls),
+                    urls,
+                )
+
+    def test_invalid_explicit_version_downloads_nothing(self) -> None:
+        for args in (["--version"], ["--version", "../main"], ["--version", "v1.2.3-rc.1"]):
+            with self.subTest(args=args):
+                result, _, urls = self.run_lookup(redirect="v0.73.0", args=args)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(urls, [])
 
 
 if __name__ == "__main__":

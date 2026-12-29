@@ -14,8 +14,13 @@ use super::manifest::{
 use super::signature::RELEASE_SIGNING_KEY;
 use super::ReleaseError;
 
-/// Default GitHub API base URL.
+/// Default GitHub API base URL. Used only as a last-resort fallback: the
+/// unauthenticated API allows 60 requests an hour per IP.
 const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
+
+/// Default github.com base URL. Release pages and downloads there are not
+/// subject to the API rate limit.
+const DEFAULT_GITHUB_WEB_BASE: &str = "https://github.com";
 
 /// Test-only override of [`DEFAULT_GITHUB_API_BASE`] (issue #1086): lets the
 /// server readiness test point every update fetch at a loopback black hole.
@@ -30,6 +35,23 @@ pub static TEST_API_BASE_OVERRIDE: std::sync::Mutex<Option<String>> = std::sync:
 #[cfg(not(any(test, feature = "test-api-base-override")))]
 fn github_api_base() -> String {
     DEFAULT_GITHUB_API_BASE.to_string()
+}
+
+/// Resolve the github.com base URL for release redirects, the releases feed
+/// and tag-pinned downloads. The same test-only override replaces it, so a
+/// test never reaches github.com.
+#[cfg(not(any(test, feature = "test-api-base-override")))]
+fn github_web_base() -> String {
+    DEFAULT_GITHUB_WEB_BASE.to_string()
+}
+
+#[cfg(any(test, feature = "test-api-base-override"))]
+fn github_web_base() -> String {
+    TEST_API_BASE_OVERRIDE
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .unwrap_or_else(|| DEFAULT_GITHUB_WEB_BASE.to_string())
 }
 
 #[cfg(any(test, feature = "test-api-base-override"))]
@@ -84,6 +106,11 @@ pub struct UpgradeMonitor {
     repo: String,
     /// Base URL for GitHub API requests ([`github_api_base`]).
     api_base: String,
+    /// Base URL for github.com release pages and downloads ([`github_web_base`]).
+    web_base: String,
+    /// Client that does not follow redirects, so the `releases/latest`
+    /// redirect's `Location` header can be read.
+    no_redirect_client: Client,
     current_version: Version,
     client: Client,
     include_prereleases: bool,
@@ -105,10 +132,18 @@ impl UpgradeMonitor {
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| format!("failed to build HTTP client: {e}"))?;
+        let no_redirect_client = Client::builder()
+            .user_agent(format!("{binary_name}/{current_version}"))
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| format!("failed to build HTTP client: {e}"))?;
 
         Ok(Self {
             repo: repo.to_string(),
             api_base: github_api_base(),
+            web_base: github_web_base(),
+            no_redirect_client,
             current_version: version,
             client,
             include_prereleases: false,
@@ -196,31 +231,136 @@ impl UpgradeMonitor {
     }
 
     /// Fetch the latest GitHub release metadata, respecting the prereleases flag.
+    ///
+    /// The stable channel reads the tag from the `github.com/<repo>/releases/latest`
+    /// redirect, and the prerelease channel from the `github.com/<repo>/releases.atom`
+    /// feed. Neither goes through api.github.com, whose unauthenticated limit is
+    /// 60 requests an hour per IP. The API is only a last resort.
     async fn fetch_latest_github_release(&self) -> Result<GitHubRelease, ReleaseError> {
-        if self.include_prereleases {
-            self.fetch_latest_release_including_prereleases()
-                .await
-                .map_err(ReleaseError::ManifestFetchFailed)
+        let primary = if self.include_prereleases {
+            self.latest_tag_from_feed().await
         } else {
-            let api_url = format!("{}/repos/{}/releases/latest", self.api_base, self.repo);
-            debug!("Checking for updates from: {}", api_url);
-            self.client
-                .get(&api_url)
-                .send()
-                .await
-                .map_err(|e| {
-                    ReleaseError::ManifestFetchFailed(format!("GitHub API request failed: {e}"))
-                })?
-                .error_for_status()
-                .map_err(|e| ReleaseError::ManifestFetchFailed(format!("GitHub API error: {e}")))?
-                .json::<GitHubRelease>()
-                .await
-                .map_err(|e| {
-                    ReleaseError::ManifestFetchFailed(format!(
-                        "Failed to parse GitHub release: {e}"
-                    ))
-                })
+            self.latest_tag_from_redirect().await
+        };
+        let primary_error = match primary {
+            Ok(tag) => {
+                let base = format!(
+                    "{}/{}/releases/download/{}",
+                    self.web_base.trim_end_matches('/'),
+                    self.repo,
+                    tag
+                );
+                let assets = ["release-manifest.json", "release-manifest.json.sig"]
+                    .into_iter()
+                    .map(|name| GitHubAsset {
+                        name: name.to_string(),
+                        browser_download_url: format!("{base}/{name}"),
+                    })
+                    .collect();
+                return Ok(GitHubRelease {
+                    tag_name: tag,
+                    body: None,
+                    assets,
+                });
+            }
+            Err(e) => e,
+        };
+        debug!("github.com release lookup failed ({primary_error}); trying the GitHub API");
+        let fallback = if self.include_prereleases {
+            self.fetch_latest_release_including_prereleases().await
+        } else {
+            self.fetch_latest_release_from_api().await
+        };
+        fallback.map_err(|api_error| {
+            ReleaseError::ManifestFetchFailed(format!(
+                "could not find the latest release: {primary_error}; GitHub API fallback failed: {api_error}. This is usually GitHub rate-limiting or a network problem; try again in a few minutes, or install an explicit version with the installer (for example --version v0.73.0)"
+            ))
+        })
+    }
+
+    /// Read the latest stable tag from the `releases/latest` redirect.
+    async fn latest_tag_from_redirect(&self) -> Result<String, String> {
+        let url = format!(
+            "{}/{}/releases/latest",
+            self.web_base.trim_end_matches('/'),
+            self.repo
+        );
+        debug!("Checking for updates from: {}", url);
+        let response = self
+            .no_redirect_client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("releases/latest redirect request failed: {e}"))?;
+        if !response.status().is_redirection() {
+            return Err(format!(
+                "releases/latest answered {} instead of a redirect",
+                response.status()
+            ));
         }
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok());
+        release_tag_from_location(location)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                format!(
+                    "releases/latest redirect had no release tag in its Location header ({})",
+                    location.unwrap_or("missing")
+                )
+            })
+    }
+
+    /// Read the newest release tag, prereleases included, from the releases feed.
+    async fn latest_tag_from_feed(&self) -> Result<String, String> {
+        let url = format!(
+            "{}/{}/releases.atom",
+            self.web_base.trim_end_matches('/'),
+            self.repo
+        );
+        debug!("Checking for updates (including prereleases) from: {}", url);
+        let body = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("releases feed request failed: {e}"))?
+            .error_for_status()
+            .map_err(|e| format!("releases feed error: {e}"))?
+            .text()
+            .await
+            .map_err(|e| format!("releases feed read failed: {e}"))?;
+        first_release_tag_in_feed(&body)
+            .map(str::to_string)
+            .ok_or_else(|| "releases feed named no release tag".to_string())
+    }
+
+    /// Last-resort GitHub API lookup of the latest stable release.
+    async fn fetch_latest_release_from_api(&self) -> Result<GitHubRelease, String> {
+        let api_url = format!("{}/repos/{}/releases/latest", self.api_base, self.repo);
+        self.api_get(&api_url)
+            .await?
+            .json::<GitHubRelease>()
+            .await
+            .map_err(|e| format!("Failed to parse GitHub release: {e}"))
+    }
+
+    /// GET an API URL, sending GITHUB_TOKEN or GH_TOKEN when one is set.
+    async fn api_get(&self, api_url: &str) -> Result<reqwest::Response, String> {
+        let mut request = self.client.get(api_url);
+        // Never send the token anywhere except the GitHub API.
+        if self.api_base == DEFAULT_GITHUB_API_BASE {
+            if let Some(token) = github_token() {
+                request = request.bearer_auth(token);
+            }
+        }
+        request
+            .send()
+            .await
+            .map_err(|e| format!("GitHub API request failed: {e}"))?
+            .error_for_status()
+            .map_err(|e| format!("GitHub API error: {e}"))
     }
 
     /// Fetch and verify the signed release manifest from a GitHub release.
@@ -260,10 +400,12 @@ impl UpgradeMonitor {
                     "release missing release-manifest.json.sig".into(),
                 )
             })?;
+        let manifest_url = &manifest_asset.browser_download_url;
+        let sig_url = &sig_asset.browser_download_url;
 
         let manifest_bytes = self
             .client
-            .get(&manifest_asset.browser_download_url)
+            .get(manifest_url)
             .send()
             .await
             .map_err(|e| ReleaseError::ManifestFetchFailed(e.to_string()))?
@@ -275,7 +417,7 @@ impl UpgradeMonitor {
 
         let sig_bytes = self
             .client
-            .get(&sig_asset.browser_download_url)
+            .get(sig_url)
             .send()
             .await
             .map_err(|e| ReleaseError::ManifestFetchFailed(e.to_string()))?
@@ -309,13 +451,8 @@ impl UpgradeMonitor {
         );
 
         let releases: Vec<GitHubRelease> = self
-            .client
-            .get(&api_url)
-            .send()
-            .await
-            .map_err(|e| format!("GitHub API request failed: {e}"))?
-            .error_for_status()
-            .map_err(|e| format!("GitHub API error: {e}"))?
+            .api_get(&api_url)
+            .await?
             .json()
             .await
             .map_err(|e| format!("Failed to parse GitHub releases: {e}"))?;
@@ -353,6 +490,57 @@ pub(crate) fn version_when_not_newer(
     } else {
         Ok(None)
     }
+}
+
+/// GitHub token for the last-resort API fallback, from `GITHUB_TOKEN` or `GH_TOKEN`.
+fn github_token() -> Option<String> {
+    ["GITHUB_TOKEN", "GH_TOKEN"].into_iter().find_map(|name| {
+        std::env::var(name)
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    })
+}
+
+/// Release tag named by a `releases/tag/<tag>` Location header.
+///
+/// Accepts absolute or relative Locations, a trailing slash, and a query or
+/// fragment. `None` when the header is missing or names no tag. The tag is
+/// only a lookup hint: it must be a plain path segment, and the signed
+/// manifest still decides whether the release is eligible.
+pub fn release_tag_from_location(location: Option<&str>) -> Option<&str> {
+    let location = location?.trim();
+    let location = location.split(['?', '#']).next().unwrap_or("");
+    let location = location.strip_suffix('/').unwrap_or(location);
+    let (before, tag) = location.rsplit_once('/')?;
+    if !before.ends_with("/releases/tag") && before != "releases/tag" {
+        return None;
+    }
+    let plain = !tag.is_empty()
+        && tag != "."
+        && tag != ".."
+        && tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'));
+    plain.then_some(tag)
+}
+
+/// First release tag linked from a GitHub `releases.atom` feed, which lists
+/// the newest release first and includes prereleases.
+pub fn first_release_tag_in_feed(feed: &str) -> Option<&str> {
+    let mut rest = feed;
+    while let Some(index) = rest.find("/releases/tag/") {
+        let after = &rest[index + "/releases/tag/".len()..];
+        let end = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+')))
+            .unwrap_or(after.len());
+        let tag = &after[..end];
+        if !tag.is_empty() {
+            return Some(tag);
+        }
+        rest = after;
+    }
+    None
 }
 
 /// Strip the `v` prefix from a git tag to get the semver version.
@@ -458,37 +646,33 @@ mod tests {
 
     #[tokio::test]
     async fn current_release_keeps_the_published_release() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            for _ in 0..3 {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut buf = [0u8; 2048];
-                let _ = socket.read(&mut buf).await.unwrap();
-                let body = br#"{"tag_name":"v1.2.3","assets":[]}"#;
-                let header = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                socket.write_all(header.as_bytes()).await.unwrap();
-                socket.write_all(body).await.unwrap();
-            }
-        });
+        let (base, seen) = stub_release_server(vec![(
+            "/owner/repo/releases/latest",
+            "302 Found",
+            Some("https://github.com/owner/repo/releases/tag/v1.2.3"),
+            "",
+        )])
+        .await;
 
         let mut current = UpgradeMonitor::new("owner/repo", "x0x", "1.2.3").unwrap();
-        current.api_base = format!("http://{addr}");
+        current.api_base = base.clone();
+        current.web_base = base.clone();
         let fetched = current.fetch_release_for_check().await.unwrap();
         assert_eq!(fetched.version, "1.2.3");
         assert!(fetched.update.is_none());
         assert!(current.check_for_updates().await.unwrap().is_none());
 
         let mut ahead = UpgradeMonitor::new("owner/repo", "x0x", "1.4.0").unwrap();
-        ahead.api_base = format!("http://{addr}");
+        ahead.api_base = base.clone();
+        ahead.web_base = base;
         let fetched = ahead.fetch_release_for_check().await.unwrap();
         assert_eq!(fetched.version, "1.2.3");
         assert!(fetched.update.is_none());
+        assert!(seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|path| path == "/owner/repo/releases/latest"));
     }
 
     #[test]
@@ -823,5 +1007,177 @@ mod tests {
 
         let err = monitor.fetch_verified_manifest(&release).await.unwrap_err();
         assert!(matches!(err, ReleaseError::ManifestSignatureInvalid));
+    }
+    #[test]
+    fn release_tag_from_location_parses_redirects() {
+        let base = "https://github.com/saorsa-labs/x0x/releases/tag/";
+        for (location, expected) in [
+            (Some(format!("{base}v0.73.0")), Some("v0.73.0")),
+            (Some(format!("{base}v0.73.0/")), Some("v0.73.0")),
+            (
+                Some("/saorsa-labs/x0x/releases/tag/v0.73.0/".to_string()),
+                Some("v0.73.0"),
+            ),
+            (
+                Some(format!(" {base}v0.73.0?from=latest#notes ")),
+                Some("v0.73.0"),
+            ),
+            (Some(format!("{base}v0.74.0-rc.1")), Some("v0.74.0-rc.1")),
+            (None, None),
+            (Some(String::new()), None),
+            (Some(base.to_string()), None),
+            (
+                Some("https://github.com/saorsa-labs/x0x/releases".to_string()),
+                None,
+            ),
+            (Some(format!("{base}..")), None),
+            (Some(format!("{base}v0.73.0/extra")), None),
+            (Some(format!("{base}v0.73.0%2f..")), None),
+        ] {
+            assert_eq!(
+                release_tag_from_location(location.as_deref()),
+                expected,
+                "{location:?}"
+            );
+        }
+    }
+
+    /// Stub HTTP server. Routes map request paths to (status, Location, body).
+    async fn stub_release_server(
+        routes: Vec<(
+            &'static str,
+            &'static str,
+            Option<&'static str>,
+            &'static str,
+        )>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = request.split_whitespace().nth(1).unwrap_or("").to_string();
+                log.lock().unwrap().push(path.clone());
+                let (status, location, body) = routes
+                    .iter()
+                    .find(|(route, _, _, _)| *route == path)
+                    .map(|(_, status, location, body)| (*status, *location, *body))
+                    .unwrap_or(("403 Forbidden", None, ""));
+                let location = location
+                    .map(|l| format!("Location: {l}\r\n"))
+                    .unwrap_or_default();
+                let response = format!(
+                    "HTTP/1.1 {status}\r\n{location}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn stub_monitor(base: &str) -> UpgradeMonitor {
+        let mut monitor = UpgradeMonitor::new("owner/repo", "x0x", "1.0.0").unwrap();
+        monitor.api_base = base.to_string();
+        monitor.web_base = base.to_string();
+        monitor
+    }
+
+    #[tokio::test]
+    async fn redirect_lookup_pins_manifest_to_tag_without_api() {
+        let (base, seen) = stub_release_server(vec![(
+            "/owner/repo/releases/latest",
+            "302 Found",
+            Some("/owner/repo/releases/tag/v1.2.3/"),
+            "",
+        )])
+        .await;
+        let monitor = stub_monitor(&base);
+        let release = monitor.fetch_latest_github_release().await.unwrap();
+        assert_eq!(release.tag_name, "v1.2.3");
+        let urls: Vec<_> = release
+            .assets
+            .iter()
+            .map(|a| a.browser_download_url.clone())
+            .collect();
+        assert_eq!(
+            urls,
+            vec![
+                format!("{base}/owner/repo/releases/download/v1.2.3/release-manifest.json"),
+                format!("{base}/owner/repo/releases/download/v1.2.3/release-manifest.json.sig"),
+            ]
+        );
+        assert_eq!(*seen.lock().unwrap(), vec!["/owner/repo/releases/latest"]);
+        // A missing manifest still fails closed.
+        assert!(monitor.fetch_verified_manifest(&release).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn missing_location_uses_api_fallback() {
+        let (base, seen) = stub_release_server(vec![
+            ("/owner/repo/releases/latest", "302 Found", None, ""),
+            (
+                "/repos/owner/repo/releases/latest",
+                "200 OK",
+                None,
+                r#"{"tag_name":"v1.2.3","assets":[]}"#,
+            ),
+        ])
+        .await;
+        let release = stub_monitor(&base)
+            .fetch_latest_github_release()
+            .await
+            .unwrap();
+        assert_eq!(release.tag_name, "v1.2.3");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                "/owner/repo/releases/latest",
+                "/repos/owner/repo/releases/latest"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn all_release_lookups_failing_gives_clear_error() {
+        let (base, _) = stub_release_server(vec![]).await;
+        let err = stub_monitor(&base)
+            .fetch_latest_github_release()
+            .await
+            .unwrap_err()
+            .to_string();
+        for text in [
+            "could not find the latest release",
+            "GitHub rate-limiting",
+            "network problem",
+            "try again in a few minutes",
+            "--version v0.73.0",
+        ] {
+            assert!(err.contains(text), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn prerelease_lookup_uses_releases_feed() {
+        let (base, seen) = stub_release_server(vec![(
+            "/owner/repo/releases.atom",
+            "200 OK",
+            None,
+            r#"<feed><link href="https://github.com/owner/repo/releases"/><entry><link href="https://github.com/owner/repo/releases/tag/v1.3.0-rc.1"/></entry><entry><link href="https://github.com/owner/repo/releases/tag/v1.2.3"/></entry></feed>"#,
+        )])
+        .await;
+        let release = stub_monitor(&base)
+            .with_include_prereleases(true)
+            .fetch_latest_github_release()
+            .await
+            .unwrap();
+        assert_eq!(release.tag_name, "v1.3.0-rc.1");
+        assert_eq!(*seen.lock().unwrap(), vec!["/owner/repo/releases.atom"]);
+        assert_eq!(first_release_tag_in_feed("<feed></feed>"), None);
     }
 }

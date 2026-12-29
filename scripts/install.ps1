@@ -203,25 +203,94 @@ if ($PSBoundParameters.ContainsKey("Version")) {
     throw "Invalid pinned release tag '$PinnedTag'."
 }
 
-if ($resolveLatest) {
-    # Authenticated when GITHUB_TOKEN is set: CI runners share egress IPs
-    # and the anonymous GitHub API rate limit refuses them. The token only
-    # goes to api.github.com.
-    $apiHeaders = @{ "User-Agent" = "x0x-install.ps1" }
-    if ($env:GITHUB_TOKEN) { $apiHeaders["Authorization"] = "Bearer $($env:GITHUB_TOKEN)" }
-    # Same bounded retry as Get-Download: the API answers transient 504s too.
-    for ($attempt = 1; $attempt -le 4; $attempt++) {
-        try {
-            $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -UseBasicParsing -Headers $apiHeaders
-            break
-        } catch {
-            if ($attempt -eq 4) { throw }
-            Write-Host "  release lookup failed (attempt $attempt of 4), retrying"
-            Start-Sleep -Seconds (2 * $attempt)
+function Get-ReleaseTagFromLocation([string]$Location) {
+    # The tag named by a releases/tag Location header, or $null. Accepts
+    # absolute or relative Locations, a trailing slash, and a query or fragment.
+    if ([string]::IsNullOrEmpty($Location)) { return $null }
+    $loc = ($Location.Trim() -split '[?#]', 2)[0].TrimEnd('/')
+    $parts = $loc -split '/'
+    if ($parts.Count -ge 3 -and $parts[$parts.Count - 3] -ceq 'releases' -and $parts[$parts.Count - 2] -ceq 'tag' -and $parts[$parts.Count - 1]) {
+        return $parts[$parts.Count - 1]
+    }
+    return $null
+}
+
+function Get-LatestReleaseRedirectLocation {
+    # github.com (not api.github.com) answers /releases/latest with a 302 to
+    # /releases/tag/<tag>, and has no 60-requests-an-hour API limit.
+    $request = [System.Net.HttpWebRequest]::Create("https://github.com/$Repo/releases/latest")
+    $request.AllowAutoRedirect = $false
+    $request.Method = 'HEAD'
+    $request.UserAgent = 'x0x-install.ps1'
+    $request.Timeout = 30000
+    $response = $null
+    try {
+        $response = $request.GetResponse()
+    } catch [System.Net.WebException] {
+        # Some runtimes surface a non-followed redirect as an exception.
+        $response = $_.Exception.Response
+        if (-not $response) { throw }
+        $status = [int]$response.StatusCode
+        if ($status -lt 300 -or $status -ge 400) {
+            $response.Close()
+            throw
         }
     }
-    $Tag = $release.tag_name
-    if (-not $Tag) { throw "Could not resolve the latest x0x release." }
+    try {
+        return [string]$response.Headers['Location']
+    } finally {
+        if ($response) { $response.Close() }
+    }
+}
+
+if ($resolveLatest) {
+    $Tag = $null
+    # Latest-release lookup without the GitHub API: api.github.com allows only
+    # 60 unauthenticated requests an hour per IP, which broke real installs.
+    # The API stays only as a last resort when the redirect gives no usable tag.
+    $redirectNote = 'the releases/latest redirect could not be read'
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        try {
+            $location = Get-LatestReleaseRedirectLocation
+            $candidate = Get-ReleaseTagFromLocation $location
+            if ($candidate -and $candidate -cmatch $StableTagPattern) {
+                $Tag = $candidate
+                break
+            } elseif ($candidate) {
+                $redirectNote = "the releases/latest redirect named '$candidate', not a stable vX.Y.Z tag"
+                break
+            } else {
+                $redirectNote = 'the releases/latest redirect had no release tag in its Location header'
+                break
+            }
+        } catch {
+            $redirectNote = 'the releases/latest redirect could not be read'
+        }
+        if ($attempt -lt 3) { Start-Sleep -Seconds (2 * $attempt) }
+    }
+    if (-not $Tag) {
+        # Last resort only: the GitHub API, authenticated when GITHUB_TOKEN or
+        # GH_TOKEN is set. The token only goes to api.github.com.
+        Write-Host "  $redirectNote; trying the GitHub API..."
+        $apiHeaders = @{ "User-Agent" = "x0x-install.ps1" }
+        $apiToken = if ($env:GITHUB_TOKEN) { $env:GITHUB_TOKEN } else { $env:GH_TOKEN }
+        if ($apiToken) { $apiHeaders["Authorization"] = "Bearer $apiToken" }
+        for ($attempt = 1; $attempt -le 2; $attempt++) {
+            try {
+                $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -UseBasicParsing -Headers $apiHeaders
+                $Tag = $release.tag_name
+                break
+            } catch {
+                if ($attempt -lt 2) { Start-Sleep -Seconds 2 }
+            }
+        }
+        if (-not $Tag) {
+            throw ("Could not find the latest x0x release. GitHub did not return the latest release tag " +
+                "($redirectNote, and the GitHub API gave no release tag). This is usually GitHub " +
+                "rate-limiting or a network problem. Nothing was installed. Try again in a few minutes, " +
+                "or install a specific version, for example: install.ps1 -Version v0.73.0")
+        }
+    }
     if ($Tag -cnotmatch $StableTagPattern) {
         throw "Resolved latest release tag '$Tag' is not a valid stable tag vX.Y.Z."
     }

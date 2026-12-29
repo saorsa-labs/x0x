@@ -96,6 +96,20 @@ class _QuietHandler(SimpleHTTPRequestHandler):
     def log_message(self, format: str, *args: object) -> None:
         pass
 
+    def do_HEAD(self) -> None:
+        # github.com/<repo>/releases/latest redirects to the latest tag.
+        if self.path == "/gh/saorsa-labs/x0x/releases/latest":
+            api_file = Path(self.directory) / "api" / "repos" / "saorsa-labs" / "x0x" / "releases" / "latest"
+            if api_file.exists():
+                import json
+                tag = json.loads(api_file.read_text(encoding="utf-8"))["tag_name"]
+                self.send_response(302)
+                self.send_header("Location", f"/gh/saorsa-labs/x0x/releases/tag/{tag}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+        super().do_HEAD()
+
     def guess_type(self, path: str) -> str:
         # The GitHub API reply has no extension; Invoke-RestMethod needs the
         # JSON content type to deserialize it.
@@ -902,6 +916,57 @@ class InstallPs1StartDefaultPwshTests(unittest.TestCase):
         # Without PositionalBinding = $false a lone word binds to -Version.
         with scratch_directory() as tmp:
             self.assert_stray_rejected(tmp, ("unexpected",), pass_version=False)
+
+
+class InstallPs1ReleaseRedirectTests(unittest.TestCase):
+    """Extract and run only the release-tag parser; nothing is installed."""
+
+    def setUp(self) -> None:
+        self.pwsh = find_pwsh()
+        if self.pwsh is None:
+            if os.environ.get("CI"):
+                raise AssertionError("pwsh is required on CI runners")
+            self.skipTest("pwsh is required")
+
+    def test_location_header_to_tag(self) -> None:
+        source = install_script().read_text(encoding="utf-8")
+        start = source.index("function Get-ReleaseTagFromLocation")
+        end = source.index("function Get-LatestReleaseRedirectLocation")
+        base = "https://github.com/saorsa-labs/x0x/releases/tag/"
+        cases = [
+            (base + "v0.73.0", "v0.73.0"),
+            (base + "v0.73.0/", "v0.73.0"),
+            ("/saorsa-labs/x0x/releases/tag/v0.73.0/", "v0.73.0"),
+            (base + "v0.73.0?from=latest", "v0.73.0"),
+            (None, None),
+            ("", None),
+            ("https://github.com/saorsa-labs/x0x/releases", None),
+            (base, None),
+        ]
+        import json
+        with scratch_directory() as tmp:
+            data = tmp / "cases.json"
+            data.write_text(json.dumps([c[0] for c in cases]), encoding="utf-8")
+            script = tmp / "parse.ps1"
+            script.write_text(
+                "$ErrorActionPreference = 'Stop'\n"
+                + source[start:end]
+                + "$cases = Get-Content -LiteralPath $args[0] -Raw | ConvertFrom-Json\n"
+                + "foreach ($case in $cases) {\n"
+                + "  $tag = Get-ReleaseTagFromLocation $case\n"
+                + "  if ($null -eq $tag) { [Console]::WriteLine('<none>') } else { [Console]::WriteLine($tag) }\n"
+                + "}\n",
+                encoding="utf-8",
+            )
+            result = subprocess.run(
+                [self.pwsh, "-NoProfile", "-File", str(script), str(data)],
+                capture_output=True, text=True, timeout=60,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout.splitlines(),
+            [expected if expected is not None else "<none>" for _, expected in cases],
+        )
 
 
 if __name__ == "__main__":
