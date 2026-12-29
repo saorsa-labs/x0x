@@ -299,7 +299,10 @@ struct WireGroupCardV4 {
 
 impl WireGroupCardV4 {
     fn from_card(card: &GroupCard) -> Result<Self, GroupWireV4Error> {
-        if card.delegation.is_some() || card.delegation_floor.is_some() {
+        if card.delegation.is_some()
+            || card.delegation_floor.is_some()
+            || card.creation_nonce.is_some()
+        {
             return Err(GroupWireV4Error::RequiresJsonEncoding);
         }
         Ok(Self {
@@ -356,6 +359,7 @@ impl WireGroupCardV4 {
             signature: self.signature.into_string(),
             delegation: None,
             delegation_floor: None,
+            creation_nonce: None,
         })
     }
 }
@@ -578,7 +582,10 @@ impl GroupCard {
     /// [`Self::encode_v4`]), or a single JSON frame when either is present.
     #[cfg(test)]
     pub(crate) fn encode_wire(&self) -> Result<Vec<u8>, GroupWireV4Error> {
-        if self.delegation.is_some() || self.delegation_floor.is_some() {
+        if self.delegation.is_some()
+            || self.delegation_floor.is_some()
+            || self.creation_nonce.is_some()
+        {
             crate::wire_compat::reject_unknown("GroupCard", self).map_err(|e| match e {
                 crate::wire_compat::WireDecodeError::UnknownVariant { .. } => {
                     GroupWireV4Error::UnknownPolicyVariant
@@ -763,6 +770,7 @@ mod tests {
             signature: String::new(),
             delegation: None,
             delegation_floor: None,
+            creation_nonce: None,
         };
         card.sign(&kp).expect("sign card");
         card
@@ -1143,5 +1151,19 @@ mod tests {
             crate::MachineAnnouncementV4::decode_v4(&trailing),
             Err(GroupWireV4Error::TrailingBytes(_))
         ));
+    }
+
+    #[test]
+    fn group_card_v4_requires_json_encoding_when_creation_nonce_present() {
+        let mut card = sample_signed_card();
+        card.creation_nonce = Some("ab".repeat(32));
+        assert_eq!(
+            WireGroupCardV4::from_card(&card),
+            Err(GroupWireV4Error::RequiresJsonEncoding)
+        );
+        assert_eq!(
+            card.encode_v4(),
+            Err(GroupWireV4Error::RequiresJsonEncoding)
+        );
     }
 }
