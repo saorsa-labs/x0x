@@ -210,6 +210,7 @@ bind_address = "127.0.0.1:$bind"
 api_address = "127.0.0.1:$api"
 user_key_path = "$USER_KEY_PATH"
 bootstrap_peers = [$peer]
+legacy_group_discovery_publish = true
 TOML
   "$X0XD" --config "$dir/config.toml" --no-hard-coded-bootstrap &> "$dir/log" &
   echo $!
@@ -684,6 +685,7 @@ bind_address = "127.0.0.1:19924"
 api_address = "127.0.0.1:19914"
 user_key_path = "$USER_KEY_PATH"
 bootstrap_peers = ["127.0.0.1:19921"]
+legacy_group_discovery_publish = true
 TOML
 "$X0XD" --config "$EDIR/config.toml" --no-hard-coded-bootstrap &> "$EDIR/log" &
 EP=$!

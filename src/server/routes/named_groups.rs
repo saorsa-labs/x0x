@@ -12002,7 +12002,7 @@ mod issue506_local_discovery {
                          revision: u64,
                          genesis: Option<GroupGenesis>|
          -> anyhow::Result<x0x::groups::GroupCard> {
-            let mut info = x0x::groups::GroupInfo::new(
+            let mut info = x0x::groups::GroupInfo::with_policy(
                 name.to_string(),
                 "ranking test".to_string(),
                 kp.agent_id(),
@@ -12012,7 +12012,7 @@ mod issue506_local_discovery {
                     ..x0x::groups::GroupPolicy::default()
                 },
             );
-            info.revision = revision;
+            info.state_revision = revision;
             if let Some(g) = genesis {
                 info.created_at = g.created_at;
                 info.genesis = Some(g);
@@ -12023,6 +12023,7 @@ mod issue506_local_discovery {
             Ok(card)
         };
 
+        let contact_hex = hex::encode(contact_kp.agent_id().as_bytes());
         let proven_hex = hex::encode(proven_kp.agent_id().as_bytes());
         let now_ms = now_millis_u64();
         let g_low = GroupGenesis::new(proven_hex.clone(), now_ms.saturating_sub(20_000));
@@ -12046,6 +12047,17 @@ mod issue506_local_discovery {
         let unproven_a = make_card(&unproven_kp, "Tier3UnprovenA", "00".repeat(16), 10, None)?;
         let unproven_b = make_card(&unproven_kp, "Tier3UnprovenB", "11".repeat(16), 10, None)?;
         let blocked_card = make_card(&blocked_kp, "Tier3Blocked", "0a".repeat(16), 99, None)?;
+        let mut spoofed_owner_card =
+            make_card(&unproven_kp, "Tier3SpoofedOwner", "05".repeat(16), 50, None)?;
+        spoofed_owner_card.owner_agent_id = contact_hex.clone();
+        let mut blocked_spoofed_owner_card = make_card(
+            &blocked_kp,
+            "Tier3BlockedSpoofedOwner",
+            "0b".repeat(16),
+            99,
+            None,
+        )?;
+        blocked_spoofed_owner_card.owner_agent_id = contact_hex;
 
         assert!(proven_high_rev.is_genesis_proven());
         assert!(proven_low_rev.is_genesis_proven());
@@ -12062,6 +12074,8 @@ mod issue506_local_discovery {
                 (&unproven_a, CachedCardTrust::Unproven),
                 (&unproven_b, CachedCardTrust::Unproven),
                 (&blocked_card, CachedCardTrust::Unproven),
+                (&spoofed_owner_card, CachedCardTrust::Unproven),
+                (&blocked_spoofed_owner_card, CachedCardTrust::OwnerSigned),
             ] {
                 cache.insert(card.group_id.clone(), card.clone());
                 trust.insert(card.group_id.clone(), t);
@@ -12085,6 +12099,8 @@ mod issue506_local_discovery {
                 "Tier2ProvenHigh",
                 "Tier2ProvenLow",
                 "Tier3Blocked",
+                "Tier3BlockedSpoofedOwner",
+                "Tier3SpoofedOwner",
                 "Tier3UnprovenA",
                 "Tier3UnprovenB",
             ],
@@ -44795,6 +44811,12 @@ fn is_trusted_or_known_contact(contacts: &x0x::contacts::ContactStore, agent_hex
         .unwrap_or(false)
 }
 
+fn is_blocked_contact(contacts: &x0x::contacts::ContactStore, agent_hex: &str) -> bool {
+    parse_agent_id_hex(agent_hex)
+        .map(|id| contacts.trust_level(&id) == TrustLevel::Blocked)
+        .unwrap_or(false)
+}
+
 fn discover_group_tier(
     card: &x0x::groups::GroupCard,
     is_local: bool,
@@ -45056,10 +45078,24 @@ pub(in crate::server) async fn discover_groups(
         list.iter()
             .map(|c| {
                 let is_local = local_card_ids.contains(&c.group_id);
-                let is_contact = is_trusted_or_known_contact(&contacts, &c.authority_agent_id)
-                    || is_trusted_or_known_contact(&contacts, &c.owner_agent_id);
-                let tier =
-                    discover_group_tier(c, is_local, is_contact, card_trusts.get(&c.group_id));
+                let trust = card_trusts.get(&c.group_id);
+                let is_authority_verified = matches!(
+                    trust,
+                    Some(
+                        x0x::groups::CachedCardTrust::OwnerSigned
+                            | x0x::groups::CachedCardTrust::Delegated { .. }
+                    )
+                );
+                let tier = if is_local {
+                    0
+                } else if is_blocked_contact(&contacts, &c.authority_agent_id) {
+                    3
+                } else {
+                    let is_contact = is_trusted_or_known_contact(&contacts, &c.authority_agent_id)
+                        || (is_authority_verified
+                            && is_trusted_or_known_contact(&contacts, &c.owner_agent_id));
+                    discover_group_tier(c, false, is_contact, trust)
+                };
                 (c.group_id.clone(), tier)
             })
             .collect()
@@ -45089,8 +45125,13 @@ pub(in crate::server) async fn discover_groups(
         if let Some(pos) = list.iter().position(|c| c.group_id.as_str() == cursor) {
             list.drain(..=pos);
         } else {
-            // Cursor no longer present: fall back to lexicographic filter so callers never loop.
-            list.retain(|c| c.group_id.as_str() > cursor);
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "stale_cursor",
+                })),
+            );
         }
     }
     let next_after = match query.limit {
