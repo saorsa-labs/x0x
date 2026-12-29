@@ -1233,7 +1233,6 @@ mod tests {
         assert_eq!(older_x0xd_warning(x0xd, "not-a-version"), None);
     }
 
-    use crate::cli::commands::test_support::start_mock_server;
     #[tokio::test]
     async fn stop_sends_shutdown_request() {
         use std::sync::atomic::{AtomicBool, Ordering};
