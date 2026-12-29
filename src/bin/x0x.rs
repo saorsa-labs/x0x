@@ -3635,6 +3635,9 @@ enum GroupSub {
         /// Maximum seconds to wait with `--wait` (default: 60).
         #[arg(long, value_name = "SECS", requires = "wait")]
         timeout: Option<u64>,
+        /// Allow joining a legacy group card that lacks a verified creation_nonce or trusted signer.
+        #[arg(long)]
+        allow_unproven_legacy: bool,
     },
     /// Inspect the state-commit chain for a group.
     State {
@@ -5939,6 +5942,7 @@ async fn run(
                 display_name,
                 wait,
                 timeout,
+                allow_unproven_legacy,
             }) => {
                 commands::group::open_join(
                     &client,
@@ -5946,6 +5950,7 @@ async fn run(
                     display_name.as_deref(),
                     wait,
                     timeout,
+                    allow_unproven_legacy,
                 )
                 .await
             }

@@ -1913,6 +1913,81 @@ mod tests {
     }
 
     #[test]
+    fn member_two_shard_delegated_card_records_trust_on_both_shards() {
+        use crate::identity::AgentKeypair;
+        use std::collections::BTreeSet;
+
+        let owner = AgentKeypair::generate().unwrap();
+        let delegate = AgentKeypair::generate().unwrap();
+        let owner_hex = hex::encode(owner.agent_id().as_bytes());
+        let delegate_hex = hex::encode(delegate.agent_id().as_bytes());
+        let created_at = 1_000u64;
+        let now_ms = 2_000u64;
+        let nonce = "dd".repeat(32);
+        let gid = crate::groups::state_commit::GroupGenesis::derive_group_id(
+            &owner_hex, created_at, &nonce,
+        );
+        let del = crate::groups::directory::CardDelegation::mint(
+            &owner,
+            &gid,
+            &delegate_hex,
+            1,
+            now_ms,
+            crate::groups::directory::DEFAULT_DELEGATION_VALIDITY_MS,
+        )
+        .unwrap();
+
+        let mut card = make_card(&gid, 2, false);
+        card.owner_agent_id = owner_hex.clone();
+        card.created_at = created_at;
+        card.creation_nonce = Some(nonce);
+        card.issued_at = now_ms;
+        card.expires_at = now_ms + 86_400_000;
+        card.delegation = Some(del);
+        card.sign(&delegate).unwrap();
+
+        let mut admins = BTreeSet::new();
+        admins.insert(owner_hex);
+        admins.insert(delegate_hex);
+
+        let revocations = RevocationSet::default();
+        let floors = DelegationFloorRegister::default();
+        let mut cache = DirectoryShardCache::default();
+
+        let peer = vec![DigestEntry {
+            group_id: gid.clone(),
+            revision: 2,
+            state_hash: card.state_hash.clone(),
+            expires_at: card.expires_at,
+            proven: true,
+        }];
+
+        for (kind, shard) in [(ShardKind::Id, 9), (ShardKind::Tag, 3)] {
+            let verdict = cache
+                .insert_checked_with_delegation(
+                    kind,
+                    shard,
+                    card.clone(),
+                    Some(&admins),
+                    now_ms,
+                    &revocations,
+                    &floors,
+                )
+                .unwrap();
+            assert_eq!(verdict.replacement, CardReplacement::Replace);
+            assert!(matches!(
+                verdict.admitted_trust,
+                Some(CachedCardTrust::Delegated { .. })
+            ));
+            assert!(matches!(
+                cache.trust.get(&(kind, shard)).and_then(|m| m.get(&gid)),
+                Some(CachedCardTrust::Delegated { .. })
+            ));
+            assert!(cache.pull_targets(kind, shard, &peer).is_empty());
+        }
+    }
+
+    #[test]
     fn digest_entry_json_roundtrip_with_and_without_proven() {
         let legacy_json = r#"{"group_id":"g1","revision":2,"state_hash":"h2","expires_at":500}"#;
         let legacy: DigestEntry = serde_json::from_str(legacy_json).unwrap();
