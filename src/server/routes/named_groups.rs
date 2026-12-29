@@ -240,6 +240,15 @@ fn take_treekem_cache_writer_hook_for_test(path: &FsPath) -> Option<TreeKemCache
 /// is populated from untrusted discovery surfaces, so it must not grow without
 /// bound even if every incoming card is syntactically valid.
 const GROUP_CARD_CACHE_CAP: usize = 8_192;
+const DEFAULT_GROUP_CARD_CACHE_PER_OWNER_CAP: usize = 64;
+
+fn group_card_owner_key(card: &x0x::groups::GroupCard) -> String {
+    if !card.owner_agent_id.is_empty() {
+        card.owner_agent_id.to_ascii_lowercase()
+    } else {
+        card.authority_agent_id.to_ascii_lowercase()
+    }
+}
 
 fn group_card_expiry_millis(card: &x0x::groups::GroupCard) -> u64 {
     if card.expires_at > card.issued_at {
@@ -274,41 +283,89 @@ fn prune_expired_group_cards_with_trust(
     trust.retain(|key, _| cache.contains_key(key));
 }
 
-fn enforce_group_card_cache_cap(cache: &mut HashMap<String, x0x::groups::GroupCard>) {
+fn enforce_group_card_cache_cap_with_held(
+    cache: &mut HashMap<String, x0x::groups::GroupCard>,
+    held_keys: Option<&HashSet<String>>,
+) {
     if cache.len() <= GROUP_CARD_CACHE_CAP {
         return;
     }
 
-    let remove_count = cache.len().saturating_sub(GROUP_CARD_CACHE_CAP);
-    let mut victims: Vec<(String, u64, u64, u64)> = cache
-        .iter()
-        .map(|(key, card)| {
-            (
-                key.clone(),
-                group_card_expiry_millis(card),
-                card.issued_at,
-                card.revision,
-            )
-        })
-        .collect();
-    victims.sort_by(|left, right| {
-        left.1
-            .cmp(&right.1)
-            .then_with(|| left.2.cmp(&right.2))
-            .then_with(|| left.3.cmp(&right.3))
-            .then_with(|| left.0.cmp(&right.0))
-    });
-    for (key, _, _, _) in victims.into_iter().take(remove_count) {
-        cache.remove(&key);
+    let is_held = |key: &str| held_keys.is_some_and(|keys| keys.contains(key));
+    let mut owner_counts: HashMap<String, usize> = HashMap::new();
+    let mut by_owner: HashMap<String, Vec<(String, u64, u64)>> = HashMap::new();
+    for (key, card) in cache.iter() {
+        let owner = group_card_owner_key(card);
+        *owner_counts.entry(owner.clone()).or_insert(0) += 1;
+        if !is_held(key) {
+            by_owner
+                .entry(owner)
+                .or_default()
+                .push((key.clone(), card.issued_at, card.revision));
+        }
     }
+    for entries in by_owner.values_mut() {
+        // Sort worst-first so popping from the end removes oldest/lowest-revision entries.
+        entries.sort_by(|left, right| {
+            right
+                .1
+                .cmp(&left.1)
+                .then_with(|| right.2.cmp(&left.2))
+                .then_with(|| right.0.cmp(&left.0))
+        });
+    }
+
+    let mut remove_count = cache.len().saturating_sub(GROUP_CARD_CACHE_CAP);
+    while remove_count > 0 {
+        let victim_owner = owner_counts
+            .iter()
+            .filter(|(owner, _)| by_owner.get(*owner).is_some_and(|v| !v.is_empty()))
+            .max_by(|(owner_a, count_a), (owner_b, count_b)| {
+                count_a.cmp(count_b).then_with(|| owner_b.cmp(owner_a))
+            })
+            .map(|(owner, _)| owner.clone());
+        let Some(owner) = victim_owner else {
+            break;
+        };
+        let Some((victim_key, _, _)) = by_owner.get_mut(&owner).and_then(Vec::pop) else {
+            break;
+        };
+        cache.remove(&victim_key);
+        if let Some(count) = owner_counts.get_mut(&owner) {
+            *count = count.saturating_sub(1);
+        }
+        remove_count -= 1;
+    }
+}
+
+fn enforce_group_card_cache_cap(cache: &mut HashMap<String, x0x::groups::GroupCard>) {
+    enforce_group_card_cache_cap_with_held(cache, None);
+}
+
+fn enforce_group_card_cache_cap_with_trust_and_held(
+    cache: &mut HashMap<String, x0x::groups::GroupCard>,
+    trust: &mut HashMap<String, x0x::groups::CachedCardTrust>,
+    held_keys: Option<&HashSet<String>>,
+) {
+    enforce_group_card_cache_cap_with_held(cache, held_keys);
+    trust.retain(|key, _| cache.contains_key(key));
 }
 
 fn enforce_group_card_cache_cap_with_trust(
     cache: &mut HashMap<String, x0x::groups::GroupCard>,
     trust: &mut HashMap<String, x0x::groups::CachedCardTrust>,
 ) {
-    enforce_group_card_cache_cap(cache);
-    trust.retain(|key, _| cache.contains_key(key));
+    enforce_group_card_cache_cap_with_trust_and_held(cache, trust, None);
+}
+
+async fn held_group_card_keys(state: &AppState) -> HashSet<String> {
+    let groups = state.named_groups.read().await;
+    let mut keys = HashSet::with_capacity(groups.len() * 2);
+    for (key, info) in groups.iter() {
+        keys.insert(key.clone());
+        keys.insert(info.stable_group_id().to_string());
+    }
+    keys
 }
 
 fn stub_genesis_owner(stub: &x0x::groups::GroupInfo) -> String {
@@ -436,7 +493,7 @@ struct PinnedFloorKeys {
     live_cache: HashSet<(String, String)>,
 }
 
-async fn collect_pinned_floor_keys(state: &AppState, now_ms: u64) -> PinnedFloorKeys {
+async fn collect_pinned_floor_keys(state: &AppState, _now_ms: u64) -> PinnedFloorKeys {
     let mut held = HashSet::new();
     {
         let groups = state.named_groups.read().await;
@@ -456,37 +513,10 @@ async fn collect_pinned_floor_keys(state: &AppState, now_ms: u64) -> PinnedFloor
             }
         }
     }
-    let mut live_cache = HashSet::new();
-    {
-        let cache = state.group_card_cache.read().await;
-        let trust = state.group_card_trust.read().await;
-        for (key, card) in cache.iter() {
-            if live_cache.len() >= GROUP_CARD_CACHE_CAP {
-                break;
-            }
-            if group_card_is_expired(card, now_ms)
-                || card.group_id.is_empty()
-                || card.owner_agent_id.is_empty()
-            {
-                continue;
-            }
-            let effective_trust = trust
-                .get(key)
-                .cloned()
-                .unwrap_or_else(|| x0x::groups::CachedCardTrust::inferred_without_delegation(card));
-            if matches!(
-                effective_trust,
-                x0x::groups::CachedCardTrust::OwnerSigned
-                    | x0x::groups::CachedCardTrust::Delegated { .. }
-            ) {
-                live_cache.insert((
-                    card.group_id.to_ascii_lowercase(),
-                    card.owner_agent_id.to_ascii_lowercase(),
-                ));
-            }
-        }
+    PinnedFloorKeys {
+        held,
+        live_cache: HashSet::new(),
     }
-    PinnedFloorKeys { held, live_cache }
 }
 
 async fn persist_delegation_floors(state: &AppState, target_gen: Option<u64>, immediate: bool) {
@@ -692,7 +722,8 @@ async fn admit_remote_group_card_for_state(
         (verdict, revocations.generation(), floors.mutation_gen())
     };
 
-    let (verdict, cached_owner_matches) = {
+    let held_keys = held_group_card_keys(state).await;
+    let (mut verdict, cached_owner_matches) = {
         let revocation_set = state.agent.revocation_set();
         let revocations = revocation_set.read().await;
         let floors = state.delegation_floors.read().await;
@@ -725,21 +756,40 @@ async fn admit_remote_group_card_for_state(
                 &floors,
             )
         };
-        match verdict.replacement {
+        let mut admitted_verdict = verdict;
+        match admitted_verdict.replacement {
             x0x::groups::CardReplacement::Replace => {
-                let admitted_trust = verdict.admitted_trust.clone().unwrap_or_else(|| {
-                    x0x::groups::CachedCardTrust::inferred_without_delegation(&card)
-                });
-                cache.insert(key.clone(), card.clone());
-                trust.insert(key, admitted_trust);
-                enforce_group_card_cache_cap_with_trust(&mut cache, &mut trust);
+                let is_new_key = !cache.contains_key(&key);
+                if is_new_key && !held_keys.contains(&key) {
+                    let owner_key = group_card_owner_key(&card);
+                    let owner_count = cache
+                        .values()
+                        .filter(|c| group_card_owner_key(c) == owner_key)
+                        .count();
+                    if owner_count >= DEFAULT_GROUP_CARD_CACHE_PER_OWNER_CAP {
+                        admitted_verdict.replacement = x0x::groups::CardReplacement::Stale;
+                    }
+                }
+                if admitted_verdict.replacement == x0x::groups::CardReplacement::Replace {
+                    let admitted_trust =
+                        admitted_verdict.admitted_trust.clone().unwrap_or_else(|| {
+                            x0x::groups::CachedCardTrust::inferred_without_delegation(&card)
+                        });
+                    cache.insert(key.clone(), card.clone());
+                    trust.insert(key, admitted_trust);
+                    enforce_group_card_cache_cap_with_trust_and_held(
+                        &mut cache,
+                        &mut trust,
+                        Some(&held_keys),
+                    );
+                }
             }
             x0x::groups::CardReplacement::Stale => {}
             x0x::groups::CardReplacement::Refused(refusal) => {
                 note_group_card_refusal(surface, &card, refusal);
             }
         }
-        (verdict, cached_owner_matches)
+        (admitted_verdict, cached_owner_matches)
     };
     maybe_record_floor_from_card(
         state,
@@ -5477,18 +5527,19 @@ const PULL_RESPONSE_COOLDOWN: Duration = Duration::from_secs(30);
 const PULL_RESPONSE_COOLDOWN_MAX_ENTRIES: usize = 4_096;
 /// Least spacing between two expiry sweeps of a full cooldown table, so a
 /// full table costs at most one O(n) pass per second, not one per message.
+const MAX_INCOMING_DIGEST_ENTRIES: usize = 256;
+const MAX_INCOMING_PULL_GROUP_IDS: usize = 32;
+const MAX_PULL_RESPONSE_BYTES: usize = 128 * 1024;
 const PULL_RESPONSE_COOLDOWN_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 
-type PullResponseKey = ([u8; 32], String, String);
+type PullResponseKey = (String, String, u64);
 
-/// Per-requester pull-response cooldown (#1964 / PR #2103 B4).
+/// Per-card pull-response cooldown (#1964 / PR #2103 B4).
 ///
-/// Keyed by the verified requester agent, the shard topic and the group.
-/// The caller checks it only for a group it can answer (owned or cached
-/// card) and records an entry only after the answer was published, so a
-/// remote peer cannot fill it with arbitrary group IDs and a failed
-/// publish is retried at the next pull. When the table is full and a
-/// sweep frees nothing, the pull is served without an entry (fail open).
+/// Keyed by `(topic, group_id, served_rev)` where `served_rev` is the revision
+/// we hold and serve (never a requester-claimed revision). Applies even when
+/// `requester` is `None`. When the table is full and a sweep frees nothing,
+/// the pull is served without an entry (fail open).
 #[derive(Debug, Default)]
 pub(in crate::server) struct PullResponseCooldown {
     entries: HashMap<PullResponseKey, Instant>,
@@ -5496,34 +5547,18 @@ pub(in crate::server) struct PullResponseCooldown {
 }
 
 impl PullResponseCooldown {
-    fn key(requester: &x0x::identity::AgentId, topic: &str, gid: &str) -> PullResponseKey {
-        (*requester.as_bytes(), topic.to_string(), gid.to_string())
+    fn key(topic: &str, gid: &str, served_rev: u64) -> PullResponseKey {
+        (topic.to_string(), gid.to_string(), served_rev)
     }
 
-    /// Whether this requester's pull for `(topic, gid)` was answered less
-    /// than [`PULL_RESPONSE_COOLDOWN`] ago.
-    fn suppressed(
-        &self,
-        requester: &x0x::identity::AgentId,
-        topic: &str,
-        gid: &str,
-        now: Instant,
-    ) -> bool {
+    fn suppressed(&self, topic: &str, gid: &str, served_rev: u64, now: Instant) -> bool {
         self.entries
-            .get(&Self::key(requester, topic, gid))
+            .get(&Self::key(topic, gid, served_rev))
             .is_some_and(|last| now.saturating_duration_since(*last) < PULL_RESPONSE_COOLDOWN)
     }
 
-    /// Record an answer that was published. Returns `false` when the table
-    /// is full and nothing could be recorded (the pull was still served).
-    fn record_served(
-        &mut self,
-        requester: &x0x::identity::AgentId,
-        topic: &str,
-        gid: &str,
-        now: Instant,
-    ) -> bool {
-        let key = Self::key(requester, topic, gid);
+    fn record_served(&mut self, topic: &str, gid: &str, served_rev: u64, now: Instant) -> bool {
+        let key = Self::key(topic, gid, served_rev);
         if let Some(slot) = self.entries.get_mut(&key) {
             *slot = now;
             return true;
@@ -5551,15 +5586,22 @@ impl PullResponseCooldown {
     }
 }
 
-/// Answer one pulled group with `card_bytes` on `topic`, under the
-/// requester's cooldown (#1964). Returns whether a publish was attempted.
-/// An unknown requester (unsigned or unverified pull) is answered without
-/// a cooldown, as before #1964.
+fn card_belongs_on_shard(
+    card: &x0x::groups::GroupCard,
+    kind: x0x::groups::ShardKind,
+    shard: u32,
+) -> bool {
+    x0x::groups::shards_for_public(&card.tags, &card.name, &card.group_id)
+        .iter()
+        .any(|(k, s, _)| *k == kind && *s == shard)
+}
+
 async fn serve_pull_with_cooldown<F, Fut, E>(
     cooldown: &std::sync::Mutex<PullResponseCooldown>,
-    requester: Option<&x0x::identity::AgentId>,
+    _requester: Option<&x0x::identity::AgentId>,
     topic: &str,
     gid: &str,
+    served_rev: u64,
     publish: F,
 ) -> bool
 where
@@ -5567,27 +5609,24 @@ where
     Fut: std::future::Future<Output = std::result::Result<(), E>>,
     E: std::fmt::Display,
 {
-    if let Some(requester) = requester {
-        let suppressed = cooldown
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .suppressed(requester, topic, gid, Instant::now());
-        if suppressed {
-            tracing::debug!(
-                group_id = %gid,
-                "C.2: suppressing a repeated directory pull from one requester within the cooldown"
-            );
-            return false;
-        }
+    let suppressed = cooldown
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .suppressed(topic, gid, served_rev, Instant::now());
+    if suppressed {
+        tracing::debug!(
+            group_id = %gid,
+            served_rev,
+            "C.2: suppressing a repeated directory pull within the cooldown"
+        );
+        return false;
     }
     match publish().await {
         Ok(()) => {
-            if let Some(requester) = requester {
-                let _recorded = cooldown
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .record_served(requester, topic, gid, Instant::now());
-            }
+            let _recorded = cooldown
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .record_served(topic, gid, served_rev, Instant::now());
         }
         Err(e) => {
             tracing::debug!(group_id = %gid, "C.2: directory pull answer publish failed: {e}");
@@ -5604,76 +5643,67 @@ mod pull_response_cooldown_tests {
         x0x::identity::AgentId([byte; 32])
     }
 
-    /// #1964 / PR #2103 (B4): the cooldown is per requester. A second
-    /// requester's pull inside the window is answered.
     #[tokio::test]
-    async fn pull_cooldown_is_keyed_by_requester_1964() {
+    async fn pull_cooldown_is_keyed_by_topic_gid_and_served_rev() {
         let cooldown = std::sync::Mutex::new(PullResponseCooldown::default());
         let published = std::sync::atomic::AtomicUsize::new(0);
         let publish = || async {
             published.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok::<(), String>(())
         };
-        assert!(serve_pull_with_cooldown(&cooldown, Some(&agent(1)), "t", "g", publish).await);
-        assert!(!serve_pull_with_cooldown(&cooldown, Some(&agent(1)), "t", "g", publish).await);
-        assert!(serve_pull_with_cooldown(&cooldown, Some(&agent(2)), "t", "g", publish).await);
-        assert!(serve_pull_with_cooldown(&cooldown, Some(&agent(1)), "t", "g2", publish).await);
-        assert!(serve_pull_with_cooldown(&cooldown, None, "t", "g", publish).await);
-        assert!(serve_pull_with_cooldown(&cooldown, None, "t", "g", publish).await);
-        assert_eq!(published.load(std::sync::atomic::Ordering::SeqCst), 5);
+        assert!(serve_pull_with_cooldown(&cooldown, Some(&agent(1)), "t", "g", 1, publish).await);
+        // Same (topic, gid, served_rev) is suppressed even for a different or anonymous requester.
+        assert!(!serve_pull_with_cooldown(&cooldown, Some(&agent(2)), "t", "g", 1, publish).await);
+        assert!(!serve_pull_with_cooldown(&cooldown, None, "t", "g", 1, publish).await);
+        // A higher revision or different topic/gid is served immediately.
+        assert!(serve_pull_with_cooldown(&cooldown, None, "t", "g", 2, publish).await);
+        assert!(serve_pull_with_cooldown(&cooldown, Some(&agent(1)), "t2", "g", 1, publish).await);
+        assert!(serve_pull_with_cooldown(&cooldown, Some(&agent(1)), "t", "g2", 1, publish).await);
+        assert_eq!(published.load(std::sync::atomic::Ordering::SeqCst), 4);
     }
 
-    /// #1964 / PR #2103 (B4): a failed publish records nothing, so the
-    /// same requester's next pull is answered at once.
     #[tokio::test]
     async fn pull_cooldown_failed_publish_is_retried_at_next_pull_1964() {
         let cooldown = std::sync::Mutex::new(PullResponseCooldown::default());
         let failing = || async { Err::<(), String>("no peers".to_string()) };
-        assert!(serve_pull_with_cooldown(&cooldown, Some(&agent(1)), "t", "g", failing).await);
+        assert!(serve_pull_with_cooldown(&cooldown, Some(&agent(1)), "t", "g", 1, failing).await);
         assert_eq!(cooldown.lock().unwrap().len(), 0);
         let ok = || async { Ok::<(), String>(()) };
         assert!(
-            serve_pull_with_cooldown(&cooldown, Some(&agent(1)), "t", "g", ok).await,
+            serve_pull_with_cooldown(&cooldown, Some(&agent(1)), "t", "g", 1, ok).await,
             "a failed answer must not start the cooldown"
         );
-        assert!(!serve_pull_with_cooldown(&cooldown, Some(&agent(1)), "t", "g", ok).await);
+        assert!(!serve_pull_with_cooldown(&cooldown, Some(&agent(1)), "t", "g", 1, ok).await);
     }
 
-    /// #1964 / PR #2103 (B4): entries expire after the window.
     #[test]
     fn pull_cooldown_expires_after_window_1964() {
         let mut table = PullResponseCooldown::default();
         let t0 = Instant::now();
-        assert!(table.record_served(&agent(1), "t", "g", t0));
-        assert!(table.suppressed(&agent(1), "t", "g", t0 + Duration::from_secs(5)));
+        assert!(table.record_served("t", "g", 1, t0));
+        assert!(table.suppressed("t", "g", 1, t0 + Duration::from_secs(5)));
         assert!(!table.suppressed(
-            &agent(1),
             "t",
             "g",
+            1,
             t0 + PULL_RESPONSE_COOLDOWN + Duration::from_secs(1)
         ));
     }
 
-    /// #1964 / PR #2103 (B4): the table never exceeds its cap. A full
-    /// table sweeps expired entries at most once per second; when nothing
-    /// expired the answer is served without an entry (fail open).
     #[test]
     fn pull_cooldown_table_is_hard_capped_and_fails_open_1964() {
         let mut table = PullResponseCooldown::default();
         let t0 = Instant::now();
         for i in 0..PULL_RESPONSE_COOLDOWN_MAX_ENTRIES {
-            assert!(table.record_served(&agent(1), "t", &i.to_string(), t0));
+            assert!(table.record_served("t", &i.to_string(), 1, t0));
         }
         assert_eq!(table.len(), PULL_RESPONSE_COOLDOWN_MAX_ENTRIES);
-        // Full, nothing expired: not recorded, so not suppressed later.
-        assert!(!table.record_served(&agent(2), "t", "new", t0));
-        assert!(!table.suppressed(&agent(2), "t", "new", t0));
+        assert!(!table.record_served("t", "new", 1, t0));
+        assert!(!table.suppressed("t", "new", 1, t0));
         assert_eq!(table.len(), PULL_RESPONSE_COOLDOWN_MAX_ENTRIES);
-        // An existing key still refreshes in place.
-        assert!(table.record_served(&agent(1), "t", "0", t0));
-        // After the window the sweep frees room.
+        assert!(table.record_served("t", "0", 1, t0));
         let later = t0 + PULL_RESPONSE_COOLDOWN + Duration::from_secs(1);
-        assert!(table.record_served(&agent(2), "t", "new", later));
+        assert!(table.record_served("t", "new", 1, later));
         assert!(table.len() <= 2);
     }
 }
@@ -5689,14 +5719,13 @@ async fn respond_to_pull(
     let signer_hex = hex::encode(signing_kp.agent_id().as_bytes());
     let now_ms = now_millis_u64();
     let topic = x0x::groups::topic_for(kind, shard);
+    let mut bytes_sent: usize = 0;
     let groups = state.named_groups.read().await;
-    for gid in group_ids {
-        // We only re-publish cards for groups we *own* / manage locally,
-        // not arbitrary cards from our cache (relays may re-publish cached
-        // blobs but cannot re-sign them). This ownership / cache check runs
-        // before the cooldown, so a pull for a group we cannot answer never
-        // touches the cooldown table.
-        let mut card_bytes = None;
+    for gid in group_ids.iter().take(MAX_INCOMING_PULL_GROUP_IDS) {
+        if bytes_sent >= MAX_PULL_RESPONSE_BYTES {
+            break;
+        }
+        let mut card_out: Option<(Vec<u8>, u64)> = None;
         let mut signed_as = None;
         if let Some(info) = pull_card_record(state, &groups, gid) {
             if !x0x::groups::may_publish_to_public_shards(info.policy.discoverability)
@@ -5704,8 +5733,6 @@ async fn respond_to_pull(
             {
                 continue;
             }
-            // Any other holder relays the cached card of the owner or a
-            // delegate, as for a Space it does not hold.
             let role = info.card_signer_role(&signer_hex, now_ms);
             if !role.may_publish() {
                 crate::bandwidth_stats::stats().note_card(role);
@@ -5713,18 +5740,21 @@ async fn respond_to_pull(
                     continue;
                 }
             } else if let Ok(Some(card)) = info.to_signed_group_card_at(signing_kp, now_ms) {
+                if !card_belongs_on_shard(&card, kind, shard) {
+                    continue;
+                }
+                let rev = card.revision;
                 signed_as = Some(role);
-                card_bytes = Some(
+                card_out = Some((
                     x0x::groups::DirectoryMessage::Card {
                         card: Box::new(card),
                     }
                     .encode(),
-                );
+                    rev,
+                ));
             }
         }
-        if card_bytes.is_none() {
-            // Fall back to re-broadcasting a cached card verbatim if we have
-            // one (relay-forward semantics).
+        if card_out.is_none() {
             if let Some(cached) = state
                 .directory_cache
                 .read()
@@ -5732,22 +5762,32 @@ async fn respond_to_pull(
                 .get(gid)
                 .filter(|cached| !cached.is_expired_at(now_ms))
             {
-                card_bytes = Some(
+                if !card_belongs_on_shard(cached, kind, shard) {
+                    continue;
+                }
+                let rev = cached.revision;
+                card_out = Some((
                     x0x::groups::DirectoryMessage::Card {
                         card: Box::new(cached.clone()),
                     }
                     .encode(),
-                );
+                    rev,
+                ));
             }
         }
-        let Some(bytes) = card_bytes else {
+        let Some((bytes, served_rev)) = card_out else {
             continue;
         };
-        serve_pull_with_cooldown(
+        if bytes_sent.saturating_add(bytes.len()) > MAX_PULL_RESPONSE_BYTES {
+            continue;
+        }
+        let byte_len = bytes.len();
+        let published = serve_pull_with_cooldown(
             &state.directory_pull_cooldown,
             requester,
             &topic,
             gid,
+            served_rev,
             || async {
                 state.agent.publish(&topic, bytes).await.map(|_| {
                     if let Some(role) = signed_as {
@@ -5757,6 +5797,9 @@ async fn respond_to_pull(
             },
         )
         .await;
+        if published {
+            bytes_sent = bytes_sent.saturating_add(byte_len);
+        }
     }
 }
 
@@ -5973,6 +6016,7 @@ pub(in crate::server) async fn handle_directory_message(
             let now_ms = now_millis_u64();
             let live: Vec<x0x::groups::DigestEntry> = entries
                 .into_iter()
+                .take(MAX_INCOMING_DIGEST_ENTRIES)
                 .filter(|entry| !entry.is_expired_at(now_ms))
                 .collect();
             let pulls = state
@@ -5998,7 +6042,12 @@ pub(in crate::server) async fn handle_directory_message(
             if peer_shard != shard || peer_kind != kind {
                 return;
             }
-            respond_to_pull(state, kind, shard, &group_ids, requester).await;
+            let capped = if group_ids.len() > MAX_INCOMING_PULL_GROUP_IDS {
+                &group_ids[..MAX_INCOMING_PULL_GROUP_IDS]
+            } else {
+                &group_ids[..]
+            };
+            respond_to_pull(state, kind, shard, capped, requester).await;
         }
     }
 }
@@ -44553,23 +44602,40 @@ pub(in crate::server) async fn discover_groups(
     };
 
     let mut cards: HashMap<String, x0x::groups::GroupCard> = HashMap::new();
+    let mut local_card_ids: HashSet<String> = HashSet::new();
     let now_ms = now_millis_u64();
+    {
+        let groups = state.named_groups.read().await;
+        let signing_kp = state.agent.identity().agent_keypair();
+        for info in groups.values() {
+            if !group_card_is_listable(info) {
+                continue;
+            }
+            if group_recovery::is_card_held_back(&state, info.stable_group_id()) {
+                continue;
+            }
+            if let Ok(Some(card)) = info.to_signed_group_card(signing_kp) {
+                if !card.is_expired_at(now_ms)
+                    && card.policy_summary.discoverability
+                        != x0x::groups::GroupDiscoverability::Hidden
+                    && group_card_has_signature_material(&card)
+                {
+                    local_card_ids.insert(card.group_id.clone());
+                    cards.insert(card.group_id.clone(), card);
+                }
+            }
+        }
+    }
     let mut merge_card = |card: &x0x::groups::GroupCard| {
+        if local_card_ids.contains(&card.group_id) {
+            return;
+        }
         if card.is_expired_at(now_ms) {
             return;
         }
-        // #506: a Hidden card never appears on this listing surface, no matter
-        // which store it came from. Live Hidden cards cannot be synthesized
-        // (`to_group_card` yields none), but withdrawn Hidden tombstones can be
-        // synthesized and can sit in the local cache (e.g. applied over the
-        // member-scoped metadata topic); they are member-scoped signals, not
-        // listing entries. Tombstones of *listable* groups stay listed.
         if card.policy_summary.discoverability == x0x::groups::GroupDiscoverability::Hidden {
             return;
         }
-        // #1224: ingress already verified. Listing only rejects a card that
-        // has no signature material, and it does that without ML-DSA while
-        // this closure runs under the cache lock.
         if !group_card_has_signature_material(card) {
             return;
         }
@@ -44586,9 +44652,6 @@ pub(in crate::server) async fn discover_groups(
         }
     };
 
-    // Phase C.2: merge the local cache by the card's stable public group_id,
-    // not by the cache's internal key. The cache may legitimately contain
-    // the same signed card under both the local MLS id and the stable group id.
     {
         let mut card_cache = state.group_card_cache.write().await;
         let mut card_trust = state.group_card_trust.write().await;
@@ -44601,32 +44664,10 @@ pub(in crate::server) async fn discover_groups(
             merge_card(card);
         }
     }
-    // Phase C.2: merge in shard-cache contents. Higher-revision wins on collision.
     {
         let shard_cache = state.directory_cache.read().await;
         for card in shard_cache.iter_all() {
             merge_card(card);
-        }
-    }
-    // Also synthesize signed cards for any local groups the caller owns that are discoverable.
-    let groups = state.named_groups.read().await;
-    let signing_kp = state.agent.identity().agent_keypair();
-    for info in groups.values() {
-        // #506: the synthesis fallback is the last listing gate — a withdrawn
-        // Hidden group must not re-enter the response through `named_groups`.
-        if !group_card_is_listable(info) {
-            continue;
-        }
-        // #1570: a held-back group's live record is ahead of its durable
-        // form, so no card is signed from it. Its cached card (merged
-        // above) is served, as for a group this node does not own; a
-        // group whose un-placeholdering write has not landed is held
-        // back too (29 Oct 2026 ruling).
-        if group_recovery::is_card_held_back(&state, info.stable_group_id()) {
-            continue;
-        }
-        if let Ok(Some(card)) = info.to_signed_group_card(signing_kp) {
-            merge_card(&card);
         }
     }
     let mut list: Vec<x0x::groups::GroupCard> = cards.into_values().collect();
@@ -44817,43 +44858,36 @@ pub(in crate::server) async fn get_group_card(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    // Prefer cached card; fall back to synthesising from a locally-owned group.
+    // Prefer the locally held group record over any cached card.
     {
-        let mut cache = state.group_card_cache.write().await;
-        let mut trust = state.group_card_trust.write().await;
-        prune_and_bound_group_card_cache_with_trust(&mut cache, &mut trust, now_millis_u64());
-        if let Some(card) = cache.get(&id) {
-            // #1224: ingress already verified. Do not run ML-DSA under this
-            // cache lock; a card with no signature material is not served.
-            if group_card_has_signature_material(card) {
-                return Json(serde_json::to_value(card).unwrap_or(serde_json::Value::Null))
+        let groups = state.named_groups.read().await;
+        if let Some(info) = groups
+            .get(&id)
+            .filter(|info| !group_recovery::is_card_held_back(&state, info.stable_group_id()))
+        {
+            match info.to_signed_group_card(state.agent.identity().agent_keypair()) {
+                Ok(Some(card)) => {
+                    return Json(serde_json::to_value(&card).unwrap_or(serde_json::Value::Null))
+                        .into_response();
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return api_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("card sign failed: {e}"),
+                    )
                     .into_response();
+                }
             }
         }
     }
-    let groups = state.named_groups.read().await;
-    // #1570: a held-back group's live record is ahead of its durable form,
-    // so no card is signed from it. The cached card (checked above) is
-    // served, as for a group this node does not own; a group whose
-    // un-placeholdering write has not landed is held back too (29 Oct
-    // 2026 ruling).
-    if let Some(info) = groups
-        .get(&id)
-        .filter(|info| !group_recovery::is_card_held_back(&state, info.stable_group_id()))
-    {
-        match info.to_signed_group_card(state.agent.identity().agent_keypair()) {
-            Ok(Some(card)) => {
-                return Json(serde_json::to_value(&card).unwrap_or(serde_json::Value::Null))
-                    .into_response();
-            }
-            Ok(None) => {}
-            Err(e) => {
-                return api_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("card sign failed: {e}"),
-                )
+    let mut cache = state.group_card_cache.write().await;
+    let mut trust = state.group_card_trust.write().await;
+    prune_and_bound_group_card_cache_with_trust(&mut cache, &mut trust, now_millis_u64());
+    if let Some(card) = cache.get(&id) {
+        if group_card_has_signature_material(card) {
+            return Json(serde_json::to_value(card).unwrap_or(serde_json::Value::Null))
                 .into_response();
-            }
         }
     }
     not_found("card not found").into_response()
@@ -62986,21 +63020,96 @@ pub(in crate::server) mod tests {
     }
 
     #[test]
-    fn group_card_cache_cap_evicts_earliest_expiry() {
+    fn group_card_cache_cap_evicts_heaviest_owner_not_earliest_expiry() {
         let mut cache = HashMap::new();
-        cache.insert("earliest".to_string(), sample_group_card("earliest", 1, 1));
+        let mut trust = HashMap::new();
+
+        let mut honest = sample_group_card("honest-24h", 1, 10_000);
+        honest.owner_agent_id = "aa".repeat(32);
+        honest.expires_at = 10_000 + 86_400_000;
+        cache.insert("honest-24h".to_string(), honest);
+        trust.insert(
+            "honest-24h".to_string(),
+            x0x::groups::CachedCardTrust::OwnerSigned,
+        );
+
+        let spam_owner = "bb".repeat(32);
         for idx in 0..GROUP_CARD_CACHE_CAP {
-            let group_id = format!("group-{idx}");
-            cache.insert(
-                group_id.clone(),
-                sample_group_card(&group_id, 1, 10_000 + idx as u64),
+            let group_id = format!("spam-{idx}");
+            let mut spam = sample_group_card(&group_id, 1, 10_000 + idx as u64);
+            spam.owner_agent_id = spam_owner.clone();
+            spam.expires_at = u64::MAX / 2;
+            cache.insert(group_id.clone(), spam);
+            trust.insert(group_id, x0x::groups::CachedCardTrust::OwnerSigned);
+        }
+
+        enforce_group_card_cache_cap_with_trust(&mut cache, &mut trust);
+
+        assert_eq!(cache.len(), GROUP_CARD_CACHE_CAP);
+        assert_eq!(trust.len(), GROUP_CARD_CACHE_CAP);
+        assert!(cache.contains_key("honest-24h"));
+        assert!(!cache.contains_key("spam-0"));
+    }
+
+    #[test]
+    fn group_card_cache_cap_preserves_held_keys() {
+        let mut cache = HashMap::new();
+        let mut trust = HashMap::new();
+        let owner = "cc".repeat(32);
+        for idx in 0..=GROUP_CARD_CACHE_CAP {
+            let group_id = format!("g-{idx}");
+            let mut card = sample_group_card(&group_id, 1, 1_000 + idx as u64);
+            card.owner_agent_id = owner.clone();
+            cache.insert(group_id.clone(), card);
+            trust.insert(group_id, x0x::groups::CachedCardTrust::OwnerSigned);
+        }
+        let mut held = HashSet::new();
+        held.insert("g-0".to_string());
+
+        enforce_group_card_cache_cap_with_trust_and_held(&mut cache, &mut trust, Some(&held));
+
+        assert_eq!(cache.len(), GROUP_CARD_CACHE_CAP);
+        assert!(cache.contains_key("g-0"));
+        assert!(!cache.contains_key("g-1"));
+    }
+
+    #[test]
+    fn card_belongs_on_shard_checks_membership() {
+        let mut card = sample_group_card("gid-shard-check", 1, 1_000);
+        card.tags = vec!["rust".to_string()];
+        card.name = "Alpha".to_string();
+        let expected = x0x::groups::shards_for_public(&card.tags, &card.name, &card.group_id);
+        let (kind, shard, _) = expected[0];
+        assert!(card_belongs_on_shard(&card, kind, shard));
+        assert!(!card_belongs_on_shard(&card, kind, shard.wrapping_add(1)));
+    }
+
+    #[tokio::test]
+    async fn collect_pinned_floor_keys_excludes_unheld_cached_cards() {
+        let (state, _dir) = secure_endpoint_test_state().await.unwrap();
+        let now_ms = now_millis_u64();
+        let mut unheld = sample_group_card("unheld-floor-group", 2, now_ms);
+        unheld.owner_agent_id = "dd".repeat(32);
+        unheld.authority_agent_id = "dd".repeat(32);
+        unheld.delegation_floor = Some(1);
+        unheld.expires_at = now_ms + 60_000;
+        {
+            let mut cache = state.group_card_cache.write().await;
+            let mut trust = state.group_card_trust.write().await;
+            cache.insert(unheld.group_id.clone(), unheld.clone());
+            trust.insert(
+                unheld.group_id.clone(),
+                x0x::groups::CachedCardTrust::OwnerSigned,
             );
         }
 
-        enforce_group_card_cache_cap(&mut cache);
-
-        assert_eq!(cache.len(), GROUP_CARD_CACHE_CAP);
-        assert!(!cache.contains_key("earliest"));
+        let pinned = collect_pinned_floor_keys(&state, now_ms).await;
+        let key = (
+            unheld.group_id.to_ascii_lowercase(),
+            unheld.owner_agent_id.to_ascii_lowercase(),
+        );
+        assert!(!pinned.held.contains(&key));
+        assert!(!pinned.live_cache.contains(&key));
     }
 
     #[test]
