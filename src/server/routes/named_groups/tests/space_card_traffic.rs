@@ -233,6 +233,7 @@ async fn an_expired_digest_entry_is_not_pulled() -> Result<()> {
         revision: 1,
         state_hash: "00".repeat(32),
         expires_at,
+        proven: false,
     };
     let digest = DirectoryMessage::Digest {
         shard,

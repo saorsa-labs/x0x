@@ -59,6 +59,15 @@ pub const DEFAULT_MAX_SUBSCRIPTIONS: usize = 512;
 /// Maximum entries kept in a single shard cache. Bounded LRU.
 pub const DEFAULT_MAX_ENTRIES_PER_SHARD: usize = 4_096;
 
+/// Maximum number of entries accepted in a single `Digest` message.
+pub const MAX_DIGEST_ENTRIES: usize = 256;
+
+/// Maximum number of group IDs accepted in a single `Pull` message.
+pub const MAX_PULL_GROUP_IDS: usize = 32;
+
+/// Maximum number of distinct `group_id`s a single signer may hold in one shard.
+pub const DEFAULT_MAX_CARDS_PER_SIGNER_PER_SHARD: usize = 16;
+
 /// Maximum number of tags a group may publish on (hot-tag mitigation).
 pub const MAX_TAGS_PER_GROUP: usize = 16;
 
@@ -202,6 +211,15 @@ pub fn shards_for_public(
     out
 }
 
+/// Whether `card` legitimately maps to `(kind, shard)` under
+/// [`shards_for_public`].
+#[must_use]
+pub fn card_matches_shard(card: &GroupCard, kind: ShardKind, shard: u32) -> bool {
+    shards_for_public(&card.tags, &card.name, &card.group_id)
+        .iter()
+        .any(|(k, s, _)| *k == kind && *s == shard)
+}
+
 /// Decide whether a group may publish to **public** shards at all.
 ///
 /// Privacy contract from the design doc:
@@ -223,17 +241,18 @@ pub struct DigestEntry {
     pub revision: u64,
     pub state_hash: String,
     pub expires_at: u64,
+    #[serde(default)]
+    pub proven: bool,
 }
 
 impl DigestEntry {
     /// Whether the advertised card has expired (see
-    /// [`GroupCard::is_expired_at`]). `0` states no expiry. A daemon from
-    /// before v0.68 keeps advertising expired cards; a pull for one brings
-    /// back a card that this node refuses.
+    /// [`GroupCard::is_expired_at`]). `0` is treated as expired so fake
+    /// digest entries cannot bypass expiry.
     #[must_use]
     pub(crate) fn is_expired_at(&self, now_ms: u64) -> bool {
-        self.expires_at != 0
-            && self
+        self.expires_at == 0
+            || self
                 .expires_at
                 .saturating_add(super::directory::MAX_CLOCK_SKEW_MS)
                 < now_ms
@@ -247,6 +266,7 @@ impl DigestEntry {
             revision: card.revision,
             state_hash: card.state_hash.clone(),
             expires_at: card.expires_at,
+            proven: false,
         }
     }
 }
@@ -296,18 +316,28 @@ impl DirectoryMessage {
     }
 }
 
+fn signer_key(card: &GroupCard) -> String {
+    card.owner_agent_id.to_ascii_lowercase()
+}
+
 /// Bounded in-memory cache of signed cards keyed by `group_id`, keeping
 /// only the highest-revision valid card per id. Used by subscribed
 /// shards.
 ///
-/// Capacity is enforced per-shard via LRU eviction on insert. Withdrawal
-/// cards cause immediate eviction regardless of revision ordering.
+/// Capacity is enforced per-shard via heaviest-signer-first LRU eviction on
+/// insert. New `group_id`s are capped per signer per shard; updates to an
+/// already-cached `group_id` bypass the quota. Pinned group IDs are never
+/// evicted for capacity. Withdrawal cards cause immediate eviction regardless
+/// of revision ordering.
 #[derive(Debug)]
 pub struct DirectoryShardCache {
     capacity: usize,
+    per_signer_cap: usize,
     shards: BTreeMap<(ShardKind, u32), BTreeMap<String, GroupCard>>,
     trust: BTreeMap<(ShardKind, u32), BTreeMap<String, CachedCardTrust>>,
     recency: BTreeMap<(ShardKind, u32), Vec<String>>,
+    signer_counts: BTreeMap<(ShardKind, u32), BTreeMap<String, usize>>,
+    pinned: BTreeSet<String>,
 }
 
 impl Default for DirectoryShardCache {
@@ -317,15 +347,87 @@ impl Default for DirectoryShardCache {
 }
 
 impl DirectoryShardCache {
-    /// Create an empty cache with the given per-shard capacity.
+    /// Create an empty cache with the given per-shard capacity and default
+    /// per-signer quota.
     #[must_use]
     pub fn new(capacity: usize) -> Self {
+        Self::with_per_signer_cap(capacity, DEFAULT_MAX_CARDS_PER_SIGNER_PER_SHARD)
+    }
+
+    /// Create an empty cache with explicit per-shard capacity and per-signer
+    /// quota.
+    #[must_use]
+    pub fn with_per_signer_cap(capacity: usize, per_signer_cap: usize) -> Self {
         Self {
             capacity: capacity.max(1),
+            per_signer_cap: per_signer_cap.max(1),
             shards: BTreeMap::new(),
             trust: BTreeMap::new(),
             recency: BTreeMap::new(),
+            signer_counts: BTreeMap::new(),
+            pinned: BTreeSet::new(),
         }
+    }
+
+    /// Protect `group_id` from capacity eviction across all shards.
+    pub fn pin_group_id(&mut self, group_id: impl Into<String>) {
+        self.pinned.insert(group_id.into());
+    }
+
+    /// Remove capacity-eviction protection for `group_id`.
+    pub fn unpin_group_id(&mut self, group_id: &str) {
+        self.pinned.remove(group_id);
+    }
+
+    /// Whether `group_id` is protected from capacity eviction.
+    #[must_use]
+    pub fn is_pinned(&self, group_id: &str) -> bool {
+        self.pinned.contains(group_id)
+    }
+
+    fn dec_signer_count(&mut self, key: &(ShardKind, u32), signer: &str) {
+        if let Some(counts) = self.signer_counts.get_mut(key) {
+            if let Some(c) = counts.get_mut(signer) {
+                *c = c.saturating_sub(1);
+                if *c == 0 {
+                    counts.remove(signer);
+                }
+            }
+        }
+    }
+
+    fn signer_count(&self, key: &(ShardKind, u32), signer: &str) -> usize {
+        self.signer_counts
+            .get(key)
+            .and_then(|m| m.get(signer))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn pick_eviction_victim(&self, key: &(ShardKind, u32)) -> Option<String> {
+        let slot = self.shards.get(key)?;
+        let recency = self.recency.get(key)?;
+        let mut evictable_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for gid in recency {
+            if self.pinned.contains(gid) {
+                continue;
+            }
+            if let Some(card) = slot.get(gid) {
+                *evictable_counts.entry(signer_key(card)).or_insert(0) += 1;
+            }
+        }
+        let max_count = evictable_counts.values().copied().max()?;
+        recency
+            .iter()
+            .find(|gid| {
+                if self.pinned.contains(*gid) {
+                    return false;
+                }
+                slot.get(*gid)
+                    .and_then(|c| evictable_counts.get(&signer_key(c)))
+                    .is_some_and(|&count| count == max_count)
+            })
+            .cloned()
     }
 
     /// Number of shards this cache currently tracks.
@@ -364,35 +466,61 @@ impl DirectoryShardCache {
         card_trust: Option<CachedCardTrust>,
     ) -> bool {
         let key = (kind, shard);
-        let slot = self.shards.entry(key).or_default();
-        let trust_slot = self.trust.entry(key).or_default();
-        let recency = self.recency.entry(key).or_default();
 
         if card.withdrawn {
-            slot.remove(&card.group_id);
-            trust_slot.remove(&card.group_id);
-            recency.retain(|g| g != &card.group_id);
+            self.remove(kind, shard, &card.group_id);
             return true;
         }
 
-        if let Some(existing) = slot.get(&card.group_id) {
+        let existing = self
+            .shards
+            .get(&key)
+            .and_then(|slot| slot.get(&card.group_id));
+        if let Some(existing) = existing {
             if !card.supersedes(existing) && card.revision <= existing.revision {
+                return false;
+            }
+        } else {
+            let signer = signer_key(&card);
+            if self.signer_count(&key, &signer) >= self.per_signer_cap {
                 return false;
             }
         }
 
         let trust =
             card_trust.unwrap_or_else(|| CachedCardTrust::inferred_without_delegation(&card));
-        slot.insert(card.group_id.clone(), card.clone());
-        trust_slot.insert(card.group_id.clone(), trust);
-        recency.retain(|g| g != &card.group_id);
-        recency.push(card.group_id.clone());
+        let new_signer = signer_key(&card);
+        let group_id = card.group_id.clone();
 
-        while recency.len() > self.capacity {
-            if let Some(oldest) = recency.drain(..1).next() {
-                slot.remove(&oldest);
-                trust_slot.remove(&oldest);
-            }
+        let prev_signer = self
+            .shards
+            .entry(key)
+            .or_default()
+            .insert(group_id.clone(), card)
+            .map(|prev| signer_key(&prev));
+        if let Some(prev_signer) = prev_signer {
+            self.dec_signer_count(&key, &prev_signer);
+        }
+        *self
+            .signer_counts
+            .entry(key)
+            .or_default()
+            .entry(new_signer)
+            .or_insert(0) += 1;
+
+        self.trust
+            .entry(key)
+            .or_default()
+            .insert(group_id.clone(), trust);
+        let recency = self.recency.entry(key).or_default();
+        recency.retain(|g| g != &group_id);
+        recency.push(group_id);
+
+        while self.recency.get(&key).map_or(0, Vec::len) > self.capacity {
+            let Some(victim) = self.pick_eviction_victim(&key) else {
+                break;
+            };
+            self.remove(kind, shard, &victim);
         }
         true
     }
@@ -562,6 +690,17 @@ impl DirectoryShardCache {
             admitted_trust = verdict.admitted_trust;
         }
 
+        let exists_in_same_shard = self
+            .shards
+            .get(&key)
+            .is_some_and(|slot| slot.contains_key(&card.group_id));
+        if !card.withdrawn && !exists_in_same_shard {
+            let signer = signer_key(&card);
+            if self.signer_count(&key, &signer) >= self.per_signer_cap {
+                return Err(CardRefusal::Authority);
+            }
+        }
+
         for (other_kind, other_shard) in evict_other_shards {
             self.remove(other_kind, other_shard, &card.group_id);
         }
@@ -673,8 +812,13 @@ impl DirectoryShardCache {
     /// Remove a group from a specific shard. Idempotent.
     pub fn remove(&mut self, kind: ShardKind, shard: u32, group_id: &str) {
         let key = (kind, shard);
-        if let Some(slot) = self.shards.get_mut(&key) {
-            slot.remove(group_id);
+        let removed_signer = self
+            .shards
+            .get_mut(&key)
+            .and_then(|slot| slot.remove(group_id))
+            .map(|card| signer_key(&card));
+        if let Some(signer) = removed_signer {
+            self.dec_signer_count(&key, &signer);
         }
         if let Some(trust_slot) = self.trust.get_mut(&key) {
             trust_slot.remove(group_id);
@@ -1114,18 +1258,21 @@ mod tests {
                 revision: 5,
                 state_hash: "h5".into(),
                 expires_at: 100_000,
+                proven: false,
             },
             DigestEntry {
                 group_id: "g2".into(),
                 revision: 7,
                 state_hash: "h7".into(),
                 expires_at: 100_000,
+                proven: false,
             },
             DigestEntry {
                 group_id: "g3".into(),
                 revision: 1,
                 state_hash: "h1".into(),
                 expires_at: 100_000,
+                proven: false,
             },
         ];
         let pulls = cache.pull_targets(ShardKind::Tag, 1, &peer);
@@ -1338,5 +1485,151 @@ mod tests {
             2
         );
         assert!(cache3.get(&gid).is_none());
+    }
+
+    #[test]
+    fn single_signer_cannot_exceed_quota_or_evict_other_signers() {
+        let mut cache = DirectoryShardCache::default();
+        let legit_owner = "aa".repeat(32);
+        let spam_owner = "bb".repeat(32);
+
+        let mut legit = make_card("legit-group", 1, false);
+        legit.owner_agent_id = legit_owner.clone();
+        assert!(cache.insert(ShardKind::Tag, 1, legit));
+
+        for i in 0..DEFAULT_MAX_CARDS_PER_SIGNER_PER_SHARD {
+            let mut spam = make_card(&format!("spam-{i}"), 1, false);
+            spam.owner_agent_id = spam_owner.clone();
+            assert!(cache.insert(ShardKind::Tag, 1, spam));
+        }
+
+        let mut overflow = make_card("spam-overflow", 1, false);
+        overflow.owner_agent_id = spam_owner.clone();
+        assert!(!cache.insert(ShardKind::Tag, 1, overflow));
+        assert!(cache.get("spam-overflow").is_none());
+        assert!(cache.get("legit-group").is_some());
+
+        let mut checked_overflow = make_card("spam-checked-overflow", 1, false);
+        checked_overflow.owner_agent_id = spam_owner.clone();
+        checked_overflow.expires_at = 500_000;
+        let err = cache
+            .insert_checked_with_delegation(
+                ShardKind::Tag,
+                1,
+                checked_overflow,
+                None,
+                100_000,
+                &RevocationSet::default(),
+                &DelegationFloorRegister::default(),
+            )
+            .unwrap_err();
+        assert_eq!(err, CardRefusal::Authority);
+        assert!(cache.get("legit-group").is_some());
+    }
+
+    #[test]
+    fn heaviest_signer_evicted_before_older_light_signer_and_pinned_kept() {
+        let mut cache = DirectoryShardCache::with_per_signer_cap(3, 16);
+        let mut legit = make_card("legit", 1, false);
+        legit.owner_agent_id = "aa".repeat(32);
+        assert!(cache.insert(ShardKind::Tag, 1, legit));
+
+        let mut s1 = make_card("spam1", 1, false);
+        s1.owner_agent_id = "bb".repeat(32);
+        let mut s2 = make_card("spam2", 1, false);
+        s2.owner_agent_id = "bb".repeat(32);
+        assert!(cache.insert(ShardKind::Tag, 1, s1));
+        assert!(cache.insert(ShardKind::Tag, 1, s2));
+
+        let mut other = make_card("other", 1, false);
+        other.owner_agent_id = "cc".repeat(32);
+        assert!(cache.insert(ShardKind::Tag, 1, other));
+
+        assert!(cache.get("legit").is_some());
+        assert!(cache.get("spam1").is_none());
+        assert!(cache.get("spam2").is_some());
+        assert!(cache.get("other").is_some());
+
+        cache.pin_group_id("spam2");
+        assert!(cache.is_pinned("spam2"));
+        let mut another = make_card("another", 1, false);
+        another.owner_agent_id = "dd".repeat(32);
+        assert!(cache.insert(ShardKind::Tag, 1, another));
+        assert!(cache.get("spam2").is_some());
+    }
+
+    #[test]
+    fn signer_at_quota_can_update_existing_group_in_place() {
+        let mut cache = DirectoryShardCache::with_per_signer_cap(16, 2);
+        let owner = "ab".repeat(32);
+        let mut c1 = make_card("g1", 1, false);
+        c1.owner_agent_id = owner.clone();
+        let mut c2 = make_card("g2", 1, false);
+        c2.owner_agent_id = owner.clone();
+        assert!(cache.insert(ShardKind::Tag, 1, c1));
+        assert!(cache.insert(ShardKind::Tag, 1, c2));
+
+        let mut c3 = make_card("g3", 1, false);
+        c3.owner_agent_id = owner.clone();
+        assert!(!cache.insert(ShardKind::Tag, 1, c3));
+
+        let mut c1_v2 = make_card("g1", 2, false);
+        c1_v2.owner_agent_id = owner;
+        assert!(cache.insert(ShardKind::Tag, 1, c1_v2));
+        assert_eq!(cache.get("g1").unwrap().revision, 2);
+    }
+
+    #[test]
+    fn digest_entry_zero_expiry_is_expired() {
+        let entry = DigestEntry {
+            group_id: "g1".into(),
+            revision: 1,
+            state_hash: "h1".into(),
+            expires_at: 0,
+            proven: false,
+        };
+        assert!(entry.is_expired_at(1));
+        assert!(entry.is_expired_at(0));
+
+        let live = DigestEntry {
+            expires_at: 100_000,
+            ..entry
+        };
+        assert!(!live.is_expired_at(100_000));
+    }
+
+    #[test]
+    fn card_matches_shard_checks_derived_shards() {
+        let mut card = make_card("group-abc", 1, false);
+        card.name = "Async Runtime".into();
+        card.tags = vec!["Rust".into(), "networking".into()];
+
+        let tag_shard = shard_of(ShardKind::Tag, "rust");
+        let name_shard = shard_of(ShardKind::Name, "async");
+        let id_shard = shard_of(ShardKind::Id, "group-abc");
+
+        assert!(card_matches_shard(&card, ShardKind::Tag, tag_shard));
+        assert!(card_matches_shard(&card, ShardKind::Name, name_shard));
+        assert!(card_matches_shard(&card, ShardKind::Id, id_shard));
+
+        let wrong_tag = (tag_shard + 1) % SHARD_COUNT;
+        assert!(!card_matches_shard(&card, ShardKind::Tag, wrong_tag));
+        assert!(!card_matches_shard(&card, ShardKind::Unknown, id_shard));
+    }
+
+    #[test]
+    fn digest_entry_json_roundtrip_with_and_without_proven() {
+        let legacy_json = r#"{"group_id":"g1","revision":2,"state_hash":"h2","expires_at":500}"#;
+        let legacy: DigestEntry = serde_json::from_str(legacy_json).unwrap();
+        assert!(!legacy.proven);
+
+        let proven = DigestEntry {
+            proven: true,
+            ..legacy
+        };
+        let encoded = serde_json::to_string(&proven).unwrap();
+        let decoded: DigestEntry = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, proven);
+        assert!(decoded.proven);
     }
 }

@@ -49,11 +49,12 @@ pub use self::directory::{
     FLOOR_REGISTER_TTL_MS, MAX_CLOCK_SKEW_MS, MAX_DELEGATION_VALIDITY_MS,
 };
 pub use self::discovery::{
-    may_publish_to_public_shards, name_words, normalize_tag, shard_of, shards_for_public,
-    topic_for, DigestEntry, DirectoryMessage, DirectoryShardCache, ListedToContactsCard,
-    ListedToContactsDigest, ListedToContactsPull, ShardKind, SubscriptionRecord, SubscriptionSet,
+    card_matches_shard, may_publish_to_public_shards, name_words, normalize_tag, shard_of,
+    shards_for_public, topic_for, DigestEntry, DirectoryMessage, DirectoryShardCache,
+    ListedToContactsCard, ListedToContactsDigest, ListedToContactsPull, ShardKind,
+    SubscriptionRecord, SubscriptionSet, DEFAULT_MAX_CARDS_PER_SIGNER_PER_SHARD,
     DEFAULT_MAX_ENTRIES_PER_SHARD, DEFAULT_MAX_SUBSCRIPTIONS, DIRECTORY_TOPIC_PREFIX,
-    MAX_NAME_WORDS, MAX_TAGS_PER_GROUP, SHARD_COUNT,
+    MAX_DIGEST_ENTRIES, MAX_NAME_WORDS, MAX_PULL_GROUP_IDS, MAX_TAGS_PER_GROUP, SHARD_COUNT,
 };
 pub use self::kv_context::{
     GssKvSecureContext, PublicGroupKvContext, TreeKemKvAuthorizationContext,
