@@ -784,6 +784,36 @@ pub struct EnrolWakeBudgets {
     pub foreign_sender_overrides: Vec<ForeignSenderWakeOverride>,
 }
 
+/// Refuse an explicit `x0x harness enrol` when the built-in harness program
+/// cannot be found on `PATH` or in the folders a wake searches, unless the
+/// caller passed `--allow-missing`. Custom adapters manage their own program.
+fn refuse_missing_harness_bin(
+    data_dir: &Path,
+    label: &str,
+    adapter_opts: &EnrolAdapterOptions<'_>,
+    bin: Option<&str>,
+) -> Result<()> {
+    validate_label(label)?;
+    let resolved = resolve_enrol_adapter(
+        data_dir,
+        label,
+        adapter_opts.adapter,
+        bin,
+        None,
+        adapter_opts.accept_unverified,
+    )?;
+    if resolved.is_custom {
+        return Ok(());
+    }
+    let program = resolved.bin.as_str();
+    if crate::server::harness_supervisor::harness_bin_findable_for_wake(program) {
+        return Ok(());
+    }
+    bail!(
+        "cannot enrol {label}: the program {program:?} was not found on PATH or in the folders x0x checks when it starts an agent. Install {program}, or give its full path with --bin-path <ABS_PATH>. To enrol {label} anyway, for example before installing it, run the same command with --allow-missing."
+    )
+}
+
 /// `x0x harness enrol <label>` — one-command enrollment using the owner token.
 #[allow(clippy::too_many_arguments)]
 pub async fn enrol(
@@ -801,8 +831,12 @@ pub async fn enrol(
     extra_scopes: &[String],
     wake_budgets: &EnrolWakeBudgets,
     adapter_opts: &EnrolAdapterOptions<'_>,
+    allow_missing: bool,
 ) -> Result<()> {
     let data_dir = resolve_data_dir(instance)?;
+    if !allow_missing && bin_path.is_none() {
+        refuse_missing_harness_bin(&data_dir, label, adapter_opts, bin)?;
+    }
     enrol_in_dir(
         client,
         &data_dir,
