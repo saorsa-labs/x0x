@@ -86,6 +86,7 @@ pub(crate) async fn reachable_base_url(name: Option<&str>) -> Result<Option<Stri
 /// (bInheritHandles = TRUE, the std::process::Command default) does not
 /// receive them. Dropping the guard puts back the flags they had before.
 #[cfg(windows)]
+#[allow(dead_code)]
 mod windows_stdio_inheritance {
     use anyhow::Context as _;
     use std::os::windows::io::RawHandle;
@@ -183,6 +184,9 @@ mod windows_stdio_inheritance {
 /// Handle to a background `x0xd` process started by [`spawn_background`].
 pub(crate) enum BackgroundDaemon {
     /// Direct child process whose early exit can be polled with `try_wait`.
+    /// Windows starts x0xd out of process or without a child handle, so this
+    /// variant is only built elsewhere.
+    #[cfg_attr(windows, allow(dead_code))]
     Child(std::process::Child),
     /// Launched out-of-band (for example via WMI or Task Scheduler on Windows
     /// when the parent's Job Object forbids breakaway), so there is no direct
@@ -341,6 +345,245 @@ fn try_spawn_windows_via_schtasks(name: Option<&str>, config: Option<&Path>) -> 
         .is_ok_and(|s| s.success())
 }
 
+/// Start `x0xd` directly, detached, without handing it any of this process's
+/// inheritable handles except the NUL device used for its standard streams.
+///
+/// `std::process::Command` always calls CreateProcess with
+/// bInheritHandles = TRUE, so the child receives every inheritable handle,
+/// not just its standard streams. Clearing the inherit flag on stdin, stdout
+/// and stderr is not enough: a piped PowerShell capture or an OpenSSH session
+/// can hold further inheritable copies of the same pipes, and a daemon that
+/// keeps one of them open stops the caller from ever seeing end-of-file.
+/// PROC_THREAD_ATTRIBUTE_HANDLE_LIST limits inheritance to the handles named
+/// in the list, here only the NUL device.
+#[cfg(windows)]
+fn spawn_windows_detached_without_inherited_handles(
+    x0xd_path: &Path,
+    name: Option<&str>,
+    config: Option<&Path>,
+    creation_flags: u32,
+) -> std::io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt as _;
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        length: u32,
+        security_descriptor: *mut c_void,
+        inherit_handle: i32,
+    }
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        reserved: *mut u16,
+        desktop: *mut u16,
+        title: *mut u16,
+        x: u32,
+        y: u32,
+        x_size: u32,
+        y_size: u32,
+        x_count_chars: u32,
+        y_count_chars: u32,
+        fill_attribute: u32,
+        flags: u32,
+        show_window: u16,
+        reserved2_len: u16,
+        reserved2: *mut u8,
+        std_input: *mut c_void,
+        std_output: *mut c_void,
+        std_error: *mut c_void,
+    }
+    #[repr(C)]
+    struct StartupInfoExW {
+        startup_info: StartupInfoW,
+        attribute_list: *mut c_void,
+    }
+    #[repr(C)]
+    struct ProcessInformation {
+        process: *mut c_void,
+        thread: *mut c_void,
+        process_id: u32,
+        thread_id: u32,
+    }
+
+    const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
+    const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+    const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const OPEN_EXISTING: u32 = 3;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            file_name: *const u16,
+            desired_access: u32,
+            share_mode: u32,
+            security_attributes: *const SecurityAttributes,
+            creation_disposition: u32,
+            flags_and_attributes: u32,
+            template_file: *mut c_void,
+        ) -> *mut c_void;
+        fn InitializeProcThreadAttributeList(
+            list: *mut c_void,
+            attribute_count: u32,
+            flags: u32,
+            size: *mut usize,
+        ) -> i32;
+        fn UpdateProcThreadAttribute(
+            list: *mut c_void,
+            flags: u32,
+            attribute: usize,
+            value: *mut c_void,
+            size: usize,
+            previous_value: *mut c_void,
+            return_size: *mut usize,
+        ) -> i32;
+        fn DeleteProcThreadAttributeList(list: *mut c_void);
+        fn CreateProcessW(
+            application_name: *const u16,
+            command_line: *mut u16,
+            process_attributes: *const SecurityAttributes,
+            thread_attributes: *const SecurityAttributes,
+            inherit_handles: i32,
+            creation_flags: u32,
+            environment: *const c_void,
+            current_directory: *const u16,
+            startup_info: *mut StartupInfoW,
+            process_information: *mut ProcessInformation,
+        ) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    let invalid = (-1_isize) as *mut c_void;
+    let nul: Vec<u16> = std::ffi::OsStr::new("NUL")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let inheritable = SecurityAttributes {
+        length: std::mem::size_of::<SecurityAttributes>() as u32,
+        security_descriptor: std::ptr::null_mut(),
+        inherit_handle: 1,
+    };
+    // SAFETY: `nul` is NUL-terminated, `inheritable` is a valid SECURITY_ATTRIBUTES
+    // that marks the new handle inheritable, and the template handle is unused.
+    let nul_handle = unsafe {
+        CreateFileW(
+            nul.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            &inheritable,
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if nul_handle.is_null() || nul_handle == invalid {
+        return Err(std::io::Error::last_os_error());
+    }
+    // Closes the NUL handle and the attribute list on every exit path.
+    struct Cleanup {
+        nul: *mut c_void,
+        list: *mut c_void,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            // SAFETY: both handles were created by this function and are
+            // closed (or deleted) exactly once, here.
+            unsafe {
+                if !self.list.is_null() {
+                    DeleteProcThreadAttributeList(self.list);
+                }
+                CloseHandle(self.nul);
+            }
+        }
+    }
+    let mut cleanup = Cleanup {
+        nul: nul_handle,
+        list: std::ptr::null_mut(),
+    };
+
+    let mut size = 0_usize;
+    // SAFETY: a null list pointer with a valid size out-pointer asks for the
+    // required buffer size; the call is documented to fail in that case.
+    unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size) };
+    if size == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // usize storage gives the attribute list the alignment it needs.
+    let mut storage = vec![0_usize; size.div_ceil(std::mem::size_of::<usize>())];
+    let list = storage.as_mut_ptr().cast::<c_void>();
+    // SAFETY: `storage` holds at least `size` bytes and stays alive, unmoved,
+    // until the list is deleted by `cleanup`.
+    if unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut size) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    cleanup.list = list;
+    let mut handles = [nul_handle];
+    // SAFETY: `list` is initialised, and `handles` stays alive until
+    // CreateProcessW returns, which is required for the handle list.
+    if unsafe {
+        UpdateProcThreadAttribute(
+            list,
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            handles.as_mut_ptr().cast::<c_void>(),
+            std::mem::size_of_val(&handles),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let application: Vec<u16> = x0xd_path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let cmdline = format_windows_command_line(x0xd_path, name, config)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let mut cmdline: Vec<u16> = std::ffi::OsString::from(cmdline)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let mut startup: StartupInfoExW = unsafe { std::mem::zeroed() };
+    startup.startup_info.cb = std::mem::size_of::<StartupInfoExW>() as u32;
+    startup.startup_info.flags = STARTF_USESTDHANDLES;
+    startup.startup_info.std_input = nul_handle;
+    startup.startup_info.std_output = nul_handle;
+    startup.startup_info.std_error = nul_handle;
+    startup.attribute_list = list;
+    let mut info: ProcessInformation = unsafe { std::mem::zeroed() };
+    // SAFETY: all pointers refer to live buffers described above; the command
+    // line is mutable and NUL-terminated; the startup info carries the handle
+    // list, so the child inherits only the NUL handle.
+    let ok = unsafe {
+        CreateProcessW(
+            application.as_ptr(),
+            cmdline.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+            creation_flags | EXTENDED_STARTUPINFO_PRESENT,
+            std::ptr::null(),
+            std::ptr::null(),
+            &mut startup.startup_info,
+            &mut info,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: CreateProcessW returned new process and thread handles that
+    // this function owns and closes once.
+    unsafe {
+        CloseHandle(info.thread);
+        CloseHandle(info.process);
+    }
+    drop(cleanup);
+    Ok(())
+}
+
 /// Start `x0xd` for this instance in the background. Does not wait for it.
 pub(crate) fn spawn_background(
     name: Option<&str>,
@@ -370,34 +613,46 @@ pub(crate) fn spawn_background(
 
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let _no_inherit = windows_stdio_inheritance::StdioNotInherited::new()?;
-        // Detach from the parent console and break out of transient shell/SSH
-        // Job Objects (which otherwise kill x0xd when the session exits).
-        cmd.creation_flags(WINDOWS_BREAKAWAY_FLAGS);
-        match cmd.spawn() {
-            Ok(child) => return Ok(BackgroundDaemon::Child(child)),
+        let _ = &mut cmd;
+        // Start x0xd through WMI first, as scripts/install.ps1 does. WMI
+        // creates the process from its own service, so x0xd is outside the
+        // caller's Job Object (it survives the shell exiting) and inherits
+        // none of the caller's handles. A direct CreateProcess with
+        // CREATE_BREAKAWAY_FROM_JOB also escapes the job under OpenSSH, but
+        // the daemon can still inherit pipe handles that keep a piped
+        // PowerShell or SSH session open after `x0x` exits.
+        // WMI does not hand back a child handle; the caller's health wait
+        // after start covers that (`BackgroundDaemon::Detached`).
+        if try_spawn_windows_via_wmi(&x0xd_path, name, config) {
+            return Ok(BackgroundDaemon::Detached);
+        }
+        // WMI is unavailable. Break away from the job directly, inheriting
+        // only the NUL device as standard streams.
+        match spawn_windows_detached_without_inherited_handles(
+            &x0xd_path,
+            name,
+            config,
+            WINDOWS_BREAKAWAY_FLAGS,
+        ) {
+            Ok(()) => Ok(BackgroundDaemon::Detached),
             Err(err) if is_windows_breakaway_denied(&err) => {
                 // The parent Job Object does not allow CREATE_BREAKAWAY_FROM_JOB.
-                // Try launching outside the job via WMI or the x0xd scheduled task
-                // before falling back to a plain detached child.
-                if try_spawn_windows_via_wmi(&x0xd_path, name, config)
-                    || try_spawn_windows_via_schtasks(name, config)
-                {
-                    return Ok(BackgroundDaemon::Detached);
-                }
-                let mut fallback = x0xd_command(&x0xd_path, name, config);
-                fallback
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .creation_flags(WINDOWS_DETACH_FLAGS);
-                return fallback
-                    .spawn()
+                // Try the x0xd scheduled task, which the Task Scheduler starts
+                // outside the job, before falling back to a plain detached child.
+                if try_spawn_windows_via_schtasks(name, config) {
+                    Ok(BackgroundDaemon::Detached)
+                } else {
+                    spawn_windows_detached_without_inherited_handles(
+                        &x0xd_path,
+                        name,
+                        config,
+                        WINDOWS_DETACH_FLAGS,
+                    )
                     .context("failed to spawn x0xd")
-                    .map(BackgroundDaemon::Child);
+                    .map(|()| BackgroundDaemon::Detached)
+                }
             }
-            Err(err) => return Err(err).context("failed to spawn x0xd"),
+            Err(err) => Err(err).context("failed to spawn x0xd"),
         }
     }
 
@@ -4881,6 +5136,7 @@ pub async fn autostart(name: Option<&str>, launcher: bool, cli: Option<&Path>) -
         if registered {
             println!("Autostart enabled (Windows wrapper + logon task)");
             println!("  Verify: schtasks /Query /TN {WINDOWS_AUTOSTART_TASK} /V /FO LIST");
+            windows_autostart_start_now(name).await;
         } else {
             println!("Autostart wrapper written, but the logon task could not be registered.");
             println!("  Register it manually (PowerShell):");
@@ -4911,6 +5167,140 @@ pub async fn autostart(name: Option<&str>, launcher: bool, cli: Option<&Path>) -
     }
 
     Ok(())
+}
+
+/// What Windows `x0x autostart` does once the `x0xd` logon task is registered.
+#[cfg(any(test, target_os = "windows"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowsAutostartFollowup {
+    /// No x0xd is running and the task is not running: start the task.
+    StartTask,
+    /// No x0xd answers yet, but the task is already running: just wait.
+    WaitForTask,
+    /// x0xd is running and the task is running too.
+    AlreadyManaged,
+    /// x0xd is running, but not from the task (a plain background process).
+    RunningUnmanaged,
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn windows_autostart_followup(
+    daemon_running: bool,
+    task_running: bool,
+) -> WindowsAutostartFollowup {
+    match (daemon_running, task_running) {
+        (true, true) => WindowsAutostartFollowup::AlreadyManaged,
+        (true, false) => WindowsAutostartFollowup::RunningUnmanaged,
+        (false, true) => WindowsAutostartFollowup::WaitForTask,
+        (false, false) => WindowsAutostartFollowup::StartTask,
+    }
+}
+
+/// Whether the `x0xd` scheduled task is currently running. Uses the
+/// Get-ScheduledTask state name, which is not localised, unlike schtasks text.
+#[cfg(target_os = "windows")]
+fn windows_autostart_task_running() -> bool {
+    std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!("(Get-ScheduledTask -TaskName '{WINDOWS_AUTOSTART_TASK}').State"),
+        ])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "Running")
+}
+
+/// Whether any `x0xd.exe` process exists, so autostart never starts a second
+/// daemon even when the running one does not answer `/health` yet.
+#[cfg(target_os = "windows")]
+fn windows_x0xd_process_present() -> bool {
+    std::process::Command::new("tasklist")
+        .args(["/FI", "IMAGENAME eq x0xd.exe", "/FO", "CSV", "/NH"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .to_ascii_lowercase()
+                .contains("\"x0xd.exe\"")
+        })
+}
+
+/// Poll `/health` for this instance for up to `secs` seconds.
+#[cfg(target_os = "windows")]
+async fn windows_wait_for_health(name: Option<&str>, secs: u64) -> Option<String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        if let Ok(Some(url)) = reachable_base_url(name).await {
+            return Some(url);
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// After the logon task is registered, start it now when no x0xd is running,
+/// so `x0x autostart` leaves a daemon running instead of waiting for the next
+/// logon. A daemon that is already running is left alone; if the task did not
+/// start it, say so, because that daemon is not restarted by the task.
+#[cfg(target_os = "windows")]
+async fn windows_autostart_start_now(name: Option<&str>) {
+    let healthy = matches!(reachable_base_url(name).await, Ok(Some(_)));
+    let daemon_running = healthy || windows_x0xd_process_present();
+    let task_running = windows_autostart_task_running();
+    match windows_autostart_followup(daemon_running, task_running) {
+        WindowsAutostartFollowup::AlreadyManaged => {
+            println!("  Daemon: x0xd is already running under the {WINDOWS_AUTOSTART_TASK} task.");
+        }
+        WindowsAutostartFollowup::RunningUnmanaged => {
+            println!(
+                "  Daemon: x0xd is already running, but not from the {WINDOWS_AUTOSTART_TASK} task, "
+            );
+            println!(
+                "          so that running daemon is not managed by the task. It was left as it is; "
+            );
+            println!(
+                "          the task starts x0xd at the next logon, or run `x0x stop` and then "
+            );
+            println!("          `schtasks /Run /TN {WINDOWS_AUTOSTART_TASK}` to run it under the task now.");
+        }
+        WindowsAutostartFollowup::WaitForTask => {
+            match windows_wait_for_health(name, 15).await {
+                Some(url) => println!("  Daemon: started by the {WINDOWS_AUTOSTART_TASK} task at {url}"),
+                None => println!(
+                    "  Daemon: the {WINDOWS_AUTOSTART_TASK} task is running but x0xd does not answer yet. "
+                ),
+            }
+        }
+        WindowsAutostartFollowup::StartTask => {
+            let started = system_command("schtasks")
+                .args(["/Run", "/TN", WINDOWS_AUTOSTART_TASK])
+                .stdin(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success());
+            if !started {
+                println!(
+                    "  Daemon: could not start the {WINDOWS_AUTOSTART_TASK} task; start it with "
+                );
+                println!("          `schtasks /Run /TN {WINDOWS_AUTOSTART_TASK}` or `x0x start`.");
+                return;
+            }
+            match windows_wait_for_health(name, 15).await {
+                Some(url) => println!("  Daemon: started by the {WINDOWS_AUTOSTART_TASK} task at {url}"),
+                None => {
+                    println!(
+                        "  Daemon: the {WINDOWS_AUTOSTART_TASK} task was started, but x0xd does not "
+                    );
+                    println!("          answer yet. Check it with `x0x health`.");
+                }
+            }
+        }
+    }
 }
 
 /// What `x0x autostart --repair` decided about one existing launchd job.
@@ -12193,6 +12583,26 @@ mod tests {
 #[cfg(test)]
 mod windows_background_spawn_tests {
     use super::*;
+
+    #[test]
+    fn windows_autostart_followup_starts_only_when_nothing_runs() {
+        assert_eq!(
+            windows_autostart_followup(false, false),
+            WindowsAutostartFollowup::StartTask
+        );
+        assert_eq!(
+            windows_autostart_followup(false, true),
+            WindowsAutostartFollowup::WaitForTask
+        );
+        assert_eq!(
+            windows_autostart_followup(true, true),
+            WindowsAutostartFollowup::AlreadyManaged
+        );
+        assert_eq!(
+            windows_autostart_followup(true, false),
+            WindowsAutostartFollowup::RunningUnmanaged
+        );
+    }
 
     #[test]
     fn windows_breakaway_flags_include_detached_group_and_breakaway() {
