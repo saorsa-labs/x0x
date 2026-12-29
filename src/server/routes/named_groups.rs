@@ -22852,6 +22852,11 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                     record_wait_rejected(LocalWaitRejectReason::Other);
                     return ApplyMetadataResult::REJECTED;
                 }
+                unpin_unheld_directory_groups(
+                    state,
+                    &[resolved_group_key.as_str(), info.stable_group_id()],
+                )
+                .await;
                 // #1191: the join poll retires a superseded attempt on its
                 // next tick (up to `JOIN_RESULT_POLL_INTERVAL`, plus a fetch
                 // that can block for the ack timeout). A re-invite in that
