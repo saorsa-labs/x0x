@@ -12,6 +12,11 @@
       "description": "Install, but do not start the daemon"
     },
     {
+      "flag": "--version",
+      "arg": "TAG",
+      "description": "Install this stable release (vX.Y.Z or X.Y.Z) instead of the latest one"
+    },
+    {
       "flag": "--verify-only",
       "arg": null,
       "description": "Download and verify the release; install nothing"
