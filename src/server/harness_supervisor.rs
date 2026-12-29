@@ -1074,6 +1074,14 @@ fn append_bounded_tail(dst: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) {
     dst.extend_from_slice(chunk);
 }
 
+/// Last few lines of a failed harness's stdout, bounded like captured stderr.
+fn stdout_tail_for_failure(stdout: &[u8]) -> String {
+    let text = bound_stderr_lossy(stdout, MAX_CAPTURED_STDERR_BYTES);
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let start = lines.len().saturating_sub(3);
+    lines[start..].join("\n")
+}
+
 fn bound_stderr_lossy(raw: &[u8], max_bytes: usize) -> String {
     if max_bytes == 0 || raw.is_empty() {
         return String::new();
@@ -8987,6 +8995,14 @@ where
                 bound_stderr_lossy(&guard, MAX_CAPTURED_STDERR_BYTES)
             };
             if !status.success() {
+                // Some harnesses, such as a signed-out Claude Code, print the
+                // reason on stdout and leave stderr empty. Keep a short stdout
+                // tail so the failure notice can show that reason.
+                let stderr = if stderr.trim().is_empty() {
+                    stdout_tail_for_failure(&stdout_bytes)
+                } else {
+                    stderr
+                };
                 return HarnessChildOutcome::Failed {
                     kind: WakeFailureKind::NonZeroExit,
                     exit_code: status.code(),
@@ -11717,6 +11733,28 @@ mod tests {
         );
 
         assert_eq!(parse_login_shell_probe_output("claude", b"claude\n"), None);
+    }
+
+    #[test]
+    fn stdout_tail_for_failure_keeps_the_last_lines() {
+        assert_eq!(
+            stdout_tail_for_failure("Not logged in \u{b7} Please run /login\n".as_bytes()),
+            "Not logged in \u{b7} Please run /login"
+        );
+        assert_eq!(stdout_tail_for_failure(b"a\nb\nc\nd\n"), "b\nc\nd");
+        assert_eq!(stdout_tail_for_failure(b""), "");
+        let report = format_wake_failure(
+            "claude",
+            WakeFailureKind::NonZeroExit,
+            Some(1),
+            &stdout_tail_for_failure("Not logged in \u{b7} Please run /login\n".as_bytes()),
+            true,
+            None,
+        );
+        assert!(report
+            .owner_dm_text
+            .as_deref()
+            .is_some_and(|t| t.contains("Not logged in")));
     }
 
     #[test]
