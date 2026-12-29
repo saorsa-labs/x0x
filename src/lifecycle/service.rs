@@ -180,12 +180,174 @@ mod windows_stdio_inheritance {
     }
 }
 
+/// Handle to a background `x0xd` process started by [`spawn_background`].
+pub(crate) enum BackgroundDaemon {
+    /// Direct child process whose early exit can be polled with `try_wait`.
+    Child(std::process::Child),
+    /// Launched out-of-band (for example via WMI or Task Scheduler on Windows
+    /// when the parent's Job Object forbids breakaway), so there is no direct
+    /// child handle to poll.
+    #[cfg(windows)]
+    Detached,
+}
+
+impl BackgroundDaemon {
+    pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self {
+            Self::Child(child) => child.try_wait(),
+            #[cfg(windows)]
+            Self::Detached => Ok(None),
+        }
+    }
+}
+
+#[cfg(any(test, windows))]
+const WINDOWS_DETACHED_PROCESS: u32 = 0x0000_0008;
+#[cfg(any(test, windows))]
+const WINDOWS_CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+#[cfg(any(test, windows))]
+const WINDOWS_CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+#[cfg(any(test, windows))]
+const WINDOWS_DETACH_FLAGS: u32 = WINDOWS_DETACHED_PROCESS | WINDOWS_CREATE_NEW_PROCESS_GROUP;
+#[cfg(any(test, windows))]
+const WINDOWS_BREAKAWAY_FLAGS: u32 = WINDOWS_DETACH_FLAGS | WINDOWS_CREATE_BREAKAWAY_FROM_JOB;
+
+#[cfg(any(test, windows))]
+fn is_windows_breakaway_denied(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(5) || err.kind() == std::io::ErrorKind::PermissionDenied
+}
+
+/// Quote one argument according to Win32 `CommandLineToArgvW` rules.
+#[cfg(any(test, windows))]
+fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'"')) {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// Build a Win32 command line for `Win32_Process.Create`.
+#[cfg(any(test, windows))]
+fn format_windows_command_line(
+    x0xd_path: &Path,
+    name: Option<&str>,
+    config: Option<&Path>,
+) -> Result<String> {
+    let mut parts = vec![x0xd_path
+        .to_str()
+        .context("x0xd path is not valid UTF-8")?
+        .to_string()];
+    if let Some(n) = name {
+        parts.push("--name".to_string());
+        parts.push(n.to_string());
+    }
+    if let Some(c) = config {
+        parts.push("--config".to_string());
+        parts.push(
+            c.to_str()
+                .context("config path is not valid UTF-8")?
+                .to_string(),
+        );
+    }
+    for part in &parts {
+        if part.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n')) {
+            anyhow::bail!("Windows command-line argument contains a control character");
+        }
+    }
+    Ok(parts
+        .iter()
+        .map(|p| quote_windows_arg(p))
+        .collect::<Vec<_>>()
+        .join(" "))
+}
+
+/// Spawn `x0xd` outside the caller's Windows Job Object via WMI (`Win32_Process.Create`).
+/// The command line travels through `X0X_SPAWN_CMDLINE` so PowerShell never parses it.
+#[cfg(windows)]
+fn try_spawn_windows_via_wmi(x0xd_path: &Path, name: Option<&str>, config: Option<&Path>) -> bool {
+    let Ok(cmdline) = format_windows_command_line(x0xd_path, name, config) else {
+        return false;
+    };
+    let script = concat!(
+        "$si = New-CimInstance -ClassName Win32_ProcessStartup ",
+        "-Property @{ ShowWindow = [uint16]0 } -ClientOnly; ",
+        "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create ",
+        "-Arguments @{ CommandLine = $env:X0X_SPAWN_CMDLINE; ProcessStartupInformation = $si }; ",
+        "if ($r.ReturnValue -ne 0) { exit 1 }"
+    );
+    std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ])
+        .env("X0X_SPAWN_CMDLINE", cmdline)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Start the installed `x0xd` scheduled task (default instance only).
+#[cfg(windows)]
+fn try_spawn_windows_via_schtasks(name: Option<&str>, config: Option<&Path>) -> bool {
+    if name.is_some() || config.is_some() {
+        return false;
+    }
+    let exists = system_command("schtasks")
+        .args(["/Query", "/TN", WINDOWS_AUTOSTART_TASK])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !exists {
+        return false;
+    }
+    system_command("schtasks")
+        .args(["/Run", "/TN", WINDOWS_AUTOSTART_TASK])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// Start `x0xd` for this instance in the background. Does not wait for it.
 pub(crate) fn spawn_background(
     name: Option<&str>,
     config: Option<&Path>,
-) -> Result<std::process::Child> {
-    let mut cmd = x0xd_command(&find_x0xd()?, name, config);
+) -> Result<BackgroundDaemon> {
+    let x0xd_path = find_x0xd()?;
+    let mut cmd = x0xd_command(&x0xd_path, name, config);
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -207,8 +369,42 @@ pub(crate) fn spawn_background(
     }
 
     #[cfg(windows)]
-    let _no_inherit = windows_stdio_inheritance::StdioNotInherited::new()?;
-    cmd.spawn().context("failed to spawn x0xd")
+    {
+        use std::os::windows::process::CommandExt;
+        let _no_inherit = windows_stdio_inheritance::StdioNotInherited::new()?;
+        // Detach from the parent console and break out of transient shell/SSH
+        // Job Objects (which otherwise kill x0xd when the session exits).
+        cmd.creation_flags(WINDOWS_BREAKAWAY_FLAGS);
+        match cmd.spawn() {
+            Ok(child) => return Ok(BackgroundDaemon::Child(child)),
+            Err(err) if is_windows_breakaway_denied(&err) => {
+                // The parent Job Object does not allow CREATE_BREAKAWAY_FROM_JOB.
+                // Try launching outside the job via WMI or the x0xd scheduled task
+                // before falling back to a plain detached child.
+                if try_spawn_windows_via_wmi(&x0xd_path, name, config)
+                    || try_spawn_windows_via_schtasks(name, config)
+                {
+                    return Ok(BackgroundDaemon::Detached);
+                }
+                let mut fallback = x0xd_command(&x0xd_path, name, config);
+                fallback
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .creation_flags(WINDOWS_DETACH_FLAGS);
+                return fallback
+                    .spawn()
+                    .context("failed to spawn x0xd")
+                    .map(BackgroundDaemon::Child);
+            }
+            Err(err) => return Err(err).context("failed to spawn x0xd"),
+        }
+    }
+
+    #[cfg(not(windows))]
+    cmd.spawn()
+        .context("failed to spawn x0xd")
+        .map(BackgroundDaemon::Child)
 }
 
 /// Normalize a path for equality checks without requiring every leaf to exist.
@@ -12235,6 +12431,45 @@ mod tests {
             check.detail.contains("skipped"),
             "expected skipped detail, got: {}",
             check.detail
+        );
+    }
+}
+
+#[cfg(test)]
+mod windows_background_spawn_tests {
+    use super::*;
+
+    #[test]
+    fn windows_breakaway_flags_include_detached_group_and_breakaway() {
+        assert_eq!(WINDOWS_DETACH_FLAGS, 0x0000_0208);
+        assert_eq!(WINDOWS_BREAKAWAY_FLAGS, 0x0100_0208);
+    }
+
+    #[test]
+    fn windows_breakaway_denied_detects_access_denied() {
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(is_windows_breakaway_denied(&denied));
+        let raw = std::io::Error::from_raw_os_error(5);
+        assert!(is_windows_breakaway_denied(&raw));
+        let not_found = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert!(!is_windows_breakaway_denied(&not_found));
+    }
+
+    #[test]
+    fn format_windows_command_line_quotes_paths_and_rejects_controls() {
+        let cmdline = format_windows_command_line(
+            Path::new(r"C:\Program Files\x0x\x0xd.exe"),
+            Some("alice"),
+            Some(Path::new(r"C:\Users\test user\config.toml")),
+        )
+        .unwrap();
+        assert_eq!(
+            cmdline,
+            r#""C:\Program Files\x0x\x0xd.exe" --name alice --config "C:\Users\test user\config.toml""#,
+        );
+        assert!(
+            format_windows_command_line(Path::new(r"C:\x0xd.exe"), Some("bad\nname"), None,)
+                .is_err()
         );
     }
 }
