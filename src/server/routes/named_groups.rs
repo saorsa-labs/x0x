@@ -1220,20 +1220,30 @@ pub(in crate::server) async fn remove_cached_group_cards<'a>(
     state: &AppState,
     keys: impl IntoIterator<Item = &'a str>,
 ) {
-    let mut cache = state.group_card_cache.write().await;
-    let mut trust = state.group_card_trust.write().await;
+    let keys: Vec<&str> = keys.into_iter().collect();
+    {
+        let mut cache = state.group_card_cache.write().await;
+        let mut trust = state.group_card_trust.write().await;
+        for key in &keys {
+            cache.remove(*key);
+            trust.remove(*key);
+        }
+    }
+    let mut dir_cache = state.directory_cache.write().await;
     for key in keys {
-        cache.remove(key);
-        trust.remove(key);
+        dir_cache.unpin_group_id(key);
     }
 }
 
 async fn prune_and_remove_cached_group_card(state: &AppState, key: &str, now_ms: u64) {
-    let mut cache = state.group_card_cache.write().await;
-    let mut trust = state.group_card_trust.write().await;
-    prune_expired_group_cards_with_trust(&mut cache, &mut trust, now_ms);
-    cache.remove(key);
-    trust.remove(key);
+    {
+        let mut cache = state.group_card_cache.write().await;
+        let mut trust = state.group_card_trust.write().await;
+        prune_expired_group_cards_with_trust(&mut cache, &mut trust, now_ms);
+        cache.remove(key);
+        trust.remove(key);
+    }
+    state.directory_cache.write().await.unpin_group_id(key);
 }
 
 async fn cache_local_group_cards_with_trust(
@@ -5089,6 +5099,7 @@ async fn publish_group_card_to_discovery_inner(
             state.directory_tasks.read().await.keys().copied().collect();
         {
             let mut cache = state.directory_cache.write().await;
+            cache.pin_group_id(signed_card.group_id.clone());
             for (kind, shard, _) in &shards {
                 let prior = cache
                     .get_in_shard(*kind, *shard, &signed_card.group_id)
@@ -5964,6 +5975,9 @@ pub(in crate::server) async fn handle_directory_message(
                 let replaced = verdict.as_ref().is_ok_and(|v| {
                     v.replacement == x0x::groups::directory::CardReplacement::Replace
                 });
+                if replaced && roster_admins.is_some() {
+                    cache.pin_group_id(card.group_id.clone());
+                }
                 if replaced && group_card_change_is_visible(prior.as_ref(), &card, now_ms) {
                     emit_group_discovered_event(state, kind, shard, &card);
                 }
@@ -35025,6 +35039,7 @@ async fn remove_directory_cache_entries_for_group_info(
     let stable_group_id = info.stable_group_id().to_string();
     let shards = x0x::groups::shards_for_public(&info.tags, &info.name, &stable_group_id);
     let mut cache = state.directory_cache.write().await;
+    cache.unpin_group_id(&stable_group_id);
     for (kind, shard, _) in shards {
         cache.remove(kind, shard, &stable_group_id);
     }
@@ -44982,13 +44997,14 @@ pub(in crate::server) async fn get_group_card(
             !group_recovery::is_card_held_back(&state, info.stable_group_id())
                 && info.card_signer_role(&local_hex, now_ms).may_publish()
         }) {
-            let cached_from_roster_admin = cached_card.as_ref().is_some_and(|card| {
+            // Skip re-signing if the cached card's signer already has permission to publish.
+            let cached_signer_may_publish = cached_card.as_ref().is_some_and(|card| {
                 !card.authority_agent_id.is_empty()
                     && info
                         .card_signer_role(&card.authority_agent_id, now_ms)
                         .may_publish()
             });
-            if !cached_from_roster_admin {
+            if !cached_signer_may_publish {
                 match info.to_signed_group_card(signing_kp) {
                     Ok(Some(card)) => {
                         return Json(
@@ -90011,5 +90027,52 @@ mod cas_rollback_470 {
             "#471: a sidecar created by a failed save must be removed, not \
              left as an orphan record"
         );
+    }
+
+    #[test]
+    fn digest_rotation_covers_two_oversized_shards_independently() {
+        let count = 512usize;
+        let cap = super::MAX_INCOMING_DIGEST_ENTRIES;
+        let sweeps = count.div_ceil(cap);
+
+        let make_entries = |prefix: &str| -> Vec<x0x::groups::DigestEntry> {
+            (0..count)
+                .map(|i| x0x::groups::DigestEntry {
+                    group_id: format!("{prefix}-{i:04}"),
+                    revision: 1,
+                    state_hash: format!("h-{i:04}"),
+                    expires_at: u64::MAX,
+                    proven: true,
+                })
+                .collect()
+        };
+
+        let shard_a = (x0x::groups::ShardKind::Tag, 42_001);
+        let shard_b = (x0x::groups::ShardKind::Name, 42_002);
+        let entries_a = make_entries("a");
+        let entries_b = make_entries("b");
+
+        let mut seen_a = std::collections::BTreeSet::new();
+        let mut seen_b = std::collections::BTreeSet::new();
+
+        for _ in 0..sweeps {
+            let start_a = super::next_digest_rotation_start(shard_a.0, shard_a.1, entries_a.len());
+            let slice_a = super::cap_and_rotate_digest_entries(entries_a.clone(), start_a, cap);
+            assert!(slice_a.len() <= cap);
+            for entry in slice_a {
+                seen_a.insert(entry.group_id);
+            }
+
+            let start_b = super::next_digest_rotation_start(shard_b.0, shard_b.1, entries_b.len());
+            let slice_b = super::cap_and_rotate_digest_entries(entries_b.clone(), start_b, cap);
+            assert!(slice_b.len() <= cap);
+            for entry in slice_b {
+                seen_b.insert(entry.group_id);
+            }
+        }
+
+        assert_eq!(seen_a.len(), count);
+        assert_eq!(seen_b.len(), count);
+        assert_eq!(seen_a.intersection(&seen_b).count(), 0);
     }
 }

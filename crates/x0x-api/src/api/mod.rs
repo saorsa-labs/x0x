@@ -1981,7 +1981,10 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "group open-join",
         description: "Request authority-committed membership in a discovered OpenJoin SignedPublic group",
         category: "named-groups",
-        request: RequestSpec::Fields(&[RequestField::body("display_name", false)]),
+        request: RequestSpec::Fields(&[
+            RequestField::body("display_name", false),
+            RequestField::body("allow_unproven_legacy", false),
+        ]),
         retry_safe: false,
     },
     EndpointDef {

@@ -3294,7 +3294,7 @@ mod tests {
             Some(CachedCardTrust::Delegated { .. })
         ));
 
-        // Member path: roster_admins Some ignores delegation completely
+        // Member path: authority comes from `roster_admins`, not delegation.
         let mut roster = BTreeSet::new();
         roster.insert(owner_hex.clone());
         let v = a1_del_r3.replacement_verdict_with_delegation(
