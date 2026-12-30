@@ -642,7 +642,24 @@ impl OnlineReconnector {
                 }
             }
             DialOutcome::Skipped => {
-                self.tracked.remove(&completed.machine_id);
+                // The usual skip of a peer that already failed is its durable
+                // backoff. Keep what those failures taught us (use the
+                // coordinated path) and look again later.
+                match self.tracked.get_mut(&completed.machine_id) {
+                    Some(entry) if entry.failures > 0 && !entry.stale_while_inflight => {
+                        entry.in_flight = false;
+                        let delay = backoff_delay(
+                            self.config.base_backoff,
+                            self.config.max_backoff,
+                            entry.failures,
+                            (self.jitter)(),
+                        );
+                        entry.next_attempt_at = self.clock.now().mono.saturating_add(delay);
+                    }
+                    _ => {
+                        self.tracked.remove(&completed.machine_id);
+                    }
+                }
             }
         }
         self.diagnostics.set_peers_tracked(self.tracked.len());
@@ -1248,6 +1265,52 @@ mod tests {
             is_denied: false,
             is_suppressed: false,
         }
+    }
+
+    /// A peer skipped because of its durable backoff keeps its failure count
+    /// and its coordinated path.
+    #[tokio::test]
+    async fn skipped_dial_of_a_failed_peer_keeps_its_reconnect_state() {
+        let now = 1_700_000_000u64;
+        let clock = FakeClock::new(now);
+        let source = FakePeerSource::with_snapshot(ReconnectScanSnapshot {
+            candidates: vec![candidate(1, now)],
+            announce_freshness_secs: 1200,
+            leaf_mode: false,
+        });
+        let dialer = RecordingDialer::scripted(
+            vec![DialOutcome::Failed, DialOutcome::Skipped],
+            DialOutcome::Failed,
+        );
+        let diag = Arc::new(ReconnectDiagnostics::new());
+        let mut engine = OnlineReconnector::new(
+            ReconnectorConfig::default(),
+            Arc::clone(&clock) as Arc<dyn ReconnectClock>,
+            Arc::clone(&source) as Arc<dyn ReconnectPeerSource>,
+            Arc::clone(&dialer) as Arc<dyn ReconnectDialer>,
+            Arc::clone(&diag),
+        )
+        .with_jitter(Arc::new(|| 1.0));
+        let shutdown = CancellationToken::new();
+        assert_eq!(engine.step(&shutdown).await, 0);
+        for wait in [5, 10, 10] {
+            clock.advance(Duration::from_secs(wait - 1));
+            assert_eq!(engine.step(&shutdown).await, 0, "not due before {wait}s");
+            clock.advance(Duration::from_secs(1));
+            assert_eq!(engine.step(&shutdown).await, 1, "due at {wait}s");
+            engine.wait_for_completions().await;
+            assert_eq!(engine.tracked_len(), 1);
+        }
+        let paths: Vec<DialPath> = dialer.calls().iter().map(|(_, path)| *path).collect();
+        assert_eq!(
+            paths,
+            [
+                DialPath::Direct,
+                DialPath::Coordinated,
+                DialPath::Coordinated
+            ]
+        );
+        assert_eq!(diag.snapshot().failures, 2, "a skip is not a failure");
     }
 
     #[tokio::test]
