@@ -1366,18 +1366,31 @@ mod tests {
             .shutdown_and_reap(&mut child, Duration::from_secs(2))
             .await;
 
-        let mut alive = true;
-        for _ in 0..40 {
-            // SAFETY: signal 0 only checks process existence.
-            if unsafe { libc::kill(descendant_pid, 0) } != 0 {
-                alive = false;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        // `sleep 30` inherits stdout, so EOF proves the kernel terminated it even if it is
+        // briefly still a zombie waiting to be reaped.
+        let eof = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+            .await
+            .expect("descendant stdout pipe did not reach EOF after group teardown")
+            .unwrap();
         assert!(
-            !alive,
-            "descendant pid {descendant_pid} survived group teardown"
+            eof.is_none(),
+            "descendant pid {descendant_pid} kept stdout open after group teardown: {eof:?}"
+        );
+    }
+
+    #[test]
+    fn cross_owner_gate_always_refuses_acp_stdio() {
+        let entry = crate::harness_adapter::AdapterEntry {
+            label: "acp-test",
+            bin: "claude",
+            adapter: Some("acp-stdio"),
+            allow_foreign_wake: true,
+            foreign_wake_profile: x0x_api::harness::ForeignWakeProfile::TextOnly,
+        };
+        let auth = crate::harness_adapter::AuthorizedForeignSender::new_unchecked_for_supervisor();
+        assert_eq!(
+            crate::harness_adapter::cross_owner_gate(&entry, &auth),
+            Err(crate::harness_adapter::CrossOwnerRefusal::UnsupportedCli)
         );
     }
 }

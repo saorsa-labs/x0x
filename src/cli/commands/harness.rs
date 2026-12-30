@@ -159,13 +159,6 @@ struct ResolvedEnrolAdapter {
     warnings: Vec<String>,
 }
 
-fn legacy_deprecation_warning(adapter_name: &str) -> Option<String> {
-    (adapter_name == "legacy").then(|| {
-        "warning: adapter \"legacy\" (cursor) is frozen and deprecated; once ACP support is available, use `x0x harness add <registry-id>` instead"
-            .to_string()
-    })
-}
-
 fn resolve_enrol_adapter(
     data_dir: &Path,
     label: &str,
@@ -215,9 +208,6 @@ fn resolve_enrol_adapter(
                     "warning: adapter {:?} is unverified (docs: {docs_url}); in execute mode it runs tools without asking for approval",
                     builtin_profile.name
                 ));
-            }
-            if let Some(warning) = legacy_deprecation_warning(builtin_profile.name) {
-                warnings.push(warning);
             }
             let inferred_same = infer_builtin_adapter_for_bin(builtin_profile.bin)
                 .is_some_and(|p| p.name == builtin_profile.name);
@@ -295,16 +285,13 @@ fn resolve_enrol_adapter(
         .map(str::to_string)
         .unwrap_or_else(|| default_bin_for_label(label));
     if let Some(builtin_profile) = infer_builtin_adapter_for_bin(&bin) {
-        let warnings = legacy_deprecation_warning(builtin_profile.name)
-            .into_iter()
-            .collect();
         return Ok(ResolvedEnrolAdapter {
             name: builtin_profile.name.to_string(),
             bin: builtin_profile.bin.to_string(),
             has_foreign_text_only: builtin_profile.has_foreign_text_only,
             is_custom: false,
             explicit_adapter: None,
-            warnings,
+            warnings: Vec::new(),
         });
     }
     if is_builtin_bin_exact(&bin) {
@@ -8975,27 +8962,29 @@ async fn acp_probe_on_streams<R, W>(
     reader: &mut R,
     writer: &mut W,
 ) -> Result<(
-    crate::harness_adapter::acp::AcpProtocolVersion,
-    Vec<crate::harness_adapter::acp::AuthMethod>,
+    x0x_api::acp::AcpProtocolVersion,
+    Vec<x0x_api::acp::AuthMethod>,
 )>
 where
     R: tokio::io::AsyncBufRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    use crate::harness_adapter::{acp, acp_runner};
+    use super::harness_acp;
+    use x0x_api::acp;
 
-    acp_runner::write_frame(writer, &acp::initialize_request(1)).await?;
+    harness_acp::write_frame(writer, &acp::initialize_request(1)).await?;
     loop {
-        let Some(frame) = acp_runner::read_frame(reader, acp::MAX_ACP_LINE_BYTES).await? else {
+        let Some(frame) = harness_acp::read_frame(reader, acp::MAX_ACP_LINE_BYTES).await? else {
             bail!("ACP agent closed stdout before responding to initialize");
         };
         if frame.get("method").is_none() && frame.get("id").and_then(|v| v.as_u64()) == Some(1) {
             if let Some(err) = frame.get("error") {
                 let code = err.get("code").and_then(|v| v.as_i64());
-                let msg = err
-                    .get("message")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown error");
+                let msg = x0x_api::harness::sanitize_note(
+                    err.get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown error"),
+                );
                 bail!("ACP initialize RPC error (code={code:?}): {msg}");
             }
             let version = acp::AcpProtocolVersion::negotiate(acp::AcpProtocolVersion::V1, &frame)
@@ -9008,17 +8997,18 @@ where
     }
 }
 
-/// `x0x harness acp-probe <bin-path>` — spawns `<bin-path>` with no extra env vars,
-/// sends `initialize` (protocol v1), and prints the negotiated version and advertised
-/// `authMethods`. Never sends a prompt.
+/// `x0x harness acp-probe <bin-path>` — spawns `<bin-path>` with a cleared environment
+/// containing only a minimal allowlist, sends `initialize` (protocol v1), and prints
+/// the negotiated version and advertised `authMethods`. Never sends a prompt.
 pub async fn acp_probe(bin_path: &str, format: OutputFormat) -> Result<()> {
     use std::process::Stdio;
     use tokio::io::BufReader;
 
-    use crate::harness_adapter::acp_runner;
+    use super::harness_acp;
 
     let path = validate_acp_probe_bin_path(bin_path)?;
     let mut cmd = tokio::process::Command::new(&path);
+    harness_acp::apply_minimal_env(&mut cmd);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -9029,7 +9019,7 @@ pub async fn acp_probe(bin_path: &str, format: OutputFormat) -> Result<()> {
     let mut child = cmd
         .spawn()
         .with_context(|| format!("failed to spawn ACP agent {}", path.display()))?;
-    let guard = acp_runner::ProcessGroupGuard::of(&child);
+    let guard = harness_acp::ProcessGroupGuard::of(&child);
     let mut stdin = child
         .stdin
         .take()
@@ -9041,14 +9031,14 @@ pub async fn acp_probe(bin_path: &str, format: OutputFormat) -> Result<()> {
     let mut reader = BufReader::new(stdout);
 
     let probe_res = tokio::time::timeout(
-        acp_runner::DEFAULT_INIT_TIMEOUT,
+        harness_acp::DEFAULT_INIT_TIMEOUT,
         acp_probe_on_streams(&mut reader, &mut stdin),
     )
     .await;
 
     drop(stdin);
     guard
-        .shutdown_and_reap(&mut child, acp_runner::DEFAULT_CANCEL_GRACE)
+        .shutdown_and_reap(&mut child, harness_acp::DEFAULT_CANCEL_GRACE)
         .await;
 
     let (version, auth_methods) =
@@ -9070,12 +9060,12 @@ pub async fn acp_probe(bin_path: &str, format: OutputFormat) -> Result<()> {
             } else {
                 println!("authMethods:");
                 for method in &auth_methods {
-                    let id = crate::connect_requests::sanitize_note(&method.id);
-                    let name = crate::connect_requests::sanitize_note(&method.name);
+                    let id = x0x_api::harness::sanitize_note(&method.id);
+                    let name = x0x_api::harness::sanitize_note(&method.name);
                     let desc = method
                         .description
                         .as_deref()
-                        .map(crate::connect_requests::sanitize_note)
+                        .map(x0x_api::harness::sanitize_note)
                         .filter(|s| !s.is_empty());
                     match desc {
                         Some(desc) => {
@@ -9126,11 +9116,11 @@ fn extract_registry_publisher(raw_json: &str, registry_id: &str) -> Option<Strin
 fn lookup_registry_entry(
     raw_json: &str,
     registry_id: &str,
-) -> Result<(crate::harness_adapter::acp::RegistryEntry, Option<String>)> {
+) -> Result<(x0x_api::acp::RegistryEntry, Option<String>)> {
     if registry_id.trim().is_empty() {
         bail!("registry id cannot be empty");
     }
-    let index = crate::harness_adapter::acp::RegistryIndex::parse(raw_json)
+    let index = x0x_api::acp::RegistryIndex::parse(raw_json)
         .context("failed to parse ACP Registry JSON")?;
     let entry = index
         .find(registry_id)
@@ -9139,11 +9129,8 @@ fn lookup_registry_entry(
     Ok((entry.clone(), publisher))
 }
 
-fn format_registry_entry(
-    entry: &crate::harness_adapter::acp::RegistryEntry,
-    publisher: Option<&str>,
-) -> String {
-    use crate::connect_requests::sanitize_note;
+fn format_registry_entry(entry: &x0x_api::acp::RegistryEntry, publisher: Option<&str>) -> String {
+    use x0x_api::harness::sanitize_note;
 
     let id = sanitize_note(&entry.id);
     let name = sanitize_note(&entry.name);
@@ -9201,7 +9188,7 @@ pub async fn add_from_registry(registry_id: &str, format: OutputFormat) -> Resul
         .build()
         .context("failed to build HTTPS client for ACP Registry")?;
     let resp = client
-        .get(crate::harness_adapter::acp::ACP_REGISTRY_URL)
+        .get(x0x_api::acp::ACP_REGISTRY_URL)
         .send()
         .await
         .context("failed to fetch ACP Registry")?
@@ -11830,36 +11817,18 @@ mod tests {
     }
 
     #[test]
-    fn legacy_enrol_emits_gentle_deprecation_warning() {
+    fn legacy_enrol_emits_no_premature_deprecation_warning() {
         let data_dir = tempfile::tempdir().unwrap();
         let inferred =
             resolve_enrol_adapter(data_dir.path(), "cursor", None, None, None, false).unwrap();
         assert_eq!(inferred.name, "legacy");
-        assert!(
-            inferred
-                .warnings
-                .iter()
-                .any(|w| w.contains("x0x harness add <registry-id>")),
-            "{:?}",
-            inferred.warnings
-        );
+        assert!(inferred.warnings.is_empty(), "{:?}", inferred.warnings);
 
         let explicit =
             resolve_enrol_adapter(data_dir.path(), "cursor", Some("legacy"), None, None, false)
                 .unwrap();
         assert_eq!(explicit.name, "legacy");
-        assert!(
-            explicit
-                .warnings
-                .iter()
-                .any(|w| w.contains("x0x harness add <registry-id>")),
-            "{:?}",
-            explicit.warnings
-        );
-
-        let non_legacy =
-            resolve_enrol_adapter(data_dir.path(), "claude", None, None, None, false).unwrap();
-        assert!(non_legacy.warnings.is_empty(), "{:?}", non_legacy.warnings);
+        assert!(explicit.warnings.is_empty(), "{:?}", explicit.warnings);
     }
 
     #[test]
@@ -11874,8 +11843,8 @@ mod tests {
     async fn acp_probe_on_streams_negotiates_v1_and_lists_auth_methods() {
         use tokio::io::{duplex, BufReader};
 
-        use crate::harness_adapter::acp::{AcpProtocolVersion, MAX_ACP_LINE_BYTES};
-        use crate::harness_adapter::acp_runner::{read_frame, write_frame};
+        use super::harness_acp::{read_frame, write_frame};
+        use x0x_api::acp::{AcpProtocolVersion, MAX_ACP_LINE_BYTES};
 
         let (client_io, agent_io) = duplex(8 * 1024);
         let (client_r, mut client_w) = tokio::io::split(client_io);
@@ -11964,7 +11933,7 @@ mod tests {
 
     #[test]
     fn format_registry_entry_strips_control_and_bidi_chars() {
-        let entry = crate::harness_adapter::acp::RegistryEntry {
+        let entry = x0x_api::acp::RegistryEntry {
             id: "evil\x1b[31m".to_string(),
             name: "Agent\u{202e}Name".to_string(),
             version: "1.0\r\n2".to_string(),

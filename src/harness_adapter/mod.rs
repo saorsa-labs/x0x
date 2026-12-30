@@ -3,8 +3,8 @@
 //! Turns built-in or owner-configured custom CLI profiles plus wake context into
 //! pure [`LaunchPlan`]s and extracts replies without spawning processes directly.
 
-#[allow(dead_code)]
-pub(crate) mod acp;
+#[allow(unused_imports)]
+pub(crate) use x0x_api::acp;
 #[allow(dead_code)]
 pub(crate) mod acp_runner;
 pub(crate) mod builtin;

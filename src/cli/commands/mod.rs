@@ -19,6 +19,7 @@ pub mod grant;
 pub mod group;
 pub mod groups;
 pub mod harness;
+mod harness_acp;
 mod harness_custom_profile;
 pub mod history;
 pub mod identity;

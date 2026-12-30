@@ -1,4 +1,4 @@
-//! Zero-config ACP (Agent Client Protocol) Registry and `acp-stdio` launch core.
+//! Zero-config ACP (Agent Client Protocol) Registry and `acp-stdio` launch types.
 //!
 //! Uses `acp-stdio` (never bare `acp`, which denotes `CertMode::Acp`). Generic
 //! ACP agents are strictly same-owner only (`foreign_text_only` is always `None`).
@@ -6,29 +6,29 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-pub(crate) const ACP_REGISTRY_URL: &str =
+pub const ACP_REGISTRY_URL: &str =
     "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json";
 
 /// Maximum newline-delimited JSON-RPC frame accepted from an ACP child.
-pub(crate) const MAX_ACP_LINE_BYTES: usize = 1024 * 1024;
+pub const MAX_ACP_LINE_BYTES: usize = 1024 * 1024;
 /// Maximum captured text reply size across `agent_message_chunk` updates.
-pub(crate) const MAX_ACP_REPLY_BYTES: usize = 256 * 1024;
+pub const MAX_ACP_REPLY_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AcpProtocolVersion {
+pub enum AcpProtocolVersion {
     V1,
     V2Preview,
 }
 
 impl AcpProtocolVersion {
-    pub(crate) fn as_u64(self) -> u64 {
+    pub fn as_u64(self) -> u64 {
         match self {
             Self::V1 => 1,
             Self::V2Preview => 2,
         }
     }
 
-    pub(crate) fn negotiate(requested: Self, response: &Value) -> Option<Self> {
+    pub fn negotiate(requested: Self, response: &Value) -> Option<Self> {
         let server = response["result"]["protocolVersion"].as_u64()?;
         match (requested, server) {
             (Self::V1, 1) => Some(Self::V1),
@@ -41,7 +41,7 @@ impl AcpProtocolVersion {
 
 /// Curated ACP Registry entry subset needed for zero-config discovery and install.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct RegistryEntry {
+pub struct RegistryEntry {
     pub id: String,
     #[serde(default)]
     pub name: String,
@@ -56,24 +56,24 @@ pub(crate) struct RegistryEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub(crate) struct RegistryIndex {
+pub struct RegistryIndex {
     #[serde(default)]
     pub agents: Vec<RegistryEntry>,
 }
 
 impl RegistryIndex {
-    pub(crate) fn parse(raw: &str) -> Result<Self, serde_json::Error> {
+    pub fn parse(raw: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str(raw)
     }
 
-    pub(crate) fn find(&self, id: &str) -> Option<&RegistryEntry> {
+    pub fn find(&self, id: &str) -> Option<&RegistryEntry> {
         self.agents.iter().find(|entry| entry.id == id)
     }
 }
 
 /// Auth method advertised by an ACP agent during `initialize`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct AuthMethod {
+pub struct AuthMethod {
     pub id: String,
     #[serde(default)]
     pub name: String,
@@ -81,7 +81,7 @@ pub(crate) struct AuthMethod {
     pub description: Option<String>,
 }
 
-pub(crate) fn parse_auth_methods(initialize_response: &Value) -> Vec<AuthMethod> {
+pub fn parse_auth_methods(initialize_response: &Value) -> Vec<AuthMethod> {
     initialize_response["result"]["authMethods"]
         .as_array()
         .map(|items| {
@@ -94,7 +94,7 @@ pub(crate) fn parse_auth_methods(initialize_response: &Value) -> Vec<AuthMethod>
 }
 
 /// Builds the `initialize` request advertising zero client fs/terminal capabilities.
-pub(crate) fn initialize_request(id: u64) -> Value {
+pub fn initialize_request(id: u64) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -114,7 +114,7 @@ pub(crate) fn initialize_request(id: u64) -> Value {
 }
 
 /// Builds `session/new` with an empty `mcpServers` list for headless wakes.
-pub(crate) fn session_new_request(id: u64, cwd: &str) -> Value {
+pub fn session_new_request(id: u64, cwd: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -127,7 +127,7 @@ pub(crate) fn session_new_request(id: u64, cwd: &str) -> Value {
 }
 
 /// Builds `session/prompt` carrying a single text block.
-pub(crate) fn session_prompt_request(
+pub fn session_prompt_request(
     id: u64,
     session_id: &str,
     prompt: &str,
@@ -149,7 +149,7 @@ pub(crate) fn session_prompt_request(
 }
 
 /// Builds `session/cancel` notification for timeouts and shutdown.
-pub(crate) fn session_cancel_notification(session_id: &str) -> Value {
+pub fn session_cancel_notification(session_id: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
         "method": "session/cancel",
@@ -159,7 +159,7 @@ pub(crate) fn session_cancel_notification(session_id: &str) -> Value {
 
 /// Answers any `session/request_permission` without granting persistence or approval.
 /// Chooses an offered `reject_once` option, otherwise returns `cancelled`.
-pub(crate) fn deny_permission_response(id: &Value, request_params: &Value) -> Value {
+pub fn deny_permission_response(id: &Value, request_params: &Value) -> Value {
     let reject_option = request_params["options"]
         .as_array()
         .and_then(|opts| {
@@ -184,7 +184,7 @@ pub(crate) fn deny_permission_response(id: &Value, request_params: &Value) -> Va
 /// Accumulates `agent_message_chunk` text updates, preferring text emitted after
 /// the last tool call so replies are not filled with preamble narration.
 #[derive(Debug, Default)]
-pub(crate) struct ReplyAccumulator {
+pub struct ReplyAccumulator {
     all_text: String,
     all_truncated: bool,
     after_last_tool: String,
@@ -192,7 +192,7 @@ pub(crate) struct ReplyAccumulator {
 }
 
 impl ReplyAccumulator {
-    pub(crate) fn push_update(&mut self, params: &Value) {
+    pub fn push_update(&mut self, params: &Value) {
         let update = &params["update"];
         match update["sessionUpdate"].as_str() {
             Some("tool_call") | Some("tool_call_update") => {
@@ -216,7 +216,7 @@ impl ReplyAccumulator {
         }
     }
 
-    pub(crate) fn finish(self) -> (String, bool) {
+    pub fn finish(self) -> (String, bool) {
         if self.after_last_tool.trim().is_empty() {
             (self.all_text.trim().to_string(), self.all_truncated)
         } else {
@@ -251,8 +251,6 @@ fn append_capped(dst: &mut String, chunk: &str, truncated: &mut bool) {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
-
     use super::*;
 
     #[test]
@@ -362,21 +360,5 @@ mod tests {
         let (reply, truncated) = acc.finish();
         assert_eq!(reply, "Final answer.");
         assert!(!truncated);
-    }
-
-    #[test]
-    fn cross_owner_gate_always_refuses_acp_stdio() {
-        let entry = crate::harness_adapter::AdapterEntry {
-            label: "acp-test",
-            bin: "claude",
-            adapter: Some("acp-stdio"),
-            allow_foreign_wake: true,
-            foreign_wake_profile: x0x_api::harness::ForeignWakeProfile::TextOnly,
-        };
-        let auth = crate::harness_adapter::AuthorizedForeignSender::new_unchecked_for_supervisor();
-        assert_eq!(
-            crate::harness_adapter::cross_owner_gate(&entry, &auth),
-            Err(crate::harness_adapter::CrossOwnerRefusal::UnsupportedCli)
-        );
     }
 }

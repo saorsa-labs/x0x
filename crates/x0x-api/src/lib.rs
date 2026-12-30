@@ -3,6 +3,9 @@
 
 //! Shared REST API registry, constants, and pure validators for x0x.
 
+/// Zero-config ACP Registry and `acp-stdio` protocol types.
+pub mod acp;
+
 /// Shared local-model catalogue and `models.lock` types and validators.
 pub mod ai_catalogue;
 

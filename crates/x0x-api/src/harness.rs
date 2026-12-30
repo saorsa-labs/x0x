@@ -622,6 +622,33 @@ pub fn is_auto_reply_body(body: &str) -> bool {
     })
 }
 
+fn is_unsafe_note_char(c: char) -> bool {
+    c.is_control()
+        || ('\u{200b}'..='\u{200f}').contains(&c)
+        || ('\u{2028}'..='\u{202e}').contains(&c)
+        || ('\u{2066}'..='\u{2069}').contains(&c)
+        || c == '\u{061c}'
+        || c == '\u{feff}'
+}
+
+/// Replaces line breaks/tabs with spaces, drops control/BiDi/BOM characters, and trims.
+#[must_use]
+pub fn sanitize_note(raw: &str) -> String {
+    raw.chars()
+        .filter_map(|c| {
+            if matches!(c, '\n' | '\r' | '\t') {
+                Some(' ')
+            } else if is_unsafe_note_char(c) {
+                None
+            } else {
+                Some(c)
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
