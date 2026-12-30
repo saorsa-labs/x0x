@@ -323,6 +323,275 @@ impl DigestSupportExtension {
     }
 }
 
+/// Initial negative-cache backoff after a targeted capability request
+/// receives no reply or times out (30 s).
+pub const TARGETED_NEG_CACHE_INITIAL_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Maximum exponential backoff cap for repeated targeted capability
+/// request misses (15 min: 30s -> 1m -> 2m -> 4m -> 8m -> 15m).
+pub const TARGETED_NEG_CACHE_MAX_BACKOFF: Duration = Duration::from_secs(15 * 60);
+
+/// Maximum number of targets tracked in the per-target negative cache.
+/// When full, stale expired entries are swept first and then the
+/// least-recently-used entry is evicted so memory stays strictly bounded.
+pub const TARGETED_NEG_CACHE_MAX_ENTRIES: usize = 2048;
+
+/// Exponential backoff duration for `consecutive_misses` (>= 1):
+/// 30s -> 1m -> 2m -> 4m -> 8m -> 15m cap.
+#[must_use]
+pub fn targeted_negative_backoff_for_misses(consecutive_misses: u32) -> Duration {
+    let shift = consecutive_misses.saturating_sub(1).min(30);
+    let multiplier = 1_u64 << shift;
+    let secs = TARGETED_NEG_CACHE_INITIAL_BACKOFF
+        .as_secs()
+        .saturating_mul(multiplier)
+        .min(TARGETED_NEG_CACHE_MAX_BACKOFF.as_secs());
+    Duration::from_secs(secs)
+}
+
+/// Diagnostic snapshot of the per-target targeted-request negative cache.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct TargetedRequestNegativeCacheStats {
+    /// Outbound targeted-v2 broadcasts suppressed because the target is in its backoff window.
+    pub neg_cache_hits: u64,
+    /// Outbound targeted-v2 attempts skipped due to backoff (negative-cache backoff or cooldown).
+    pub backoff_skips: u64,
+    /// No-reply / timeout outcomes recorded into the negative cache.
+    pub misses_recorded: u64,
+    /// Negative-cache entries cleared immediately on capability response or inbound contact.
+    pub clears: u64,
+    /// Entries evicted to uphold the bounded cache capacity.
+    pub evictions: u64,
+    /// Current number of targets tracked in the negative cache.
+    pub active_entries: usize,
+}
+
+struct NegativeCacheEntry {
+    consecutive_misses: u32,
+    backoff_until: Instant,
+    last_used_seq: u64,
+}
+
+struct TargetedRequestNegativeCacheInner {
+    entries: HashMap<[u8; 32], NegativeCacheEntry>,
+    next_seq: u64,
+}
+
+/// Bounded LRU per-target negative cache with exponential backoff for outbound
+/// `x0x/caps/v1/request/targeted-v2` broadcasts.
+pub struct TargetedRequestNegativeCache {
+    inner: Mutex<TargetedRequestNegativeCacheInner>,
+    max_entries: usize,
+    #[cfg(test)]
+    origin: Instant,
+    neg_cache_hits: AtomicU64,
+    backoff_skips: AtomicU64,
+    misses_recorded: AtomicU64,
+    clears: AtomicU64,
+    evictions: AtomicU64,
+}
+
+impl Default for TargetedRequestNegativeCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TargetedRequestNegativeCache {
+    /// Construct a negative cache with the default capacity
+    /// ([`TARGETED_NEG_CACHE_MAX_ENTRIES`]).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_max_entries(TARGETED_NEG_CACHE_MAX_ENTRIES)
+    }
+
+    /// Construct a negative cache with an explicit entry cap (clamped to >= 1).
+    #[must_use]
+    pub fn with_max_entries(max_entries: usize) -> Self {
+        Self {
+            inner: Mutex::new(TargetedRequestNegativeCacheInner {
+                entries: HashMap::new(),
+                next_seq: 0,
+            }),
+            max_entries: max_entries.max(1),
+            #[cfg(test)]
+            origin: Instant::now(),
+            neg_cache_hits: AtomicU64::new(0),
+            backoff_skips: AtomicU64::new(0),
+            misses_recorded: AtomicU64::new(0),
+            clears: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+        }
+    }
+
+    /// Monotonic baseline captured at construction (for deterministic tests).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn origin(&self) -> Instant {
+        self.origin
+    }
+
+    /// Returns `Some(remaining)` and increments suppression counters when
+    /// `target` is within its negative-cache backoff window at `now`.
+    pub fn check_suppressed_at(&self, target: &AgentId, now: Instant) -> Option<Duration> {
+        let Ok(mut inner) = self.inner.lock() else {
+            return None;
+        };
+        let suppressed = {
+            let entry = inner.entries.get(target.as_bytes())?;
+            if now < entry.backoff_until {
+                Some(entry.backoff_until.saturating_duration_since(now))
+            } else {
+                None
+            }
+        };
+        if let Some(remaining) = suppressed {
+            inner.next_seq = inner.next_seq.wrapping_add(1);
+            let seq = inner.next_seq;
+            if let Some(entry) = inner.entries.get_mut(target.as_bytes()) {
+                entry.last_used_seq = seq;
+            }
+            drop(inner);
+            self.neg_cache_hits.fetch_add(1, Ordering::Relaxed);
+            self.backoff_skips.fetch_add(1, Ordering::Relaxed);
+            let global = crate::bandwidth_stats::stats();
+            crate::bandwidth_stats::bump(&global.caps_targeted_neg_cache_hits);
+            crate::bandwidth_stats::bump(&global.caps_targeted_backoff_skips);
+            return Some(remaining);
+        }
+        None
+    }
+
+    /// Check suppression against the current monotonic clock.
+    pub fn check_suppressed(&self, target: &AgentId) -> Option<Duration> {
+        self.check_suppressed_at(target, Instant::now())
+    }
+
+    /// Record a no-reply or timeout for `target` at `now`, escalating its
+    /// exponential backoff up to [`TARGETED_NEG_CACHE_MAX_BACKOFF`].
+    pub fn record_no_reply_at(&self, target: &AgentId, now: Instant) -> Duration {
+        let Ok(mut inner) = self.inner.lock() else {
+            return TARGETED_NEG_CACHE_INITIAL_BACKOFF;
+        };
+        let key = *target.as_bytes();
+        let mut evicted_count: u64 = 0;
+
+        if !inner.entries.contains_key(&key) && inner.entries.len() >= self.max_entries {
+            let before = inner.entries.len();
+            inner.entries.retain(|_, entry| {
+                now.saturating_duration_since(entry.backoff_until) < TARGETED_NEG_CACHE_MAX_BACKOFF
+            });
+            evicted_count = evicted_count.saturating_add((before - inner.entries.len()) as u64);
+
+            while inner.entries.len() >= self.max_entries {
+                let lru = inner
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used_seq)
+                    .map(|(agent, _)| *agent);
+                if let Some(oldest) = lru {
+                    inner.entries.remove(&oldest);
+                    evicted_count = evicted_count.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+        }
+
+        inner.next_seq = inner.next_seq.wrapping_add(1);
+        let seq = inner.next_seq;
+        let consecutive_misses = inner
+            .entries
+            .get(&key)
+            .map_or(1, |entry| entry.consecutive_misses.saturating_add(1));
+        let backoff = targeted_negative_backoff_for_misses(consecutive_misses);
+        // saturating add fallback avoids panic on extreme synthetic Instants.
+        let backoff_until = now.checked_add(backoff).unwrap_or(now);
+        inner.entries.insert(
+            key,
+            NegativeCacheEntry {
+                consecutive_misses,
+                backoff_until,
+                last_used_seq: seq,
+            },
+        );
+        drop(inner);
+
+        self.misses_recorded.fetch_add(1, Ordering::Relaxed);
+        let global = crate::bandwidth_stats::stats();
+        crate::bandwidth_stats::bump(&global.caps_targeted_neg_cache_misses_recorded);
+        if evicted_count > 0 {
+            self.evictions.fetch_add(evicted_count, Ordering::Relaxed);
+            global
+                .caps_targeted_neg_cache_evictions
+                .fetch_add(evicted_count, Ordering::Relaxed);
+        }
+        backoff
+    }
+
+    /// Record a no-reply or timeout against the current monotonic clock.
+    pub fn record_no_reply(&self, target: &AgentId) -> Duration {
+        self.record_no_reply_at(target, Instant::now())
+    }
+
+    /// Record a non-negative-cache backoff/cooldown skip (diagnostics only).
+    pub fn record_backoff_skip(&self) {
+        self.backoff_skips.fetch_add(1, Ordering::Relaxed);
+        crate::bandwidth_stats::bump(&crate::bandwidth_stats::stats().caps_targeted_backoff_skips);
+    }
+
+    /// Clear any negative-cache entry for `target` immediately (e.g. upon a
+    /// verified capability response or inbound contact from `target`).
+    pub fn clear(&self, target: &AgentId) -> bool {
+        let removed = self
+            .inner
+            .lock()
+            .ok()
+            .and_then(|mut inner| inner.entries.remove(target.as_bytes()))
+            .is_some();
+        if removed {
+            self.clears.fetch_add(1, Ordering::Relaxed);
+            crate::bandwidth_stats::bump(
+                &crate::bandwidth_stats::stats().caps_targeted_neg_cache_clears,
+            );
+        }
+        removed
+    }
+
+    /// Diagnostic counter and occupancy snapshot.
+    #[must_use]
+    pub fn stats(&self) -> TargetedRequestNegativeCacheStats {
+        let active_entries = self
+            .inner
+            .lock()
+            .map(|inner| inner.entries.len())
+            .unwrap_or_default();
+        TargetedRequestNegativeCacheStats {
+            neg_cache_hits: self.neg_cache_hits.load(Ordering::Relaxed),
+            backoff_skips: self.backoff_skips.load(Ordering::Relaxed),
+            misses_recorded: self.misses_recorded.load(Ordering::Relaxed),
+            clears: self.clears.load(Ordering::Relaxed),
+            evictions: self.evictions.load(Ordering::Relaxed),
+            active_entries,
+        }
+    }
+
+    /// Number of targets currently tracked.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|inner| inner.entries.len())
+            .unwrap_or_default()
+    }
+
+    /// Whether the cache tracks zero targets.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// In-memory cache of `AgentId → latest CapabilityAdvert`, with TTL
 /// eviction.
 /// Senders consult this cache before each `send_direct` call to determine
@@ -348,6 +617,9 @@ pub struct CapabilityStore {
     /// #2135: the [`STICKY_REGISTRY_BITS`] each agent's verified adverts
     /// have shown, kept past the advert TTL.
     sticky: Mutex<StickyRegistry>,
+    /// Bounded per-target negative cache + exponential backoff for outbound
+    /// `x0x/caps/v1/request/targeted-v2` broadcasts.
+    targeted_neg_cache: TargetedRequestNegativeCache,
 }
 
 /// #2135: the application-registry bits the store keeps for an agent after
@@ -516,6 +788,7 @@ impl CapabilityStore {
             evidence_wire: Default::default(),
             evidence: Default::default(),
             sticky: Mutex::new(StickyRegistry::default()),
+            targeted_neg_cache: TargetedRequestNegativeCache::new(),
         }
     }
 
@@ -532,7 +805,68 @@ impl CapabilityStore {
             evidence_wire: Default::default(),
             evidence: Default::default(),
             sticky: Mutex::new(StickyRegistry::default()),
+            targeted_neg_cache: TargetedRequestNegativeCache::new(),
         }
+    }
+
+    /// Store with an explicit negative-cache capacity (primarily for tests).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_negative_cache_max_entries(max_entries: usize) -> Self {
+        Self {
+            targeted_neg_cache: TargetedRequestNegativeCache::with_max_entries(max_entries),
+            ..Self::new()
+        }
+    }
+
+    /// Returns `Some(remaining)` when an outbound `targeted-v2` broadcast for
+    /// `target` is suppressed by the per-target negative cache at `now`.
+    pub fn check_targeted_request_suppressed_at(
+        &self,
+        target: &AgentId,
+        now: Instant,
+    ) -> Option<Duration> {
+        self.targeted_neg_cache.check_suppressed_at(target, now)
+    }
+
+    /// Returns `true` when an outbound `targeted-v2` broadcast for `target`
+    /// is currently suppressed by the per-target negative cache.
+    pub fn check_targeted_request_suppressed(&self, target: &AgentId) -> bool {
+        self.targeted_neg_cache.check_suppressed(target).is_some()
+    }
+
+    /// Record a timed-out / unanswered `targeted-v2` request for `target` at
+    /// `now`, returning the exponential backoff duration applied.
+    pub fn record_targeted_request_no_reply_at(&self, target: &AgentId, now: Instant) -> Duration {
+        self.targeted_neg_cache.record_no_reply_at(target, now)
+    }
+
+    /// Record a timed-out / unanswered `targeted-v2` request for `target`.
+    pub fn record_targeted_request_no_reply(&self, target: &AgentId) -> Duration {
+        self.targeted_neg_cache.record_no_reply(target)
+    }
+
+    /// Record a backoff/cooldown skip for diagnostics.
+    pub fn record_targeted_request_backoff_skip(&self) {
+        self.targeted_neg_cache.record_backoff_skip();
+    }
+
+    /// Clear any negative-cache entry for `target` immediately (called when a
+    /// verified capability response or inbound contact arrives from `target`).
+    pub fn clear_targeted_request_negative_cache(&self, target: &AgentId) -> bool {
+        self.targeted_neg_cache.clear(target)
+    }
+
+    /// Diagnostic counters and occupancy of the targeted-request negative cache.
+    #[must_use]
+    pub fn targeted_request_negative_cache_stats(&self) -> TargetedRequestNegativeCacheStats {
+        self.targeted_neg_cache.stats()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn negative_cache_origin(&self) -> Instant {
+        self.targeted_neg_cache.origin()
     }
 
     /// Look up a peer's capability. Returns `None` if unknown or expired.
@@ -1067,14 +1401,17 @@ impl CapabilityStore {
         );
         // #1158: the capability is now known (bit set or not). End the
         // obligation wait and let the outbox workers retry at once.
-        if machine_id.as_bytes() != &[0; 32]
-            && inner.obligation_waits.remove(agent_id.as_bytes()).is_some()
-        {
+        let real_machine = machine_id.as_bytes() != &[0; 32];
+        if real_machine && inner.obligation_waits.remove(agent_id.as_bytes()).is_some() {
             let _ = self.obligation_adverts.send(agent_id);
         }
         // #1109 S2: a durable-capable advert may unblock held direct sends.
-        if durable && machine_id.as_bytes() != &[0; 32] {
+        if durable && real_machine {
             let _ = self.durable_adverts.send(agent_id);
+        }
+        drop(inner);
+        if real_machine {
+            self.targeted_neg_cache.clear(&agent_id);
         }
         true
     }
@@ -1124,6 +1461,10 @@ impl CapabilityStore {
             if now <= entry.expires_at && entry.machine_id == *machine_id.as_bytes() {
                 entry.capabilities.digest_support = digest_support;
             }
+        }
+        drop(inner);
+        if machine_id.as_bytes() != &[0; 32] {
+            self.targeted_neg_cache.clear(&agent_id);
         }
         true
     }
@@ -2927,5 +3268,223 @@ mod cert_disclosure_capability_tests {
         assert!(pending(
             poisoned.require_payload_capability_at(&recipient, &payload, now)
         ));
+    }
+}
+
+#[cfg(test)]
+mod targeted_negative_cache_tests {
+    use super::*;
+
+    fn agent(byte: u8) -> AgentId {
+        AgentId([byte; 32])
+    }
+
+    #[test]
+    fn negative_cache_suppresses_within_backoff_and_escalates_exponentially_to_cap() {
+        let store = CapabilityStore::new();
+        let target = agent(0xA1);
+        let mut now = store.negative_cache_origin();
+
+        assert!(
+            store
+                .check_targeted_request_suppressed_at(&target, now)
+                .is_none(),
+            "unknown target is not suppressed"
+        );
+
+        let expected_secs = [30_u64, 60, 120, 240, 480, 900, 900, 900];
+        let mut expected_hits = 0_u64;
+        for (idx, &secs) in expected_secs.iter().enumerate() {
+            let backoff = store.record_targeted_request_no_reply_at(&target, now);
+            assert_eq!(
+                backoff,
+                Duration::from_secs(secs),
+                "miss {} must back off for {secs}s",
+                idx + 1
+            );
+
+            // Suppressed immediately and just before the window closes.
+            let rem_start = store
+                .check_targeted_request_suppressed_at(&target, now + Duration::from_secs(1))
+                .expect("suppressed inside backoff window");
+            assert_eq!(rem_start, Duration::from_secs(secs - 1));
+            expected_hits += 1;
+
+            let rem_near_end = store
+                .check_targeted_request_suppressed_at(&target, now + Duration::from_secs(secs - 1))
+                .expect("still suppressed 1s before expiry");
+            assert_eq!(rem_near_end, Duration::from_secs(1));
+            expected_hits += 1;
+
+            // Allowed once the backoff window elapses.
+            now += Duration::from_secs(secs);
+            assert!(
+                store
+                    .check_targeted_request_suppressed_at(&target, now)
+                    .is_none(),
+                "probe must be allowed once {secs}s backoff elapses"
+            );
+        }
+
+        // Non-negative-cache cooldown skip increments backoff_skips only.
+        store.record_targeted_request_backoff_skip();
+
+        let stats = store.targeted_request_negative_cache_stats();
+        assert_eq!(stats.neg_cache_hits, expected_hits);
+        assert_eq!(stats.backoff_skips, expected_hits + 1);
+        assert_eq!(stats.misses_recorded, expected_secs.len() as u64);
+        assert_eq!(stats.clears, 0);
+        assert_eq!(stats.evictions, 0);
+        assert_eq!(stats.active_entries, 1);
+
+        // Saturating arithmetic guard against extreme miss counts.
+        assert_eq!(
+            targeted_negative_backoff_for_misses(u32::MAX),
+            TARGETED_NEG_CACHE_MAX_BACKOFF
+        );
+    }
+
+    #[test]
+    fn negative_cache_respects_max_capacity_with_lru_eviction() {
+        let store = CapabilityStore::with_negative_cache_max_entries(3);
+        let t0 = store.negative_cache_origin();
+        let (a, b, c, d) = (agent(1), agent(2), agent(3), agent(4));
+
+        store.record_targeted_request_no_reply_at(&a, t0);
+        store.record_targeted_request_no_reply_at(&b, t0);
+        store.record_targeted_request_no_reply_at(&c, t0);
+        assert_eq!(
+            store.targeted_request_negative_cache_stats().active_entries,
+            3
+        );
+
+        // Touch A so B becomes the least-recently-used entry.
+        assert!(store
+            .check_targeted_request_suppressed_at(&a, t0 + Duration::from_secs(1))
+            .is_some());
+
+        // Inserting D must evict B (LRU) and keep total entries bounded at 3.
+        store.record_targeted_request_no_reply_at(&d, t0 + Duration::from_secs(2));
+        let stats = store.targeted_request_negative_cache_stats();
+        assert_eq!(stats.active_entries, 3);
+        assert_eq!(stats.evictions, 1);
+        assert!(
+            store
+                .check_targeted_request_suppressed_at(&b, t0 + Duration::from_secs(3))
+                .is_none(),
+            "LRU target B must have been evicted"
+        );
+        for kept in [a, c, d] {
+            assert!(
+                store
+                    .check_targeted_request_suppressed_at(&kept, t0 + Duration::from_secs(3))
+                    .is_some(),
+                "non-LRU target must remain cached"
+            );
+        }
+
+        // Flooding distinct targets never grows memory past max_entries.
+        for i in 10..40_u8 {
+            store.record_targeted_request_no_reply_at(&agent(i), t0 + Duration::from_secs(4));
+            assert!(
+                store.targeted_request_negative_cache_stats().active_entries <= 3,
+                "negative cache must never exceed its configured capacity"
+            );
+        }
+        assert_eq!(store.targeted_request_negative_cache_stats().evictions, 31);
+    }
+
+    #[test]
+    fn negative_cache_clears_immediately_on_valid_capability_response_and_resets_backoff() {
+        let store = CapabilityStore::new();
+        let target = agent(0xB2);
+        let machine = MachineId([0xC3; 32]);
+        let mut now = store.negative_cache_origin();
+
+        // Escalate through 4 consecutive misses -> 240s backoff.
+        for expected in [30_u64, 60, 120, 240] {
+            assert_eq!(
+                store.record_targeted_request_no_reply_at(&target, now),
+                Duration::from_secs(expected)
+            );
+            now += Duration::from_secs(expected);
+        }
+        // Still inside the 240s window from the 4th miss (at now - 240s).
+        let mid_window = now - Duration::from_secs(200);
+        assert!(store
+            .check_targeted_request_suppressed_at(&target, mid_window)
+            .is_some());
+
+        // A valid verified capability response clears the negative entry immediately.
+        let advert_ts = now_unix_ms();
+        assert!(store.insert(
+            target,
+            machine,
+            DmCapabilities::v2_durable_gossip_ready(vec![7; 1184]),
+            advert_ts,
+        ));
+        assert!(
+            store
+                .check_targeted_request_suppressed_at(&target, mid_window)
+                .is_none(),
+            "negative entry must clear immediately upon valid capability response"
+        );
+        let after_clear = store.targeted_request_negative_cache_stats();
+        assert_eq!(after_clear.clears, 1);
+        assert_eq!(after_clear.active_entries, 0);
+
+        // Next miss starts back at the initial 30s backoff (not 480s).
+        assert_eq!(
+            store.record_targeted_request_no_reply_at(&target, mid_window),
+            TARGETED_NEG_CACHE_INITIAL_BACKOFF
+        );
+
+        // A stale/replayed advert (same or older timestamp) must NOT clear it.
+        assert!(!store.insert(
+            target,
+            machine,
+            DmCapabilities::v2_durable_gossip_ready(vec![7; 1184]),
+            advert_ts,
+        ));
+        assert!(
+            store
+                .check_targeted_request_suppressed_at(&target, mid_window + Duration::from_secs(1))
+                .is_some(),
+            "replayed stale advert must not clear negative cache"
+        );
+    }
+
+    #[test]
+    fn negative_cache_clears_on_inbound_contact_and_digest_extension_and_isolates_targets() {
+        let store = CapabilityStore::new();
+        let (target_a, target_b) = (agent(0xD1), agent(0xD2));
+        let t0 = store.negative_cache_origin();
+
+        store.record_targeted_request_no_reply_at(&target_a, t0);
+        // Target B is unaffected by target A's negative entry.
+        assert!(store
+            .check_targeted_request_suppressed_at(&target_b, t0 + Duration::from_secs(1))
+            .is_none());
+        assert!(store
+            .check_targeted_request_suppressed_at(&target_a, t0 + Duration::from_secs(1))
+            .is_some());
+
+        // Inbound contact clears target A immediately.
+        assert!(store.clear_targeted_request_negative_cache(&target_a));
+        assert!(!store.clear_targeted_request_negative_cache(&target_a));
+        assert!(store
+            .check_targeted_request_suppressed_at(&target_a, t0 + Duration::from_secs(2))
+            .is_none());
+
+        // Verified digest extension from target B clears target B immediately.
+        store.record_targeted_request_no_reply_at(&target_b, t0);
+        assert!(store
+            .check_targeted_request_suppressed_at(&target_b, t0 + Duration::from_secs(1))
+            .is_some());
+        assert!(store.apply_digest_extension(target_b, MachineId([0xE4; 32]), true, now_unix_ms()));
+        assert!(store
+            .check_targeted_request_suppressed_at(&target_b, t0 + Duration::from_secs(2))
+            .is_none());
+        assert_eq!(store.targeted_request_negative_cache_stats().clears, 2);
     }
 }

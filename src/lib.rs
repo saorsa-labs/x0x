@@ -8586,11 +8586,18 @@ impl HeartbeatContext {
         self.self_name.read().ok().and_then(|g| g.clone())
     }
 
-    async fn announce(&self) -> error::Result<()> {
-        self.announce_with_options(true).await
+    async fn announce(
+        &self,
+        trigger: bandwidth_stats::IdentityPublishTrigger,
+    ) -> error::Result<()> {
+        self.announce_with_options(true, trigger).await
     }
 
-    async fn announce_with_options(&self, include_control_carriers: bool) -> error::Result<()> {
+    async fn announce_with_options(
+        &self,
+        include_control_carriers: bool,
+        trigger: bandwidth_stats::IdentityPublishTrigger,
+    ) -> error::Result<()> {
         let own_announce_guard = self.own_announce_order.lock().await;
         let machine_public_key = self
             .identity
@@ -8813,6 +8820,7 @@ impl HeartbeatContext {
                         "heartbeat: machine shard publish failed: {e}"
                     )))
                 })?;
+            bandwidth_stats::stats().record_identity_publish(trigger);
             self.runtime
                 .pubsub()
                 .publish(MACHINE_ANNOUNCE_TOPIC.to_string(), machine_payload)
@@ -8822,6 +8830,7 @@ impl HeartbeatContext {
                         "heartbeat: machine publish failed: {e}"
                     )))
                 })?;
+            bandwidth_stats::stats().record_identity_publish(trigger);
         }
 
         let encoded = serialize_identity_announcement(&announcement).map_err(|e| {
@@ -8844,6 +8853,7 @@ impl HeartbeatContext {
                         "heartbeat: publish failed: {e}"
                     )))
                 })?;
+            bandwidth_stats::stats().record_identity_publish(trigger);
         }
         // L3: publish the slim self-verifying V3 alongside V2 on the same
         // topic. Old nodes drop the unknown X0A3 magic; new nodes prefer it
@@ -8879,6 +8889,8 @@ impl HeartbeatContext {
                             .await
                         {
                             tracing::debug!("heartbeat: v3 publish failed: {e}");
+                        } else {
+                            bandwidth_stats::stats().record_identity_publish(trigger);
                         }
                     }
                     Err(e) => tracing::debug!("heartbeat: v3 serialize failed: {e}"),
@@ -8903,6 +8915,8 @@ impl HeartbeatContext {
                                     .await
                                 {
                                     tracing::debug!("heartbeat: v3.1 publish failed: {e}");
+                                } else {
+                                    bandwidth_stats::stats().record_identity_publish(trigger);
                                 }
                             }
                             Err(e) => tracing::debug!("heartbeat: v3.1 serialize failed: {e}"),
@@ -9011,6 +9025,8 @@ impl HeartbeatContext {
                                         tracing::debug!(
                                             "heartbeat: V3 machine publish failed: {e}"
                                         );
+                                    } else {
+                                        bandwidth_stats::stats().record_identity_publish(trigger);
                                     }
                                 }
                                 Err(e) => {
@@ -11114,6 +11130,7 @@ impl CapabilityRefreshRegistry {
                     .is_some_and(|finished_at| finished_at.elapsed() < state.cooldown)
             })
         {
+            bandwidth_stats::bump(&bandwidth_stats::stats().caps_targeted_backoff_skips);
             return CapabilityRefreshRegistration::Unavailable;
         }
         state.next_flight_id = state.next_flight_id.wrapping_add(1);
@@ -11712,7 +11729,12 @@ impl Agent {
         {
             return Ok(());
         }
-        self.announce_identity(true, true).await
+        self.announce_identity_with_trigger(
+            true,
+            true,
+            bandwidth_stats::IdentityPublishTrigger::OnChange,
+        )
+        .await
     }
 
     /// Get the agent self-name (ADR-0036 `display_name`), if set.
@@ -16506,10 +16528,23 @@ impl Agent {
         let Some(runtime) = self.gossip_runtime.as_ref() else {
             return;
         };
+        let now_tokio = tokio::time::Instant::now();
+        if self
+            .capability_store
+            .check_targeted_request_suppressed_at(&recipient, now_tokio.into_std())
+            .is_some()
+        {
+            tracing::debug!(
+                target: "dm.trace",
+                stage = "capability_refresh_suppressed_negative_cache",
+                recipient = %hex::encode(recipient.as_bytes()),
+            );
+            return;
+        }
         let pubsub = std::sync::Arc::clone(runtime.pubsub());
         let capability_store = std::sync::Arc::clone(&self.capability_store);
         let shutdown_token = self.shutdown_token.clone();
-        let deadline = tokio::time::Instant::now() + CAPABILITY_REFRESH_CONVERGENCE_WAIT;
+        let deadline = now_tokio + CAPABILITY_REFRESH_CONVERGENCE_WAIT;
         // #504 (A06): ask for the answer as a direct frame when the direct
         // listener that ingests it is running; the topic stays the fallback.
         // A recipient whose direct answer did not arrive last time answers
@@ -16536,7 +16571,7 @@ impl Agent {
                     recipient,
                     required_application,
                     require_durable_ack,
-                    capability_store,
+                    std::sync::Arc::clone(&capability_store),
                     shutdown_token,
                     deadline,
                     dm_capability_service::publish_targeted_capability_request(
@@ -16545,6 +16580,16 @@ impl Agent {
                 )
                 .await;
                 guard.published = outcome.published;
+                if outcome.published {
+                    if outcome.converged {
+                        capability_store.clear_targeted_request_negative_cache(&recipient);
+                    } else {
+                        capability_store.record_targeted_request_no_reply_at(
+                            &recipient,
+                            tokio::time::Instant::now().into_std(),
+                        );
+                    }
+                }
                 note_capability_refresh_unicast_outcome(
                     &registry,
                     &recipient,
@@ -19052,6 +19097,20 @@ impl Agent {
         include_user_identity: bool,
         human_consent: bool,
     ) -> error::Result<()> {
+        self.announce_identity_with_trigger(
+            include_user_identity,
+            human_consent,
+            bandwidth_stats::IdentityPublishTrigger::Manual,
+        )
+        .await
+    }
+
+    async fn announce_identity_with_trigger(
+        &self,
+        include_user_identity: bool,
+        human_consent: bool,
+        trigger: bandwidth_stats::IdentityPublishTrigger,
+    ) -> error::Result<()> {
         // Read before the publish: a withdrawal that completes after this
         // point must win over this announce (#1107).
         let consent_generation = self
@@ -19068,6 +19127,7 @@ impl Agent {
                 human_consent,
                 consent_generation,
                 &mut serve_guard,
+                trigger,
             )
             .await;
         // #1643: record consent only after the disclosure actually
@@ -19230,6 +19290,7 @@ impl Agent {
         human_consent: bool,
         consent_generation: u64,
         serve_guard: &mut BlobServeGuard<'_>,
+        trigger: bandwidth_stats::IdentityPublishTrigger,
     ) -> error::Result<()> {
         let runtime = self.gossip_runtime.as_ref().ok_or_else(|| {
             error::IdentityError::Storage(std::io::Error::other(
@@ -19393,6 +19454,7 @@ impl Agent {
                         "failed to publish machine announcement to shard topic: {e}"
                     )))
                 })?;
+            bandwidth_stats::stats().record_identity_publish(trigger);
         }
         if self.legacy_announce {
             runtime
@@ -19404,6 +19466,7 @@ impl Agent {
                         "failed to publish machine announcement: {e}"
                     )))
                 })?;
+            bandwidth_stats::stats().record_identity_publish(trigger);
         }
 
         let encoded = serialize_identity_announcement(&announcement).map_err(|e| {
@@ -19427,6 +19490,7 @@ impl Agent {
                         "failed to publish identity announcement to shard topic: {e}"
                     )))
                 })?;
+            bandwidth_stats::stats().record_identity_publish(trigger);
             if should_publish_identity_on_legacy(IdentityAnnouncementSource::LocallyAuthored) {
                 runtime
                     .pubsub()
@@ -19437,6 +19501,7 @@ impl Agent {
                             "failed to publish identity announcement: {e}"
                         )))
                     })?;
+                bandwidth_stats::stats().record_identity_publish(trigger);
             }
         }
 
@@ -19483,6 +19548,7 @@ impl Agent {
                             "failed to publish v3 identity announcement: {e}"
                         )))
                     })?;
+                bandwidth_stats::stats().record_identity_publish(trigger);
                 let publish_v31 = v3.self_name.is_some()
                     || self
                         .self_name_ever_set
@@ -19506,6 +19572,7 @@ impl Agent {
                                 "failed to publish v3.1 identity announcement: {e}"
                             )))
                         })?;
+                    bandwidth_stats::stats().record_identity_publish(trigger);
                 }
             }
             Err(e) => tracing::warn!("announce_identity: v3 build failed: {e}"),
@@ -19836,6 +19903,8 @@ impl Agent {
                     "failed to publish user announcement to shard topic: {e}"
                 )))
             })?;
+        bandwidth_stats::stats()
+            .record_identity_publish(bandwidth_stats::IdentityPublishTrigger::Manual);
         runtime
             .pubsub()
             .publish(USER_ANNOUNCE_TOPIC.to_string(), payload)
@@ -19845,6 +19914,8 @@ impl Agent {
                     "failed to publish user announcement: {e}"
                 )))
             })?;
+        bandwidth_stats::stats()
+            .record_identity_publish(bandwidth_stats::IdentityPublishTrigger::Manual);
 
         let now = Self::unix_timestamp_secs();
         let incoming = DiscoveredUser::from_announcement(&announcement, now);
@@ -21107,6 +21178,10 @@ impl Agent {
                 direct_messaging
                     .register_agent(announcement.agent_id, announcement.machine_id)
                     .await;
+                if announcement.agent_id != own_agent_id {
+                    evidence_capture_store
+                        .clear_targeted_request_negative_cache(&announcement.agent_id);
+                }
 
                 // The message reached this listener through PlumTree, which
                 // already performs eager forwarding and anti-entropy repair.
@@ -21123,6 +21198,10 @@ impl Agent {
                             .await
                         {
                             tracing::debug!("identity announcement forwarding failed: {e}");
+                        } else {
+                            bandwidth_stats::stats().record_identity_publish(
+                                bandwidth_stats::IdentityPublishTrigger::Other,
+                            );
                         }
                     });
                 }
@@ -21761,7 +21840,14 @@ impl Agent {
         // publish a fresher anonymous digest that drops the certificate on
         // every peer.
         let consented = self.user_identity_consented();
-        if let Err(e) = self.announce_identity(consented, consented).await {
+        if let Err(e) = self
+            .announce_identity_with_trigger(
+                consented,
+                consented,
+                bandwidth_stats::IdentityPublishTrigger::OnConnect,
+            )
+            .await
+        {
             tracing::warn!("Initial identity announcement failed: {}", e);
         }
         if let Err(e) = self.start_identity_heartbeat().await {
@@ -21804,7 +21890,10 @@ impl Agent {
             // a one-shot self-completing task so no token arm is needed.
             self.spawn_tracked(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                if let Err(e) = ctx.announce().await {
+                if let Err(e) = ctx
+                    .announce(bandwidth_stats::IdentityPublishTrigger::OnConnect)
+                    .await
+                {
                     tracing::warn!("Delayed identity re-announcement failed: {e}");
                 } else {
                     tracing::info!(
@@ -27491,7 +27580,11 @@ impl Agent {
     /// restarted with an empty discovery cache). The caller rate-limits.
     /// A no-op without a gossip runtime and network.
     pub(crate) async fn reannounce_identity(&self) -> error::Result<()> {
-        self.reannounce_identity_with_options(true).await
+        self.reannounce_identity_with_options(
+            true,
+            bandwidth_stats::IdentityPublishTrigger::OnConnect,
+        )
+        .await
     }
 
     /// Publish fresh identity and machine announcements without rebroadcasting
@@ -27499,12 +27592,17 @@ impl Agent {
     /// demote transitions so fleet-wide reachability changes never trigger
     /// synchronized revocation storms).
     pub(crate) async fn reannounce_identity_lightweight(&self) -> error::Result<()> {
-        self.reannounce_identity_with_options(false).await
+        self.reannounce_identity_with_options(
+            false,
+            bandwidth_stats::IdentityPublishTrigger::OnChange,
+        )
+        .await
     }
 
     async fn reannounce_identity_with_options(
         &self,
         include_control_carriers: bool,
+        trigger: bandwidth_stats::IdentityPublishTrigger,
     ) -> error::Result<()> {
         let (Some(runtime), Some(network)) = (&self.gossip_runtime, &self.network) else {
             return Ok(());
@@ -27531,7 +27629,8 @@ impl Agent {
             own_announce_order: std::sync::Arc::clone(&self.own_announce_order),
             revocation_seen: self.revocation_seen_sources(),
         };
-        ctx.announce_with_options(include_control_carriers).await
+        ctx.announce_with_options(include_control_carriers, trigger)
+            .await
     }
 
     /// Outbound identity gate shared by every lane a peer connection can
@@ -29220,11 +29319,11 @@ impl Agent {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),
                 };
-                let (should_announce, include_control_carriers) = tokio::select! {
+                let (announce_trigger, include_control_carriers) = tokio::select! {
                     () = shutdown_token.cancelled() => break,
                     _ = ticker.tick() => {
                         peer_gate.note_announced(tokio::time::Instant::now().into_std());
-                        (true, true)
+                        (Some(bandwidth_stats::IdentityPublishTrigger::PeriodicHeartbeat), true)
                     }
                     () = relay_notify.notified() => {
                         if let Some(prev) = last_relay_announce {
@@ -29236,7 +29335,7 @@ impl Agent {
                         let now = tokio::time::Instant::now().into_std();
                         last_relay_announce = Some(now);
                         peer_gate.note_announced(now);
-                        (true, true)
+                        (Some(bandwidth_stats::IdentityPublishTrigger::OnChange), true)
                     }
                     change = neighbour_notify.notified() => {
                         let now = tokio::time::Instant::now().into_std();
@@ -29251,7 +29350,8 @@ impl Agent {
                             matches!(
                                 peer_gate.on_peer_trigger(now, trigger),
                                 PeerReannounceDecision::AnnounceNow
-                            ),
+                            )
+                            .then_some(bandwidth_stats::IdentityPublishTrigger::OnConnect),
                             false,
                         )
                     }
@@ -29264,7 +29364,7 @@ impl Agent {
                         } else {
                             consented_republish.clear();
                         }
-                        (false, false)
+                        (None, false)
                     }
                     () = async {
                         match combined_deadline {
@@ -29276,31 +29376,34 @@ impl Agent {
                         }
                     } => {
                         let now = tokio::time::Instant::now().into_std();
-                        let mut fire = false;
+                        let mut trigger = None;
                         if ctx
                             .user_identity_consented
                             .load(std::sync::atomic::Ordering::Acquire)
                         {
                             if consented_republish.pop_if_due(now) {
-                                fire = true;
+                                trigger = Some(bandwidth_stats::IdentityPublishTrigger::OnChange);
                                 peer_gate.note_announced(now);
                             }
                         } else {
                             consented_republish.clear();
                         }
-                        if !fire
+                        if trigger.is_none()
                             && matches!(
                                 peer_gate.on_deferred_deadline(now),
                                 PeerReannounceDecision::AnnounceNow
                             )
                         {
-                            fire = true;
+                            trigger = Some(bandwidth_stats::IdentityPublishTrigger::OnConnect);
                         }
-                        (fire, false)
+                        (trigger, false)
                     }
                 };
-                if should_announce {
-                    if let Err(e) = ctx.announce_with_options(include_control_carriers).await {
+                if let Some(trigger) = announce_trigger {
+                    if let Err(e) = ctx
+                        .announce_with_options(include_control_carriers, trigger)
+                        .await
+                    {
                         tracing::warn!("identity heartbeat announce failed: {e}");
                     }
                 }
