@@ -196,8 +196,11 @@ routes-json:
 
 # ── Cross-compilation (VPS deploy) ────────────────────────────────────────
 
+# AR and RANLIB: jemalloc's configure otherwise picks Apple's tools on macOS,
+# which drop ELF objects and leave an empty libjemalloc.a.
+# Cross-build x0xd with jemalloc for Linux x86_64 (glibc).
 build-linux:
-    cargo zigbuild --release --target x86_64-unknown-linux-gnu --features jemalloc --bin x0xd
+    AR="cargo-zigbuild zig ar" RANLIB="cargo-zigbuild zig ranlib" cargo zigbuild --release --target x86_64-unknown-linux-gnu --features jemalloc --bin x0xd
 
 # ── Release ───────────────────────────────────────────────────────────────
 

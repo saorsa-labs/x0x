@@ -38,11 +38,19 @@ static ALLOC: dhat::Alloc = dhat::Alloc;
 // arenas keep freed pages; jemalloc returns them. The options in
 // `x0x::allocator::JEMALLOC_CONF` reach jemalloc through the prefixed
 // `_rjem_malloc_conf` symbol that `export_jemalloc_conf!` defines here.
-#[cfg(all(feature = "jemalloc", not(feature = "profile-heap")))]
+#[cfg(all(
+    feature = "jemalloc",
+    not(feature = "profile-heap"),
+    not(target_env = "msvc")
+))]
 #[global_allocator]
 static ALLOC: x0x::allocator::GlobalJemalloc = x0x::allocator::GlobalJemalloc;
 
-#[cfg(all(feature = "jemalloc", not(feature = "profile-heap")))]
+#[cfg(all(
+    feature = "jemalloc",
+    not(feature = "profile-heap"),
+    not(target_env = "msvc")
+))]
 x0x::export_jemalloc_conf!();
 
 use x0x::server::{DaemonConfig, InstanceName, ServeOptions};
@@ -320,6 +328,9 @@ async fn run_daemon() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    #[cfg(feature = "profile-heap")]
+    eprintln!("dhat is the global allocator, not jemalloc: do not measure RSS with this build");
+
     // dhat heap profiler. Each daemon writes its own file so multi-daemon
     // runs don't overwrite each other's dump. Set DHAT_OUT_DIR to override.
     // dhat's own exit path collects argv with std::env::args(), which panics
@@ -331,9 +342,6 @@ async fn run_daemon() -> anyhow::Result<()> {
         let dir = std::env::var("DHAT_OUT_DIR").unwrap_or_else(|_| ".".to_string());
         let path = format!("{}/dhat-heap-{}.json", dir, std::process::id());
         eprintln!("dhat: writing heap dump to {} on exit", path);
-        eprintln!(
-            "dhat: is the global allocator, not jemalloc; do not measure RSS with this build"
-        );
         Some(dhat::Profiler::builder().file_name(&path).build())
     } else {
         eprintln!("dhat: heap profiler off, an argument is not UTF-8");
