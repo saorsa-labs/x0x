@@ -1535,6 +1535,7 @@ fn apply_withdrawn_group_card_to_group_info(
     info.prev_state_hash = card.prev_state_hash.clone();
     info.withdrawn = true;
     clear_group_info_key_material(info);
+    info.compact_withdrawn_tombstone();
     if info
         .genesis
         .as_ref()
@@ -4854,8 +4855,15 @@ fn named_group_member_values_all(
 
 /// How long the owner or a delegated admin announces a deleted Space. Twice
 /// the card lifetime: every listing made before the deletion has expired by
-/// then. The local tombstone stays.
+/// then.
 const WITHDRAWN_CARD_ANNOUNCE_MS: u64 = 48 * 60 * 60 * 1_000;
+
+/// How long a withdrawn group tombstone is kept locally before the periodic
+/// maintenance pass expires it from memory and disk. Matches
+/// [`WITHDRAWN_CARD_ANNOUNCE_MS`] (48 hours) so discovery supersession cards
+/// and `/state` / `/state/commits` verification stay available for the full
+/// withdrawal announcement window.
+pub(in crate::server) const WITHDRAWN_TOMBSTONE_RETENTION_MS: u64 = WITHDRAWN_CARD_ANNOUNCE_MS;
 
 /// Whether a deleted Space is no longer announced. `updated_at` is the time
 /// of the withdrawal commit, which is the last commit of a group.
@@ -35396,6 +35404,130 @@ async fn remove_directory_cache_entries_for_group_info(
     }
 }
 
+pub(in crate::server) fn compact_loaded_withdrawn_tombstones(
+    groups: &mut HashMap<String, x0x::groups::GroupInfo>,
+) -> usize {
+    let mut compacted = 0;
+    for info in groups.values_mut() {
+        if info.withdrawn && info.compact_withdrawn_tombstone() {
+            compacted += 1;
+        }
+    }
+    compacted
+}
+
+fn collect_expired_withdrawn_tombstone_groups(
+    groups: &HashMap<String, x0x::groups::GroupInfo>,
+    now_ms: u64,
+) -> HashSet<String> {
+    let mut by_stable: HashMap<&str, (bool, u64)> = HashMap::new();
+    for info in groups.values() {
+        let stable = info.stable_group_id();
+        by_stable
+            .entry(stable)
+            .and_modify(|(all_withdrawn, newest_updated_at)| {
+                *all_withdrawn &= info.withdrawn;
+                *newest_updated_at = (*newest_updated_at).max(info.updated_at);
+            })
+            .or_insert((info.withdrawn, info.updated_at));
+    }
+    by_stable
+        .into_iter()
+        .filter(|&(_, (all_withdrawn, newest_updated_at))| {
+            all_withdrawn
+                && now_ms.saturating_sub(newest_updated_at) > WITHDRAWN_TOMBSTONE_RETENTION_MS
+        })
+        .map(|(stable, _)| stable.to_string())
+        .collect()
+}
+
+pub(in crate::server) async fn expire_withdrawn_group_tombstones(state: &AppState) -> usize {
+    expire_withdrawn_group_tombstones_at(state, now_millis_u64()).await
+}
+
+pub(in crate::server) async fn expire_withdrawn_group_tombstones_at(
+    state: &AppState,
+    now_ms: u64,
+) -> usize {
+    let has_candidates = {
+        let groups = state.named_groups.read().await;
+        collect_expired_withdrawn_tombstone_groups(&groups, now_ms)
+            .into_iter()
+            .any(|stable| !group_recovery::is_held_back(state, &stable))
+    };
+    if !has_candidates {
+        return 0;
+    }
+
+    let mut removed_entries: Vec<(String, x0x::groups::GroupInfo)> = Vec::new();
+    let outcome = persist_named_groups_mutation(state, |groups| {
+        removed_entries.clear();
+        let mut expired_stables = collect_expired_withdrawn_tombstone_groups(groups, now_ms);
+        expired_stables.retain(|stable| !group_recovery::is_held_back(state, stable));
+        if expired_stables.is_empty() {
+            return false;
+        }
+        let keys_to_remove: Vec<String> = groups
+            .iter()
+            .filter(|(_, info)| expired_stables.contains(info.stable_group_id()))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys_to_remove {
+            if let Some(info) = groups.remove(&key) {
+                removed_entries.push((key, info));
+            }
+        }
+        !removed_entries.is_empty()
+    })
+    .await;
+
+    if !matches!(
+        outcome,
+        Ok(AtomicWriteOutcome::Durable | AtomicWriteOutcome::ReplacedNotDurable)
+    ) {
+        if let Err(err) = outcome {
+            tracing::warn!("failed to persist expired withdrawn tombstone cleanup: {err}");
+        }
+        return 0;
+    }
+
+    let mut removed_aliases: HashSet<String> = HashSet::new();
+    let mut seen_stables: HashSet<String> = HashSet::new();
+    for (key, info) in &removed_entries {
+        removed_aliases.insert(key.clone());
+        removed_aliases.insert(info.mls_group_id.clone());
+        let stable = info.stable_group_id().to_string();
+        removed_aliases.insert(stable.clone());
+        if seen_stables.insert(stable) {
+            remove_directory_cache_entries_for_group_info(state, info).await;
+        }
+    }
+    remove_cached_group_cards(state, removed_aliases.iter().map(String::as_str)).await;
+    remove_treekem_catchup_logs(state, &removed_aliases).await;
+    for alias in &removed_aliases {
+        remove_treekem_persistence_for_group_id(state, alias, "withdrawn_tombstone_expired").await;
+    }
+    {
+        let mut locks = state.group_membership_locks.write().await;
+        for alias in &removed_aliases {
+            if locks
+                .get(alias)
+                .is_some_and(|lock| Arc::strong_count(lock) == 1)
+            {
+                locks.remove(alias);
+            }
+        }
+    }
+
+    let expired_groups = seen_stables.len();
+    tracing::info!(
+        expired_groups,
+        removed_aliases = removed_entries.len(),
+        "expired withdrawn group tombstones past 48h retention window"
+    );
+    expired_groups
+}
+
 async fn retain_withdrawn_group_tombstone(
     state: &AppState,
     group_id: &str,
@@ -35405,6 +35537,7 @@ async fn retain_withdrawn_group_tombstone(
     let stable_group_id = info.stable_group_id().to_string();
     info.withdrawn = true;
     clear_group_info_key_material(&mut info);
+    info.compact_withdrawn_tombstone();
     // ADR 0107 (r5, G4): quiesce every in-flight join-artifact egress of
     // the group, awaited, before the terminal commit.
     quiesce_group_join_egress(state, group_id).await;
@@ -38990,10 +39123,10 @@ pub(in crate::server) struct StateCommitsQuery {
 /// **Members-only for live groups.** Unlike `/groups/:id/state` (which serves
 /// the public projection even to non-member card-importers), retained roster
 /// projections are member content, so this endpoint requires the local agent to
-/// be an **active member** while the group is live. Withdrawn groups are
-/// keyless terminal audit shells after delete; their retained commits
-/// remain readable locally so members keep a keyless audit history after key
-/// wipe.
+/// be an **active member** while the group is live. Withdrawn tombstones are
+/// compacted to their final signed withdrawal commit and remain readable
+/// locally for the 48-hour retention window so callers and peers can verify
+/// the withdrawal before the tombstone expires.
 ///
 /// Each entry is `{ commit, roster, roster_root_verified }`, ordered by
 /// ascending revision. `roster_root_verified` recomputes the roster root over
@@ -63540,6 +63673,7 @@ pub(in crate::server) mod tests {
     mod join_pending_notice_1575;
     mod join_pending_notice_limiter_1575;
     mod join_pending_notice_wire_1575;
+    mod m7_tombstone_trim;
     mod owner_mandate;
     mod owner_offline_delegation;
     pub(in crate::server) mod pr291_restart_marker_matrix;

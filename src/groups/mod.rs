@@ -2053,6 +2053,7 @@ impl GroupInfo {
         match self.seal_commit_inner(keypair, now_ms) {
             Ok(commit) => {
                 self.shared_secret = None;
+                self.compact_withdrawn_tombstone();
                 Ok(commit)
             }
             Err(err) => {
@@ -2060,6 +2061,61 @@ impl GroupInfo {
                 Err(err)
             }
         }
+    }
+
+    /// Compact a withdrawn group tombstone to the minimal state needed to
+    /// verify the withdrawal and serve discovery supersession cards.
+    ///
+    /// Live groups are never touched. For withdrawn tombstones, `commit_log`
+    /// is trimmed to only the final withdrawal commit (preserving its signed
+    /// `GroupStateCommit`, verified roster projection, metadata, and
+    /// certificate carry bytes) and non-terminal admission/recovery caches are
+    /// cleared. Returns `true` when any field changed.
+    pub fn compact_withdrawn_tombstone(&mut self) -> bool {
+        if !self.withdrawn {
+            return false;
+        }
+        let mut changed = false;
+        if self.shared_secret.is_some() {
+            self.shared_secret = None;
+            changed = true;
+        }
+        let final_commit = self
+            .commit_log
+            .iter()
+            .rev()
+            .find(|rc| rc.commit.withdrawn)
+            .cloned();
+        let expected_len = usize::from(final_commit.is_some());
+        let log_needs_compaction = self.commit_log.len() != expected_len
+            || final_commit
+                .as_ref()
+                .is_some_and(|fc| self.commit_log.first() != Some(fc));
+        if log_needs_compaction || self.commit_log.capacity() > expected_len {
+            self.commit_log = final_commit.into_iter().collect();
+            if log_needs_compaction {
+                changed = true;
+            }
+        }
+        if !self.join_requests.is_empty() {
+            self.join_requests.clear();
+            changed = true;
+        }
+        if !self.issued_invite_secrets.is_empty() || self.issued_invite_secrets.capacity() > 0 {
+            let was_non_empty = !self.issued_invite_secrets.is_empty();
+            self.issued_invite_secrets = HashSet::new();
+            changed |= was_non_empty;
+        }
+        if !self.issued_invites.is_empty() || self.issued_invites.capacity() > 0 {
+            let was_non_empty = !self.issued_invites.is_empty();
+            self.issued_invites = HashMap::new();
+            changed |= was_non_empty;
+        }
+        if !self.displaced_certificates.is_empty() {
+            self.displaced_certificates.clear();
+            changed = true;
+        }
+        changed
     }
 
     /// Accept a peer-authored signed non-terminal commit on the apply-side.
@@ -2362,7 +2418,9 @@ impl GroupInfo {
                 "terminal finalization requires withdrawn commit".to_string(),
             ));
         }
-        self.finalize_applied_commit_with_terminal_mode(commit, true)
+        self.finalize_applied_commit_with_terminal_mode(commit, true)?;
+        self.compact_withdrawn_tombstone();
+        Ok(())
     }
 
     /// Derive the per-message AEAD key from the group's current shared secret.
@@ -3317,6 +3375,38 @@ mod tests {
             "successful withdrawal must leave the terminal GroupInfo keyless"
         );
         assert!(info.secure_message_key().is_none());
+    }
+
+    #[test]
+    fn seal_withdrawal_compacts_commit_log_to_final_commit_and_ignores_live_groups() {
+        let admin = crate::identity::AgentKeypair::generate().unwrap();
+        let mut info = GroupInfo::with_policy(
+            "CompactMe".into(),
+            "v0".into(),
+            admin.agent_id(),
+            "ccdd".repeat(8),
+            GroupPolicyPreset::PublicRequestSecure.to_policy(),
+        );
+        info.seal_commit(&admin, 1_000).unwrap();
+        for rev in 1..=4u64 {
+            info.description = format!("v{rev}");
+            info.seal_commit(&admin, 1_000 + rev * 1_000).unwrap();
+        }
+        info.issued_invite_secrets.insert("invite-secret".into());
+        assert_eq!(info.commit_log.len(), 5);
+        assert!(
+            !info.compact_withdrawn_tombstone(),
+            "live group must never be compacted"
+        );
+        assert_eq!(info.commit_log.len(), 5);
+
+        let withdrawal = info.seal_withdrawal(&admin, 10_000).unwrap();
+        assert!(info.withdrawn);
+        assert_eq!(info.commit_log.len(), 1);
+        assert_eq!(info.commit_log[0].commit, withdrawal);
+        assert!(info.commit_log[0].roster_root_consistent());
+        assert!(info.issued_invite_secrets.is_empty());
+        assert!(!info.compact_withdrawn_tombstone(), "idempotent");
     }
 
     #[test]
