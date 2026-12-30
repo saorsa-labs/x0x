@@ -4200,6 +4200,12 @@
             "in": "body",
             "name": "policy",
             "required": false
+          },
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "wait_ms",
+            "required": false
           }
         ],
         "kind": "fields"

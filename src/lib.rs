@@ -2043,19 +2043,6 @@ fn connect_stage_budget(
     (!budget.is_zero()).then_some(budget)
 }
 
-/// Timeout for Step 5's coordinated dial: uses the remaining
-/// [`CONNECT_TO_AGENT_OVERALL_BUDGET`] (at least `min_budget`) instead of
-/// capping at the shorter per-stage `dial_timeout`, so ant-quic has room for
-/// direct -> hole-punch -> relay when earlier stages did not consume the budget.
-fn connect_step5_timeout(
-    remaining: std::time::Duration,
-    min_budget: std::time::Duration,
-) -> std::time::Duration {
-    remaining
-        .max(min_budget)
-        .min(CONNECT_TO_AGENT_OVERALL_BUDGET)
-}
-
 fn append_relay_public_addr(
     addresses: &mut Vec<std::net::SocketAddr>,
     relay_public_addr: Option<std::net::SocketAddr>,
@@ -12510,7 +12497,7 @@ impl Agent {
     ) -> error::Result<connectivity::ConnectOutcome> {
         // x0x #1207: an opted-in send never takes a blocking evidence check.
         let nonblocking_evidence = cold.opted_in();
-        let call_start = std::time::Instant::now();
+        let call_start = tokio::time::Instant::now();
         let agent_prefix = network::hex_prefix(&agent_id.0, 4);
         tracing::debug!(
             target: "x0x::connect",
@@ -12694,7 +12681,7 @@ impl Agent {
         let local_probe_timeout = std::time::Duration::from_secs(3);
         let direct_addr_timeout = std::time::Duration::from_secs(5);
         let overall_deadline = call_start + CONNECT_TO_AGENT_OVERALL_BUDGET;
-        let remaining = || overall_deadline.saturating_duration_since(std::time::Instant::now());
+        let remaining = || overall_deadline.saturating_duration_since(tokio::time::Instant::now());
         let direct_probe_addrs = local_direct_probe_addrs(&info.addresses);
 
         // Seed target coordinator hints before peer-authenticated dialing so
@@ -13119,7 +13106,19 @@ impl Agent {
                         "failed to seed transport peer hints: {e}"
                     )))
                 })?;
-            let step5_timeout = connect_step5_timeout(remaining(), dial_timeout);
+            let step5_timeout = remaining();
+            if step5_timeout.is_zero() {
+                tracing::warn!(
+                    target: "x0x::connect",
+                    stage = "connect_to_agent",
+                    agent_prefix = %crate::logging::LogHexId::agent(&agent_prefix),
+                    outcome = "unreachable",
+                    reason = "budget_spent",
+                    dur_ms = call_start.elapsed().as_millis() as u64,
+                    "connect budget spent before the coordinated dial"
+                );
+                return Ok(connectivity::ConnectOutcome::Unreachable);
+            }
             let coordinated_result = tokio::time::timeout(
                 step5_timeout,
                 network.connect_peer_with_addrs(peer_id_hint, info.addresses.clone()),
@@ -36382,6 +36381,11 @@ impl std::fmt::Debug for KvStoreHandle {
 }
 
 impl KvStoreHandle {
+    /// Wait up to `timeout` for this store's initial sync state to arrive.
+    pub async fn wait_for_initial_sync(&self, timeout: std::time::Duration) -> bool {
+        self.sync.wait_for_initial_sync(timeout).await
+    }
+
     /// Cumulative local state-sync counters for this open store.
     pub fn state_sync_snapshot(&self) -> kv::sync::StateSyncSnapshot {
         self.sync.state_sync_snapshot()
@@ -37350,6 +37354,7 @@ impl KvStoreHandle {
             if let Some(sender) = writer {
                 self.sync.note_joined_peer(sender);
             }
+            self.sync.note_initial_sync_arrived();
         }
         self.sync.note_change(kv::KvChangeOrigin::Remote);
         // Direct-delivery deltas mutate state just like the gossip receive
@@ -61617,6 +61622,89 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn connect_to_agent_step5_dials_only_within_the_overall_budget() {
+        use std::time::Duration;
+
+        let plane = "connect-step5-overall-budget";
+        network::sim::register(plane, &network::sim::SimFabric::new(29531));
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let alice = std::sync::Arc::new(
+            build_redial_sim_agent(
+                dir.path(),
+                "alice",
+                plane,
+                29,
+                1,
+                std::collections::HashSet::new(),
+            )
+            .await,
+        );
+        let net = alice.network().expect("alice net").clone();
+
+        for (tag, stalled_secs, expected_secs, dials) in [
+            (0x51u8, 0u64, 50u64, true),
+            (0x52, 48, 50, true),
+            (0x53, 55, 55, false),
+        ] {
+            let agent_id = identity::AgentId([tag; 32]);
+            let peer = ant_quic::PeerId([tag; 32]);
+            let mut target = test_discovered_agent(
+                agent_id,
+                identity::MachineId(peer.0),
+                vec![std::net::SocketAddr::from(([198, 18, 29, tag], 5483))],
+                Agent::unix_timestamp_secs(),
+            );
+            target.can_receive_direct = None;
+            alice
+                .identity_discovery_cache
+                .write()
+                .await
+                .insert(agent_id, target);
+
+            let hang_net = std::sync::Arc::clone(&net);
+            let hang_dials = tokio::spawn(async move {
+                let mut held = Vec::new();
+                loop {
+                    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+                    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel::<()>();
+                    hang_net.pause_next_peer_dial_for_test(peer, reached_tx, resume_rx);
+                    held.push(resume_tx);
+                    if reached_rx.await.is_err() {
+                        return;
+                    }
+                }
+            });
+            tokio::task::yield_now().await;
+
+            let dials_before = net.peer_dial_executions_for_test();
+            let started = tokio::time::Instant::now();
+            let stall = alice.revocation_set.write().await;
+            let caller = std::sync::Arc::clone(&alice);
+            let call = tokio::spawn(async move { caller.connect_to_agent(&agent_id).await });
+            tokio::time::sleep(Duration::from_secs(stalled_secs)).await;
+            drop(stall);
+
+            let outcome = call.await.expect("join").expect("connect");
+            let elapsed = started.elapsed();
+            hang_dials.abort();
+
+            assert_eq!(outcome, connectivity::ConnectOutcome::Unreachable);
+            assert!(
+                elapsed >= Duration::from_secs(expected_secs)
+                    && elapsed < Duration::from_secs(expected_secs + 1),
+                "stalled {stalled_secs}s: call took {elapsed:?}, expected {expected_secs}s"
+            );
+            assert_eq!(
+                net.peer_dial_executions_for_test() > dials_before,
+                dials,
+                "stalled {stalled_secs}s"
+            );
+        }
+
+        let _ = alice.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn redial_classifies_all_peer_classes_deterministically() {
         let plane = "redial-classify-all-classes";
         network::sim::register(plane, &network::sim::SimFabric::new(25951));
@@ -63428,31 +63516,6 @@ fn stage_budget_keeps_step5_reserve_with_dead_addresses() {
     assert_eq!(
         connect_stage_budget(Duration::from_secs(17), Duration::from_secs(5)),
         Some(Duration::from_secs(2))
-    );
-}
-
-#[test]
-fn step5_timeout_uses_remaining_budget_for_holepunch_and_relay() {
-    use std::time::Duration;
-    let dial_timeout = Duration::from_secs(15);
-    let ant_quic_establishment_timeout = Duration::from_secs(30);
-
-    let remaining_after_step3 = CONNECT_TO_AGENT_OVERALL_BUDGET - dial_timeout;
-    let step5 = connect_step5_timeout(remaining_after_step3, dial_timeout);
-    assert_eq!(step5, Duration::from_secs(35));
-    assert!(step5 >= ant_quic_establishment_timeout);
-
-    assert_eq!(
-        connect_step5_timeout(CONNECT_TO_AGENT_OVERALL_BUDGET, dial_timeout),
-        CONNECT_TO_AGENT_OVERALL_BUDGET
-    );
-    assert_eq!(
-        connect_step5_timeout(CONNECT_TO_AGENT_STEP5_RESERVE, dial_timeout),
-        dial_timeout
-    );
-    assert_eq!(
-        connect_step5_timeout(Duration::ZERO, dial_timeout),
-        dial_timeout
     );
 }
 

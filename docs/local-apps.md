@@ -222,9 +222,9 @@ signed bytes, and receivers verify the full owner-cert → sub-agent-key
 
 ## Available Endpoints
 
-x0xd exposes 221 REST endpoints (the registry in `src/api/mod.rs` is
-authoritative). `x0x routes` prints the registry that is compiled into the
-CLI. It does not send a request to a daemon. Key categories:
+The endpoint registry in `crates/x0x-api/src/api/mod.rs` is the authoritative
+list of the endpoints x0xd exposes. `x0x routes` prints the registry that is
+compiled into the CLI. It does not send a request to a daemon. Key categories:
 
 | Category | Endpoints | What you can do |
 |----------|-----------|-----------------|

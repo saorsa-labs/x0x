@@ -5223,21 +5223,26 @@ impl PubSubManager {
             .iter()
             .map(|peer| *peer.as_bytes())
             .collect::<Vec<_>>();
-        let preferred = select_one_full_bootstrap_eager_peer(
+        let preferred_candidates = select_full_bootstrap_eager_candidates(
             &plane_ids,
             &coordinators,
             &relays,
             &self.network.config().pinned_bootstrap_peers,
         )
-        .map(PeerId::new);
+        .into_iter()
+        .map(PeerId::new)
+        .collect();
         TopicMembership {
             full: plane,
-            preferred,
+            preferred_candidates,
         }
     }
 
     /// saorsa-gossip's health and cooling choices win: x0x must never retry
-    /// the preferred peer destructively.
+    /// a cooling preferred peer destructively. When the primary candidate
+    /// stays lazy (cooling or score-ineligible), fall back down the ranked
+    /// connected Full/bootstrap candidates so Leaf DM/ACK publishes do not
+    /// lose their relay eager seat to Leaf bystanders.
     async fn apply_topic_membership(&self, topic_id: TopicId, membership: TopicMembership) {
         let _topic_guard = self
             .group_preference_apply_locks
@@ -5251,11 +5256,9 @@ impl PubSubManager {
             self.apply_group_preference_locked(topic_id, None).await;
             return;
         }
-        let preferred = membership.preferred;
-        let preferred = self
-            .dm_inbox_owner_on_plane(topic_id, &membership.full)
-            .or(preferred);
+        let owner = self.dm_inbox_owner_on_plane(topic_id, &membership.full);
         if self.group_topic_by_id.read().await.contains_key(&topic_id) {
+            let preferred = owner.or_else(|| membership.preferred());
             // The singular SG wrapper replaces the entire persistent set.
             // Preserve an existing roster preference through membership
             // refresh, then atomically replace it with bootstrap + roster.
@@ -5265,16 +5268,60 @@ impl PubSubManager {
             self.apply_group_preference_locked(topic_id, preferred)
                 .await;
         } else {
-            let preferred_applied = self
-                .plumtree
-                .set_topic_peers_with_preferred_eager(topic_id, membership.full, preferred)
-                .await;
-            if let (false, Some(preferred)) = (preferred_applied, preferred) {
-                tracing::debug!(
-                    topic = ?topic_id,
-                    preferred = ?(*preferred.as_bytes()),
-                    "#774: preferred Full/bootstrap peer stays lazy (cooling/eligibility); no retry"
-                );
+            let mut candidates = Vec::with_capacity(
+                membership.preferred_candidates.len() + usize::from(owner.is_some()),
+            );
+            if let Some(owner) = owner {
+                candidates.push(owner);
+            }
+            for peer in membership.preferred_candidates {
+                if !candidates.contains(&peer) {
+                    candidates.push(peer);
+                }
+            }
+            if candidates.is_empty() {
+                self.plumtree
+                    .set_topic_peers_with_preferred_eager(topic_id, membership.full, None)
+                    .await;
+                return;
+            }
+            let primary = candidates[0];
+            let mut full = Some(membership.full);
+            let last_index = candidates.len() - 1;
+            let mut promoted = None;
+            for (index, candidate) in candidates.iter().copied().enumerate() {
+                let connected = if index == last_index {
+                    full.take().unwrap_or_default()
+                } else {
+                    full.as_ref().cloned().unwrap_or_default()
+                };
+                if self
+                    .plumtree
+                    .set_topic_peers_with_preferred_eager(topic_id, connected, Some(candidate))
+                    .await
+                {
+                    promoted = Some(candidate);
+                    break;
+                }
+            }
+            match promoted {
+                Some(fallback) if fallback != primary => {
+                    tracing::debug!(
+                        topic = ?topic_id,
+                        primary = ?(*primary.as_bytes()),
+                        fallback = ?(*fallback.as_bytes()),
+                        "primary preferred eager peer stays lazy (cooling/eligibility); promoted fallback Full/bootstrap peer"
+                    );
+                }
+                None => {
+                    tracing::debug!(
+                        topic = ?topic_id,
+                        preferred = ?(*primary.as_bytes()),
+                        candidates = candidates.len(),
+                        "#774: preferred Full/bootstrap peer stays lazy (cooling/eligibility); no retry"
+                    );
+                }
+                Some(_) => {}
             }
         }
     }
@@ -5309,7 +5356,7 @@ impl PubSubManager {
 #[derive(Clone)]
 struct TopicMembership {
     full: Vec<PeerId>,
-    preferred: Option<PeerId>,
+    preferred_candidates: Vec<PeerId>,
 }
 
 #[derive(Default)]
@@ -5339,9 +5386,13 @@ impl DmInboxOwnerRegistry {
 }
 
 impl TopicMembership {
+    fn preferred(&self) -> Option<PeerId> {
+        self.preferred_candidates.first().copied()
+    }
+
     fn into_pre_807_order(self) -> Vec<PeerId> {
         let mut peers = self.full;
-        if let Some(preferred) = self.preferred {
+        if let Some(preferred) = self.preferred_candidates.first().copied() {
             peers.retain(|peer| *peer != preferred);
             peers.insert(0, preferred);
         }
@@ -5369,26 +5420,53 @@ where
     }
 }
 
+const MAX_PREFERRED_EAGER_CANDIDATES: usize = 8;
+
+pub(crate) fn select_full_bootstrap_eager_candidates(
+    plane: &[[u8; 32]],
+    coordinators: &[[u8; 32]],
+    relays: &[[u8; 32]],
+    pinned: &std::collections::HashSet<[u8; 32]>,
+) -> Vec<[u8; 32]> {
+    let connected: std::collections::HashSet<[u8; 32]> = plane.iter().copied().collect();
+    let mut selected = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    let mut push_sorted = |mut ids: Vec<[u8; 32]>| {
+        ids.sort_unstable();
+        ids.dedup();
+        for id in ids {
+            if selected.len() >= MAX_PREFERRED_EAGER_CANDIDATES {
+                break;
+            }
+            if connected.contains(&id) && seen.insert(id) {
+                selected.push(id);
+            }
+        }
+    };
+
+    push_sorted(coordinators.to_vec());
+    push_sorted(relays.to_vec());
+    push_sorted(
+        plane
+            .iter()
+            .copied()
+            .filter(|id| pinned.contains(id))
+            .collect(),
+    );
+    selected
+}
+
+#[cfg(test)]
 pub(crate) fn select_one_full_bootstrap_eager_peer(
     plane: &[[u8; 32]],
     coordinators: &[[u8; 32]],
     relays: &[[u8; 32]],
     pinned: &std::collections::HashSet<[u8; 32]>,
 ) -> Option<[u8; 32]> {
-    let connected: std::collections::HashSet<[u8; 32]> = plane.iter().copied().collect();
-    coordinators
-        .iter()
-        .filter(|id| connected.contains(*id))
-        .min()
-        .copied()
-        .or_else(|| {
-            relays
-                .iter()
-                .filter(|id| connected.contains(*id))
-                .min()
-                .copied()
-        })
-        .or_else(|| plane.iter().copied().filter(|id| pinned.contains(id)).min())
+    select_full_bootstrap_eager_candidates(plane, coordinators, relays, pinned)
+        .into_iter()
+        .next()
 }
 
 /// Why a payload did not become a subscriber message.
@@ -9322,7 +9400,7 @@ mod tests {
                 other,
                 TopicMembership {
                     full: Vec::new(),
-                    preferred: None,
+                    preferred_candidates: Vec::new(),
                 },
             ),
         )
@@ -9332,7 +9410,7 @@ mod tests {
             busy,
             TopicMembership {
                 full: Vec::new(),
-                preferred: None,
+                preferred_candidates: Vec::new(),
             },
         ));
         assert!(matches!(
@@ -11991,6 +12069,293 @@ mod tests {
             select_one_full_bootstrap_eager_peer(&plane, &coordinators, &relays, &pinned),
             None,
             "no Full/bootstrap on the plane must leave topic membership unchanged"
+        );
+    }
+
+    #[test]
+    fn issue2456_select_full_bootstrap_eager_candidates_ranks_dedupes_and_bounds() {
+        let plane: Vec<[u8; 32]> = (1..=12).map(|id| [id; 32]).collect();
+        let coordinators = [[99; 32], [5; 32], [2; 32], [5; 32]];
+        let relays = [[4; 32], [2; 32], [88; 32], [1; 32]];
+        let pinned: std::collections::HashSet<[u8; 32]> =
+            [1, 3, 6, 7, 8, 9, 10, 11, 12, 77].map(|id| [id; 32]).into();
+
+        let ranked =
+            select_full_bootstrap_eager_candidates(&plane, &coordinators, &relays, &pinned);
+        assert_eq!(
+            ranked,
+            vec![
+                [2; 32], [5; 32], // connected coordinators ascending
+                [1; 32], [4; 32], // connected relays ascending, deduped
+                [3; 32], [6; 32], [7; 32], [8; 32], // connected pinned, capped at 8
+            ]
+        );
+    }
+
+    #[derive(Default)]
+    struct TestHealthOracle {
+        dead: std::sync::Mutex<HashSet<PeerId>>,
+    }
+
+    #[async_trait::async_trait]
+    impl PeerHealthOracle for TestHealthOracle {
+        async fn health_of(&self, peer: &PeerId) -> Option<saorsa_gossip_types::PeerHealth> {
+            self.dead
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(peer)
+                .then_some(saorsa_gossip_types::PeerHealth::Dead)
+        }
+
+        async fn request_indirect_probe(&self, _target: PeerId) {}
+    }
+
+    async fn membership_manager_with_pinned(
+        degree: usize,
+        pinned: &[[u8; 32]],
+        plane: Vec<PeerId>,
+        oracle: Arc<TestHealthOracle>,
+    ) -> PubSubManager {
+        let mut network_config = NetworkConfig {
+            bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+            bootstrap_nodes: vec![],
+            mdns_enabled: false,
+            port_mapping_enabled: false,
+            ..Default::default()
+        };
+        for peer in pinned {
+            network_config.pinned_bootstrap_peers.insert(*peer);
+        }
+        let node = Arc::new(NetworkNode::new(network_config, None, None).await.unwrap());
+        let mut manager = PubSubManager::new_with_participation(
+            node,
+            test_signing(),
+            Some(oracle),
+            ParticipationMode::Leaf,
+            "membership_2456",
+        )
+        .unwrap();
+        manager
+            .configure_egress(&GossipConfig {
+                leaf_max_eager_degree: degree,
+                ..Default::default()
+            })
+            .await
+            .expect("sg accepts the default observe-only budget");
+        *manager.transport.recorder.lock().unwrap() = Some(super::super::egress::Recorder {
+            peers: plane,
+            sends: Vec::new(),
+        });
+        manager
+    }
+
+    async fn cool_peer_via_publish_timeouts(
+        manager: &PubSubManager,
+        oracle: &TestHealthOracle,
+        topic_name: &str,
+        topic: TopicId,
+        peer: [u8; 32],
+    ) {
+        let peer_id = PeerId::new(peer);
+        oracle.dead.lock().unwrap().insert(peer_id);
+        manager
+            .transport
+            .stalled_peers
+            .lock()
+            .unwrap()
+            .insert(peer_id);
+        // Advance virtual time past PEER_HEALTH_REFRESH_INTERVAL (1 s) so the
+        // background health snapshot observes Dead before the timed-out send.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        for idx in 0..10 {
+            if role_for(manager, topic, peer) == "cooled" {
+                break;
+            }
+            manager
+                .publish_topic_id(
+                    topic_name.to_string(),
+                    topic,
+                    Bytes::from(format!("cool-trigger-{idx}")),
+                )
+                .await
+                .expect("publish during cooling trigger");
+        }
+        manager
+            .transport
+            .stalled_peers
+            .lock()
+            .unwrap()
+            .remove(&peer_id);
+        oracle.dead.lock().unwrap().remove(&peer_id);
+        assert_eq!(
+            role_for(manager, topic, peer),
+            "cooled",
+            "peer must enter real saorsa-gossip cooling after repeated send timeouts"
+        );
+    }
+
+    #[tokio::test]
+    async fn issue2456_cooling_primary_bootstrap_falls_back_to_next_healthy_relay() {
+        let bystanders = [[1; 32], [2; 32], [3; 32], [4; 32], [5; 32], [6; 32]];
+        let primary = [7; 32];
+        let fallback = [8; 32];
+        let mut initial_plane = bystanders.to_vec();
+        initial_plane.push(primary);
+        let oracle = Arc::new(TestHealthOracle::default());
+
+        let manager = membership_manager_with_pinned(
+            2,
+            &[primary, fallback],
+            initial_plane.iter().copied().map(PeerId::new).collect(),
+            Arc::clone(&oracle),
+        )
+        .await;
+        tokio::time::pause();
+
+        let topic_name = "x0x/dm/v1/inbox/2456-cooling-fallback";
+        let topic = TopicId::new([0x56; 32]);
+        let _sub = manager.subscribe_topic_id(topic_name.into(), topic).await;
+        assert_eq!(role_for(&manager, topic, primary), "eager");
+
+        cool_peer_via_publish_timeouts(&manager, &oracle, topic_name, topic, primary).await;
+        // Refill both eager slots with bystanders before connecting the fallback
+        // relay, so `fallback` can reach eager only via preferred fallback.
+        manager.refresh_topic_peers().await;
+
+        let mut full_plane = initial_plane;
+        full_plane.push(fallback);
+        set_plane(&manager, full_plane.clone());
+        // Advance virtual time past CONNECTED_PEERS_REFRESH_INTERVAL (1 s) so
+        // sg's send-admission snapshot includes the newly connected relay.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+
+        manager.prefer_one_full_bootstrap_eager(&[topic]).await;
+        assert_eq!(
+            role_for(&manager, topic, primary),
+            "cooled",
+            "cooling state on the primary relay must stay intact"
+        );
+        assert_eq!(
+            role_for(&manager, topic, fallback),
+            "eager",
+            "when the primary Full/bootstrap relay is cooled, the next healthy relay must take the preferred eager slot"
+        );
+        let roles = plane_roles(&manager, topic, &full_plane);
+        assert_eq!(
+            roles.iter().filter(|(_, role)| role == "eager").count(),
+            2,
+            "Leaf eager degree stays capped at 2: {roles:?}"
+        );
+
+        let before = manager.stage_stats().message_kinds;
+        manager.refresh_topic_peers().await;
+        manager.refresh_topic_peers().await;
+        let after = manager.stage_stats().message_kinds;
+        assert_eq!(
+            role_for(&manager, topic, fallback),
+            "eager",
+            "fallback relay must stay eager across steady refreshes while primary remains cooled"
+        );
+        assert_eq!(
+            after.prune, before.prune,
+            "steady refresh while primary stays cooled must not churn prunes"
+        );
+        assert_eq!(
+            after.graft, before.graft,
+            "steady refresh while primary stays cooled must not churn grafts"
+        );
+
+        recorded_eager(&manager);
+        manager
+            .publish_topic_id(topic_name.into(), topic, Bytes::from("dm-after-cool"))
+            .await
+            .expect("publish");
+        let sent: Vec<[u8; 32]> = recorded_eager(&manager)
+            .into_iter()
+            .map(|(peer, _)| *peer.as_bytes())
+            .collect();
+        assert!(
+            sent.contains(&fallback),
+            "DM publish must reach the fallback relay via EAGER: sent={sent:?}"
+        );
+
+        // If every preferred relay cools, neither is forced back eager and both
+        // retain their cooling state while healthy peers hold the eager degree.
+        cool_peer_via_publish_timeouts(&manager, &oracle, topic_name, topic, fallback).await;
+        manager.prefer_one_full_bootstrap_eager(&[topic]).await;
+        assert_eq!(role_for(&manager, topic, primary), "cooled");
+        assert_eq!(role_for(&manager, topic, fallback), "cooled");
+        let roles = plane_roles(&manager, topic, &full_plane);
+        assert_eq!(
+            roles.iter().filter(|(_, role)| role == "eager").count(),
+            2,
+            "eager degree must remain filled by healthy peers when all relays are cooled: {roles:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn issue2456_cooling_dm_inbox_owner_falls_back_to_healthy_relay() {
+        let bystanders = [[1; 32], [2; 32], [3; 32], [4; 32], [5; 32], [6; 32]];
+        let owner = [0x10; 32];
+        let relay = [0x11; 32];
+        let mut initial_plane = bystanders.to_vec();
+        initial_plane.push(owner);
+        let oracle = Arc::new(TestHealthOracle::default());
+
+        let manager = membership_manager_with_pinned(
+            2,
+            &[relay],
+            initial_plane.iter().copied().map(PeerId::new).collect(),
+            Arc::clone(&oracle),
+        )
+        .await;
+        tokio::time::pause();
+
+        let topic_name = "x0x/dm/v1/inbox/2456-owner-cooling-fallback";
+        let topic = TopicId::new([0x57; 32]);
+        manager.note_dm_inbox_owner(topic, MachineId(owner));
+        manager
+            .publish_topic_id(topic_name.into(), topic, Bytes::from("initial-direct"))
+            .await
+            .expect("initial publish");
+        assert_eq!(role_for(&manager, topic, owner), "eager");
+
+        cool_peer_via_publish_timeouts(&manager, &oracle, topic_name, topic, owner).await;
+        manager
+            .publish_topic_id(topic_name.into(), topic, Bytes::from("fill-bystanders"))
+            .await
+            .expect("refill bystanders");
+
+        let mut full_plane = initial_plane;
+        full_plane.push(relay);
+        set_plane(&manager, full_plane);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+
+        recorded_eager(&manager);
+        manager
+            .publish_topic_id(topic_name.into(), topic, Bytes::from("after-owner-cooled"))
+            .await
+            .expect("publish after owner cooled");
+        assert_eq!(
+            role_for(&manager, topic, owner),
+            "cooled",
+            "cooling state on the inbox owner must stay intact"
+        );
+        assert_eq!(
+            role_for(&manager, topic, relay),
+            "eager",
+            "when a connected DM inbox owner cools, a healthy Full/bootstrap relay must take the preferred eager slot"
+        );
+        let sent: Vec<[u8; 32]> = recorded_eager(&manager)
+            .into_iter()
+            .map(|(peer, _)| *peer.as_bytes())
+            .collect();
+        assert!(
+            sent.contains(&relay),
+            "DM publish must reach the relay via EAGER when the owner is cooled: sent={sent:?}"
         );
     }
 

@@ -7308,7 +7308,7 @@ function renderAbout(){
 <div class="about-section">
   <h2>Why does this matter?</h2>
   <p>The AI age needs a <strong>new internet</strong>. One where your AI agents talk to each other securely, where humans can verify which agent is acting on their behalf, where trust is <strong>cryptographic — not corporate</strong>.</p>
-  <p>x0x provides a three-layer identity model: <strong>User</strong> (human) → <strong>Agent</strong> (portable AI) → <strong>Machine</strong> (hardware). A single human can have many agents, each pinned to specific machines. Trust is granular and verifiable.</p>
+  <p>x0x provides a three-layer identity model: <strong>User</strong> (human) → <strong>Agent</strong> (portable AI) → <strong>Machine</strong> (per-machine key). A single human can have many agents, each pinned to specific machines. Trust is granular and verifiable.</p>
 </div>
 
 <div class="about-section">
@@ -7886,10 +7886,15 @@ async function nagRequestAccess(gid){
 
 const nagRosterState={}; // { gid: { query, filter, limit, members, myAid, canManage } }
 
+function nagLoadErrorHtml(what,resp){
+  return `<div class="sub" style="color:var(--rd)">Could not load ${what}: ${esc(apiError(resp))}</div>`;
+}
+
 async function nagRenderAdmin(gid,policyOpt){
   const host=document.getElementById('nag-admin-'+gid);
   if(!host)return;
-  const [stateResp,membersResp,meResp]=await Promise.all([
+  const [policy,stateResp,membersResp,meResp]=await Promise.all([
+    policyOpt||api('/groups/'+encSeg(gid)).then(g=>g&&g.ok?g.policy:null).catch(()=>null),
     api('/groups/'+gid+'/state').catch(()=>null),
     api('/groups/'+gid+'/members').catch(()=>null),
     api('/agent').catch(()=>null),
@@ -7911,9 +7916,12 @@ async function nagRenderAdmin(gid,policyOpt){
       requestsHtml=nagRequestsPanelHtml(gid,requests.filter(r=>r.status==='pending'));
     }
   }
-  host.innerHTML=nagPolicyPanelHtml(gid,isAdminOrAbove,policyOpt||currentSpacePolicy)
-    +nagStatePanelHtml(gid,stateResp&&stateResp.ok?stateResp:null,isAdminOrAbove)
-    +nagRosterPanelHtml(gid,members,myAid,isAdminOrAbove)
+  const rosterHtml=membersResp&&membersResp.ok
+    ?nagRosterPanelHtml(gid,members,myAid,isAdminOrAbove)
+    :`<div class="nag-panel" data-nag-roster="${esc(gid)}"><h3>Members</h3>${nagLoadErrorHtml('members',membersResp)}</div>`;
+  host.innerHTML=nagPolicyPanelHtml(gid,isAdminOrAbove,policy)
+    +nagStatePanelHtml(gid,stateResp,isAdminOrAbove)
+    +rosterHtml
     +requestsHtml;
   nagBindAdminHandlers(gid);
 }
@@ -7968,8 +7976,10 @@ function nagPolicyPanelHtml(gid,canAdminister,policy){
 }
 
 function nagStatePanelHtml(gid,state,canAdminister){
-  let readout='<div class="sub">Loading state chain…</div>';
-  if(state){
+  let readout;
+  if(!state||!state.ok){
+    readout=nagLoadErrorHtml('state chain',state);
+  }else{
     const prev=state.prev_state_hash||'(genesis — no parent)';
     const bind=state.security_binding||'(none)';
     const status=state.withdrawn?'<span style="color:var(--rd)">deleted (withdrawn terminal)</span>':'<span style="color:var(--gn)">active</span>';
@@ -8341,35 +8351,45 @@ function spaceOwnDisplayName(g,agentId){
   return typeof name==='string'?name:'';
 }
 
+function spaceDetailNoticeHtml(gid,bodyHtml){
+  return `<div class="detail-header"><h3>${esc(spaceDisplayName(gid))}</h3><button class="detail-close" onclick="hideDetail()">&#10005;</button></div>
+    <div class="detail-body" style="color:var(--tx3)">${bodyHtml}</div>`;
+}
+
 async function renderSpaceDetail(el,data){
+  const stale=()=>!S.get('detailOpen')||S.get('detailType')!=='space'||S.get('detailData')!==data;
+  el.innerHTML=spaceDetailNoticeHtml(data.groupId,'Loading space info…');
   const g=await api('/groups/'+encSeg(data.groupId));
-  if(!S.get('detailOpen')||S.get('detailType')!=='space'||S.get('detailData')!==data)return;
-  if(!g||!g.ok){el.innerHTML='<div class="detail-body" style="color:var(--tx3)">Space not found</div>';return}
+  if(stale())return;
+  if(!g||!g.ok){
+    const reason=g&&g._http_status===404?'Space not found':'Could not load space info: '+esc(apiError(g));
+    el.innerHTML=spaceDetailNoticeHtml(data.groupId,reason);
+    return;
+  }
   if(g.name)data.name=g.name;
   if(Array.isArray(g.members))g.members.forEach(m=>{if(m&&m.agent_id)setRosterName(m.agent_id,m.display_name)});
   if(g.membership_state==='pending_authority_commit'){
     const js=await api('/groups/'+encSeg(data.groupId)+'/join-status').catch(()=>null);
-    if(!S.get('detailOpen')||S.get('detailType')!=='space'||S.get('detailData')!==data)return;
+    if(stale())return;
     const cause=js&&js.pending_cause&&js.pending_cause.cause?('Cause: '+esc(js.pending_cause.cause)+(js.pending_cause.detail?' — '+esc(js.pending_cause.detail):'')):'';
     const outcome=js&&js.last_join_outcome&&js.last_join_outcome.outcome?('Last outcome: '+esc(js.last_join_outcome.outcome)+(js.last_join_outcome.reason?' ('+esc(js.last_join_outcome.reason)+')':'')):'';
-    el.innerHTML=`<div class="detail-header"><h3>Waiting to join</h3><button class="detail-close" onclick="hideDetail()">&#10005;</button></div>
-      <div class="detail-body" style="color:var(--tx3)">
+    el.innerHTML=spaceDetailNoticeHtml(data.groupId,`
+        <h3>Waiting to join</h3>
         <p>Waiting for the group authority to confirm your membership.</p>
         ${cause?'<div class="card mb" style="font-size:11px;color:var(--am)">'+cause+'</div>':''}
         ${outcome?'<div class="card mb" style="font-size:11px">'+outcome+'</div>':''}
-        <div class="mt2"><button class="danger" onclick="confirmCancelJoin('${escJs(data.groupId)}')">Cancel join</button></div>
-      </div>`;
+        <div class="mt2"><button class="danger" onclick="confirmCancelJoin('${escJs(data.groupId)}')">Cancel join</button></div>`);
     return;
   }
   if(g.membership_state==='awaiting_keys'){
     const js=await api('/groups/'+encSeg(data.groupId)+'/join-status').catch(()=>null);
+    if(stale())return;
     const outcome=js&&js.last_join_outcome&&js.last_join_outcome.outcome?('Last outcome: '+esc(js.last_join_outcome.outcome)+(js.last_join_outcome.reason?' ('+esc(js.last_join_outcome.reason)+')':'')):'';
-    el.innerHTML=`<div class="detail-header"><h3>Waiting for group keys</h3><button class="detail-close" onclick="hideDetail()">&#10005;</button></div>
-      <div class="detail-body" style="color:var(--tx3)">
+    el.innerHTML=spaceDetailNoticeHtml(data.groupId,`
+        <h3>Waiting for group keys</h3>
         <p>You are a member, but this device has not received the group's encryption keys yet. Messages and stores open once they arrive. If this persists, ask an admin to remove and re-invite you.</p>
         ${outcome?'<div class="card mb" style="font-size:11px">'+outcome+'</div>':''}
-        <div class="mt2"><button class="danger" onclick="if(confirm('Leave this space?'))leaveSpace('${escJs(data.groupId)}')">Leave</button></div>
-      </div>`;
+        <div class="mt2"><button class="danger" onclick="confirmLeaveSpace('${escJs(data.groupId)}')">Leave</button></div>`);
     return;
   }
   const tagsHtml=Array.isArray(g.tags)&&g.tags.length
