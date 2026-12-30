@@ -2,7 +2,9 @@
 //! and bounded resend with stop-on-rejoin for self-leave.
 
 use super::*;
-use crate::groups::displaced_self_leave::DISPLACED_SELF_LEAVE_MAX_AGE_MS;
+use crate::groups::displaced_self_leave::{
+    DISPLACED_SELF_LEAVE_MAX_AGE_MS, DISPLACED_SELF_LEAVE_MAX_FUTURE_SKEW_MS,
+};
 use crate::identity::{AgentCertificate, AgentKeypair, UserKeypair};
 
 async fn make_node_state() -> Result<(Arc<AppState>, tempfile::TempDir)> {
@@ -530,6 +532,7 @@ async fn issue2986_duplicate_displaced_leave_commits_at_most_once() -> Result<()
         "three deliveries of the same displaced leave must produce exactly one follow-up commit"
     );
     assert!(!live.is_fork_quarantined());
+    assert!(!fork_evidence_already_recorded(live));
     Ok(())
 }
 
@@ -687,6 +690,7 @@ async fn issue2986_displacing_signer_gone_falls_back_to_lowest_active_admin() ->
         assert_eq!(high.state_revision, parent.state_revision + 2);
         assert!(high.has_active_member(&b_hex));
         assert!(!high.is_fork_quarantined());
+        assert!(!fork_evidence_already_recorded(high));
     }
 
     // Lowest active admin MUST sign the follow-up removal.
@@ -745,6 +749,7 @@ async fn issue2986_leaver_signed_displacing_commit_is_excluded_from_writer_rule(
     assert!(!live.has_active_member(&b_hex));
     assert_eq!(live.state_revision, parent.state_revision + 2);
     assert!(!live.is_fork_quarantined());
+    assert!(!fork_evidence_already_recorded(live));
     assert_eq!(
         live.members_v2
             .get(&b_hex)
@@ -890,6 +895,7 @@ async fn issue2986_two_displaced_leaves_from_same_parent_both_removed() -> Resul
     assert!(!live.has_active_member(&c_hex));
     assert_eq!(live.state_revision, parent.state_revision + 3);
     assert!(!live.is_fork_quarantined());
+    assert!(!fork_evidence_already_recorded(live));
     Ok(())
 }
 
@@ -990,10 +996,9 @@ async fn issue2986_gss_displaced_self_leave_rotates_secret_for_survivors() -> Re
         Some(owner_hex.clone()),
         None,
     );
-    info.set_member_kem_public_key(
-        &b_hex,
-        BASE64.encode(&owner_state.agent_kem_keypair.public_bytes),
-    );
+    let b_kem_b64 =
+        BASE64.encode(&x0x::groups::kem_envelope::AgentKemKeypair::generate()?.public_bytes);
+    info.set_member_kem_public_key(&b_hex, b_kem_b64);
     info.add_member(
         c_hex.clone(),
         x0x::groups::GroupRole::Member,
@@ -1443,9 +1448,14 @@ async fn issue2986_self_leave_redelivery_fires_on_schedule_and_stops_on_rejoin_o
         &[],
         vec![Duration::from_secs(6), Duration::from_secs(15)],
     );
-    tokio::time::advance(Duration::from_secs(20)).await;
-    for _ in 0..8 {
+    for _ in 0..4 {
         tokio::task::yield_now().await;
+    }
+    for step in [6, 9] {
+        tokio::time::advance(Duration::from_secs(step)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
     }
     assert_eq!(
         published_member_removed_events(&leaver_state).len(),
@@ -1458,7 +1468,64 @@ async fn issue2986_self_leave_redelivery_fires_on_schedule_and_stops_on_rejoin_o
         peer_kp.agent_id(),
     );
 
-    // 5. Shutdown cancels the schedule before any attempt fires.
+    // 5. Pending invite join (`pending_join_attempts`) also stops subsequent resends.
+    leaver_state
+        .named_group_test_recorders
+        .publish_bytes
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
+    let attempt_key = join_result_key(delivery_roster.stable_group_id(), &leaver_hex);
+    leaver_state
+        .pending_join_attempts
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(
+            attempt_key.clone(),
+            PendingJoinAttempt {
+                attempt_id: "attempt-2986".to_string(),
+                local_group_key: group_id.clone(),
+                invite_fingerprint: "fp-2986".to_string(),
+                invite_group_id: delivery_roster.stable_group_id().to_string(),
+                inviter_public_key_b64: String::new(),
+                stored_resend: None,
+                polls: Vec::new(),
+                tasks: Vec::new(),
+                listener_token: None,
+                held_pending_notice: None,
+                artifact_failure: None,
+                local_wait: LocalWaitState::new(),
+            },
+        );
+    spawn_group_control_event_redelivery_with_schedule(
+        &leaver_state,
+        &delivery_roster.metadata_topic,
+        &delivery_roster,
+        &leave_event,
+        &[],
+        vec![Duration::from_secs(6), Duration::from_secs(15)],
+    );
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    for step in [6, 9] {
+        tokio::time::advance(Duration::from_secs(step)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    }
+    assert_eq!(
+        published_member_removed_events(&leaver_state).len(),
+        0,
+        "a pending invite join must suppress further self-leave resends"
+    );
+    leaver_state
+        .pending_join_attempts
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&attempt_key);
+
+    // 6. Shutdown cancels the schedule while parked before any attempt fires.
     leaver_state
         .named_group_test_recorders
         .publish_bytes
@@ -1473,15 +1540,402 @@ async fn issue2986_self_leave_redelivery_fires_on_schedule_and_stops_on_rejoin_o
         &[],
         vec![Duration::from_secs(6), Duration::from_secs(15)],
     );
-    leaver_state.shutdown_started.cancel();
-    tokio::time::advance(Duration::from_secs(20)).await;
-    for _ in 0..8 {
+    for _ in 0..4 {
         tokio::task::yield_now().await;
+    }
+    leaver_state.shutdown_started.cancel();
+    for step in [6, 9] {
+        tokio::time::advance(Duration::from_secs(step)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
     }
     assert_eq!(
         published_member_removed_events(&leaver_state).len(),
         0,
         "shutdown must terminate the self-leave resend schedule"
     );
+    Ok(())
+}
+
+/// Fable blocking 1: both the HTTP `DELETE /groups/:id/members/:agent_id` route
+/// and the displaced self-leave follow-up path must hold the group membership
+/// lock through `remint_surviving_admins_after_admin_loss`, serializing any
+/// concurrent group-membership operation until survivor re-minting finishes.
+#[tokio::test]
+async fn issue2986_membership_lock_held_through_admin_remint_on_http_and_followup_removal(
+) -> Result<()> {
+    async fn assert_remint_serialized_with_lock(
+        state: &Arc<AppState>,
+        group_id: &str,
+        surviving_admin_kp: &AgentKeypair,
+        expected_removal_rev: u64,
+        trigger: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Result<()> {
+        let surviving_admin_hex = hex_of_kp(surviving_admin_kp);
+        let membership_lock = group_membership_lock(state, group_id).await;
+        state
+            .named_group_test_recorders
+            .publish_bytes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+
+        let trigger_handle = tokio::spawn(trigger);
+
+        // Wait until the removal commit has been persisted and published
+        // (i.e. strictly past `commit_non_treekem_member_removal_locked`,
+        // inside `deliver_non_treekem_member_removal_locked`).
+        let mut saw_locked_before_remint_complete = false;
+        let observer = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let published_removal = !published_member_removed_events(state).is_empty();
+                let current_rev = state
+                    .named_groups
+                    .read()
+                    .await
+                    .get(group_id)
+                    .map(|g| g.state_revision)
+                    .unwrap_or(0);
+                if published_removal && current_rev == expected_removal_rev {
+                    assert!(
+                        membership_lock.try_lock().is_err(),
+                        "membership lock must stay held after removal commit through remint_surviving_admins_after_admin_loss"
+                    );
+                    saw_locked_before_remint_complete = true;
+                    break;
+                }
+                if current_rev > expected_removal_rev {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            // Wait for the membership lock just as a concurrent apply would.
+            let _guard = membership_lock.lock().await;
+            let groups = state.named_groups.read().await;
+            let live = groups.get(group_id).context("group after lock acquire")?;
+            assert_eq!(
+                live.state_revision,
+                expected_removal_rev + 1,
+                "remint must complete and persist before the membership lock is released"
+            );
+            assert_eq!(live.delegation_floor, Some(expected_removal_rev));
+            let reminted = live
+                .minted_delegations
+                .get(&surviving_admin_hex.to_ascii_lowercase())
+                .context("surviving admin delegation must be re-minted before unlock")?;
+            assert_eq!(reminted.granted_at_revision, expected_removal_rev);
+            assert!(!live.is_fork_quarantined());
+            assert!(!fork_evidence_already_recorded(live));
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+        observer.context("observer timed out")??;
+        trigger_handle.await.context("trigger task panicked")?;
+        assert!(
+            saw_locked_before_remint_complete,
+            "observer must enter the post-removal / pre-remint window"
+        );
+
+        // A subsequent apply by the surviving admin on the post-remint head
+        // succeeds cleanly without colliding with the re-mint commit.
+        let mut renamed = state
+            .named_groups
+            .read()
+            .await
+            .get(group_id)
+            .cloned()
+            .context("post-remint group")?;
+        renamed.name = "after-remint".to_string();
+        let rename_commit = seal_commit_owner_certified(
+            state,
+            &mut renamed,
+            surviving_admin_kp,
+            now_millis_u64() + 100,
+        )
+        .await?;
+        let rename_event = NamedGroupMetadataEvent::GroupMetadataUpdated {
+            group_id: renamed.stable_group_id().to_string(),
+            revision: renamed.roster_revision,
+            actor: surviving_admin_hex,
+            name: Some(renamed.name.clone()),
+            description: Some(renamed.description.clone()),
+            commit: Some(rename_commit),
+        };
+        let applied = apply_named_group_metadata_event(
+            state,
+            rename_event,
+            surviving_admin_kp.agent_id(),
+            true,
+            None,
+        )
+        .await;
+        assert!(applied.accepted);
+        let groups = state.named_groups.read().await;
+        let live = groups.get(group_id).context("post-rename group")?;
+        assert_eq!(live.state_revision, expected_removal_rev + 2);
+        assert!(!live.is_fork_quarantined());
+        Ok(())
+    }
+
+    // Sub-case 1: existing HTTP removal route removing an admin while another
+    // non-owner admin survives and requires delegation re-minting.
+    {
+        let (owner_state, _dir) = make_node_state().await?;
+        let owner_kp = owner_state.agent.identity().agent_keypair();
+        let b_kp = AgentKeypair::generate()?;
+        let b_hex = hex_of_kp(&b_kp);
+        let c_kp = AgentKeypair::generate()?;
+        let c_hex = hex_of_kp(&c_kp);
+        let group_id = "29a3".repeat(16);
+
+        let now_ms = now_millis_u64();
+        let mut info = setup_public_open_group(
+            &owner_state,
+            &group_id,
+            &[
+                (&b_kp, x0x::groups::GroupRole::Admin),
+                (&c_kp, x0x::groups::GroupRole::Admin),
+            ],
+        )
+        .await?;
+        let initial_del = x0x::groups::CardDelegation::mint(
+            owner_kp,
+            info.stable_group_id(),
+            &b_hex,
+            info.state_revision,
+            now_ms,
+            x0x::groups::DEFAULT_DELEGATION_VALIDITY_MS,
+        )?;
+        info.max_minted_delegation_expires_at = Some(initial_del.expires_at);
+        info.minted_delegations
+            .insert(b_hex.to_ascii_lowercase(), initial_del);
+        let base_rev = info.state_revision;
+        persist_group_on(&owner_state, &group_id, info).await?;
+
+        let trigger_state = Arc::clone(&owner_state);
+        let trigger_gid = group_id.clone();
+        let trigger_b = b_hex.clone();
+        assert_remint_serialized_with_lock(
+            &owner_state,
+            &group_id,
+            &c_kp,
+            base_rev + 1,
+            async move {
+                assert_eq!(
+                    remove_member_via_route(&trigger_state, &trigger_gid, &trigger_b).await,
+                    StatusCode::OK
+                );
+            },
+        )
+        .await?;
+        assert!(owner_state
+            .named_groups
+            .read()
+            .await
+            .get(&group_id)
+            .context("http group")?
+            .has_active_member(&c_hex));
+    }
+
+    // Sub-case 2: displaced self-leave follow-up path removing an admin while
+    // another non-owner admin survives and requires delegation re-minting.
+    {
+        let (owner_state, _dir) = make_node_state().await?;
+        let owner_kp = owner_state.agent.identity().agent_keypair();
+        let b_kp = AgentKeypair::generate()?;
+        let b_hex = hex_of_kp(&b_kp);
+        let c_kp = AgentKeypair::generate()?;
+        let d_kp = AgentKeypair::generate()?;
+        let d_hex = hex_of_kp(&d_kp);
+        let group_id = "29a4".repeat(16);
+
+        let now_ms = now_millis_u64();
+        let mut parent = setup_public_open_group(
+            &owner_state,
+            &group_id,
+            &[
+                (&b_kp, x0x::groups::GroupRole::Admin),
+                (&c_kp, x0x::groups::GroupRole::Admin),
+                (&d_kp, x0x::groups::GroupRole::Member),
+            ],
+        )
+        .await?;
+        let initial_del = x0x::groups::CardDelegation::mint(
+            owner_kp,
+            parent.stable_group_id(),
+            &b_hex,
+            parent.state_revision,
+            now_ms,
+            x0x::groups::DEFAULT_DELEGATION_VALIDITY_MS,
+        )?;
+        parent.max_minted_delegation_expires_at = Some(initial_del.expires_at);
+        parent
+            .minted_delegations
+            .insert(b_hex.to_ascii_lowercase(), initial_del);
+        persist_group_on(&owner_state, &group_id, parent.clone()).await?;
+
+        // Owner removes plain member D (displacing commit at parent + 1).
+        assert_eq!(
+            remove_member_via_route(&owner_state, &group_id, &d_hex).await,
+            StatusCode::OK
+        );
+
+        let leave_b = sign_self_leave(&owner_state, &parent, &b_kp, now_ms + 50).await?;
+        let b_id = b_kp.agent_id();
+        let trigger_state = Arc::clone(&owner_state);
+        assert_remint_serialized_with_lock(
+            &owner_state,
+            &group_id,
+            &c_kp,
+            parent.state_revision + 2,
+            async move {
+                let _ = apply_named_group_metadata_event(&trigger_state, leave_b, b_id, true, None)
+                    .await;
+            },
+        )
+        .await?;
+    }
+
+    Ok(())
+}
+
+/// Helium blocking 1 / Neon blocking 1: a crafted self-leave carrying
+/// `secret_epoch` or `target_key_package_b64` must never trigger the displaced
+/// self-leave follow-up removal.
+#[tokio::test]
+async fn issue2986_crafted_self_leave_with_secret_epoch_or_key_package_does_not_trigger_followup(
+) -> Result<()> {
+    let (owner_state, _dir) = make_node_state().await?;
+    let b_kp = AgentKeypair::generate()?;
+    let b_hex = hex_of_kp(&b_kp);
+    let c_kp = AgentKeypair::generate()?;
+    let c_hex = hex_of_kp(&c_kp);
+    let group_id = "29a5".repeat(16);
+
+    let parent = setup_public_open_group(
+        &owner_state,
+        &group_id,
+        &[
+            (&b_kp, x0x::groups::GroupRole::Member),
+            (&c_kp, x0x::groups::GroupRole::Member),
+        ],
+    )
+    .await?;
+    assert_eq!(
+        remove_member_via_route(&owner_state, &group_id, &c_hex).await,
+        StatusCode::OK
+    );
+
+    let mut with_secret_epoch =
+        sign_self_leave(&owner_state, &parent, &b_kp, now_millis_u64()).await?;
+    if let NamedGroupMetadataEvent::MemberRemoved { secret_epoch, .. } = &mut with_secret_epoch {
+        *secret_epoch = Some(1);
+    }
+    let _ = apply_named_group_metadata_event(
+        &owner_state,
+        with_secret_epoch,
+        b_kp.agent_id(),
+        true,
+        None,
+    )
+    .await;
+    {
+        let groups = owner_state.named_groups.read().await;
+        let live = groups.get(&group_id).context("group after secret_epoch")?;
+        assert!(live.has_active_member(&b_hex));
+        assert_eq!(live.state_revision, parent.state_revision + 1);
+    }
+
+    let mut with_kp = sign_self_leave(&owner_state, &parent, &b_kp, now_millis_u64() + 1).await?;
+    if let NamedGroupMetadataEvent::MemberRemoved {
+        target_key_package_b64,
+        ..
+    } = &mut with_kp
+    {
+        *target_key_package_b64 = Some("AAAA".to_string());
+    }
+    let _ =
+        apply_named_group_metadata_event(&owner_state, with_kp, b_kp.agent_id(), true, None).await;
+    {
+        let groups = owner_state.named_groups.read().await;
+        let live = groups.get(&group_id).context("group after key_package")?;
+        assert!(live.has_active_member(&b_hex));
+        assert_eq!(live.state_revision, parent.state_revision + 1);
+    }
+    Ok(())
+}
+
+/// Route-level coverage for replay-after-remove-and-readd (continuous-active
+/// guard) and future-skew age rejection: neither acts and neither records fork
+/// evidence.
+#[tokio::test]
+async fn issue2986_replay_after_remove_and_readd_and_future_skew_do_not_act_or_quarantine(
+) -> Result<()> {
+    let (owner_state, _dir) = make_node_state().await?;
+    let owner_kp = owner_state.agent.identity().agent_keypair();
+    let owner_hex = hex_of_kp(owner_kp);
+    let b_kp = AgentKeypair::generate()?;
+    let b_hex = hex_of_kp(&b_kp);
+    let c_kp = AgentKeypair::generate()?;
+    let c_hex = hex_of_kp(&c_kp);
+    let group_id = "29a6".repeat(16);
+
+    let now_ms = now_millis_u64();
+    let parent = setup_public_open_group(
+        &owner_state,
+        &group_id,
+        &[
+            (&b_kp, x0x::groups::GroupRole::Member),
+            (&c_kp, x0x::groups::GroupRole::Member),
+        ],
+    )
+    .await?;
+
+    // Part A: B leaves from parent, but on owner B was removed at rev 2 and re-added at rev 3.
+    let stale_leave = sign_self_leave(&owner_state, &parent, &b_kp, now_ms + 50).await?;
+    let mut advanced = parent.clone();
+    advanced.remove_member(&b_hex, Some(owner_hex.clone()));
+    advanced.seal_commit(owner_kp, now_ms + 10)?;
+    advanced.add_member(
+        b_hex.clone(),
+        x0x::groups::GroupRole::Member,
+        Some(owner_hex),
+        None,
+    );
+    advanced.seal_commit(owner_kp, now_ms + 20)?;
+    persist_group_on(&owner_state, &group_id, advanced).await?;
+
+    let _ =
+        apply_named_group_metadata_event(&owner_state, stale_leave, b_kp.agent_id(), true, None)
+            .await;
+    {
+        let groups = owner_state.named_groups.read().await;
+        let live = groups.get(&group_id).context("group after readd")?;
+        assert!(
+            live.has_active_member(&b_hex),
+            "re-added member must not be removed by stale displaced self-leave"
+        );
+        assert_eq!(live.state_revision, parent.state_revision + 2);
+        assert!(!live.is_fork_quarantined());
+        assert!(!fork_evidence_already_recorded(live));
+    }
+
+    // Part B: future-skewed displaced self-leave for C (continuously active)
+    // is refused without fork evidence.
+    let future_ts =
+        now_millis_u64().saturating_add(DISPLACED_SELF_LEAVE_MAX_FUTURE_SKEW_MS + 60_000);
+    let future_leave = sign_self_leave(&owner_state, &parent, &c_kp, future_ts).await?;
+    let _ =
+        apply_named_group_metadata_event(&owner_state, future_leave, c_kp.agent_id(), true, None)
+            .await;
+    {
+        let groups = owner_state.named_groups.read().await;
+        let live = groups.get(&group_id).context("group after future skew")?;
+        assert!(live.has_active_member(&c_hex));
+        assert_eq!(live.state_revision, parent.state_revision + 2);
+        assert!(!live.is_fork_quarantined());
+        assert!(!fork_evidence_already_recorded(live));
+    }
     Ok(())
 }

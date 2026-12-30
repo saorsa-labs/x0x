@@ -31,7 +31,7 @@ fn configure_fast_redelivery() {
     FAST_REDELIVERY_ENV.call_once(|| {
         std::env::set_var(
             "X0X_TEST_GROUP_REDELIVERY_SCHEDULE_MS",
-            "1500,3500,7000,14000,25000",
+            "1500,3500,7000,14000,25000,40000",
         );
     });
 }
@@ -288,8 +288,9 @@ fn is_active_member(members_body: &Value, agent_id: &str) -> bool {
     members_body["members"].as_array().is_some_and(|members| {
         members.iter().any(|m| {
             let id = m["agent_id"].as_str().unwrap_or_default();
-            let state = m["state"].as_str().unwrap_or("active");
-            id.eq_ignore_ascii_case(agent_id) && state.eq_ignore_ascii_case("active")
+            let state = m["state"].as_str();
+            id.eq_ignore_ascii_case(agent_id)
+                && state.is_some_and(|s| s.eq_ignore_ascii_case("active"))
         })
     })
 }

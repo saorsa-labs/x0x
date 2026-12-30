@@ -11,16 +11,16 @@ use crate::mls::SecureGroupPlane;
 /// clock) that a remaining admin will act on automatically. Leaves older than
 /// this are still recognized as displaced leaves (so they do not record fork
 /// evidence), but trigger no automatic removal.
-pub const DISPLACED_SELF_LEAVE_MAX_AGE_MS: u64 = 5 * 60 * 1_000;
+pub(crate) const DISPLACED_SELF_LEAVE_MAX_AGE_MS: u64 = 5 * 60 * 1_000;
 
 /// Maximum future clock skew tolerated on a displaced self-leave's
 /// `committed_at` before refusing automatic removal.
-pub const DISPLACED_SELF_LEAVE_MAX_FUTURE_SKEW_MS: u64 = MAX_CLOCK_SKEW_MS;
+pub(crate) const DISPLACED_SELF_LEAVE_MAX_FUTURE_SKEW_MS: u64 = MAX_CLOCK_SKEW_MS;
 
 /// Outcome of classifying a pure self-leave commit against the local group
 /// state and retained commit log.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DisplacedSelfLeave {
+pub(crate) enum DisplacedSelfLeave {
     /// A valid self-leave whose parent is in the retained log, with the leaver
     /// continuously active from that parent through our head and `committed_at`
     /// within the automatic-removal age bound.
@@ -50,14 +50,50 @@ fn supports_displaced_self_leave(info: &GroupInfo) -> bool {
         )
 }
 
+fn suffix_is_contiguous_to_head(info: &GroupInfo, parent_idx: usize) -> bool {
+    let Some(suffix) = info.commit_log.get(parent_idx..) else {
+        return false;
+    };
+    let Some(head) = suffix.last() else {
+        return false;
+    };
+    if head.commit.revision != info.state_revision || head.commit.state_hash != info.state_hash {
+        return false;
+    }
+    suffix.windows(2).all(|pair| {
+        pair[0].commit.revision.checked_add(1) == Some(pair[1].commit.revision)
+            && pair[1].commit.prev_state_hash.as_deref() == Some(pair[0].commit.state_hash.as_str())
+    })
+}
+
+fn leaver_continuously_active_from(
+    info: &GroupInfo,
+    parent_idx: usize,
+    leaver_agent_id: &str,
+) -> bool {
+    info.has_active_member(leaver_agent_id)
+        && info.commit_log.get(parent_idx..).is_some_and(|suffix| {
+            suffix.iter().all(|rc| {
+                rc.roster
+                    .get(leaver_agent_id)
+                    .is_some_and(|snap| snap.state == GroupMemberState::Active)
+            })
+        })
+}
+
+fn within_displaced_self_leave_age_bound(committed_at: u64, now_ms: u64) -> bool {
+    now_ms.saturating_sub(committed_at) <= DISPLACED_SELF_LEAVE_MAX_AGE_MS
+        && committed_at <= now_ms.saturating_add(DISPLACED_SELF_LEAVE_MAX_FUTURE_SKEW_MS)
+}
+
 /// Classify whether a pure self-leave `GroupStateCommit` was displaced by a
 /// newer commit on this node's retained chain.
 ///
 /// The caller must already have verified that the enclosing `MemberRemoved`
 /// event is a pure self-leave (`sender == actor == agent_id == leaver_agent_id`,
-/// with no TreeKEM or GSS epoch fields).
+/// with no TreeKEM, GSS epoch, or key-package fields).
 #[must_use]
-pub fn classify_displaced_self_leave(
+pub(crate) fn classify_displaced_self_leave(
     info: &GroupInfo,
     commit: &GroupStateCommit,
     leaver_agent_id: &str,
@@ -129,34 +165,15 @@ pub fn classify_displaced_self_leave(
         return DisplacedSelfLeave::NotApplicable;
     }
 
-    let suffix = &info.commit_log[parent_idx..];
-    let Some(head) = suffix.last() else {
+    if !suffix_is_contiguous_to_head(info, parent_idx) {
         return DisplacedSelfLeave::NotApplicable;
-    };
-    if head.commit.revision != info.state_revision || head.commit.state_hash != info.state_hash {
-        return DisplacedSelfLeave::NotApplicable;
-    }
-    for pair in suffix.windows(2) {
-        if pair[1].commit.revision != pair[0].commit.revision.saturating_add(1)
-            || pair[1].commit.prev_state_hash.as_deref() != Some(pair[0].commit.state_hash.as_str())
-        {
-            return DisplacedSelfLeave::NotApplicable;
-        }
     }
 
-    let continuously_active = info.has_active_member(leaver_agent_id)
-        && suffix.iter().all(|rc| {
-            rc.roster
-                .get(leaver_agent_id)
-                .is_some_and(|snap| snap.state == GroupMemberState::Active)
-        });
-    if !continuously_active {
+    if !leaver_continuously_active_from(info, parent_idx, leaver_agent_id) {
         return DisplacedSelfLeave::AlreadyGone;
     }
 
-    if now_ms.saturating_sub(commit.committed_at) > DISPLACED_SELF_LEAVE_MAX_AGE_MS
-        || commit.committed_at > now_ms.saturating_add(DISPLACED_SELF_LEAVE_MAX_FUTURE_SKEW_MS)
-    {
+    if !within_displaced_self_leave_age_bound(commit.committed_at, now_ms) {
         return DisplacedSelfLeave::TooOld;
     }
 
@@ -164,6 +181,55 @@ pub fn classify_displaced_self_leave(
         parent_revision: parent.commit.revision,
         displaced_by: displacing.commit.committed_by.clone(),
     }
+}
+
+/// Re-verify under the group's membership lock that a pending displaced
+/// self-leave is still eligible for automatic follow-up removal by
+/// `local_agent_hex`.
+///
+/// Enforces the same plane/confidentiality, retained-chain continuity,
+/// continuous active-membership, age-bound, and writer-selection checks as
+/// [`classify_displaced_self_leave`] and [`choose_displaced_self_leave_actor`].
+#[must_use]
+pub(crate) fn can_commit_displaced_self_leave_followup(
+    info: &GroupInfo,
+    parent_hash: &str,
+    displaced_by: &str,
+    leaver_agent_id: &str,
+    committed_at: u64,
+    local_agent_hex: &str,
+    now_ms: u64,
+) -> bool {
+    if info.withdrawn
+        || info.is_fork_quarantined()
+        || !supports_displaced_self_leave(info)
+        || !within_displaced_self_leave_age_bound(committed_at, now_ms)
+    {
+        return false;
+    }
+    let Some(parent_idx) = info
+        .commit_log
+        .iter()
+        .rposition(|rc| rc.commit.state_hash == parent_hash)
+    else {
+        return false;
+    };
+    let parent = &info.commit_log[parent_idx];
+    if parent.commit.withdrawn
+        || parent.commit.revision >= info.state_revision
+        || !parent.roster_root_consistent()
+    {
+        return false;
+    }
+    if !suffix_is_contiguous_to_head(info, parent_idx) {
+        return false;
+    }
+    if !leaver_continuously_active_from(info, parent_idx, leaver_agent_id) {
+        return false;
+    }
+    choose_displaced_self_leave_actor(info, displaced_by, leaver_agent_id)
+        .as_deref()
+        .is_some_and(|chosen| chosen.eq_ignore_ascii_case(local_agent_hex))
 }
 
 /// Choose the single remaining active admin that commits the follow-up removal
@@ -174,7 +240,7 @@ pub fn classify_displaced_self_leave(
 /// 2. Otherwise, the lowest active admin by raw 32-byte agent ID, excluding
 ///    the leaver.
 #[must_use]
-pub fn choose_displaced_self_leave_actor(
+pub(crate) fn choose_displaced_self_leave_actor(
     info: &GroupInfo,
     displaced_by: &str,
     leaver_agent_id: &str,
@@ -493,9 +559,16 @@ mod tests {
             DisplacedSelfLeave::NotApplicable
         );
 
-        // Bad signature.
+        // Bad signature (preserve valid ML-DSA signature length; flip one hex nibble).
         let mut bad_sig = make_self_leave(&parent, &b, BASE_TIME_MS + 150);
-        bad_sig.signature = "00".repeat(32);
+        let flipped_first = if bad_sig.signature.starts_with('0') {
+            '1'
+        } else {
+            '0'
+        };
+        bad_sig
+            .signature
+            .replace_range(0..1, &flipped_first.to_string());
         assert_eq!(
             classify_displaced_self_leave(&info, &bad_sig, &hex_id(&b), BASE_TIME_MS + 200),
             DisplacedSelfLeave::NotApplicable
@@ -666,5 +739,108 @@ mod tests {
             choose_displaced_self_leave_actor(&info, &a_hex, &b_hex),
             None
         );
+    }
+
+    #[test]
+    fn followup_recheck_enforces_chain_integrity_plane_and_age() {
+        let a = AgentKeypair::generate().expect("a");
+        let b = AgentKeypair::generate().expect("b");
+        let c = AgentKeypair::generate().expect("c");
+        let a_hex = hex_id(&a);
+        let b_hex = hex_id(&b);
+        let c_hex = hex_id(&c);
+        let mut info = make_group(
+            &a,
+            GroupPolicyPreset::PublicOpen.to_policy(),
+            &[(&b, GroupRole::Member), (&c, GroupRole::Member)],
+        );
+        let parent_hash = info.state_hash.clone();
+        info.remove_member(&c_hex, Some(a_hex.clone()));
+        info.seal_commit(&a, BASE_TIME_MS + 100).expect("rev 2");
+        info.name = "renamed".to_string();
+        info.seal_commit(&a, BASE_TIME_MS + 150).expect("rev 3");
+
+        let leave_ts = BASE_TIME_MS + 120;
+        assert!(can_commit_displaced_self_leave_followup(
+            &info,
+            &parent_hash,
+            &a_hex,
+            &b_hex,
+            leave_ts,
+            &a_hex,
+            BASE_TIME_MS + 200,
+        ));
+
+        // Non-chosen actor is refused.
+        assert!(!can_commit_displaced_self_leave_followup(
+            &info,
+            &parent_hash,
+            &a_hex,
+            &b_hex,
+            leave_ts,
+            &c_hex,
+            BASE_TIME_MS + 200,
+        ));
+
+        // Stale tail: commit_log stops short of state_revision/state_hash.
+        let mut stale_tail = info.clone();
+        stale_tail.commit_log.pop();
+        assert!(!can_commit_displaced_self_leave_followup(
+            &stale_tail,
+            &parent_hash,
+            &a_hex,
+            &b_hex,
+            leave_ts,
+            &a_hex,
+            BASE_TIME_MS + 200,
+        ));
+
+        // Gap in commit_log suffix (missing intermediate link between parent and head).
+        let mut gapped = info.clone();
+        gapped.commit_log.remove(1);
+        assert!(!can_commit_displaced_self_leave_followup(
+            &gapped,
+            &parent_hash,
+            &a_hex,
+            &b_hex,
+            leave_ts,
+            &a_hex,
+            BASE_TIME_MS + 200,
+        ));
+
+        // Plane changed to TreeKEM.
+        let mut treekem = info.clone();
+        treekem.secure_plane = SecureGroupPlane::TreeKem;
+        assert!(!can_commit_displaced_self_leave_followup(
+            &treekem,
+            &parent_hash,
+            &a_hex,
+            &b_hex,
+            leave_ts,
+            &a_hex,
+            BASE_TIME_MS + 200,
+        ));
+
+        // Age expired past max age.
+        assert!(!can_commit_displaced_self_leave_followup(
+            &info,
+            &parent_hash,
+            &a_hex,
+            &b_hex,
+            leave_ts,
+            &a_hex,
+            leave_ts + DISPLACED_SELF_LEAVE_MAX_AGE_MS + 1,
+        ));
+
+        // Future skew beyond MAX_CLOCK_SKEW_MS.
+        assert!(!can_commit_displaced_self_leave_followup(
+            &info,
+            &parent_hash,
+            &a_hex,
+            &b_hex,
+            BASE_TIME_MS + DISPLACED_SELF_LEAVE_MAX_FUTURE_SKEW_MS + 1,
+            &a_hex,
+            BASE_TIME_MS,
+        ));
     }
 }
