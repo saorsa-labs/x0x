@@ -11843,7 +11843,7 @@ mod tests {
     async fn acp_probe_on_streams_negotiates_v1_and_lists_auth_methods() {
         use tokio::io::{duplex, BufReader};
 
-        use super::harness_acp::{read_frame, write_frame};
+        use super::super::harness_acp::{read_frame, write_frame};
         use x0x_api::acp::{AcpProtocolVersion, MAX_ACP_LINE_BYTES};
 
         let (client_io, agent_io) = duplex(8 * 1024);

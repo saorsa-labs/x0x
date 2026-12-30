@@ -14,6 +14,7 @@ use ant_quic::crypto::raw_public_keys::pqc::{
 use ant_quic::MlDsaPublicKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use x0x_api::harness::is_unsafe_note_char;
 use x0x_identity::card_wire::{decode_card_link_payload, DecodedCardPayload};
 
 use crate::groups::card::AgentCard;

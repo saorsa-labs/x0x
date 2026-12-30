@@ -622,7 +622,7 @@ pub fn is_auto_reply_body(body: &str) -> bool {
     })
 }
 
-fn is_unsafe_note_char(c: char) -> bool {
+pub fn is_unsafe_note_char(c: char) -> bool {
     c.is_control()
         || ('\u{200b}'..='\u{200f}').contains(&c)
         || ('\u{2028}'..='\u{202e}').contains(&c)
