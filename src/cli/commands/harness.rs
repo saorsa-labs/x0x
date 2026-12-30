@@ -858,7 +858,16 @@ pub async fn enrol(
     )
     .await?;
     if !auto_wake {
-        let x0x = instance.map_or_else(|| "x0x".to_string(), |name| format!("x0x --name {name}"));
+        let mut x0x =
+            instance.map_or_else(|| "x0x".to_string(), |name| format!("x0x --name {name}"));
+        if let Some(dir) = data_dir_override.filter(|p| !p.as_os_str().is_empty()) {
+            let rendered = dir.to_string_lossy();
+            if rendered.chars().any(char::is_whitespace) {
+                x0x.push_str(&format!(" --data-dir \"{rendered}\""));
+            } else {
+                x0x.push_str(&format!(" --data-dir {rendered}"));
+            }
+        }
         eprintln!(
             "Background wake is off for {label}. To receive messages in a live session, {}.",
             live_push_guidance(&x0x, label)
@@ -9174,6 +9183,7 @@ pub fn setup(target: &str, remove: bool) -> Result<()> {
     setup_with_data_dir(None, target, remove)
 }
 
+/// [`setup`] honoring an explicit `--data-dir` override.
 pub fn setup_with_data_dir(
     data_dir_override: Option<&Path>,
     target: &str,

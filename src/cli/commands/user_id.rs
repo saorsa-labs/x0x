@@ -186,6 +186,18 @@ pub fn daemon_running(instance: Option<&str>) -> bool {
     daemon_listening(instance)
 }
 
+/// Whether the daemon targeted by `data_dir_override` (or `instance`) is
+/// listening on its `api.port`.
+pub fn daemon_running_with_data_dir(
+    data_dir_override: Option<&Path>,
+    instance: Option<&str>,
+) -> bool {
+    if let Some(dir) = data_dir_override.filter(|p| !p.as_os_str().is_empty()) {
+        return daemon_listening_at_port_file(&dir.join("api.port"));
+    }
+    daemon_listening(instance)
+}
+
 /// Best-effort check that a daemon for this instance is
 /// listening on the address in its `api.port` file. A stale file from a
 /// crashed daemon fails the connect, so it does not count as running.
@@ -231,7 +243,16 @@ pub fn resolve_sync_data_dir(
     path: Option<&std::path::Path>,
     name: Option<&str>,
 ) -> Option<PathBuf> {
-    resolve_sync_data_dir_in(
+    resolve_sync_data_dir_with(None, path, name)
+}
+
+pub fn resolve_sync_data_dir_with(
+    data_dir_override: Option<&std::path::Path>,
+    path: Option<&std::path::Path>,
+    name: Option<&str>,
+) -> Option<PathBuf> {
+    resolve_sync_data_dir_in_with(
+        data_dir_override,
         path,
         name,
         default_user_key_path().ok().as_deref(),
@@ -242,6 +263,7 @@ pub fn resolve_sync_data_dir(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn resolve_sync_data_dir_in(
     path: Option<&std::path::Path>,
     name: Option<&str>,
@@ -250,15 +272,39 @@ pub(crate) fn resolve_sync_data_dir_in(
     config_base: Option<&std::path::Path>,
     data_base: Option<&std::path::Path>,
 ) -> Option<PathBuf> {
+    resolve_sync_data_dir_in_with(
+        None,
+        path,
+        name,
+        default_key_path,
+        instance_key_path,
+        config_base,
+        data_base,
+    )
+}
+
+pub(crate) fn resolve_sync_data_dir_in_with(
+    data_dir_override: Option<&std::path::Path>,
+    path: Option<&std::path::Path>,
+    name: Option<&str>,
+    default_key_path: Option<&std::path::Path>,
+    instance_key_path: Option<&std::path::Path>,
+    config_base: Option<&std::path::Path>,
+    data_base: Option<&std::path::Path>,
+) -> Option<PathBuf> {
+    let daemon_dir = |inst: Option<&str>| {
+        data_dir_override
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| resolve_daemon_data_dir_in(config_base, data_base, inst))
+    };
     match (path, name) {
-        (Some(p), None) if default_key_path == Some(p) => {
-            Some(resolve_daemon_data_dir_in(config_base, data_base, None))
+        (Some(p), None) if default_key_path == Some(p) => Some(daemon_dir(None)),
+        (Some(p), Some(instance)) if instance_key_path == Some(p) => {
+            Some(daemon_dir(Some(instance)))
         }
-        (Some(p), Some(instance)) if instance_key_path == Some(p) => Some(
-            resolve_daemon_data_dir_in(config_base, data_base, Some(instance)),
-        ),
         (Some(p), _) => p.parent().map(std::path::Path::to_path_buf),
-        (None, _) => Some(resolve_daemon_data_dir_in(config_base, data_base, name)),
+        (None, _) => Some(daemon_dir(name)),
     }
 }
 
@@ -1333,12 +1379,26 @@ pub async fn adopt(
     instance: Option<&str>,
     yes: bool,
 ) -> Result<AdoptReport> {
+    adopt_with_data_dir(None, source_key, instance, yes).await
+}
+
+/// Adopt an existing `user.key` or copy `<SOURCE_KEY>`, honoring `--data-dir`
+/// for daemon liveness checks and sync-state quarantine.
+pub async fn adopt_with_data_dir(
+    data_dir_override: Option<&Path>,
+    source_key: Option<&Path>,
+    instance: Option<&str>,
+    yes: bool,
+) -> Result<AdoptReport> {
     let probes = require_daemon_probes(registered_daemon_probes(), "adopt user identity")?;
     let target_key_path = match instance {
         Some(name) => instance_user_key_path(name)?,
         None => default_user_key_path()?,
     };
-    let data_dir = resolve_daemon_data_dir(instance);
+    let data_dir = data_dir_override
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| resolve_daemon_data_dir(instance));
     adopt_with(
         target_key_path,
         data_dir.clone(),
@@ -2923,5 +2983,35 @@ mod tests {
         unsafe {
             assert_eq!(libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0), 0);
         }
+    }
+
+    #[test]
+    fn data_dir_override_controls_sync_dir_and_liveness_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let custom_dir = dir.path().join("custom-data");
+        let default_base = dir.path().join("default-base");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        std::fs::create_dir_all(default_base.join("x0x")).unwrap();
+
+        let resolved = resolve_sync_data_dir_in_with(
+            Some(&custom_dir),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&default_base),
+        );
+        assert_eq!(resolved, Some(custom_dir.clone()));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::fs::write(custom_dir.join("api.port"), format!("{addr}\n")).unwrap();
+        assert!(daemon_running_with_data_dir(Some(&custom_dir), None));
+
+        drop(listener);
+        let empty_dir = dir.path().join("empty-data");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        assert!(!daemon_running_with_data_dir(Some(&empty_dir), None));
     }
 }

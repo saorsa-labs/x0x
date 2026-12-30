@@ -127,6 +127,7 @@ pub async fn run(
 pub(crate) struct Host {
     instance: Option<String>,
     api: Option<String>,
+    data_dir_override: Option<PathBuf>,
     user_key: PathBuf,
     /// Holds the rider state of each enrolled agent.
     data_dir: PathBuf,
@@ -161,6 +162,7 @@ impl Host {
         Ok(Self {
             instance: instance.map(str::to_string),
             api: api.map(str::to_string),
+            data_dir_override: data_dir_override.map(Path::to_path_buf),
             user_key,
             data_dir: resolve_data_dir_with(data_dir_override, instance)?,
             home,
@@ -204,7 +206,7 @@ impl Host {
     /// Whether an integration entry reaches the daemon that setup talks to.
     /// An entry names no daemon, so it reaches the default one only.
     fn hookable(&self) -> bool {
-        self.instance.is_none() && self.api.is_none()
+        self.instance.is_none() && self.api.is_none() && self.data_dir_override.is_none()
     }
 
     /// How to write an `x0x` command that works in this person's shell and
@@ -216,6 +218,12 @@ impl Host {
         };
         if let Some(name) = &self.instance {
             command.push_str(&format!(" --name {name}"));
+        }
+        if let Some(dir) = &self.data_dir_override {
+            command.push_str(&format!(
+                " --data-dir {}",
+                shell_word(&dir.to_string_lossy())
+            ));
         }
         command
     }
@@ -313,7 +321,7 @@ impl DaemonControl for LocalDaemon {
     }
 
     fn managed(&self) -> bool {
-        self.api.is_none()
+        self.api.is_none() && self.data_dir_override.is_none()
     }
 
     // With no port file the client falls back to the default address. While
@@ -334,6 +342,9 @@ impl DaemonControl for LocalDaemon {
 
     async fn start(&mut self) -> Result<()> {
         if !self.managed() {
+            if self.data_dir_override.is_some() && self.api.is_none() {
+                bail!("setup does not start a daemon that is named with --data-dir");
+            }
             bail!("setup does not start a daemon that is named with --api");
         }
         let instance_dir = crate::cli::commands::user_id::port_file_path(self.instance.as_deref())
@@ -365,6 +376,12 @@ impl DaemonControl for LocalDaemon {
     }
 
     async fn restart(&mut self) -> Result<()> {
+        if !self.managed() {
+            if self.data_dir_override.is_some() && self.api.is_none() {
+                bail!("setup does not restart a daemon that is named with --data-dir");
+            }
+            bail!("setup does not restart a daemon that is named with --api");
+        }
         let old = self.client()?;
         let instance_dir = old.instance_dir().map(Path::to_path_buf);
         let old_pid = instance_dir
@@ -2899,6 +2916,7 @@ mod tests {
         let host = Host {
             instance: None,
             api: None,
+            data_dir_override: None,
             user_key: dir.path().join("identity").join("user.key"),
             data_dir: dir.path().join("data"),
             home,
@@ -4672,6 +4690,7 @@ mod tests {
         let host = Host {
             instance: None,
             api: None,
+            data_dir_override: None,
             user_key: dir.path().join("user.key"),
             data_dir: dir.path().join("data"),
             home,
@@ -4765,5 +4784,40 @@ mod tests {
             choose_setup_restart_strategy(false, Some(false)),
             SetupRestartStrategy::SpawnBackground
         );
+    }
+
+    #[tokio::test]
+    async fn data_dir_override_disables_hooks_and_management_and_formats_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let custom_dir = dir.path().join("custom data");
+        let host = Host::detect(Some(&custom_dir), None, None).unwrap();
+        assert!(
+            !host.hookable(),
+            "--data-dir must not install global integrations pointing at the default daemon"
+        );
+        let expected_flag = format!("--data-dir \"{}\"", custom_dir.to_string_lossy());
+        assert!(
+            host.x0x_local_command().contains(&expected_flag),
+            "{}",
+            host.x0x_local_command()
+        );
+        assert!(
+            host.x0x_command().contains(&expected_flag),
+            "{}",
+            host.x0x_command()
+        );
+
+        let mut daemon = LocalDaemon {
+            x0x: host.x0x_command(),
+            instance: None,
+            api: None,
+            data_dir_override: Some(custom_dir),
+            format: OutputFormat::Text,
+        };
+        assert!(!daemon.managed());
+        let start_err = daemon.start().await.unwrap_err().to_string();
+        assert!(start_err.contains("--data-dir"), "{start_err}");
+        let restart_err = daemon.restart().await.unwrap_err().to_string();
+        assert!(restart_err.contains("--data-dir"), "{restart_err}");
     }
 }

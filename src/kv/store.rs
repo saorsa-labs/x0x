@@ -2877,17 +2877,17 @@ impl KvStore {
         &mut self,
         delta: &KvStoreDelta,
         writer: Option<&AgentId>,
-    ) -> Result<()> {
+    ) -> Result<MergeOutcome> {
         let Some(w) = writer else {
             tracing::warn!("rejected anonymous self_keyed delta for store {}", self.id);
-            return Ok(()); // silent whole-delta reject — applies nothing
+            return Ok(MergeOutcome::Rejected(MergeRejection::AnonymousWriter));
         };
         if delta_has_inconsistent_entry(delta) {
             tracing::warn!(
                 "rejected self_keyed delta for store {}: an entry is not under its own key or does not match its hash",
                 self.id
             );
-            return Ok(());
+            return Ok(MergeOutcome::Rejected(MergeRejection::InconsistentEntry));
         }
         // Ambiguity gate (mirrors the sender-auth path): a delta carrying the
         // same key in both `added` and `updated` is ambiguous by
@@ -2898,8 +2898,21 @@ impl KvStore {
                     "rejected ambiguous self_keyed delta for store {}: key {key:?} appears in both added and updated",
                     self.id
                 );
-                return Ok(());
+                return Ok(MergeOutcome::Rejected(MergeRejection::AmbiguousDelta));
             }
+        }
+        let has_own_key = delta
+            .removed
+            .keys()
+            .chain(delta.added.keys())
+            .chain(delta.updated.keys())
+            .any(|key| key_agent_prefix(key) == Some(*w));
+        if !has_own_key && delta.name_update.is_none() {
+            tracing::warn!(
+                "rejected self_keyed delta for store {}: no keys under writer prefix and no name update",
+                self.id
+            );
+            return Ok(MergeOutcome::Rejected(MergeRejection::UnauthorizedWriter));
         }
         // 1. The writer's own tombstones first — a single delta can free
         //    budget and spend it (apply-order guarantee).
@@ -2972,7 +2985,7 @@ impl KvStore {
             self.name.merge(name_register);
         }
         self.version += 1;
-        Ok(())
+        Ok(MergeOutcome::Applied)
     }
 
     /// Merge a delta into this store.
@@ -3050,9 +3063,7 @@ impl KvStore {
         // checkpoint adoption — the store has no owner for life (I3/I8), so
         // both owner-anchored blocks below would no-op anyway.
         if matches!(self.policy, AccessPolicy::SelfKeyed) {
-            return self
-                .merge_delta_self_keyed(delta, writer)
-                .map(|()| MergeOutcome::Applied);
+            return self.merge_delta_self_keyed(delta, writer);
         }
         // GroupSigned authority is anchored exclusively in the canonical
         // group roster and policy attached through `secure`. A signed delta
@@ -10578,6 +10589,80 @@ mod tests {
         let err = store.deny_writer(&claimant, &claimant).unwrap_err();
         assert!(matches!(err, KvError::Unauthorized(_)), "got {err:?}");
         assert!(store.allowed_writers().is_empty());
+    }
+
+    #[test]
+    fn selfkeyed_merge_delta_with_outcome_classifies_rejections() {
+        let writer = agent(7);
+        let other = agent(9);
+        let mut store = self_keyed_store();
+
+        let own_key = hex_key(&writer, Some("profile"));
+        let mut own_delta = KvStoreDelta::new(1);
+        own_delta
+            .added
+            .insert(own_key.clone(), (kv_entry(&own_key, b"ok"), (peer(1), 1)));
+
+        // Anonymous writer -> Rejected(AnonymousWriter).
+        assert_eq!(
+            store
+                .merge_delta_with_outcome(&own_delta, peer(1), None)
+                .expect("anonymous outcome"),
+            MergeOutcome::Rejected(MergeRejection::AnonymousWriter)
+        );
+        assert_eq!(store.current_version(), 0);
+
+        // Inconsistent entry -> Rejected(InconsistentEntry).
+        let mut bad_entry = kv_entry(&own_key, b"ok");
+        bad_entry.content_hash = [0xff; 32];
+        let mut inconsistent = KvStoreDelta::new(1);
+        inconsistent
+            .added
+            .insert(own_key.clone(), (bad_entry, (peer(1), 1)));
+        assert_eq!(
+            store
+                .merge_delta_with_outcome(&inconsistent, peer(1), Some(&writer))
+                .expect("inconsistent outcome"),
+            MergeOutcome::Rejected(MergeRejection::InconsistentEntry)
+        );
+        assert_eq!(store.current_version(), 0);
+
+        // Ambiguous (same key in added and updated) -> Rejected(AmbiguousDelta).
+        let mut ambiguous = own_delta.clone();
+        ambiguous
+            .updated
+            .insert(own_key.clone(), kv_entry(&own_key, b"dup"));
+        assert_eq!(
+            store
+                .merge_delta_with_outcome(&ambiguous, peer(1), Some(&writer))
+                .expect("ambiguous outcome"),
+            MergeOutcome::Rejected(MergeRejection::AmbiguousDelta)
+        );
+        assert_eq!(store.current_version(), 0);
+
+        // Foreign-only keys -> Rejected(UnauthorizedWriter).
+        let foreign_key = hex_key(&other, Some("profile"));
+        let mut foreign_delta = KvStoreDelta::new(1);
+        foreign_delta.added.insert(
+            foreign_key.clone(),
+            (kv_entry(&foreign_key, b"forged"), (peer(2), 1)),
+        );
+        assert_eq!(
+            store
+                .merge_delta_with_outcome(&foreign_delta, peer(2), Some(&writer))
+                .expect("foreign-only outcome"),
+            MergeOutcome::Rejected(MergeRejection::UnauthorizedWriter)
+        );
+        assert_eq!(store.current_version(), 0);
+
+        // Valid own-prefix delta -> Applied.
+        assert_eq!(
+            store
+                .merge_delta_with_outcome(&own_delta, peer(1), Some(&writer))
+                .expect("valid outcome"),
+            MergeOutcome::Applied
+        );
+        assert_eq!(store.get(&own_key).expect("own key").value, b"ok");
     }
 }
 

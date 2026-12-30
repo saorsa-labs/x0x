@@ -1,14 +1,7 @@
 #![allow(clippy::expect_used, clippy::panic)]
 #![cfg(unix)]
 
-//! H3: global `--data-dir <path>` CLI flag precedence and isolation tests.
-//!
-//! Proves:
-//! - `--data-dir <path>` targets that daemon data directory (`api.port`,
-//!   `api-token`, local `aliases.json`) over `X0X_HOME` and platform default.
-//! - Precedence order: `--data-dir` > `X0X_HOME` > platform default.
-//! - `--data-dir` with `--api` preserves #2437 (never leaks local `api-token`).
-//! - Empty `--data-dir ""` is rejected explicitly.
+//! H3: global `--data-dir <path>` CLI flag tests.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -86,7 +79,13 @@ fn serve(mut stream: TcpStream, tag: &str, sink: &Mutex<Vec<Seen>>) {
         path: path.clone(),
         auth,
     });
-    let body = format!("{{\"ok\":true,\"status\":\"ok\",\"agent_id\":\"{tag}\"}}");
+    let body = match path.as_str() {
+        "/agent/user-id" => format!(
+            "{{\"ok\":true,\"user_id\":\"{}\",\"created\":true,\"requires_restart\":false}}",
+            "aa".repeat(32)
+        ),
+        _ => format!("{{\"ok\":true,\"status\":\"ok\",\"agent_id\":\"{tag}\"}}"),
+    };
     let resp = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -282,4 +281,120 @@ fn data_dir_with_api_override_preserves_token_isolation_and_rejects_empty() {
     assert!(!empty_out.status.success());
     let stderr = String::from_utf8_lossy(&empty_out.stderr);
     assert!(stderr.contains("--data-dir"), "{stderr}");
+}
+
+#[test]
+fn data_dir_refused_by_supervisor_and_destructive_commands() {
+    let default_mock = Mock::start("default-daemon");
+    let custom_mock = Mock::start("custom-daemon");
+    let scratch = Scratch::new(&default_mock.addr, &custom_mock.addr);
+    let custom = scratch.custom_data_dir.to_string_lossy().to_string();
+
+    let cases: &[&[&str]] = &[
+        &["--data-dir", &custom, "stop", "--for-good"],
+        &["--data-dir", &custom, "restart"],
+        &["--data-dir", &custom, "start"],
+        &["--data-dir", &custom, "autostart"],
+        &["--data-dir", &custom, "purge"],
+        &["--data-dir", &custom, "uninstall"],
+        &["--data-dir", &custom, "owner", "unlink"],
+        &[
+            "--data-dir",
+            &custom,
+            "identity",
+            "rebuild-revocation-store",
+            "--carrier",
+            "v1",
+            "--empty",
+            "--confirm-empty",
+        ],
+    ];
+
+    for args in cases {
+        let out = scratch.run(args, true);
+        assert!(
+            !out.status.success(),
+            "expected failure for {args:?}, stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--data-dir"),
+            "expected --data-dir explanation for {args:?}, got: {stderr}"
+        );
+    }
+
+    assert!(
+        default_mock.requests().is_empty(),
+        "refused --data-dir commands must never touch default daemon: {:?}",
+        default_mock.requests()
+    );
+    assert!(
+        custom_mock.requests().is_empty(),
+        "refused --data-dir commands must not send requests: {:?}",
+        custom_mock.requests()
+    );
+}
+
+#[test]
+fn data_dir_targets_custom_daemon_for_stop_doctor_and_user_id_create() {
+    let default_mock = Mock::start("default-daemon");
+    let custom_mock = Mock::start("custom-daemon");
+    let scratch = Scratch::new(&default_mock.addr, &custom_mock.addr);
+    let custom = scratch.custom_data_dir.to_string_lossy().to_string();
+
+    // Plain `x0x --data-dir <custom> stop` sends POST /shutdown to custom only.
+    let stop_out = scratch.run(&["--data-dir", &custom, "stop"], true);
+    assert!(
+        stop_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    assert!(custom_mock.requests().iter().any(|s| {
+        s.path == "/shutdown" && s.auth.as_deref() == Some(&format!("Bearer {CUSTOM_TOKEN}"))
+    }));
+    assert!(
+        default_mock.requests().is_empty(),
+        "stop with --data-dir must not contact default daemon"
+    );
+
+    // `x0x --data-dir <custom> doctor --json` probes custom only.
+    let doctor_out = scratch.run(&["--data-dir", &custom, "--json", "doctor"], true);
+    assert!(
+        !doctor_out.stdout.is_empty(),
+        "doctor --json must emit summary: stderr={}",
+        String::from_utf8_lossy(&doctor_out.stderr)
+    );
+    assert!(
+        custom_mock.requests().iter().any(|s| {
+            s.path == "/health?detail=redacted"
+                && s.auth.as_deref() == Some(&format!("Bearer {CUSTOM_TOKEN}"))
+        }),
+        "expected doctor /health?detail=redacted request to custom daemon, got: {:?}",
+        custom_mock.requests()
+    );
+    assert!(
+        default_mock.requests().is_empty(),
+        "doctor with --data-dir must not contact default daemon"
+    );
+
+    // `x0x --data-dir <custom> user-id create` with default daemon down still detects
+    // the running custom daemon via custom/api.port and sends POST /agent/user-id to it.
+    let _ = std::fs::remove_file(scratch.data_base.join("x0x").join("api.port"));
+    let uid_out = scratch.run(
+        &["--data-dir", &custom, "--json", "user-id", "create"],
+        true,
+    );
+    assert!(
+        uid_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&uid_out.stderr)
+    );
+    assert!(custom_mock.requests().iter().any(|s| {
+        s.path == "/agent/user-id" && s.auth.as_deref() == Some(&format!("Bearer {CUSTOM_TOKEN}"))
+    }));
+    assert!(
+        default_mock.requests().is_empty(),
+        "user-id create with --data-dir must not contact default daemon"
+    );
 }

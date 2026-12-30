@@ -154,7 +154,7 @@ If a daemon is running, the CLI attaches via `api.port` + `api-token` in the def
 
 ```bash
 x0x --name alice health                               # named instance ("-alice" data dir)
-x0x --data-dir /path/data health                      # daemon data dir (> X0X_HOME > default; keeps identity)
+x0x --data-dir /path/data health                      # daemon data dir (api.port/api-token + local data; keeps identity)
 x0x --api 127.0.0.1:12701 health                      # explicit address (alias --api-url)
 X0X_API_TOKEN=<token> x0x --api 10.0.0.5:12700 health # remote token (overrides file)
 ```

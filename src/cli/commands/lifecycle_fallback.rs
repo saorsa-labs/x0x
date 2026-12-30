@@ -40,7 +40,19 @@ pub(super) async fn doctor(
     dump_request: bool,
     bundle: Option<Option<&Path>>,
 ) -> Result<()> {
-    crate::lifecycle::doctor(
+    doctor_with_data_dir(None, name, api, format, dump_request, bundle).await
+}
+
+pub(super) async fn doctor_with_data_dir(
+    data_dir_override: Option<&Path>,
+    name: Option<&str>,
+    api: Option<&str>,
+    format: OutputFormat,
+    dump_request: bool,
+    bundle: Option<Option<&Path>>,
+) -> Result<()> {
+    crate::lifecycle::doctor_with_data_dir(
+        data_dir_override,
         name,
         api,
         matches!(format, OutputFormat::Json),

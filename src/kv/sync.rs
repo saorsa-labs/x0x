@@ -1674,14 +1674,7 @@ impl RequestSlotScheduler {
                 }
                 if bootstrap_converged(&ev, is_empty, cp_hwm, local_digest) {
                     if let Some(tx) = self.initial_sync_tx.as_ref() {
-                        tx.send_if_modified(|synced| {
-                            if *synced {
-                                false
-                            } else {
-                                *synced = true;
-                                true
-                            }
-                        });
+                        mark_initial_sync_arrived(tx);
                     }
                     // Schedulers with a beacon plan (sealed stores and plain
                     // Signed stores, #1117/#2502) park instead of exiting;
@@ -2217,9 +2210,10 @@ impl KvStoreSync {
 
     /// Wait up to `timeout` for initial sync state to arrive on this store.
     ///
-    /// Returns `true` if initial sync has already arrived or arrives before
-    /// `timeout` elapses, and `false` if the deadline passes or the sync is
-    /// cancelled first.
+    /// Returns `true` if a verified remote state/delta merge has already
+    /// arrived (rejected deltas do not count), or if the bootstrap requester
+    /// has converged after its discovery window, before `timeout` elapses.
+    /// Returns `false` if the deadline passes or the sync is cancelled first.
     pub async fn wait_for_initial_sync(&self, timeout: std::time::Duration) -> bool {
         let mut rx = self.initial_sync_tx.subscribe();
         if *rx.borrow_and_update() {
@@ -4300,7 +4294,6 @@ impl KvStoreSync {
         let responder_served = Arc::clone(&served_evidence);
         let responder_cancel = self.cancel.clone();
         let responder_parked_converged = Arc::clone(&self.parked_converged);
-        let responder_initial_sync = Arc::clone(&self.initial_sync_tx);
         let responder_lifecycle = Arc::clone(&self.lifecycle);
         // Encrypted-path handles (#341 Phase B): Some together whenever the
         // store is encrypted (enforced by the startup guard above).
@@ -4872,34 +4865,22 @@ impl KvStoreSync {
                             let anchored = responder_store.read().await.owner().copied();
                             anchored.is_some() && verified_sender.as_ref() == anchored.as_ref()
                         };
-                        let ev_snapshot = {
-                            let Some(mut ev) = served_evidence_for_authorization(
-                                &responder_served,
-                                responder_public_changes.as_ref(),
-                                verified_authorization,
-                            ) else {
-                                continue;
-                            };
-                            if empty {
-                                if owner_verified {
-                                    ev.saw_owner_empty = true;
-                                }
-                            } else {
-                                ev.saw_nonempty = true;
-                            }
-                            if let Some(seq) = checkpoint_seq.filter(|_| owner_verified) {
-                                ev.max_checkpoint_seq = ev.max_checkpoint_seq.max(seq);
-                            }
-                            ev.clone()
+                        let Some(mut ev) = served_evidence_for_authorization(
+                            &responder_served,
+                            responder_public_changes.as_ref(),
+                            verified_authorization,
+                        ) else {
+                            continue;
                         };
-                        if !*responder_initial_sync.borrow() {
-                            let (is_empty, cp_hwm, local_digest) = {
-                                let s = responder_store.read().await;
-                                (s.is_empty(), s.highest_checkpoint_seq, s.served_digest())
-                            };
-                            if bootstrap_converged(&ev_snapshot, is_empty, cp_hwm, local_digest) {
-                                mark_initial_sync_arrived(&responder_initial_sync);
+                        if empty {
+                            if owner_verified {
+                                ev.saw_owner_empty = true;
                             }
+                        } else {
+                            ev.saw_nonempty = true;
+                        }
+                        if let Some(seq) = checkpoint_seq.filter(|_| owner_verified) {
+                            ev.max_checkpoint_seq = ev.max_checkpoint_seq.max(seq);
                         }
                     }
                     KvSyncMessage::StateServedV2 {
@@ -4919,7 +4900,7 @@ impl KvStoreSync {
                         // requires the full-delta SENDER to be an
                         // authorized writer (see the listener), so a
                         // marker alone can never truncate anything.
-                        let ev_snapshot = {
+                        {
                             let Some(mut ev) = served_evidence_for_authorization(
                                 &responder_served,
                                 responder_public_changes.as_ref(),
@@ -4934,16 +4915,6 @@ impl KvStoreSync {
                                     entry_count,
                                 },
                             );
-                            ev.clone()
-                        };
-                        if !*responder_initial_sync.borrow() {
-                            let (is_empty, cp_hwm, local_digest) = {
-                                let s = responder_store.read().await;
-                                (s.is_empty(), s.highest_checkpoint_seq, s.served_digest())
-                            };
-                            if bootstrap_converged(&ev_snapshot, is_empty, cp_hwm, local_digest) {
-                                mark_initial_sync_arrived(&responder_initial_sync);
-                            }
                         }
                         if pending_serve.is_some() && entry_count > 0 {
                             let (local_digest, local_entries) = {
@@ -19665,5 +19636,399 @@ mod tests {
         }
         let _ = owner.stop().await;
         let _ = joiner.stop().await;
+    }
+
+    #[tokio::test]
+    async fn k3_wait_for_initial_sync_already_synced_zero_timeout_and_cancel() {
+        let node = make_node().await;
+        let kp = crate::identity::AgentKeypair::generate().expect("keypair");
+        let owner_id = kp.agent_id();
+        let ctx = Arc::new(crate::gossip::SigningContext::from_keypair(&kp));
+        let pubsub = Arc::new(PubSubManager::new(node, ctx).expect("pubsub"));
+
+        let sync = Arc::new(
+            KvStoreSync::new(
+                KvStore::new_replica(
+                    store_id(251),
+                    String::new(),
+                    Some(owner_id),
+                    crate::kv::store::AnchorChannel::RestParam,
+                ),
+                Arc::clone(&pubsub),
+                "k3-wait-branches".to_string(),
+                peer(1),
+                Some(agent(2)),
+            )
+            .expect("sync"),
+        );
+
+        // Zero timeout before sync arrives returns false immediately.
+        assert!(!sync.wait_for_initial_sync(Duration::ZERO).await);
+
+        // Cancellation wakes a pending wait promptly and returns false.
+        let waiter_sync = Arc::clone(&sync);
+        let waiter = tokio::spawn(async move {
+            waiter_sync
+                .wait_for_initial_sync(Duration::from_secs(30))
+                .await
+        });
+        tokio::task::yield_now().await;
+        sync.cancel_sync();
+        let cancelled_res = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("cancelled wait must return promptly")
+            .expect("waiter task");
+        assert!(!cancelled_res);
+
+        // Already-synced returns true even with zero timeout (and even if cancelled).
+        sync.note_initial_sync_arrived();
+        assert!(sync.wait_for_initial_sync(Duration::ZERO).await);
+        assert!(sync.wait_for_initial_sync(Duration::from_secs(1)).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn k3_scheduler_initial_sync_respects_discovery_min_slots() {
+        let store = Arc::new(RwLock::new(KvStore::new_replica(
+            store_id(252),
+            String::new(),
+            Some(agent(1)),
+            crate::kv::store::AnchorChannel::RestParam,
+        )));
+        let weak_store = Arc::downgrade(&store);
+        let evidence = Arc::new(std::sync::Mutex::new(ServedEvidence::default()));
+        let active = std::sync::atomic::AtomicBool::new(true);
+        let stopped = std::sync::atomic::AtomicBool::new(false);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let bootstrap_cancel = tokio_util::sync::CancellationToken::new();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let tx = Arc::new(tx);
+
+        let context = || RequestSlotContext {
+            cancel: &cancel,
+            bootstrap_cancel: &bootstrap_cancel,
+            stopped: &stopped,
+            refresh: None,
+            evidence: &evidence,
+            store: &weak_store,
+            bootstrap_active: &active,
+        };
+
+        let mut scheduler = RequestSlotScheduler::new(None).with_initial_sync(Arc::clone(&tx));
+        assert!(scheduler.next_slot(context()).await, "initial slot");
+        scheduler.request_published();
+
+        // Record an empty non-owner holder's v2 digest immediately after slot 1.
+        let empty_digest = store.read().await.served_digest();
+        evidence
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .digests
+            .insert(
+                peer(9),
+                ServedState {
+                    digest: empty_digest,
+                    entry_count: 0,
+                },
+            );
+
+        for slot in 1..STATE_REQUEST_DISCOVERY_MIN_SLOTS {
+            assert!(
+                scheduler.next_slot(context()).await,
+                "discovery slot {slot} must continue"
+            );
+            assert!(
+                !*rx.borrow(),
+                "initial_sync must stay false before STATE_REQUEST_DISCOVERY_MIN_SLOTS (slot {slot})"
+            );
+            scheduler.request_published();
+        }
+
+        assert!(
+            !scheduler.next_slot(context()).await,
+            "scheduler converges after STATE_REQUEST_DISCOVERY_MIN_SLOTS"
+        );
+        assert!(
+            *rx.borrow(),
+            "scheduler convergence must mark initial_sync true"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn k3_empty_non_owner_holder_marker_does_not_report_synced() {
+        let kp_owner = crate::identity::AgentKeypair::generate().expect("owner kp");
+        let kp_empty_holder = crate::identity::AgentKeypair::generate().expect("holder kp");
+        let kp_joiner = crate::identity::AgentKeypair::generate().expect("joiner kp");
+        let id_owner = kp_owner.agent_id();
+        let id_joiner = kp_joiner.agent_id();
+
+        let pubsub_holder = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(
+                    &kp_empty_holder,
+                )),
+            )
+            .expect("holder pubsub"),
+        );
+        let pubsub_joiner = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_joiner)),
+            )
+            .expect("joiner pubsub"),
+        );
+
+        let topic = "k3-empty-non-owner-marker".to_string();
+        let side = format!("{topic}{STATE_SYNC_TOPIC_SUFFIX}");
+        let topics = vec![topic.clone(), side.clone()];
+        let partitioned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bridge_cancel = tokio_util::sync::CancellationToken::new();
+        let mut handles = spawn_partition_bridge(
+            Arc::clone(&pubsub_holder),
+            Arc::clone(&pubsub_joiner),
+            &topics,
+            Arc::clone(&partitioned),
+            bridge_cancel.clone(),
+        )
+        .await;
+        handles.extend(
+            spawn_partition_bridge(
+                Arc::clone(&pubsub_joiner),
+                Arc::clone(&pubsub_holder),
+                &topics,
+                Arc::clone(&partitioned),
+                bridge_cancel.clone(),
+            )
+            .await,
+        );
+
+        let joiner = KvStoreSync::new(
+            KvStore::new_replica(
+                store_id(253),
+                String::new(),
+                Some(id_owner),
+                crate::kv::store::AnchorChannel::RestParam,
+            ),
+            Arc::clone(&pubsub_joiner),
+            topic.clone(),
+            peer(2),
+            Some(id_joiner),
+        )
+        .expect("joiner sync");
+        let empty_digest = joiner.read().await.served_digest();
+        joiner.start().await.expect("start joiner");
+
+        // An empty non-owner holder immediately answers with StateServedV2 { entry_count: 0 }.
+        let marker = KvSyncMessage::StateServedV2 {
+            responder: peer(3),
+            digest: empty_digest,
+            entry_count: 0,
+        };
+        let wire = bincode::serialize(&marker).expect("serialize marker");
+        pubsub_holder
+            .publish(side.clone(), bytes::Bytes::from(wire))
+            .await
+            .expect("publish empty non-owner marker");
+
+        // Even after the marker is delivered and processed, the joiner is still
+        // inside the 4-request discovery window and must NOT report synced.
+        assert!(
+            !joiner.wait_for_initial_sync(Duration::from_secs(2)).await,
+            "empty non-owner StateServedV2 marker must not prematurely mark synced"
+        );
+
+        bridge_cancel.cancel();
+        for handle in handles {
+            handle.abort();
+        }
+        let _ = joiner.stop().await;
+    }
+
+    #[tokio::test]
+    async fn k3_gossip_listener_rejected_delta_does_not_sync_and_verified_delta_syncs() {
+        let kp_owner = crate::identity::AgentKeypair::generate().expect("owner kp");
+        let kp_joiner = crate::identity::AgentKeypair::generate().expect("joiner kp");
+        let kp_rogue = crate::identity::AgentKeypair::generate().expect("rogue kp");
+        let id_owner = kp_owner.agent_id();
+        let id_joiner = kp_joiner.agent_id();
+        let id_rogue = kp_rogue.agent_id();
+
+        let pubsub_owner = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_owner)),
+            )
+            .expect("owner pubsub"),
+        );
+        let pubsub_joiner = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_joiner)),
+            )
+            .expect("joiner pubsub"),
+        );
+        let pubsub_rogue = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_rogue)),
+            )
+            .expect("rogue pubsub"),
+        );
+
+        let topic = "k3-listener-signed".to_string();
+        let sk_topic = "k3-listener-self-keyed".to_string();
+        let topics = vec![topic.clone(), sk_topic.clone()];
+        let partitioned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bridge_cancel = tokio_util::sync::CancellationToken::new();
+        let mut handles = spawn_partition_bridge(
+            Arc::clone(&pubsub_owner),
+            Arc::clone(&pubsub_joiner),
+            &topics,
+            Arc::clone(&partitioned),
+            bridge_cancel.clone(),
+        )
+        .await;
+        handles.extend(
+            spawn_partition_bridge(
+                Arc::clone(&pubsub_rogue),
+                Arc::clone(&pubsub_joiner),
+                &topics,
+                Arc::clone(&partitioned),
+                bridge_cancel.clone(),
+            )
+            .await,
+        );
+
+        // 1. Signed store: rogue delta is rejected (synced stays false); owner delta syncs.
+        let signed_joiner = KvStoreSync::new(
+            KvStore::new_replica(
+                store_id(254),
+                String::new(),
+                Some(id_owner),
+                crate::kv::store::AnchorChannel::RestParam,
+            ),
+            Arc::clone(&pubsub_joiner),
+            topic.clone(),
+            peer(2),
+            Some(id_joiner),
+        )
+        .expect("signed joiner");
+        signed_joiner.start().await.expect("start signed joiner");
+
+        let mut rogue_store = KvStore::new(
+            store_id(254),
+            "rogue".to_string(),
+            id_rogue,
+            AccessPolicy::Signed,
+        )
+        .expect("rogue store");
+        rogue_store
+            .put(
+                "bad".to_string(),
+                b"nope".to_vec(),
+                "text/plain".to_string(),
+                peer(9),
+            )
+            .expect("rogue put");
+        let rogue_wire =
+            encode_delta(peer(9), &rogue_store.full_delta().expect("rogue delta")).expect("wire");
+        pubsub_rogue
+            .publish(topic.clone(), bytes::Bytes::from(rogue_wire))
+            .await
+            .expect("publish rogue");
+        assert!(
+            !signed_joiner
+                .wait_for_initial_sync(Duration::from_millis(150))
+                .await,
+            "rejected signed delta must not mark initial_sync"
+        );
+
+        let mut owner_store = KvStore::new(
+            store_id(254),
+            "owner".to_string(),
+            id_owner,
+            AccessPolicy::Signed,
+        )
+        .expect("owner store");
+        owner_store
+            .put(
+                "good".to_string(),
+                b"yes".to_vec(),
+                "text/plain".to_string(),
+                peer(1),
+            )
+            .expect("owner put");
+        let owner_wire =
+            encode_delta(peer(1), &owner_store.full_delta().expect("owner delta")).expect("wire");
+        pubsub_owner
+            .publish(topic.clone(), bytes::Bytes::from(owner_wire))
+            .await
+            .expect("publish owner");
+        assert!(
+            signed_joiner
+                .wait_for_initial_sync(Duration::from_secs(3))
+                .await,
+            "verified owner delta on gossip listener must mark initial_sync"
+        );
+
+        // 2. SelfKeyed store: foreign-only delta is rejected (synced stays false); own-prefix delta syncs.
+        let sk_joiner = KvStoreSync::new(
+            KvStore::new_self_keyed(store_id(255), "sk".to_string()),
+            Arc::clone(&pubsub_joiner),
+            sk_topic.clone(),
+            peer(2),
+            Some(id_joiner),
+        )
+        .expect("sk joiner");
+        sk_joiner.start().await.expect("start sk joiner");
+
+        let foreign_key = format!("{}/forged", hex::encode(id_owner.as_bytes()));
+        let mut foreign_delta = KvStoreDelta::new(1);
+        foreign_delta.added.insert(
+            foreign_key.clone(),
+            (
+                KvEntry::new(foreign_key, b"bad".to_vec(), "text/plain".to_string()),
+                (peer(9), 1),
+            ),
+        );
+        let foreign_wire = encode_delta(peer(9), &foreign_delta).expect("foreign wire");
+        pubsub_rogue
+            .publish(sk_topic.clone(), bytes::Bytes::from(foreign_wire))
+            .await
+            .expect("publish foreign self_keyed");
+        assert!(
+            !sk_joiner
+                .wait_for_initial_sync(Duration::from_millis(150))
+                .await,
+            "foreign-only self_keyed delta must not mark initial_sync"
+        );
+
+        let own_key = format!("{}/ok", hex::encode(id_owner.as_bytes()));
+        let mut own_delta = KvStoreDelta::new(1);
+        own_delta.added.insert(
+            own_key.clone(),
+            (
+                KvEntry::new(own_key, b"real".to_vec(), "text/plain".to_string()),
+                (peer(1), 1),
+            ),
+        );
+        let own_wire = encode_delta(peer(1), &own_delta).expect("own wire");
+        pubsub_owner
+            .publish(sk_topic.clone(), bytes::Bytes::from(own_wire))
+            .await
+            .expect("publish own self_keyed");
+        assert!(
+            sk_joiner
+                .wait_for_initial_sync(Duration::from_secs(3))
+                .await,
+            "verified own-prefix self_keyed delta must mark initial_sync"
+        );
+
+        bridge_cancel.cancel();
+        for handle in handles {
+            handle.abort();
+        }
+        let _ = signed_joiner.stop().await;
+        let _ = sk_joiner.stop().await;
     }
 }

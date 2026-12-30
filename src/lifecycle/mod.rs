@@ -308,6 +308,17 @@ pub(crate) async fn doctor(
     dump_request: bool,
     bundle: Option<Option<&std::path::Path>>,
 ) -> anyhow::Result<()> {
+    doctor_with_data_dir(None, name, api, json, dump_request, bundle).await
+}
+
+pub(crate) async fn doctor_with_data_dir(
+    data_dir_override: Option<&std::path::Path>,
+    name: Option<&str>,
+    api: Option<&str>,
+    json: bool,
+    dump_request: bool,
+    bundle: Option<Option<&std::path::Path>>,
+) -> anyhow::Result<()> {
     use crate::cli::{DaemonClient, OutputFormat};
     let format = if json {
         OutputFormat::Json
@@ -326,9 +337,11 @@ pub(crate) async fn doctor(
     // The raw `--bundle` flag value (bare vs explicit) travels to
     // the lib (#1354): it resolves the path there; every target is
     // created fresh and never overwritten.
-    match DaemonClient::new(name, api, format) {
+    match DaemonClient::new_with_data_dir(name, api, data_dir_override, format) {
         Ok(client) => service::doctor(&client, bundle).await,
-        Err(err) if api.is_none() => service::doctor_unreachable(format, name, &err, bundle),
+        Err(err) if api.is_none() => {
+            service::doctor_unreachable_with_data_dir(format, data_dir_override, name, &err, bundle)
+        }
         Err(err) => Err(err),
     }
 }

@@ -607,9 +607,11 @@ struct Cli {
     #[arg(long, global = true, alias = "api-url")]
     api: Option<String>,
 
-    /// Daemon data directory override (contains `api.port`, `api-token`,
-    /// `named_groups.json`, `harnesses/`, etc.). Takes precedence over
-    /// `X0X_HOME` and the platform default without moving identity files.
+    /// Daemon data directory override (`api.port`, `api-token`,
+    /// `named_groups.json`, `harnesses/`, `aliases.json`). Overrides the
+    /// platform default for daemon discovery and takes precedence over
+    /// `X0X_HOME` and the platform default for local data paths, without
+    /// moving identity files.
     #[arg(long = "data-dir", global = true, value_name = "PATH")]
     data_dir_override: Option<PathBuf>,
 
@@ -4187,11 +4189,35 @@ async fn run(
         Commands::Tree(args) => {
             return print_command_tree(args.all || resolve_cli_show_parked(name))
         }
-        Commands::Uninstall => return uninstall().await,
-        Commands::Purge => return purge(name).await,
+        Commands::Uninstall => {
+            if data_dir_override.is_some() {
+                anyhow::bail!(
+                    "x0x uninstall does not accept --data-dir; it removes the installed x0x \
+                     binaries, service, and default data on this machine"
+                );
+            }
+            return uninstall().await;
+        }
+        Commands::Purge => {
+            if data_dir_override.is_some() {
+                anyhow::bail!(
+                    "x0x purge does not accept --data-dir; it removes the default or --name \
+                     instance data and identity directories"
+                );
+            }
+            return purge(name).await;
+        }
         Commands::Owner {
             sub: Some(OwnerSub::Unlink { yes }),
-        } => return commands::owner_unlink::unlink(name, *yes).await,
+        } => {
+            if data_dir_override.is_some() {
+                anyhow::bail!(
+                    "x0x owner unlink does not manage a daemon specified with --data-dir; it \
+                     stops and restarts the default or --name supervisor"
+                );
+            }
+            return commands::owner_unlink::unlink(name, *yes).await;
+        }
         Commands::Constitution { raw, json } => {
             // Daemon-served text when reachable (source of truth); the
             // embedded copy remains the offline fallback.
@@ -4206,11 +4232,19 @@ async fn run(
             announce: false,
             ..
         } if *check || !*apply => {
-            return commands::upgrade::run(*check, *force, name, api).await;
+            return commands::upgrade::run_with_data_dir(
+                data_dir_override,
+                *check,
+                *force,
+                name,
+                api,
+            )
+            .await;
         }
         Commands::Instances => return commands::lifecycle::instances().await,
         Commands::Doctor { bundle } => {
             return commands::lifecycle::doctor(
+                data_dir_override,
                 name,
                 api,
                 format,
@@ -4255,12 +4289,24 @@ async fn run(
             return commands::setup::run(data_dir_override, name, api, format, &options).await;
         }
         Commands::Start { config, foreground } => {
+            if data_dir_override.is_some() {
+                anyhow::bail!(
+                    "x0x start does not manage a daemon specified with --data-dir; start \
+                     `x0xd --data-dir <PATH>` directly or pass a config file"
+                );
+            }
             return commands::lifecycle::start(name, config.as_deref(), *foreground).await;
         }
         Commands::Stop { for_good: true } if api.is_some() => {
             anyhow::bail!(
                 "x0x stop --for-good does not manage a daemon specified with --api; it unloads a \
                  supervisor on this machine. Drop --api, or drop --for-good"
+            );
+        }
+        Commands::Stop { for_good: true } if data_dir_override.is_some() => {
+            anyhow::bail!(
+                "x0x stop --for-good does not manage a daemon specified with --data-dir; it \
+                 unloads a supervisor on this machine. Drop --data-dir, or drop --for-good"
             );
         }
         Commands::Stop { for_good } if !dump_request && api.is_none() => {
@@ -4271,6 +4317,9 @@ async fn run(
             if api.is_some() {
                 anyhow::bail!("x0x restart does not manage a daemon specified with --api");
             }
+            if data_dir_override.is_some() {
+                anyhow::bail!("x0x restart does not manage a daemon specified with --data-dir");
+            }
             return commands::lifecycle::restart(name).await;
         }
         Commands::Autostart {
@@ -4279,6 +4328,9 @@ async fn run(
             launcher,
             dry_run,
         } => {
+            if data_dir_override.is_some() {
+                anyhow::bail!("x0x autostart does not manage a daemon specified with --data-dir");
+            }
             return if *remove {
                 commands::lifecycle::autostart_remove().await
             } else if *repair {
@@ -4296,6 +4348,12 @@ async fn run(
                     confirm_empty,
                 },
         } => {
+            if data_dir_override.is_some() {
+                anyhow::bail!(
+                    "x0x identity rebuild-revocation-store does not accept --data-dir; it \
+                     operates on the identity directory selected by --name or X0X_HOME"
+                );
+            }
             return commands::lifecycle::rebuild_revocation_store(
                 name,
                 carrier,
@@ -4327,7 +4385,11 @@ async fn run(
                     }
                     (None, None) => None,
                 };
-                let data_dir = commands::user_id::resolve_sync_data_dir(path.as_deref(), name);
+                let data_dir = commands::user_id::resolve_sync_data_dir_with(
+                    data_dir_override,
+                    path.as_deref(),
+                    name,
+                );
                 // #2416: when this instance's daemon is reachable and the
                 // key goes to its own identity directory, create (or
                 // return) the owner through POST /agent/user-id so the
@@ -4351,7 +4413,7 @@ async fn run(
                 let stdin_seed: Option<zeroize::Zeroizing<String>> = if *from_seed_stdin
                     && path.is_none()
                     && !*rotate_owner
-                    && commands::user_id::daemon_running(name)
+                    && commands::user_id::daemon_running_with_data_dir(data_dir_override, name)
                 {
                     Some(commands::user_id::read_seed_hex_once(&mut tty_secret)?)
                 } else {
@@ -4366,7 +4428,10 @@ async fn run(
                 // path would send, without needing a running daemon; the
                 // optional local output PATH is not a request field, so the
                 // parity harness's dummy positional does not suppress it.
-                if dump_request || (online_eligible && commands::user_id::daemon_running(name)) {
+                if dump_request
+                    || (online_eligible
+                        && commands::user_id::daemon_running_with_data_dir(data_dir_override, name))
+                {
                     // Neither failure may fall through to the local write.
                     let online = if dump_request {
                         DaemonClient::new_dump(api, format).context("--dump-request failed")?
@@ -4536,7 +4601,8 @@ async fn run(
                 };
                 // x0xd loads the key only at start-up, so say
                 // when a running daemon needs a restart, and ask for a backup.
-                let running = commands::user_id::daemon_running(name);
+                let running =
+                    commands::user_id::daemon_running_with_data_dir(data_dir_override, name);
                 let recovered_user_id = if source == x0x_identity::profile::KeySource::RecoverPhrase
                 {
                     let owner_path = x0x_identity::profile::OwnerProfile::path_for_key(&resolved);
@@ -4654,7 +4720,13 @@ async fn run(
                 return Ok(());
             }
             UserIdSub::Adopt { source_key, yes } => {
-                let report = commands::user_id::adopt(source_key.as_deref(), name, *yes).await?;
+                let report = commands::user_id::adopt_with_data_dir(
+                    data_dir_override,
+                    source_key.as_deref(),
+                    name,
+                    *yes,
+                )
+                .await?;
                 match format {
                     OutputFormat::Json => {
                         x0x::cli::print_value(format, &serde_json::to_value(&report)?)
@@ -6273,9 +6345,12 @@ async fn run(
             x0x::cli::print_value(client.format(), &response);
             // #1104: the apply response stays unchanged. This process reports
             // when it sits apart from the daemon it just upgraded.
-            if let Some(notice) =
-                commands::upgrade::split_cli_notice_after_apply(&response, name, api)
-            {
+            if let Some(notice) = commands::upgrade::split_cli_notice_after_apply_with_data_dir(
+                &response,
+                data_dir_override,
+                name,
+                api,
+            ) {
                 eprintln!("{notice}");
             }
             Ok(())
