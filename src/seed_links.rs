@@ -385,7 +385,10 @@ struct LinkedPeer {
     host: Option<SeedHost>,
     primary_port: bool,
     admitted: bool,
+    /// Why shedding must not close this link.
     keep: Option<KeepReason>,
+    /// The `keep_reason` that `GET /network/status` shows for this link.
+    reported: Option<KeepReason>,
 }
 
 /// Why shedding leaves a seed link open.
@@ -415,6 +418,44 @@ impl KeepReason {
     }
 }
 
+/// What this node knows about one seed link when it decides whether to keep it.
+#[derive(Debug, Clone, Copy, Default)]
+struct KeepFacts {
+    operator_pinned: bool,
+    relay_host: bool,
+    relay_session: bool,
+    /// Some link to the same physical host, this one included, carries a relay
+    /// session.
+    host_has_relay_session: bool,
+    shed_recently: bool,
+}
+
+impl KeepFacts {
+    fn reported(self) -> Option<KeepReason> {
+        if self.operator_pinned {
+            Some(KeepReason::OperatorPinned)
+        } else if self.relay_host {
+            Some(KeepReason::RelayHost)
+        } else if self.relay_session {
+            Some(KeepReason::RelaySession)
+        } else if self.shed_recently {
+            Some(KeepReason::ShedRecently)
+        } else {
+            None
+        }
+    }
+
+    /// As [`Self::reported`], but a relay-host match does not protect a link
+    /// whose sibling on the same host is the one carrying the relay session.
+    fn shedding(self) -> Option<KeepReason> {
+        Self {
+            relay_host: self.relay_host && (self.relay_session || !self.host_has_relay_session),
+            ..self
+        }
+        .reported()
+    }
+}
+
 /// The seed links the last shedding check saw, for `GET /network/status`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct SeedLinksSnapshot {
@@ -427,8 +468,10 @@ pub(crate) struct SeedLinksSnapshot {
     pub(crate) seeds: Vec<SeedLinkState>,
 }
 
-/// One connected seed link. Without a `keep_reason`, the link closes once the
-/// node has held enough admitted non-seed peers for the stability window.
+/// One connected seed link. Without a `keep_reason`, the link closes at a later
+/// check: as a duplicate of another link to the same host, or once the node has
+/// held enough admitted non-seed peers for the stability window. A `relay_host`
+/// link can also close when a sibling on that host carries the relay session.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct SeedLinkState {
     pub(crate) peer_id: String,
@@ -444,7 +487,7 @@ fn snapshot(peers: &[LinkedPeer], kept_all: Option<&'static str>) -> SeedLinksSn
         .map(|p| SeedLinkState {
             peer_id: hex::encode(p.peer_id.0),
             keep_reason: kept_all
-                .or(p.keep.map(KeepReason::as_str))
+                .or(p.reported.map(KeepReason::as_str))
                 .or(last.then_some("last_seed_link")),
         })
         .collect();
@@ -653,23 +696,18 @@ async fn linked_peers(
     let mut peers = Vec::with_capacity(origins.len());
     for (origin, (seed, host, carries_relay)) in origins.iter().zip(seed_meta) {
         let peer_id = origin.peer_id;
-        let keep = if !seed {
-            None
-        } else if network.config().pinned_bootstrap_peers.contains(&peer_id.0) {
-            Some(KeepReason::OperatorPinned)
-        } else if carries_relay {
-            Some(KeepReason::RelaySession)
-        } else if relay_hosts.contains(&peer_id)
-            && !host.is_some_and(|h| hosts_with_relay_session.contains(&h))
-        {
-            Some(KeepReason::RelayHost)
-        } else if recently_shed
-            .get(&peer_id)
-            .is_some_and(|at| at.elapsed() < SHED_RETRY_INTERVAL)
-        {
-            Some(KeepReason::ShedRecently)
+        let facts = if seed {
+            KeepFacts {
+                operator_pinned: network.config().pinned_bootstrap_peers.contains(&peer_id.0),
+                relay_host: relay_hosts.contains(&peer_id),
+                relay_session: carries_relay,
+                host_has_relay_session: host.is_some_and(|h| hosts_with_relay_session.contains(&h)),
+                shed_recently: recently_shed
+                    .get(&peer_id)
+                    .is_some_and(|at| at.elapsed() < SHED_RETRY_INTERVAL),
+            }
         } else {
-            None
+            KeepFacts::default()
         };
         peers.push(LinkedPeer {
             peer_id,
@@ -678,7 +716,8 @@ async fn linked_peers(
             host,
             primary_port: seed && seeds.is_primary_port(&peer_id, origin.remote_addr),
             admitted: network.is_peer_admitted(&peer_id).await,
-            keep,
+            keep: facts.shedding(),
+            reported: facts.reported(),
         });
     }
     peers
@@ -816,7 +855,10 @@ impl SeedShedder {
                 }
             }
         }
-        for (peer, reason) in peers.iter().filter_map(|p| p.keep.map(|keep| (p, keep))) {
+        for (peer, reason) in peers
+            .iter()
+            .filter_map(|p| p.keep.and(p.reported).map(|reason| (p, reason)))
+        {
             tracing::debug!(
                 target: "x0x::connect",
                 peer_id_prefix = %crate::network::hex_prefix(&peer.peer_id.0, 4),
@@ -901,6 +943,7 @@ async fn record_kept_seed_links(network: &NetworkNode, seeds: &SeedIndex, reason
             primary_port: seed && seeds.is_primary_port(&origin.peer_id, origin.remote_addr),
             admitted: network.is_peer_admitted(&origin.peer_id).await,
             keep: None,
+            reported: None,
         });
     }
     network.record_seed_links(snapshot(&peers, Some(reason)));
@@ -979,6 +1022,7 @@ mod tests {
             primary_port: false,
             admitted: true,
             keep: None,
+            reported: None,
         }
     }
 
@@ -1495,6 +1539,7 @@ mod tests {
         peers[0].admitted = false;
         peers.push(LinkedPeer {
             keep: Some(KeepReason::ShedRecently),
+            reported: Some(KeepReason::ShedRecently),
             ..linked(100, true)
         });
         peers.push(linked(101, true));
@@ -1527,7 +1572,7 @@ mod tests {
             Some("shed_recently"),
             "a specific reason outranks last_seed_link"
         );
-        peers.last_mut().unwrap().keep = None;
+        peers.last_mut().unwrap().reported = None;
         assert_eq!(
             snapshot(&peers, None).seeds[0].keep_reason,
             Some("last_seed_link")
@@ -1570,7 +1615,73 @@ mod tests {
             primary_port: index.is_primary_port(&peer_id, remote),
             admitted: true,
             keep,
+            reported: keep,
         }
+    }
+
+    #[test]
+    fn status_reports_relay_host_while_shedding_still_drops_the_sibling_link() {
+        let index = SeedIndex::new(&[sa("203.0.113.10:443"), sa("203.0.113.10:5483")], PINS);
+        let session = KeepFacts {
+            relay_host: true,
+            relay_session: true,
+            host_has_relay_session: true,
+            ..KeepFacts::default()
+        };
+        let sibling = KeepFacts {
+            relay_session: false,
+            ..session
+        };
+        let link = |id, addr, facts: KeepFacts| LinkedPeer {
+            reported: facts.reported(),
+            ..seed_linked(&index, PeerId(id), Some(sa(addr)), facts.shedding())
+        };
+        let reasons = |peers: &[LinkedPeer]| -> Vec<Option<&'static str>> {
+            snapshot(peers, None)
+                .seeds
+                .iter()
+                .map(|s| s.keep_reason)
+                .collect()
+        };
+
+        // The session is on :5483, so only the suppressed relay-host match can
+        // make the preferred :443 link the one that closes.
+        let peers = [
+            link(SEED_443, "203.0.113.10:443", sibling),
+            link(SEED_5483, "203.0.113.10:5483", session),
+        ];
+        assert_eq!(reasons(&peers), [Some("relay_host"), Some("relay_host")]);
+        assert_eq!(shed_pick(&peers, Duration::ZERO), Some(PeerId(SEED_443)));
+
+        // A sibling that came back inside the cooldown survives, and still
+        // reports relay_host rather than shed_recently.
+        let returned = KeepFacts {
+            shed_recently: true,
+            ..sibling
+        };
+        let peers = [
+            link(SEED_443, "203.0.113.10:443", returned),
+            link(SEED_5483, "203.0.113.10:5483", session),
+        ];
+        assert_eq!(shed_pick(&peers, Duration::ZERO), None);
+        assert_eq!(reasons(&peers), [Some("relay_host"), Some("relay_host")]);
+
+        // Without a session on the host, the relay-host match protects both.
+        let host_only = KeepFacts {
+            host_has_relay_session: false,
+            ..sibling
+        };
+        let peers = [
+            link(SEED_443, "203.0.113.10:443", host_only),
+            link(SEED_5483, "203.0.113.10:5483", host_only),
+        ];
+        assert_eq!(shed_pick(&peers, Duration::ZERO), None);
+
+        let session_only = KeepFacts {
+            relay_host: false,
+            ..session
+        };
+        assert_eq!(session_only.reported(), Some(KeepReason::RelaySession));
     }
 
     #[test]
