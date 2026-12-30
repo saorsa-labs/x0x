@@ -668,6 +668,7 @@ fn raw_entry(grant: &ShareGrant, to: AgentId, now: u64) -> PendingGrantDelivery 
         next_attempt_at: now,
         attempts: 0,
         names: None,
+        supersedes: None,
     }
 }
 
@@ -1798,6 +1799,7 @@ async fn pre_adr0079_outbox_file_loads_and_a_tampered_names_attachment_fails_clo
         next_attempt_at: world.now,
         attempts: 0,
         names: Some(bogus),
+        supersedes: None,
     };
     write_raw_outbox(&world.outbox_path(), &[entry]);
     let outbox = world.outbox(world.now).await;
@@ -1888,11 +1890,150 @@ async fn reloaded_v2_entry_retries_with_the_exact_v2_bytes() {
     let report = outbox
         .step(world.now, &world.revocations, |_to, payload, id| {
             sent.lock().unwrap().push((payload, id));
-            async { Ok(()) }
+            async { Ok::<(), String>(()) }
         })
         .await;
     assert_eq!(report.delivered, 1, "{report:?}");
     let sent = sent.into_inner().unwrap();
     assert_eq!(sent, vec![(expected_payload, expected_id)]);
     assert!(outbox.is_empty());
+}
+
+/// XX-312 G4: a refusal is final. The entry leaves the outbox (and its file),
+/// the report names it, and no later pass sends it again. A transient failure
+/// on the same pass keeps its entry.
+#[tokio::test]
+async fn a_refused_delivery_leaves_the_outbox_and_is_never_retried() {
+    let world = World::new().await;
+    let outbox = world.outbox(world.now).await;
+    let grant = world.grant(1, 3_600);
+    let (full, offline) = (recipient(1), recipient(2));
+    for to in [full, offline] {
+        outbox
+            .enqueue(&grant, to, world.now, &world.revocations)
+            .await
+            .unwrap();
+    }
+    let sends = std::sync::Mutex::new(Vec::new());
+    let send = |to: AgentId, _payload: Vec<u8>, _id: [u8; 16]| {
+        sends.lock().unwrap().push(to);
+        async move {
+            Err::<(), GrantSendError>(if to == full {
+                crate::dm::DmError::RecipientRefusedPayload {
+                    code: "recipient_store_full".into(),
+                }
+                .into()
+            } else {
+                GrantSendError::Failed("offline".into())
+            })
+        }
+    };
+    let due = world.now + retry_delay_secs(0);
+    let report = outbox.step(due, &world.revocations, send).await;
+    assert_eq!(
+        report.refused,
+        vec![RefusedGrantDelivery {
+            grant_id: grant.grant_id,
+            recipient: full,
+            refusal: GrantRefusal::RecipientStoreFull,
+        }]
+    );
+    assert_eq!(report.delivered, 0);
+    for held in [&outbox, &world.outbox(due).await] {
+        let left: Vec<AgentId> = held.pending().iter().map(|e| e.recipient).collect();
+        assert_eq!(left, vec![offline]);
+    }
+    outbox.step(due + 3_000, &world.revocations, send).await;
+    let sent = sends.into_inner().unwrap();
+    assert_eq!(sent.iter().filter(|to| **to == full).count(), 1, "{sent:?}");
+    assert_eq!(sent.iter().filter(|to| **to == offline).count(), 2);
+}
+
+/// XX-312 G5: one refusal ends the wait for a recipient that does not answer.
+/// Only the unanswered delivery is queued; the refused one is final.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_returns_promptly_and_queues_only_the_unanswered_delivery() {
+    let world = World::new().await;
+    let outbox = GrantRedeliveryOutbox::in_memory(Some(world.owner.user_id()));
+    let grant = world.grant(1, 3_600);
+    let (full, silent) = (recipient(1), recipient(2));
+    let started = tokio::time::Instant::now();
+    let out = deliver_grant_via(
+        &grant,
+        &[silent, full],
+        Some(&outbox),
+        &world.revocations,
+        || world.now,
+        |to, _payload, _id| async move {
+            if to == full {
+                return Err(GrantSendError::Refused(GrantRefusal::RecipientStoreFull));
+            }
+            std::future::pending().await
+        },
+    )
+    .await;
+    assert!(
+        started.elapsed() <= GRANT_REFUSAL_GRACE + std::time::Duration::from_millis(100),
+        "waited {:?}",
+        started.elapsed()
+    );
+    assert!(out[0].queued && !out[0].delivered && out[0].refused.is_none());
+    assert_eq!(out[1].refused, Some(GrantRefusal::RecipientStoreFull));
+    assert!(!out[1].queued && !out[1].delivered);
+    let pending: Vec<AgentId> = outbox.pending().iter().map(|e| e.recipient).collect();
+    assert_eq!(pending, vec![silent]);
+}
+
+/// XX-312 G3: a queued v3 delivery keeps its link across a restart, so the
+/// retry resends the same bytes. An outbox without a link keeps the X0GO
+/// format that older daemons read.
+#[tokio::test]
+async fn a_queued_link_survives_restart_and_an_outbox_without_one_keeps_its_format() {
+    let world = World::new().await;
+    let grant = world.grant(1, 3_600);
+    let link = SignedSupersedes::sign(&world.owner, &grant, [9; 32]).unwrap();
+    let sections = GrantSections {
+        names: None,
+        supersedes: Some(link),
+    };
+    let outbox = world.outbox(world.now).await;
+    outbox
+        .enqueue(&grant, recipient(1), world.now, &world.revocations)
+        .await
+        .unwrap();
+    assert!(std::fs::read(world.outbox_path())
+        .unwrap()
+        .starts_with(b"X0GO"));
+    assert!(outbox
+        .enqueue_reporting(&grant, &sections, world.a1, world.now, &world.revocations)
+        .await
+        .is_ok());
+    assert!(std::fs::read(world.outbox_path())
+        .unwrap()
+        .starts_with(b"X0G2"));
+
+    let reloaded = world.outbox(world.now).await;
+    assert!(
+        reloaded.load_error().is_none(),
+        "{:?}",
+        reloaded.load_error()
+    );
+    assert_eq!(reloaded.len(), 2);
+    let sent = std::sync::Mutex::new(HashMap::new());
+    reloaded
+        .step(
+            world.now + retry_delay_secs(0),
+            &world.revocations,
+            |to, p, id| {
+                sent.lock().unwrap().insert(to, (p, id));
+                async { Ok::<(), String>(()) }
+            },
+        )
+        .await;
+    let sent = sent.into_inner().unwrap();
+    assert_eq!(sent[&world.a1], sections.request(&grant).unwrap());
+    assert!(sent[&world.a1]
+        .0
+        .starts_with(supersedes::SHARE_GRANT_V3_DM_PREFIX));
+    assert_eq!(sent[&recipient(1)], grant_delivery_request(&grant).unwrap());
 }

@@ -203,6 +203,7 @@ fn dm_enums_match_main() {
             "RejectedByPolicy",
             "AckSemanticsUnavailable",
             "IdempotencyConflict",
+            "PayloadRefused",
         ],
     );
 }

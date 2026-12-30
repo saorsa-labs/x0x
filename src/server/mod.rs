@@ -4702,6 +4702,7 @@ async fn serve_with_options_inner(
 
     if let Some(grant_outbox) = agent.share_grant_outbox() {
         let grant_agent = Arc::clone(&agent);
+        let grant_events = Arc::clone(&state);
         let mut shutdown_rx = state.shutdown_notify.subscribe();
         bg_tasks.push((
             "share_grant_outbox",
@@ -4727,7 +4728,11 @@ async fn serve_with_options_inner(
                             }
                         },
                     }
-                    let _ = grant_agent.share_grant_outbox_step().await;
+                    if let Some(report) = grant_agent.share_grant_outbox_step().await {
+                        for refused in &report.refused {
+                            routes::emit_grant_refused(&grant_events, refused);
+                        }
+                    }
                 }
             }),
         ));
@@ -5957,15 +5962,20 @@ pub(crate) fn valid_predecessor_relay_typed_dm(payload: &[u8]) -> bool {
 /// 0079 `x0x-sharegrant-v2\0` prefix goes to the names-carrying v2 handler:
 /// the owner-signed names go into the name store as ADR-0074 §1 defaults,
 /// gated on the owner being a Known or Trusted contact and on local hosting
-/// evidence for each machine. Every other payload is a v1 delivery.
+/// evidence for each machine. The `x0x-sharegrant-v3\0` envelope (v1 grant,
+/// optional names, `supersedes` link) goes the same way. Every other payload
+/// is a v1 delivery.
 pub(in crate::server) async fn dispatch_share_grant_typed(
     state: &Arc<AppState>,
     typed: x0x::dm_inbox::DmTypedPayload,
 ) -> x0x::dm_inbox::DmTypedPayloadCompletionResult {
-    use x0x::share_grant::{names::ShareGrantV2, ShareGrant};
+    use x0x::share_grant::{names::ShareGrantV2, supersedes::ShareGrantV3, ShareGrant};
     let sender = typed.sender;
-    let grant = ShareGrantV2::from_dm_payload_quiet(&typed.payload)
+    let grant = ShareGrantV3::from_dm_payload_quiet(&typed.payload)
         .map(|envelope| envelope.grant)
+        .or_else(|_| {
+            ShareGrantV2::from_dm_payload_quiet(&typed.payload).map(|envelope| envelope.grant)
+        })
         .or_else(|_| ShareGrant::from_dm_payload_quiet(&typed.payload));
     let outcome = store_share_grant_typed(state, typed).await;
     if let (Ok(x0x::dm_inbox::DmTypedPayloadCompletion::Inserted), Ok(grant)) = (&outcome, grant) {
@@ -5978,10 +5988,13 @@ async fn store_share_grant_typed(
     state: &Arc<AppState>,
     typed: x0x::dm_inbox::DmTypedPayload,
 ) -> x0x::dm_inbox::DmTypedPayloadCompletionResult {
-    if !typed
+    let carries_sections = typed
         .payload
         .starts_with(x0x::share_grant::names::SHARE_GRANT_V2_DM_PREFIX)
-    {
+        || typed
+            .payload
+            .starts_with(x0x::share_grant::supersedes::SHARE_GRANT_V3_DM_PREFIX);
+    if !carries_sections {
         return state.agent.handle_share_grant_delivery(typed).await;
     }
     let store = state.agent.share_grant_store();
@@ -6642,6 +6655,10 @@ async fn start_dm_inbox_when_gossip_ready(
             )
             .with_durable_typed_payload_route(
                 x0x::share_grant::names::SHARE_GRANT_V2_DM_PREFIX,
+                share_grant_route_tx.clone(),
+            )
+            .with_durable_typed_payload_route(
+                x0x::share_grant::supersedes::SHARE_GRANT_V3_DM_PREFIX,
                 share_grant_route_tx.clone(),
             )
             // ADR 0083 slice 3: durable, not validated. A validator would

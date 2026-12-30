@@ -357,6 +357,16 @@ order, per ADR 0030 §1:
      variant above, which sent callers down the retry branch of a condition
      retrying cannot fix.)
 
+   A third refusal comes from the handler of a typed payload, not from the
+   replay cache: `DmAckOutcome::PayloadRefused { code }` ⇒
+   `DmError::RecipientRefusedPayload` ⇒ REST 409 `recipient_refused_payload`.
+   *The recipient accepts you but will never take these bytes.* Share grants
+   use it (`recipient_store_full` and others, see `docs/api-reference.md`).
+   It is sent only to a sender whose trust decision is `Accept`, never under
+   `silent_reject`, and it is not cached, so a replay is judged again. The
+   variant is index 4; a peer that does not know it drops that one ACK
+   envelope and waits as if the ACK was withheld.
+
    The inbox's cheap pre-decrypt replay short-circuit in `handle_incoming`
    **stands aside** for a v2 payload replaying a completion that carries a
    durable binding: comparing bytes requires the plaintext, so the durable

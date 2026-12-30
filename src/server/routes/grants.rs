@@ -19,19 +19,44 @@ use serde::Deserialize;
 use std::sync::Arc;
 use x0x::identity::{AgentId, UserId};
 use x0x::share_grant::{
-    GrantRole, Grantee, ShareCap, ShareGrant, ShareGrantError, MAX_SHARE_GRANT_LIFETIME_SECS,
+    GrantDelivery, GrantRole, Grantee, RefusedGrantDelivery, ShareCap, ShareGrant, ShareGrantError,
+    MAX_SHARE_GRANT_LIFETIME_SECS,
 };
 
 const GRANT_ISSUED_EVENT: &str = "grant.issued";
 const GRANT_RENEWED_EVENT: &str = "grant.renewed";
 const GRANT_RECEIVED_EVENT: &str = "grant.received";
 const GRANT_REVOKED_EVENT: &str = "grant.revoked";
+const GRANT_REFUSED_EVENT: &str = "grant.refused";
 
 fn role_name(role: GrantRole) -> &'static str {
     match role {
         GrantRole::Issued => "issued",
         GrantRole::Received => "received",
     }
+}
+
+/// The `GET /grants` object of a grant that was just stored.
+fn stored_grant_view(state: &AppState, grant: &ShareGrant) -> serde_json::Value {
+    let now = unix_now_secs();
+    match state.agent.share_grant_store() {
+        Some(store) => store.grant_view(grant, now, false),
+        None => grant.to_view(now, false),
+    }
+}
+
+/// `grant.refused`: a recipient refused a grant this owner issued for good,
+/// in the first delivery or in a later one from the redelivery outbox.
+pub(in crate::server) fn emit_grant_refused(state: &AppState, refused: &RefusedGrantDelivery) {
+    emit_broadcast(
+        state,
+        GRANT_REFUSED_EVENT,
+        serde_json::json!({
+            "grant_id": hex::encode(refused.grant_id),
+            "recipient": hex::encode(refused.recipient.as_bytes()),
+            "reason": refused.refusal,
+        }),
+    );
 }
 
 /// `grant.received`: a peer delivered a grant and this install stored it.
@@ -45,7 +70,7 @@ pub(in crate::server) fn emit_grant_received(
         .agent
         .share_grant_store()
         .and_then(|store| store.classify(grant));
-    let mut data = grant.to_view(unix_now_secs(), false);
+    let mut data = stored_grant_view(state, grant);
     data["role"] = serde_json::json!(role.map(role_name));
     data["sender"] = serde_json::json!(hex::encode(sender.as_bytes()));
     emit_broadcast(state, GRANT_RECEIVED_EVENT, data);
@@ -181,6 +206,11 @@ pub(in crate::server) struct GrantIssueRequest {
     /// grant.
     #[serde(default = "default_include_names")]
     include_names: bool,
+    /// The grant id (hex) this grant renews: one this install issued to the
+    /// same grantee and has not revoked. Information only; the named grant
+    /// stays valid to its own expiry.
+    #[serde(default)]
+    supersedes: Option<String>,
 }
 
 fn default_include_names() -> bool {
@@ -221,7 +251,7 @@ async fn list_role(state: &AppState, role: GrantRole) -> Response {
     let mut views = Vec::new();
     for grant in store.grants(role) {
         let revoked = state.agent.is_share_grant_revoked(&grant).await;
-        views.push(grant.to_view(now, revoked));
+        views.push(store.grant_view(&grant, now, revoked));
     }
     (
         StatusCode::OK,
@@ -243,6 +273,7 @@ async fn list_role(state: &AppState, role: GrantRole) -> Response {
 /// daemon. `delivery` reports each recipient (delivered = its durable ACK
 /// arrived). A failed delivery does not undo the grant; a shared agent's
 /// daemon that did not receive it simply grants nothing (fail closed).
+/// `409` with the refusal code when a recipient refuses the grant for good.
 pub(in crate::server) async fn grants_issue(
     State(state): State<Arc<AppState>>,
     Extension(actor): Extension<ActorContext>,
@@ -321,6 +352,15 @@ pub(in crate::server) async fn grants_issue(
         Ok(ids) => ids,
         Err(msg) => return bad_request(msg),
     };
+    let supersedes = match req
+        .supersedes
+        .as_deref()
+        .map(|id| parse_id32("supersedes", id))
+        .transpose()
+    {
+        Ok(id) => id,
+        Err(msg) => return bad_request(msg),
+    };
     let not_before = req.not_before.unwrap_or_else(unix_now_secs);
     let expiry = match (req.expiry, req.ttl_secs) {
         (Some(expiry), None) => expiry,
@@ -335,7 +375,7 @@ pub(in crate::server) async fn grants_issue(
     };
     let grant = match state
         .agent
-        .issue_share_grant(grantee, agents, req.caps, not_before, expiry)
+        .issue_share_grant_superseding(grantee, agents, req.caps, not_before, expiry, supersedes)
         .await
     {
         Ok(grant) => grant,
@@ -380,7 +420,7 @@ async fn deliver_new_grant(
     skipped_agents: Option<Vec<x0x::share_grant::SkippedOwnAgent>>,
     released_count: usize,
 ) -> Response {
-    let mut event = grant.to_view(unix_now_secs(), false);
+    let mut event = stored_grant_view(state, &grant);
     let event_type = match renews {
         Some(old) => {
             event["renews"] = serde_json::json!(hex::encode(old));
@@ -428,7 +468,7 @@ async fn deliver_new_grant(
     let user_identity_consented = state.agent.user_identity_consented();
     let mut body = serde_json::json!({
         "ok": true,
-        "grant": grant.to_view(unix_now_secs(), false),
+        "grant": stored_grant_view(state, &grant),
         "delivery": delivery,
         "user_identity_consented": user_identity_consented,
     });
@@ -449,7 +489,48 @@ async fn deliver_new_grant(
     if released_count > 0 {
         body["released_count"] = serde_json::json!(released_count);
     }
-    (StatusCode::OK, Json(body)).into_response()
+    let status = report_refusals(state, &grant, &delivery, &mut body);
+    (status, Json(body)).into_response()
+}
+
+/// Emit `grant.refused` for each recipient that refused the grant, and turn
+/// the response into the `409` that names the refusal. The body keeps `grant`
+/// and `delivery`: the grant is still issued, and other recipients may hold
+/// it, so the owner needs its id to revoke it.
+fn report_refusals(
+    state: &AppState,
+    grant: &ShareGrant,
+    delivery: &[GrantDelivery],
+    body: &mut serde_json::Value,
+) -> StatusCode {
+    let mut first = None;
+    for entry in delivery {
+        let Some(refusal) = &entry.refused else {
+            continue;
+        };
+        if let Ok(recipient) = parse_id32("agent", &entry.agent) {
+            emit_grant_refused(
+                state,
+                &RefusedGrantDelivery {
+                    grant_id: grant.grant_id,
+                    recipient: AgentId(recipient),
+                    refusal: refusal.clone(),
+                },
+            );
+        }
+        first.get_or_insert((refusal, &entry.agent));
+    }
+    let Some((refusal, agent)) = first else {
+        return StatusCode::OK;
+    };
+    body["ok"] = serde_json::json!(false);
+    body["error"] = serde_json::json!(refusal);
+    body["detail"] = serde_json::json!(format!(
+        "recipient {agent} refused grant {}; it is not retried there, but the grant is still \
+         issued: revoke it if no recipient should hold it",
+        grant.id_hex()
+    ));
+    StatusCode::CONFLICT
 }
 
 /// `POST /grants/:id/renew` body. Every field is optional; an empty body
@@ -1117,6 +1198,204 @@ mod tests {
         )
         .await?;
         assert_eq!(status, StatusCode::OK, "exactly 90 days: {json}");
+        Ok(())
+    }
+
+    /// XX-312 G3, G4 and G5 over the real path: two daemons on loopback, the
+    /// issuer's HTTP routes, the recipient's DM inbox and its production grant
+    /// dispatch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn xx312_renewal_links_and_a_full_recipient_answers_409_promptly() -> anyhow::Result<()> {
+        use crate::server::routes::named_groups::tests as rig;
+        use x0x::share_grant::{outbox::GrantRedeliveryOutbox, ShareGrantStore};
+
+        let plane = format!("xx312-grants-{}", rand::random::<u32>());
+        let seed = [0x36; 32];
+        let owner = crate::identity::UserKeypair::from_seed(&seed)?;
+        let (a, _a_dir) = rig::networked_owner_test_state(&plane, &seed).await?;
+        let (b, _b_dir) = rig::networked_test_state_with_history(&plane).await?;
+        let (a_id, b_id) = (a.agent.agent_id(), b.agent.agent_id());
+
+        a.agent
+            .install_share_grant_store(Arc::new(ShareGrantStore::in_memory(
+                a_id,
+                Some(owner.user_id()),
+            )));
+        let outbox = Arc::new(GrantRedeliveryOutbox::in_memory(Some(owner.user_id())));
+        a.agent.install_share_grant_outbox(Arc::clone(&outbox));
+        let received = Arc::new(ShareGrantStore::in_memory(b_id, None));
+        b.agent.install_share_grant_store(Arc::clone(&received));
+        let now = unix_now_secs();
+        // Leaves room for exactly the two deliveries below.
+        for id in 2..x0x::share_grant::MAX_RECEIVED_GRANTS_PER_OWNER {
+            let filler = ShareGrant::sign(
+                &owner,
+                [id as u8; 32],
+                Grantee::Agent(b_id),
+                vec![a_id],
+                vec![x0x::share_grant::ShareCap::Dm],
+                now - 5,
+                now + 3_600,
+            )?;
+            received.accept(filler, now).await?;
+        }
+        b.agent.set_contact_trusted_for_testing(a_id).await;
+
+        let mut caps = x0x::dm::DmCapabilities::v2_durable_gossip_ready(
+            b.agent_kem_keypair.public_bytes.clone(),
+        );
+        caps.application_registry.bits |= x0x::dm::CapabilityRegistry::SHARE_GRANT_SUPERSEDES_V1;
+        assert!(a.agent.capability_store().insert(
+            b_id,
+            b.agent.machine_id(),
+            caps,
+            x0x::dm_capability::now_unix_ms(),
+        ));
+        let (route_tx, mut route_rx) = tokio::sync::mpsc::channel(8);
+        let config = [
+            x0x::share_grant::SHARE_GRANT_DM_PREFIX,
+            x0x::share_grant::names::SHARE_GRANT_V2_DM_PREFIX,
+            x0x::share_grant::supersedes::SHARE_GRANT_V3_DM_PREFIX,
+        ]
+        .into_iter()
+        .fold(x0x::dm_inbox::DmInboxConfig::default(), |config, prefix| {
+            config.with_durable_typed_payload_route(prefix, route_tx.clone())
+        });
+        b.agent
+            .start_dm_inbox(Arc::clone(&b.agent_kem_keypair), config)
+            .await?;
+        a.agent
+            .start_dm_inbox(
+                Arc::clone(&a.agent_kem_keypair),
+                x0x::dm_inbox::DmInboxConfig::default(),
+            )
+            .await?;
+        let b_worker = Arc::clone(&b);
+        let worker = tokio::spawn(async move {
+            while let Some(typed) = route_rx.recv().await {
+                let _ = crate::server::dispatch_share_grant_typed(&b_worker, typed).await;
+            }
+        });
+        rig::wait_connected(&a.agent, &b.agent).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+
+        let app = grants_router(Arc::clone(&a), false);
+        let issue = serde_json::json!({
+            "grantee_agent": hex::encode(b_id.as_bytes()),
+            "agents": [hex::encode(a_id.as_bytes())],
+            "caps": ["dm"],
+            "ttl_secs": 3_600,
+        })
+        .to_string();
+        let row = |json: &serde_json::Value| {
+            json["delivery"]
+                .as_array()
+                .and_then(|rows| {
+                    rows.iter()
+                        .find(|r| r["agent"] == hex::encode(b_id.as_bytes()))
+                })
+                .cloned()
+                .unwrap_or_default()
+        };
+        let id_of = |json: &serde_json::Value| {
+            json["grant"]["grant_id"]
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| anyhow::anyhow!("grant_id: {json}"))
+        };
+
+        let (status, json) = send(&app, owner_req("POST", "/grants", &issue)?).await?;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(row(&json)["delivered"], true, "{json}");
+        assert!(json["grant"].get("supersedes").is_none(), "{json}");
+        let old_id = id_of(&json)?;
+
+        let renew = format!("/grants/{old_id}/renew");
+        let (status, json) = send(&app, owner_req("POST", &renew, "")?).await?;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(row(&json)["delivered"], true, "{json}");
+        assert_eq!(row(&json)["envelope"], "v3", "{json}");
+        assert_eq!(json["grant"]["supersedes"], old_id.as_str(), "{json}");
+        let new_id = id_of(&json)?;
+        let received_app = grants_router(Arc::clone(&b), false);
+        for (app, path) in [(&app, "/grants"), (&received_app, "/grants/received")] {
+            let (_, json) = send(app, owner_req("GET", path, "")?).await?;
+            let view = |id: &str| {
+                json["grants"]
+                    .as_array()
+                    .and_then(|grants| grants.iter().find(|g| g["grant_id"] == id))
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            assert_eq!(view(&new_id)["supersedes"], old_id.as_str(), "{path}");
+            assert_eq!(view(&old_id)["status"], "active", "{path}: {json}");
+        }
+
+        let mut events = a.broadcast_tx.subscribe();
+        let started = std::time::Instant::now();
+        let (status, json) = send(&app, owner_req("POST", "/grants", &issue)?).await?;
+        assert!(
+            started.elapsed() < x0x::share_grant::outbox::GRANT_SEND_DEADLINE / 2,
+            "a refusal took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(status, StatusCode::CONFLICT, "{json}");
+        assert_eq!(json["ok"], false);
+        assert_eq!(json["error"], "recipient_store_full", "{json}");
+        let refused = row(&json);
+        assert_eq!(refused["refused"], "recipient_store_full", "{json}");
+        assert_eq!(refused["delivered"], false, "{json}");
+        assert_eq!(refused["queued"], false, "{json}");
+        assert!(outbox.pending().iter().all(|entry| entry.recipient != b_id));
+        let event = next_event(&mut events, GRANT_REFUSED_EVENT).await?;
+        assert_eq!(event["grant_id"], id_of(&json)?.as_str());
+        assert_eq!(event["recipient"], hex::encode(b_id.as_bytes()));
+        assert_eq!(event["reason"], "recipient_store_full");
+        worker.abort();
+        Ok(())
+    }
+
+    /// XX-312 G3: `supersedes` must name a live grant of this owner to the
+    /// same grantee, and a refused request issues nothing.
+    #[tokio::test]
+    async fn xx312_issue_checks_supersedes() -> anyhow::Result<()> {
+        let (state, _dir) = owner_state().await?;
+        let app = grants_router(Arc::clone(&state), false);
+        let own = hex::encode(state.agent.agent_id().as_bytes());
+        let body = |grantee: &str, supersedes: serde_json::Value| {
+            serde_json::json!({
+                "grantee_agent": grantee.repeat(32),
+                "agents": [own.clone()],
+                "caps": ["dm"],
+                "ttl_secs": 3_600,
+                "include_names": false,
+                "supersedes": supersedes,
+            })
+            .to_string()
+        };
+        let issue = |body: String| owner_req("POST", "/grants", &body);
+        let (status, json) = send(&app, issue(body("c5", serde_json::Value::Null))?).await?;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let old_id = json["grant"]["grant_id"].clone();
+
+        for (grantee, supersedes) in [
+            ("c6", old_id.clone()),
+            ("c5", serde_json::json!("ab".repeat(32))),
+            ("c5", serde_json::json!("not-hex")),
+        ] {
+            let (status, json) = send(&app, issue(body(grantee, supersedes.clone()))?).await?;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{grantee} {supersedes}: {json}"
+            );
+        }
+        let (_, json) = send(&app, owner_req("GET", "/grants", "")?).await?;
+        assert_eq!(json["grants"].as_array().map(Vec::len), Some(1), "{json}");
+
+        let (status, json) = send(&app, issue(body("c5", old_id.clone()))?).await?;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["grant"]["supersedes"], old_id);
         Ok(())
     }
 
@@ -2533,6 +2812,7 @@ mod tests {
             delivered: true,
             queued: false,
             error: None,
+            refused: None,
             envelope: "v2",
         }];
         assert!(queued_capability_delivery_hint(&delivered).is_none());
@@ -2542,6 +2822,7 @@ mod tests {
             delivered: false,
             queued: true,
             error: Some("recipient_capability_pending: share_grant_v1".to_string()),
+            refused: None,
             envelope: "v1",
         }];
         let hint = queued_capability_delivery_hint(&pending_cap)
@@ -2554,6 +2835,7 @@ mod tests {
             delivered: false,
             queued: true,
             error: Some("recipient_upgrade_required: share_grant_v1".to_string()),
+            refused: None,
             envelope: "v1",
         }];
         assert!(queued_capability_delivery_hint(&upgrade_needed).is_none());
