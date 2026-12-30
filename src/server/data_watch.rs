@@ -485,6 +485,14 @@ impl DataWatchRegistry {
         removed
     }
 
+    fn remove_topic(&mut self, topic: &str) -> bool {
+        let removed_store = self.stores.remove(topic).is_some();
+        let before_retries = self.retries.len();
+        self.retries.retain(|(t, _), _| t != topic);
+        self.retry.remove(topic);
+        removed_store || self.retries.len() != before_retries
+    }
+
     /// The watcher `watch` was taken from, unless it registered again since.
     fn current(&mut self, watch: &WatchRef) -> Option<&mut Watcher> {
         self.stores
@@ -650,6 +658,14 @@ async fn persist(state: &AppState) -> bool {
             tracing::error!(path = %path.display(), %error, "data watches were not saved");
             false
         }
+    }
+}
+
+/// Remove all data-watch state for `topic` and persist if anything changed.
+pub(super) async fn remove_topic(state: &AppState, topic: &str) {
+    let removed = registry(state).remove_topic(topic);
+    if removed {
+        persist(state).await;
     }
 }
 

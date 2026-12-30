@@ -537,6 +537,9 @@ pub struct TaskListSync {
     /// the topic-wide `unsubscribe` that would kill unrelated subscribers of the
     /// same topic string.
     cancel: tokio_util::sync::CancellationToken,
+    unsubscribe_on_cancel: Arc<std::sync::atomic::AtomicBool>,
+    started_sub_loops: std::sync::atomic::AtomicUsize,
+    sub_loops_released: Arc<tokio::sync::watch::Sender<usize>>,
 
     /// Receive-path lifecycle fence. The listener holds it across one whole
     /// `[cancel check -> (drain) -> admit -> merge -> snapshot persist]` section,
@@ -1185,14 +1188,20 @@ impl Drop for TaskListSync {
     }
 }
 
+#[derive(Default)]
+struct TaskPersistGate {
+    last_version: Option<u64>,
+    revoked: bool,
+}
+
 struct TaskPersistCtx {
     storage: TaskListStorage,
     list_id: TaskListId,
-    /// Serializes snapshot commits and holds the last durably-persisted version.
-    /// `(version, bytes)` are captured under this lock, so commit order equals
-    /// capture order: a persist burst cannot rename an older snapshot over a
-    /// newer one.
-    gate: tokio::sync::Mutex<Option<u64>>,
+    /// Serializes snapshot commits, tracks revocation, and holds the last
+    /// durably-persisted version. `(version, bytes)` are captured under this
+    /// lock, so commit order equals capture order and a revoked sync cannot
+    /// write again.
+    gate: tokio::sync::Mutex<TaskPersistGate>,
     /// While set, local mutations are refused; remote-delta merges continue so
     /// replication is not wedged.
     degraded: std::sync::atomic::AtomicBool,
@@ -1202,14 +1211,19 @@ struct TaskPersistCtx {
 
 async fn persist_snapshot(task_list: &RwLock<TaskList>, ctx: &TaskPersistCtx) -> Result<()> {
     let result = async {
-        let mut last = ctx.gate.lock().await;
+        let mut gate = ctx.gate.lock().await;
+        if gate.revoked {
+            return Err(crate::crdt::CrdtError::Io(std::io::Error::other(
+                "task list persistence revoked",
+            )));
+        }
         let snapshot = task_list.read().await.clone();
         let version = snapshot.current_version();
-        if last.is_some_and(|l| l >= version) {
+        if gate.last_version.is_some_and(|l| l >= version) {
             return Ok(());
         }
         ctx.storage.save_task_list(&ctx.list_id, &snapshot).await?;
-        *last = Some(version);
+        gate.last_version = Some(version);
         #[cfg(test)]
         let _ = ctx.persisted.send(version);
         Ok(())
@@ -1293,6 +1307,9 @@ impl TaskListSync {
             change_sink: Arc::new(TaskChangeSlot::default()),
             stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cancel: tokio_util::sync::CancellationToken::new(),
+            unsubscribe_on_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            started_sub_loops: std::sync::atomic::AtomicUsize::new(0),
+            sub_loops_released: Arc::new(tokio::sync::watch::channel(0).0),
             lifecycle: Arc::new(tokio::sync::Mutex::new(())),
             ingest_gate: Arc::new(TaskIngestGateSlot::default()),
             quarantine_buffer: Arc::new(std::sync::Mutex::new(QuarantineDeltaBuffer::default())),
@@ -1433,6 +1450,8 @@ impl TaskListSync {
         let mut sub = self.pubsub.subscribe(self.topic.clone()).await;
         let task_list = Arc::clone(&self.task_list);
         let listener_cancel = self.cancel.clone();
+        let listener_unsubscribe = Arc::clone(&self.unsubscribe_on_cancel);
+        let listener_sub_released = Arc::clone(&self.sub_loops_released);
         let served_evidence = Arc::new(std::sync::Mutex::new(TaskServedEvidence::default()));
         // Armed only while the bootstrap requester runs: a converged replica must
         // never let a divergent holder's serve truncate state it legitimately holds.
@@ -1449,6 +1468,8 @@ impl TaskListSync {
         let listener_protector = self.protector.get().cloned();
         let listener_local_peer = self.local_peer_id;
 
+        self.started_sub_loops
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         spawn(Box::pin(async move {
             // The drain deadline is pinned across receives and reset only once it has
             // fired: a fresh `sleep` per `select!` iteration let every received message
@@ -1476,7 +1497,7 @@ impl TaskListSync {
                     // a retired listener. The authoritative fence is the cancel check under
                     // `lifecycle` below.
                     biased;
-                    () = listener_cancel.cancelled() => return,
+                    () = listener_cancel.cancelled() => break,
                     () = &mut poll, if poll_armed => {
                         poll_armed = false;
                         (true, None)
@@ -1488,7 +1509,7 @@ impl TaskListSync {
                     // the fence: a retired listener never drains.
                     let _section = listener_lifecycle.lock().await;
                     if listener_cancel.is_cancelled() {
-                        return;
+                        break;
                     }
                     drain_and_persist(
                         &listener_gate,
@@ -1505,7 +1526,7 @@ impl TaskListSync {
                     // The subscription is gone, so this sync can no longer replicate: cancel
                     // so the sibling loops (the infinite bootstrap requester) do not outlive it.
                     listener_cancel.cancel();
-                    return;
+                    break;
                 };
                 // Sealed records are opened before any lock: a TreeKEM open takes the
                 // group membership lock. Plaintext on a group-bound list is refused.
@@ -1542,7 +1563,7 @@ impl TaskListSync {
                                 if !suspended {
                                     let _section = listener_lifecycle.lock().await;
                                     if listener_cancel.is_cancelled() {
-                                        return;
+                                        break;
                                     }
                                     drain_and_persist(
                                         &listener_gate,
@@ -1573,7 +1594,7 @@ impl TaskListSync {
                         // pulled past `recv` when the cancel lands must not merge either.
                         let _section = listener_lifecycle.lock().await;
                         if listener_cancel.is_cancelled() {
-                            return;
+                            break;
                         }
                         // Held deltas drain before this newer one is admitted: the LWW
                         // registers are order-sensitive, and draining here lets traffic
@@ -1663,26 +1684,34 @@ impl TaskListSync {
                     }
                 }
             }
+            if listener_unsubscribe.load(std::sync::atomic::Ordering::Acquire) {
+                sub.close_and_unsubscribe().await;
+            }
+            listener_sub_released.send_modify(|n| *n += 1);
         }));
 
         let mut ownership_sub = self.pubsub.subscribe(self.ownership_topic()).await;
         let ownership_list = Arc::clone(&self.task_list);
         let ownership_cancel = self.cancel.clone();
+        let ownership_unsubscribe = Arc::clone(&self.unsubscribe_on_cancel);
+        let ownership_sub_released = Arc::clone(&self.sub_loops_released);
         let ownership_lifecycle = Arc::clone(&self.lifecycle);
         let ownership_gate = Arc::clone(&self.ingest_gate);
         let ownership_persist = self.persist_ctx();
         let ownership_changes = Arc::clone(&self.change_sink);
         let ownership_protector = self.protector.get().cloned();
         let ownership_local_peer = self.local_peer_id;
+        self.started_sub_loops
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         spawn(Box::pin(async move {
             loop {
                 let msg = tokio::select! {
                     biased;
-                    () = ownership_cancel.cancelled() => return,
+                    () = ownership_cancel.cancelled() => break,
                     msg = ownership_sub.recv() => msg,
                 };
                 let Some(msg) = msg else {
-                    return;
+                    break;
                 };
                 let Some(sender_agent) = msg.sender else {
                     continue;
@@ -1723,7 +1752,7 @@ impl TaskListSync {
                 }
                 let _section = ownership_lifecycle.lock().await;
                 if ownership_cancel.is_cancelled() {
-                    return;
+                    break;
                 }
                 if let Some(gate) = ownership_gate.gate() {
                     if gate.suspended().await {
@@ -1766,6 +1795,10 @@ impl TaskListSync {
                     }
                 }
             }
+            if ownership_unsubscribe.load(std::sync::atomic::Ordering::Acquire) {
+                ownership_sub.close_and_unsubscribe().await;
+            }
+            ownership_sub_released.send_modify(|n| *n += 1);
         }));
 
         let mut sync_sub = self.pubsub.subscribe(self.state_sync_topic()).await;
@@ -1776,9 +1809,13 @@ impl TaskListSync {
         let sync_topic = self.state_sync_topic();
         let responder_served = Arc::clone(&served_evidence);
         let responder_cancel = self.cancel.clone();
+        let responder_unsubscribe = Arc::clone(&self.unsubscribe_on_cancel);
+        let responder_sub_released = Arc::clone(&self.sub_loops_released);
         let local_peer_id = self.local_peer_id;
         let responder_protector = self.protector.get().cloned();
         let responder_serve_gate = self.serve_gate.get().cloned();
+        self.started_sub_loops
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         spawn(Box::pin(async move {
             // One full-state response per cooldown window. A request inside the
             // window gets no response and no marker: a marker must witness a real
@@ -1789,14 +1826,14 @@ impl TaskListSync {
                     // This loop only publishes and never mutates the CRDT, so it takes
                     // no lifecycle fence.
                     biased;
-                    () = responder_cancel.cancelled() => return,
+                    () = responder_cancel.cancelled() => break,
                     msg = sync_sub.recv() => msg,
                 };
                 let Some(msg) = msg else {
                     // Without the side topic no `StateServed` evidence can arrive and
                     // the requester could never stop: cancel the sibling loops.
                     responder_cancel.cancel();
-                    return;
+                    break;
                 };
                 let Ok(sync_msg) = crate::wire_compat::decode_bincode::<TaskListSyncMessage>(
                     "TaskListSyncMessage",
@@ -1949,6 +1986,10 @@ impl TaskListSync {
                     }
                 }
             }
+            if responder_unsubscribe.load(std::sync::atomic::Ordering::Acquire) {
+                sync_sub.close_and_unsubscribe().await;
+            }
+            responder_sub_released.send_modify(|n| *n += 1);
         }));
 
         // A first-time joiner has no other way to learn tasks written before it
@@ -2074,6 +2115,47 @@ impl TaskListSync {
     pub async fn cancel_sync_and_drain(&self) {
         self.cancel.cancel();
         drop(self.lifecycle.lock().await);
+    }
+
+    /// Cancel sync loops, drain any in-flight receive section, permanently
+    /// revoke snapshot persistence, and wait for this sync's topic
+    /// subscriptions to unsubscribe if no other local subscriber remains on
+    /// those topics.
+    pub async fn cancel_sync_drain_and_unsubscribe(&self) {
+        self.unsubscribe_on_cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.cancel_sync_and_drain().await;
+        self.revoke_persistence().await;
+        let target = self
+            .started_sub_loops
+            .load(std::sync::atomic::Ordering::Acquire);
+        if target > 0 {
+            let mut rx = self.sub_loops_released.subscribe();
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                rx.wait_for(|count| *count >= target),
+            )
+            .await;
+        }
+        self.pubsub.unsubscribe_if_unused(&self.topic).await;
+        self.pubsub
+            .unsubscribe_if_unused(&self.state_sync_topic())
+            .await;
+        self.pubsub
+            .unsubscribe_if_unused(&self.ownership_topic())
+            .await;
+    }
+
+    /// Permanently revoke on-disk snapshot persistence under the persist gate
+    /// mutex. Any persist already inside the gate completes before this
+    /// returns; every subsequent persist fails closed without touching disk.
+    pub async fn revoke_persistence(&self) {
+        if let Some(ctx) = self.persist_ctx() {
+            let mut gate = ctx.gate.lock().await;
+            gate.revoked = true;
+            ctx.degraded
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 
     #[cfg(test)]
@@ -2202,7 +2284,7 @@ impl TaskListSync {
             *guard = Some(Arc::new(TaskPersistCtx {
                 storage,
                 list_id,
-                gate: tokio::sync::Mutex::new(None),
+                gate: tokio::sync::Mutex::new(TaskPersistGate::default()),
                 degraded: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
                 persisted: tokio::sync::watch::Sender::new(0),

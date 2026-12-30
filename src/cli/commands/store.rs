@@ -130,6 +130,15 @@ pub async fn rm(
     client.run_delete(&rm_path(store_id, key, absent)?).await
 }
 
+/// `x0x store delete` — DELETE /stores/:id.
+pub async fn delete(client: &DaemonClient, store_id: &str) -> Result<()> {
+    client.run_delete(&store_path(store_id)?).await
+}
+
+fn store_path(store_id: &str) -> Result<String> {
+    Ok(format!("/stores/{}", encode_segment(store_id)?))
+}
+
 fn keys_path(store_id: &str) -> Result<String> {
     Ok(format!("/stores/{}/keys", encode_segment(store_id)?))
 }
@@ -174,6 +183,7 @@ mod tests {
     fn group_store_ids_stay_one_path_segment() {
         let id = "x0x/group/abc/kv/wiki";
         let encoded = "x0x%2Fgroup%2Fabc%2Fkv%2Fwiki";
+        assert_eq!(store_path(id).unwrap(), format!("/stores/{encoded}"));
         assert_eq!(keys_path(id).unwrap(), format!("/stores/{encoded}/keys"));
         assert_eq!(
             key_path(id, "a/b c").unwrap(),
@@ -282,6 +292,17 @@ mod tests {
         let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
         let result = get(&client, "store-1", "my-key").await;
         assert!(result.is_ok(), "get should succeed: {:?}", result);
+    }
+
+    #[tokio::test]
+    async fn delete_encodes_store_id_as_one_segment() {
+        let (url, _shutdown, captured) =
+            start_capturing_mock_server(serde_json::json!({"ok": true, "id": "s"})).await;
+        let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
+        delete(&client, "x0x/group/abc/kv/wiki").await.unwrap();
+        let reqs = captured.lock().unwrap().clone();
+        let (path, _) = reqs.iter().find(|(path, _)| path != "/health").unwrap();
+        assert_eq!(path, "/stores/x0x%2Fgroup%2Fabc%2Fkv%2Fwiki");
     }
 
     #[tokio::test]

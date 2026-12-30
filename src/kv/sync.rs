@@ -1870,6 +1870,9 @@ pub struct KvStoreSync {
     /// is active. Used by `reap_pruned_retained_images` to suppress post-heal
     /// repair requests (beacons own post-convergence repair).
     parked_converged: Arc<std::sync::atomic::AtomicBool>,
+    unsubscribe_on_cancel: Arc<std::sync::atomic::AtomicBool>,
+    started_sub_loops: std::sync::atomic::AtomicUsize,
+    sub_loops_released: Arc<tokio::sync::watch::Sender<usize>>,
     #[cfg(test)]
     retained_publish_test: Arc<std::sync::Mutex<RetainedPublishTestState>>,
     #[cfg(test)]
@@ -2114,6 +2117,9 @@ impl KvStoreSync {
             retained_pages: Arc::new(std::sync::Mutex::new(RetainedPagePool::default())),
             retained_image_repair: Arc::new(std::sync::Mutex::new(RetainedImageRepair::default())),
             parked_converged: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            unsubscribe_on_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            started_sub_loops: std::sync::atomic::AtomicUsize::new(0),
+            sub_loops_released: Arc::new(tokio::sync::watch::channel(0).0),
             #[cfg(test)]
             retained_publish_test: Arc::new(std::sync::Mutex::new(
                 RetainedPublishTestState::default(),
@@ -3511,6 +3517,19 @@ impl KvStoreSync {
         }
     }
 
+    /// Permanently revoke snapshot persistence for this sync.
+    ///
+    /// Any in-flight write inside `write_if_owner` finishes before this
+    /// returns; every later `persist()` or `ensure_durable()` fails closed
+    /// with [`KvError::SnapshotSuperseded`] without touching disk.
+    pub fn revoke_persistence(&self) {
+        if let Some(ctx) = self.persist_ctx() {
+            ctx.owner.revoke();
+            ctx.degraded
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     /// True while the last snapshot attempt failed and no retry has
     /// succeeded. Local writes are refused in this state (fail-closed).
     pub fn durability_degraded(&self) -> bool {
@@ -3660,6 +3679,8 @@ impl KvStoreSync {
 
         let loop_persist_ctx = persist_ctx.clone();
         let listener_cancel = self.cancel.clone();
+        let listener_unsubscribe = Arc::clone(&self.unsubscribe_on_cancel);
+        let listener_sub_released = Arc::clone(&self.sub_loops_released);
         let listener_lifecycle = Arc::clone(&self.lifecycle);
         #[cfg(test)]
         let listener_receive_merged_test = Arc::clone(&self.receive_merged_test);
@@ -3873,7 +3894,7 @@ impl KvStoreSync {
                 // further page. A second attempt waits out the holder
                 // cooldown. This is not the ADR 0092 digest beacon.
                 if listener_cancel.is_cancelled() {
-                    return;
+                    break;
                 }
                 if matches!(
                     reap_pruned_retained_images(&RetainedPruneRepair {
@@ -3902,7 +3923,7 @@ impl KvStoreSync {
                     .await,
                     RetainedRepairPoll::Cancelled
                 ) {
-                    return;
+                    break;
                 }
                 let retry_at = lock_retained_repair(&listener_repair).retry_deadline();
                 let prune_at = listener_pages
@@ -3942,7 +3963,7 @@ impl KvStoreSync {
                     // cancel_sync tears down every loop (round-4 review) —
                     // recv alone would keep this listener alive until
                     // daemon shutdown.
-                    () = listener_cancel.cancelled() => return,
+                    () = listener_cancel.cancelled() => break,
                     () = &mut retry_wait, if retry_at.is_some() => continue,
                     () = &mut prune_wait, if prune_at.is_some() => continue,
                     msg = sub.recv() => msg,
@@ -3955,7 +3976,7 @@ impl KvStoreSync {
                     // finding: a dead sibling must not leave the requester
                     // chattering at capped cadence forever).
                     listener_cancel.cancel();
-                    return;
+                    break;
                 };
                 if msg.topic != main_topic {
                     // Cross-topic replay defense: ignore envelopes not on our
@@ -3970,7 +3991,7 @@ impl KvStoreSync {
                 // ratchet that must reach its persist/rollback.
                 let _lifecycle = listener_lifecycle.lock().await;
                 if listener_cancel.is_cancelled() {
-                    return;
+                    break;
                 }
                 // #341 Phase B: an encrypted store takes the SEALED path —
                 // the payload is an EncryptedKvStoreRecordV1, and a plaintext
@@ -4200,7 +4221,12 @@ impl KvStoreSync {
                     }
                 }
             }
+            if listener_unsubscribe.load(Ordering::Acquire) {
+                sub.close_and_unsubscribe().await;
+            }
+            listener_sub_released.send_modify(|n| *n += 1);
         };
+        self.started_sub_loops.fetch_add(1, Ordering::AcqRel);
         #[cfg(test)]
         let listener_loop = TrackedLoopFuture::wrap(listener_loop_exits, listener_loop);
         spawn(Box::pin(listener_loop));
@@ -4230,6 +4256,8 @@ impl KvStoreSync {
         let local_agent_id = self.local_agent_id;
         let responder_served = Arc::clone(&served_evidence);
         let responder_cancel = self.cancel.clone();
+        let responder_unsubscribe = Arc::clone(&self.unsubscribe_on_cancel);
+        let responder_sub_released = Arc::clone(&self.sub_loops_released);
         let responder_parked_converged = Arc::clone(&self.parked_converged);
         let responder_lifecycle = Arc::clone(&self.lifecycle);
         // Encrypted-path handles (#341 Phase B): Some together whenever the
@@ -4281,7 +4309,7 @@ impl KvStoreSync {
                     // Cancel-first (#757), as in the listener above.
                     biased;
                     // cancel_sync tears down every loop (round-4 review).
-                    () = responder_cancel.cancelled() => return,
+                    () = responder_cancel.cancelled() => break,
                     msg = sync_sub.recv() => ResponderEvent::Message(msg),
                     () = &mut serve_wait, if serve_deadline.is_some() => ResponderEvent::ServeDue,
                 };
@@ -4521,7 +4549,7 @@ impl KvStoreSync {
                     // could never legitimately stop — self-cancel so it
                     // (and the sibling loops) never outlive the responder.
                     responder_cancel.cancel();
-                    return;
+                    break;
                 };
                 if msg.topic != sync_topic {
                     // Cross-topic replay defense (see start_with_spawner).
@@ -5001,7 +5029,7 @@ impl KvStoreSync {
                         // network and never mutate the store.
                         let _lifecycle = responder_lifecycle.lock().await;
                         if responder_cancel.is_cancelled() {
-                            return;
+                            break;
                         }
                         let learned = {
                             let mut s = responder_store.write().await;
@@ -5041,7 +5069,12 @@ impl KvStoreSync {
                     }
                 }
             }
+            if responder_unsubscribe.load(Ordering::Acquire) {
+                sync_sub.close_and_unsubscribe().await;
+            }
+            responder_sub_released.send_modify(|n| *n += 1);
         };
+        self.started_sub_loops.fetch_add(1, Ordering::AcqRel);
         #[cfg(test)]
         let responder_loop = TrackedLoopFuture::wrap(responder_loop_exits, responder_loop);
         spawn(Box::pin(responder_loop));
@@ -5434,6 +5467,27 @@ impl KvStoreSync {
     pub async fn cancel_sync_and_drain(&self) {
         self.cancel.cancel();
         drop(self.lifecycle.lock().await);
+    }
+
+    /// Cancel sync loops, drain any in-flight receive section, and wait for
+    /// this sync's topic subscriptions to unsubscribe if no other local
+    /// subscriber remains on those topics.
+    pub async fn cancel_sync_drain_and_unsubscribe(&self) {
+        self.unsubscribe_on_cancel.store(true, Ordering::Release);
+        self.cancel_sync_and_drain().await;
+        let target = self.started_sub_loops.load(Ordering::Acquire);
+        if target > 0 {
+            let mut rx = self.sub_loops_released.subscribe();
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                rx.wait_for(|count| *count >= target),
+            )
+            .await;
+        }
+        self.pubsub.unsubscribe_if_unused(&self.topic).await;
+        self.pubsub
+            .unsubscribe_if_unused(&self.state_sync_topic())
+            .await;
     }
 
     /// Wait until the plaintext listener has merged one remote delta and is

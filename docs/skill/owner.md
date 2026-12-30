@@ -13,9 +13,9 @@ An owned install provisions one **Home** at first daemon start only if it has bo
 - Membership = the owner's agents only. The owner speaks through the **primary agent** (the founding member); group messages stay agent-signed.
 
 ```bash
-x0x home                                       # group id, primary agent, members, warnings
+x0x home                       # group id, primary agent, members, warnings
 curl "http://$API/home" -H "Authorization: Bearer $TOKEN"
-x0x home rename "David's Home"                 # renamable (sealed state update)
+x0x home rename "David's Home" # renamable (sealed state update)
 ```
 
 Home always keeps ≥1 agent placed `Roaming` — nominal in v1 while the move ceremony is gated off ([SKILL.md](../../SKILL.md) §5.2).
@@ -36,11 +36,9 @@ Home always keeps ≥1 agent placed `Roaming` — nominal in v1 while the move c
 
 `"elsewhere"` is a `200`, not a `404`. `next_step` is carried on **both** `adoption_pending` and `elsewhere`, never on `local`.
 
-Seating is **owner-driven and never inferred**. Run it on the device that holds the canonical Home:
+Seating is **owner-driven and never inferred** — run it on the canonical-Home device. The joining device must share the **same owner** (Home admission requires a valid certificate chaining to that owner; another owner can never be admitted).
 
-Before seating works, the joining device must already be **owned by the same owner**. Home admission is `GroupAdmission::OwnerCertified(UserId)`, so the joiner needs a current certificate chaining to this Home's owner; an install with a different owner id can never be admitted.
-
-Human-managed ([*Linking your machines*](https://github.com/saorsa-labs/x0x/blob/main/README.md#linking-your-machines)): install the same owner key across N machines offline by running `x0x user-id create --recover` (or `x0x setup --recover`) in your terminal with your 24-word recovery phrase (no pairing step for the key), or copy `user.key` (mode `600`) for random-key installs. Bare `x0x user-id create` and `x0x setup --yes` (with stderr warning) create a phrase-less random key (different owner); run `x0x user-id create --phrase` or `x0x setup --new-owner` in your terminal for a recoverable owner — agents never handle recovery phrases. Note: a recovered machine starting isolated >90 s may provision a separate Home (#824).
+Human-managed ([*Linking your machines*](https://github.com/saorsa-labs/x0x/blob/main/README.md#linking-your-machines)): install the same owner key across N machines offline via `x0x user-id create --recover` (or `x0x setup --recover`) in your terminal with your 24-word phrase, or copy `user.key` (`0600`) for random-key installs. Bare `x0x user-id create` and `x0x setup --yes` create a phrase-less random key (different owner); use `--phrase` or `x0x setup --new-owner` for a recoverable owner — agents never handle recovery phrases. Note: a recovered machine starting isolated >90 s may provision a separate Home (#824).
 
 **Cross-owner friends and key backup:** a `known` contact's cross-owner DMs wait as DM requests until your human accepts, issues `x0x grant dm` (messages only, no wake unless a harness is named), or raises trust (`trusted` also allows harness wakes). See [grant-dm-access.md](https://github.com/saorsa-labs/x0x/blob/main/docs/grant-dm-access.md#friends-trust-verified-senders-wake-limits-and-key-backup) for verified senders, wake limits, and phrase-less `user.key` backup (`x0x user-id adopt`).
 
@@ -50,12 +48,7 @@ Human-managed ([*Linking your machines*](https://github.com/saorsa-labs/x0x/blob
 - Home seating, enrollment and sync of the device follow the usual steps, run on the device with `user.key`.
 - x0x has no owner-key rotation. If the device with `user.key` is lost, the owner identity is lost or compromised: create a new one and tell your contacts.
 
-Then, on the seating device:
-
-- read the joining device's agent id there with `x0x agent` (it must be a different agent);
-- use the **durable** `api-token` from the canonical device's data dir ([Operations](operations.md)), not a session token.
-
-`x0x home seat` mints an invite and nothing more: it does not copy keys, enroll machines, issue certificates, or deliver the invite. Owner keys are never auto-generated or auto-rotated — replacing one is the explicit `x0x user-id create --rotate-owner` (`--force` if foreign/unreadable; [SKILL.md](../../SKILL.md) §2).
+On the seating device, read the joining device's different agent id (`x0x agent`) and use the canonical device's **durable** `api-token` ([Operations](operations.md)), not a session token. `x0x home seat` only mints an invite (no key copy, enrollment, cert issue, or delivery). Owner keys are never auto-generated or auto-rotated — replacing one requires `x0x user-id create --rotate-owner` (`--force` if foreign/unreadable; [SKILL.md](../../SKILL.md) §2).
 
 ```bash
 # On the CANONICAL device, as the human, with the DURABLE token (not a session token):
@@ -68,11 +61,11 @@ x0x home seat <64-lowercase-hex agent id of the OTHER device>
 - It mints an **addressed** invite (`intended_joiner` bound to that one agent) and returns `owner_user_id` plus a `join_hint`. The response carries **`"seated": false`** — a mint is an OFFER, not a seat.
 - The named device then joins with the **owner pin explicitly set**: `x0x group join <invite> --home --owner <owner_user_id>`. An unpinned Home join can be answered by any group.
 
-Adoption is only complete once that join is accepted and the joiner observes its own `MemberAdded`; a `pending` join is in-memory only and does not survive a restart (see the paragraph above). **A `200` from `x0x home seat` is not completion, and neither is a `pending` join — the durable proof is the joiner still seated after a restart.**
+Adoption completes only after the joiner observes its own `MemberAdded`; **neither `200` from `x0x home seat` nor a `pending` join (in-memory only) is completion — durable proof is staying seated after a restart.**
 
-Duplicate Homes are listed read-only under `duplicates` in `GET /home`, with `retirement: "manual_only"` and `evidence_against_deletion`. **Automatic retirement is not implemented, and an empty blocker list is not permission to delete** — nothing infers that a duplicate is safe to remove.
+Duplicate Homes appear read-only under `duplicates` in `GET /home` (`retirement: "manual_only"`, `evidence_against_deletion`). **Auto-retirement is unimplemented, and an empty blocker list is not permission to delete.**
 
-Not yet runtime-accepted: #449 stays open until the seating command is shipped, reviewed and proven at runtime. No multi-device convergence claim is made here.
+#449 stays open until seating is runtime-proven; no multi-device convergence claim is made.
 
 ### 3.2 Sub-agents via the harness (ADR-0039)
 
@@ -104,9 +97,7 @@ curl -X POST "http://$API/owner/riders" -H "Authorization: Bearer $TOKEN" -H "Co
 # -> {token, token_id, expires_at_unix} — lives ≤90 days, default 7
 ```
 
-`groups` is the rider's COMPLETE grant list — **there is no implicit Home grant**: list the Home group id to let a rider reach Home. The delegation you sign must cover exactly the same groups. Max 32 granted groups.
-
-`--store <gid>:<name>:ro|rw` (body `stores`) grants an open store's keys.
+`groups` (max 32) is the complete grant list — **no implicit Home grant** (include Home's gid explicitly) and the signed delegation must match it exactly. `--store <gid>:<name>:ro|rw` (body `stores`) grants an open store's keys.
 
 ### 3.3 What a rider CAN and CANNOT do
 

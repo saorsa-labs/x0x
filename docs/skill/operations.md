@@ -18,21 +18,15 @@ Bootstrap peers: 4 global nodes by default; override with `bootstrap_peers = [..
 ### 7.2 Self-update
 
 ```bash
-curl "http://$API/upgrade" -H "Authorization: Bearer $TOKEN"           # DAEMON surface: GET /upgrade (check)
-curl -X POST "http://$API/upgrade/apply" -H "Authorization: Bearer $TOKEN"   # install
-x0x upgrade --apply                 # authenticated daemon install
-x0x upgrade --check                 # GitHub check; also local /health
+curl "http://$API/upgrade" -H "Authorization: Bearer $TOKEN"        # GET /upgrade (check)
+curl -X POST "http://$API/upgrade/apply" -H "Authorization: Bearer $TOKEN" # install
+x0x upgrade --apply # authenticated daemon install
+x0x upgrade --check # GitHub check; also local /health
 ```
 
-`x0x upgrade --apply` uses authenticated `POST /upgrade/apply`. The daemon is the sole binary writer; apply fails without one.
+`x0x upgrade --apply` calls authenticated `POST /upgrade/apply`; the daemon is the sole binary writer. Bare `x0x upgrade` and `--force` alone do not install. `--check` reads GitHub and local `/health` (`--api`/`--name`, read-only); `--check --force` reports an update only if newer than this CLI (`--force` never bypasses daemon checks). `x0xd --check-updates` reports only.
 
-Bare `x0x upgrade` and `--force` alone do not install. `--check` reads GitHub
-and local `/health` (`--api` or `--name`); precedes `--apply`; read-only.
-`--check --force` reports an update only when the release is newer
-than this CLI. `--force` cannot bypass daemon apply checks.
-`x0xd --check-updates` only reports; it installs neither binaries nor SKILL.md.
-
-Daemon REST owns install/restart. `[update] enabled = false` disables daemon updates (`GET /upgrade` → `{"update_available":false,"reason":"updates disabled"}`). `--skip-update-check` disables self-update install/restart including `POST /upgrade/apply` (`"self-update disabled for this process"`); both must allow an apply. Verified-release manifests only. See [upgrade-system.md](https://github.com/saorsa-labs/x0x/blob/main/docs/upgrade-system.md).
+Daemon REST owns install/restart. `[update] enabled = false` disables daemon updates (`reason:"updates disabled"`). `--skip-update-check` disables self-update install/restart including `POST /upgrade/apply` (`"self-update disabled for this process"`); both must allow an apply. Verified-release manifests only: [upgrade-system.md](https://github.com/saorsa-labs/x0x/blob/main/docs/upgrade-system.md).
 
 > ℹ️ **Downgrade safety (#451, v0.41.0):** Home state lives in a sidecar; v0.40.x reads the legacy store without crash-looping (Home features wait until re-upgrade). Back up the data dir before upgrading an owned install.
 
@@ -70,9 +64,9 @@ All `/diagnostics/*` routes are bearer-authenticated `GET` snapshots (not SLAs; 
 | Daemon downgraded to v0.40.x on an owned install | #451 fixed in v0.41.0: the legacy store is readable, Home state waits in the sidecar | expected; Home features return on re-upgrade — keep a data-dir backup before upgrading |
 | `403 rider tokens are denied on this route` | deny-by-default rider scope (ADR-0039) | use a granted surface (`groups/:id/send`, `secure/encrypt`, `GET /history`) or act as the owner |
 | `403 ... Home must be delegated explicitly` | rider token's `groups` list lacks the Home gid (no implicit grant) | re-mint the token with the Home group id in `groups` (and in the signed capability) |
-| `409` on `/owner/*` or `/sync/*` | install has no owner key | human runs `x0x user-id create --phrase` (new owner) or `x0x user-id create --recover` (existing owner) in their own terminal (agent-driven setup stays phrase-less with a random key), restart daemon |
-| `404 no placement record cached` on `GET /owner/agents/:id/placement` | durable-owner gated (`403` for session token), reads cached placement only (no owner-key check) | create/recover the owner key (per row above) where THIS daemon loads it (`~/.x0x/user.key`, `--name <name>` → `~/.x0x-<name>/user.key`, or explicit `<user_key_path>`/`<identity_dir>/user.key`, no `~/.x0x` fallback), restart, run `x0x owner placement` to lazy-mint, then retry |
-| `501` on `/agent/move*` | ceremony gated off in v1 | leave it off; placements don't move (founding Home agent is nominally Roaming, inert) |
+| `409` on `/owner/*` or `/sync/*` | no owner key | human runs `x0x user-id create --phrase` or `--recover` in their terminal (agent setup uses random key), restart daemon |
+| `404 no placement record cached` on `GET /owner/agents/:id/placement` | durable-owner gated (`403` for session token), reads cache only | create/recover owner key where this daemon loads it (`~/.x0x/user.key`, `--name <n>` → `~/.x0x-<n>/user.key`, or explicit `user_key_path`/`identity_dir`, no `~/.x0x` fallback), restart, run `x0x owner placement`, retry |
+| `501` on `/agent/move*` | ceremony gated off in v1 | leave off; placements don't move (founding Home agent is nominally Roaming) |
 | Join then immediate post → `403 members-only` | membership commits asynchronously | `x0x group join --wait`, or wait for `group.join_status` with `membership_state` `active` on `/events` |
 | `sub-agent lacks the required roster role` | rider scope granted but sub-agent not a member | add the sub-agent to the group (TreeKEM adds need its key package) |
 | `recipient_ack_semantics_unavailable` (same fleet) | peer capability advert not cached | daemon publishes ONE bounded refresh before refusing; if 409 recurs, YOU retry (not auto-retried); check `/diagnostics/dm` |
