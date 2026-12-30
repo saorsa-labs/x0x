@@ -2526,16 +2526,17 @@ Precedence order for `name_source` (first non-empty sanitised source wins):
 | `hex` | First 8 lowercase hex characters of `agent_id`. |
 
 Every `display_name` (including user labels) has ANSI escapes, control
-characters and Unicode format/bidi characters stripped, whitespace collapsed,
-and UTF-8 length capped at 128 bytes on a character boundary; if nothing
-remains, derivation falls through to the next source. Stored labels are never
-rewritten.
+characters, Unicode format/bidi characters and blank-looking invisible filler
+characters (such as Braille blank, Hangul fillers, Khmer inherent vowels and
+the combining grapheme joiner) stripped, whitespace collapsed, and UTF-8 length
+capped at 128 bytes on a character boundary; if nothing remains, derivation
+falls through to the next source. Stored labels are never rewritten.
 
 `name_conflict` compares claimed names (`advertised`, `card`, `group`,
 `legacy_label`) against each other and against local names (the local profile
 names, enrolled own-machine names, owner petnames and other non-blocked
-contacts' `user_label`s) after NFKC normalisation, format-character stripping
-and case-folding. Lookalike characters from different scripts (cross-script
+contacts' `user_label`s) after NFKC normalisation, format and invisible-filler
+stripping, and case-folding. Lookalike characters from different scripts (cross-script
 homoglyphs) are not fully caught. A `user_label`, `own_machine` name, or local
 name is never marked because of another contact's claim. Contacts sharing a
 verified owner or running on one of the user's own machines do not conflict

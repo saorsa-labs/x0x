@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! End-to-end daemon/API tests for automatic contact display naming (x0x #2977).
 
 use super::*;
