@@ -9,7 +9,9 @@ use x0x_api::harness::{
 use x0x_identity::identity::AgentKeypair;
 use x0x_identity::rider::{sign_rider_delegation_v2, sign_rider_delegation_v3, RiderStoreClaim};
 
-use crate::http::{build_http_client, resolve_base_url, DIRECT_SEND_TIMEOUT};
+use crate::http::{
+    build_http_client, resolve_base_url, resolve_base_url_in_instance_dir, DIRECT_SEND_TIMEOUT,
+};
 
 const REFRESH_LEAD_SECS: u64 = 7 * 86_400;
 const DEFAULT_TTL_DAYS: u64 = 30;
@@ -71,13 +73,45 @@ pub fn validate_label(label: &str) -> Result<()> {
 }
 
 /// Resolve the local x0x data directory without reading `api-token`.
+///
+/// Precedence: `X0X_HOME` (non-empty) > platform default (`<dirs::data_dir()>/x0x[-<instance>]`).
+/// Prefer [`resolve_data_dir_with`] when an explicit `--data-dir` flag may be present.
 pub fn resolve_data_dir(instance: Option<&str>) -> Result<PathBuf> {
-    if let Ok(home) = std::env::var("X0X_HOME") {
-        if !home.is_empty() {
-            return Ok(PathBuf::from(home));
-        }
+    resolve_data_dir_with(None, instance)
+}
+
+/// Resolve the local x0x data directory without reading `api-token`.
+///
+/// Precedence: explicit `data_dir_override` (`--data-dir`) > `X0X_HOME` (non-empty)
+/// > platform default (`<dirs::data_dir()>/x0x[-<instance>]`).
+pub fn resolve_data_dir_with(
+    data_dir_override: Option<&Path>,
+    instance: Option<&str>,
+) -> Result<PathBuf> {
+    let x0x_home = std::env::var("X0X_HOME").ok();
+    resolve_data_dir_from(data_dir_override, x0x_home.as_deref(), instance, || {
+        dirs::data_dir().context("cannot determine x0x data directory")
+    })
+}
+
+/// Pure data-directory precedence resolver:
+/// `data_dir_override` > `x0x_home` > `<default_data_root()>/x0x[-<instance>]`.
+pub fn resolve_data_dir_from<F>(
+    data_dir_override: Option<&Path>,
+    x0x_home: Option<&str>,
+    instance: Option<&str>,
+    default_data_root: F,
+) -> Result<PathBuf>
+where
+    F: FnOnce() -> Result<PathBuf>,
+{
+    if let Some(dir) = data_dir_override.filter(|p| !p.as_os_str().is_empty()) {
+        return Ok(dir.to_path_buf());
     }
-    let base = dirs::data_dir().context("cannot determine x0x data directory")?;
+    if let Some(home) = x0x_home.filter(|s| !s.is_empty()) {
+        return Ok(PathBuf::from(home));
+    }
+    let base = default_data_root()?;
     let dir_name = match instance {
         Some(n) => format!("x0x-{n}"),
         None => "x0x".to_string(),
@@ -90,6 +124,19 @@ pub fn resolve_daemon_base_url(
     instance: Option<&str>,
     api_override: Option<&str>,
 ) -> Result<String> {
+    resolve_daemon_base_url_with(None, instance, api_override)
+}
+
+/// Resolve daemon base URL for rider-only commands, honoring an explicit
+/// `--data-dir` override when present.
+pub fn resolve_daemon_base_url_with(
+    data_dir_override: Option<&Path>,
+    instance: Option<&str>,
+    api_override: Option<&str>,
+) -> Result<String> {
+    if let Some(dir) = data_dir_override.filter(|p| !p.as_os_str().is_empty()) {
+        return resolve_base_url_in_instance_dir(instance, api_override, dir);
+    }
     let data_dir = dirs::data_dir().context("cannot determine data directory")?;
     resolve_base_url(instance, api_override, &data_dir)
 }
@@ -236,14 +283,23 @@ impl std::error::Error for RiderEventsHttpError {}
 
 impl RiderClient {
     pub fn open(instance: Option<&str>, api_override: Option<&str>, label: &str) -> Result<Self> {
+        Self::open_with_data_dir(None, instance, api_override, label)
+    }
+
+    pub fn open_with_data_dir(
+        data_dir_override: Option<&Path>,
+        instance: Option<&str>,
+        api_override: Option<&str>,
+        label: &str,
+    ) -> Result<Self> {
         validate_label(label)?;
         if api_override.is_some() {
             bail!(
                 "`--api` cannot be used with a local rider token; omit `--api` (or use `--name <instance>`) so the local rider token is never sent to another host or port"
             );
         }
-        let data_dir = resolve_data_dir(instance)?;
-        let base_url = resolve_daemon_base_url(instance, None)?;
+        let data_dir = resolve_data_dir_with(data_dir_override, instance)?;
+        let base_url = resolve_daemon_base_url_with(data_dir_override, instance, None)?;
         Self::open_in(data_dir, base_url, label)
     }
 
@@ -1013,5 +1069,66 @@ mod tests {
             body: "busy".to_string(),
         };
         assert!(!unavailable.is_too_many_requests());
+    }
+
+    #[test]
+    fn resolve_data_dir_precedence_data_dir_over_x0x_home_over_default() {
+        let default_root = || Ok(PathBuf::from("/default/share"));
+        let explicit = PathBuf::from("/explicit/data");
+
+        assert_eq!(
+            resolve_data_dir_from(Some(&explicit), Some("/env/home"), None, default_root)
+                .expect("resolve"),
+            explicit
+        );
+        assert_eq!(
+            resolve_data_dir_from(
+                Some(&explicit),
+                Some("/env/home"),
+                Some("alice"),
+                default_root
+            )
+            .expect("resolve"),
+            explicit
+        );
+
+        assert_eq!(
+            resolve_data_dir_from(Some(Path::new("")), Some("/env/home"), None, default_root)
+                .expect("resolve"),
+            PathBuf::from("/env/home")
+        );
+
+        assert_eq!(
+            resolve_data_dir_from(None, Some("/env/home"), Some("alice"), default_root)
+                .expect("resolve"),
+            PathBuf::from("/env/home")
+        );
+
+        assert_eq!(
+            resolve_data_dir_from(None, None, None, default_root).expect("resolve"),
+            PathBuf::from("/default/share/x0x")
+        );
+        assert_eq!(
+            resolve_data_dir_from(None, Some(""), Some("alice"), default_root).expect("resolve"),
+            PathBuf::from("/default/share/x0x-alice")
+        );
+    }
+
+    #[test]
+    fn rider_open_with_data_dir_reads_port_and_credentials_from_explicit_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("api.port"), "127.0.0.1:19876\n").expect("write port");
+        let state = sample_state("claude", 9, 1);
+        save_local_state(dir.path(), &state).expect("save state");
+        save_rider_token(dir.path(), "claude", "rider-tok-123").expect("save token");
+
+        let url = resolve_daemon_base_url_with(Some(dir.path()), None, None).expect("base url");
+        assert_eq!(url, "http://127.0.0.1:19876");
+
+        let rc = RiderClient::open_with_data_dir(Some(dir.path()), None, None, "claude")
+            .expect("open rider with explicit data dir");
+        assert_eq!(rc.data_dir(), dir.path());
+        assert_eq!(rc.base_url(), "http://127.0.0.1:19876");
+        assert_eq!(rc.label(), "claude");
     }
 }

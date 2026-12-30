@@ -637,3 +637,52 @@ async fn rekey_and_remove_fail_when_the_roster_cannot_be_read() -> Result<()> {
     assert_eq!(fx.role().await, None);
     Ok(())
 }
+
+#[tokio::test]
+async fn h2_warning_names_searched_directory_and_missing_files_while_matching_dir_is_quiet(
+) -> Result<()> {
+    let fx = Fixture::new().await?;
+
+    let (problems, warnings) = fx.enrol_with_problems().await?;
+    assert_eq!(problems, SeatProblems::default(), "{warnings:?}");
+    assert!(
+        !warnings
+            .iter()
+            .any(|w| w.contains("could not read the seated keys")),
+        "matching dir must not emit seated-keys warning: {warnings:?}"
+    );
+
+    let mut matching_warnings = Vec::new();
+    let (_, matching_problems) = rekey_all_in_dir(&fx.client, fx.data_dir.path(), &mut |w| {
+        matching_warnings.push(w)
+    })
+    .await?;
+    assert_eq!(
+        matching_problems,
+        SeatProblems::default(),
+        "{matching_warnings:?}"
+    );
+    assert!(
+        matching_warnings.is_empty(),
+        "matching dir sweep must emit no warnings: {matching_warnings:?}"
+    );
+
+    let wrong_dir = tempfile::tempdir()?;
+    let mut wrong_warnings = Vec::new();
+    let (_, wrong_problems) = rekey_all_in_dir(&fx.client, wrong_dir.path(), &mut |w| {
+        wrong_warnings.push(w)
+    })
+    .await?;
+    assert_eq!(wrong_problems.unverified, 1, "{wrong_warnings:?}");
+    let searched = wrong_dir.path().display().to_string();
+    assert!(
+        wrong_warnings.iter().any(|w| {
+            w.contains(&searched)
+                && w.contains("home-suite-groups.json")
+                && w.contains("named_groups.json")
+                && w.contains("--data-dir")
+        }),
+        "expected warning naming searched dir {searched:?} and missing files, got: {wrong_warnings:?}"
+    );
+    Ok(())
+}

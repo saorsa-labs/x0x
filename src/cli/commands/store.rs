@@ -61,6 +61,7 @@ pub async fn join(
     topic: &str,
     owner: Option<&str>,
     policy: Option<&str>,
+    wait_ms: Option<u64>,
 ) -> Result<()> {
     client.ensure_running().await?;
     // `expected_owner` omitted = owner-free join (self_keyed directory
@@ -71,6 +72,9 @@ pub async fn join(
     }
     if let Some(policy) = policy {
         body["policy"] = serde_json::json!(policy);
+    }
+    if let Some(wait_ms) = wait_ms {
+        body["wait_ms"] = serde_json::json!(wait_ms);
     }
     let resp = client
         .post(&format!("/stores/{}/join", encode_segment(topic)?), &body)
@@ -227,10 +231,10 @@ mod tests {
         let (url, _shutdown, captured) =
             start_capturing_mock_server(serde_json::json!({"ok": true})).await;
         let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
-        join(&client, "topic-x", None, Some("self_keyed"))
+        join(&client, "topic-x", None, Some("self_keyed"), None)
             .await
             .unwrap();
-        join(&client, "topic-y", Some(&"aa".repeat(32)), None)
+        join(&client, "topic-y", Some(&"aa".repeat(32)), None, Some(5000))
             .await
             .unwrap();
         let reqs = captured.lock().unwrap().clone();
@@ -244,12 +248,17 @@ mod tests {
             b1.get("expected_owner").is_none(),
             "owner-free join must omit expected_owner"
         );
+        assert!(
+            b1.get("wait_ms").is_none(),
+            "join without wait must omit wait_ms"
+        );
         let (_, b2) = reqs
             .iter()
             .find(|(p, _)| p == "/stores/topic-y/join")
             .unwrap();
         assert_eq!(b2["expected_owner"], "aa".repeat(32));
         assert!(b2.get("policy").is_none());
+        assert_eq!(b2["wait_ms"], 5000);
     }
     #[tokio::test]
     async fn join_keeps_a_slash_bearing_topic_one_segment() {
@@ -257,7 +266,7 @@ mod tests {
             start_capturing_mock_server(serde_json::json!({"ok": true})).await;
         let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
         let topic = "x0x/group/abc/kv/wiki";
-        join(&client, topic, None, None).await.unwrap();
+        join(&client, topic, None, None, None).await.unwrap();
         let reqs = captured.lock().unwrap().clone();
         let (path, _) = reqs.iter().find(|(path, _)| path != "/health").unwrap();
         assert_eq!(path, "/stores/x0x%2Fgroup%2Fabc%2Fkv%2Fwiki/join");

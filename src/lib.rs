@@ -36381,6 +36381,11 @@ impl std::fmt::Debug for KvStoreHandle {
 }
 
 impl KvStoreHandle {
+    /// Wait up to `timeout` for this store's initial sync state to arrive.
+    pub async fn wait_for_initial_sync(&self, timeout: std::time::Duration) -> bool {
+        self.sync.wait_for_initial_sync(timeout).await
+    }
+
     /// Cumulative local state-sync counters for this open store.
     pub fn state_sync_snapshot(&self) -> kv::sync::StateSyncSnapshot {
         self.sync.state_sync_snapshot()
@@ -37349,6 +37354,7 @@ impl KvStoreHandle {
             if let Some(sender) = writer {
                 self.sync.note_joined_peer(sender);
             }
+            self.sync.note_initial_sync_arrived();
         }
         self.sync.note_change(kv::KvChangeOrigin::Remote);
         // Direct-delivery deltas mutate state just like the gossip receive
