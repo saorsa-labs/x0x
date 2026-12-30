@@ -256,15 +256,18 @@ pub(crate) static BUILTIN_PROFILES: &[BuiltinProfile] = &[
         session_marker_env: &["GROK_HOOK_EVENT"],
         foreign_text_only: None,
     },
-    // Lockdown: agy.help:8 (--disable-slash-commands), agy.help:21-25 (-p/--print/--prompt).
-    // Cross-owner refused: no documented flag turns tools off.
+    // Same-owner: agy.help:8 (--disable-slash-commands), agy.help:21-22,25 (-p/--print/--prompt).
+    // Live probe (agy 1.6.5, macOS, no TTY): --sandbox (agy.help:31) still allowed run_command
+    // and write_file (inside and outside cwd); --mode plan (agy.help:16) warned it has no effect
+    // with --disable-slash-commands, and without it auto-denied command permissions without hanging
+    // (exit 0). Cross-owner refused: no tool-disable or no-session-persistence flag in agy --help.
     BuiltinProfile {
         name: "agy",
         bin: "agy",
         infer_from_bin: true,
         verification: Verification::Verified {
-            version: "1.6.1",
-            help_citation: "agy.help:8,21-25",
+            version: "1.6.5",
+            help_citation: "agy.help:8,16,21-22,25,31,33",
         },
         pre_args: &[],
         same_owner_args: &["--disable-slash-commands"],

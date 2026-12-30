@@ -419,7 +419,7 @@ pub const BUILTIN_ADAPTERS: &[BuiltinAdapterInfo] = &[
         name: "agy",
         bin: "agy",
         infer_from_bin: true,
-        verification: BuiltinAdapterVerification::Verified { version: "1.6.1" },
+        verification: BuiltinAdapterVerification::Verified { version: "1.6.5" },
         has_foreign_text_only: false,
     },
     BuiltinAdapterInfo {
