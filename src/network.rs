@@ -3643,6 +3643,8 @@ struct InFlightPeerDial {
     result_rx: tokio::sync::watch::Receiver<Option<CoalescedDialOutput>>,
     cancel: tokio_util::sync::CancellationToken,
     waiters: std::sync::atomic::AtomicUsize,
+    /// Longest time one caller waited before it left.
+    longest_wait_ms: AtomicU64,
 }
 
 #[derive(Debug, Default)]
@@ -3653,9 +3655,11 @@ struct InFlightPeerDialTable {
     tasks: HashMap<u64, tokio::task::JoinHandle<()>>,
 }
 
-/// An abandoned dial that ran at least this long is a failed dial. A shorter
-/// one says nothing about the peer.
-const ABANDONED_DIAL_COUNTS_AFTER: Duration = Duration::from_secs(2);
+/// An abandoned dial is a failed dial once one caller has waited this long.
+/// Sends and per-address redials give up after 3 to 5 s, which a live peer
+/// behind a NAT can exceed, so those must not count. The reconnect ladder's
+/// 10 s dials must, or a blackholed peer never backs off.
+const ABANDONED_DIAL_COUNTS_AFTER: Duration = Duration::from_secs(6);
 
 /// Whether a link of this kind answers a dial. A relayed link never answers a
 /// direct-only one, whose caller wants a path without the relay.
@@ -3688,10 +3692,15 @@ struct PeerDialWaiterGuard {
     table: Arc<Mutex<InFlightPeerDialTable>>,
     peer_id: AntPeerId,
     flight: Arc<InFlightPeerDial>,
+    joined: tokio::time::Instant,
 }
 
 impl Drop for PeerDialWaiterGuard {
     fn drop(&mut self) {
+        let waited_ms = u64::try_from(self.joined.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.flight
+            .longest_wait_ms
+            .fetch_max(waited_ms, Ordering::AcqRel);
         let mut table = self
             .table
             .lock()
@@ -6600,13 +6609,13 @@ impl NetworkNode {
                     let id = table.next_id;
                     table.next_id = table.next_id.wrapping_add(1);
                     let (result_tx, result_rx) = tokio::sync::watch::channel(None);
-                    let cancel = tokio_util::sync::CancellationToken::new();
                     let flight = Arc::new(InFlightPeerDial {
                         direct_only,
                         addrs: normalized_addrs.clone(),
                         result_rx: result_rx.clone(),
-                        cancel: cancel.clone(),
+                        cancel: tokio_util::sync::CancellationToken::new(),
                         waiters: std::sync::atomic::AtomicUsize::new(1),
+                        longest_wait_ms: AtomicU64::new(0),
                     });
                     table.active.insert(peer_id, Arc::clone(&flight));
 
@@ -6621,7 +6630,7 @@ impl NetworkNode {
                                 task_addrs,
                                 direct_only,
                                 strategy,
-                                cancel,
+                                &flight_for_task,
                             )
                             .await;
                         let mut table = this
@@ -6648,6 +6657,7 @@ impl NetworkNode {
                 table: Arc::clone(&self.in_flight_peer_dials),
                 peer_id,
                 flight: Arc::clone(&flight),
+                joined: tokio::time::Instant::now(),
             };
 
             let outcome = tokio::select! {
@@ -6712,7 +6722,7 @@ impl NetworkNode {
         addrs: Vec<SocketAddr>,
         direct_only: bool,
         strategy: &'static str,
-        cancel: tokio_util::sync::CancellationToken,
+        flight: &InFlightPeerDial,
     ) -> CoalescedDialOutput {
         let v4_count = addrs.iter().filter(|a| a.is_ipv4()).count();
         let v6_count = addrs.len() - v4_count;
@@ -6735,7 +6745,7 @@ impl NetworkNode {
         let Some(peer_conn_res) = (tokio::select! {
             biased;
             () = self.shutdown_state.teardown.cancelled() => None,
-            () = cancel.cancelled() => None,
+            () = flight.cancel.cancelled() => None,
             res = async {
                 #[cfg(test)]
                 {
@@ -6761,7 +6771,9 @@ impl NetworkNode {
         }) else {
             // Callers bound their dials, so a blackholed peer usually ends
             // here and not in a dial error.
-            if start.elapsed() >= ABANDONED_DIAL_COUNTS_AFTER
+            let longest_wait =
+                Duration::from_millis(flight.longest_wait_ms.load(Ordering::Acquire));
+            if longest_wait >= ABANDONED_DIAL_COUNTS_AFTER
                 && !self.shutdown_state.teardown.is_cancelled()
             {
                 self.note_dial_failure(&node, &peer_id).await;
@@ -20812,7 +20824,7 @@ mod merge_peer_tests {
             alice.connect_addr(addr_of(3)).await.unwrap();
             let dead = ant_quic::PeerId([0x77; 32]);
 
-            // Abandoning before ABANDONED_DIAL_COUNTS_AFTER (2 s) records nothing.
+            // Abandoning before ABANDONED_DIAL_COUNTS_AFTER records nothing.
             let (reached1_tx, reached1_rx) = tokio::sync::oneshot::channel();
             let (_resume1_tx, resume1_rx) = tokio::sync::oneshot::channel();
             alice.pause_next_peer_dial_for_test(dead, reached1_tx, resume1_rx);
@@ -20864,6 +20876,86 @@ mod merge_peer_tests {
 
             alice.try_shutdown().await.unwrap();
             carol.try_shutdown().await.unwrap();
+        }
+
+        /// A live peer that needs 12 s to connect: sends that give up after
+        /// 3 s, alone or overlapping on one dial, must not lengthen its
+        /// backoff, or the `OnlineReconnector`'s 35 s dial never goes out.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn short_send_dials_do_not_hold_back_a_slow_live_peer() {
+            let plane = "dial-guard-slow-peer";
+            sim::register(plane, &sim::SimFabric::new(259_541));
+            let alice = node_at(plane, 1, None).await;
+            let bob = node_at(plane, 2, None).await;
+            let carol = node_at(plane, 3, None).await;
+            alice.connect_addr(addr_of(3)).await.unwrap();
+            let bob_peer = bob.peer_id();
+            let send = || {
+                let alice = alice.clone();
+                tokio::spawn(async move {
+                    alice
+                        .refresh_peer_connection(&bob_peer, None, "test".to_string())
+                        .await
+                })
+            };
+
+            hold_peer(&alice, &bob_peer);
+            for overlapping in [1, 1, 4] {
+                // The previous hold has run out.
+                alice
+                    .dead_peer_backoff
+                    .age_for_test(&bob_peer.0, Duration::from_secs(2 * 3600));
+                let before = alice.peer_dial_executions_for_test();
+                let (reached_tx, reached) = tokio::sync::oneshot::channel();
+                let (_resume, resume_rx) = tokio::sync::oneshot::channel();
+                alice.pause_next_peer_dial_for_test(bob_peer, reached_tx, resume_rx);
+                let mut sends = vec![send()];
+                reached.await.unwrap();
+                for _ in 1..overlapping {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    sends.push(send());
+                }
+                for sent in sends {
+                    assert!(sent.await.unwrap().is_err(), "3 s send dial must time out");
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert_eq!(alice.peer_dial_executions_for_test(), before + 1);
+            }
+
+            // Past any episode window, where a new hold would apply.
+            alice
+                .dead_peer_backoff
+                .age_for_test(&bob_peer.0, Duration::from_secs(46));
+            assert_eq!(
+                (
+                    alice.dead_peer_backoff.failures(&bob_peer.0),
+                    alice.one_sided_repair_backoff_remaining(bob_peer.0),
+                ),
+                (Some(1), None),
+                "the reconnector must be free to dial"
+            );
+
+            let (reached_tx, reached) = tokio::sync::oneshot::channel();
+            let (resume, resume_rx) = tokio::sync::oneshot::channel();
+            alice.pause_next_peer_dial_for_test(bob_peer, reached_tx, resume_rx);
+            let dialer = alice.clone();
+            let coordinated = tokio::spawn(async move {
+                tokio::time::timeout(
+                    Duration::from_secs(35),
+                    dialer.connect_peer_with_addrs_with_method(bob_peer, vec![addr_of(2)], false),
+                )
+                .await
+            });
+            reached.await.unwrap();
+            tokio::time::sleep(Duration::from_secs(12)).await;
+            resume.send(()).unwrap();
+            assert_eq!(coordinated.await.unwrap().unwrap().unwrap().1, bob_peer);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(alice.dead_peer_backoff.failures(&bob_peer.0), None);
+
+            for node in [alice, bob, carol] {
+                node.try_shutdown().await.unwrap();
+            }
         }
     }
 
