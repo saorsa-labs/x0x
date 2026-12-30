@@ -885,16 +885,32 @@ pub enum LeaveDisposition {
 pub fn sole_member_in_being(members: &BTreeMap<String, GroupMember>, agent_hex: &str) -> bool {
     let mut non_terminal = 0;
     let mut hit = false;
-    for m in members.values() {
+    for (key, m) in members {
         if matches!(
             m.state,
             GroupMemberState::Active | GroupMemberState::Pending
         ) {
             non_terminal += 1;
-            hit = hit || m.agent_id.eq_ignore_ascii_case(agent_hex);
+            hit = hit || key.eq_ignore_ascii_case(agent_hex);
         }
     }
     non_terminal == 1 && hit
+}
+
+/// Resolve a unique member map key by ASCII case-insensitive match.
+/// Returns `None` when absent or when duplicate case variants exist.
+pub(crate) fn resolve_member_key_in<'a>(
+    members: &'a BTreeMap<String, GroupMember>,
+    agent_id_hex: &str,
+) -> Option<&'a str> {
+    let mut matched = members
+        .keys()
+        .filter(|key| key.eq_ignore_ascii_case(agent_id_hex));
+    let key = matched.next()?;
+    if matched.next().is_some() {
+        return None;
+    }
+    Some(key.as_str())
 }
 
 /// #1578 rc11 (Claude blocking 1, audit): [`sole_member_in_being`]
@@ -2740,16 +2756,11 @@ impl GroupInfo {
         }
     }
 
-    fn resolve_member_key(&self, agent_id_hex: &str) -> Option<&str> {
-        let mut matched = self
-            .members_v2
-            .keys()
-            .filter(|key| key.eq_ignore_ascii_case(agent_id_hex));
-        let key = matched.next()?;
-        if matched.next().is_some() {
-            return None;
-        }
-        Some(key.as_str())
+    /// Resolve a unique member map key by ASCII case-insensitive match.
+    /// Returns `None` when absent or when duplicate case variants exist.
+    #[must_use]
+    pub fn resolve_member_key(&self, agent_id_hex: &str) -> Option<&str> {
+        resolve_member_key_in(&self.members_v2, agent_id_hex)
     }
 
     /// Mark a member as Removed (soft delete — entry retained for audit).
@@ -2816,21 +2827,33 @@ impl GroupInfo {
 
     /// Unban — transition Banned → Active (keeps current role).
     pub fn unban_member(&mut self, agent_id_hex: &str) {
-        if let Some(m) = self.members_v2.get_mut(agent_id_hex) {
-            if m.state == GroupMemberState::Banned {
-                m.note_readmission(self.state_revision);
-                m.state = GroupMemberState::Active;
-                m.updated_at = now_millis();
-                m.removed_by = None;
+        let keys: Vec<String> = self
+            .members_v2
+            .keys()
+            .filter(|key| key.eq_ignore_ascii_case(agent_id_hex))
+            .cloned()
+            .collect();
+        let revision = self.state_revision;
+        let now = now_millis();
+        for key in keys {
+            if let Some(m) = self.members_v2.get_mut(&key) {
+                if m.state == GroupMemberState::Banned {
+                    m.note_readmission(revision);
+                    m.state = GroupMemberState::Active;
+                    m.updated_at = now;
+                    m.removed_by = None;
+                }
             }
         }
     }
 
     /// Change a member's role. Caller must verify caller's authority first.
     pub fn set_member_role(&mut self, agent_id_hex: &str, role: GroupRole) {
-        if let Some(m) = self.members_v2.get_mut(agent_id_hex) {
-            m.role = role;
-            m.updated_at = now_millis();
+        if let Some(key) = self.resolve_member_key(agent_id_hex).map(str::to_owned) {
+            if let Some(m) = self.members_v2.get_mut(&key) {
+                m.role = role;
+                m.updated_at = now_millis();
+            }
         }
     }
 
@@ -3618,6 +3641,57 @@ mod tests {
         assert_eq!(single_upper.members_v2.len(), 1);
         assert!(single_upper.is_banned(&lower));
         assert!(single_upper.is_banned(&upper));
+    }
+
+    #[test]
+    fn case_variant_unban_and_set_role_match_resolver_semantics() {
+        let lower = hex::encode([0xabu8; 32]);
+        let upper = lower.to_ascii_uppercase();
+        assert_ne!(lower, upper);
+
+        let mut info = GroupInfo::new("T".into(), String::new(), agent(0xab), "aa".repeat(16));
+        let mut owner = info.members_v2.remove(&lower).expect("creator entry");
+        owner.role = GroupRole::Member;
+        owner.agent_id = upper.clone();
+        info.members_v2.insert(upper.clone(), owner);
+
+        info.set_member_role(&lower, GroupRole::Admin);
+        assert_eq!(info.caller_role(&lower), Some(GroupRole::Admin));
+        assert_eq!(info.members_v2[&upper].role, GroupRole::Admin);
+
+        info.ban_member(&lower, Some(lower.clone()));
+        assert!(info.is_banned(&lower));
+        info.unban_member(&lower);
+        assert!(!info.is_banned(&lower));
+        assert!(!info.is_banned(&upper));
+        assert!(info.members_v2[&upper].is_active());
+
+        let mut dup = info.clone();
+        let mut shadow = dup.members_v2[&upper].clone();
+        shadow.agent_id = lower.clone();
+        shadow.role = GroupRole::Member;
+        dup.members_v2.insert(lower.clone(), shadow);
+        dup.set_member_role(&lower, GroupRole::Owner);
+        assert_eq!(dup.members_v2[&lower].role, GroupRole::Member);
+        assert_eq!(dup.members_v2[&upper].role, GroupRole::Admin);
+    }
+
+    #[test]
+    fn sole_member_in_being_matches_map_key_not_agent_id() {
+        let alice_hex = hex::encode([0xabu8; 32]);
+        let bob_hex = hex::encode([0xcdu8; 32]);
+        let mut info = GroupInfo::new("T".into(), String::new(), agent(0xab), "aa".repeat(16));
+        info.members_v2
+            .get_mut(&alice_hex)
+            .expect("alice entry")
+            .agent_id = bob_hex.clone();
+
+        assert!(sole_member_in_being(&info.members_v2, &alice_hex));
+        assert!(sole_member_in_being(
+            &info.members_v2,
+            &alice_hex.to_ascii_uppercase()
+        ));
+        assert!(!sole_member_in_being(&info.members_v2, &bob_hex));
     }
 
     #[test]

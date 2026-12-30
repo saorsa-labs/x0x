@@ -947,8 +947,8 @@ fn active_signer_role(
     members_v2: &BTreeMap<String, GroupMember>,
     signer_hex: &str,
 ) -> Option<GroupRole> {
-    members_v2
-        .get(signer_hex)
+    super::resolve_member_key_in(members_v2, signer_hex)
+        .and_then(|key| members_v2.get(key))
         .filter(|m| m.is_active())
         .map(|m| m.role)
 }
@@ -2160,6 +2160,53 @@ mod tests {
 
         let err = validate_apply_terminal(&ctx, &commit, ActionKind::AdminOrHigher).unwrap_err();
         assert!(matches!(err, ApplyError::Unauthorized { .. }));
+    }
+
+    #[test]
+    fn active_signer_role_matches_single_non_canonical_key_and_fails_closed_on_duplicates() {
+        let kp = AgentKeypair::generate().unwrap();
+        let lower = hex::encode(kp.agent_id().as_bytes());
+        let upper = lower.to_ascii_uppercase();
+        assert_ne!(lower, upper);
+
+        let mut single = BTreeMap::new();
+        single.insert(upper.clone(), make_member(&upper, GroupRole::Member));
+        assert_eq!(active_signer_role(&single, &lower), Some(GroupRole::Member));
+
+        let commit = GroupStateCommit::sign(
+            "g1".into(),
+            2,
+            Some("current".into()),
+            "r".into(),
+            "p".into(),
+            "m".into(),
+            None,
+            false,
+            0,
+            &kp,
+        )
+        .unwrap();
+        let ctx = ApplyContext {
+            current_state_hash: "current",
+            current_revision: 1,
+            current_withdrawn: false,
+            members_v2: &single,
+            join_seat_marker_agents: BTreeSet::new(),
+            group_id: "g1",
+        };
+        assert!(validate_apply(&ctx, &commit, ActionKind::MemberSelf).is_ok());
+
+        let mut dup = single;
+        dup.insert(lower.clone(), make_member(&lower, GroupRole::Admin));
+        assert_eq!(active_signer_role(&dup, &lower), None);
+        let dup_ctx = ApplyContext {
+            members_v2: &dup,
+            ..ctx
+        };
+        assert!(matches!(
+            validate_apply(&dup_ctx, &commit, ActionKind::MemberSelf),
+            Err(ApplyError::Unauthorized { .. })
+        ));
     }
 
     #[test]

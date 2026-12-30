@@ -23083,7 +23083,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             let keep_predecessor = roster_only_removal
                 && self_leave_auth
                 && info.secure_plane == x0x::mls::SecureGroupPlane::TreeKem
-                && agent_id != local_agent_hex;
+                && !agent_id.eq_ignore_ascii_case(&local_agent_hex);
             if keep_predecessor {
                 if let Err(error) = remember_durable_self_leave_predecessor(
                     state,
@@ -23102,7 +23102,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 }
             }
             let cache_aliases = treekem_cache_group_aliases(state, &resolved_group_key).await;
-            let removed_self = agent_id == local_agent_hex;
+            let removed_self = agent_id.eq_ignore_ascii_case(&local_agent_hex);
             if treekem_payload.is_none() {
                 let mut mls_groups = state.mls_groups.write().await;
                 if let Some(group) = mls_groups.get_mut(&resolved_group_key) {
@@ -23779,7 +23779,8 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                         apply_roster_only_ban_row(next, &agent_id, &actor);
                     } else {
                         if next.join_seat_key_marker_only(&agent_id) {
-                            next.members_v2.remove(&agent_id);
+                            next.members_v2
+                                .retain(|key, _| !key.eq_ignore_ascii_case(&agent_id));
                         }
                         next.ban_member(&agent_id, Some(actor.clone()));
                     }
@@ -34381,9 +34382,6 @@ pub(in crate::server) async fn remove_named_group_member(
     if let Some(resp) = revocation_eviction::s4_no_eligible_admin_refusal(&state, &id).await {
         return resp;
     }
-    // #946 C3: a removed member's refusal window ends (clearing early only
-    // keeps a later rejoin retryable longer).
-    clear_cert_evidence_stamps_for(&state, &id, Some(&agent_id_hex)).await;
     let agent_id = match parse_agent_id_hex(&agent_id_hex) {
         Ok(id) => id,
         Err(e) => {
@@ -34394,6 +34392,9 @@ pub(in crate::server) async fn remove_named_group_member(
         }
     };
     let agent_id_hex = hex::encode(agent_id.as_bytes());
+    // #946 C3: a removed member's refusal window ends (clearing early only
+    // keeps a later rejoin retryable longer).
+    clear_cert_evidence_stamps_for(&state, &id, Some(&agent_id_hex)).await;
     let local_agent_hex = hex::encode(state.agent.agent_id().as_bytes());
     // F1 §1: self-removal is a leave, not a remove. Reject before the
     // membership lock — `leave_group` re-acquires the same per-group lock and
@@ -42182,9 +42183,9 @@ pub(in crate::server) async fn update_member_role(
     // #1578 rc11 (audit): the join's key-only marker row is not a seat —
     // the target reads as absent (404), exactly main's roster.
     let target_entry = info
-        .members_v2
-        .get(&agent_id_hex)
-        .filter(|_| !join_seat_key_marker_only(info, &agent_id_hex))
+        .resolve_member_key(&agent_id_hex)
+        .filter(|key| !join_seat_key_marker_only(info, key))
+        .and_then(|key| info.members_v2.get(key))
         .cloned();
     let Some(target_entry) = target_entry else {
         return (
@@ -43381,6 +43382,10 @@ pub(in crate::server) async fn unban_group_member(
     if let Some(resp) = home_mutation_requires_durable(&state, &actor, &id).await {
         return resp;
     }
+    let agent_id_hex = match parse_agent_id_hex(&agent_id_hex) {
+        Ok(agent_id) => hex::encode(agent_id.as_bytes()),
+        Err(_) => agent_id_hex,
+    };
     let caller_hex = hex::encode(state.agent.agent_id().as_bytes());
     let signing_kp = state.agent.identity().agent_keypair();
     let now_ms = now_millis_u64();
@@ -43398,10 +43403,20 @@ pub(in crate::server) async fn unban_group_member(
     }
     let mut next = info.clone();
     if next.secure_plane == x0x::mls::SecureGroupPlane::TreeKem {
-        if let Some(member) = next.members_v2.get_mut(&agent_id_hex) {
-            member.state = x0x::groups::GroupMemberState::Removed;
-            member.updated_at = now_ms;
-            member.removed_by = None;
+        let matching_keys: Vec<String> = next
+            .members_v2
+            .keys()
+            .filter(|key| key.eq_ignore_ascii_case(&agent_id_hex))
+            .cloned()
+            .collect();
+        for key in matching_keys {
+            if let Some(member) = next.members_v2.get_mut(&key) {
+                if member.state == x0x::groups::GroupMemberState::Banned {
+                    member.state = x0x::groups::GroupMemberState::Removed;
+                    member.updated_at = now_ms;
+                    member.removed_by = None;
+                }
+            }
         }
     } else {
         next.unban_member(&agent_id_hex);
