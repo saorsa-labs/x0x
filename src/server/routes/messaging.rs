@@ -949,16 +949,16 @@ mod tests {
         const VECTOR_MS: u64 = 1_798_645_440_123;
         const VECTOR_UTC: &str = "2026-12-30T15:44:00.123Z";
 
-        let msg = x0x::gossip::pubsub::PubSubMessage {
+        let msg = crate::gossip::pubsub::PubSubMessage {
             topic: "updates".to_string(),
             payload: bytes::Bytes::from_static(b"hello"),
-            sender: Some(x0x::identity::AgentId([0xaa; 32])),
+            sender: Some(crate::identity::AgentId([0xaa; 32])),
             sender_public_key: None,
             verified: true,
-            trust_level: Some(x0x::contacts::TrustLevel::Known),
+            trust_level: Some(crate::contacts::TrustLevel::Known),
             raw_envelope: None,
         };
-        let event = topic_message_sse_event("sub-1", "updates", &msg, VECTOR_MS);
+        let event = super::topic_message_sse_event("sub-1", "updates", &msg, VECTOR_MS);
         assert_eq!(event.event_type, "message");
         assert_eq!(event.data["subscription_id"], "sub-1");
         assert_eq!(event.data["topic"], "updates");
