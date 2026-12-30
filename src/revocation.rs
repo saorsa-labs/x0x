@@ -421,6 +421,38 @@ impl RevocationRecord {
         ))
     }
 
+    /// Verify cryptographic authenticity for relay-level novelty gating without
+    /// requiring a subject certificate.
+    ///
+    /// Self-authoritative subjects (`Machine` and `ShareGrant`) also verify
+    /// issuer authority. `Agent` and `AgentMachineBinding` may be issued by a
+    /// certifying user whose certificate is resolved at ingest, so a valid
+    /// ML-DSA-65 signature over the canonical message suffices here.
+    #[must_use]
+    pub(crate) fn verify_signature_for_relay(&self) -> bool {
+        let Ok(issuer_pubkey) = MlDsaPublicKey::from_bytes(&self.issuer_public_key) else {
+            return false;
+        };
+        let Ok(signature) = MlDsaSignature::from_bytes(&self.signature) else {
+            return false;
+        };
+        let message = Self::canonical_message(
+            &self.subject,
+            &self.issuer_public_key,
+            self.revoked_at,
+            &self.reason,
+        );
+        if verify_with_ml_dsa(&issuer_pubkey, &message, &signature).is_err() {
+            return false;
+        }
+        let issuer_id = derive_peer_id_from_public_key(&issuer_pubkey).0;
+        match &self.subject {
+            RevokedSubject::Machine(machine_id) => issuer_id == machine_id.0,
+            RevokedSubject::ShareGrant(grant) => issuer_id == grant.owner.0,
+            RevokedSubject::Agent(_) | RevokedSubject::AgentMachineBinding(_) => true,
+        }
+    }
+
     /// ADR 0115 D214: the user whose key issued this record, read as a
     /// `UserId` (the derivation [`Self::verify_authority`] compares with
     /// a certificate's user). `None` for an unreadable key.
@@ -541,13 +573,17 @@ impl RevocationRecord {
     /// Keys 2 and 3 come from the signed bytes. Key 1 also reads the local
     /// clock; nodes agree on it except within the clock allowance of the
     /// moment a far-future time is reached.
-    fn rank(&self) -> RecordRank {
+    pub(crate) fn rank_at(&self, now_unix: u64) -> RecordRank {
         (
-            !self.revoked_at_is_credible(unix_now_secs()),
+            !self.revoked_at_is_credible(now_unix),
             !reason_within_limit(&self.reason),
             self.revoked_at,
             self.record_hash(),
         )
+    }
+
+    fn rank(&self) -> RecordRank {
+        self.rank_at(unix_now_secs())
     }
 
     /// BLAKE3 hash of the canonical (signed) message, used for de-duplication.
@@ -583,7 +619,7 @@ struct PersistedRevocation {
 
 /// The order key of a record inside its pair: `(revoked_at not credible,
 /// reason over the limit, revoked_at, record hash)`. The lower key is kept.
-type RecordRank = (bool, bool, u64, [u8; 32]);
+pub(crate) type RecordRank = (bool, bool, u64, [u8; 32]);
 
 /// Unix seconds now; 0 when the clock is before the epoch.
 fn unix_now_secs() -> u64 {
@@ -944,7 +980,16 @@ pub(crate) fn is_revocation_recovery_topic(topic: &str) -> bool {
         || topic.starts_with("x0x.user.shard.v2.")
 }
 
-fn subject_carrier(subject: &RevokedSubject) -> Option<u8> {
+pub(crate) fn carrier_for_topic(topic: &str) -> Option<u8> {
+    match topic {
+        crate::REVOCATION_TOPIC => Some(REVOCATION_CARRIER_V1),
+        crate::REVOCATION_V2_TOPIC => Some(REVOCATION_CARRIER_V2),
+        crate::REVOCATION_V3_TOPIC => Some(REVOCATION_CARRIER_V3),
+        _ => None,
+    }
+}
+
+pub(crate) fn subject_carrier(subject: &RevokedSubject) -> Option<u8> {
     Some(match subject {
         RevokedSubject::Agent(_) | RevokedSubject::Machine(_) => REVOCATION_CARRIER_V1,
         RevokedSubject::AgentMachineBinding(_) => REVOCATION_CARRIER_V2,
@@ -1020,14 +1065,22 @@ pub(crate) fn decode_revocation_batch(
     decode_revocation_batch_with_round(payload).map(|(records, _)| records)
 }
 
-/// [`decode_revocation_batch`], and what the batch says about its round.
+/// Decoded revocation batch metadata for relay-side storm control.
+pub(crate) struct DecodedRelayBatch {
+    pub(crate) records: Vec<RevocationRecord>,
+    pub(crate) round: BatchRound,
+    pub(crate) has_unknown_variant: bool,
+}
+
+/// [`decode_revocation_batch`], plus round metadata and whether any framed
+/// record carried an unknown future subject variant.
 ///
 /// # Errors
 /// [`crate::wire_compat::WireDecodeError`].
-pub(crate) fn decode_revocation_batch_with_round(
+pub(crate) fn decode_revocation_batch_for_relay(
     payload: &[u8],
-) -> Result<(Vec<RevocationRecord>, BatchRound), WireDecodeError> {
-    let decoded = decode_revocation_batch_raw(payload)?;
+) -> Result<DecodedRelayBatch, WireDecodeError> {
+    let (decoded, has_unknown_variant) = decode_revocation_batch_raw_with_unknown(payload)?;
     let (markers, records): (Vec<RevocationRecord>, Vec<RevocationRecord>) =
         decoded.into_iter().partition(is_round_marker);
     let round = match markers.as_slice() {
@@ -1035,23 +1088,51 @@ pub(crate) fn decode_revocation_batch_with_round(
         [marker] => parse_round_marker(marker).map_or(BatchRound::Invalid, BatchRound::Part),
         _ => BatchRound::Invalid,
     };
-    Ok((records, round))
+    Ok(DecodedRelayBatch {
+        records,
+        round,
+        has_unknown_variant,
+    })
 }
 
+/// [`decode_revocation_batch`], and what the batch says about its round.
+///
+/// # Errors
+/// [`crate::wire_compat::WireDecodeError`].
+pub(crate) fn decode_revocation_batch_with_round(
+    payload: &[u8],
+) -> Result<(Vec<RevocationRecord>, BatchRound), WireDecodeError> {
+    let decoded = decode_revocation_batch_for_relay(payload)?;
+    Ok((decoded.records, decoded.round))
+}
+
+#[cfg(test)]
 fn decode_revocation_batch_raw(payload: &[u8]) -> Result<Vec<RevocationRecord>, WireDecodeError> {
+    decode_revocation_batch_raw_with_unknown(payload).map(|(records, _)| records)
+}
+
+fn decode_revocation_batch_raw_with_unknown(
+    payload: &[u8],
+) -> Result<(Vec<RevocationRecord>, bool), WireDecodeError> {
     let Some(framed) = payload.strip_prefix(REVOCATION_BATCH_FRAMED_MAGIC.as_slice()) else {
-        return wire_compat::decode_bincode("RevocationBatch", payload);
+        return Ok((
+            wire_compat::decode_bincode("RevocationBatch", payload)?,
+            false,
+        ));
     };
     let elements: Vec<Vec<u8>> = wire_compat::decode_bincode("RevocationBatchFramed", framed)?;
     let mut records = Vec::with_capacity(elements.len());
+    let mut has_unknown_variant = false;
     for element in &elements {
         match wire_compat::decode_bincode::<RevocationRecord>("RevocationRecord", element) {
             Ok(record) => records.push(record),
-            Err(WireDecodeError::UnknownVariant { .. }) => {}
+            Err(WireDecodeError::UnknownVariant { .. }) => {
+                has_unknown_variant = true;
+            }
             Err(malformed) => return Err(malformed),
         }
     }
-    Ok(records)
+    Ok((records, has_unknown_variant))
 }
 
 /// The `issuer_public_key` bytes of a round-marker record (#1857). A real
@@ -1275,7 +1356,7 @@ fn encode_revocation_batches_with_target(
 
 /// The marker of an empty-set statement (#1867): a round of one batch whose
 /// `set` is the digest of no record hashes.
-fn empty_set_statement_marker() -> RoundMarker {
+pub(crate) fn empty_set_statement_marker() -> RoundMarker {
     RoundMarker {
         batches: 1,
         index: 0,
@@ -1319,11 +1400,8 @@ pub(crate) async fn arm_incoming_revocation_snapshot(
     if local_agent.is_some_and(|local| local == sender) {
         return;
     }
-    let carrier = match topic {
-        crate::REVOCATION_TOPIC => REVOCATION_CARRIER_V1,
-        crate::REVOCATION_V2_TOPIC => REVOCATION_CARRIER_V2,
-        crate::REVOCATION_V3_TOPIC => REVOCATION_CARRIER_V3,
-        _ => return,
+    let Some(carrier) = carrier_for_topic(topic) else {
+        return;
     };
     if !set.read().await.carrier_resync_pending(carrier) {
         return;
@@ -8041,5 +8119,126 @@ mod tests {
             );
             assert!(!path.exists(), "{name}: no live file is written");
         }
+    }
+
+    #[test]
+    fn verify_signature_for_relay_checks_all_subject_kinds() {
+        let agent = crate::identity::AgentKeypair::generate().unwrap();
+        let other_agent = crate::identity::AgentKeypair::generate().unwrap();
+        let machine = crate::identity::MachineKeypair::generate().unwrap();
+        let other_machine = crate::identity::MachineKeypair::generate().unwrap();
+        let owner = crate::identity::UserKeypair::generate().unwrap();
+        let stranger = crate::identity::UserKeypair::generate().unwrap();
+
+        let self_agent = RevocationRecord::sign(
+            RevokedSubject::Agent(agent.agent_id()),
+            agent.public_key(),
+            agent.secret_key(),
+            1_000,
+            None,
+        )
+        .unwrap();
+        assert!(self_agent.verify_signature_for_relay());
+
+        let issuer_agent = RevocationRecord::sign(
+            RevokedSubject::Agent(agent.agent_id()),
+            owner.public_key(),
+            owner.secret_key(),
+            1_000,
+            None,
+        )
+        .unwrap();
+        assert!(issuer_agent.verify_signature_for_relay());
+
+        let mut tampered_agent = self_agent.clone();
+        tampered_agent.signature[0] ^= 0xFF;
+        assert!(!tampered_agent.verify_signature_for_relay());
+
+        let self_machine = RevocationRecord::sign(
+            RevokedSubject::Machine(machine.machine_id()),
+            machine.public_key(),
+            machine.secret_key(),
+            1_000,
+            None,
+        )
+        .unwrap();
+        assert!(self_machine.verify_signature_for_relay());
+
+        let wrong_machine = RevocationRecord::sign(
+            RevokedSubject::Machine(machine.machine_id()),
+            other_machine.public_key(),
+            other_machine.secret_key(),
+            1_000,
+            None,
+        )
+        .unwrap();
+        assert!(!wrong_machine.verify_signature_for_relay());
+
+        let binding = RevocationRecord::sign(
+            RevokedSubject::AgentMachineBinding(AgentMachineBinding {
+                agent: other_agent.agent_id(),
+                machine: machine.machine_id(),
+                move_epoch: 1,
+            }),
+            owner.public_key(),
+            owner.secret_key(),
+            1_000,
+            None,
+        )
+        .unwrap();
+        assert!(binding.verify_signature_for_relay());
+
+        let valid_grant = RevocationRecord::sign(
+            RevokedSubject::ShareGrant(ShareGrantRevocation {
+                grant_id: [0x11; 32],
+                owner: owner.user_id(),
+                grant_expiry: 9_000,
+            }),
+            owner.public_key(),
+            owner.secret_key(),
+            1_000,
+            None,
+        )
+        .unwrap();
+        assert!(valid_grant.verify_signature_for_relay());
+
+        let wrong_owner_grant = RevocationRecord::sign(
+            RevokedSubject::ShareGrant(ShareGrantRevocation {
+                grant_id: [0x11; 32],
+                owner: owner.user_id(),
+                grant_expiry: 9_000,
+            }),
+            stranger.public_key(),
+            stranger.secret_key(),
+            1_000,
+            None,
+        )
+        .unwrap();
+        assert!(!wrong_owner_grant.verify_signature_for_relay());
+    }
+
+    #[test]
+    fn decode_revocation_batch_for_relay_flags_unknown_framed_variant() {
+        let agent = crate::identity::AgentKeypair::generate().unwrap();
+        let known = RevocationRecord::sign(
+            RevokedSubject::Agent(agent.agent_id()),
+            agent.public_key(),
+            agent.secret_key(),
+            1_000,
+            None,
+        )
+        .unwrap();
+        let known_bytes = bincode::serialize(&known).unwrap();
+        // Enum tag 999 for RevokedSubject is an unknown future variant.
+        let mut future_record = Vec::new();
+        future_record.extend_from_slice(&999u32.to_le_bytes());
+        let framed_elements = vec![known_bytes, future_record];
+        let mut payload = REVOCATION_BATCH_FRAMED_MAGIC.to_vec();
+        payload.extend_from_slice(&bincode::serialize(&framed_elements).unwrap());
+
+        let decoded = decode_revocation_batch_for_relay(&payload).unwrap();
+        assert!(decoded.has_unknown_variant);
+        assert_eq!(decoded.records.len(), 1);
+        assert_eq!(decoded.records[0].record_hash(), known.record_hash());
     }
 }
