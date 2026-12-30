@@ -9379,6 +9379,90 @@ mod tests {
         assert_eq!(json["synced"], false);
         assert_eq!(json["timed_out"], true);
     }
+
+    #[tokio::test]
+    async fn k3_join_self_keyed_foreign_only_full_delta_merges_name_without_syncing() {
+        let (state, _dir) = encrypted_store_test_state().await;
+        let holder = x0x::identity::AgentKeypair::generate().expect("holder key");
+        let other = x0x::identity::AgentKeypair::generate().expect("other key");
+        let topic = "k3-self-keyed-foreign-full-delta".to_string();
+
+        let foreign_key = format!("{}/profile", hex::encode(other.agent_id().as_bytes()));
+        let mut holder_store = x0x::kv::KvStore::new_self_keyed(
+            x0x::kv::KvStoreId::for_self_keyed_topic(&topic),
+            String::new(),
+        );
+        holder_store.update_name(
+            "relayed-directory".to_string(),
+            saorsa_gossip_types::PeerId::new([9u8; 32]),
+        );
+        holder_store
+            .put(
+                foreign_key,
+                b"other-val".to_vec(),
+                "text/plain".to_string(),
+                saorsa_gossip_types::PeerId::new([8u8; 32]),
+            )
+            .expect("holder stores foreign key");
+        let foreign_full = holder_store.full_delta().expect("holder full delta");
+        assert!(foreign_full.name_update.is_some());
+
+        let join_state = Arc::clone(&state);
+        let join_topic = topic.clone();
+        let join_task = tokio::spawn(async move {
+            let resp = join_kv_store(
+                State(join_state),
+                Path(join_topic),
+                Query(JoinStoreQuery::default()),
+                Some(Json(JoinStoreRequest {
+                    expected_owner: None,
+                    policy: Some("self_keyed".to_string()),
+                    wait_ms: Some(150),
+                })),
+            )
+            .await
+            .into_response();
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("read body");
+            serde_json::from_slice::<serde_json::Value>(&bytes).expect("parse json")
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !state.kv_stores.read().await.contains_key(&topic) {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        apply_direct_kv_store_delta(
+            &state,
+            holder.agent_id(),
+            KvStoreDirectDelta {
+                store_id: topic.clone(),
+                peer_id: saorsa_gossip_types::PeerId::new([9u8; 32]),
+                delta: foreign_full,
+            },
+        )
+        .await;
+
+        let json = tokio::time::timeout(Duration::from_secs(5), join_task)
+            .await
+            .expect("join task timeout")
+            .expect("join task");
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["synced"], false);
+        assert_eq!(json["timed_out"], true);
+
+        let handle = state
+            .kv_stores
+            .read()
+            .await
+            .get(&topic)
+            .cloned()
+            .expect("joined handle");
+        assert_eq!(handle.name().await.expect("name"), "relayed-directory");
+        assert!(handle.keys().await.expect("keys").is_empty());
+    }
 }
 
 #[cfg(test)]

@@ -425,7 +425,7 @@ pub async fn doctor(
     bundle: Option<Option<&Path>>,
 ) -> Result<()> {
     if data_dir_override.is_some() {
-        return lifecycle_fallback::doctor_with_data_dir(
+        return lifecycle_fallback::doctor(
             data_dir_override,
             name,
             api,
@@ -438,7 +438,7 @@ pub async fn doctor(
     run_x0xd_or_fallback(
         doctor_args(name, api, format, dump_request, bundle),
         "doctor",
-        lifecycle_fallback::doctor(name, api, format, dump_request, bundle),
+        lifecycle_fallback::doctor(None, name, api, format, dump_request, bundle),
     )
     .await
 }

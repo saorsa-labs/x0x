@@ -239,12 +239,47 @@ impl Host {
     }
 }
 
-fn shell_word(word: &str) -> String {
-    if word.chars().any(char::is_whitespace) {
-        format!("\"{word}\"")
-    } else {
-        word.to_string()
+pub(crate) fn shell_word(word: &str) -> String {
+    let needs_quoting = word.is_empty()
+        || word.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\''
+                        | '\\'
+                        | '$'
+                        | '`'
+                        | ';'
+                        | '&'
+                        | '|'
+                        | '<'
+                        | '>'
+                        | '('
+                        | ')'
+                        | '*'
+                        | '?'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '!'
+                        | '#'
+                        | '~'
+                )
+        });
+    if !needs_quoting {
+        return word.to_string();
     }
+    let mut out = String::with_capacity(word.len() + 2);
+    out.push('"');
+    for ch in word.chars() {
+        if matches!(ch, '"' | '\\' | '$' | '`') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
 }
 
 /// How setup reaches, starts and restarts the daemon.

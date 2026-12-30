@@ -53,28 +53,43 @@ fn serve(mut stream: TcpStream, tag: &str, sink: &Mutex<Vec<Seen>>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
-    loop {
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break Some(pos + 4);
+        }
         match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
+            Ok(0) | Err(_) => break None,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
-        }
-    }
-    let text = String::from_utf8_lossy(&buf);
+    };
+    let header_bytes = header_end.map_or(buf.as_slice(), |end| &buf[..end]);
+    let text = String::from_utf8_lossy(header_bytes);
     let mut lines = text.split("\r\n");
     let path = lines
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .unwrap_or("")
         .to_string();
-    let auth = lines.take_while(|l| !l.is_empty()).find_map(|l| {
-        let (k, v) = l.split_once(':')?;
-        k.trim()
-            .eq_ignore_ascii_case("authorization")
-            .then(|| v.trim().to_string())
-    });
+    let mut auth = None;
+    let mut content_length = 0usize;
+    for line in lines.take_while(|l| !l.is_empty()) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("authorization") {
+                auth = Some(v.trim().to_string());
+            } else if k.trim().eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    if let Some(end) = header_end {
+        let target = end.saturating_add(content_length);
+        while buf.len() < target {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+    }
     sink.lock().expect("mock lock").push(Seen {
         path: path.clone(),
         auth,

@@ -680,6 +680,10 @@ pub fn make_owner_checkpoint(params: OwnerCheckpointParams<'_>) -> Result<OwnerC
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MergeOutcome {
     Applied,
+    /// Metadata-only update (a `SelfKeyed` delta with `name_update` and no
+    /// keys under the writer's own prefix): merges the name without signalling
+    /// initial sync arrival.
+    MetadataOnly,
     SubsumedCheckpoint,
     Rejected(MergeRejection),
 }
@@ -2985,7 +2989,11 @@ impl KvStore {
             self.name.merge(name_register);
         }
         self.version += 1;
-        Ok(MergeOutcome::Applied)
+        if has_own_key {
+            Ok(MergeOutcome::Applied)
+        } else {
+            Ok(MergeOutcome::MetadataOnly)
+        }
     }
 
     /// Merge a delta into this store.
@@ -3730,7 +3738,7 @@ impl KvStore {
     /// signature covers the whole delta (checkpoint included), so a relay
     /// cannot graft a stale checkpoint onto a fresh owner delta either.
     fn is_subsumed_by_adopted_checkpoint(&self, cp: &OwnerCheckpoint) -> bool {
-        if cp.checkpoint_seq > self.highest_checkpoint_seq {
+        if self.highest_checkpoint_seq == 0 || cp.checkpoint_seq > self.highest_checkpoint_seq {
             return false;
         }
         let Some(expected_owner) = self.owner else {
@@ -10640,7 +10648,7 @@ mod tests {
         );
         assert_eq!(store.current_version(), 0);
 
-        // Foreign-only keys -> Rejected(UnauthorizedWriter).
+        // Foreign-only keys with no name update -> Rejected(UnauthorizedWriter).
         let foreign_key = hex_key(&other, Some("profile"));
         let mut foreign_delta = KvStoreDelta::new(1);
         foreign_delta.added.insert(
@@ -10654,6 +10662,29 @@ mod tests {
             MergeOutcome::Rejected(MergeRejection::UnauthorizedWriter)
         );
         assert_eq!(store.current_version(), 0);
+
+        // Real full_delta() from a holder that holds only foreign keys carries
+        // name_update: name merges, foreign keys drop, and outcome is MetadataOnly.
+        let mut foreign_holder = KvStore::new_self_keyed(*store.id(), String::new());
+        foreign_holder.update_name("relayed-name".to_string(), peer(2));
+        foreign_holder
+            .put(
+                foreign_key.clone(),
+                b"other-val".to_vec(),
+                "text/plain".to_string(),
+                peer(2),
+            )
+            .expect("other put");
+        let foreign_full = foreign_holder.full_delta().expect("foreign full delta");
+        assert!(foreign_full.name_update.is_some());
+        assert_eq!(
+            store
+                .merge_delta_with_outcome(&foreign_full, peer(2), Some(&writer))
+                .expect("foreign full_delta outcome"),
+            MergeOutcome::MetadataOnly
+        );
+        assert_eq!(store.name(), "relayed-name");
+        assert!(store.get(&foreign_key).is_none());
 
         // Valid own-prefix delta -> Applied.
         assert_eq!(

@@ -110,6 +110,9 @@ enum ServiceCommand {
     Instances,
     /// Pre-flight diagnostics.
     Doctor {
+        /// Explicit daemon data directory override.
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
         /// Named instance.
         #[arg(long)]
         name: Option<String>,
@@ -260,6 +263,7 @@ async fn dispatch(command: Lifecycle) -> anyhow::Result<()> {
             ServiceCommand::AutostartRemove => service::autostart_remove().await,
             ServiceCommand::Instances => service::instances().await,
             ServiceCommand::Doctor {
+                data_dir,
                 name,
                 api,
                 json,
@@ -267,6 +271,7 @@ async fn dispatch(command: Lifecycle) -> anyhow::Result<()> {
                 bundle,
             } => {
                 doctor(
+                    data_dir.as_deref(),
                     name.as_deref(),
                     api.as_deref(),
                     json,
@@ -302,16 +307,6 @@ async fn dispatch(command: Lifecycle) -> anyhow::Result<()> {
 }
 
 pub(crate) async fn doctor(
-    name: Option<&str>,
-    api: Option<&str>,
-    json: bool,
-    dump_request: bool,
-    bundle: Option<Option<&std::path::Path>>,
-) -> anyhow::Result<()> {
-    doctor_with_data_dir(None, name, api, json, dump_request, bundle).await
-}
-
-pub(crate) async fn doctor_with_data_dir(
     data_dir_override: Option<&std::path::Path>,
     name: Option<&str>,
     api: Option<&str>,
@@ -456,6 +451,12 @@ mod tests {
             bundle(&["service", "doctor", "--bundle=-b.json"]),
             Some(Some("-b.json".into()))
         );
+        match parse(&["service", "doctor", "--data-dir=/tmp/custom-x0x"]) {
+            Lifecycle::Service {
+                sub: ServiceCommand::Doctor { data_dir, .. },
+            } => assert_eq!(data_dir, Some(PathBuf::from("/tmp/custom-x0x"))),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

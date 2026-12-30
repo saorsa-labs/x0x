@@ -2902,7 +2902,8 @@ impl KvStoreSync {
                         .merge_delta_with_outcome(&delta, sender_peer, Some(&mutation.author_id))
                         .and_then(|outcome| match outcome {
                             crate::kv::store::MergeOutcome::Applied => Ok(()),
-                            crate::kv::store::MergeOutcome::SubsumedCheckpoint => {
+                            crate::kv::store::MergeOutcome::MetadataOnly
+                            | crate::kv::store::MergeOutcome::SubsumedCheckpoint => {
                                 merge_applied = false;
                                 Ok(())
                             }
@@ -3148,7 +3149,12 @@ impl KvStoreSync {
             });
         match result {
             Ok(()) if merge_outcome == MergeOutcome::Applied => true,
-            Ok(()) if merge_outcome == MergeOutcome::SubsumedCheckpoint => {
+            Ok(())
+                if matches!(
+                    merge_outcome,
+                    MergeOutcome::MetadataOnly | MergeOutcome::SubsumedCheckpoint
+                ) =>
+            {
                 tracing::debug!(
                     store_id = %store_id,
                     sender_peer = %sender_peer,
@@ -4104,14 +4110,19 @@ impl KvStoreSync {
                 let decoded = decode_delta::<KvStoreDelta>(&msg.payload);
                 match decoded {
                     Ok((peer_id, delta)) => {
-                        let merged = {
+                        let (merged, initial_sync_arrived) = {
                             let mut s = store.write().await;
                             // `sender` is only a claim until the envelope
                             // signature verifies. An unverified delta merges
                             // as anonymous, so it holds no write authority.
                             let writer = msg.sender.as_ref().filter(|_| msg.verified);
                             match s.merge_delta_with_outcome(&delta, peer_id, writer) {
-                                Ok(MergeOutcome::Rejected(_)) => false,
+                                Ok(MergeOutcome::Rejected(_)) => {
+                                    #[cfg(test)]
+                                    listener_receive_rejected_test.notify_one();
+                                    (false, false)
+                                }
+                                Ok(MergeOutcome::MetadataOnly) => (true, false),
                                 Ok(MergeOutcome::SubsumedCheckpoint) => {
                                     if msg.verified {
                                         if let Some(sender) = msg.sender {
@@ -4122,8 +4133,7 @@ impl KvStoreSync {
                                             );
                                         }
                                     }
-                                    mark_initial_sync_arrived(&listener_initial_sync);
-                                    false
+                                    (false, true)
                                 }
                                 Ok(MergeOutcome::Applied) => {
                                     if msg.verified {
@@ -4225,7 +4235,7 @@ impl KvStoreSync {
                                             }
                                         }
                                     }
-                                    true
+                                    (true, true)
                                 }
                                 Err(e) => {
                                     // #1970: counted for parity with the
@@ -4236,10 +4246,13 @@ impl KvStoreSync {
                                         listener_counters.note_refused_store_full_merge();
                                     }
                                     tracing::warn!("Failed to merge KvStore delta: {e}");
-                                    false
+                                    (false, false)
                                 }
                             }
                         };
+                        if initial_sync_arrived {
+                            mark_initial_sync_arrived(&listener_initial_sync);
+                        }
                         // Persist OUTSIDE the write guard so disk latency
                         // never blocks other writers. A failure flags the
                         // store durability-degraded (persist_snapshot logs);
@@ -4247,7 +4260,6 @@ impl KvStoreSync {
                         // wedge on this node's disk.
                         if merged {
                             listener_counters.note_remote_merge();
-                            mark_initial_sync_arrived(&listener_initial_sync);
                             #[cfg(test)]
                             listener_receive_merged_test.notify_one();
                             if let Some(ctx) = loop_persist_ctx.as_ref() {
@@ -19936,10 +19948,14 @@ mod tests {
             .publish(topic.clone(), bytes::Bytes::from(rogue_wire))
             .await
             .expect("publish rogue");
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            signed_joiner.wait_receive_rejected_for_test(),
+        )
+        .await
+        .expect("rogue delta must be processed by listener");
         assert!(
-            !signed_joiner
-                .wait_for_initial_sync(Duration::from_millis(150))
-                .await,
+            !signed_joiner.wait_for_initial_sync(Duration::ZERO).await,
             "rejected signed delta must not mark initial_sync"
         );
 
@@ -19971,9 +19987,8 @@ mod tests {
             "verified owner delta on gossip listener must mark initial_sync"
         );
 
-        // 2. SelfKeyed store: foreign-only delta is rejected (synced stays false); own-prefix delta syncs.
         let sk_joiner = KvStoreSync::new(
-            KvStore::new_self_keyed(store_id(255), "sk".to_string()),
+            KvStore::new_self_keyed(store_id(255), String::new()),
             Arc::clone(&pubsub_joiner),
             sk_topic.clone(),
             peer(2),
@@ -19987,7 +20002,11 @@ mod tests {
         foreign_delta.added.insert(
             foreign_key.clone(),
             (
-                KvEntry::new(foreign_key, b"bad".to_vec(), "text/plain".to_string()),
+                KvEntry::new(
+                    foreign_key.clone(),
+                    b"bad".to_vec(),
+                    "text/plain".to_string(),
+                ),
                 (peer(9), 1),
             ),
         );
@@ -19996,23 +20015,62 @@ mod tests {
             .publish(sk_topic.clone(), bytes::Bytes::from(foreign_wire))
             .await
             .expect("publish foreign self_keyed");
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            sk_joiner.wait_receive_rejected_for_test(),
+        )
+        .await
+        .expect("foreign-only delta must be processed by listener");
         assert!(
-            !sk_joiner
-                .wait_for_initial_sync(Duration::from_millis(150))
-                .await,
+            !sk_joiner.wait_for_initial_sync(Duration::ZERO).await,
             "foreign-only self_keyed delta must not mark initial_sync"
         );
 
-        let own_key = format!("{}/ok", hex::encode(id_owner.as_bytes()));
-        let mut own_delta = KvStoreDelta::new(1);
-        own_delta.added.insert(
-            own_key.clone(),
-            (
-                KvEntry::new(own_key, b"real".to_vec(), "text/plain".to_string()),
-                (peer(1), 1),
-            ),
+        // Real state-response shape: holder B holds only A's key and sends
+        // full_delta() (which sets name_update). Name merges, entry drops,
+        // and initial_sync must stay false.
+        let mut holder_only_foreign = KvStore::new_self_keyed(store_id(255), String::new());
+        holder_only_foreign.update_name("holder-directory".to_string(), peer(9));
+        holder_only_foreign
+            .put(
+                foreign_key.clone(),
+                b"from-a".to_vec(),
+                "text/plain".to_string(),
+                peer(1),
+            )
+            .expect("holder receives A's key");
+        let holder_full = holder_only_foreign.full_delta().expect("holder full delta");
+        assert!(holder_full.name_update.is_some());
+        let holder_wire = encode_delta(peer(9), &holder_full).expect("holder wire");
+        pubsub_rogue
+            .publish(sk_topic.clone(), bytes::Bytes::from(holder_wire))
+            .await
+            .expect("publish holder foreign full_delta");
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            sk_joiner.wait_receive_merged_for_test(),
+        )
+        .await
+        .expect("foreign-only full_delta must be processed by listener");
+        assert_eq!(sk_joiner.read().await.name(), "holder-directory");
+        assert!(sk_joiner.read().await.get(&foreign_key).is_none());
+        assert!(
+            !sk_joiner.wait_for_initial_sync(Duration::ZERO).await,
+            "foreign-only self_keyed full_delta must not mark initial_sync"
         );
-        let own_wire = encode_delta(peer(1), &own_delta).expect("own wire");
+
+        let own_key = format!("{}/ok", hex::encode(id_owner.as_bytes()));
+        let mut owner_sk = KvStore::new_self_keyed(store_id(255), "holder-directory".to_string());
+        owner_sk
+            .put(
+                own_key.clone(),
+                b"real".to_vec(),
+                "text/plain".to_string(),
+                peer(1),
+            )
+            .expect("owner put");
+        let own_wire =
+            encode_delta(peer(1), &owner_sk.full_delta().expect("own full delta")).expect("wire");
         pubsub_owner
             .publish(sk_topic.clone(), bytes::Bytes::from(own_wire))
             .await
@@ -20023,6 +20081,15 @@ mod tests {
                 .await,
             "verified own-prefix self_keyed delta must mark initial_sync"
         );
+        assert_eq!(
+            sk_joiner
+                .read()
+                .await
+                .get(&own_key)
+                .expect("own key merged")
+                .value,
+            b"real"
+        );
 
         bridge_cancel.cancel();
         for handle in handles {
@@ -20030,5 +20097,175 @@ mod tests {
         }
         let _ = signed_joiner.stop().await;
         let _ = sk_joiner.stop().await;
+    }
+
+    #[tokio::test]
+    async fn k3_gossip_listener_subsumed_checkpoint_marks_initial_sync_without_mutating() {
+        let kp_owner = crate::identity::AgentKeypair::generate().expect("owner kp");
+        let kp_joiner = crate::identity::AgentKeypair::generate().expect("joiner kp");
+        let kp_rogue = crate::identity::AgentKeypair::generate().expect("rogue kp");
+        let id_owner = kp_owner.agent_id();
+        let id_joiner = kp_joiner.agent_id();
+
+        let pubsub_owner = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_owner)),
+            )
+            .expect("owner pubsub"),
+        );
+        let pubsub_joiner = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_joiner)),
+            )
+            .expect("joiner pubsub"),
+        );
+        let pubsub_rogue = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_rogue)),
+            )
+            .expect("rogue pubsub"),
+        );
+
+        let topic = "k3-listener-subsumed-cp".to_string();
+        let id = KvStoreId::for_topic_owner(&topic, &id_owner);
+        let topics = vec![topic.clone()];
+        let partitioned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bridge_cancel = tokio_util::sync::CancellationToken::new();
+        let mut handles = spawn_partition_bridge(
+            Arc::clone(&pubsub_owner),
+            Arc::clone(&pubsub_joiner),
+            &topics,
+            Arc::clone(&partitioned),
+            bridge_cancel.clone(),
+        )
+        .await;
+        handles.extend(
+            spawn_partition_bridge(
+                Arc::clone(&pubsub_rogue),
+                Arc::clone(&pubsub_joiner),
+                &topics,
+                Arc::clone(&partitioned),
+                bridge_cancel.clone(),
+            )
+            .await,
+        );
+
+        let sign_delta =
+            |kp: &crate::identity::AgentKeypair, key: &str, val: &[u8], seq: u64| -> KvStoreDelta {
+                let mut s = KvStore::new(
+                    id,
+                    "cp-store".to_string(),
+                    kp.agent_id(),
+                    AccessPolicy::Signed,
+                )
+                .expect("store");
+                s.put(
+                    key.to_string(),
+                    val.to_vec(),
+                    "text/plain".to_string(),
+                    peer(1),
+                )
+                .expect("put");
+                let (pub_bytes, sec_bytes) = kp.to_bytes();
+                let public_key =
+                    ant_quic::MlDsaPublicKey::from_bytes(&pub_bytes).expect("public key bytes");
+                let secret_key =
+                    ant_quic::MlDsaSecretKey::from_bytes(&sec_bytes).expect("secret key bytes");
+                let pairs = s.checkpoint_pairs();
+                let root = crate::kv::store::content_root(s.id(), s.name(), &pairs);
+                let cp = crate::kv::store::make_owner_checkpoint(
+                    crate::kv::store::OwnerCheckpointParams {
+                        topic: &topic,
+                        store_id: &id,
+                        secret_key: &secret_key,
+                        public_key: &public_key,
+                        policy: &AccessPolicy::Signed,
+                        policy_version: s.policy_version(),
+                        checkpoint_seq: seq,
+                        content_root: root,
+                        timestamp: seq,
+                    },
+                )
+                .expect("sign checkpoint");
+                s.latest_checkpoint = Some(cp);
+                s.full_delta().expect("full delta")
+            };
+
+        let current_delta = sign_delta(&kp_owner, "live", b"v2", 2);
+        let stale_owner_delta = sign_delta(&kp_owner, "deleted", b"v1", 1);
+        let forged_delta = sign_delta(&kp_rogue, "forged", b"bad", 2);
+
+        let mut replica = KvStore::new_replica(
+            id,
+            String::new(),
+            Some(id_owner),
+            crate::kv::store::AnchorChannel::RestParam,
+        );
+        assert_eq!(
+            replica
+                .merge_delta_with_outcome(&current_delta, peer(1), Some(&id_owner))
+                .expect("seed checkpoint 2"),
+            MergeOutcome::Applied
+        );
+        let version_before = replica.current_version();
+
+        let joiner = KvStoreSync::new(
+            replica,
+            Arc::clone(&pubsub_joiner),
+            topic.clone(),
+            peer(2),
+            Some(id_joiner),
+        )
+        .expect("joiner");
+        joiner.start().await.expect("start joiner");
+        let merges_before = joiner.state_sync_snapshot().incoming_record_merges;
+
+        // Forged checkpoint signed by rogue must hit Rejected, never SubsumedCheckpoint.
+        let forged_wire = encode_delta(peer(9), &forged_delta).expect("forged wire");
+        pubsub_rogue
+            .publish(topic.clone(), bytes::Bytes::from(forged_wire))
+            .await
+            .expect("publish forged");
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            joiner.wait_receive_rejected_for_test(),
+        )
+        .await
+        .expect("forged checkpoint delta must be processed");
+        assert!(
+            !joiner.wait_for_initial_sync(Duration::ZERO).await,
+            "forged checkpoint must not mark initial_sync"
+        );
+
+        // Genuine owner-signed checkpoint seq 1 <= adopted seq 2 enters
+        // MergeOutcome::SubsumedCheckpoint: does not mutate or count a merge,
+        // and signals initial_sync.
+        let stale_wire = encode_delta(peer(1), &stale_owner_delta).expect("stale wire");
+        pubsub_owner
+            .publish(topic.clone(), bytes::Bytes::from(stale_wire))
+            .await
+            .expect("publish stale owner checkpoint");
+        assert!(
+            joiner.wait_for_initial_sync(Duration::from_secs(3)).await,
+            "verified owner SubsumedCheckpoint must mark initial_sync"
+        );
+        let state = joiner.read().await;
+        assert_eq!(state.current_version(), version_before);
+        assert!(state.get("deleted").is_none());
+        assert_eq!(state.get("live").expect("live").value, b"v2");
+        drop(state);
+        assert_eq!(
+            joiner.state_sync_snapshot().incoming_record_merges,
+            merges_before
+        );
+
+        bridge_cancel.cancel();
+        for handle in handles {
+            handle.abort();
+        }
+        let _ = joiner.stop().await;
     }
 }

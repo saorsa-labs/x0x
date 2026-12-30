@@ -34,16 +34,6 @@ pub(super) async fn rebuild_revocation_store(
 }
 
 pub(super) async fn doctor(
-    name: Option<&str>,
-    api: Option<&str>,
-    format: OutputFormat,
-    dump_request: bool,
-    bundle: Option<Option<&Path>>,
-) -> Result<()> {
-    doctor_with_data_dir(None, name, api, format, dump_request, bundle).await
-}
-
-pub(super) async fn doctor_with_data_dir(
     data_dir_override: Option<&Path>,
     name: Option<&str>,
     api: Option<&str>,
@@ -51,7 +41,7 @@ pub(super) async fn doctor_with_data_dir(
     dump_request: bool,
     bundle: Option<Option<&Path>>,
 ) -> Result<()> {
-    crate::lifecycle::doctor_with_data_dir(
+    crate::lifecycle::doctor(
         data_dir_override,
         name,
         api,

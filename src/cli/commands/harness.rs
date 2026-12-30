@@ -861,12 +861,10 @@ pub async fn enrol(
         let mut x0x =
             instance.map_or_else(|| "x0x".to_string(), |name| format!("x0x --name {name}"));
         if let Some(dir) = data_dir_override.filter(|p| !p.as_os_str().is_empty()) {
-            let rendered = dir.to_string_lossy();
-            if rendered.chars().any(char::is_whitespace) {
-                x0x.push_str(&format!(" --data-dir \"{rendered}\""));
-            } else {
-                x0x.push_str(&format!(" --data-dir {rendered}"));
-            }
+            x0x.push_str(&format!(
+                " --data-dir {}",
+                super::setup::shell_word(&dir.to_string_lossy())
+            ));
         }
         eprintln!(
             "Background wake is off for {label}. To receive messages in a live session, {}.",
