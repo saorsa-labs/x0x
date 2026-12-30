@@ -36600,8 +36600,9 @@ impl KvStoreHandle {
         }
     }
 
-    /// Retire and drain this store, then unsubscribe its gossip topics when no
-    /// other local subscriber remains.
+    /// Retire and drain this store, permanently revoke its snapshot
+    /// persistence, and unsubscribe its gossip topics when no other local
+    /// subscriber remains.
     pub async fn retire_and_unsubscribe(&self) {
         let retirement = self
             .snapshot_lease
@@ -36609,6 +36610,7 @@ impl KvStoreHandle {
             .and_then(kv::snapshot_fence::StoreOpenLease::begin_retire);
         self.sync.invalidate_secure_context();
         self.sync.cancel_sync_drain_and_unsubscribe().await;
+        self.sync.revoke_persistence();
         if let Some(retirement) = retirement {
             retirement.complete();
         }

@@ -465,6 +465,16 @@ pub(super) async fn record(state: &AppState, entry: CrdtSubscriptionEntry) -> st
     .await
 }
 
+/// Look up a persisted `(kind, id)` entry in the in-memory manifest.
+pub(super) async fn find(state: &AppState, kind: &str, id: &str) -> Option<CrdtSubscriptionEntry> {
+    let manifest = state.crdt_subscriptions.read().await;
+    manifest
+        .entries
+        .iter()
+        .find(|e| e.kind == kind && e.id == id)
+        .cloned()
+}
+
 /// Durably remove a persisted `(kind, id)` subscription entry using the same
 /// stage-then-commit transaction as [`record`]. Returns `true` if an entry
 /// was present and removed.

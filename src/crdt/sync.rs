@@ -1188,14 +1188,20 @@ impl Drop for TaskListSync {
     }
 }
 
+#[derive(Default)]
+struct TaskPersistGate {
+    last_version: Option<u64>,
+    revoked: bool,
+}
+
 struct TaskPersistCtx {
     storage: TaskListStorage,
     list_id: TaskListId,
-    /// Serializes snapshot commits and holds the last durably-persisted version.
-    /// `(version, bytes)` are captured under this lock, so commit order equals
-    /// capture order: a persist burst cannot rename an older snapshot over a
-    /// newer one.
-    gate: tokio::sync::Mutex<Option<u64>>,
+    /// Serializes snapshot commits, tracks revocation, and holds the last
+    /// durably-persisted version. `(version, bytes)` are captured under this
+    /// lock, so commit order equals capture order and a revoked sync cannot
+    /// write again.
+    gate: tokio::sync::Mutex<TaskPersistGate>,
     /// While set, local mutations are refused; remote-delta merges continue so
     /// replication is not wedged.
     degraded: std::sync::atomic::AtomicBool,
@@ -1205,14 +1211,19 @@ struct TaskPersistCtx {
 
 async fn persist_snapshot(task_list: &RwLock<TaskList>, ctx: &TaskPersistCtx) -> Result<()> {
     let result = async {
-        let mut last = ctx.gate.lock().await;
+        let mut gate = ctx.gate.lock().await;
+        if gate.revoked {
+            return Err(crate::crdt::CrdtError::Io(std::io::Error::other(
+                "task list persistence revoked",
+            )));
+        }
         let snapshot = task_list.read().await.clone();
         let version = snapshot.current_version();
-        if last.is_some_and(|l| l >= version) {
+        if gate.last_version.is_some_and(|l| l >= version) {
             return Ok(());
         }
         ctx.storage.save_task_list(&ctx.list_id, &snapshot).await?;
-        *last = Some(version);
+        gate.last_version = Some(version);
         #[cfg(test)]
         let _ = ctx.persisted.send(version);
         Ok(())
@@ -2106,13 +2117,15 @@ impl TaskListSync {
         drop(self.lifecycle.lock().await);
     }
 
-    /// Cancel sync loops, drain any in-flight receive section, and wait for
-    /// this sync's topic subscriptions to unsubscribe if no other local
-    /// subscriber remains on those topics.
+    /// Cancel sync loops, drain any in-flight receive section, permanently
+    /// revoke snapshot persistence, and wait for this sync's topic
+    /// subscriptions to unsubscribe if no other local subscriber remains on
+    /// those topics.
     pub async fn cancel_sync_drain_and_unsubscribe(&self) {
         self.unsubscribe_on_cancel
             .store(true, std::sync::atomic::Ordering::Release);
         self.cancel_sync_and_drain().await;
+        self.revoke_persistence().await;
         let target = self
             .started_sub_loops
             .load(std::sync::atomic::Ordering::Acquire);
@@ -2131,6 +2144,18 @@ impl TaskListSync {
         self.pubsub
             .unsubscribe_if_unused(&self.ownership_topic())
             .await;
+    }
+
+    /// Permanently revoke on-disk snapshot persistence under the persist gate
+    /// mutex. Any persist already inside the gate completes before this
+    /// returns; every subsequent persist fails closed without touching disk.
+    pub async fn revoke_persistence(&self) {
+        if let Some(ctx) = self.persist_ctx() {
+            let mut gate = ctx.gate.lock().await;
+            gate.revoked = true;
+            ctx.degraded
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 
     #[cfg(test)]
@@ -2259,7 +2284,7 @@ impl TaskListSync {
             *guard = Some(Arc::new(TaskPersistCtx {
                 storage,
                 list_id,
-                gate: tokio::sync::Mutex::new(None),
+                gate: tokio::sync::Mutex::new(TaskPersistGate::default()),
                 degraded: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
                 persisted: tokio::sync::watch::Sender::new(0),

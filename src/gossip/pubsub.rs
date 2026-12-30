@@ -1441,7 +1441,6 @@ impl Subscription {
     /// Detach this subscription and immediately free PlumTree state if no
     /// other local subscriber remains on the topic.
     pub(crate) async fn close_and_unsubscribe(mut self) {
-        self.released = true;
         if let Some(slot) = self.topic_delivery.take() {
             slot.detach_sender(self.sender_id);
         }
@@ -1463,36 +1462,48 @@ impl Subscription {
         let mut counts = self.topic_ref_counts.write().await;
         let mut clear_preference = None;
         let mut removed_last = false;
+        let mut should_remove_last = false;
         if let Some(state) = counts.get_mut(&self.topic) {
             if state.generation == self.generation {
                 if state.count > 1 {
                     state.count -= 1;
+                    self.released = true;
                 } else {
-                    removed_last = true;
-                    counts.remove(&self.topic);
-                    self.topic_id_by_name
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(&self.topic);
-                    if let Some(topic_id) = self.topic_id {
-                        self.publisher_topics
-                            .note_unsubscribed(topic_id, Instant::now());
-                        self.subscribed_topic_ids
-                            .write()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .remove(&topic_id);
-                        if self
-                            .group_topic_by_id
-                            .write()
-                            .await
-                            .remove(&topic_id)
-                            .is_some()
-                        {
-                            clear_preference = Some(topic_id);
-                        }
-                    }
+                    should_remove_last = true;
+                }
+            } else {
+                self.released = true;
+            }
+        } else {
+            self.released = true;
+        }
+        if should_remove_last {
+            let mut group_topics = if self.topic_id.is_some() {
+                Some(self.group_topic_by_id.write().await)
+            } else {
+                None
+            };
+            removed_last = true;
+            counts.remove(&self.topic);
+            self.topic_id_by_name
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.topic);
+            if let Some(topic_id) = self.topic_id {
+                self.publisher_topics
+                    .note_unsubscribed(topic_id, Instant::now());
+                self.subscribed_topic_ids
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&topic_id);
+                if group_topics
+                    .as_mut()
+                    .is_some_and(|g| g.remove(&topic_id).is_some())
+                {
+                    clear_preference = Some(topic_id);
                 }
             }
+            self.released = true;
         }
         drop(counts);
         if removed_last {

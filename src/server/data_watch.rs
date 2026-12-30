@@ -489,6 +489,7 @@ impl DataWatchRegistry {
         let removed_store = self.stores.remove(topic).is_some();
         let before_retries = self.retries.len();
         self.retries.retain(|(t, _), _| t != topic);
+        self.retry.remove(topic);
         removed_store || self.retries.len() != before_retries
     }
 
@@ -660,6 +661,14 @@ async fn persist(state: &AppState) -> bool {
     }
 }
 
+/// Remove all data-watch state for `topic` and persist if anything changed.
+pub(super) async fn remove_topic(state: &AppState, topic: &str) {
+    let removed = registry(state).remove_topic(topic);
+    if removed {
+        persist(state).await;
+    }
+}
+
 /// Apply the `watch` field of an admitted request. `Some(true)` when the
 /// grantee is watching, `Some(false)` when this daemon has no room for it,
 /// cannot save it or what its first notice needs, or no notice can name the
@@ -668,13 +677,6 @@ async fn persist(state: &AppState) -> bool {
 /// is saved, so after `Some(false)` it gets none and holds no place. `None` when it
 /// did not ask. A request without `watch` ends the sender's watch: it comes
 /// from a daemon that cannot read notices.
-pub(super) async fn remove_topic(state: &AppState, topic: &str) {
-    let removed = registry(state).remove_topic(topic);
-    if removed {
-        persist(state).await;
-    }
-}
-
 pub(super) async fn apply_watch_request(
     state: &AppState,
     group: &str,

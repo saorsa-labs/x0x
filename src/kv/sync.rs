@@ -3517,6 +3517,19 @@ impl KvStoreSync {
         }
     }
 
+    /// Permanently revoke snapshot persistence for this sync.
+    ///
+    /// Any in-flight write inside `write_if_owner` finishes before this
+    /// returns; every later `persist()` or `ensure_durable()` fails closed
+    /// with [`KvError::SnapshotSuperseded`] without touching disk.
+    pub fn revoke_persistence(&self) {
+        if let Some(ctx) = self.persist_ctx() {
+            ctx.owner.revoke();
+            ctx.degraded
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     /// True while the last snapshot attempt failed and no retry has
     /// succeeded. Local writes are refused in this state (fail-closed).
     pub fn durability_degraded(&self) -> bool {
