@@ -1,0 +1,39 @@
+{
+  "source": "XX-315 live capture, 2026-12-30 14:16-14:20 GMT",
+  "hosts": {
+    "m5": "x0x 0.73.0, Leaf, Wi-Fi, 89,179 s uptime (24.7 h)",
+    "studio1": "x0x 0.70.0, Leaf, wired, 243,244 s uptime (67.5 h)"
+  },
+  "units": "Byte rates are B/s. Class rates are the audit's cumulative outbound bytes divided by gossip uptime; tx_total and rx_total are the 20 s UDP deltas.",
+  "basis": {
+    "emergent": "Model output that no fitted input targets directly.",
+    "partly fitted": "Depends on a publish rate derived from the same capture.",
+    "workload input": "The rate is an input taken from this capture; the comparison is a consistency check only."
+  },
+  "audit_gigabytes": {
+    "m5": {"capabilities": 2.12, "identity": 1.82, "revocation": 1.29, "other": 0.316, "space_cards": 0.184, "direct_messages": 0.0296},
+    "studio1": {"capabilities": 5.60, "identity": 5.55, "revocation": 3.26, "other": 0.156, "space_cards": 0.191, "direct_messages": 0.980}
+  },
+  "targets": [
+    {"name": "Idle total TX+RX", "model": "leaf.tx.total+leaf.rx.total", "basis": "partly fitted", "m5": 157500, "studio1": 145000},
+    {"name": "Total TX", "model": "leaf.tx.total", "basis": "partly fitted", "m5": 69800, "studio1": 68400},
+    {"name": "Total RX", "model": "leaf.rx.total", "basis": "partly fitted", "m5": 87700, "studio1": 76600},
+    {"name": "Outbound capabilities", "model": "leaf.tx.capabilities", "basis": "partly fitted", "m5": 23771, "studio1": 23006},
+    {"name": "Outbound identity", "model": "leaf.tx.identity", "basis": "partly fitted", "m5": 20421, "studio1": 22831},
+    {"name": "Outbound revocation", "model": "leaf.tx.revocation", "basis": "emergent", "m5": 14502, "studio1": 13384},
+    {"name": "Outbound revocation, IHAVE/IWANT/anti-entropy part", "model": "leaf.tx.revocation.repair", "basis": "emergent", "m5": 4725, "studio1": 4164},
+    {"name": "Revocation snapshot rounds per node per hour", "model": "snapshot.rounds_per_node_hour", "basis": "emergent", "m5": 9.16, "studio1": 10.69},
+    {"name": "Outbound other (group sync)", "model": "leaf.tx.group_sync", "basis": "workload input", "m5": 3547, "studio1": 641},
+    {"name": "Outbound space_cards", "model": "leaf.tx.space_cards", "basis": "workload input", "m5": 2063, "studio1": 785},
+    {"name": "Outbound direct_messages", "model": "leaf.tx.dm", "basis": "workload input", "m5": 331, "studio1": 4031},
+    {"name": "Forwarded share of gossip egress", "model": "leaf.forward_share", "basis": "emergent", "m5": 0.968, "studio1": 0.992},
+    {"name": "Connections held (pool, max 50)", "model": "conn.a_leaf_mean", "basis": "emergent", "m5": 45, "studio1": 44},
+    {"name": "Bounded redial attempts per minute", "model": "redial.attempts_per_node_minute", "basis": "partly fitted", "m5": 3.78, "studio1": 5.27},
+    {"name": "Bounded redial success", "model": "redial.success", "basis": "emergent", "m5": 0.0225, "studio1": 0.0136},
+    {"name": "Gossip copies per message received", "model": "copies.gossip_leaf", "basis": "emergent", "m5": 3.48, "studio1": 2.12},
+    {"name": "Unique gossip messages per hour", "model": "leaf.unique_messages_per_hour", "basis": "partly fitted", "m5": 5689, "studio1": 6080},
+    {"name": "Leaf push deduped / received", "model": "leaf.push_deduped_ratio", "basis": "emergent", "m5": 6.15, "studio1": 2.55},
+    {"name": "Primary graft timer fires per hour", "model": "graft.primary_per_node_hour", "basis": "emergent", "m5": 4181, "studio1": 4543},
+    {"name": "Fallback graft timer fires per hour", "model": "graft.fallback_per_node_hour", "basis": "emergent", "m5": 1541, "studio1": 800}
+  ]
+}
