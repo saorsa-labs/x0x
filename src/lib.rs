@@ -6176,6 +6176,27 @@ struct ContactNameFeed<'a> {
     own_agent_id: identity::AgentId,
 }
 
+/// Purge contact name cache entries whose machine matches any binding retired
+/// by an accepted `ActivationBundle`.
+async fn purge_retired_bundle_bindings(
+    contact_name_cache: &contact_names::ContactNameCache,
+    record: &key_move::ChainedRecord,
+) {
+    if let key_move::MoveRecord::ActivationBundle {
+        retired_bindings, ..
+    } = &record.record
+    {
+        let retired_subjects: Vec<revocation::RevokedSubject> = retired_bindings
+            .iter()
+            .cloned()
+            .map(revocation::RevokedSubject::AgentMachineBinding)
+            .collect();
+        contact_name_cache
+            .purge_for_revoked_subjects(&retired_subjects)
+            .await;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn apply_contact_name_guarded(
     contact_store: &tokio::sync::RwLock<contacts::ContactStore>,
@@ -20487,6 +20508,7 @@ impl Agent {
                 revoked: std::sync::Arc::clone(&self.revocation_set),
                 moves: std::sync::Arc::clone(&self.move_state),
                 contacts: std::sync::Arc::clone(&self.contact_store),
+                contact_name_cache: std::sync::Arc::clone(&self.contact_name_cache),
                 authenticated: self.authenticated_machine_bindings(),
                 identity_dir: self.identity_dir.clone(),
                 evidence: std::sync::Arc::clone(self.peer_evidence()),
@@ -21063,6 +21085,7 @@ impl Agent {
                             }
                         };
                         if changed {
+                            purge_retired_bundle_bindings(&contact_name_cache, &record).await;
                             let state = move_state_for_listener.read().await;
                             let bytes = (
                                 state.bundles_to_bytes(),
@@ -25336,6 +25359,7 @@ impl Agent {
             let mut revoked = self.revocation_set.write().await;
             state.ingest_bundle(agent_id, &bundle_record, &mut revoked)?;
         }
+        purge_retired_bundle_bindings(&self.contact_name_cache, &bundle_record).await;
         // Review r2 C3: durability BEFORE publication — a bundle on the
         // mesh that this daemon cannot durably remember would let a
         // restarted source sign again. Persist failure returns Err (the
@@ -34316,19 +34340,6 @@ impl AgentBuilder {
         });
         let mut contact_store_inner = contacts::ContactStore::new(contacts_path.clone());
         contact_store_inner.set_change_notify(std::sync::Arc::clone(&stream_reauth));
-        let eligible_contacts: std::collections::HashSet<identity::AgentId> = contact_store_inner
-            .list()
-            .into_iter()
-            .filter(|c| !contact_store_inner.is_revoked(&c.agent_id))
-            .map(|c| c.agent_id)
-            .collect();
-        let contact_name_cache_path = contact_names::cache_path_for_contacts(&contacts_path);
-        let contact_name_cache = std::sync::Arc::new(contact_names::ContactNameCache::load(
-            contact_name_cache_path,
-        ));
-        contact_name_cache
-            .reconcile_contacts(&eligible_contacts, &revocation_set)
-            .await;
         let contact_store = std::sync::Arc::new(tokio::sync::RwLock::new(contact_store_inner));
         // ADR 0115 D214: quarantine pre-upgrade issuer
         // revocations and bundle tombstones before anything reads them.
@@ -34343,6 +34354,22 @@ impl AgentBuilder {
             )
             .await,
         ));
+        let eligible_contacts: std::collections::HashSet<identity::AgentId> = {
+            let contacts = contact_store.read().await;
+            contacts
+                .list()
+                .into_iter()
+                .filter(|c| !contacts.is_revoked(&c.agent_id))
+                .map(|c| c.agent_id)
+                .collect()
+        };
+        let contact_name_cache_path = contact_names::cache_path_for_contacts(&contacts_path);
+        let contact_name_cache = std::sync::Arc::new(contact_names::ContactNameCache::load(
+            contact_name_cache_path,
+        ));
+        contact_name_cache
+            .reconcile_contacts(&eligible_contacts, &revocation_set)
+            .await;
         let revocation_event_tx = std::sync::Arc::new(tokio::sync::broadcast::Sender::new(
             REVOCATION_EVENT_CAPACITY,
         ));
@@ -70686,5 +70713,389 @@ mod announce_blob_consent_tests {
             restarted.contact_name_cache.path().to_path_buf(),
         );
         assert!(on_disk.get(&orphan).await.is_none());
+        restarted.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn quarantined_revocations_preserve_contact_name_cache_on_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local_owner = identity::UserKeypair::generate().expect("local owner");
+        let foreign_owner = identity::UserKeypair::generate().expect("foreign owner");
+        let user_key_path = dir.path().join("user.key");
+        storage::save_user_keypair_to(&local_owner, &user_key_path)
+            .await
+            .expect("save user key");
+
+        let agent = Agent::builder()
+            .with_identity_dir(dir.path())
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .with_user_key_path(user_key_path.clone())
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .with_peer_cache_disabled()
+            .build()
+            .await
+            .expect("agent builds");
+
+        let now = Agent::unix_timestamp_secs();
+        let quarantined_agent_kp = identity::AgentKeypair::generate().expect("quarantined agent");
+        let quarantined_agent_id = quarantined_agent_kp.agent_id();
+        let quarantined_agent_cert =
+            identity::AgentCertificate::issue(&foreign_owner, &quarantined_agent_kp)
+                .expect("quarantined agent cert");
+        let quarantined_agent_machine = identity::MachineKeypair::generate()
+            .expect("quarantined agent machine")
+            .machine_id();
+
+        let quarantined_binding_kp =
+            identity::AgentKeypair::generate().expect("quarantined binding agent");
+        let quarantined_binding_id = quarantined_binding_kp.agent_id();
+        let quarantined_binding_cert =
+            identity::AgentCertificate::issue(&foreign_owner, &quarantined_binding_kp)
+                .expect("quarantined binding cert");
+        let quarantined_binding_machine = identity::MachineKeypair::generate()
+            .expect("quarantined binding machine")
+            .machine_id();
+
+        let self_revoked_kp = identity::AgentKeypair::generate().expect("self revoked agent");
+        let self_revoked_id = self_revoked_kp.agent_id();
+        let self_revoked_machine = identity::MachineKeypair::generate()
+            .expect("self revoked machine")
+            .machine_id();
+
+        {
+            let mut store = agent.contact_store.write().await;
+            store.set_trust(&quarantined_agent_id, contacts::TrustLevel::Known);
+            store.set_trust(&quarantined_binding_id, contacts::TrustLevel::Known);
+            store.set_trust(&self_revoked_id, contacts::TrustLevel::Known);
+        }
+
+        agent
+            .contact_name_cache
+            .record_advertised_name(
+                quarantined_agent_id,
+                "QuarantinedAgentName",
+                quarantined_agent_machine,
+                now,
+                now,
+            )
+            .await;
+        agent
+            .contact_name_cache
+            .record_own_machine_hint(
+                quarantined_agent_id,
+                quarantined_agent_machine,
+                Some(now + 3600),
+                now,
+            )
+            .await;
+        agent
+            .contact_name_cache
+            .record_advertised_name(
+                quarantined_binding_id,
+                "QuarantinedBindingName",
+                quarantined_binding_machine,
+                now,
+                now,
+            )
+            .await;
+        agent
+            .contact_name_cache
+            .record_advertised_name(
+                self_revoked_id,
+                "SelfRevokedName",
+                self_revoked_machine,
+                now,
+                now,
+            )
+            .await;
+        agent.contact_name_cache.flush().await;
+
+        // Persist pre-upgrade foreign-issuer agent & binding revocations (which
+        // ADR 0115 quarantine::start strips on load) plus a self-revocation
+        // (which is NOT quarantined and must still be purged at startup).
+        let mut rev_set = revocation::RevocationSet::new();
+        let foreign_agent_rev = revocation::RevocationRecord::sign(
+            revocation::RevokedSubject::Agent(quarantined_agent_id),
+            foreign_owner.public_key(),
+            foreign_owner.secret_key(),
+            now,
+            Some("pre-upgrade unconfirmed".to_string()),
+        )
+        .expect("sign foreign agent rev");
+        rev_set
+            .verify_and_insert(foreign_agent_rev, Some(&quarantined_agent_cert))
+            .expect("insert foreign agent rev");
+        let self_rev = revocation::RevocationRecord::sign(
+            revocation::RevokedSubject::Agent(self_revoked_id),
+            self_revoked_kp.public_key(),
+            self_revoked_kp.secret_key(),
+            now,
+            Some("self revoked".to_string()),
+        )
+        .expect("sign self rev");
+        rev_set
+            .verify_and_insert(self_rev, None)
+            .expect("insert self rev");
+        let foreign_binding_rev = revocation::RevocationRecord::sign(
+            revocation::RevokedSubject::AgentMachineBinding(revocation::AgentMachineBinding {
+                agent: quarantined_binding_id,
+                machine: quarantined_binding_machine,
+                move_epoch: 1,
+            }),
+            foreign_owner.public_key(),
+            foreign_owner.secret_key(),
+            now,
+            Some("pre-upgrade binding".to_string()),
+        )
+        .expect("sign foreign binding rev");
+        rev_set
+            .verify_and_insert(foreign_binding_rev, Some(&quarantined_binding_cert))
+            .expect("insert foreign binding rev");
+
+        storage::save_revocation_set_bytes(rev_set.to_bytes().expect("v1 bytes"), Some(dir.path()))
+            .await
+            .expect("save v1 revocations");
+        storage::save_private_bytes_to(
+            &dir.path().join("revocations-v2.bin"),
+            rev_set.to_bytes_v2().expect("v2 bytes"),
+        )
+        .await
+        .expect("save v2 revocations");
+
+        agent.shutdown().await;
+        drop(agent);
+
+        // Remove any quarantine file created by the initial build so the restart
+        // exercises first-start planning + apply_at_load on the pre-upgrade files.
+        let _ = std::fs::remove_file(dir.path().join("revocation-quarantine.bin"));
+
+        // First restart: quarantine::start plans & strips the foreign-issuer records
+        // before contact_name_cache.reconcile_contacts runs.
+        let restarted = Agent::builder()
+            .with_identity_dir(dir.path())
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .with_user_key_path(user_key_path.clone())
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .with_peer_cache_disabled()
+            .build()
+            .await
+            .expect("first restart builds");
+
+        assert!(
+            !restarted
+                .revocation_set
+                .read()
+                .await
+                .is_agent_revoked(&quarantined_agent_id),
+            "foreign issuer agent revocation must be quarantined"
+        );
+        assert!(
+            !restarted
+                .revocation_set
+                .read()
+                .await
+                .is_binding_revoked(&quarantined_binding_id, &quarantined_binding_machine),
+            "foreign issuer binding revocation must be quarantined"
+        );
+        let q_agent_entry = restarted
+            .contact_name_cache
+            .get(&quarantined_agent_id)
+            .await
+            .expect("quarantined agent cached name and hint must survive restart");
+        assert_eq!(
+            q_agent_entry.advertised.unwrap().name,
+            "QuarantinedAgentName"
+        );
+        assert_eq!(
+            q_agent_entry.own_machine.unwrap().machine_id,
+            quarantined_agent_machine
+        );
+        let q_bind_entry = restarted
+            .contact_name_cache
+            .get(&quarantined_binding_id)
+            .await
+            .expect("quarantined binding cached name must survive restart");
+        assert_eq!(
+            q_bind_entry.advertised.unwrap().name,
+            "QuarantinedBindingName"
+        );
+        assert!(
+            restarted
+                .contact_name_cache
+                .get(&self_revoked_id)
+                .await
+                .is_none(),
+            "non-quarantined self-revocation must still be purged on restart"
+        );
+
+        let on_disk = contact_names::ContactNameCache::load(
+            restarted.contact_name_cache.path().to_path_buf(),
+        );
+        assert_eq!(
+            on_disk
+                .get(&quarantined_agent_id)
+                .await
+                .unwrap()
+                .advertised
+                .unwrap()
+                .name,
+            "QuarantinedAgentName"
+        );
+        assert_eq!(
+            on_disk
+                .get(&quarantined_binding_id)
+                .await
+                .unwrap()
+                .advertised
+                .unwrap()
+                .name,
+            "QuarantinedBindingName"
+        );
+        assert!(on_disk.get(&self_revoked_id).await.is_none());
+
+        restarted.shutdown().await;
+        drop(restarted);
+
+        // Second restart (with revocation-quarantine.bin already persisted): cached
+        // names for quarantined revocations still survive.
+        let restarted2 = Agent::builder()
+            .with_identity_dir(dir.path())
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .with_user_key_path(user_key_path)
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .with_peer_cache_disabled()
+            .build()
+            .await
+            .expect("second restart builds");
+        assert_eq!(
+            restarted2
+                .contact_name_cache
+                .get(&quarantined_agent_id)
+                .await
+                .expect("survives second restart")
+                .advertised
+                .unwrap()
+                .name,
+            "QuarantinedAgentName"
+        );
+        assert_eq!(
+            restarted2
+                .contact_name_cache
+                .get(&quarantined_binding_id)
+                .await
+                .expect("survives second restart")
+                .advertised
+                .unwrap()
+                .name,
+            "QuarantinedBindingName"
+        );
+        restarted2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn activation_bundle_retiring_binding_purges_matching_contact_name_cache() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let owner = identity::UserKeypair::generate().expect("owner");
+        let agent = Agent::builder()
+            .with_identity_dir(dir.path())
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .with_peer_cache_disabled()
+            .build()
+            .await
+            .expect("agent builds");
+
+        let now = Agent::unix_timestamp_secs();
+        let peer_kp = identity::AgentKeypair::generate().expect("peer");
+        let peer_id = peer_kp.agent_id();
+        let peer_cert = identity::AgentCertificate::issue(&owner, &peer_kp).expect("peer cert");
+        let old_machine = identity::MachineKeypair::generate()
+            .expect("old machine")
+            .machine_id();
+        let new_machine = identity::MachineKeypair::generate()
+            .expect("new machine")
+            .machine_id();
+
+        let authorization = key_move::MoveAuthorization {
+            agent_id: peer_id,
+            move_epoch: 1,
+            from_machine: old_machine,
+            to_machine: new_machine,
+            placement: key_move::Placement::Pinned(new_machine),
+            issued_at: now,
+        };
+        let placement_record = key_move::PlacementRecord::sign(
+            peer_id,
+            owner.public_key().as_bytes(),
+            key_move::Placement::Pinned(new_machine),
+            1,
+            now,
+            owner.secret_key(),
+        )
+        .expect("placement");
+        let bundle = key_move::ChainedRecord::sign(
+            [0u8; 32],
+            key_move::MoveRecord::ActivationBundle {
+                authorization,
+                retired_bindings: vec![revocation::AgentMachineBinding {
+                    agent: peer_id,
+                    machine: old_machine,
+                    move_epoch: 1,
+                }],
+                placement_record,
+                agent_certificate: peer_cert,
+            },
+            owner.public_key().as_bytes(),
+            owner.secret_key(),
+        )
+        .expect("bundle");
+
+        // Cache entry learned from old_machine is purged when bundle retires old_machine.
+        agent
+            .contact_name_cache
+            .record_advertised_name(peer_id, "OldMachineName", old_machine, now, now)
+            .await;
+        agent
+            .contact_name_cache
+            .record_own_machine_hint(peer_id, old_machine, Some(now + 3600), now)
+            .await;
+        agent.contact_name_cache.flush().await;
+
+        let changed = {
+            let mut state = agent.move_state.write().await;
+            let mut revoked = agent.revocation_set.write().await;
+            state
+                .ingest_bundle(&peer_id, &bundle, &mut revoked)
+                .expect("ingest bundle")
+        };
+        assert!(changed);
+        purge_retired_bundle_bindings(&agent.contact_name_cache, &bundle).await;
+        assert!(agent.contact_name_cache.get(&peer_id).await.is_none());
+        let on_disk =
+            contact_names::ContactNameCache::load(agent.contact_name_cache.path().to_path_buf());
+        assert!(on_disk.get(&peer_id).await.is_none());
+
+        // Cache entry learned from new_machine is NOT purged by the old_machine tombstone.
+        agent
+            .contact_name_cache
+            .record_advertised_name(peer_id, "NewMachineName", new_machine, now + 1, now + 1)
+            .await;
+        purge_retired_bundle_bindings(&agent.contact_name_cache, &bundle).await;
+        assert_eq!(
+            agent
+                .contact_name_cache
+                .get(&peer_id)
+                .await
+                .unwrap()
+                .advertised
+                .unwrap()
+                .name,
+            "NewMachineName"
+        );
+        agent.shutdown().await;
     }
 }

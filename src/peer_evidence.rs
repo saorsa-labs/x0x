@@ -1046,13 +1046,19 @@ impl PeerEvidenceStore {
                 Err(_) => return TryUsableOutcome::DefiniteNegative,
             };
             if state.suspended.contains(&agent)
-                || !state
-                    .verified
-                    .get(&agent)
-                    .is_some_and(|v| Arc::ptr_eq(v, &view))
                 || disqualified(&state.file.watermarks, agent, &view)
             {
                 return TryUsableOutcome::DefiniteNegative;
+            }
+            match state.verified.get(&agent) {
+                Some(v) if Arc::ptr_eq(v, &view) => {}
+                Some(v)
+                    if v.announcement.machine_id != machine
+                        || disqualified(&state.file.watermarks, agent, v) =>
+                {
+                    return TryUsableOutcome::DefiniteNegative;
+                }
+                _ => return TryUsableOutcome::Busy,
             }
             state.last_used.insert(agent, now);
         }

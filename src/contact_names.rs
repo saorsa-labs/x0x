@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use icu_normalizer::ComposingNormalizer;
 use icu_properties::props::GeneralCategory;
-use icu_properties::CodePointMapData;
+use icu_properties::{CodePointMapData, CodePointMapDataBorrowed};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Mutex, RwLock};
 use tokio::time::Instant;
@@ -79,19 +79,36 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     s[..end].trim_end()
 }
 
+fn is_stripped_invisible(gc: CodePointMapDataBorrowed<'_, GeneralCategory>, ch: char) -> bool {
+    gc.get(ch) == GeneralCategory::Format
+        || ch.is_control()
+        || matches!(
+            ch,
+            '\u{034F}'
+                | '\u{115F}'
+                | '\u{1160}'
+                | '\u{17B4}'
+                | '\u{17B5}'
+                | '\u{2800}'
+                | '\u{3164}'
+                | '\u{FFA0}'
+        )
+}
+
 /// Sanitise a candidate contact display name from any source (including user labels).
 ///
-/// Strips ANSI escape sequences, control characters, bidi controls, and all
-/// Unicode General Category `Cf` format characters, collapses whitespace runs,
-/// and caps the result at [`MAX_CONTACT_LABEL_BYTES`] bytes on a character
-/// boundary. Returns `None` when nothing remains.
+/// Strips ANSI escape sequences, control characters, bidi controls, Unicode
+/// General Category `Cf` format characters, and blank-looking invisible filler
+/// characters, collapses whitespace runs, and caps the result at
+/// [`MAX_CONTACT_LABEL_BYTES`] bytes on a character boundary. Returns `None`
+/// when nothing remains.
 #[must_use]
 pub fn sanitize_contact_display_name(raw: &str) -> Option<String> {
     let gc = CodePointMapData::<GeneralCategory>::new();
     let stripped = x0x_api::harness_wakes::strip_control_and_collapse_whitespace(raw);
     let no_format: String = stripped
         .chars()
-        .filter(|&ch| gc.get(ch) != GeneralCategory::Format && !ch.is_control())
+        .filter(|&ch| !is_stripped_invisible(gc, ch))
         .collect();
     let collapsed = collapse_spaces(&no_format);
     let bounded = truncate_utf8_bytes(&collapsed, MAX_CONTACT_LABEL_BYTES);
@@ -99,7 +116,8 @@ pub fn sanitize_contact_display_name(raw: &str) -> Option<String> {
 }
 
 /// Normalize a sanitised display name for conflict comparison: NFKC, format
-/// characters stripped, case-folded, and whitespace-collapsed.
+/// and invisible filler characters stripped, case-folded, and
+/// whitespace-collapsed.
 ///
 /// Lookalike characters from different scripts (cross-script homoglyphs) are
 /// not fully caught by NFKC and case-folding.
@@ -110,7 +128,7 @@ pub fn conflict_comparison_key(name: &str) -> Option<String> {
     let normalized = nfkc.normalize(name);
     let stripped: String = normalized
         .chars()
-        .filter(|&ch| gc.get(ch) != GeneralCategory::Format && !ch.is_control())
+        .filter(|&ch| !is_stripped_invisible(gc, ch))
         .collect();
     // Lower -> upper -> lower folds full-case pairs such as `ß`/`ẞ` -> `ss`
     // and final sigma `ς` -> `σ` using std Unicode tables.
@@ -118,7 +136,7 @@ pub fn conflict_comparison_key(name: &str) -> Option<String> {
     let renorm = nfkc.normalize(&folded);
     let clean: String = renorm
         .chars()
-        .filter(|&ch| gc.get(ch) != GeneralCategory::Format && !ch.is_control())
+        .filter(|&ch| !is_stripped_invisible(gc, ch))
         .collect();
     let collapsed = collapse_spaces(&clean);
     (!collapsed.is_empty()).then_some(collapsed)
@@ -192,6 +210,8 @@ struct ContactNamesFileEntry {
     advertised: Option<CachedAdvertisedName>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     own_machine: Option<CachedOwnMachineHint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    advertised_cleared_at: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -277,14 +297,41 @@ impl CacheState {
                     }
                 }
             }
-            let mut entries: Vec<ContactNamesFileEntry> = inner
-                .entries
-                .iter()
-                .filter(|(_, e)| !e.is_empty())
-                .map(|(id, e)| ContactNamesFileEntry {
-                    agent_id: AgentId(*id),
-                    advertised: e.advertised.clone(),
-                    own_machine: e.own_machine.clone(),
+            let mut all_ids: HashSet<[u8; 32]> = inner.entries.keys().copied().collect();
+            all_ids.extend(
+                inner
+                    .last_advertised_announced_at
+                    .iter()
+                    .filter(|(_, &ts)| ts > 0)
+                    .map(|(id, _)| *id),
+            );
+            let mut entries: Vec<ContactNamesFileEntry> = all_ids
+                .into_iter()
+                .filter_map(|id| {
+                    let e = inner.entries.get(&id);
+                    let advertised = e.and_then(|e| e.advertised.clone());
+                    let own_machine = e.and_then(|e| e.own_machine.clone());
+                    let advertised_cleared_at = if advertised.is_none() {
+                        inner
+                            .last_advertised_announced_at
+                            .get(&id)
+                            .copied()
+                            .filter(|&ts| ts > 0)
+                    } else {
+                        None
+                    };
+                    if advertised.is_none()
+                        && own_machine.is_none()
+                        && advertised_cleared_at.is_none()
+                    {
+                        return None;
+                    }
+                    Some(ContactNamesFileEntry {
+                        agent_id: AgentId(id),
+                        advertised,
+                        own_machine,
+                        advertised_cleared_at,
+                    })
                 })
                 .collect();
             entries.sort_by_key(|e| e.agent_id.0);
@@ -386,6 +433,11 @@ impl ContactNameCache {
                                 if adv.announced_at > 0 {
                                     last_advertised_announced_at
                                         .insert(item.agent_id.0, adv.announced_at);
+                                }
+                            } else if let Some(cleared_at) = item.advertised_cleared_at {
+                                if cleared_at > 0 {
+                                    last_advertised_announced_at
+                                        .insert(item.agent_id.0, cleared_at);
                                 }
                             }
                             let own_machine =
@@ -556,10 +608,11 @@ impl ContactNameCache {
         {
             return false;
         }
+        let had_watermark = inner.last_advertised_announced_at.contains_key(&agent_id.0);
         inner
             .last_advertised_announced_at
             .insert(agent_id.0, announced_at);
-        let mut changed = false;
+        let mut changed = !had_watermark && announced_at > 0;
         if let Some(entry) = inner.entries.get_mut(&agent_id.0) {
             if entry.advertised.take().is_some() {
                 changed = true;
@@ -617,8 +670,11 @@ impl ContactNameCache {
         let mut inner = self.state.inner.write().await;
         let mut changed = false;
         if agent_revoked {
-            inner.last_advertised_announced_at.remove(&agent_id.0);
-            if inner.entries.remove(&agent_id.0).is_some() {
+            let removed_wm = inner
+                .last_advertised_announced_at
+                .remove(&agent_id.0)
+                .is_some();
+            if inner.entries.remove(&agent_id.0).is_some() || removed_wm {
                 changed = true;
             }
         } else if machine_or_binding_revoked {
@@ -748,8 +804,11 @@ impl ContactNameCache {
     pub async fn remove(&self, agent_id: &AgentId) {
         let removed = {
             let mut inner = self.state.inner.write().await;
-            inner.last_advertised_announced_at.remove(&agent_id.0);
-            let removed = inner.entries.remove(&agent_id.0).is_some();
+            let removed_wm = inner
+                .last_advertised_announced_at
+                .remove(&agent_id.0)
+                .is_some();
+            let removed = inner.entries.remove(&agent_id.0).is_some() || removed_wm;
             if removed {
                 inner.dirty = true;
             }
@@ -767,8 +826,8 @@ impl ContactNameCache {
             let mut inner = self.state.inner.write().await;
             let mut any = false;
             for id in agent_ids {
-                inner.last_advertised_announced_at.remove(&id.0);
-                if inner.entries.remove(&id.0).is_some() {
+                let removed_wm = inner.last_advertised_announced_at.remove(&id.0).is_some();
+                if inner.entries.remove(&id.0).is_some() || removed_wm {
                     any = true;
                 }
             }
@@ -846,8 +905,11 @@ impl ContactNameCache {
             for subject in subjects {
                 match subject {
                     RevokedSubject::Agent(agent_id) => {
-                        inner.last_advertised_announced_at.remove(&agent_id.0);
-                        if inner.entries.remove(&agent_id.0).is_some() {
+                        let removed_wm = inner
+                            .last_advertised_announced_at
+                            .remove(&agent_id.0)
+                            .is_some();
+                        if inner.entries.remove(&agent_id.0).is_some() || removed_wm {
                             changed = true;
                         }
                     }
@@ -958,6 +1020,14 @@ impl ContactNameCache {
             for agent_bytes in drop_watermarks {
                 inner.last_advertised_announced_at.remove(&agent_bytes);
             }
+            let wm_before = inner.last_advertised_announced_at.len();
+            inner.last_advertised_announced_at.retain(|agent_bytes, _| {
+                let agent_id = AgentId(*agent_bytes);
+                eligible_contacts.contains(&agent_id) && !rev.is_agent_revoked(&agent_id)
+            });
+            if inner.last_advertised_announced_at.len() != wm_before {
+                changed = true;
+            }
             if changed {
                 inner.dirty = true;
             }
@@ -1018,6 +1088,20 @@ mod tests {
             sanitize_contact_display_name("A\u{E0001}B\u{0600}C"),
             Some("ABC".to_string())
         );
+        // Blank-looking non-Cf invisible fillers (Hangul Filler, CGJ, Braille Pattern Blank)
+        assert_eq!(
+            sanitize_contact_display_name("\u{3164}\u{034F}\u{2800}\u{FFA0}"),
+            None
+        );
+        assert_eq!(
+            sanitize_contact_display_name("A\u{034F}li\u{3164}ce\u{2800}"),
+            Some("Alice".to_string())
+        );
+        // Emoji presentation variation selector (U+FE0F) stays intact for user labels.
+        assert_eq!(
+            sanitize_contact_display_name("\u{2600}\u{FE0F} Sun"),
+            Some("\u{2600}\u{FE0F} Sun".to_string())
+        );
         assert_eq!(
             sanitize_contact_display_name("\u{200B}\u{202E}\t\n  "),
             None
@@ -1063,6 +1147,12 @@ mod tests {
             conflict_comparison_key("Straße"),
             conflict_comparison_key("STRASSE")
         );
+        // Blank-looking non-Cf fillers cannot evade conflict matching.
+        assert_eq!(
+            conflict_comparison_key("A\u{034F}li\u{3164}ce\u{2800}"),
+            conflict_comparison_key("Alice")
+        );
+        assert_eq!(conflict_comparison_key("\u{3164}\u{2800}\u{034F}"), None);
     }
 
     #[test]
@@ -1336,5 +1426,96 @@ mod tests {
         // Revoking the matching binding purges agent on disk too.
         cache.remove_binding(&agent, &new_machine).await;
         assert!(ContactNameCache::load(path).get(&agent).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn clear_watermark_persists_across_restart_and_prunes_on_remove_and_reconcile() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("contact-names.json");
+        let agent = AgentId([0x61; 32]);
+        let orphan = AgentId([0x62; 32]);
+        let machine = MachineId([0x63; 32]);
+
+        let cache = ContactNameCache::load_with_throttle(path.clone(), Duration::from_secs(10));
+        cache
+            .record_advertised_name(agent, "BeforeClear", machine, 100, 100)
+            .await;
+        cache.clear_advertised_name(&agent, 106).await;
+        cache.clear_advertised_name(&orphan, 120).await;
+        cache.flush().await;
+        drop(cache);
+
+        // Reload after restart: cleared name is absent and replayed older announcement
+        // cannot resurrect it.
+        let reloaded = ContactNameCache::load(path.clone());
+        assert!(reloaded.get(&agent).await.is_none());
+        reloaded
+            .record_advertised_name(agent, "Resurrected", machine, 200, 105)
+            .await;
+        assert!(
+            reloaded.get(&agent).await.is_none(),
+            "older announcement after restart must not resurrect a cleared name"
+        );
+
+        // Reconciling drops orphan clear watermarks on disk while keeping eligible ones.
+        let eligible = HashSet::from([agent]);
+        let revocations = RwLock::new(RevocationSet::new());
+        reloaded.reconcile_contacts(&eligible, &revocations).await;
+        drop(reloaded);
+
+        let after_reconcile = ContactNameCache::load(path.clone());
+        after_reconcile
+            .record_advertised_name(agent, "StillBlocked", machine, 201, 105)
+            .await;
+        assert!(after_reconcile.get(&agent).await.is_none());
+        after_reconcile
+            .record_advertised_name(orphan, "OrphanFreshAfterPrune", machine, 201, 105)
+            .await;
+        assert_eq!(
+            after_reconcile
+                .get(&orphan)
+                .await
+                .unwrap()
+                .advertised
+                .unwrap()
+                .name,
+            "OrphanFreshAfterPrune"
+        );
+
+        // Newer announcement after clear succeeds.
+        after_reconcile
+            .record_advertised_name(agent, "AfterClearNew", machine, 202, 107)
+            .await;
+        assert_eq!(
+            after_reconcile
+                .get(&agent)
+                .await
+                .unwrap()
+                .advertised
+                .unwrap()
+                .name,
+            "AfterClearNew"
+        );
+
+        // Clear again, then remove(agent): persisted clear watermark is dropped from disk.
+        after_reconcile.clear_advertised_name(&agent, 130).await;
+        after_reconcile.flush().await;
+        after_reconcile.remove(&agent).await;
+        drop(after_reconcile);
+
+        let after_remove = ContactNameCache::load(path);
+        after_remove
+            .record_advertised_name(agent, "ReaddedFresh", machine, 203, 105)
+            .await;
+        assert_eq!(
+            after_remove
+                .get(&agent)
+                .await
+                .unwrap()
+                .advertised
+                .unwrap()
+                .name,
+            "ReaddedFresh"
+        );
     }
 }

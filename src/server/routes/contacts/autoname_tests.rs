@@ -1654,3 +1654,160 @@ async fn definite_negative_dropped_hint_does_not_revive_after_restart() {
         "hex"
     );
 }
+
+#[tokio::test]
+async fn resync_required_keeps_hint_moved_authority_absent_clears_hint_and_hint_write_checks_revocation(
+) {
+    let (daemon, owner) = owned_daemon().await;
+    let now = unix_now();
+
+    let own_kp = AgentKeypair::generate().unwrap();
+    let machine_a = machine_id();
+    let machine_b = machine_id();
+    let own_cert = AgentCertificate::issue_with_expiry(&owner, &own_kp, Some(now + 3600)).unwrap();
+    enroll_own_machine(&daemon, &owner, machine_a, Some("box-a"), None).await;
+    enroll_own_machine(&daemon, &owner, machine_b, Some("box-b"), None).await;
+    daemon
+        .state
+        .contacts
+        .write()
+        .await
+        .set_trust(&own_kp.agent_id(), TrustLevel::Known);
+    announce_verified(
+        &daemon,
+        own_kp.agent_id(),
+        machine_a,
+        None,
+        now,
+        Some(own_cert),
+    )
+    .await;
+    let initial = find_contact(&get_contacts(&daemon).await, &own_kp.agent_id()).clone();
+    assert_eq!(initial["name_source"], "own_machine");
+    assert_eq!(initial["display_name"], "box-a");
+    daemon.state.agent.contact_name_cache().flush().await;
+
+    // 1. Temporary revocation_resync_required hides the name without deleting the hint.
+    *daemon.state.agent.revocation_set().write().await =
+        crate::revocation::RevocationSet::quarantined_carrier(
+            crate::revocation::REVOCATION_CARRIER_V1,
+        );
+    let during_resync = find_contact(&get_contacts(&daemon).await, &own_kp.agent_id()).clone();
+    assert_eq!(during_resync["name_source"], "hex");
+    assert_eq!(
+        daemon
+            .state
+            .agent
+            .contact_name_cache()
+            .get(&own_kp.agent_id())
+            .await
+            .and_then(|e| e.own_machine)
+            .map(|h| h.machine_id),
+        Some(machine_a),
+        "temporary revocation_resync_required must not delete the own-machine hint"
+    );
+
+    // Clearing resync restores own_machine from the preserved hint even with empty discovery.
+    *daemon.state.agent.revocation_set().write().await = crate::revocation::RevocationSet::new();
+    daemon
+        .state
+        .agent
+        .identity_discovery_cache()
+        .write()
+        .await
+        .clear();
+    let after_resync = find_contact(&get_contacts(&daemon).await, &own_kp.agent_id()).clone();
+    assert_eq!(after_resync["name_source"], "own_machine");
+    assert_eq!(after_resync["display_name"], "box-a");
+
+    // 2. Authority machine moves to another enrolled own machine (machine_b) without a
+    //    certificate yet -> own_machine_trust_eval returns Absent, and the stale hint for
+    //    machine_a must be cleared immediately so it cannot revive after restart.
+    daemon
+        .state
+        .agent
+        .identity_discovery_cache()
+        .write()
+        .await
+        .clear();
+    announce_verified(&daemon, own_kp.agent_id(), machine_b, None, now + 1, None).await;
+    assert_eq!(
+        daemon
+            .state
+            .agent
+            .owner_trust()
+            .own_machine_trust_eval(
+                daemon.state.agent.identity_discovery_cache().as_ref(),
+                daemon.state.agent.revocation_set().as_ref(),
+                &own_kp.agent_id(),
+                &machine_b,
+            )
+            .await,
+        crate::owner_trust::OwnMachineOutcome::Absent,
+        "setup check: moved authority machine without cert must evaluate to Absent"
+    );
+    let after_move = find_contact(&get_contacts(&daemon).await, &own_kp.agent_id()).clone();
+    assert_eq!(after_move["name_source"], "hex");
+    assert!(
+        daemon
+            .state
+            .agent
+            .contact_name_cache()
+            .get(&own_kp.agent_id())
+            .await
+            .is_none(),
+        "stale hint for old machine must be cleared when authority machine moved and eval is Absent"
+    );
+
+    // 3. record_own_machine_hint_checked re-checks revocation_set and drops revoked subjects.
+    let revoked_kp = AgentKeypair::generate().unwrap();
+    daemon
+        .state
+        .contacts
+        .write()
+        .await
+        .set_trust(&revoked_kp.agent_id(), TrustLevel::Known);
+    let rev = RevocationRecord::sign(
+        RevokedSubject::Agent(revoked_kp.agent_id()),
+        revoked_kp.public_key(),
+        revoked_kp.secret_key(),
+        now,
+        Some("revoked".to_string()),
+    )
+    .unwrap();
+    daemon
+        .state
+        .agent
+        .revocation_set()
+        .write()
+        .await
+        .verify_and_insert(rev, None)
+        .unwrap();
+    super::record_own_machine_hint_checked(
+        &daemon.state,
+        revoked_kp.agent_id(),
+        machine_a,
+        Some(now + 3600),
+        now,
+    )
+    .await;
+    assert!(
+        daemon
+            .state
+            .agent
+            .contact_name_cache()
+            .get(&revoked_kp.agent_id())
+            .await
+            .is_none(),
+        "record_own_machine_hint_checked must purge when subject is revoked"
+    );
+
+    // Restart: stale hint for own_kp must remain cleared.
+    let dir = daemon.dir;
+    drop(daemon.state);
+    let restarted = restart_owned_daemon(dir).await;
+    assert_eq!(
+        find_contact(&get_contacts(&restarted).await, &own_kp.agent_id())["name_source"],
+        "hex"
+    );
+}

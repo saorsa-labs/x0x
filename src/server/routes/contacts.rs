@@ -668,6 +668,30 @@ async fn validate_own_machine_hint(
     devices.is_enrolled(&hint.machine_id, &owner).await
 }
 
+async fn clear_hint_unless_resync_only(
+    state: &AppState,
+    agent_id: &x0x::identity::AgentId,
+    hint: &CachedOwnMachineHint,
+) {
+    let (resync_required, subject_revoked) = {
+        let rev = state.agent.revocation_set();
+        let rev = rev.read().await;
+        (
+            rev.revocation_resync_required(),
+            rev.is_agent_revoked(agent_id)
+                || rev.is_machine_revoked(&hint.machine_id)
+                || rev.is_binding_revoked(agent_id, &hint.machine_id),
+        )
+    };
+    if subject_revoked || !resync_required {
+        state
+            .agent
+            .contact_name_cache()
+            .clear_own_machine_hint(agent_id)
+            .await;
+    }
+}
+
 async fn record_own_machine_hint_checked(
     state: &AppState,
     agent_id: x0x::identity::AgentId,
@@ -686,7 +710,23 @@ async fn record_own_machine_hint_checked(
             false
         }
     };
-    if changed {
+    let purged_revoked = {
+        let rev = state.agent.revocation_set();
+        let rev = rev.read().await;
+        let agent_rev = rev.is_agent_revoked(&agent_id);
+        let machine_or_binding_rev =
+            rev.is_machine_revoked(&machine_id) || rev.is_binding_revoked(&agent_id, &machine_id);
+        if agent_rev || machine_or_binding_rev {
+            cache
+                .purge_revoked_in_memory(&agent_id, &machine_id, agent_rev, machine_or_binding_rev)
+                .await
+        } else {
+            false
+        }
+    };
+    if purged_revoked {
+        cache.flush().await;
+    } else if changed {
         cache.persist_if_dirty().await;
     }
 }
@@ -730,8 +770,14 @@ async fn resolve_own_machine_for_contact(
     match live_machine {
         NonblockingEval::Done(Some(machine_id)) => {
             if *naming_evidence_busy {
-                if let Some(h) = hint.filter(|h| h.machine_id == machine_id) {
-                    if validate_own_machine_hint(
+                if let Some(h) = hint {
+                    if h.machine_id != machine_id {
+                        state
+                            .agent
+                            .contact_name_cache()
+                            .clear_own_machine_hint(agent_id)
+                            .await;
+                    } else if validate_own_machine_hint(
                         state,
                         agent_id,
                         contact_revoked,
@@ -770,18 +816,28 @@ async fn resolve_own_machine_for_contact(
                     Some(machine_id)
                 }
                 OwnMachineOutcome::DefiniteNegative => {
-                    if hint.is_some() {
-                        state
-                            .agent
-                            .contact_name_cache()
-                            .clear_own_machine_hint(agent_id)
-                            .await;
+                    if let Some(h) = hint {
+                        if h.machine_id != machine_id {
+                            state
+                                .agent
+                                .contact_name_cache()
+                                .clear_own_machine_hint(agent_id)
+                                .await;
+                        } else {
+                            clear_hint_unless_resync_only(state, agent_id, h).await;
+                        }
                     }
                     None
                 }
                 OwnMachineOutcome::Absent => {
-                    if let Some(h) = hint.filter(|h| h.machine_id == machine_id) {
-                        if validate_own_machine_hint(
+                    if let Some(h) = hint {
+                        if h.machine_id != machine_id {
+                            state
+                                .agent
+                                .contact_name_cache()
+                                .clear_own_machine_hint(agent_id)
+                                .await;
+                        } else if validate_own_machine_hint(
                             state,
                             agent_id,
                             contact_revoked,
@@ -801,8 +857,14 @@ async fn resolve_own_machine_for_contact(
                 }
                 OwnMachineOutcome::Busy => {
                     *naming_evidence_busy = true;
-                    if let Some(h) = hint.filter(|h| h.machine_id == machine_id) {
-                        if validate_own_machine_hint(
+                    if let Some(h) = hint {
+                        if h.machine_id != machine_id {
+                            state
+                                .agent
+                                .contact_name_cache()
+                                .clear_own_machine_hint(agent_id)
+                                .await;
+                        } else if validate_own_machine_hint(
                             state,
                             agent_id,
                             contact_revoked,
@@ -860,11 +922,7 @@ async fn resolve_own_machine_for_contact(
                     Some(h.machine_id)
                 }
                 OwnMachineOutcome::DefiniteNegative => {
-                    state
-                        .agent
-                        .contact_name_cache()
-                        .clear_own_machine_hint(agent_id)
-                        .await;
+                    clear_hint_unless_resync_only(state, agent_id, h).await;
                     None
                 }
                 OwnMachineOutcome::Absent => validate_own_machine_hint(
