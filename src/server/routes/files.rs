@@ -1946,16 +1946,16 @@ async fn handle_file_offer(
 
     if is_stranger_offer {
         let transfer_id = offer.transfer_id.to_ascii_lowercase();
-        if state.file_transfers.is_deleted(&transfer_id) {
-            tracing::debug!(
-                transfer_id = %transfer_id,
-                sender = %sender_hex,
-                "dropped late stranger file offer for deleted transfer"
-            );
-            return;
-        }
-        {
+        let outcome = {
             let transfers = state.file_transfers.read().await;
+            if state.file_transfers.is_deleted(&transfer_id) {
+                tracing::debug!(
+                    transfer_id = %transfer_id,
+                    sender = %sender_hex,
+                    "dropped late stranger file offer for deleted transfer"
+                );
+                return;
+            }
             if transfers
                 .keys()
                 .any(|existing| existing.eq_ignore_ascii_case(&transfer_id))
@@ -1967,22 +1967,23 @@ async fn handle_file_offer(
                 );
                 return;
             }
-        }
-        let (_, now_ms) = file_transfer_now();
-        let req = super::super::state::FileOfferRequest {
-            transfer_id: transfer_id.clone(),
-            sender_agent_id: *sender,
-            sender_machine_id,
-            sender_hex: sender_hex.clone(),
-            filename: offer.filename.clone(),
-            size: offer.size,
-            sha256: offer.sha256,
-            chunk_size: offer.chunk_size,
-            total_chunks: offer.total_chunks,
-            received_at: std::time::Instant::now(),
-            received_at_unix_ms: now_ms,
+            let (_, now_ms) = file_transfer_now();
+            let req = super::super::state::FileOfferRequest {
+                transfer_id: transfer_id.clone(),
+                sender_agent_id: *sender,
+                sender_machine_id,
+                sender_hex: sender_hex.clone(),
+                filename: offer.filename.clone(),
+                size: offer.size,
+                sha256: offer.sha256,
+                chunk_size: offer.chunk_size,
+                total_chunks: offer.total_chunks,
+                received_at: std::time::Instant::now(),
+                received_at_unix_ms: now_ms,
+            };
+            state.file_requests.enqueue(req, std::time::Instant::now())
         };
-        match state.file_requests.enqueue(req, std::time::Instant::now()) {
+        match outcome {
             super::super::state::FileRequestEnqueueOutcome::Inserted => {
                 dispatch_file_control_ack(state, sender, &transfer_id, CONTROL_OP_OFFER);
                 let _ = state.broadcast_tx.send(SseEvent {
@@ -8046,14 +8047,24 @@ mod tests {
             !state.file_transfers.read().await.contains_key(&rm_id),
             "late offer must not resurrect deleted transfer"
         );
+        let offer_bytes =
+            serde_json::to_vec(&x0x::files::FileMessage::Offer(x0x::files::FileOffer {
+                transfer_id: rm_id.clone(),
+                filename: "remove.txt".to_string(),
+                size: 11,
+                sha256: "aa".repeat(32),
+                chunk_size: x0x::files::DEFAULT_CHUNK_SIZE,
+                total_chunks: 1,
+            }))
+            .expect("serialize offer");
         assert!(
-            !state
-                .file_transfers
-                .correlation_index()
-                .read()
-                .expect("index read")
-                .contains_key(&rm_id.to_ascii_lowercase()),
-            "correlation index must drop deleted transfer"
+            !x0x::files::correlate_file_continuation(
+                &state.file_transfers.correlation_index(),
+                &peer,
+                &offer_bytes,
+                std::time::Instant::now(),
+            ),
+            "offer frames must never correlate"
         );
 
         let active_id = uuid::Uuid::new_v4().to_string();
@@ -8158,6 +8169,15 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(send_del["file_deleted"], false);
         assert!(src_path.is_file(), "sender source file must remain intact");
+        assert!(
+            !state
+                .file_transfers
+                .correlation_index()
+                .read()
+                .expect("index read")
+                .contains_key(&send_id.to_ascii_lowercase()),
+            "deleted sending transfer must be dropped from correlation index"
+        );
 
         let (status, _) = authed_router_json(
             &app,
@@ -8611,6 +8631,15 @@ mod tests {
         assert_eq!(body["transfer_id"], recv_id);
         assert_eq!(body["file_deleted"], false);
         assert!(!state.file_transfers.read().await.contains_key(&recv_id));
+        assert!(
+            !state
+                .file_transfers
+                .correlation_index()
+                .read()
+                .expect("index read")
+                .contains_key(&recv_id.to_ascii_lowercase()),
+            "deleted pending receive must be dropped from correlation index"
+        );
         assert_eq!(lock_pending_chunk_acks(&state).get_sequence(&recv_id), None);
         let ev = sse_rx.try_recv().expect("file:deleted event");
         assert_eq!(ev.event_type, "file:deleted");
@@ -8676,9 +8705,227 @@ mod tests {
         assert_eq!(body["transfer_id"], send_id);
         assert_eq!(body["file_deleted"], false);
         assert!(!state.file_transfers.read().await.contains_key(&send_id));
+        assert!(
+            !state
+                .file_transfers
+                .correlation_index()
+                .read()
+                .expect("index read")
+                .contains_key(&send_id.to_ascii_lowercase()),
+            "deleted pending send must be dropped from correlation index"
+        );
         let ev = sse_rx.try_recv().expect("file:deleted event");
         assert_eq!(ev.event_type, "file:deleted");
         assert_eq!(ev.data["transfer_id"], send_id);
         assert_eq!(ev.data["file_deleted"], false);
+    }
+
+    #[tokio::test]
+    async fn issue2967_deleted_completed_receive_preserves_correlation_grace_for_original_sender() {
+        let _hook_tests = FILE_ROUTE_HOOK_TEST_LOCK.lock().await;
+        let sent_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _hook = install_file_route_hook(FileRouteTestHook {
+            stub_egress: true,
+            egress_sent: Some(Arc::clone(&sent_log)),
+            ..FileRouteTestHook::default()
+        });
+        let (state, _dir) = route_state().await;
+        let app = crate::server::build_api_router(&state);
+        let token = state.api_token.clone();
+        let sender = x0x::identity::AgentId([0x6f; 32]);
+        let other_peer = x0x::identity::AgentId([0x70; 32]);
+        let payload = b"stranger-accepted-completed-receive";
+
+        let (id, _) =
+            seed_completed_received_transfer(&state, sender, "stranger-done.txt", payload).await;
+
+        let (status, body) = authed_router_json(
+            &app,
+            &token,
+            axum::http::Method::DELETE,
+            &format!("/files/transfers/{id}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ok"], true);
+        assert!(!state.file_transfers.read().await.contains_key(&id));
+
+        let index = state.file_transfers.correlation_index();
+        let chunk = x0x::files::FileChunk {
+            transfer_id: id.clone(),
+            sequence: 0,
+            data: BASE64.encode(payload),
+        };
+        let complete = x0x::files::FileComplete {
+            transfer_id: id.clone(),
+            sha256: "aa".repeat(32),
+        };
+        let chunk_payload =
+            serde_json::to_vec(&x0x::files::FileMessage::Chunk(chunk.clone())).expect("chunk json");
+        let complete_payload =
+            serde_json::to_vec(&x0x::files::FileMessage::Complete(complete.clone()))
+                .expect("complete json");
+        let offer_payload =
+            serde_json::to_vec(&x0x::files::FileMessage::Offer(x0x::files::FileOffer {
+                transfer_id: id.clone(),
+                filename: "stranger-done.txt".to_string(),
+                size: payload.len() as u64,
+                sha256: "aa".repeat(32),
+                chunk_size: x0x::files::DEFAULT_CHUNK_SIZE,
+                total_chunks: 1,
+            }))
+            .expect("offer json");
+
+        let now = std::time::Instant::now();
+        assert!(
+            x0x::files::correlate_file_continuation(&index, &sender, &chunk_payload, now),
+            "retransmitted final chunk from original sender must correlate within grace after delete"
+        );
+        assert!(
+            x0x::files::correlate_file_continuation(&index, &sender, &complete_payload, now),
+            "Complete frame from original sender must correlate within grace after delete"
+        );
+        assert!(
+            !x0x::files::correlate_file_continuation(&index, &sender, &offer_payload, now),
+            "Offer frame must never correlate"
+        );
+        assert!(
+            !x0x::files::correlate_file_continuation(&index, &other_peer, &chunk_payload, now),
+            "chunk from a different sender must be rejected"
+        );
+        assert!(
+            !x0x::files::correlate_file_continuation(&index, &other_peer, &complete_payload, now),
+            "Complete frame from a different sender must be rejected"
+        );
+
+        let past_grace = now + x0x::files::FILE_CONTINUATION_GRACE + Duration::from_secs(1);
+        assert!(
+            !x0x::files::correlate_file_continuation(&index, &sender, &chunk_payload, past_grace),
+            "chunk correlation must expire after FILE_CONTINUATION_GRACE"
+        );
+        assert!(
+            !x0x::files::correlate_file_continuation(
+                &index,
+                &sender,
+                &complete_payload,
+                past_grace
+            ),
+            "Complete correlation must expire after FILE_CONTINUATION_GRACE"
+        );
+
+        handle_file_complete(&state, &sender, complete).await;
+        handle_file_chunk(&state, &sender, chunk).await;
+        assert!(
+            !state.file_transfers.read().await.contains_key(&id),
+            "Complete and Chunk frames after delete must not resurrect the transfer record"
+        );
+        wait_until("retransmitted chunk re-acked after delete", || {
+            sent_log.lock().expect("egress log").iter().any(|m| {
+                matches!(
+                    m,
+                    x0x::files::FileMessage::ChunkAck {
+                        transfer_id: tid,
+                        sequence: 0,
+                    } if tid == &id
+                )
+            })
+        })
+        .await;
+
+        {
+            let _unrelated_write = state.file_transfers.write().await;
+        }
+        assert!(
+            x0x::files::correlate_file_continuation(
+                &index,
+                &sender,
+                &chunk_payload,
+                std::time::Instant::now(),
+            ),
+            "unrelated table writes within grace must retain deleted completed-receive correlation"
+        );
+
+        let id_lower = id.to_ascii_lowercase();
+        if let Some(entry) = index.write().expect("index write").get_mut(&id_lower) {
+            entry.terminal_since = std::time::Instant::now()
+                .checked_sub(x0x::files::FILE_CONTINUATION_GRACE + Duration::from_secs(1));
+        }
+        assert!(
+            !x0x::files::correlate_file_continuation(
+                &index,
+                &sender,
+                &chunk_payload,
+                std::time::Instant::now(),
+            ),
+            "expired correlation entry must stop matching immediately"
+        );
+        {
+            let _prune_write = state.file_transfers.write().await;
+        }
+        assert!(
+            !index.read().expect("index read").contains_key(&id_lower),
+            "expired deleted correlation entry must be pruned on subsequent table write"
+        );
+    }
+
+    #[tokio::test]
+    async fn issue2967_stranger_offer_racing_with_delete_does_not_enqueue() {
+        let _hook_tests = FILE_ROUTE_HOOK_TEST_LOCK.lock().await;
+        let _hook = install_file_route_hook(FileRouteTestHook {
+            stub_egress: true,
+            ..FileRouteTestHook::default()
+        });
+        let (state, _dir) = route_state().await;
+        let stranger = x0x::identity::AgentId([0x71; 32]);
+        let (id, _) =
+            seed_completed_received_transfer(&state, stranger, "race.txt", b"race-payload").await;
+        let mut sse_rx = state.broadcast_tx.subscribe();
+
+        let mut write_guard = state.file_transfers.write().await;
+        let offer_state = Arc::clone(&state);
+        let offer_id = id.clone();
+        let offer_task = tokio::spawn(async move {
+            handle_file_message(
+                &offer_state,
+                &stranger,
+                None,
+                x0x::files::FileMessage::Offer(x0x::files::FileOffer {
+                    transfer_id: offer_id,
+                    filename: "race.txt".to_string(),
+                    size: 12,
+                    sha256: "ee".repeat(32),
+                    chunk_size: x0x::files::DEFAULT_CHUNK_SIZE,
+                    total_chunks: 1,
+                }),
+                None,
+                true,
+            )
+            .await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !offer_task.is_finished(),
+            "stranger offer must wait on file_transfers lock while delete is in progress"
+        );
+
+        let removed = write_guard.remove(&id).expect("seeded transfer");
+        state.file_transfers.mark_deleted(&removed);
+        drop(write_guard);
+
+        offer_task.await.expect("offer task");
+
+        assert!(
+            state
+                .file_requests
+                .list(std::time::Instant::now())
+                .is_empty(),
+            "stranger offer racing with delete must not enqueue into file_requests"
+        );
+        assert!(!state.file_transfers.read().await.contains_key(&id));
+        assert!(
+            sse_rx.try_recv().is_err(),
+            "racing stranger offer must not emit file:request"
+        );
     }
 }

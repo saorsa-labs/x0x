@@ -1318,6 +1318,10 @@ impl DeletedTransferTombstones {
         self.entries.contains_key(id_lower)
     }
 
+    fn has_completed_receive(&self, id_lower: &str) -> bool {
+        self.entries.get(id_lower).is_some_and(Option::is_some)
+    }
+
     fn should_reack_chunk(&self, id_lower: &str, sender_hex: &str, sequence: u64) -> bool {
         self.entries
             .get(id_lower)
@@ -1422,6 +1426,7 @@ impl FileTransferTable {
         FileTransferWriteGuard {
             guard: self.inner.write().await,
             index: &self.index,
+            deleted_ids: &self.deleted_ids,
         }
     }
 }
@@ -1429,6 +1434,7 @@ impl FileTransferTable {
 pub(in crate::server) struct FileTransferWriteGuard<'a> {
     guard: tokio::sync::RwLockWriteGuard<'a, HashMap<String, x0x::files::TransferState>>,
     index: &'a x0x::files::FileCorrelationIndex,
+    deleted_ids: &'a StdMutex<DeletedTransferTombstones>,
 }
 
 impl std::ops::Deref for FileTransferWriteGuard<'_> {
@@ -1447,13 +1453,31 @@ impl std::ops::DerefMut for FileTransferWriteGuard<'_> {
 impl Drop for FileTransferWriteGuard<'_> {
     fn drop(&mut self) {
         let now = Instant::now();
+        let deleted = self
+            .deleted_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut index = self
             .index
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        index.retain(|id, _| {
-            self.guard.contains_key(id) || self.guard.keys().any(|k| k.eq_ignore_ascii_case(id))
+        index.retain(|id, entry| {
+            if self.guard.contains_key(id) || self.guard.keys().any(|k| k.eq_ignore_ascii_case(id))
+            {
+                return true;
+            }
+            // Preserve terminal correlation for deleted completed receives
+            // across FILE_CONTINUATION_GRACE so a stranger-accepted sender's
+            // late Complete frame or retransmitted final chunk still clears
+            // the raw-direct gate without resurrecting the deleted record.
+            entry.direction == x0x::files::TransferDirection::Receiving
+                && entry.status == x0x::files::TransferStatus::Complete
+                && entry.terminal_since.is_some_and(|since| {
+                    now.saturating_duration_since(since) <= x0x::files::FILE_CONTINUATION_GRACE
+                })
+                && deleted.has_completed_receive(id)
         });
+        drop(deleted);
         for (id, t) in self.guard.iter() {
             let id_lower = id.to_ascii_lowercase();
             let terminal = t.status.is_terminal();
