@@ -21427,7 +21427,7 @@ impl Agent {
         // x0x#1321: dial results with the answered peer ids. A dial that
         // returned Ok is transport truth only; the plane gate (#206) and the
         // #292 tombstones decide gossip admission after it.
-        let mut all_connected = gossip::join_seeds::JoinCandidates::default();
+        let mut all_connected = gossip::join_seeds::JoinCandidates::for_bootstrap(&bootstrap_nodes);
 
         // ant-quic now owns first-party mDNS discovery and auto-connect.
         // x0x keeps bootstrap/cache orchestration here, while the transport
@@ -22413,11 +22413,11 @@ impl Agent {
     }
 
     /// `join_network` Phase 2: dial configured bootstrap nodes that this join
-    /// has not dialled yet, in small random batches, until `min_connected`
-    /// peers are usable (#2892). Prefers `:443` over `:5483` and races
-    /// dual-stack addresses of the same pinned listener via Happy Eyeballs
-    /// (IPv6 with 250 ms stagger before IPv4). `stop` is the agent's
-    /// shutdown token (x0x#1321).
+    /// has not dialled yet, in small random batches of physical seed hosts,
+    /// until `min_connected` peers are usable (#2892). Within each host unit,
+    /// `:443` is dialled first via Happy Eyeballs (IPv6 with 250 ms stagger
+    /// before IPv4), and `:5483` is dialled only if `:443` fails. `stop` is
+    /// the agent's shutdown token (x0x#1321).
     async fn join_phase2_bootstrap(
         &self,
         network: &std::sync::Arc<network::NetworkNode>,
@@ -22426,80 +22426,70 @@ impl Agent {
         min_connected: usize,
         stop: &tokio_util::sync::CancellationToken,
     ) -> seed_links::SeedDialReport {
-        const RETRY_DELAYS: [std::time::Duration; 2] = [
-            std::time::Duration::from_secs(10),
-            std::time::Duration::from_secs(15),
-        ];
-        let remaining: Vec<std::net::SocketAddr> = bootstrap_nodes
-            .iter()
-            .filter(|addr| !candidates.contains_addr(addr))
-            .copied()
-            .collect();
-        let mut report = self
-            .dial_seed_batches(network, &remaining, candidates, min_connected, stop)
-            .await;
-        for delay in RETRY_DELAYS {
-            let usable = candidates.usable(network.as_ref(), stop).await;
-            if report.failed.is_empty() || usable.is_none_or(|u| u >= min_connected) {
-                break;
-            }
-            tokio::select! {
-                biased;
-                () = stop.cancelled() => return report,
-                () = tokio::time::sleep(delay) => {}
-            }
-            let retry = self
-                .dial_seed_batches(network, &report.failed, candidates, min_connected, stop)
-                .await;
-            report.dialled += retry.dialled;
-            report.untried += retry.untried;
-            report.failed = retry.failed;
-        }
-
-        if !report.failed.is_empty() && !stop.is_cancelled() {
-            tracing::warn!(
-                "Could not connect to {} bootstrap peers: {:?}",
-                report.failed.len(),
-                report.failed
-            );
-        }
-        report
+        join_phase2_bootstrap_with(
+            network.as_ref(),
+            bootstrap_nodes,
+            network::dial_pin_table(),
+            candidates,
+            min_connected,
+            stop,
+            |batch| async move { self.dial_seed_batch_serialized(network, &batch, stop).await },
+        )
+        .await
     }
 
-    /// Dial `addrs` in batches and stop once `min_connected` candidates are
-    /// usable or `stop` is cancelled.
-    async fn dial_seed_batches(
+    /// Serialize one Phase 2 batch behind any in-flight bootstrap dial so
+    /// startup retry accounting never confuses contention with zero failures.
+    async fn dial_seed_batch_serialized(
         &self,
         network: &std::sync::Arc<network::NetworkNode>,
-        addrs: &[std::net::SocketAddr],
-        candidates: &mut gossip::join_seeds::JoinCandidates,
-        min_connected: usize,
+        batch: &[seed_links::SeedDialUnit],
         stop: &tokio_util::sync::CancellationToken,
-    ) -> seed_links::SeedDialReport {
-        let mut units = seed_links::seed_dial_units(addrs, network::dial_pin_table());
-        let mut report = seed_links::SeedDialReport::default();
-        while let Some(usable) = candidates.usable(network.as_ref(), stop).await {
-            let batch =
-                seed_links::next_seed_batch(&mut units, min_connected.saturating_sub(usable));
-            if batch.is_empty() {
-                break;
-            }
-            report.dialled += batch.len();
-            let batch: Vec<std::net::SocketAddr> = batch.into_iter().flatten().collect();
-            let (ok, failed) = self
-                .connect_bootstrap_happy_eyeballs_serialized(network, &batch, stop)
-                .await;
-            tracing::info!(
-                connected = ok.len(),
-                failed = failed.len(),
-                seeds_left = units.len(),
-                "Phase 2: bootstrap seed batch finished"
-            );
-            candidates.extend(ok);
-            report.failed.extend(failed);
+    ) -> (BootstrapDialOutcome, usize) {
+        Self::dial_bootstrap_batch_serialized(network, batch, stop, &self.bootstrap_dial_state)
+            .await
+    }
+
+    async fn dial_bootstrap_batch_serialized(
+        network: &std::sync::Arc<network::NetworkNode>,
+        batch: &[seed_links::SeedDialUnit],
+        stop: &tokio_util::sync::CancellationToken,
+        dial_state: &std::sync::Arc<BootstrapDialState>,
+    ) -> (BootstrapDialOutcome, usize) {
+        if stop.is_cancelled() || batch.is_empty() {
+            return ((Vec::new(), Vec::new()), 0);
         }
-        report.untried = units.len();
-        report
+        let flight_guard = tokio::select! {
+            biased;
+            () = stop.cancelled() => return ((Vec::new(), Vec::new()), 0),
+            guard = dial_state.in_flight.lock() => guard,
+        };
+        #[cfg(test)]
+        {
+            if let Some((entered, release)) = dial_state.take_in_flight_gate() {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+        }
+        let result =
+            dial_seed_batch_staged_with(batch, stop, |stage_addrs| {
+                let net = network;
+                let st = dial_state;
+                let tok = stop;
+                async move {
+                    Self::dial_bootstrap_happy_eyeballs_inner(net, &stage_addrs, tok, st).await
+                }
+            })
+            .await;
+        let succeeded = !(result.0).0.is_empty();
+        if succeeded {
+            dial_state.notify_success();
+        }
+        drop(flight_guard);
+        if !succeeded && dial_state.has_pending_redial() {
+            dial_state.notify_reset();
+        }
+        result
     }
 
     /// Group bootstrap addresses sharing a compiled-in pinned listener
@@ -22559,17 +22549,7 @@ impl Agent {
             .unwrap_or_default()
     }
 
-    /// Serialize `join_phase2_bootstrap` behind any in-flight bootstrap dial so
-    /// startup retry accounting never confuses contention with zero failures.
-    async fn connect_bootstrap_happy_eyeballs_serialized(
-        &self,
-        network: &std::sync::Arc<network::NetworkNode>,
-        addrs: &[std::net::SocketAddr],
-        stop: &tokio_util::sync::CancellationToken,
-    ) -> BootstrapDialOutcome {
-        Self::dial_bootstrap_serialized(network, addrs, stop, &self.bootstrap_dial_state).await
-    }
-
+    #[cfg(test)]
     async fn dial_bootstrap_serialized(
         network: &std::sync::Arc<network::NetworkNode>,
         addrs: &[std::net::SocketAddr],
@@ -30747,6 +30727,206 @@ enum PeerlessRoundOutcome {
     Connected,
 }
 
+/// Stage ports within one physical seed host unit: dial `:443` first and dial
+/// fallback addresses (`:5483`) only if `:443` fails. Returns `(outcome,
+/// has_untried_fallback)` with empty `failed` whenever the host connects so
+/// connected hosts are excluded from retries.
+async fn dial_seed_unit_staged_with<F, Fut>(
+    unit: &[std::net::SocketAddr],
+    stop: &tokio_util::sync::CancellationToken,
+    dial_stage: &F,
+) -> (BootstrapDialOutcome, bool)
+where
+    F: Fn(Vec<std::net::SocketAddr>) -> Fut,
+    Fut: std::future::Future<Output = BootstrapDialOutcome>,
+{
+    if stop.is_cancelled() || unit.is_empty() {
+        return ((Vec::new(), Vec::new()), false);
+    }
+    let (primary, fallback): (Vec<_>, Vec<_>) = unit
+        .iter()
+        .copied()
+        .partition(|a| a.port() == seed_links::PRIMARY_SEED_PORT);
+
+    if !primary.is_empty() {
+        let (ok, failed) = dial_stage(primary).await;
+        if !ok.is_empty() {
+            return ((ok, Vec::new()), !fallback.is_empty());
+        }
+        if fallback.is_empty() || stop.is_cancelled() {
+            return ((Vec::new(), failed), false);
+        }
+        let (fb_ok, fb_failed) = dial_stage(fallback).await;
+        if !fb_ok.is_empty() {
+            return ((fb_ok, Vec::new()), false);
+        }
+        let mut all_failed = failed;
+        all_failed.extend(fb_failed);
+        return ((Vec::new(), all_failed), false);
+    }
+
+    let (ok, failed) = dial_stage(fallback).await;
+    if !ok.is_empty() {
+        ((ok, Vec::new()), false)
+    } else {
+        ((Vec::new(), failed), false)
+    }
+}
+
+/// Dial a batch of physical seed host units concurrently, staging `:443`
+/// before `:5483` inside each host unit. Returns `(combined_outcome,
+/// untried_fallback_count)`.
+async fn dial_seed_batch_staged_with<F, Fut>(
+    batch: &[seed_links::SeedDialUnit],
+    stop: &tokio_util::sync::CancellationToken,
+    dial_stage: F,
+) -> (BootstrapDialOutcome, usize)
+where
+    F: Fn(Vec<std::net::SocketAddr>) -> Fut,
+    Fut: std::future::Future<Output = BootstrapDialOutcome>,
+{
+    let dial_ref = &dial_stage;
+    let results = futures::future::join_all(
+        batch
+            .iter()
+            .map(|unit| dial_seed_unit_staged_with(unit, stop, dial_ref)),
+    )
+    .await;
+    let mut all_ok = Vec::new();
+    let mut all_failed = Vec::new();
+    let mut untried_fallbacks = 0;
+    for ((ok, failed), has_untried_fallback) in results {
+        all_ok.extend(ok);
+        all_failed.extend(failed);
+        if has_untried_fallback {
+            untried_fallbacks += 1;
+        }
+    }
+    ((all_ok, all_failed), untried_fallbacks)
+}
+
+/// Dial `addrs` in host-grouped batches and stop once `min_connected`
+/// candidates are usable or `stop` is cancelled.
+async fn dial_seed_batches_with<A, F, Fut>(
+    admission: &A,
+    addrs: &[std::net::SocketAddr],
+    pins: &'static [network::SeedPeerPin],
+    candidates: &mut gossip::join_seeds::JoinCandidates,
+    min_connected: usize,
+    stop: &tokio_util::sync::CancellationToken,
+    mut dial_batch: F,
+) -> seed_links::SeedDialReport
+where
+    A: gossip::join_seeds::SeedAdmission + ?Sized,
+    F: FnMut(Vec<seed_links::SeedDialUnit>) -> Fut,
+    Fut: std::future::Future<Output = (BootstrapDialOutcome, usize)>,
+{
+    let mut units = seed_links::seed_dial_units(addrs, pins);
+    let mut report = seed_links::SeedDialReport::default();
+    let mut untried_fallbacks = 0;
+    while let Some(usable) = candidates.usable(admission, stop).await {
+        let batch = seed_links::next_seed_batch(&mut units, min_connected.saturating_sub(usable));
+        if batch.is_empty() {
+            break;
+        }
+        report.dialled += batch.len();
+        let ((ok, failed), batch_untried) = dial_batch(batch).await;
+        untried_fallbacks += batch_untried;
+        tracing::info!(
+            connected = ok.len(),
+            failed = failed.len(),
+            seeds_left = units.len(),
+            "Phase 2: bootstrap seed batch finished"
+        );
+        candidates.extend(ok);
+        report.failed.extend(failed);
+    }
+    report.untried = units.len() + untried_fallbacks;
+    report
+}
+
+/// Production Phase 2 bootstrap orchestration parameterized by admission reader
+/// and batch dialler so behaviour tests exercise the exact production path.
+async fn join_phase2_bootstrap_with<A, F, Fut>(
+    admission: &A,
+    bootstrap_nodes: &[std::net::SocketAddr],
+    pins: &'static [network::SeedPeerPin],
+    candidates: &mut gossip::join_seeds::JoinCandidates,
+    min_connected: usize,
+    stop: &tokio_util::sync::CancellationToken,
+    mut dial_batch: F,
+) -> seed_links::SeedDialReport
+where
+    A: gossip::join_seeds::SeedAdmission + ?Sized,
+    F: FnMut(Vec<seed_links::SeedDialUnit>) -> Fut,
+    Fut: std::future::Future<Output = (BootstrapDialOutcome, usize)>,
+{
+    const RETRY_DELAYS: [std::time::Duration; 2] = [
+        std::time::Duration::from_secs(10),
+        std::time::Duration::from_secs(15),
+    ];
+    candidates.register_bootstrap_seeds(bootstrap_nodes, pins);
+    let Some(remaining) = candidates
+        .untried_seed_addrs(admission, bootstrap_nodes, stop)
+        .await
+    else {
+        return seed_links::SeedDialReport::default();
+    };
+    let mut report = dial_seed_batches_with(
+        admission,
+        &remaining,
+        pins,
+        candidates,
+        min_connected,
+        stop,
+        &mut dial_batch,
+    )
+    .await;
+    for delay in RETRY_DELAYS {
+        let usable = candidates.usable(admission, stop).await;
+        if report.failed.is_empty() || usable.is_none_or(|u| u >= min_connected) {
+            break;
+        }
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => return report,
+            () = tokio::time::sleep(delay) => {}
+        }
+        let Some(retry_addrs) = candidates
+            .retryable_seed_addrs(admission, &report.failed, stop)
+            .await
+        else {
+            return report;
+        };
+        if retry_addrs.is_empty() {
+            report.failed.clear();
+            break;
+        }
+        let retry = dial_seed_batches_with(
+            admission,
+            &retry_addrs,
+            pins,
+            candidates,
+            min_connected,
+            stop,
+            &mut dial_batch,
+        )
+        .await;
+        report.dialled += retry.dialled;
+        report.untried += retry.untried;
+        report.failed = retry.failed;
+    }
+
+    if !report.failed.is_empty() && !stop.is_cancelled() {
+        tracing::warn!(
+            "Could not connect to {} bootstrap peers: {:?}",
+            report.failed.len(),
+            report.failed
+        );
+    }
+    report
+}
+
 /// Stage `:443` bootstrap addresses first and fall back to other ports only if
 /// `:443` connects no peers (ADR-0011).
 async fn dial_bootstrap_staged_with<F, Fut>(
@@ -30927,7 +31107,8 @@ async fn run_peerless_bootstrap_loop(
                 }
 
                 if let Some(runtime) = runtime.as_ref() {
-                    let mut candidates = gossip::join_seeds::JoinCandidates::default();
+                    let mut candidates =
+                        gossip::join_seeds::JoinCandidates::for_bootstrap(bootstrap_nodes);
                     candidates.extend(connected);
                     let plan = candidates.settle(net.as_ref(), 1, &stop).await;
                     candidates.log_plan(&plan);
@@ -68159,6 +68340,372 @@ mod bootstrap_happy_eyeballs_tests {
 
         let _ = client.shutdown().await;
         let _ = seed_net.shutdown().await;
+    }
+
+    #[derive(Default)]
+    struct Phase2FakeAdmission {
+        verdicts:
+            std::sync::Mutex<std::collections::HashMap<ant_quic::PeerId, network::PeerAdmission>>,
+    }
+
+    impl Phase2FakeAdmission {
+        fn set(&self, peer: ant_quic::PeerId, verdict: network::PeerAdmission) {
+            self.verdicts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(peer, verdict);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl gossip::join_seeds::SeedAdmission for Phase2FakeAdmission {
+        async fn admission(&self, peer: &ant_quic::PeerId) -> network::PeerAdmission {
+            self.verdicts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(peer)
+                .copied()
+                .unwrap_or(network::PeerAdmission::NotConnected)
+        }
+    }
+
+    fn default_bootstrap_addrs() -> Vec<SocketAddr> {
+        network::DEFAULT_BOOTSTRAP_PEERS
+            .iter()
+            .map(|s| s.parse::<SocketAddr>().unwrap())
+            .collect()
+    }
+
+    fn pinned_peer_for(addr: SocketAddr) -> ant_quic::PeerId {
+        let norm = network::normalize_v4_mapped_addr(addr);
+        let id = network::SEED_PEER_ID_PINS
+            .iter()
+            .find(|pin| {
+                pin.addr
+                    .parse::<SocketAddr>()
+                    .is_ok_and(|pa| network::normalize_v4_mapped_addr(pa) == norm)
+            })
+            .and_then(|pin| pin.expected_peer_ids.first())
+            .map(|id| **id)
+            .unwrap_or([0xFE; 32]);
+        ant_quic::PeerId(id)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn phase2_never_dials_5483_when_443_succeeds() {
+        let bootstrap = default_bootstrap_addrs();
+        let admission = std::sync::Arc::new(Phase2FakeAdmission::default());
+        let dialled = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<SocketAddr>>::new()));
+        let mut candidates = gossip::join_seeds::JoinCandidates::for_bootstrap(&bootstrap);
+        let stop = tokio_util::sync::CancellationToken::new();
+
+        let dial_log = std::sync::Arc::clone(&dialled);
+        let adm = std::sync::Arc::clone(&admission);
+        let dial_stop = stop.clone();
+        let report = join_phase2_bootstrap_with(
+            admission.as_ref(),
+            &bootstrap,
+            network::SEED_PEER_ID_PINS,
+            &mut candidates,
+            3,
+            &stop,
+            move |batch| {
+                let dial_log = std::sync::Arc::clone(&dial_log);
+                let adm = std::sync::Arc::clone(&adm);
+                let stop = dial_stop.clone();
+                async move {
+                    dial_seed_batch_staged_with(&batch, &stop, move |stage_addrs| {
+                        dial_log
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(stage_addrs.clone());
+                        let winner = stage_addrs[0];
+                        let peer = pinned_peer_for(winner);
+                        adm.set(peer, network::PeerAdmission::Admitted);
+                        async move { (vec![(winner, peer)], Vec::new()) }
+                    })
+                    .await
+                }
+            },
+        )
+        .await;
+
+        let stages = dialled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            stages.len(),
+            3,
+            "must dial only 3 host :443 stages for min_connected=3"
+        );
+        assert!(
+            stages
+                .iter()
+                .flatten()
+                .all(|addr| addr.port() == seed_links::PRIMARY_SEED_PORT),
+            ":5483 must never be dialled when :443 succeeds; saw {stages:?}"
+        );
+        assert_eq!(report.dialled, 3);
+        assert!(report.failed.is_empty());
+        assert_eq!(candidates.len(), 3);
+        let plan = candidates
+            .settle(
+                admission.as_ref(),
+                3,
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(plan.admitted_peers, 3);
+        assert_eq!(plan.seeds.len(), 3);
+        assert!(plan.seeds.iter().all(|a| a.port() == 443));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn phase2_dials_5483_when_443_fails_and_excludes_connected_hosts_from_retries() {
+        let nyc_v4_443: SocketAddr = "142.93.199.50:443".parse().unwrap();
+        let nyc_v4_5483: SocketAddr = "142.93.199.50:5483".parse().unwrap();
+        let sfo_v4_443: SocketAddr = "147.182.234.192:443".parse().unwrap();
+        let sfo_v4_5483: SocketAddr = "147.182.234.192:5483".parse().unwrap();
+        let sgp_v4_443: SocketAddr = "152.42.210.67:443".parse().unwrap();
+        let sgp_v4_5483: SocketAddr = "152.42.210.67:5483".parse().unwrap();
+        let bootstrap = [
+            nyc_v4_443,
+            nyc_v4_5483,
+            sfo_v4_443,
+            sfo_v4_5483,
+            sgp_v4_443,
+            sgp_v4_5483,
+        ];
+
+        let admission = std::sync::Arc::new(Phase2FakeAdmission::default());
+        let dialled = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<SocketAddr>>::new()));
+        let mut candidates = gossip::join_seeds::JoinCandidates::for_bootstrap(&bootstrap);
+        let stop = tokio_util::sync::CancellationToken::new();
+
+        // NYC: :443 fails, :5483 succeeds.
+        // SFO: :443 succeeds (:5483 never dialled).
+        // SGP: both :443 and :5483 fail (triggers retry loop; NYC and SFO must NOT be redialled).
+        let dial_log = std::sync::Arc::clone(&dialled);
+        let adm = std::sync::Arc::clone(&admission);
+        let dial_stop = stop.clone();
+        let report = join_phase2_bootstrap_with(
+            admission.as_ref(),
+            &bootstrap,
+            network::SEED_PEER_ID_PINS,
+            &mut candidates,
+            3,
+            &stop,
+            move |batch| {
+                let dial_log = std::sync::Arc::clone(&dial_log);
+                let adm = std::sync::Arc::clone(&adm);
+                let stop = dial_stop.clone();
+                async move {
+                    dial_seed_batch_staged_with(&batch, &stop, move |stage_addrs| {
+                        dial_log
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(stage_addrs.clone());
+                        let adm = std::sync::Arc::clone(&adm);
+                        async move {
+                            let a = stage_addrs[0];
+                            if a == nyc_v4_5483 || a == sfo_v4_443 {
+                                let peer = pinned_peer_for(a);
+                                adm.set(peer, network::PeerAdmission::Admitted);
+                                (vec![(a, peer)], Vec::new())
+                            } else {
+                                (Vec::new(), stage_addrs)
+                            }
+                        }
+                    })
+                    .await
+                }
+            },
+        )
+        .await;
+
+        let all_dials: Vec<SocketAddr> = dialled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+        // NYC fell back from :443 to :5483 once, and was never retried.
+        assert_eq!(all_dials.iter().filter(|&&a| a == nyc_v4_443).count(), 1);
+        assert_eq!(all_dials.iter().filter(|&&a| a == nyc_v4_5483).count(), 1);
+        // SFO succeeded on :443 once, never dialled :5483, and was never retried.
+        assert_eq!(all_dials.iter().filter(|&&a| a == sfo_v4_443).count(), 1);
+        assert_eq!(all_dials.iter().filter(|&&a| a == sfo_v4_5483).count(), 0);
+        // Only unconnected SGP was retried across initial + 2 retry rounds.
+        assert_eq!(all_dials.iter().filter(|&&a| a == sgp_v4_443).count(), 3);
+        assert_eq!(all_dials.iter().filter(|&&a| a == sgp_v4_5483).count(), 3);
+        assert!(report.failed.iter().all(|a| a.ip() == sgp_v4_443.ip()));
+
+        let plan = candidates
+            .settle(
+                admission.as_ref(),
+                3,
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(plan.admitted_peers, 2);
+        assert!(plan.seeds.contains(&nyc_v4_5483));
+        assert!(plan.seeds.contains(&sfo_v4_443));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn phase2_continuation_falls_back_to_5483_when_443_connects_then_is_lost_or_refused() {
+        let nyc_v4_443: SocketAddr = "142.93.199.50:443".parse().unwrap();
+        let nyc_v6_443: SocketAddr = "[2604:a880:400:d1:0:3:7db3:f001]:443".parse().unwrap();
+        let nyc_v4_5483: SocketAddr = "142.93.199.50:5483".parse().unwrap();
+        let nyc_v6_5483: SocketAddr = "[2604:a880:400:d1:0:3:7db3:f001]:5483".parse().unwrap();
+        let sfo_v4_443: SocketAddr = "147.182.234.192:443".parse().unwrap();
+        let sfo_v6_443: SocketAddr = "[2604:a880:4:1d0:0:1:6ba1:f000]:443".parse().unwrap();
+        let sfo_v4_5483: SocketAddr = "147.182.234.192:5483".parse().unwrap();
+        let sfo_v6_5483: SocketAddr = "[2604:a880:4:1d0:0:1:6ba1:f000]:5483".parse().unwrap();
+        let bootstrap = [
+            nyc_v4_443,
+            nyc_v6_443,
+            nyc_v4_5483,
+            nyc_v6_5483,
+            sfo_v4_443,
+            sfo_v6_443,
+            sfo_v4_5483,
+            sfo_v6_5483,
+        ];
+
+        for failure_verdict in [
+            network::PeerAdmission::NotConnected,
+            network::PeerAdmission::Suppressed,
+        ] {
+            let admission = std::sync::Arc::new(Phase2FakeAdmission::default());
+            let dialled = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<SocketAddr>>::new()));
+            let mut candidates = gossip::join_seeds::JoinCandidates::for_bootstrap(&bootstrap);
+            let stop = tokio_util::sync::CancellationToken::new();
+
+            // Pass 1: both hosts answer on :443 (PlanePending during dial),
+            // so neither host dials :5483.
+            let dial_log = std::sync::Arc::clone(&dialled);
+            let adm = std::sync::Arc::clone(&admission);
+            let stop1 = stop.clone();
+            let dial_stop1 = stop1.clone();
+            let report1 = join_phase2_bootstrap_with(
+                admission.as_ref(),
+                &bootstrap,
+                network::SEED_PEER_ID_PINS,
+                &mut candidates,
+                2,
+                &stop1,
+                move |batch| {
+                    let dial_log = std::sync::Arc::clone(&dial_log);
+                    let adm = std::sync::Arc::clone(&adm);
+                    let stop = dial_stop1.clone();
+                    async move {
+                        dial_seed_batch_staged_with(&batch, &stop, move |stage_addrs| {
+                            dial_log
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push(stage_addrs.clone());
+                            let winner = stage_addrs[0];
+                            let peer = pinned_peer_for(winner);
+                            adm.set(peer, network::PeerAdmission::PlanePending);
+                            async move { (vec![(winner, peer)], Vec::new()) }
+                        })
+                        .await
+                    }
+                },
+            )
+            .await;
+
+            assert!(
+                report1.can_continue(),
+                "untried :5483 fallbacks must keep Phase 2 continuation eligible ({failure_verdict:?})"
+            );
+            assert!(
+                dialled
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+                    .flatten()
+                    .all(|a| a.port() == 443),
+                "Pass 1 must not dial :5483 when :443 answered"
+            );
+
+            // Now verdicts resolve: SFO :443 is Admitted, NYC :443 is lost or refused.
+            admission.set(
+                pinned_peer_for(sfo_v4_443),
+                network::PeerAdmission::Admitted,
+            );
+            admission.set(pinned_peer_for(nyc_v4_443), failure_verdict);
+
+            let plan1 = candidates.settle(admission.as_ref(), 2, &stop).await;
+            assert_eq!(plan1.admitted_peers, 1);
+
+            // Pass 2 (exact join_network continuation loop, no manual drop_candidate):
+            // skips live SFO and already-tried NYC :443 (both v4 and v6), dials NYC :5483.
+            dialled
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            let dial_log = std::sync::Arc::clone(&dialled);
+            let adm = std::sync::Arc::clone(&admission);
+            let stop2 = stop.clone();
+            let dial_stop2 = stop2.clone();
+            let _report2 = join_phase2_bootstrap_with(
+                admission.as_ref(),
+                &bootstrap,
+                network::SEED_PEER_ID_PINS,
+                &mut candidates,
+                2,
+                &stop2,
+                move |batch| {
+                    let dial_log = std::sync::Arc::clone(&dial_log);
+                    let adm = std::sync::Arc::clone(&adm);
+                    let stop = dial_stop2.clone();
+                    async move {
+                        dial_seed_batch_staged_with(&batch, &stop, move |stage_addrs| {
+                            dial_log
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push(stage_addrs.clone());
+                            let winner = stage_addrs[0];
+                            let peer = pinned_peer_for(winner);
+                            adm.set(peer, network::PeerAdmission::Admitted);
+                            async move { (vec![(winner, peer)], Vec::new()) }
+                        })
+                        .await
+                    }
+                },
+            )
+            .await;
+
+            let pass2_stages = dialled
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            assert_eq!(
+                pass2_stages.len(),
+                1,
+                "Pass 2 must dial only NYC :5483 fallback ({failure_verdict:?})"
+            );
+            assert!(
+                pass2_stages[0].iter().all(|a| a.port() == 5483
+                    && (a.ip() == nyc_v4_5483.ip() || a.ip() == nyc_v6_5483.ip())),
+                "Pass 2 dialled unexpected addresses: {pass2_stages:?}"
+            );
+
+            let plan2 = candidates.settle(admission.as_ref(), 2, &stop).await;
+            assert_eq!(plan2.admitted_peers, 2);
+            assert!(plan2.seeds.iter().any(
+                |a| a.port() == 443 && (a.ip() == sfo_v4_443.ip() || a.ip() == sfo_v6_443.ip())
+            ));
+            assert!(plan2
+                .seeds
+                .iter()
+                .any(|a| a.port() == 5483
+                    && (a.ip() == nyc_v4_5483.ip() || a.ip() == nyc_v6_5483.ip())));
+        }
     }
 }
 

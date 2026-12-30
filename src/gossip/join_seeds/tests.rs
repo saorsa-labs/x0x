@@ -246,6 +246,16 @@ fn candidates(records: &[(SocketAddr, ant_quic::PeerId)]) -> JoinCandidates {
     candidates
 }
 
+fn candidates_for_seeds(
+    bootstrap: &[SocketAddr],
+    pins: &'static [crate::network::SeedPeerPin],
+    records: &[(SocketAddr, ant_quic::PeerId)],
+) -> JoinCandidates {
+    let mut candidates = JoinCandidates::with_seed_index(SeedIndex::new(bootstrap, pins));
+    candidates.extend(records.iter().copied());
+    candidates
+}
+
 async fn join(
     candidates: &mut JoinCandidates,
     fake: &Arc<Fake>,
@@ -283,7 +293,7 @@ fn plan_keeps_only_admitted_candidates_in_dial_order() {
         PeerAdmission::NotConnected,
         PeerAdmission::Admitted,
     ];
-    let plan = plan_join_seeds(&candidates, &verdicts);
+    let plan = plan_join_seeds(&candidates, &verdicts, &SeedIndex::default());
     assert_eq!(plan.seeds, vec![addr(5483), addr(5485)]);
     assert_eq!(plan.admitted_peers, 2);
     assert_eq!(plan.suppressed, 1);
@@ -296,7 +306,7 @@ fn plan_lists_each_admitted_address_once() {
     let candidates = [(addr(5483), peer(2)), (addr(5483), peer(2))];
     let verdicts = [PeerAdmission::Admitted, PeerAdmission::Admitted];
     assert_eq!(
-        plan_join_seeds(&candidates, &verdicts).seeds,
+        plan_join_seeds(&candidates, &verdicts, &SeedIndex::default()).seeds,
         vec![addr(5483)]
     );
 }
@@ -311,7 +321,7 @@ fn plan_counts_a_peer_dialled_at_two_addresses_once() {
     let b = ip_addr(2, 443);
     let candidates = [(a, peer(2)), (b, peer(2))];
     let verdicts = [PeerAdmission::Admitted, PeerAdmission::Admitted];
-    let plan = plan_join_seeds(&candidates, &verdicts);
+    let plan = plan_join_seeds(&candidates, &verdicts, &SeedIndex::default());
     assert_eq!(plan.seeds, vec![a, b]);
     assert_eq!(plan.admitted_peers, 1);
 }
@@ -321,6 +331,7 @@ fn plan_deduplicates_443_and_5483_on_same_ip_preferring_443() {
     let p443 = ip_addr(10, 443);
     let p5483 = ip_addr(10, 5483);
     let other = ip_addr(20, 5483);
+    let seeds = SeedIndex::new(&[p443, p5483, other], &[]);
 
     // :443 first, :5483 second -> keeps :443 and counts 1 host.
     let plan = plan_join_seeds(
@@ -330,6 +341,7 @@ fn plan_deduplicates_443_and_5483_on_same_ip_preferring_443() {
             PeerAdmission::Admitted,
             PeerAdmission::Admitted,
         ],
+        &seeds,
     );
     assert_eq!(plan.seeds, vec![p443, other]);
     assert_eq!(plan.admitted_peers, 2);
@@ -338,6 +350,7 @@ fn plan_deduplicates_443_and_5483_on_same_ip_preferring_443() {
     let plan = plan_join_seeds(
         &[(p5483, peer(2)), (p443, peer(1))],
         &[PeerAdmission::Admitted, PeerAdmission::Admitted],
+        &seeds,
     );
     assert_eq!(plan.seeds, vec![p443]);
     assert_eq!(plan.admitted_peers, 1);
@@ -346,6 +359,7 @@ fn plan_deduplicates_443_and_5483_on_same_ip_preferring_443() {
     let plan = plan_join_seeds(
         &[(p443, peer(1)), (p5483, peer(2))],
         &[PeerAdmission::NotConnected, PeerAdmission::Admitted],
+        &seeds,
     );
     assert_eq!(plan.seeds, vec![p5483]);
     assert_eq!(plan.admitted_peers, 1);
@@ -354,17 +368,37 @@ fn plan_deduplicates_443_and_5483_on_same_ip_preferring_443() {
     // Dual-stack pinned seed: IPv4 :443 and IPv6 :5483 of the same host dedupe to 1.
     let nyc_v4_443: SocketAddr = "142.93.199.50:443".parse().unwrap();
     let nyc_v6_5483: SocketAddr = "[2604:a880:400:d1:0:3:7db3:f001]:5483".parse().unwrap();
+    let pinned_seeds = SeedIndex::new(
+        &[nyc_v4_443, nyc_v6_5483],
+        crate::network::SEED_PEER_ID_PINS,
+    );
     let plan = plan_join_seeds(
         &[(nyc_v6_5483, peer(10)), (nyc_v4_443, peer(11))],
         &[PeerAdmission::Admitted, PeerAdmission::Admitted],
+        &pinned_seeds,
     );
     assert_eq!(plan.seeds, vec![nyc_v4_443]);
     assert_eq!(plan.admitted_peers, 1);
+
+    // Unrelated non-seed peers sharing an IP on ports 443 and 5483 must NOT collapse.
+    let nat_443 = ip_addr(99, 443);
+    let nat_5483 = ip_addr(99, 5483);
+    let plan = plan_join_seeds(
+        &[(nat_443, peer(20)), (nat_5483, peer(21))],
+        &[PeerAdmission::Admitted, PeerAdmission::Admitted],
+        &seeds,
+    );
+    assert_eq!(plan.seeds, vec![nat_443, nat_5483]);
+    assert_eq!(plan.admitted_peers, 2);
 }
 
 #[test]
 fn plan_with_only_a_refused_cross_plane_peer_has_no_seed() {
-    let plan = plan_join_seeds(&[(addr(6483), peer(1))], &[PeerAdmission::Suppressed]);
+    let plan = plan_join_seeds(
+        &[(addr(6483), peer(1))],
+        &[PeerAdmission::Suppressed],
+        &SeedIndex::default(),
+    );
     assert!(plan.seeds.is_empty());
     assert_eq!(plan.suppressed, 1);
 }
@@ -383,52 +417,93 @@ fn a_new_answer_at_a_known_address_replaces_the_peer() {
     assert_eq!(records, vec![(first, peer(2)), (second, peer(3))]);
 }
 
-#[test]
-fn candidates_deduplicate_seed_ports_per_ip_and_allow_port_fallback() {
+#[tokio::test(start_paused = true)]
+async fn extend_preserves_admitted_5483_when_unadmitted_or_refused_443_arrives() {
     let p443 = ip_addr(10, 443);
     let p5483 = ip_addr(10, 5483);
-    let other_443 = ip_addr(20, 443);
-    let custom = ip_addr(10, 41000);
+    let bootstrap = [p443, p5483];
 
-    let mut cands = candidates(&[(p5483, peer(1))]);
-    assert!(cands.contains_addr(&p443));
-    assert!(cands.contains_addr(&p5483));
-    assert!(!cands.contains_addr(&other_443));
-    assert!(!cands.contains_addr(&custom));
-
-    // Extending with :443 on the same IP upgrades the slot to primary :443.
-    cands.extend([(p443, peer(2))]);
-    assert_eq!(cands.len(), 1);
-    assert_eq!(
-        cands.connected[0],
-        Candidate {
-            addr: p443,
-            peer: peer(2)
-        }
+    let fake = fake();
+    fake.set(peer(2), PeerAdmission::Admitted);
+    fake.set(peer(1), PeerAdmission::Suppressed);
+    fake.plan_dials(
+        p5483,
+        vec![FakeDial::Answer(
+            Duration::ZERO,
+            peer(2),
+            Some(PeerAdmission::Admitted),
+        )],
     );
+    let membership = membership(&fake);
+    let shutdown = CancellationToken::new();
 
-    // Extending with :5483 while :443 is already connected keeps :443.
-    cands.extend([(p5483, peer(3)), (other_443, peer(4))]);
-    assert_eq!(cands.len(), 2);
-    assert_eq!(
-        cands.connected[0],
-        Candidate {
-            addr: p443,
-            peer: peer(2)
-        }
-    );
-    assert_eq!(
-        cands.connected[1],
-        Candidate {
-            addr: other_443,
-            peer: peer(4)
-        }
-    );
+    // :5483 is already connected and admitted; a later refused :443 arrives.
+    let mut cands = candidates_for_seeds(&bootstrap, &[], &[(p5483, peer(2))]);
+    cands.extend([(p443, peer(1))]);
 
-    // Dropping :443 as refused still permits :5483 fallback on that IP.
-    cands.drop_candidate(p443);
-    assert!(cands.contains_addr(&p443));
-    assert!(!cands.contains_addr(&p5483));
+    // Usable count keeps the live :5483 host and drops the suppressed :443.
+    assert_eq!(cands.usable(fake.as_ref(), &shutdown).await, Some(1));
+    let plan = cands.settle(fake.as_ref(), 1, &shutdown).await;
+    assert_eq!(plan.seeds, vec![p5483]);
+    assert_eq!(plan.admitted_peers, 1);
+
+    // A stale re-arrival of the already-refused :443 is ignored and never
+    // displaces :5483.
+    cands.extend([(p443, peer(1))]);
+    assert_eq!(
+        join(&mut cands, &fake, &membership, &shutdown).await,
+        JoinOutcome::Joined(p5483)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn untried_seed_addrs_skips_live_hosts_but_exposes_5483_when_443_is_lost_or_refused() {
+    let nyc_v4_443: SocketAddr = "142.93.199.50:443".parse().unwrap();
+    let nyc_v6_443: SocketAddr = "[2604:a880:400:d1:0:3:7db3:f001]:443".parse().unwrap();
+    let nyc_v4_5483: SocketAddr = "142.93.199.50:5483".parse().unwrap();
+    let nyc_v6_5483: SocketAddr = "[2604:a880:400:d1:0:3:7db3:f001]:5483".parse().unwrap();
+    let sfo_v4_443: SocketAddr = "147.182.234.192:443".parse().unwrap();
+    let sfo_v4_5483: SocketAddr = "147.182.234.192:5483".parse().unwrap();
+    let bootstrap = [
+        nyc_v4_443,
+        nyc_v6_443,
+        nyc_v4_5483,
+        nyc_v6_5483,
+        sfo_v4_443,
+        sfo_v4_5483,
+    ];
+    let shutdown = CancellationToken::new();
+
+    // Live :443 on SFO excludes both SFO :443 and SFO :5483; lost :443 on NYC
+    // excludes NYC's :443 listener (v4 & v6) while exposing NYC's :5483 fallback.
+    let fake_lost = fake();
+    fake_lost.set(peer(1), PeerAdmission::NotConnected);
+    fake_lost.set(peer(2), PeerAdmission::Admitted);
+    let mut cands = candidates_for_seeds(
+        &bootstrap,
+        crate::network::SEED_PEER_ID_PINS,
+        &[(nyc_v4_443, peer(1)), (sfo_v4_443, peer(2))],
+    );
+    let remaining = cands
+        .untried_seed_addrs(fake_lost.as_ref(), &bootstrap, &shutdown)
+        .await
+        .unwrap();
+    assert_eq!(remaining, vec![nyc_v4_5483, nyc_v6_5483]);
+
+    // Refused (Suppressed) :443 on NYC also exposes NYC :5483 fallback.
+    let fake_refused = fake();
+    fake_refused.set(peer(1), PeerAdmission::Suppressed);
+    fake_refused.set(peer(2), PeerAdmission::Admitted);
+    let mut cands_refused = candidates_for_seeds(
+        &bootstrap,
+        crate::network::SEED_PEER_ID_PINS,
+        &[(nyc_v4_443, peer(1)), (sfo_v4_443, peer(2))],
+    );
+    let remaining_refused = cands_refused
+        .untried_seed_addrs(fake_refused.as_ref(), &bootstrap, &shutdown)
+        .await
+        .unwrap();
+    assert_eq!(remaining_refused, vec![nyc_v4_5483, nyc_v6_5483]);
 }
 
 #[test]
@@ -1235,26 +1310,47 @@ async fn usable_counts_same_ip_seed_ports_as_one_host_and_distinct_ips_separatel
     fake.set(peer(1), PeerAdmission::Admitted);
     fake.set(peer(2), PeerAdmission::Admitted);
     fake.set(peer(3), PeerAdmission::Admitted);
-    let mut candidates = candidates(&[
-        (ip_addr(10, 443), peer(1)),
-        (ip_addr(10, 5483), peer(2)),
-        (ip_addr(20, 5483), peer(3)),
-    ]);
+    fake.set(peer(4), PeerAdmission::Admitted);
+    fake.set(peer(5), PeerAdmission::Admitted);
+    let bootstrap = [ip_addr(10, 443), ip_addr(10, 5483), ip_addr(20, 5483)];
+    let mut candidates = candidates_for_seeds(
+        &bootstrap,
+        &[],
+        &[
+            (ip_addr(10, 443), peer(1)),
+            (ip_addr(10, 5483), peer(2)),
+            (ip_addr(20, 5483), peer(3)),
+            // Unrelated non-seed peers on the same IP on ports 443 and 5483 stay distinct.
+            (ip_addr(99, 443), peer(4)),
+            (ip_addr(99, 5483), peer(5)),
+        ],
+    );
 
     assert_eq!(
         candidates
             .usable(fake.as_ref(), &CancellationToken::new())
             .await,
-        Some(2)
+        Some(4)
     );
 }
 
 #[tokio::test(start_paused = true)]
-async fn join_overlay_falls_back_to_5483_when_443_is_unreachable() {
+async fn join_overlay_automatically_falls_back_to_5483_when_443_is_refused() {
     let p443 = ip_addr(10, 443);
     let p5483 = ip_addr(10, 5483);
     let fake = fake();
-    fake.plan_dials(p443, vec![FakeDial::Fail(Duration::ZERO)]);
+    fake.set(peer(1), PeerAdmission::PlanePending);
+    fake.set(peer(2), PeerAdmission::Admitted);
+    // When join_overlay dials :443, the plane gate refuses it (Suppressed);
+    // :5483 stays in candidates and succeeds without manual drop_candidate.
+    fake.plan_dials(
+        p443,
+        vec![FakeDial::Answer(
+            Duration::ZERO,
+            peer(1),
+            Some(PeerAdmission::Suppressed),
+        )],
+    );
     fake.plan_dials(
         p5483,
         vec![FakeDial::Answer(
@@ -1266,17 +1362,7 @@ async fn join_overlay_falls_back_to_5483_when_443_is_unreachable() {
     let membership = membership(&fake);
     let shutdown = CancellationToken::new();
 
-    // First attempt only sees :443, which is unreachable.
-    let mut cands = candidates(&[(p443, peer(1))]);
-    assert!(matches!(
-        join(&mut cands, &fake, &membership, &shutdown).await,
-        JoinOutcome::NoSeed { .. }
-    ));
-
-    // When :443 is dropped or replaced by :5483 fallback on the same IP, JOIN succeeds on :5483.
-    cands.drop_candidate(p443);
-    assert!(!cands.contains_addr(&p5483));
-    cands.extend([(p5483, peer(2))]);
+    let mut cands = candidates_for_seeds(&[p443, p5483], &[], &[(p443, peer(1)), (p5483, peer(2))]);
     assert_eq!(
         join(&mut cands, &fake, &membership, &shutdown).await,
         JoinOutcome::Joined(p5483)
