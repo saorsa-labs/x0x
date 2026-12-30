@@ -49,7 +49,8 @@ setsid nohup python3 soak.py --conf conf-vm.json > "$SOAK_ROOT/run.out" 2>&1 < /
 
 `soak.py` stops before cycle 1 if the preflight fails or if `results/` already holds a run. The reason goes to `run.out`.
 `results/DONE` appears when the run ends. Then, on a machine that reaches studio1 over ssh, run `./collect.sh`.
-By default `collect.sh` stops the three instances and deletes their data. Use `--no-teardown` to keep them.
+By default `collect.sh` stops the three instances, copies each `x0xd.log` to `logs/` in the output folder, and deletes their
+data. If it cannot copy the logs, it keeps the data and exits 1. Use `--no-teardown` to keep the instances running.
 
 ## Configuration
 
@@ -69,7 +70,10 @@ For an A/B comparison, change only `arm`, `bin` and `root` between arms. Use a f
 - `pass` and `fail` are as expected.
 - `soft` is a result to look at that does not count as a failure: a grant that is queued or refused by its recipient, or a
   store value that took more than 5 s to replicate.
-- `skip` means the build does not have the feature. The reason is recorded.
+- `skip` means the check did not run, for example because the build does not have the feature. The reason is recorded, and
+  a skip does not count as coverage.
+
+Each DM is looked up in the receiver's history by a nonce, for up to 30 s. A DM that never arrives is a `fail`.
 
 These features are detected when the run starts or from the response, so the harness also works on builds without them:
 

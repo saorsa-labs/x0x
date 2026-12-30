@@ -3,12 +3,12 @@
 Usage: soak.py --conf conf.json
 README.md in this directory documents the conf keys and the output files.
 """
-import json, os, sys, time, base64, hashlib, subprocess, threading, traceback, urllib.request, urllib.error, urllib.parse, re, signal
+import json, os, sys, time, base64, hashlib, subprocess, threading, traceback, urllib.request, urllib.error, urllib.parse, re, signal, uuid
 from collections import defaultdict
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ws import WS
-from helpers import (PASS, FAIL, SOFT, SKIP, file_contains, grant_outcome, is_active_member, poll_until, preflight_problem,
-                     proc_kb, route_present, topic_counts)
+from helpers import (PASS, FAIL, SOFT, SKIP, file_contains, grant_outcome, history_has_dm, is_active_member, poll_until,
+                     preflight_problem, proc_kb, route_present, topic_counts)
 
 ARGS = dict(zip(sys.argv[1::2], sys.argv[2::2]))
 with open(ARGS["--conf"]) as _f: CONF = json.load(_f)
@@ -26,6 +26,7 @@ if OBJECT_MODE not in ("reuse", "fresh"):
 HOST = CONF["host"]
 REPLICATION_TIMEOUT_S = 30
 REPLICATION_SLOW_S = 5
+DM_DELIVERY_TIMEOUT_S = 30
 JOIN_WAIT_MS = 30000
 # Longer than the 30 s that x0xd itself may wait (GRANT_SEND_DEADLINE, join wait_ms).
 DAEMON_WAIT_TIMEOUT_S = 45
@@ -338,18 +339,15 @@ def auth_negatives(k):
             holder["r"] = req(k, "POST", "/auth/pair/claim", {"pairing_id": pid}, timeout=40)
         th = threading.Thread(target=_claim); th.start(); time.sleep(1.5)
         if code:
-            req(k, "POST", "/auth/pair/approve", {"code": code})
+            check("POST /auth/pair/approve", k, "POST", "/auth/pair/approve", {"code": code}, expect=(200,), test="positive (approved while the claim is held)")
         th.join(45)
         st, js, _ = holder.get("r", (0, {"_exc": "claim thread no result"}, None))
         if isinstance(js, dict) and "session_token" in js:
             js = dict(js); js["session_token"] = "<redacted>"
         record("POST /auth/pair/claim", st in (200, 201, 202, 400, 403, 404, 409), k, st, short(js)[:300], "exercised")
     if code and not pid:
-        st, js, _ = req(k, "POST", "/auth/pair/approve", {"code": code})
-    elif code:
-        record("POST /auth/pair/approve", True, k, 200, "approved while the claim was held (see claim)", "positive")
-        record("POST /auth/pair/approve", st in (200, 201, 202, 400, 403, 404, 409), k, st, short(js)[:300], "exercised")
-    else:
+        check("POST /auth/pair/approve", k, "POST", "/auth/pair/approve", {"code": code}, expect=(200,), test="positive (no pairing id to claim with)")
+    elif not code:
         st, js, _ = req(k, "POST", "/auth/pair/approve", {"code": "000000"})
         record("POST /auth/pair/approve", st in (400, 403, 404), k, st, short(js)[:300], "negative bad code")
     if not pid:
@@ -421,24 +419,33 @@ def identity_and_contacts(k):
         record("GET /peers/:peer_id/health", False, k, st, "no peer id in /peers: " + short(pj), "setup")
         record("POST /peers/:peer_id/probe", False, k, st, "no peer id in /peers", "setup")
 
+def await_dm(sender, receiver, msg, nonce):
+    """Search by the nonce, so older rows cannot fill the result page."""
+    (st, js), ok, dt = poll_until(lambda: req(receiver, "GET", "/history/search?q=" + nonce)[:2],
+                                  lambda r: r[0] == 200 and history_has_dm(r[1], NODES[sender].agent, msg), DM_DELIVERY_TIMEOUT_S)
+    record("E2E DM delivered to peer history", ok, receiver, st, "latency_s=%.1f sent=%r %s" % (dt, msg, short(js)[:300]), f"cross-instance DM check ({sender} -> {receiver})")
+
 def dm_flow(k):
     others = [x for x in NODES if x != k]
+    sent = []
     for o in others:
         B = NODES[o].agent
         lid = f"soak-{HOST}-{CYCLE}-{k}-{o}-{int(time.time())}"
-        msg = f"soak cycle {CYCLE} {NODES[k].name} -> {NODES[o].name}"
+        nonce = uuid.uuid4().hex
+        msg = f"soak cycle {CYCLE} {NODES[k].name} -> {NODES[o].name} {nonce}"
         st, js = check(f"POST /direct/send", k, "POST", "/direct/send", {"agent_id": B, "payload": b64(msg), "logical_id": lid}, expect=(200, 202), timeout=60)
+        if st in (200, 202):
+            sent.append((o, msg, nonce))
+        else:
+            skip("E2E DM delivered to peer history", o, "the send was refused; see POST /direct/send")
         check("GET /direct/receipts/:logical_id", k, "GET", f"/direct/receipts/{lid}?agent_id={B}", expect=(200, 404))
     o = others[0]; B = NODES[o].agent
     lid2 = f"soak-cancel-{HOST}-{CYCLE}-{k}"
     req(k, "POST", "/direct/send", {"agent_id": B, "payload": b64("cancel me"), "logical_id": lid2, "deliver_until_ms": int((time.time() + 600) * 1000)}, timeout=60)
     check("DELETE /direct/receipts/:logical_id", k, "DELETE", f"/direct/receipts/{lid2}?agent_id={B}", expect=(200, 202, 404, 409))
     check("POST /direct/typing", k, "POST", "/direct/typing", {"agent_id": B, "active": True}, expect=(200, 202, 400, 403, 409))
-    # verify receipt on the other side via history
-    time.sleep(2)
-    st, hj, _ = req(o, "GET", "/history/search?q=soak%20cycle")
-    got = f"cycle {CYCLE} {NODES[k].name} -> {NODES[o].name}" in json.dumps(hj) or f"cycle {CYCLE}" in json.dumps(hj)
-    record("E2E DM delivered to peer history", got or st == 200, o, st, short(hj)[:300], "cross-instance DM check")
+    for receiver, msg, nonce in sent:
+        await_dm(k, receiver, msg, nonce)
     # direct requests
     check("GET /direct/requests", k, "GET", "/direct/requests")
     st, js, _ = req(k, "GET", "/direct/requests")
@@ -451,8 +458,7 @@ def dm_flow(k):
         st, js, _ = req(k, "DELETE", "/direct/requests/deadbeef", {})
         record("DELETE /direct/requests/:id", st in (400, 404), k, st, short(js), "negative unknown id (no pending request)")
 
-def leave_then_delete(gid, member, owner, what):
-    """The owner's delete is refused with LastAdminBlocked while another member is seated."""
+def member_leaves(gid, member, owner, what):
     path, agent = f"/groups/{gid}", NODES[member].agent
     def members(): return req(owner, "GET", path + "/members")[:2]
     def seated(r): return r[0] == 200 and is_active_member(r[1], agent)
@@ -462,7 +468,17 @@ def leave_then_delete(gid, member, owner, what):
         record("DELETE /groups/:id (member leaves)", left, member, st, "latency_s=%.1f %s" % (dt, short(js)), what)
         (st, js), gone, dt = poll_until(members, lambda r: r[0] == 200 and not seated(r), REPLICATION_TIMEOUT_S)
         record("E2E group leave reaches owner", gone, owner, st, "latency_s=%.1f %s" % (dt, short(js)), what)
-    check("DELETE /groups/:id (owner deletes)", owner, "DELETE", path, expect=(200, 204), test=what)
+
+def leave_then_delete(gid, member, owner, what):
+    """The owner's delete is refused with LastAdminBlocked while another member is seated."""
+    member_leaves(gid, member, owner, what)
+    check("DELETE /groups/:id (owner deletes)", owner, "DELETE", f"/groups/{gid}", expect=(200, 204), test=what)
+
+def delete_after_withdraw(gid, owner, what):
+    """A successful withdraw already deleted the group, and x0xd then answers 409 "group is withdrawn"."""
+    st, js, _ = req(owner, "DELETE", f"/groups/{gid}")
+    ok = st in (200, 204) or st == 409 and "withdrawn" in short(js)
+    record("DELETE /groups/:id (owner deletes)", ok, owner, st, short(js), what)
 
 def await_member(route_key, gid, member, owner, what):
     agent = NODES[member].agent
@@ -604,14 +620,10 @@ def groups_flow():
         record("POST /groups/:id/stores/:app/legacy-imports/:source_id", st in (200, 201, 400, 404, 409), a, st, short(xj), "exercised")
     # leave / remove
     check("DELETE /groups/:id/members/:agent_id", a, "DELETE", f"{g}/members/{C}", expect=(200, 204, 400, 404, 409))
-    st, bj, _ = req(b, "GET", g + "/join-status")
-    bmember = "active" in json.dumps(bj)
-    leaver = b if bmember else a
-    check("DELETE /groups/:id", leaver, "DELETE", g, expect=(200, 204, 409), test="positive (leave by %s; b membership active=%s)" % (NODES[leaver].name, bmember))
-    if leaver == a:
-        record("DELETE /groups/:id (owner cleanup)", True, a, 0, "owner already left", "note")
+    member_leaves(gid, b, a, "soak-main")
     check("POST /groups/:id/state/seal", a, "POST", g + "/state/seal", expect=(200, 400, 409))
     check("POST /groups/:id/state/withdraw", a, "POST", g + "/state/withdraw", expect=(200, 400, 409))
+    delete_after_withdraw(gid, a, "soak-main")
     if ogid:
         if open_joined:
             await_member("E2E open-join reaches owner", ogid, b, a, "soak-open")
@@ -909,13 +921,12 @@ def misc_flow():
     st, xj, _ = req(a, "POST", "/upgrade/apply")
     record("POST /upgrade/apply", st in (200, 202, 400, 404, 409, 503), a, st, short(xj), "exercised")
     # reports
-    if CYCLE % 3 == 0 or True:
-        st, xj, _ = req(a, "POST", "/report", {})
-        record("POST /report", st in (200, 201, 429), a, st, short(xj), "positive (429 = 1/min limit)")
-        st, lj, _ = req(a, "GET", "/reports")
-        rid = find_key(lj, "id", "report_id") or ("0" * 32)
-        st, yj, _ = req(a, "GET", f"/reports/{rid}")
-        record("GET /reports/:id", st in (200, 404), a, st, short(yj)[:200], "exercised")
+    st, xj, _ = req(a, "POST", "/report", {})
+    record("POST /report", st in (200, 201, 429), a, st, short(xj), "positive (429 = 1/min limit)")
+    st, lj, _ = req(a, "GET", "/reports")
+    rid = find_key(lj, "id", "report_id") or ("0" * 32)
+    st, yj, _ = req(a, "GET", f"/reports/{rid}")
+    record("GET /reports/:id", st in (200, 404), a, st, short(yj)[:200], "exercised")
     # gui show
     st, xj, _ = req(a, "POST", "/gui/show", {"view": "home"})
     record("POST /gui/show", st in (200, 202, 400, 404, 409, 503), a, st, short(xj), "exercised")
@@ -1034,7 +1045,7 @@ def rider_flow():
         st, xj, _ = req(a, "DELETE", "/owner/riders/999999")
         record("DELETE /owner/riders/:id", st in (200, 204, 404), a, st, short(xj), "exercised (unknown rider id)")
     else:
-        record("DELETE /owner/riders/:id", True, a, 0, "skipped this cycle (every 10th cycle so the rider survives)", "periodic")
+        skip("DELETE /owner/riders/:id", a, "sent only every 10th cycle, so that the rider survives")
 
 CLI_CMDS = [["health"], ["status"], ["agent"], ["peers"], ["contacts", "list"], ["group", "list"], ["store", "list"], ["diagnostics", "gossip"], ["history", "stats"], ["--version"],
             ["profile"], ["constitution"], ["upgrade", "--check"], ["owner", "riders"], ["group", "discover"], ["tree"]]
@@ -1047,7 +1058,7 @@ def cli_flow():
 
 def restart_check():
     victim = [x for x in NODES if x != PRIMARY][-1]
-    STATE["restarted"].add(victim)
+    old_pid = NODES[victim].pid()
     mode = "sigterm" if CYCLE % 2 == 0 else "shutdown-api"  # cycle 1 uses POST /shutdown so the route is covered from the first cycle
     t0 = time.time()
     if mode == "shutdown-api":
@@ -1059,13 +1070,20 @@ def restart_check():
     else:
         node_sh("stop", victim)
     down = NODES[victim].pid() is None
-    ok = node_sh("start", victim) and wait_health(victim, 60)
+    healthy = node_sh("start", victim) and wait_health(victim, 60)
+    new_pid = NODES[victim].pid()
+    # A process that survived the stop still answers /health, and its samples are not "after restart".
+    restarted = new_pid is not None and new_pid != old_pid
+    if restarted:
+        STATE["restarted"].add(victim)
+    else:
+        log("restart failed", NODES[victim].name, "pid before", old_pid, "after", new_pid)
     time.sleep(5)
     discover_ids()
     ensure_contacts()
     lid = "soak-restart-%s-%d" % (HOST, CYCLE)
     st, xj, _ = req(PRIMARY, "POST", "/direct/send", {"agent_id": NODES[victim].agent, "payload": b64("after restart"), "logical_id": lid}, timeout=60)
-    record("E2E first DM after peer restart", st in (200, 202), PRIMARY, st, short(xj), "restart %s via %s; down=%s; restart_s=%.1f" % (NODES[victim].name, mode, down, time.time() - t0))
+    record("E2E first DM after peer restart", st in (200, 202), PRIMARY, st, short(xj), "restart %s via %s; down=%s; restarted=%s; healthy=%s; restart_s=%.1f" % (NODES[victim].name, mode, down, restarted, healthy, time.time() - t0))
     st, xj, _ = req(victim, "POST", "/direct/send", {"agent_id": NODES[PRIMARY].agent, "payload": b64("from restarted"), "logical_id": lid + "-r"}, timeout=60)
     record("E2E first DM from restarted instance", st in (200, 202), victim, st, short(xj), "restart via " + mode)
 

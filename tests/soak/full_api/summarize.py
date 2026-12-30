@@ -161,7 +161,7 @@ if samples:
             L.append("| %s | %s | %s | %.2f | %s | %s |" % (NAMES[key], c["check"], "" if c["value"] is None else "%.2f" % c["value"], c["limit"], {True: "pass", False: "FAIL", None: "no data"}[c["ok"]], c["note"]))
     L.append("")
     L.append("Verdict: %s\n" % ", ".join("%s %s" % (NAMES[k], v) for k, v in verdicts.items()))
-    if arm == "glibc":
+    if arm == "glibc" and not wrong:
         control = "It fails the assertion, as it must." if "FAIL" in verdicts.values() else "The assertion is not decided yet." if "INCOMPLETE" in verdicts.values() else "**It passes the assertion, so the A/B run is void.**"
         L.append("This is the control arm. %s\n" % control)
 else:

@@ -1,4 +1,5 @@
 """Side-effect-free helpers for the full-API soak: importing this module opens no file and no socket."""
+import base64
 import time
 from statistics import median
 
@@ -68,6 +69,14 @@ def route_present(status, body):
 def is_active_member(body, agent):
     members = body.get("members") if isinstance(body, dict) else None
     return any(m.get("agent_id") == agent and m.get("state") == "active" for m in members or [])
+
+
+def history_has_dm(body, sender, text):
+    """Whether a GET /history/search body holds the inbound DM `text` from agent `sender`."""
+    payload = base64.b64encode(text.encode()).decode()
+    records = body.get("records") if isinstance(body, dict) else None
+    return any(r.get("payload") == payload and r.get("author_agent") == sender
+               and str(r.get("direction")).lower() == "inbound" for r in records or [])
 
 
 def file_contains(f, needle, chunk=1 << 20):

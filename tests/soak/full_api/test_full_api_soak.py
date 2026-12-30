@@ -3,6 +3,7 @@
 
 Run: python3 -B tests/soak/full_api/test_full_api_soak.py
 """
+import base64
 import csv
 import functools
 import importlib.util
@@ -40,12 +41,16 @@ class FakeClock:
 class FakeDaemons:
     """Three daemons on one shared state. Stores and memberships replicate at once unless told otherwise."""
 
-    def __init__(self, new_routes=False, clock=None, replicate_after=0.0, seat_after=0.0, join_answer=None, renew_answer=None):
+    def __init__(self, new_routes=False, clock=None, replicate_after=0.0, seat_after=0.0, join_answer=None, renew_answer=None,
+                 lose_dms=False, answers=None):
         self.new_routes = new_routes
         self.clock = clock or FakeClock()
         self.replicate_after = replicate_after
         self.seat_after = seat_after
         self.join_answer, self.renew_answer = join_answer, renew_answer
+        self.lose_dms, self.answers = lose_dms, answers or {}
+        self.history = defaultdict(list)
+        self.withdrawn = set()
         self.group_names, self.seated_at = {}, {}
         self.stores, self.joined, self.lists = {}, {}, set()
         self.members = defaultdict(set)
@@ -58,8 +63,21 @@ class FakeDaemons:
 
     def req(self, node, method, path, body=None, token="durable", timeout=30, headers=None, raw=False):
         self.calls.append((node, method, path, body, timeout))
-        status, js = self.answer(node, method, path.split("?")[0], body or {})
+        if path.startswith("/history/search?q="):
+            return 200, {"ok": True, "records": self.search(node, path.split("=", 1)[1])}, 0.0
+        status, js = self.answers.get((method, path)) or self.answer(node, method, path.split("?")[0], body or {})
         return status, js, 0.0
+
+    def search(self, node, needle):
+        return [r for r in self.history[node] if needle in base64.b64decode(r["payload"]).decode()]
+
+    def direct_send(self, node, body):
+        receiver = next(k for k, agent in AGENTS.items() if agent == body["agent_id"])
+        row = {"author_agent": AGENTS[node], "payload": body["payload"]}
+        self.history[node].append({**row, "direction": "Outbound"})
+        if not self.lose_dms:
+            self.history[receiver].append({**row, "direction": "Inbound"})
+        return 200, {"ok": True}
 
     def answer(self, node, method, path, body):
         parts = path.strip("/").split("/")
@@ -71,6 +89,8 @@ class FakeDaemons:
             return self.task_list(method, parts[1:], body)
         if parts[0] == "groups":
             return self.group(node, method, parts[1:], body)
+        if path == "/direct/send":
+            return self.direct_send(node, body)
         if path == "/agent":
             return 200, {"agent_id": AGENTS[node], "machine_id": AGENTS[node], "user_id": "cc" * 32}
         if self.renew_answer and path.endswith("/renew"):
@@ -164,7 +184,13 @@ class FakeDaemons:
             return 200, {"members": [{"agent_id": AGENTS[n], "state": "active"} for n in self.members_seen_by_owner(gid)]}
         if parts[-1] == "join-status":
             return 200, {"membership_state": "active" if node in self.members[gid] else "none"}
+        if parts[-1] == "withdraw":
+            self.withdrawn.add(gid)
+            self.members[gid].clear()
+            return 200, {"ok": True}
         if len(parts) == 1 and method == "DELETE":
+            if gid in self.withdrawn:
+                return 409, {"ok": False, "error": "group is withdrawn"}
             if node == "a" and len(self.members_seen_by_owner(gid)) > 1:
                 return 409, {"ok": False, "error": "last admin"}
             self.members[gid].discard(node)
@@ -236,8 +262,9 @@ class FullCycle(SoakCase):
 
     def test_member_leaves_before_the_owner_deletes_so_no_group_is_left(self):
         daemons = self.run_cycles(new_routes=False)
-        self.assertEqual(self.outcomes("DELETE /groups/:id (member leaves)"), ["pass"] * 4)
-        self.assertEqual(self.outcomes("DELETE /groups/:id (owner deletes)"), ["pass"] * 4)
+        self.assertEqual(self.outcomes("DELETE /groups/:id (member leaves)"), ["pass"] * 6)
+        self.assertEqual(self.outcomes("DELETE /groups/:id (owner deletes)"), ["pass"] * 6)
+        self.assertEqual({gid: m for gid, m in daemons.members.items() if m}, {})
         self.assertEqual([c for c in daemons.calls if c[0] == "a" and c[1] == "DELETE" and len(daemons.members.get(c[2].split("/")[-1], ())) > 1], [])
 
     def test_a_slow_join_still_leaves_no_group_behind(self):
@@ -252,6 +279,78 @@ class FullCycle(SoakCase):
         daemons = self.run_cycles(new_routes=False, count=1)
         timeouts = [t for _, m, p, _, t in daemons.calls if m == "POST" and (p == "/grants" or p.endswith("/renew"))]
         self.assertEqual(timeouts, [45, 45])
+
+
+class DmDelivery(SoakCase):
+    ROUTE = "E2E DM delivered to peer history"
+
+    def deliver(self, **kw):
+        soak = self.load(FakeDaemons(**kw))
+        soak.CYCLE = 1
+        soak.dm_flow("a")
+        return self.outcomes(self.ROUTE)
+
+    def test_a_delivered_dm_passes_for_every_receiver(self):
+        self.assertEqual(self.deliver(), ["pass", "pass"])
+
+    def test_a_dm_that_was_sent_with_200_but_never_arrived_fails(self):
+        self.assertEqual(self.deliver(lose_dms=True), ["fail", "fail"])
+        self.assertEqual(self.outcomes("POST /direct/send"), ["pass", "pass"])
+
+    def test_a_refused_send_is_not_reported_as_a_lost_dm(self):
+        self.assertEqual(self.deliver(answers={("POST", "/direct/send"): (503, {"error": "e"})}), ["skip", "skip"])
+
+    def test_only_the_exact_inbound_message_of_the_sender_counts(self):
+        def body(text="soak cycle 1 a -> b", agent="aa", direction="Inbound"):
+            return {"records": [{"payload": base64.b64encode(text.encode()).decode(), "author_agent": agent, "direction": direction}]}
+        def found(js):
+            return h.history_has_dm(js, "aa", "soak cycle 1 a -> b")
+        self.assertTrue(found(body()))
+        for other in (body("soak cycle 10 a -> b"), body("soak cycle 1 b -> a"), body(agent="bb"), body(direction="Outbound"), {"ok": True}, ["odd"]):
+            self.assertFalse(found(other), other)
+
+
+class RecordedResults(SoakCase):
+    PAIR = ("POST", "/auth/pair"), (200, {"pairing_id": "p", "code": "123456"})
+
+    def approve(self, status):
+        self.load(FakeDaemons(answers=dict([self.PAIR, (("POST", "/auth/pair/approve"), (status, {}))]))).auth_negatives("a")
+        return [(h.outcome_of(e), e["status"]) for e in self.events() if e["route"] == "POST /auth/pair/approve"]
+
+    def test_the_pairing_approval_is_recorded_once_with_its_own_status(self):
+        self.assertEqual(self.approve(200), [("pass", 200)])
+
+    def test_a_failed_pairing_approval_fails(self):
+        self.assertEqual(self.approve(500), [("fail", 500)])
+
+    def test_a_rider_delete_that_is_not_sent_is_a_skip(self):
+        daemons = FakeDaemons()
+        soak = self.load(daemons)
+        soak.RIDER["token"] = "t"
+        daemons.answers[("GET", "/owner/riders")] = (200, {"riders": [{"id": 7, "label": soak.RIDER["label"]}]})
+        for cycle, outcome in ((1, "skip"), (10, "pass")):
+            soak.CYCLE = cycle
+            soak.rider_flow()
+            self.assertEqual(self.outcomes("DELETE /owner/riders/:id")[-1], outcome)
+            self.assertEqual(any(c[1:3] == ("DELETE", "/owner/riders/7") for c in daemons.calls), outcome == "pass")
+
+    def restarted(self, pid_after):
+        soak = self.load(FakeDaemons())
+        soak.CYCLE = 2
+        pids = {"d": 10}
+        def node_sh(action, node):
+            if action == "start":
+                pids[node] = pid_after
+            return True
+        soak.node_sh = node_sh
+        with mock.patch.object(soak.Node, "pid", lambda node: pids.get(node.key)):
+            soak.restart_check()
+        return soak.STATE["restarted"]
+
+    def test_only_a_changed_pid_counts_as_a_restart(self):
+        self.assertEqual(self.restarted(11), {"d"})
+        self.assertEqual(self.restarted(10), set())
+        self.assertEqual(self.restarted(None), set())
 
 
 class OddResponses(SoakCase):
@@ -356,7 +455,14 @@ STUBS = {
     "ssh": 'for last; do :; done\nexec bash -c "$last"\n',
     "limactl": """shift 3
 if [ "$1" = tar ]; then mkdir -p "$STUB/results"; exec tar -C "$STUB" -czf - results; fi
-if [ "$1" = bash ]; then printf '%s\\0' "$3" >> "$STUB/vm-commands"; fi
+if [ "$1" = bash ]; then
+  printf '%s\\0' "$3" >> "$STUB/vm-commands"
+  case $3 in *"tar -czf"*)
+    [ -z "${LOGS_FAIL:-}" ] || exit 1
+    mkdir -p "$STUB/soak-a-studio1"; echo daemon-log > "$STUB/soak-a-studio1/x0xd.log"
+    exec tar -C "$STUB" -czf - soak-a-studio1/x0xd.log ;;
+  esac
+fi
 """,
     "python3": 'printf "%s\\n" "$@" > "$STUB/summarize-args"\n',
     "ps": "exit 0\n",
@@ -366,7 +472,7 @@ if [ "$1" = bash ]; then printf '%s\\0' "$3" >> "$STUB/vm-commands"; fi
 class Collect(unittest.TestCase):
     """collect.sh with ssh, limactl, ps and python3 stubbed: nothing leaves this machine."""
 
-    def collect(self, *args, **env):
+    def collect(self, *args, returncode=0, **env):
         with tempfile.TemporaryDirectory() as tmp:
             for name, body in STUBS.items():
                 stub = Path(tmp) / "bin" / name
@@ -376,7 +482,11 @@ class Collect(unittest.TestCase):
             base = {k: v for k, v in os.environ.items() if k != "ENFORCE_RSS"}
             env = {**base, "PATH": tmp + "/bin:" + os.environ["PATH"], "STUB": tmp, "DEST": tmp + "/dest", **env}
             run = subprocess.run(["bash", str(HERE / "collect.sh"), *args], capture_output=True, text=True, env=env)
-            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(run.returncode, returncode, run.stderr)
+            self.log = Path(tmp) / "dest/logs/soak-a-studio1/x0xd.log"
+            self.log = self.log.read_text() if self.log.exists() else None
+            if not (Path(tmp) / "vm-commands").exists():
+                return [], []
             commands = (Path(tmp) / "vm-commands").read_text().split("\0")[:-1]
             return commands, (Path(tmp) / "summarize-args").read_text().split("\n")
 
@@ -394,6 +504,21 @@ class Collect(unittest.TestCase):
         for pattern in patterns[:2]:
             self.assertRegex("python3 soak.py --conf conf-vm.json", pattern)
         self.assertRegex("bash ./node.sh restart soak-a-studio1 18701 18801", patterns[2])
+
+    def test_an_unknown_mode_is_refused_before_anything_runs(self):
+        for args in (("--no-tearddown",), ("--force", "--no-teardown")):
+            self.assertEqual(self.collect(*args, returncode=2)[0], [])
+
+    def test_teardown_pulls_the_daemon_logs_before_it_deletes_them(self):
+        commands, _ = self.collect("--force")
+        pull = next(i for i, c in enumerate(commands) if "x0xd.log" in c)
+        remove = next(i for i, c in enumerate(commands) if "rm -rf" in c)
+        self.assertLess(pull, remove)
+        self.assertEqual(self.log, "daemon-log\n")
+
+    def test_scratch_data_is_kept_when_the_logs_cannot_be_pulled(self):
+        commands, _ = self.collect("--force", returncode=1, LOGS_FAIL="1")
+        self.assertFalse([c for c in commands if "rm -rf" in c])
 
     def test_enforcement_needs_enforce_rss_to_be_1(self):
         for env, enforced in (({}, False), ({"ENFORCE_RSS": ""}, False), ({"ENFORCE_RSS": "0"}, False), ({"ENFORCE_RSS": "1"}, True)):
@@ -490,7 +615,7 @@ class BoundedRss(unittest.TestCase):
 
 
 class Summary(unittest.TestCase):
-    def summarise(self, slope, *flags):
+    def summarise(self, slope, *flags, arm="jemalloc", allocator="jemalloc"):
         with tempfile.TemporaryDirectory() as tmp:
             res = Path(tmp)
             (res / "matrix.json").write_text(json.dumps({"updated": "t", "cycle": 41, "rows": [
@@ -498,9 +623,9 @@ class Summary(unittest.TestCase):
                 {"route": "CLI x0x status", "node": "a", "pass": 0, "fail": 1, "last": None}]}))
             (res / "events.jsonl").write_text(json.dumps({"route": "DELETE /stores/:id", "ok": False, "outcome": "skip", "cycle": 1, "detail": "route absent on this build"}) + "\n"
                                               + json.dumps({"route": "CLI x0x status", "ok": False, "cycle": 1, "node": "a", "status": 1, "detail": "e"}) + "\n")
-            (res / "preflight.json").write_text(json.dumps({"arm": "jemalloc"}))
+            (res / "preflight.json").write_text(json.dumps({"arm": arm}))
             (res / "inv.tsv").write_text("DELETE\t/stores/:id\tx\n")
-            rows = [dict(s, key=k, allocator="jemalloc") for k in "abd" for s in samples(slope, restarted=k == "d")]
+            rows = [dict(s, key=k, allocator=allocator) for k in "abd" for s in samples(slope, restarted=k == "d")]
             (res / "samples.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
             run = subprocess.run([sys.executable, "-B", str(HERE / "summarize.py"), tmp, str(res / "inv.tsv"), str(res / "S.md"), *flags], capture_output=True, text=True)
             return run, (res / "S.md").read_text() if (res / "S.md").exists() else run.stderr
@@ -511,6 +636,12 @@ class Summary(unittest.TestCase):
         self.assertIn("soak-a-studio1 FAIL", text)
         self.assertEqual(self.summarise(5.0, "--enforce-rss")[0].returncode, 3)
         self.assertEqual(self.summarise(0.0, "--enforce-rss")[0].returncode, 0)
+
+    def test_a_void_control_arm_does_not_claim_the_expected_failure(self):
+        _, text = self.summarise(5.0, arm="glibc", allocator="jemalloc")
+        self.assertIn("**Void", text)
+        self.assertNotIn("This is the control arm", text)
+        self.assertIn("It fails the assertion, as it must.", self.summarise(5.0, arm="glibc", allocator="system")[1])
 
     def test_a_skipped_route_is_listed_with_its_reason_and_not_counted_as_covered(self):
         _, text = self.summarise(0.0)

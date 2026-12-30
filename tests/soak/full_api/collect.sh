@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # Collect full-API soak results from the Lima VM soak-xx311 on studio1. Run it on a machine that
 # reaches studio1 over ssh.
-#   ./collect.sh                 pull results, write SUMMARY.md, then stop the test instances and delete their scratch data
+#   ./collect.sh                 pull results, write SUMMARY.md, then stop the test instances, pull their x0xd.log files
+#                                into DEST/logs and delete their scratch data (kept if the logs cannot be pulled)
 #   ./collect.sh --no-teardown   pull and summarise only (safe while the soak is still running)
 #   ./collect.sh --force         tear down even if the soak has not written DONE
 # Environment: DEST (output folder), VM_ROOT, VM_SRC, VM_BIN, ENFORCE_RSS=1 (exit 3 unless the
 # bounded-RSS assertion passes; teardown still runs).
 set -uo pipefail
 MODE="${1:-}"
+case $MODE in ''|--no-teardown|--force) ;; *) echo "unknown mode: $MODE (expected --no-teardown or --force)" >&2; exit 2 ;; esac
+[ $# -le 1 ] || { echo "expected at most one mode, got: $*" >&2; exit 2; }
 DEST="${DEST:-$PWD/soak-$(date -u +%Y%m%d)-full-api}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 VM_HOME=/home/studio1.guest
@@ -33,6 +36,7 @@ enforce=""
 if [ "${ENFORCE_RSS:-0}" = 1 ]; then enforce=--enforce-rss; fi
 python3 "$HERE/summarize.py" "$DEST/results" "$DEST/routes_code2.tsv" "$DEST/SUMMARY.md" "$DEST/run-meta.json" ${enforce:+"$enforce"}
 summary_rc=$?
+logs_rc=0
 
 if [ "$MODE" = "--no-teardown" ]; then
   echo "== teardown skipped (--no-teardown)"
@@ -46,8 +50,18 @@ else
   fi
   echo "== stopping test instances (only names soak-a-studio1, soak-b-studio1, soak-d-studio1)"
   vm "cd $VM_HARNESS && export SOAK_ROOT=$VM_ROOT SOAK_BIN=$VM_BIN; ./node.sh stop soak-a-studio1 18701 18801; ./node.sh stop soak-b-studio1 18702 18802; ./node.sh stop soak-d-studio1 18704 18804; sleep 2; pkill -f '[n]ode.sh restart soak-[abd]-studio1' || true"
-  echo "== removing scratch data"
-  vm "cd $VM_ROOT && rm -rf soak-a-studio1 soak-b-studio1 soak-d-studio1 send-*.bin && ls -la"
+  echo "== pulling daemon logs"
+  mkdir -p "$DEST/logs"
+  # Not `vm`: a login shell may print to stdout, which carries the archive here.
+  pull_logs="cd $VM_ROOT && tar -czf - soak-[abd]-studio1/x0xd.log"
+  ssh -o ConnectTimeout=15 studio1.local "limactl shell soak-xx311 -- bash -c $(printf '%q' "$pull_logs")" | tar -xzf - -C "$DEST/logs"
+  logs_rc=$?
+  if [ "$logs_rc" = 0 ]; then
+    echo "== removing scratch data"
+    vm "cd $VM_ROOT && rm -rf soak-a-studio1 soak-b-studio1 soak-d-studio1 send-*.bin && ls -la"
+  else
+    echo "== could not pull the daemon logs; scratch data kept in $VM_ROOT" >&2
+  fi
   vm 'pgrep -af "soak-[abd]-studio1" || echo "no soak test instances running"'
 fi
 
@@ -59,4 +73,5 @@ echo "== main daemons (should be unchanged)"
   vm 'ps -eo pid,lstart,cmd | grep "[x]0xd" || echo none'
 } | tee "$DEST/main-daemons-check.txt"
 echo "== done: $DEST"
+[ "$logs_rc" = 0 ] || exit 1
 exit "$summary_rc"
