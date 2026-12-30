@@ -309,6 +309,22 @@ pub(in crate::server) struct PutValueRequest {
     pub(in crate::server) content_type: Option<String>,
 }
 
+/// Maximum server-side wait budget for `POST /stores/:id/join` (`wait_ms`).
+pub(crate) const MAX_STORE_JOIN_WAIT_MS: u64 = 30_000;
+
+/// Clamp a caller-supplied store-join wait budget to [`MAX_STORE_JOIN_WAIT_MS`].
+pub(crate) fn clamp_store_join_wait_ms(wait_ms: u64) -> u64 {
+    wait_ms.min(MAX_STORE_JOIN_WAIT_MS)
+}
+
+/// Query parameters for POST /stores/:id/join.
+#[derive(Debug, Default, Deserialize)]
+pub(in crate::server) struct JoinStoreQuery {
+    /// Optional server-side wait in milliseconds for initial store sync to
+    /// arrive before returning (clamped to 30,000 ms).
+    wait_ms: Option<u64>,
+}
+
 /// Request body for POST /stores/:id/join.
 ///
 /// `expected_owner` is the optional hex-encoded AgentId of the authoritative
@@ -323,6 +339,10 @@ pub(in crate::server) struct JoinStoreRequest {
     /// the owner-free directory join (no `expected_owner` allowed); any
     /// other value is ignored in favor of the owner-anchored path.
     policy: Option<String>,
+    /// Optional server-side wait in milliseconds for initial store sync to
+    /// arrive before returning (clamped to 30,000 ms). Default (`None`)
+    /// returns immediately without waiting.
+    wait_ms: Option<u64>,
 }
 
 /// Response entry for GET /stores.
@@ -473,13 +493,48 @@ pub(in crate::server) async fn create_kv_store(
     }
 }
 
+/// Build the 200 OK response for `POST /stores/:id/join`, optionally awaiting
+/// initial sync on `handle` when `wait_ms` is present.
+async fn finalize_join_store_response(
+    handle: x0x::KvStoreHandle,
+    id: String,
+    wait_ms: Option<u64>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let wait_outcome = if let Some(requested_ms) = wait_ms {
+        let effective_ms = clamp_store_join_wait_ms(requested_ms);
+        let started = tokio::time::Instant::now();
+        let synced = handle
+            .wait_for_initial_sync(Duration::from_millis(effective_ms))
+            .await;
+        let waited_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        Some((synced, effective_ms, waited_ms))
+    } else {
+        None
+    };
+    let info = handle.ownership_info().await;
+    let mut resp = serde_json::to_value(&info).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(obj) = resp.as_object_mut() {
+        obj.insert("ok".to_string(), serde_json::Value::Bool(true));
+        obj.insert("id".to_string(), serde_json::Value::String(id));
+        if let Some((synced, effective_ms, waited_ms)) = wait_outcome {
+            obj.insert("synced".to_string(), serde_json::Value::Bool(synced));
+            obj.insert("timed_out".to_string(), serde_json::Value::Bool(!synced));
+            obj.insert("wait_ms".to_string(), serde_json::json!(effective_ms));
+            obj.insert("waited_ms".to_string(), serde_json::json!(waited_ms));
+        }
+    }
+    (StatusCode::OK, Json(resp))
+}
+
 /// POST /stores/:id/join
 pub(in crate::server) async fn join_kv_store(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    Query(query): Query<JoinStoreQuery>,
     body: Option<Json<JoinStoreRequest>>,
 ) -> impl IntoResponse {
     let body = body.map(|Json(r)| r).unwrap_or_default();
+    let wait_ms = body.wait_ms.or(query.wait_ms);
     // The `self_keyed` directory policy is the one owner-free join: knowing
     // only the topic is enough (I4). An `expected_owner` anchor is not
     // merely unnecessary there — it is contradictory (the store has no owner
@@ -491,7 +546,7 @@ pub(in crate::server) async fn join_kv_store(
                 "owner_not_allowed: policy \"self_keyed\" stores have no owner — join without expected_owner",
             );
         }
-        return join_self_keyed_store(state, id).await;
+        return join_self_keyed_store(state, id, wait_ms).await;
     }
     // The out-of-band owner anchor is REQUIRED for every owner-anchored
     // policy: a replica with no anchor can never accept policy-restricted
@@ -515,7 +570,7 @@ pub(in crate::server) async fn join_kv_store(
     let reservation =
         crdt_subscriptions::handle_reservation(&state, crdt_subscriptions::KIND_KV_STORE, &id)
             .await;
-    let _guard = reservation.lock().await;
+    let guard = reservation.lock().await;
     // Under the reservation: if a handle already exists (created by a prior
     // successful request or rehydration), return conflict rather than
     // overwriting it and leaking the existing sync listener.
@@ -533,8 +588,11 @@ pub(in crate::server) async fn join_kv_store(
         .await
     {
         Ok(handle) => {
-            let info = handle.ownership_info().await;
-            state.kv_stores.write().await.insert(id.clone(), handle);
+            state
+                .kv_stores
+                .write()
+                .await
+                .insert(id.clone(), handle.clone());
             // Persist the registration so it survives a daemon restart
             // (rehydrated after join_network — see crdt_subscriptions). The
             // join path only knows the topic, so it doubles as the name.
@@ -572,12 +630,10 @@ pub(in crate::server) async fn join_kv_store(
                     format!("failed to persist subscription registration: {e}"),
                 );
             }
-            let mut resp = serde_json::to_value(&info).unwrap_or_else(|_| serde_json::json!({}));
-            if let Some(obj) = resp.as_object_mut() {
-                obj.insert("ok".to_string(), serde_json::Value::Bool(true));
-                obj.insert("id".to_string(), serde_json::Value::String(id));
-            }
-            (StatusCode::OK, Json(resp))
+            // Release the reservation before any optional sync wait so the
+            // wait never holds the handle lock across network I/O.
+            drop(guard);
+            finalize_join_store_response(handle, id, wait_ms).await
         }
         Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")),
     }
@@ -592,11 +648,12 @@ pub(in crate::server) async fn join_kv_store(
 async fn join_self_keyed_store(
     state: Arc<AppState>,
     id: String,
+    wait_ms: Option<u64>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let reservation =
         crdt_subscriptions::handle_reservation(&state, crdt_subscriptions::KIND_KV_STORE, &id)
             .await;
-    let _guard = reservation.lock().await;
+    let guard = reservation.lock().await;
     if state.kv_stores.read().await.contains_key(&id) {
         return api_error(StatusCode::CONFLICT, "store already joined");
     }
@@ -606,8 +663,11 @@ async fn join_self_keyed_store(
         .await
     {
         Ok(handle) => {
-            let info = handle.ownership_info().await;
-            state.kv_stores.write().await.insert(id.clone(), handle);
+            state
+                .kv_stores
+                .write()
+                .await
+                .insert(id.clone(), handle.clone());
             let mut extra = serde_json::Map::new();
             // No expected_owner: a self_keyed store is owner-free for life.
             extra.insert(
@@ -637,12 +697,8 @@ async fn join_self_keyed_store(
                     format!("failed to persist subscription registration: {e}"),
                 );
             }
-            let mut resp = serde_json::to_value(&info).unwrap_or_else(|_| serde_json::json!({}));
-            if let Some(obj) = resp.as_object_mut() {
-                obj.insert("ok".to_string(), serde_json::Value::Bool(true));
-                obj.insert("id".to_string(), serde_json::Value::String(id));
-            }
-            (StatusCode::OK, Json(resp))
+            drop(guard);
+            finalize_join_store_response(handle, id, wait_ms).await
         }
         Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")),
     }
@@ -9148,6 +9204,399 @@ mod tests {
         hook().await;
         ctx.seal_authorized(&signing, x0x::kv::KvMutationKind::Delta, &store_id, b"v")
             .expect("the installed share ends the hold");
+    }
+
+    #[test]
+    fn k3_clamp_store_join_wait_ms_bounds_to_max() {
+        assert_eq!(clamp_store_join_wait_ms(0), 0);
+        assert_eq!(clamp_store_join_wait_ms(5_000), 5_000);
+        assert_eq!(
+            clamp_store_join_wait_ms(MAX_STORE_JOIN_WAIT_MS),
+            MAX_STORE_JOIN_WAIT_MS
+        );
+        assert_eq!(
+            clamp_store_join_wait_ms(MAX_STORE_JOIN_WAIT_MS + 1),
+            MAX_STORE_JOIN_WAIT_MS
+        );
+        assert_eq!(clamp_store_join_wait_ms(u64::MAX), MAX_STORE_JOIN_WAIT_MS);
+    }
+
+    #[tokio::test]
+    async fn k3_join_without_wait_returns_immediately_unchanged() {
+        let (state, _dir) = encrypted_store_test_state().await;
+        let owner = x0x::identity::AgentKeypair::generate().expect("owner key");
+        let owner_hex = hex::encode(owner.agent_id().as_bytes());
+
+        let resp = join_kv_store(
+            State(Arc::clone(&state)),
+            Path("k3-no-wait".to_string()),
+            Query(JoinStoreQuery::default()),
+            Some(Json(JoinStoreRequest {
+                expected_owner: Some(owner_hex),
+                policy: None,
+                wait_ms: None,
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let json: serde_json::Value = serde_json::from_slice(&body_bytes).expect("parse json");
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["id"], "k3-no-wait");
+        assert!(json.get("synced").is_none());
+        assert!(json.get("timed_out").is_none());
+        assert!(json.get("wait_ms").is_none());
+        assert!(json.get("waited_ms").is_none());
+    }
+
+    #[tokio::test]
+    async fn k3_join_with_wait_times_out_when_no_state_arrives() {
+        let (state, _dir) = encrypted_store_test_state().await;
+        let owner = x0x::identity::AgentKeypair::generate().expect("owner key");
+        let owner_hex = hex::encode(owner.agent_id().as_bytes());
+
+        let resp = join_kv_store(
+            State(Arc::clone(&state)),
+            Path("k3-timeout-body".to_string()),
+            Query(JoinStoreQuery::default()),
+            Some(Json(JoinStoreRequest {
+                expected_owner: Some(owner_hex),
+                policy: None,
+                wait_ms: Some(120),
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let json: serde_json::Value = serde_json::from_slice(&body_bytes).expect("parse json");
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["synced"], false);
+        assert_eq!(json["timed_out"], true);
+        assert_eq!(json["wait_ms"], 120);
+        assert!(json["waited_ms"].as_u64().unwrap_or(0) >= 80);
+
+        let resp_sk = join_kv_store(
+            State(Arc::clone(&state)),
+            Path("k3-timeout-query".to_string()),
+            Query(JoinStoreQuery { wait_ms: Some(100) }),
+            Some(Json(JoinStoreRequest {
+                expected_owner: None,
+                policy: Some("self_keyed".to_string()),
+                wait_ms: None,
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp_sk.status(), StatusCode::OK);
+        let sk_bytes = axum::body::to_bytes(resp_sk.into_body(), usize::MAX)
+            .await
+            .expect("read sk body");
+        let sk_json: serde_json::Value = serde_json::from_slice(&sk_bytes).expect("parse sk json");
+        assert_eq!(sk_json["ok"], true);
+        assert_eq!(sk_json["synced"], false);
+        assert_eq!(sk_json["timed_out"], true);
+        assert_eq!(sk_json["wait_ms"], 100);
+    }
+
+    async fn wait_for_kv_store_registered(state: &AppState, topic: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !state.kv_stores.read().await.contains_key(topic) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("store handle was not registered in time");
+    }
+
+    #[tokio::test]
+    async fn k3_join_with_wait_returns_synced_true_and_clamps_wait_above_max() {
+        let (state, _dir) = encrypted_store_test_state().await;
+        let owner = x0x::identity::AgentKeypair::generate().expect("owner key");
+        let owner_id = owner.agent_id();
+        let owner_hex = hex::encode(owner_id.as_bytes());
+        let topic = "k3-synced-topic".to_string();
+
+        let store_id = x0x::kv::KvStoreId::for_topic_owner(&topic, &owner_id);
+        let owner_peer = saorsa_gossip_types::PeerId::new([7u8; 32]);
+        let mut owner_store = x0x::kv::KvStore::new(
+            store_id,
+            topic.clone(),
+            owner_id,
+            x0x::kv::AccessPolicy::Signed,
+        )
+        .expect("owner store");
+        owner_store
+            .put(
+                "greeting".to_string(),
+                b"hello".to_vec(),
+                "text/plain".to_string(),
+                owner_peer,
+            )
+            .expect("owner put");
+        let delta = owner_store.full_delta().expect("full delta");
+
+        let join_state = Arc::clone(&state);
+        let join_topic = topic.clone();
+        let join_task = tokio::spawn(async move {
+            let resp = join_kv_store(
+                State(join_state),
+                Path(join_topic),
+                Query(JoinStoreQuery::default()),
+                Some(Json(JoinStoreRequest {
+                    expected_owner: Some(owner_hex),
+                    policy: None,
+                    wait_ms: Some(90_000),
+                })),
+            )
+            .await
+            .into_response();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("read body");
+            let json: serde_json::Value = serde_json::from_slice(&bytes).expect("parse json");
+            (status, json)
+        });
+
+        wait_for_kv_store_registered(&state, &topic).await;
+
+        apply_direct_kv_store_delta(
+            &state,
+            owner_id,
+            KvStoreDirectDelta {
+                store_id: topic.clone(),
+                peer_id: owner_peer,
+                delta,
+            },
+        )
+        .await;
+
+        let (status, json) = tokio::time::timeout(Duration::from_secs(5), join_task)
+            .await
+            .expect("join wait must return promptly after state arrives")
+            .expect("join task");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["synced"], true);
+        assert_eq!(json["timed_out"], false);
+        assert_eq!(json["wait_ms"], MAX_STORE_JOIN_WAIT_MS);
+        assert!(json["waited_ms"].as_u64().unwrap_or(u64::MAX) < 5_000);
+
+        let handle = state
+            .kv_stores
+            .read()
+            .await
+            .get(&topic)
+            .cloned()
+            .expect("joined handle");
+        let entry = handle
+            .get("greeting")
+            .await
+            .expect("get key")
+            .expect("synced key present");
+        assert_eq!(entry.value, b"hello");
+    }
+
+    #[tokio::test]
+    async fn k3_join_body_wait_ms_takes_precedence_over_query_wait_ms() {
+        let (state, _dir) = encrypted_store_test_state().await;
+        let owner = x0x::identity::AgentKeypair::generate().expect("owner key");
+        let owner_hex = hex::encode(owner.agent_id().as_bytes());
+
+        let resp = join_kv_store(
+            State(Arc::clone(&state)),
+            Path("k3-body-over-query".to_string()),
+            Query(JoinStoreQuery {
+                wait_ms: Some(15_000),
+            }),
+            Some(Json(JoinStoreRequest {
+                expected_owner: Some(owner_hex),
+                policy: None,
+                wait_ms: Some(80),
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let json: serde_json::Value = serde_json::from_slice(&bytes).expect("parse json");
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["synced"], false);
+        assert_eq!(json["timed_out"], true);
+        assert_eq!(json["wait_ms"], 80);
+        assert!(json["waited_ms"].as_u64().unwrap_or(u64::MAX) < 5_000);
+    }
+
+    #[tokio::test]
+    async fn k3_join_self_keyed_rejected_direct_delta_does_not_mark_synced() {
+        let (state, _dir) = encrypted_store_test_state().await;
+        let sender = x0x::identity::AgentKeypair::generate().expect("sender key");
+        let other = x0x::identity::AgentKeypair::generate().expect("other key");
+        let topic = "k3-self-keyed-rejected-delta".to_string();
+
+        let foreign_key = format!("{}/profile", hex::encode(other.agent_id().as_bytes()));
+        let mut foreign_delta = x0x::kv::KvStoreDelta::new(1);
+        foreign_delta.added.insert(
+            foreign_key.clone(),
+            (
+                x0x::kv::KvEntry::new(foreign_key, b"forged".to_vec(), "text/plain".to_string()),
+                (saorsa_gossip_types::PeerId::new([9u8; 32]), 1),
+            ),
+        );
+
+        let join_state = Arc::clone(&state);
+        let join_topic = topic.clone();
+        let join_task = tokio::spawn(async move {
+            let resp = join_kv_store(
+                State(join_state),
+                Path(join_topic),
+                Query(JoinStoreQuery::default()),
+                Some(Json(JoinStoreRequest {
+                    expected_owner: None,
+                    policy: Some("self_keyed".to_string()),
+                    wait_ms: Some(400),
+                })),
+            )
+            .await
+            .into_response();
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("read body");
+            serde_json::from_slice::<serde_json::Value>(&bytes).expect("parse json")
+        });
+
+        wait_for_kv_store_registered(&state, &topic).await;
+
+        apply_direct_kv_store_delta(
+            &state,
+            sender.agent_id(),
+            KvStoreDirectDelta {
+                store_id: topic.clone(),
+                peer_id: saorsa_gossip_types::PeerId::new([9u8; 32]),
+                delta: foreign_delta,
+            },
+        )
+        .await;
+
+        let handle = state
+            .kv_stores
+            .read()
+            .await
+            .get(&topic)
+            .cloned()
+            .expect("joined handle");
+        assert!(
+            !handle.wait_for_initial_sync(Duration::ZERO).await,
+            "rejected direct delta must leave initial_sync false"
+        );
+        assert!(
+            !join_task.is_finished(),
+            "join wait must still be pending after rejected delta"
+        );
+
+        let json = tokio::time::timeout(Duration::from_secs(5), join_task)
+            .await
+            .expect("join task timeout")
+            .expect("join task");
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["synced"], false);
+        assert_eq!(json["timed_out"], true);
+    }
+
+    #[tokio::test]
+    async fn k3_join_self_keyed_foreign_only_full_delta_merges_name_without_syncing() {
+        let (state, _dir) = encrypted_store_test_state().await;
+        let holder = x0x::identity::AgentKeypair::generate().expect("holder key");
+        let other = x0x::identity::AgentKeypair::generate().expect("other key");
+        let topic = "k3-self-keyed-foreign-full-delta".to_string();
+
+        let foreign_key = format!("{}/profile", hex::encode(other.agent_id().as_bytes()));
+        let mut holder_store = x0x::kv::KvStore::new_self_keyed(
+            x0x::kv::KvStoreId::for_self_keyed_topic(&topic),
+            String::new(),
+        );
+        holder_store.update_name(
+            "relayed-directory".to_string(),
+            saorsa_gossip_types::PeerId::new([9u8; 32]),
+        );
+        holder_store
+            .put(
+                foreign_key,
+                b"other-val".to_vec(),
+                "text/plain".to_string(),
+                saorsa_gossip_types::PeerId::new([8u8; 32]),
+            )
+            .expect("holder stores foreign key");
+        let foreign_full = holder_store.full_delta().expect("holder full delta");
+        assert!(foreign_full.name_update.is_some());
+
+        let join_state = Arc::clone(&state);
+        let join_topic = topic.clone();
+        let join_task = tokio::spawn(async move {
+            let resp = join_kv_store(
+                State(join_state),
+                Path(join_topic),
+                Query(JoinStoreQuery::default()),
+                Some(Json(JoinStoreRequest {
+                    expected_owner: None,
+                    policy: Some("self_keyed".to_string()),
+                    wait_ms: Some(400),
+                })),
+            )
+            .await
+            .into_response();
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("read body");
+            serde_json::from_slice::<serde_json::Value>(&bytes).expect("parse json")
+        });
+
+        wait_for_kv_store_registered(&state, &topic).await;
+
+        apply_direct_kv_store_delta(
+            &state,
+            holder.agent_id(),
+            KvStoreDirectDelta {
+                store_id: topic.clone(),
+                peer_id: saorsa_gossip_types::PeerId::new([9u8; 32]),
+                delta: foreign_full,
+            },
+        )
+        .await;
+
+        let handle = state
+            .kv_stores
+            .read()
+            .await
+            .get(&topic)
+            .cloned()
+            .expect("joined handle");
+        assert_eq!(handle.name().await.expect("name"), "relayed-directory");
+        assert!(handle.keys().await.expect("keys").is_empty());
+        assert!(
+            !handle.wait_for_initial_sync(Duration::ZERO).await,
+            "metadata-only direct delta must leave initial_sync false"
+        );
+        assert!(
+            !join_task.is_finished(),
+            "join wait must still be pending after metadata-only delta"
+        );
+
+        let json = tokio::time::timeout(Duration::from_secs(5), join_task)
+            .await
+            .expect("join task timeout")
+            .expect("join task");
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["synced"], false);
+        assert_eq!(json["timed_out"], true);
     }
 
     #[tokio::test]

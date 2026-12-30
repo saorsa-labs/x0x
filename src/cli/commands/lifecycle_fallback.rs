@@ -34,6 +34,7 @@ pub(super) async fn rebuild_revocation_store(
 }
 
 pub(super) async fn doctor(
+    data_dir_override: Option<&Path>,
     name: Option<&str>,
     api: Option<&str>,
     format: OutputFormat,
@@ -41,6 +42,7 @@ pub(super) async fn doctor(
     bundle: Option<Option<&Path>>,
 ) -> Result<()> {
     crate::lifecycle::doctor(
+        data_dir_override,
         name,
         api,
         matches!(format, OutputFormat::Json),

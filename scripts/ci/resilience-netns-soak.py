@@ -55,6 +55,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import gossip_diagnostics_pages as pages  # noqa: E402
+
 
 def load_nat_matrix_module(path: Path | None = None) -> Any:
     """Import scripts/ci/nat-matrix-x0x.py (hyphenated filename) via importlib."""
@@ -2752,8 +2755,16 @@ class ResilienceSoakRunner:
         for n in nodes:
             if n.offline or n.proc.poll() is not None:
                 continue
-            gc, gb = n.api_req_raw("GET", "/diagnostics/gossip", timeout=5.0)
-            if gc != 200 or not isinstance(gb, dict):
+
+            def fetch(path: str, node: ResilienceDaemon = n) -> dict[str, Any]:
+                code, body = node.api_req_raw("GET", path, timeout=5.0)
+                if code != 200 or not isinstance(body, dict):
+                    raise RuntimeError(f"/diagnostics/gossip failed ({code})")
+                return body
+
+            try:
+                gb = pages.fetch_all(fetch, require=("pubsub_stages.ingress_by_topic",))
+            except RuntimeError:
                 continue
             if resolved_hex is None:
                 resolved_hex = extract_gossip_topic_hex8(gb, topic_name)

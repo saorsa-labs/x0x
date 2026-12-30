@@ -204,9 +204,12 @@ async fn gossip_diagnostics_add_the_bandwidth_object() -> Result<()> {
     let (state, _dir) = networked_state("card-diagnostics").await?;
     crate::bandwidth_stats::bump(&crate::bandwidth_stats::stats().outbox_retries);
     let (status, body) = response_json(
-        crate::server::routes::network::gossip_diagnostics(State(Arc::clone(&state)))
-            .await
-            .into_response(),
+        crate::server::routes::network::gossip_diagnostics(
+            State(Arc::clone(&state)),
+            axum::extract::Query(Default::default()),
+        )
+        .await
+        .into_response(),
     )
     .await?;
     assert_eq!(status, StatusCode::OK);

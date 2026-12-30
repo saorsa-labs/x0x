@@ -7,9 +7,11 @@ the #501 DM-bus default) is gated on this capture, because the design doc
 deliberately does not claim which named topic owns the reported
 1.54 GB / 97,744 eager messages. You cannot budget what you cannot attribute.
 
-The script snapshots `x0x diagnostics gossip|transport --json` and
-`x0x health --json` at t0 and t1, enforces the section 5.4 acceptance rules,
-and ranks per-topic EAGER byte *deltas* (never cumulative t1 totals).
+The script snapshots `GET /diagnostics/gossip`, `x0x diagnostics transport
+--json` and `x0x health --json` at t0 and t1, enforces the section 5.4
+acceptance rules, and ranks per-topic EAGER byte *deltas* (never cumulative t1
+totals). It reads the gossip endpoint over HTTP because the CLI returns only
+the first page of topics.
 
 Usage:
     python3 -m venv .venv
@@ -20,7 +22,8 @@ Extra positional TOPIC arguments name node-specific topics (identity/machine/
 user shards) so their hex8 keys resolve instead of showing `unknown-hex`.
 Pass a DM inbox by its human-readable `x0x/dm/v1/inbox/<64-hex>` name.
 
-If the daemon requires auth, export X0X_API_TOKEN before running.
+It uses the default local instance, as the CLI does. X0X_API_TOKEN overrides
+the instance's own `api-token` file.
 Reject and restart the whole window on any raised error; a partial window is
 not evidence.
 """
@@ -29,10 +32,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gossip_diagnostics_pages as pages  # noqa: E402
 
 try:
     from blake3 import blake3
@@ -89,11 +97,46 @@ def topic_hex8(name: str) -> str:
     return blake3(name.encode("utf-8")).hexdigest()[:16]
 
 
+def instance_dir() -> Path:
+    """Data directory of the default instance, where the CLI also looks."""
+    if sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    elif sys.platform == "win32":
+        base = Path(os.environ["APPDATA"])
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+    return base / "x0x"
+
+
+def fetch_gossip(data_dir: Path) -> dict:
+    """All pages of the gossip diagnostics, with every topic meter present."""
+
+    def read(name: str) -> str:
+        return (data_dir / name).read_text(encoding="utf-8").strip()
+
+    address = read("api.port")
+    token = os.environ.get("X0X_API_TOKEN") or read("api-token")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def fetch(path: str) -> dict:
+        request = urllib.request.Request(
+            f"http://{address}{path}", headers={"Authorization": f"Bearer {token}"}
+        )
+        with opener.open(request, timeout=30) as response:
+            body = json.loads(response.read())
+        if body.get("ok") is False:
+            raise RuntimeError(f"gossip failed: {body}")
+        return body
+
+    return pages.fetch_all(fetch, require=("pubsub_stages.outbound_by_topic",))
+
+
 def snapshot(label: str, out_dir: Path) -> dict:
-    """Capture one endpoint sample, preserving every raw response on disk."""
-    result: dict = {}
+    """Capture one endpoint sample, preserving every response on disk."""
+    gossip = fetch_gossip(instance_dir())
+    (out_dir / f"gossip-{label}.json").write_text(json.dumps(gossip), encoding="utf-8")
+    result: dict = {"gossip": gossip}
     for name, args in (
-        ("gossip", ["diagnostics", "gossip"]),
         ("transport", ["diagnostics", "transport"]),
         ("health", ["health"]),
     ):
