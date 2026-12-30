@@ -614,7 +614,8 @@ impl PresenceWrapper {
     /// PeerIds are resolved to [`AgentId`]s using the identity discovery cache
     /// and remembered while the peer remains tracked so delayed `AgentOffline`
     /// events retain the resolved `AgentId` even if the cache entry expires
-    /// during the grace window. Peers that have never resolved fall back to an
+    /// during the grace window, unless the cached `AgentId` has since moved to
+    /// a different machine. Peers that have never resolved fall back to an
     /// `AgentId` derived from their raw bytes (see
     /// [`presence_record_to_discovered_agent`]).
     ///
@@ -753,6 +754,11 @@ async fn emit_presence_poll_delta(
         let cache_snapshot = cache.read().await;
         let mut cache_by_peer: HashMap<PeerId, (AgentId, u64)> = HashMap::new();
         if !cache_snapshot.is_empty() {
+            state.resolved_agents.retain(|peer, agent_id| {
+                cache_snapshot
+                    .get(agent_id)
+                    .is_none_or(|entry| entry.machine_id == MachineId(*peer.as_bytes()))
+            });
             let online_set: HashSet<PeerId> = if delta.online.is_empty() {
                 HashSet::new()
             } else {
@@ -799,6 +805,7 @@ async fn emit_presence_poll_delta(
                     .unwrap_or_else(|| AgentId(*peer.as_bytes()));
                 let socket_addrs = cache_snapshot
                     .get(&agent_id)
+                    .filter(|e| e.machine_id == MachineId(*peer.as_bytes()))
                     .map(|e| e.addresses.clone())
                     .unwrap_or_default();
                 (peer, agent_id, socket_addrs)
@@ -1875,7 +1882,9 @@ mod tests {
         assert_eq!(received, burst_len);
     }
 
-    async fn make_test_presence_wrapper() -> PresenceWrapper {
+    async fn make_test_presence_wrapper_with_cache(
+        bootstrap_cache: Option<Arc<ant_quic::BootstrapCache>>,
+    ) -> PresenceWrapper {
         let config = crate::network::NetworkConfig {
             bind_addr: Some("127.0.0.1:0".parse().unwrap()),
             bootstrap_nodes: Vec::new(),
@@ -1891,9 +1900,13 @@ mod tests {
             (signing.public_key().to_vec(), signing.secret_key().to_vec()),
             Arc::new(network),
             PresenceConfig::default(),
-            None,
+            bootstrap_cache,
         )
         .unwrap()
+    }
+
+    async fn make_test_presence_wrapper() -> PresenceWrapper {
+        make_test_presence_wrapper_with_cache(None).await
     }
 
     async fn run_presence_poll(
@@ -2043,6 +2056,222 @@ mod tests {
         }
         assert!(state.resolved_agents.is_empty());
         assert!(wrapper.peer_stats.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_agent_moved_to_another_machine_does_not_emit_false_offline() {
+        let wrapper = make_test_presence_wrapper().await;
+        let m1 = peer_id_from_u32(90);
+        let m2 = peer_id_from_u32(91);
+        let m1_fallback = AgentId(*m1.as_bytes());
+        let agent_a = AgentId([0xC1; 32]);
+        assert_ne!(agent_a, m1_fallback);
+
+        let mut cache_map = HashMap::new();
+        cache_map.insert(
+            agent_a,
+            make_discovered_agent(agent_a, MachineId(*m1.as_bytes())),
+        );
+        let cache = RwLock::new(cache_map);
+
+        let mut rx = wrapper.subscribe_events();
+        let mut state = PresencePollState::default();
+
+        run_presence_poll(&mut state, HashSet::from([m1]), 1_000, &wrapper, &cache).await;
+        match rx.try_recv() {
+            Ok(PresenceEvent::AgentOnline { agent_id: got, .. }) => assert_eq!(got, agent_a),
+            other => panic!("expected initial AgentOnline for M1, got {other:?}"),
+        }
+        assert_eq!(state.resolved_agents.get(&m1), Some(&agent_a));
+
+        run_presence_poll(&mut state, HashSet::new(), 1_100, &wrapper, &cache).await;
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        assert!(state.grace.contains(&m1));
+
+        {
+            let mut guard = cache.write().await;
+            let entry = guard.get_mut(&agent_a).unwrap();
+            entry.machine_id = MachineId(*m2.as_bytes());
+            entry.last_seen = 1_150;
+        }
+
+        run_presence_poll(&mut state, HashSet::from([m2]), 1_150, &wrapper, &cache).await;
+        match rx.try_recv() {
+            Ok(PresenceEvent::AgentOnline { agent_id: got, .. }) => assert_eq!(got, agent_a),
+            other => panic!("expected AgentOnline for M2 after move, got {other:?}"),
+        }
+        assert!(!state.resolved_agents.contains_key(&m1));
+        assert_eq!(state.resolved_agents.get(&m2), Some(&agent_a));
+
+        run_presence_poll(&mut state, HashSet::from([m2]), 1_300, &wrapper, &cache).await;
+        match rx.try_recv() {
+            Ok(PresenceEvent::AgentOffline { agent_id: got }) => {
+                assert_ne!(
+                    got, agent_a,
+                    "expired old machine must not emit AgentOffline for an agent now on another machine"
+                );
+                assert_eq!(got, m1_fallback);
+            }
+            other => panic!("expected fallback AgentOffline for expired M1, got {other:?}"),
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        assert!(state.present.contains(&m2));
+        assert_eq!(state.resolved_agents.get(&m2), Some(&agent_a));
+
+        let m3 = peer_id_from_u32(92);
+        let m4 = peer_id_from_u32(93);
+        let m3_fallback = AgentId(*m3.as_bytes());
+        let agent_b = AgentId([0xC2; 32]);
+        assert_ne!(agent_b, m3_fallback);
+
+        cache.write().await.insert(
+            agent_b,
+            make_discovered_agent(agent_b, MachineId(*m3.as_bytes())),
+        );
+        run_presence_poll(&mut state, HashSet::from([m2, m3]), 2_000, &wrapper, &cache).await;
+        match rx.try_recv() {
+            Ok(PresenceEvent::AgentOnline { agent_id: got, .. }) => assert_eq!(got, agent_b),
+            other => panic!("expected AgentOnline for M3, got {other:?}"),
+        }
+        assert_eq!(state.resolved_agents.get(&m3), Some(&agent_b));
+
+        {
+            let mut guard = cache.write().await;
+            let entry = guard.get_mut(&agent_b).unwrap();
+            entry.machine_id = MachineId(*m4.as_bytes());
+            entry.last_seen = 2_050;
+        }
+        run_presence_poll(
+            &mut state,
+            HashSet::from([m2, m3, m4]),
+            2_050,
+            &wrapper,
+            &cache,
+        )
+        .await;
+        match rx.try_recv() {
+            Ok(PresenceEvent::AgentOnline { agent_id: got, .. }) => assert_eq!(got, agent_b),
+            other => panic!("expected AgentOnline for M4 while M3 is present, got {other:?}"),
+        }
+        assert!(!state.resolved_agents.contains_key(&m3));
+        assert_eq!(state.resolved_agents.get(&m4), Some(&agent_b));
+
+        run_presence_poll(&mut state, HashSet::from([m2, m4]), 2_350, &wrapper, &cache).await;
+        match rx.try_recv() {
+            Ok(PresenceEvent::AgentOffline { agent_id: got }) => {
+                assert_ne!(
+                    got, agent_b,
+                    "expired M3 must not emit AgentOffline for agent_b now on M4"
+                );
+                assert_eq!(got, m3_fallback);
+            }
+            other => panic!("expected fallback AgentOffline for expired M3, got {other:?}"),
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_old_machine_returning_after_agent_move_does_not_emit_agent_or_merge_new_addresses(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let bc_cfg = ant_quic::BootstrapCacheConfig::builder()
+            .cache_dir(dir.path().join("peers"))
+            .min_peers_to_save(0)
+            .persist(false)
+            .build();
+        let bootstrap_cache = Arc::new(ant_quic::BootstrapCache::open(bc_cfg).await.unwrap());
+        let wrapper =
+            make_test_presence_wrapper_with_cache(Some(Arc::clone(&bootstrap_cache))).await;
+
+        let m1 = peer_id_from_u32(94);
+        let m2 = peer_id_from_u32(95);
+        let m1_fallback = AgentId(*m1.as_bytes());
+        let agent_a = AgentId([0xD1; 32]);
+        assert_ne!(agent_a, m1_fallback);
+
+        let m1_addr: std::net::SocketAddr = "198.51.100.1:5000".parse().unwrap();
+        let m2_addr: std::net::SocketAddr = "198.51.100.2:5002".parse().unwrap();
+
+        let mut initial_entry = make_discovered_agent(agent_a, MachineId(*m1.as_bytes()));
+        initial_entry.addresses = vec![m1_addr];
+        let cache = RwLock::new(HashMap::from([(agent_a, initial_entry)]));
+
+        let mut rx = wrapper.subscribe_events();
+        let mut state = PresencePollState::default();
+
+        run_presence_poll(&mut state, HashSet::from([m1]), 1_000, &wrapper, &cache).await;
+        match rx.try_recv() {
+            Ok(PresenceEvent::AgentOnline {
+                agent_id: got,
+                addresses,
+                ..
+            }) => {
+                assert_eq!(got, agent_a);
+                assert_eq!(addresses, vec![m1_addr.to_string()]);
+            }
+            other => panic!("expected initial AgentOnline for M1, got {other:?}"),
+        }
+        let m1_ant_id = ant_quic::PeerId(*m1.as_bytes());
+        let cached_m1 = bootstrap_cache
+            .get_peer(&m1_ant_id)
+            .await
+            .expect("initial M1 addresses must be merged into bootstrap cache");
+        assert_eq!(cached_m1.addresses, vec![m1_addr]);
+
+        run_presence_poll(&mut state, HashSet::new(), 1_100, &wrapper, &cache).await;
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        assert!(state.grace.contains(&m1));
+
+        {
+            let mut guard = cache.write().await;
+            let entry = guard.get_mut(&agent_a).unwrap();
+            entry.machine_id = MachineId(*m2.as_bytes());
+            entry.addresses = vec![m2_addr];
+            entry.last_seen = 1_150;
+        }
+
+        run_presence_poll(&mut state, HashSet::from([m1]), 1_150, &wrapper, &cache).await;
+        match rx.try_recv() {
+            Ok(PresenceEvent::AgentOnline {
+                agent_id: got,
+                addresses,
+                ..
+            }) => {
+                assert_ne!(
+                    got, agent_a,
+                    "returning old machine must not emit AgentOnline for an agent now on another machine"
+                );
+                assert_eq!(got, m1_fallback);
+                assert!(
+                    addresses.is_empty(),
+                    "returning old machine must not emit the new machine's addresses"
+                );
+            }
+            other => panic!("expected fallback AgentOnline for returning M1, got {other:?}"),
+        }
+        assert!(!state.resolved_agents.contains_key(&m1));
+
+        let cached_m1_after = bootstrap_cache
+            .get_peer(&m1_ant_id)
+            .await
+            .expect("M1 entry should still exist from initial observation");
+        assert!(
+            !cached_m1_after.addresses.contains(&m2_addr),
+            "M2's addresses must not be merged into bootstrap cache under M1's peer ID"
+        );
+        assert_eq!(cached_m1_after.addresses, vec![m1_addr]);
     }
 
     #[test]
