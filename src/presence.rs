@@ -707,6 +707,7 @@ struct PresencePollState {
     present: HashSet<PeerId>,
     grace: HashSet<PeerId>,
     resolved_agents: HashMap<PeerId, AgentId>,
+    offline_only: HashSet<PeerId>,
 }
 
 struct PresencePollDelta {
@@ -755,9 +756,15 @@ async fn emit_presence_poll_delta(
         let mut cache_by_peer: HashMap<PeerId, (AgentId, u64)> = HashMap::new();
         if !cache_snapshot.is_empty() {
             state.resolved_agents.retain(|peer, agent_id| {
-                cache_snapshot
-                    .get(agent_id)
-                    .is_none_or(|entry| entry.machine_id == MachineId(*peer.as_bytes()))
+                let Some(entry) = cache_snapshot.get(agent_id) else {
+                    return true;
+                };
+                // Rendezvous hints cache a zero machine ID, meaning unknown, not moved.
+                if entry.machine_id == MachineId([0; 32]) {
+                    state.offline_only.insert(*peer);
+                    return true;
+                }
+                entry.machine_id == MachineId(*peer.as_bytes())
             });
             let online_set: HashSet<PeerId> = if delta.online.is_empty() {
                 HashSet::new()
@@ -790,7 +797,14 @@ async fn emit_presence_poll_delta(
             for (&peer, &(agent_id, _)) in &cache_by_peer {
                 if state.present.contains(&peer) || state.grace.contains(&peer) {
                     state.resolved_agents.insert(peer, agent_id);
+                    state.offline_only.remove(&peer);
                 }
+            }
+        }
+        // An ID whose machine is unknown may name a departed peer, never a returning one.
+        for peer in &delta.online {
+            if state.offline_only.remove(peer) {
+                state.resolved_agents.remove(peer);
             }
         }
 
@@ -830,6 +844,10 @@ async fn emit_presence_poll_delta(
         .resolved_agents
         .retain(|peer, _| state.present.contains(peer) || state.grace.contains(peer));
     shrink_hash_map(&mut state.resolved_agents);
+    state
+        .offline_only
+        .retain(|peer| state.resolved_agents.contains_key(peer));
+    shrink_hash_set(&mut state.offline_only);
 
     if online_entries.is_empty() && offline_agents.is_empty() {
         return;
@@ -1995,6 +2013,118 @@ mod tests {
         }
         assert!(state.resolved_agents.is_empty());
         assert!(wrapper.peer_stats.read().await.is_empty());
+    }
+
+    async fn poll_until_unknown_machine_entry_during_grace(
+        state: &mut PresencePollState,
+        wrapper: &PresenceWrapper,
+        peer: PeerId,
+        agent_id: AgentId,
+        cache: &RwLock<HashMap<AgentId, DiscoveredAgent>>,
+        rx: &mut broadcast::Receiver<PresenceEvent>,
+    ) {
+        cache.write().await.insert(
+            agent_id,
+            make_discovered_agent(agent_id, MachineId(*peer.as_bytes())),
+        );
+        run_presence_poll(state, HashSet::from([peer]), 1_000, wrapper, cache).await;
+        match rx.try_recv() {
+            Ok(PresenceEvent::AgentOnline { agent_id: got, .. }) => assert_eq!(got, agent_id),
+            other => panic!("expected initial AgentOnline with resolved AgentId, got {other:?}"),
+        }
+
+        cache.write().await.remove(&agent_id);
+        run_presence_poll(state, HashSet::new(), 1_100, wrapper, cache).await;
+        cache.write().await.insert(
+            agent_id,
+            make_discovered_agent(agent_id, MachineId([0; 32])),
+        );
+        run_presence_poll(state, HashSet::new(), 1_150, wrapper, cache).await;
+        assert!(state.grace.contains(&peer));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_delayed_offline_retains_agent_id_when_cached_machine_is_unknown() {
+        let wrapper = make_test_presence_wrapper().await;
+        let peer = peer_id_from_u32(96);
+        let agent_id = AgentId([0xE1; 32]);
+        let cache = RwLock::new(HashMap::new());
+        let mut rx = wrapper.subscribe_events();
+        let mut state = PresencePollState::default();
+        poll_until_unknown_machine_entry_during_grace(
+            &mut state, &wrapper, peer, agent_id, &cache, &mut rx,
+        )
+        .await;
+
+        run_presence_poll(&mut state, HashSet::new(), 1_300, &wrapper, &cache).await;
+        match rx.try_recv() {
+            Ok(PresenceEvent::AgentOffline { agent_id: got }) => assert_eq!(got, agent_id),
+            other => panic!("expected delayed AgentOffline event, got {other:?}"),
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        assert!(state.resolved_agents.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_unknown_machine_then_real_move_does_not_emit_false_offline() {
+        let wrapper = make_test_presence_wrapper().await;
+        let peer = peer_id_from_u32(97);
+        let new_machine = peer_id_from_u32(98);
+        let agent_id = AgentId([0xE2; 32]);
+        let cache = RwLock::new(HashMap::new());
+        let mut rx = wrapper.subscribe_events();
+        let mut state = PresencePollState::default();
+        poll_until_unknown_machine_entry_during_grace(
+            &mut state, &wrapper, peer, agent_id, &cache, &mut rx,
+        )
+        .await;
+
+        cache.write().await.insert(
+            agent_id,
+            make_discovered_agent(agent_id, MachineId(*new_machine.as_bytes())),
+        );
+        run_presence_poll(&mut state, HashSet::new(), 1_300, &wrapper, &cache).await;
+        match rx.try_recv() {
+            Ok(PresenceEvent::AgentOffline { agent_id: got }) => {
+                assert_eq!(got, AgentId(*peer.as_bytes()));
+            }
+            other => panic!("expected fallback AgentOffline event, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_unknown_machine_does_not_change_returning_peer_online_id() {
+        for evict_before_return in [false, true] {
+            let wrapper = make_test_presence_wrapper().await;
+            let peer = peer_id_from_u32(99);
+            let fallback_id = AgentId(*peer.as_bytes());
+            let agent_id = AgentId([0xE3; 32]);
+            let cache = RwLock::new(HashMap::new());
+            let mut rx = wrapper.subscribe_events();
+            let mut state = PresencePollState::default();
+            poll_until_unknown_machine_entry_during_grace(
+                &mut state, &wrapper, peer, agent_id, &cache, &mut rx,
+            )
+            .await;
+
+            if evict_before_return {
+                cache.write().await.clear();
+            }
+            run_presence_poll(&mut state, HashSet::from([peer]), 1_200, &wrapper, &cache).await;
+            match rx.try_recv() {
+                Ok(PresenceEvent::AgentOnline { agent_id: got, .. }) => {
+                    assert_eq!(got, fallback_id);
+                }
+                other => panic!("expected fallback AgentOnline event, got {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]
