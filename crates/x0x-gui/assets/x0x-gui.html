@@ -4607,7 +4607,7 @@ async function pollTransfers(){
       :(typeof x.started_at==='number'&&Number.isFinite(x.started_at)&&x.started_at>0?x.started_at*1000:null);
     const tsMs=isCompleted?compMs:startMs;
     const utcStr=isCompleted?fmtUtc(x.completed_at_utc,compMs):fmtUtc(x.started_at_utc,startMs);
-    const clockLabel=isCompleted?'Completed (UTC)':(x.direction==='Receiving'?'Received (UTC)':'Started (UTC)');
+    const clockLabel=isCompleted?(x.status==='Complete'?'Completed (UTC)':'Ended (UTC)'):(x.direction==='Receiving'?'Received (UTC)':'Started (UTC)');
     const localTitle=tsMs!==null?`${clockLabel} · Local: ${fmtTime(tsMs)}`:clockLabel;
     const timeCell=utcStr?`<span title="${esc(localTitle)}">${esc(utcStr)}</span>`:'—';
     return `<tr>
@@ -5848,7 +5848,18 @@ async function hydrateChannel(sid,chan){
     for(const row of batch.rows){
       if(!row||!row.msg_id||seenHmids.has(row.msg_id))continue;
       seenHmids.add(row.msg_id);
-      if(arr.some(x=>x&&x.hmid===row.msg_id))continue;
+      const byHmid=arr.find(x=>x&&x.hmid===row.msg_id);
+      if(byHmid){
+        const rowOut=String(row.direction).toLowerCase()==='outbound'||(!!row.author_agent&&row.author_agent===me);
+        const rowRecv=!rowOut&&!byHmid.own?fmtUtc(row.seen_at_utc,row.seen_at_ms):'';
+        if(rowRecv&&!byHmid.received_at_utc){
+          byHmid.received_at_utc=rowRecv;cacheMsg(byHmid);ch=true;domChanged=true;
+        }
+        if(typeof row.sent_at_utc==='string'&&row.sent_at_utc&&!byHmid.sent_at_utc){
+          byHmid.sent_at_utc=row.sent_at_utc;cacheMsg(byHmid);ch=true;domChanged=true;
+        }
+        continue;
+      }
       const norm=await normalizeChannelHistoryRow(sid,chan,row,me,batch.fromTopic,batch.topicChan);
       if(!norm)continue;
       const {msg:m,hasRemoteId}=norm;

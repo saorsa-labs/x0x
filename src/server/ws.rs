@@ -312,7 +312,7 @@ enum WsOutbound {
         payload: String,
         origin: Option<String>,
         received_at: u64,
-        received_at_utc: String,
+        received_at_utc: Option<String>,
         /// Validated gossip `MessageHeader.msg_id`, 64 lowercase hex characters.
         ///
         /// Omitted when that metadata is absent. This is not `HistoryRecord.msg_id`
@@ -335,7 +335,7 @@ enum WsOutbound {
         payload: String,
         content_type: String,
         received_at: u64,
-        received_at_utc: String,
+        received_at_utc: Option<String>,
         verified: bool,
         trust_decision: Option<String>,
         /// Issue #120: opt-in coarsened origin token. Entirely absent
@@ -1700,7 +1700,7 @@ async fn feed_direct_backfill_rows(
             payload: BASE64.encode(&record.payload),
             content_type: class.content_type.to_string(),
             received_at,
-            received_at_utc: x0x_api::timestamp::format_utc_rfc3339_ms(received_at),
+            received_at_utc: x0x_api::timestamp::try_format_utc_rfc3339_i64_ms(record.seen_at_ms),
             verified: matches!(
                 record.provenance,
                 crate::history::Provenance::VerifiedEnvelope
@@ -2927,7 +2927,7 @@ async fn handle_ws_connection(
                             payload: BASE64.encode(&msg.payload),
                             content_type: content_type.to_string(),
                             received_at: msg.received_at,
-                            received_at_utc: x0x_api::timestamp::format_utc_rfc3339_ms(
+                            received_at_utc: x0x_api::timestamp::try_format_utc_rfc3339_ms(
                                 msg.received_at,
                             ),
                             verified: msg.verified,
@@ -3251,7 +3251,7 @@ fn live_topic_message(
             .sender
             .map(|sender| hex::encode(sender.as_bytes())),
         received_at,
-        received_at_utc: x0x_api::timestamp::format_utc_rfc3339_ms(received_at),
+        received_at_utc: x0x_api::timestamp::try_format_utc_rfc3339_ms(received_at),
         transport_msg_id: note.transport_msg_id.map(|id| id.to_hex()),
         // Raw live gossip plane: outside ADR-0066 row 25, and the one
         // per-frame path that takes no marker lock.
@@ -3499,9 +3499,10 @@ async fn handle_ws_command_with_dedupe(
                                         payload: BASE64.encode(&r.payload),
                                         origin: r.author_agent.clone(),
                                         received_at,
-                                        received_at_utc: x0x_api::timestamp::format_utc_rfc3339_ms(
-                                            received_at,
-                                        ),
+                                        received_at_utc:
+                                            x0x_api::timestamp::try_format_utc_rfc3339_i64_ms(
+                                                r.seen_at_ms,
+                                            ),
                                         // History replay has no gossip header id.
                                         transport_msg_id: None,
                                         // Every replayed frame is annotated,
@@ -5961,7 +5962,7 @@ mod tests {
             payload: String::new(),
             origin: None,
             received_at: 0,
-            received_at_utc: x0x_api::timestamp::format_utc_rfc3339_ms(0),
+            received_at_utc: x0x_api::timestamp::try_format_utc_rfc3339_ms(0),
             transport_msg_id: None,
             quarantine: None,
         });
@@ -6430,7 +6431,7 @@ mod tests {
             payload: "aGVsbG8=".to_string(),
             content_type: "chat".to_string(),
             received_at: 1_774_860_000,
-            received_at_utc: x0x_api::timestamp::format_utc_rfc3339_ms(1_774_860_000),
+            received_at_utc: x0x_api::timestamp::try_format_utc_rfc3339_ms(1_774_860_000),
             verified: true,
             trust_decision: None,
             observed_origin,
@@ -6500,7 +6501,7 @@ mod tests {
             payload: "aGVsbG8=".to_string(),
             content_type: "chat".to_string(),
             received_at: 1_774_860_000,
-            received_at_utc: x0x_api::timestamp::format_utc_rfc3339_ms(1_774_860_000),
+            received_at_utc: x0x_api::timestamp::try_format_utc_rfc3339_ms(1_774_860_000),
             verified: true,
             trust_decision: None,
             observed_origin: None,
@@ -9490,7 +9491,7 @@ mod tests {
             payload: BASE64.encode(payload),
             origin: None,
             received_at: 0,
-            received_at_utc: x0x_api::timestamp::format_utc_rfc3339_ms(0),
+            received_at_utc: x0x_api::timestamp::try_format_utc_rfc3339_ms(0),
             transport_msg_id: None,
             quarantine: None,
         }
@@ -11966,7 +11967,7 @@ mod tests {
             payload: "aGVsbG8=".to_string(),
             content_type: "chat".to_string(),
             received_at: VECTOR_MS,
-            received_at_utc: x0x_api::timestamp::format_utc_rfc3339_ms(VECTOR_MS),
+            received_at_utc: x0x_api::timestamp::try_format_utc_rfc3339_ms(VECTOR_MS),
             verified: true,
             trust_decision: Some("Accept".to_string()),
             observed_origin: None,
@@ -12002,7 +12003,7 @@ mod tests {
             payload: "aGVsbG8=".to_string(),
             origin: Some("aa".repeat(32)),
             received_at: VECTOR_MS,
-            received_at_utc: x0x_api::timestamp::format_utc_rfc3339_ms(VECTOR_MS),
+            received_at_utc: x0x_api::timestamp::try_format_utc_rfc3339_ms(VECTOR_MS),
             transport_msg_id: None,
             quarantine: None,
         })
@@ -12078,5 +12079,145 @@ mod tests {
             Some(live_ms),
             "live_topic_message received_at_utc must match received_at: {live_frame}"
         );
+    }
+
+    #[tokio::test]
+    async fn xx318_backfill_paths_emit_checked_received_at_utc_and_null_when_out_of_range(
+    ) -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
+        const VALID_MS: i64 = 1_798_645_440_123;
+        const VALID_UTC: &str = "2026-12-30T15:44:00.123Z";
+        const NEGATIVE_MS: i64 = -5;
+        const OVER_MAX_MS: i64 = (x0x_api::timestamp::MAX_RFC3339_UNIX_MS + 1) as i64;
+
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state().await?;
+        let sender = crate::identity::AgentKeypair::generate()?;
+        let machine = crate::identity::MachineKeypair::generate()?;
+        let sender_hex = hex::encode(sender.agent_id().as_bytes());
+        let machine_hex = hex::encode(machine.machine_id().as_bytes());
+        let store = state.agent.history().context("history")?.store();
+
+        // 1. Direct backfill: feed_direct_backfill_rows.
+        for (body, seen_at_ms) in [
+            ("dm-neg", NEGATIVE_MS),
+            ("dm-valid", VALID_MS),
+            ("dm-over", OVER_MAX_MS),
+        ] {
+            let row = dm_history_row(
+                &sender_hex,
+                sender_hex.clone(),
+                machine_hex.clone(),
+                body,
+                seen_at_ms,
+            );
+            store.insert(&row)?;
+        }
+
+        let dm_query = crate::history::HistoryQuery {
+            scope_kind: Some(crate::history::Scope::Dm(String::new()).kind()),
+            limit: 10,
+            ..Default::default()
+        };
+        let mut dm_rows = store.query(&dm_query)?;
+        dm_rows.reverse();
+
+        let (tx, mut rx) = mpsc::channel::<WsOutbound>(16);
+        let stats = WsOutboundStats::default();
+        feed_direct_backfill_rows(&state, &dm_rows, false, &tx, &stats).await;
+        drop(tx);
+
+        let mut dm_by_body = std::collections::HashMap::new();
+        while let Some(frame) = rx.recv().await {
+            let v = serde_json::to_value(&frame)?;
+            if v["type"] == "direct_message" {
+                let bytes = BASE64.decode(v["payload"].as_str().unwrap())?;
+                dm_by_body.insert(String::from_utf8(bytes)?, v);
+            }
+        }
+        assert_eq!(dm_by_body.len(), 3);
+        assert_eq!(dm_by_body["dm-valid"]["received_at"], VALID_MS);
+        assert_eq!(dm_by_body["dm-valid"]["received_at_utc"], VALID_UTC);
+        assert_eq!(dm_by_body["dm-neg"]["received_at"], 0);
+        assert!(
+            dm_by_body["dm-neg"]["received_at_utc"].is_null(),
+            "negative seen_at_ms must emit null, not 1970 epoch: {}",
+            dm_by_body["dm-neg"]
+        );
+        assert_eq!(dm_by_body["dm-over"]["received_at"], OVER_MAX_MS);
+        assert!(
+            dm_by_body["dm-over"]["received_at_utc"].is_null(),
+            "seen_at_ms > year 9999 must emit null: {}",
+            dm_by_body["dm-over"]
+        );
+
+        // 2. Topic backfill: handle_ws_command_with_dedupe via subscribe backfill.
+        let topic = "xx318.backfill.topic";
+        for (body, seen_at_ms) in [
+            ("topic-neg", NEGATIVE_MS),
+            ("topic-valid", VALID_MS),
+            ("topic-over", OVER_MAX_MS),
+        ] {
+            let mut row = dm_history_row(
+                &sender_hex,
+                sender_hex.clone(),
+                machine_hex.clone(),
+                body,
+                seen_at_ms,
+            );
+            row.scope = crate::history::Scope::Topic(topic.to_string());
+            store.insert(&row)?;
+        }
+
+        let (tx, mut rx) = mpsc::channel::<WsOutbound>(32);
+        register_test_session(&state, "xx318-topic-backfill").await;
+        let subscribe = serde_json::json!({
+            "type": "subscribe",
+            "topics": [topic],
+            "backfill": { "limit": 10 },
+            "publishers": "anyone",
+        })
+        .to_string();
+        handle_ws_command(
+            &state,
+            "xx318-topic-backfill",
+            &subscribe,
+            &tx,
+            &stats,
+            false,
+        )
+        .await;
+
+        let mut topic_by_body = std::collections::HashMap::new();
+        loop {
+            let frame = next_frame(&mut rx).await;
+            let v = serde_json::to_value(&frame)?;
+            match v["type"].as_str() {
+                Some("message") => {
+                    let bytes = BASE64.decode(v["payload"].as_str().unwrap())?;
+                    topic_by_body.insert(String::from_utf8(bytes)?, v);
+                }
+                Some("live") => break,
+                _ => {}
+            }
+        }
+        assert_eq!(topic_by_body.len(), 3);
+        assert_eq!(topic_by_body["topic-valid"]["received_at"], VALID_MS);
+        assert_eq!(topic_by_body["topic-valid"]["received_at_utc"], VALID_UTC);
+        assert_eq!(topic_by_body["topic-neg"]["received_at"], 0);
+        assert!(
+            topic_by_body["topic-neg"]["received_at_utc"].is_null(),
+            "negative seen_at_ms must emit null, not 1970 epoch: {}",
+            topic_by_body["topic-neg"]
+        );
+        assert_eq!(topic_by_body["topic-over"]["received_at"], OVER_MAX_MS);
+        assert!(
+            topic_by_body["topic-over"]["received_at_utc"].is_null(),
+            "seen_at_ms > year 9999 must emit null: {}",
+            topic_by_body["topic-over"]
+        );
+
+        Ok(())
     }
 }

@@ -5155,8 +5155,9 @@ const settle=async()=>{for(let i=0;i<20;i++)await Promise.resolve()};
   assert.equal(ctx.fmtUtc('',0),'1970-01-01T00:00:00.000Z');
   assert.equal(ctx.fmtUtc('',null),'');
 
-  // 6. pollTransfers renders em-dash for missing timestamps and never falls back
-  //    to started_at_utc when the transfer is Completed.
+  // 6. pollTransfers renders em-dash for missing timestamps, never falls back
+  //    to started_at_utc when the transfer has a completion timestamp, and
+  //    labels Failed/Rejected transfers "Ended (UTC)" instead of "Completed (UTC)".
   ctx.api=async(path)=>{
     if(path==='/files/transfers')return {ok:true,transfers:[
       {
@@ -5175,13 +5176,25 @@ const settle=async()=>{for(let i=0;i<20;i++)await Promise.resolve()};
         started_at_unix_ms:RECV_MS,started_at_utc:RECV_UTC,
         completed_at_unix_ms:COMP_MS,completed_at_utc:COMP_UTC,
       },
+      {
+        transfer_id:'t-failed',filename:'failed.bin',direction:'Receiving',status:'Failed',
+        total_size:100,bytes_transferred:50,remote_agent_id:ALICE,
+        started_at_unix_ms:RECV_MS,started_at_utc:RECV_UTC,
+        completed_at_unix_ms:COMP_MS,completed_at_utc:COMP_UTC,
+      },
+      {
+        transfer_id:'t-rejected',filename:'rejected.bin',direction:'Receiving',status:'Rejected',
+        total_size:100,bytes_transferred:0,remote_agent_id:ALICE,
+        started_at_unix_ms:RECV_MS,started_at_utc:RECV_UTC,
+        completed_at_unix_ms:COMP_MS,completed_at_utc:COMP_UTC,
+      },
     ]};
     return {ok:true};
   };
   await ctx.pollTransfers();
   await settle();
   const rows=getEl('file-transfers').innerHTML.split('</tr>').filter(r=>r.includes('<tr>'));
-  assert.equal(rows.length,3);
+  assert.equal(rows.length,5);
   assert(!rows[0].includes('1970-01-01'),'missing timestamp must never render 1970-01-01');
   assert(rows[0].includes('>—</td>'),'missing timestamp renders em dash');
   assert(!getEl('file-incoming').innerHTML.includes('1970-01-01'),'incoming pending without timestamp must not render 1970-01-01');
@@ -5189,6 +5202,52 @@ const settle=async()=>{for(let i=0;i<20;i++)await Promise.resolve()};
   assert(rows[1].includes('>—</td>'),'Completed transfer with out-of-range completion time renders em dash');
   assert(rows[2].includes('Completed (UTC)')&&rows[2].includes(COMP_UTC),'Completed transfer renders completion UTC');
   assert(!rows[2].includes(RECV_UTC),'Completed transfer does not display started_at_utc');
+  assert(rows[3].includes('Ended (UTC)')&&!rows[3].includes('Completed (UTC)')&&rows[3].includes(COMP_UTC),'Failed transfer renders Ended (UTC)');
+  assert(rows[4].includes('Ended (UTC)')&&!rows[4].includes('Completed (UTC)')&&rows[4].includes(COMP_UTC),'Rejected transfer renders Ended (UTC)');
+
+  // 7. hydrateChannel backfills received_at_utc on legacy cached rows whose hmid
+  //    is already cached, without trusting peer-supplied clocks or stamping own rows.
+  const LEGACY_HMID_IN='11'.repeat(32);
+  const LEGACY_HMID_OUT='22'.repeat(32);
+  const LEGACY_HMID_OOR='55'.repeat(32);
+  chatHistory[CHAN_SID+'_general']=[
+    {id:'legacy-in',hmid:LEGACY_HMID_IN,text:'old cached inbound',sender_id:ALICE,sender_name:'Alice',own:false,channel:'general',timestamp:SENT_MS},
+    {id:'legacy-out',hmid:LEGACY_HMID_OUT,text:'old cached outbound',sender_id:ME,sender_name:'Me',own:true,channel:'general',timestamp:SENT_MS+1},
+    {id:'legacy-oor',hmid:LEGACY_HMID_OOR,text:'old cached oor',sender_id:ALICE,sender_name:'Alice',own:false,channel:'general',timestamp:SENT_MS+2},
+  ];
+  S.set('view','space');S.set('spaceId',CHAN_SID);S.set('spaceApp','chat');S.set('channel','general');
+  ctx.api=async(path)=>{
+    if(path==='/groups/'+CHAN_SID+'/state')return {ok:true,group_id:CHAN_SID};
+    if(path.startsWith('/history?scope='))return {ok:true,records:[
+      {
+        msg_id:LEGACY_HMID_IN,direction:'inbound',author_agent:ALICE,
+        seen_at_ms:API_RECV_MS,seen_at_utc:API_RECV_UTC,
+        sent_at_ms:SENT_MS,sent_at_utc:SENT_UTC,
+        payload:b64Json({text:'old cached inbound',ts:SENT_MS,received_at_utc:FORGED_UTC}),
+      },
+      {
+        msg_id:LEGACY_HMID_OUT,direction:'outbound',author_agent:ME,
+        seen_at_ms:API_RECV_MS,seen_at_utc:API_RECV_UTC,
+        sent_at_ms:SENT_MS+1,sent_at_utc:SENT_UTC,
+        payload:b64Json({text:'old cached outbound',ts:SENT_MS+1}),
+      },
+      {
+        msg_id:LEGACY_HMID_OOR,direction:'inbound',author_agent:ALICE,
+        seen_at_ms:-5,seen_at_utc:null,
+        sent_at_ms:SENT_MS+2,sent_at_utc:SENT_UTC,
+        payload:b64Json({text:'old cached oor',ts:SENT_MS+2,received_at_utc:FORGED_UTC}),
+      },
+    ]};
+    return {ok:true};
+  };
+  await ctx.hydrateChannel(CHAN_SID,'general');
+  await settle();
+  const hydrated=chatHistory[CHAN_SID+'_general'];
+  assert.equal(hydrated[0].received_at_utc,API_RECV_UTC,'cached inbound row backfills daemon seen_at_utc');
+  assert.equal(hydrated[0].sent_at_utc,SENT_UTC,'cached inbound row backfills daemon sent_at_utc');
+  assert.equal(hydrated[1].received_at_utc,undefined,'cached outbound row never gets received_at_utc');
+  assert.equal(hydrated[1].sent_at_utc,SENT_UTC,'cached outbound row backfills sent_at_utc');
+  assert.equal(hydrated[2].received_at_utc,undefined,'negative seen_at_ms does not backfill epoch or forged clock');
 
   console.log('PASS xx318_gui_forged_timestamps_and_transfer_fallbacks');
 })().catch(e=>{console.error(e);process.exit(1)});

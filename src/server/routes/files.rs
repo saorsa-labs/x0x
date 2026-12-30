@@ -68,12 +68,15 @@ fn transfer_event_data(t: &x0x::files::TransferState) -> serde_json::Value {
         "bytes_transferred": t.bytes_transferred,
         "total_size": t.total_size,
         "started_at_unix_ms": t.started_at_unix_ms,
-        "started_at_utc": x0x_api::timestamp::format_utc_rfc3339_ms(t.started_at_unix_ms),
     });
+    if let Some(started_utc) = x0x_api::timestamp::try_format_utc_rfc3339_ms(t.started_at_unix_ms) {
+        data["started_at_utc"] = serde_json::json!(started_utc);
+    }
     if let Some(completed_ms) = t.completed_at_unix_ms {
         data["completed_at_unix_ms"] = serde_json::json!(completed_ms);
-        data["completed_at_utc"] =
-            serde_json::json!(x0x_api::timestamp::format_utc_rfc3339_ms(completed_ms));
+        if let Some(completed_utc) = x0x_api::timestamp::try_format_utc_rfc3339_ms(completed_ms) {
+            data["completed_at_utc"] = serde_json::json!(completed_utc);
+        }
     }
     if let Some(error) = &t.error {
         data["error"] = serde_json::json!(error);
@@ -9111,6 +9114,41 @@ mod tests {
         let complete_ev = transfer_event_data(&transfer);
         assert_eq!(complete_ev["completed_at_unix_ms"], COMPLETED_MS);
         assert_eq!(complete_ev["completed_at_utc"], "2026-12-30T15:44:01.456Z");
+
+        // Out-of-range timestamps (> year 9999) omit *_utc in both HTTP view and event data.
+        let mut oor_transfer = transfer.clone();
+        oor_transfer.started_at_unix_ms = x0x_api::timestamp::MAX_RFC3339_UNIX_MS + 1;
+        oor_transfer.completed_at_unix_ms = Some(x0x_api::timestamp::MAX_RFC3339_UNIX_MS + 2);
+
+        let oor_api = transfer_state_api_json(&oor_transfer).expect("oor api json");
+        assert_eq!(
+            oor_api["started_at_unix_ms"],
+            x0x_api::timestamp::MAX_RFC3339_UNIX_MS + 1
+        );
+        assert!(oor_api.get("started_at_utc").is_none());
+        assert_eq!(
+            oor_api["completed_at_unix_ms"],
+            x0x_api::timestamp::MAX_RFC3339_UNIX_MS + 2
+        );
+        assert!(oor_api.get("completed_at_utc").is_none());
+
+        let oor_ev = transfer_event_data(&oor_transfer);
+        assert_eq!(
+            oor_ev["started_at_unix_ms"],
+            x0x_api::timestamp::MAX_RFC3339_UNIX_MS + 1
+        );
+        assert!(
+            oor_ev.get("started_at_utc").is_none(),
+            "out-of-range started_at_unix_ms must omit started_at_utc in event data: {oor_ev}"
+        );
+        assert_eq!(
+            oor_ev["completed_at_unix_ms"],
+            x0x_api::timestamp::MAX_RFC3339_UNIX_MS + 2
+        );
+        assert!(
+            oor_ev.get("completed_at_utc").is_none(),
+            "out-of-range completed_at_unix_ms must omit completed_at_utc in event data: {oor_ev}"
+        );
 
         // FileOfferRequestSummary carries received_at_utc matching received_at_unix_ms.
         let req_summary = crate::server::state::FileOfferRequestSummary {
