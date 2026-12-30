@@ -5,7 +5,7 @@ Complete REST and WebSocket reference for the `x0xd` daemon and the matching `x0
 - Default daemon base URL: `http://127.0.0.1:12700`
 - Override from the CLI with: `x0x --api 127.0.0.1:12700 ...`
 - Named instances use their own auto-discovered local API port: `x0x --name alice ...`
-- Override the daemon data directory from the CLI with: `x0x --data-dir /path/to/data ...` (global flag; selects `api.port` and `api-token` ahead of the platform default without moving identity files under `X0X_HOME`, and takes precedence `--data-dir` > `X0X_HOME` > platform default for local data paths `harnesses/`, `named_groups.json`, and `aliases.json`; supervisor and destructive commands such as `start`, `stop --for-good`, `restart`, `autostart`, `purge`, `uninstall`, `owner unlink`, and `identity rebuild-revocation-store` refuse `--data-dir`)
+- Override the daemon data directory from the CLI with: `x0x --data-dir /path/to/data ...` (global flag; takes precedence over `--name` for the data directory path, selects `api.port` and `api-token` ahead of the platform default without moving identity files under `X0X_HOME`, and takes precedence `--data-dir` > `X0X_HOME` > platform default for local data paths `harnesses/`, `named_groups.json`, and `aliases.json`; supervisor, home-directory, machine-wide, and destructive commands — `start`, `stop --for-good`, `restart`, `autostart`, `instances`, `purge`, `uninstall`, `owner unlink`, `identity rebuild-revocation-store`, `service`, `ai`, `plugin`, and `voice` — refuse `--data-dir`; static read-only inspection commands such as `routes` and `tree` do not access a data directory)
 
 ## Response shape
 

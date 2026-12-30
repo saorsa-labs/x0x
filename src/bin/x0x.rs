@@ -4280,7 +4280,15 @@ async fn run(
             )
             .await;
         }
-        Commands::Instances => return commands::lifecycle::instances().await,
+        Commands::Instances => {
+            if data_dir_override.is_some() {
+                anyhow::bail!(
+                    "x0x instances does not accept --data-dir; it enumerates standard instances \
+                     in the platform data directory"
+                );
+            }
+            return commands::lifecycle::instances().await;
+        }
         Commands::Doctor { bundle } => {
             return commands::lifecycle::doctor(
                 data_dir_override,
@@ -4847,6 +4855,12 @@ async fn run(
             return commands::mcp::run_stdio(data_dir_override, name, api, label).await;
         }
         Commands::Service { sub } => {
+            if data_dir_override.is_some() {
+                anyhow::bail!(
+                    "x0x service does not accept --data-dir; it manages remote MCP services in \
+                     the x0x home directory selected by --name or X0X_HOME"
+                );
+            }
             let data_dir = service_data_dir(name)?;
             return match sub {
                 ServiceSub::Add { url } => commands::service::add(&data_dir, url, format).await,
@@ -4855,6 +4869,12 @@ async fn run(
             };
         }
         Commands::Ai { sub } => {
+            if data_dir_override.is_some() {
+                anyhow::bail!(
+                    "x0x ai does not accept --data-dir; local models live in the x0x home \
+                     directory selected by X0X_HOME"
+                );
+            }
             let models_dir = x0x_identity::storage::default_home_dir()
                 .ok_or_else(|| {
                     anyhow::anyhow!("could not determine x0x home directory (set X0X_HOME or HOME)")
@@ -4876,6 +4896,12 @@ async fn run(
             };
         }
         Commands::Plugin { sub } => {
+            if data_dir_override.is_some() {
+                anyhow::bail!(
+                    "x0x plugin does not accept --data-dir; companion plugins live in the x0x \
+                     home directory selected by X0X_HOME"
+                );
+            }
             let x0x_home = x0x_identity::storage::default_home_dir().ok_or_else(|| {
                 anyhow::anyhow!("could not determine x0x home directory (set X0X_HOME or HOME)")
             })?;
@@ -4916,6 +4942,12 @@ async fn run(
             };
         }
         Commands::Voice { sub } => {
+            if data_dir_override.is_some() {
+                anyhow::bail!(
+                    "x0x voice does not accept --data-dir; the voice sidecar runs from the x0x \
+                     home directory selected by X0X_HOME"
+                );
+            }
             let x0x_home = x0x_identity::storage::default_home_dir().ok_or_else(|| {
                 anyhow::anyhow!("could not determine x0x home directory (set X0X_HOME or HOME)")
             })?;

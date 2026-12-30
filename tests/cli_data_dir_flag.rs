@@ -329,9 +329,13 @@ fn data_dir_refused_by_supervisor_and_destructive_commands() {
         &["--data-dir", &custom, "stop", "--for-good"],
         &["--data-dir", &custom, "restart"],
         &["--data-dir", &custom, "autostart"],
+        &["--data-dir", &custom, "instances"],
         &["--data-dir", &custom, "purge"],
         &["--data-dir", &custom, "uninstall"],
         &["--data-dir", &custom, "owner", "unlink"],
+        &["--data-dir", &custom, "ai", "models", "list"],
+        &["--data-dir", &custom, "plugin", "list"],
+        &["--data-dir", &custom, "voice", "status"],
         &[
             "--data-dir",
             &custom,
@@ -560,5 +564,191 @@ fn data_dir_live_default_daemon_blocks_adopt_and_create_when_override_stopped() 
     assert_eq!(
         std::fs::read(scratch.x0x_home.join("user.key")).expect("adopted key"),
         source_bytes
+    );
+}
+
+#[test]
+fn data_dir_refused_by_service_subcommands_without_mutating_instances() {
+    let default_mock = Mock::start("default-daemon");
+    let custom_mock = Mock::start("custom-daemon");
+    let scratch = Scratch::new(&default_mock.addr, &custom_mock.addr);
+    let custom = scratch.custom_data_dir.to_string_lossy().to_string();
+
+    let default_reg = scratch.x0x_home.join("mcp-services.json");
+    let default_body = serde_json::json!({
+        "services": [{
+            "url": "https://default.example.com/v1/",
+            "metadata_url": "https://default.example.com/.well-known/oauth-protected-resource/v1/"
+        }]
+    })
+    .to_string();
+    std::fs::write(&default_reg, &default_body).expect("seed default service registry");
+
+    let named_dir = scratch
+        .x0x_home
+        .parent()
+        .expect("x0x_home parent")
+        .join(".x0x-alice");
+    std::fs::create_dir_all(&named_dir).expect("mkdir named instance dir");
+    let named_reg = named_dir.join("mcp-services.json");
+    let named_body = serde_json::json!({
+        "services": [{
+            "url": "https://alice.example.com/v1/",
+            "metadata_url": "https://alice.example.com/.well-known/oauth-protected-resource/v1/"
+        }]
+    })
+    .to_string();
+    std::fs::write(&named_reg, &named_body).expect("seed named service registry");
+
+    let list_default = scratch.run(&["--json", "service", "list"], true);
+    assert!(
+        list_default.status.success(),
+        "{}",
+        String::from_utf8_lossy(&list_default.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&list_default.stdout).contains("https://default.example.com/v1/")
+    );
+
+    let list_named = scratch.run(&["--name", "alice", "--json", "service", "list"], true);
+    assert!(
+        list_named.status.success(),
+        "{}",
+        String::from_utf8_lossy(&list_named.stderr)
+    );
+    assert!(String::from_utf8_lossy(&list_named.stdout).contains("https://alice.example.com/v1/"));
+
+    let refused_cases: &[&[&str]] = &[
+        &["--data-dir", &custom, "service", "list"],
+        &[
+            "--data-dir",
+            &custom,
+            "service",
+            "add",
+            "https://new.example.com/v1/",
+        ],
+        &[
+            "--data-dir",
+            &custom,
+            "service",
+            "remove",
+            "https://default.example.com/v1/",
+        ],
+        &["--data-dir", &custom, "--name", "alice", "service", "list"],
+        &[
+            "--data-dir",
+            &custom,
+            "--name",
+            "alice",
+            "service",
+            "add",
+            "https://new.example.com/v1/",
+        ],
+        &[
+            "--data-dir",
+            &custom,
+            "--name",
+            "alice",
+            "service",
+            "remove",
+            "https://alice.example.com/v1/",
+        ],
+    ];
+
+    for args in refused_cases {
+        let out = scratch.run(args, true);
+        assert!(
+            !out.status.success(),
+            "expected refusal for {args:?}, stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "refused {args:?} must not emit stdout, got: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--data-dir"),
+            "expected --data-dir explanation for {args:?}, got: {stderr}"
+        );
+    }
+
+    assert_eq!(
+        std::fs::read_to_string(&default_reg).expect("read default registry"),
+        default_body,
+        "default service registry must remain unchanged"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&named_reg).expect("read named registry"),
+        named_body,
+        "named instance service registry must remain unchanged"
+    );
+    assert!(
+        !scratch.custom_data_dir.join("mcp-services.json").exists(),
+        "refused service commands must not create mcp-services.json in --data-dir"
+    );
+}
+
+#[test]
+fn data_dir_targets_custom_daemon_for_upgrade_mutations() {
+    let default_mock = Mock::start("default-daemon");
+    let custom_mock = Mock::start("custom-daemon");
+    let scratch = Scratch::new(&default_mock.addr, &custom_mock.addr);
+    let custom = scratch.custom_data_dir.to_string_lossy().to_string();
+
+    for (args, expected_path) in [
+        (
+            vec![
+                "--data-dir",
+                custom.as_str(),
+                "--json",
+                "upgrade",
+                "--apply",
+            ],
+            "/upgrade/apply",
+        ),
+        (
+            vec![
+                "--data-dir",
+                custom.as_str(),
+                "--json",
+                "upgrade",
+                "--clear-hold",
+                "0.50.0",
+            ],
+            "/upgrade/clear-hold?version=0.50.0",
+        ),
+        (
+            vec![
+                "--data-dir",
+                custom.as_str(),
+                "--json",
+                "upgrade",
+                "--announce",
+            ],
+            "/upgrade/announce",
+        ),
+    ] {
+        let out = scratch.run(&args, true);
+        assert!(
+            out.status.success(),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            custom_mock.requests().iter().any(|s| {
+                s.path == expected_path
+                    && s.auth.as_deref() == Some(&format!("Bearer {CUSTOM_TOKEN}"))
+            }),
+            "expected {expected_path} on custom daemon, got: {:?}",
+            custom_mock.requests()
+        );
+    }
+
+    assert!(
+        default_mock.requests().is_empty(),
+        "upgrade mutations with --data-dir must never contact default daemon: {:?}",
+        default_mock.requests()
     );
 }

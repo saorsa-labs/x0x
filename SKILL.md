@@ -159,7 +159,7 @@ x0x --api 127.0.0.1:12701 health                # explicit address (alias --api-
 X0X_API_TOKEN=<token> x0x --api 10.0.0.5:12700 health # remote token (overrides file)
 ```
 
-`X0X_API_TOKEN` overrides the local token file; `--api` ignores it, so pair them. All are global flags.
+`--name`, `--data-dir` (overrides `--name` for data dir), and `--api` are global flags; `X0X_API_TOKEN` sets the bearer token (`--api` ignores the local file, so pair them).
 
 ### 1.3 Find your token and verify
 
