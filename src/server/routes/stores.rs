@@ -3719,6 +3719,16 @@ pub(in crate::server) async fn import_legacy_page_store(
         .agent
         .claim_group_kv_store_open(app, &id, &state.kv_store_state_dir)
         .await;
+    // Serialize against DELETE /stores/:id and POST /groups/:id/stores on the
+    // destination store in the same lock order as `create_group_kv_store`.
+    let (_, destination_topic) = x0x::kv::encrypted::group_store_identity(&id, app);
+    let store_reservation = crdt_subscriptions::handle_reservation(
+        &state,
+        crdt_subscriptions::KIND_KV_STORE,
+        &destination_topic,
+    )
+    .await;
+    let store_reservation_guard = store_reservation.lock().await;
     let membership = super::named_groups::group_membership_lock(&state, &id).await;
     let membership_guard = membership.lock().await;
     let (binding, authority_binding, public, treekem) = {
@@ -4006,6 +4016,7 @@ pub(in crate::server) async fn import_legacy_page_store(
         (receipt, applied.conflicts)
     };
     drop(membership_guard);
+    drop(store_reservation_guard);
     if let Err(error) = handle.publish_retained_group_history().await {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -9575,6 +9586,79 @@ mod tests {
             .any(|e| e.kind == crdt_subscriptions::KIND_KV_STORE && e.id == topic));
         let (keys_status, _) = list_kv_keys(None, State(Arc::clone(&state)), Path(topic)).await;
         assert_eq!(keys_status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn import_legacy_page_store_serializes_with_kv_store_reservation() {
+        let (state, _dir) = encrypted_store_test_state().await;
+        let group_id = "92".repeat(16);
+        seed_public_migration_group(&state, &group_id).await;
+        let (source_id, _source_handle) = seed_legacy_page_source(&state, &group_id, "wiki").await;
+
+        let (_, listing) = list_legacy_page_imports(
+            State(Arc::clone(&state)),
+            Path((group_id.clone(), "wiki".to_string())),
+            Extension(owner_actor()),
+        )
+        .await;
+        let digest = listing.0["candidates"][0]["source_digest"]
+            .as_str()
+            .expect("source digest")
+            .to_string();
+
+        let (dest_store_id, dest_topic) =
+            x0x::kv::encrypted::group_store_identity(&group_id, "wiki");
+        let dest_snapshot = x0x::kv_snapshot_path(&state.kv_store_state_dir, &dest_store_id);
+        assert!(!dest_snapshot.exists());
+
+        // Hold the KIND_KV_STORE reservation for the destination store as
+        // `delete_kv_store` does across retirement and snapshot unlink.
+        let store_lock = crdt_subscriptions::handle_reservation(
+            &state,
+            crdt_subscriptions::KIND_KV_STORE,
+            &dest_topic,
+        )
+        .await;
+        let held = store_lock.lock().await;
+
+        let import_task = tokio::spawn({
+            let state = Arc::clone(&state);
+            let group_id = group_id.clone();
+            async move {
+                import_legacy_page_store(
+                    State(state),
+                    Path((group_id, "wiki".to_string(), source_id)),
+                    Extension(owner_actor()),
+                    Json(ImportLegacyStoreRequest {
+                        source_digest: digest,
+                        idempotency_key: "serialize-with-delete".to_string(),
+                    }),
+                )
+                .await
+            }
+        });
+
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !import_task.is_finished(),
+            "legacy import must wait while KIND_KV_STORE reservation is held"
+        );
+        assert!(
+            !dest_snapshot.exists(),
+            "legacy import must not create destination snapshot before acquiring KIND_KV_STORE reservation"
+        );
+        assert!(!state.kv_stores.read().await.contains_key(&dest_topic));
+
+        drop(held);
+        let (code, body) = import_task.await.expect("import task");
+        assert!(
+            code == StatusCode::OK || code == StatusCode::SERVICE_UNAVAILABLE,
+            "unexpected status after releasing reservation: {code} {body:?}"
+        );
+        assert!(dest_snapshot.exists());
+        assert!(state.kv_stores.read().await.contains_key(&dest_topic));
     }
 }
 
