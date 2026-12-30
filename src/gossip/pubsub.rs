@@ -2391,7 +2391,14 @@ impl PubSubManager {
         }
     }
 
+    #[cfg(test)]
     async fn preferred_roster_peers(&self, topic: TopicId, connected: &[PeerId]) -> Vec<PeerId> {
+        let mut ranked = self.ranked_roster_peers(topic, connected).await;
+        ranked.truncate(self.group_preferred_eager_cap());
+        ranked
+    }
+
+    async fn ranked_roster_peers(&self, topic: TopicId, connected: &[PeerId]) -> Vec<PeerId> {
         let agents = self
             .group_topic_by_id
             .read()
@@ -2427,11 +2434,7 @@ impl PubSubManager {
             }
         }
         ranked.sort_unstable_by_key(|(rank, peer)| (*rank, *peer.as_bytes()));
-        ranked
-            .into_iter()
-            .take(self.group_preferred_eager_cap())
-            .map(|(_, peer)| peer)
-            .collect()
+        ranked.into_iter().map(|(_, peer)| peer).collect()
     }
 
     async fn group_pairing_allowed(
@@ -5359,15 +5362,20 @@ impl PubSubManager {
         }
         let cap = self.group_preferred_eager_cap();
         let connected = self.transport.connected_peer_ids().await;
-        let roster = self.preferred_roster_peers(topic_id, &connected).await;
+        let roster = self.ranked_roster_peers(topic_id, &connected).await;
         let candidates: Vec<PeerId> = bootstrap
             .iter()
             .copied()
             .filter(|peer| connected.contains(peer))
             .collect();
-        let preference = |bootstrap: Option<PeerId>| {
+        let preference = |bootstrap: Option<PeerId>, rejected: &[PeerId]| {
             let mut preferred = Vec::with_capacity(cap);
-            for peer in bootstrap.into_iter().chain(roster.iter().copied()) {
+            for peer in bootstrap.into_iter().chain(
+                roster
+                    .iter()
+                    .copied()
+                    .filter(|peer| !rejected.contains(peer)),
+            ) {
                 if preferred.len() >= cap {
                     break;
                 }
@@ -5377,15 +5385,15 @@ impl PubSubManager {
             }
             preferred
         };
-        let primary = preference(candidates.first().copied());
+        let primary = preference(candidates.first().copied(), &[]);
         self.plumtree
             .set_topic_preferred_eager_set(topic_id, &primary)
             .await;
-        if candidates.len() < 2 {
+        if cap == 0 || candidates.len() < 2 {
             return;
         }
         for (index, candidate) in candidates.iter().copied().enumerate() {
-            let preferred = preference(Some(candidate));
+            let preferred = preference(Some(candidate), &candidates[..index]);
             if index > 0 {
                 self.plumtree
                     .set_topic_preferred_eager_set(topic_id, &preferred)
@@ -8141,6 +8149,15 @@ mod tests {
             .get(&topic.to_string())
             .and_then(|by_peer| by_peer.get(&PeerId::new(peer).to_string()))
             .map_or_else(|| "absent".to_string(), |row| row.role.clone())
+    }
+
+    fn score_for(manager: &PubSubManager, topic: TopicId, peer: [u8; 32]) -> f64 {
+        manager
+            .stage_stats()
+            .peer_scores_by_topic
+            .get(&topic.to_string())
+            .and_then(|by_peer| by_peer.get(&PeerId::new(peer).to_string()))
+            .map_or(0.0, |row| row.score)
     }
 
     fn set_plane(manager: &PubSubManager, plane: Vec<[u8; 32]>) {
@@ -12433,11 +12450,28 @@ mod tests {
             .collect();
         assert_eq!(sent, HashSet::from([fallback, roster]));
 
-        // The topic ceiling never drops below the stored preference count, so
-        // both seats survive a ceiling of 1 only if both peers are preferred.
+        // A ceiling of 1 keeps two seats only while two preferences remain
+        // stored (catching a singular overwrite); bouncing each peer through
+        // `set_topic_peers` leaves the stored set untouched and proves both
+        // identities are in it.
         manager.plumtree.set_eager_degree_ceiling(1).await;
         assert_fallback_seated("with a configured ceiling of 1");
         manager.plumtree.set_eager_degree_ceiling(2).await;
+        let full_ids: Vec<PeerId> = full_plane.iter().copied().map(PeerId::new).collect();
+        for peer in [fallback, roster] {
+            let without: Vec<PeerId> = full_plane
+                .iter()
+                .copied()
+                .filter(|candidate| *candidate != peer)
+                .map(PeerId::new)
+                .collect();
+            manager.plumtree.set_topic_peers(topic, without).await;
+            manager
+                .plumtree
+                .set_topic_peers(topic, full_ids.clone())
+                .await;
+            assert_fallback_seated("after reconnecting a stored preferred peer");
+        }
 
         cool_peer_via_publish_timeouts(&manager, &oracle, &name, topic, fallback).await;
         manager.refresh_topic_peers().await;
@@ -12450,6 +12484,124 @@ mod tests {
             2,
             "healthy peers fill the eager degree when every relay is cooled: {roles:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn issue2456_group_topic_cooling_roster_primary_keeps_healthy_roster_peer() {
+        let bystander = [1; 32];
+        let bystanders = [bystander, [2; 32], [3; 32], [4; 32], [5; 32], [6; 32]];
+        let primary = [7; 32];
+        let fallback = [8; 32];
+        let healthy_roster = [9; 32];
+        let mut initial_plane = bystanders.to_vec();
+        initial_plane.extend([primary, healthy_roster]);
+        let oracle = Arc::new(TestHealthOracle::default());
+        let manager = membership_manager_with_pinned(
+            2,
+            &[primary, fallback],
+            initial_plane.iter().copied().map(PeerId::new).collect(),
+            Arc::clone(&oracle),
+        )
+        .await;
+        let identity = group_identity_for_test(&manager);
+        let primary_member = AgentId([0x37; 32]);
+        let healthy_member = AgentId([0x39; 32]);
+        authorize_group_peer_for_test(&identity.bindings, primary_member, MachineId(primary)).await;
+        authorize_group_peer_for_test(
+            &identity.bindings,
+            healthy_member,
+            MachineId(healthy_roster),
+        )
+        .await;
+
+        let local = manager.transport.local_peer_id();
+        let group_id = "ad".repeat(32);
+        let (name, topic) = (0u32..1024)
+            .find_map(|suffix| {
+                let name = format!("x0x/group/{group_id}/kv/{suffix:064x}");
+                let topic = TopicId::from_entity(name.as_bytes());
+                let rank = |peer: [u8; 32]| {
+                    let mut hasher = blake3::Hasher::new();
+                    hasher.update(topic.as_bytes());
+                    hasher.update(local.as_bytes());
+                    hasher.update(&peer);
+                    *hasher.finalize().as_bytes()
+                };
+                (rank(primary) < rank(healthy_roster)).then_some((name, topic))
+            })
+            .expect("topic where primary ranks ahead of healthy_roster");
+        manager
+            .replace_group_rosters(vec![(
+                group_id,
+                String::new(),
+                vec![primary_member, healthy_member],
+            )])
+            .await;
+
+        tokio::time::pause();
+        let _sub = manager.subscribe(name.clone()).await;
+        manager.refresh_topic_peers().await;
+        let connected = manager.transport.connected_peer_ids().await;
+        assert_eq!(
+            manager.preferred_roster_peers(topic, &connected).await,
+            vec![PeerId::new(primary), PeerId::new(healthy_roster)],
+            "primary must rank ahead of healthy_roster in the group roster"
+        );
+        assert_eq!(role_for(&manager, topic, primary), "eager");
+        assert_eq!(role_for(&manager, topic, healthy_roster), "eager");
+
+        cool_peer_via_publish_timeouts(&manager, &oracle, &name, topic, primary).await;
+        let delivery = slice1_signed_frame(
+            MessageKind::Eager,
+            topic,
+            remote_signed_inner(&name, Bytes::from_static(b"bystander-delivery")),
+            [0xab; 32],
+        );
+        manager
+            .handle_incoming(PeerId::new(bystander), None, delivery)
+            .await;
+        manager.refresh_topic_peers().await;
+        assert_eq!(role_for(&manager, topic, healthy_roster), "eager");
+        assert_eq!(role_for(&manager, topic, bystander), "eager");
+
+        let mut full_plane = initial_plane;
+        full_plane.push(fallback);
+        set_plane(&manager, full_plane.clone());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        manager.refresh_topic_peers().await;
+
+        let bystander_score = score_for(&manager, topic, bystander);
+        let roster_score = score_for(&manager, topic, healthy_roster);
+        let fallback_score = score_for(&manager, topic, fallback);
+        assert!(
+            bystander_score > roster_score && bystander_score > fallback_score,
+            "bystander must hold the highest score: bystander={bystander_score} roster={roster_score} fallback={fallback_score}"
+        );
+
+        let assert_seated = |stage: &str| {
+            let roles = plane_roles(&manager, topic, &full_plane);
+            assert_eq!(role_for(&manager, topic, primary), "cooled", "{stage}");
+            let eager: HashSet<[u8; 32]> = roles
+                .iter()
+                .filter(|(_, role)| role == "eager")
+                .map(|(peer, _)| *peer)
+                .collect();
+            assert_eq!(
+                eager,
+                HashSet::from([fallback, healthy_roster]),
+                "{stage}: {roles:?}"
+            );
+        };
+        assert_seated("after fallback with primary ranked first in the roster");
+
+        let before = manager.stage_stats().message_kinds;
+        manager.refresh_topic_peers().await;
+        manager.refresh_topic_peers().await;
+        assert_seated("after repeated refreshes");
+        let after = manager.stage_stats().message_kinds;
+        assert_eq!(after.prune, before.prune, "repeated refresh must not prune");
+        assert_eq!(after.graft, before.graft, "repeated refresh must not graft");
     }
 
     #[tokio::test]
