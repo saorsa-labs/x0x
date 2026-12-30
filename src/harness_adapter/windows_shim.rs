@@ -214,8 +214,12 @@ fn parse_batch_shim(content: &str, shim_dir: &Path) -> Option<ParsedShim> {
     let mut commands: Vec<ParsedShimCommand> = Vec::new();
 
     for raw_line in content.lines() {
-        let trimmed = raw_line.trim_ascii();
-        let line = trimmed.strip_prefix('@').unwrap_or(trimmed).trim_ascii();
+        let unindented = raw_line.trim_ascii_start();
+        let statement = unindented
+            .strip_prefix('@')
+            .unwrap_or(unindented)
+            .trim_ascii_start();
+        let line = statement.trim_ascii_end();
         if line.is_empty() {
             continue;
         }
@@ -236,14 +240,14 @@ fn parse_batch_shim(content: &str, shim_dir: &Path) -> Option<ParsedShim> {
         if is_ignored_batch_control(line) {
             continue;
         }
-        if let Some(rest) = strip_ascii_keyword(line, "set") {
+        // cmd.exe keeps spaces around the name and value (`SET a =1` sets `a `),
+        // but ignores text after a closing quote; only whitespace is accepted there.
+        if let Some(rest) = strip_ascii_keyword(statement, "set") {
             let assign = rest
                 .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
+                .and_then(|s| s.trim_ascii_end().strip_suffix('"'))
                 .unwrap_or(rest);
             let (name, value) = assign.split_once('=')?;
-            let name = name.trim_ascii();
-            let value = value.trim_ascii();
             if assign
                 .chars()
                 .any(|c| matches!(c, '&' | '|' | '>' | '<' | '^' | '"' | '(' | ')'))
@@ -264,7 +268,9 @@ fn parse_batch_shim(content: &str, shim_dir: &Path) -> Option<ParsedShim> {
                 }
                 return None;
             }
-            if name.eq_ignore_ascii_case("pathext") {
+            if name.eq_ignore_ascii_case("pathext")
+                && value.eq_ignore_ascii_case("%PATHEXT:;.JS;=;%")
+            {
                 continue;
             }
             if name.eq_ignore_ascii_case("electron_run_as_node") && value == "1" {
@@ -1343,5 +1349,59 @@ mod tests {
             parsed.command.prefix_args,
             vec![shim_dir.join("my\u{a0}cli.js").into_os_string()]
         );
+    }
+
+    #[test]
+    fn rejects_set_lines_whose_spaces_cmd_keeps() {
+        let shim_dir = Path::new("shim");
+        let shim = |line: &str| format!("@echo off\r\n{line}\r\nnode \"%~dp0\\cli.js\" %*\r\n");
+
+        for line in [
+            "SET dp0 =%~dp0",
+            "SET dp0\t=%~dp0",
+            "SET dp0= %~dp0",
+            "SET dp0=%~dp0 ",
+            "SET dp0=%~dp0\t",
+            "@SET dp0=%~dp0 ",
+            "SET \"dp0 =%~dp0\"",
+            "SET \" dp0=%~dp0\"",
+            "SET \"dp0= %~dp0\"",
+            "SET \"dp0=%~dp0 \"",
+            "SET _prog =node",
+            "SET _prog= node",
+            "SET _prog=node ",
+            "SET \"_prog=node \"",
+            "SET \"_prog=%~dp0\\node.exe \"",
+            "SET PATHEXT =%PATHEXT:;.JS;=;%",
+            "SET PATHEXT= %PATHEXT:;.JS;=;%",
+            "SET PATHEXT=%PATHEXT:;.JS;=;% ",
+            "SET PATHEXT=.BAT",
+            "SET ELECTRON_RUN_AS_NODE =1",
+            "SET ELECTRON_RUN_AS_NODE= 1",
+            "SET ELECTRON_RUN_AS_NODE=1 ",
+            "SET VSCODE_DEV =",
+            "SET VSCODE_DEV= ",
+            "SET \"VSCODE_DEV= \"",
+        ] {
+            assert!(
+                parse_batch_shim(&shim(line), shim_dir).is_none(),
+                "expected {line:?} to be rejected"
+            );
+        }
+
+        for line in [
+            "  @ SET \t dp0=%~dp0",
+            "SET \"dp0=%~dp0\" \t",
+            "SET \"_prog=node\" ",
+            "SET _prog=%~dp0\\node.exe",
+            "SET PATHEXT=%PATHEXT:;.JS;=;%",
+            "SET ELECTRON_RUN_AS_NODE=1",
+            "SET VSCODE_DEV=",
+        ] {
+            assert!(
+                parse_batch_shim(&shim(line), shim_dir).is_some(),
+                "expected {line:?} to stay accepted"
+            );
+        }
     }
 }
