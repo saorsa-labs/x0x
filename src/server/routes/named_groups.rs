@@ -1055,6 +1055,7 @@ async fn remint_surviving_admins_after_admin_loss(
     if survivor_events.is_empty() {
         return;
     }
+    // Opens the scheduling window for the membership-lock serialization test.
     #[cfg(test)]
     tokio::task::yield_now().await;
     let metadata_topic = next.metadata_topic.clone();
@@ -76239,11 +76240,19 @@ pub(in crate::server) mod tests {
     /// v0.37.0 candidate: the leaver durably removed its local GSS group while
     /// the owner remained at the pre-leave roster revision.
     ///
-    /// Sole-catching mutation: remove the
-    /// `spawn_named_group_event_delivery_to_active_members` call from
-    /// `leave_group`. The HTTP/local-deletion assertions still pass, while the
-    /// owner disappears from both recorded delivery paths and this test fails.
-    #[tokio::test]
+    /// Self-leave sends one immediate direct delivery and arms the bounded
+    /// group-control resend schedule (`spawn_group_control_event_redelivery`)
+    /// instead of a standalone `"delayed"` copy, so each scheduled resend also
+    /// delivers directly to the retained owner and stops if the leaver rejoins.
+    ///
+    /// Sole-catching mutations:
+    /// - Removing the immediate `spawn_named_group_event_delivery` loop in
+    ///   `leave_group` drops the pre-advance direct count for the retained
+    ///   owner from 1 to 0.
+    /// - Removing the `spawn_group_control_event_redelivery` call in
+    ///   `leave_group` leaves the post-schedule direct count at 1 instead of
+    ///   `1 + schedule.len()`.
+    #[tokio::test(start_paused = true)]
     async fn non_treekem_self_leave_directly_delivers_member_removed_to_retained_owner(
     ) -> Result<()> {
         let (state, _dir) = secure_endpoint_test_state().await?;
@@ -76298,26 +76307,62 @@ pub(in crate::server) mod tests {
             "successful self-leave must still remove the group locally"
         );
 
-        let recipients_for = |kind: &str| -> Vec<String> {
+        let direct_count_for_owner = || -> usize {
             state
                 .named_group_test_recorders
                 .direct_deliveries
                 .lock()
                 .expect("delivery recorder poisoned")
                 .iter()
-                .filter(|(_, gid, event_kind, path_kind)| {
-                    gid == &group_id && *event_kind == "member_removed" && *path_kind == kind
+                .filter(|(recipient, gid, event_kind, path_kind)| {
+                    recipient == &retained_owner_hex
+                        && gid == &group_id
+                        && *event_kind == "member_removed"
+                        && *path_kind == "direct"
                 })
-                .map(|(recipient, _, _, _)| recipient.clone())
-                .collect()
+                .count()
         };
-        let direct = recipients_for("direct");
-        let delayed = recipients_for("delayed");
-        assert!(
-            direct.contains(&retained_owner_hex) && delayed.contains(&retained_owner_hex),
-            "the retained owner must receive the signed self-leave on both direct paths; \
-             direct={direct:?} delayed={delayed:?}"
+        assert_eq!(
+            direct_count_for_owner(),
+            1,
+            "the retained owner must receive an immediate direct delivery of the signed self-leave"
         );
+
+        let schedule = &*GROUP_CONTROL_REDELIVERY_SCHEDULE_OVERRIDE;
+        assert!(
+            !schedule.is_empty(),
+            "self-leave resend schedule must be non-empty by default"
+        );
+        // Let the spawned redelivery task capture its start instant and park on
+        // the first timer before advancing virtual time.
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            direct_count_for_owner(),
+            1,
+            "resends must wait for the scheduled offsets rather than firing immediately"
+        );
+
+        let mut elapsed = Duration::ZERO;
+        for (attempt_idx, offset) in schedule.iter().enumerate() {
+            let delta = offset.saturating_sub(elapsed);
+            tokio::time::advance(delta).await;
+            elapsed = *offset;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                direct_count_for_owner(),
+                1 + attempt_idx + 1,
+                "resend attempt {} at {:?} must directly deliver the signed self-leave to the \
+                 retained owner",
+                attempt_idx + 1,
+                offset,
+            );
+        }
+
+        state.shutdown_started.cancel();
         Ok(())
     }
 

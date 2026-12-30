@@ -1802,7 +1802,13 @@ async fn issue2986_membership_lock_held_through_admin_remint_on_http_and_followu
 
 /// Helium blocking 1 / Neon blocking 1: a crafted self-leave carrying
 /// `secret_epoch` or `target_key_package_b64` must never trigger the displaced
-/// self-leave follow-up removal.
+/// self-leave follow-up removal. Also pins fork-evidence outcomes:
+/// - `secret_epoch` is rejected before commit apply, so neither a member nor an
+///   admin signer records fork evidence.
+/// - `target_key_package_b64` bypasses the displaced self-leave exemption and
+///   falls through to commit apply: a plain member is not fork-authenticated
+///   (no fork evidence), while a conflicting admin-signed commit records fork
+///   evidence and quarantines the group without triggering a follow-up removal.
 #[tokio::test]
 async fn issue2986_crafted_self_leave_with_secret_epoch_or_key_package_does_not_trigger_followup(
 ) -> Result<()> {
@@ -1811,6 +1817,8 @@ async fn issue2986_crafted_self_leave_with_secret_epoch_or_key_package_does_not_
     let b_hex = hex_of_kp(&b_kp);
     let c_kp = AgentKeypair::generate()?;
     let c_hex = hex_of_kp(&c_kp);
+    let d_kp = AgentKeypair::generate()?;
+    let d_hex = hex_of_kp(&d_kp);
     let group_id = "29a5".repeat(16);
 
     let parent = setup_public_open_group(
@@ -1819,6 +1827,7 @@ async fn issue2986_crafted_self_leave_with_secret_epoch_or_key_package_does_not_
         &[
             (&b_kp, x0x::groups::GroupRole::Member),
             (&c_kp, x0x::groups::GroupRole::Member),
+            (&d_kp, x0x::groups::GroupRole::Admin),
         ],
     )
     .await?;
@@ -1827,6 +1836,8 @@ async fn issue2986_crafted_self_leave_with_secret_epoch_or_key_package_does_not_
         StatusCode::OK
     );
 
+    // 1. Plain member crafted self-leave with `secret_epoch`: rejected before
+    // commit apply, no removal and no fork evidence.
     let mut with_secret_epoch =
         sign_self_leave(&owner_state, &parent, &b_kp, now_millis_u64()).await?;
     if let NamedGroupMetadataEvent::MemberRemoved { secret_epoch, .. } = &mut with_secret_epoch {
@@ -1845,8 +1856,13 @@ async fn issue2986_crafted_self_leave_with_secret_epoch_or_key_package_does_not_
         let live = groups.get(&group_id).context("group after secret_epoch")?;
         assert!(live.has_active_member(&b_hex));
         assert_eq!(live.state_revision, parent.state_revision + 1);
+        assert!(!live.is_fork_quarantined());
+        assert!(!fork_evidence_already_recorded(live));
     }
 
+    // 2. Plain member crafted self-leave with `target_key_package_b64`: skips
+    // displaced self-leave, falls through to commit apply where non-admin
+    // signers do not authenticate fork evidence.
     let mut with_kp = sign_self_leave(&owner_state, &parent, &b_kp, now_millis_u64() + 1).await?;
     if let NamedGroupMetadataEvent::MemberRemoved {
         target_key_package_b64,
@@ -1862,6 +1878,69 @@ async fn issue2986_crafted_self_leave_with_secret_epoch_or_key_package_does_not_
         let live = groups.get(&group_id).context("group after key_package")?;
         assert!(live.has_active_member(&b_hex));
         assert_eq!(live.state_revision, parent.state_revision + 1);
+        assert!(!live.is_fork_quarantined());
+        assert!(!fork_evidence_already_recorded(live));
+    }
+
+    // 3. Admin crafted self-leave with `secret_epoch`: still rejected before
+    // commit apply, so no removal and no fork evidence.
+    let mut admin_with_secret_epoch =
+        sign_self_leave(&owner_state, &parent, &d_kp, now_millis_u64() + 2).await?;
+    if let NamedGroupMetadataEvent::MemberRemoved { secret_epoch, .. } =
+        &mut admin_with_secret_epoch
+    {
+        *secret_epoch = Some(1);
+    }
+    let _ = apply_named_group_metadata_event(
+        &owner_state,
+        admin_with_secret_epoch,
+        d_kp.agent_id(),
+        true,
+        None,
+    )
+    .await;
+    {
+        let groups = owner_state.named_groups.read().await;
+        let live = groups
+            .get(&group_id)
+            .context("group after admin secret_epoch")?;
+        assert!(live.has_active_member(&d_hex));
+        assert_eq!(live.state_revision, parent.state_revision + 1);
+        assert!(!live.is_fork_quarantined());
+        assert!(!fork_evidence_already_recorded(live));
+    }
+
+    // 4. Admin crafted self-leave with `target_key_package_b64`: skips the
+    // displaced self-leave exemption and reaches normal commit apply, which
+    // records authenticated fork evidence and quarantines the group without
+    // triggering a follow-up removal.
+    let mut admin_with_kp =
+        sign_self_leave(&owner_state, &parent, &d_kp, now_millis_u64() + 3).await?;
+    if let NamedGroupMetadataEvent::MemberRemoved {
+        target_key_package_b64,
+        ..
+    } = &mut admin_with_kp
+    {
+        *target_key_package_b64 = Some("AAAA".to_string());
+    }
+    let _ =
+        apply_named_group_metadata_event(&owner_state, admin_with_kp, d_kp.agent_id(), true, None)
+            .await;
+    {
+        let groups = owner_state.named_groups.read().await;
+        let live = groups
+            .get(&group_id)
+            .context("group after admin key_package")?;
+        assert!(live.has_active_member(&d_hex));
+        assert_eq!(live.state_revision, parent.state_revision + 1);
+        assert!(
+            live.is_fork_quarantined(),
+            "admin-signed crafted self-leave carrying target_key_package_b64 must fall through to fork quarantine"
+        );
+        assert!(
+            fork_evidence_already_recorded(live),
+            "admin-signed crafted self-leave carrying target_key_package_b64 must record fork evidence"
+        );
     }
     Ok(())
 }
