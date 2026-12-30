@@ -281,6 +281,8 @@ impl TreeKemMlsGroup {
 
         // Record the joiner's leaf from the commit so we can resolve it later.
         if let Some((leaf, _)) = commit.added.first() {
+            self.agent_to_leaf
+                .retain(|_, mapped_leaf| *mapped_leaf != *leaf);
             self.agent_to_leaf.insert(joiner, *leaf);
         }
 
@@ -318,10 +320,14 @@ impl TreeKemMlsGroup {
     pub fn process_commit(&mut self, commit: &[u8]) -> Result<()> {
         let commit: TreeKemCommit = decode(commit, "commit")?;
         let mut next_agent_to_leaf = self.agent_to_leaf.clone();
-        if !commit.removed_leaves.is_empty() {
-            let removed: std::collections::HashSet<u32> =
-                commit.removed_leaves.iter().copied().collect();
-            next_agent_to_leaf.retain(|_, leaf| !removed.contains(leaf));
+        if !commit.removed_leaves.is_empty() || !commit.added.is_empty() {
+            let evicted: std::collections::HashSet<u32> = commit
+                .removed_leaves
+                .iter()
+                .copied()
+                .chain(commit.added.iter().map(|(leaf, _)| *leaf))
+                .collect();
+            next_agent_to_leaf.retain(|_, leaf| !evicted.contains(leaf));
         }
         self.inner
             .process_commit(&commit)
@@ -420,9 +426,12 @@ impl TreeKemMlsGroup {
             .inner
             .remove_members(&leaves)
             .map_err(|e| MlsError::SaorsaMls(format!("treekem remove_members: {e}")))?;
-        for (member, _) in members {
-            self.agent_to_leaf.remove(member);
-        }
+        let removed_leaves: std::collections::HashSet<u32> = leaves.iter().copied().collect();
+        let removed_agents: std::collections::HashSet<AgentId> =
+            members.iter().map(|(member, _)| *member).collect();
+        self.agent_to_leaf.retain(|agent, mapped_leaf| {
+            !removed_agents.contains(agent) && !removed_leaves.contains(mapped_leaf)
+        });
         encode(&commit, "commit")
     }
 
@@ -445,7 +454,8 @@ impl TreeKemMlsGroup {
             .inner
             .remove_member(leaf)
             .map_err(|e| MlsError::SaorsaMls(format!("treekem remove_member: {e}")))?;
-        self.agent_to_leaf.remove(&member);
+        self.agent_to_leaf
+            .retain(|agent, mapped_leaf| *agent != member && *mapped_leaf != leaf);
         encode(&commit, "commit")
     }
 
@@ -566,11 +576,15 @@ impl TreeKemMlsGroup {
         member: &AgentId,
         committed_key_package: Option<&[u8]>,
     ) -> Option<bool> {
-        if self.agent_to_leaf.contains_key(member) {
-            return Some(true);
+        if let Some(bytes) = committed_key_package {
+            let kp = decode::<KeyPackage>(bytes, "key package").ok()?;
+            return Some(self.inner.find_leaf_by_key_package(&kp).is_some());
         }
-        let kp = decode::<KeyPackage>(committed_key_package?, "key package").ok()?;
-        Some(self.inner.find_leaf_by_key_package(&kp).is_some())
+        self.agent_to_leaf
+            .get(member)
+            .copied()
+            .filter(|leaf| self.inner.leaf_verifying_key(*leaf).is_some())
+            .map(|_| true)
     }
 
     /// Serialize the full group state for persistence. **Contains private key
@@ -642,12 +656,22 @@ impl TreeKemMlsGroup {
         };
         let inner = TreeKemGroup::from_snapshot_bytes(&inner_snapshot, identity)
             .map_err(|e| MlsError::MlsOperation(format!("treekem restore: {e}")))?;
-        let mut agent_to_leaf: HashMap<AgentId, u32> = persisted_map
-            .unwrap_or_default()
+        let own_leaf = inner.own_leaf();
+        let persisted_entries = persisted_map.unwrap_or_default();
+        let mut leaf_counts: HashMap<u32, usize> = HashMap::new();
+        for (_, leaf) in &persisted_entries {
+            *leaf_counts.entry(*leaf).or_insert(0) += 1;
+        }
+        let mut agent_to_leaf: HashMap<AgentId, u32> = persisted_entries
             .into_iter()
+            .filter(|(_, leaf)| {
+                Some(*leaf) != own_leaf
+                    && leaf_counts.get(leaf) == Some(&1)
+                    && inner.leaf_verifying_key(*leaf).is_some()
+            })
             .map(|(agent, leaf)| (AgentId(agent), leaf))
             .collect();
-        if let Some(leaf) = inner.own_leaf() {
+        if let Some(leaf) = own_leaf {
             agent_to_leaf.insert(member, leaf);
         }
         Ok(Self {
@@ -1024,5 +1048,180 @@ mod tests {
             joined.member_leaf_present(&agent(2), Some(&leaver_kp)),
             Some(false)
         );
+    }
+
+    #[test]
+    fn verified_remove_evicts_stale_leaf_alias_and_member_leaf_present_reads_tree() {
+        for batch_remove in [false, true] {
+            let alice_id = agent(1);
+            let bob_id = agent(2);
+            let carol_id = agent(3);
+            let dave_id = agent(4);
+            let mut alice =
+                TreeKemMlsGroup::create(b"stale-alias".to_vec(), alice_id, &seed(1)).unwrap();
+            let bob_kp = TreeKemMlsGroup::prepare_member(bob_id, &seed(2))
+                .unwrap()
+                .key_package_bytes()
+                .to_vec();
+            alice.add_member(bob_id, &bob_kp).unwrap();
+            let carol_kp = TreeKemMlsGroup::prepare_member(carol_id, &seed(3))
+                .unwrap()
+                .key_package_bytes()
+                .to_vec();
+            alice.add_member(carol_id, &carol_kp).unwrap();
+
+            let bob_leaf = alice.agent_to_leaf[&bob_id];
+            let carol_leaf = alice.agent_to_leaf[&carol_id];
+            alice.agent_to_leaf.insert(bob_id, carol_leaf);
+            alice.agent_to_leaf.insert(carol_id, bob_leaf);
+
+            if batch_remove {
+                alice
+                    .remove_members_verified(&[(bob_id, bob_kp.as_slice())])
+                    .unwrap();
+            } else {
+                alice.remove_member_verified(bob_id, &bob_kp).unwrap();
+            }
+
+            assert!(
+                !alice.tracks_member(&carol_id),
+                "batch={batch_remove}: stale entry pointing to blanked leaf must be evicted"
+            );
+            assert_eq!(
+                alice.member_leaf_present(&carol_id, None),
+                None,
+                "batch={batch_remove}: blanked leaf must not report present"
+            );
+
+            let ghost_id = agent(99);
+            alice.agent_to_leaf.insert(ghost_id, bob_leaf);
+
+            let dave_kp = TreeKemMlsGroup::prepare_member(dave_id, &seed(4))
+                .unwrap()
+                .key_package_bytes()
+                .to_vec();
+            let added_dave = alice.add_member(dave_id, &dave_kp).unwrap();
+            assert!(
+                !alice.tracks_member(&ghost_id),
+                "batch={batch_remove}: add_member must evict stale entry targeting the reused leaf"
+            );
+            assert!(
+                alice.remove_member(carol_id).is_err(),
+                "batch={batch_remove}: stale Carol entry must not remove Dave"
+            );
+            assert!(
+                alice.has_key_package_leaf(&dave_kp),
+                "batch={batch_remove}: Dave's leaf must stay live"
+            );
+
+            let dave_leaf = alice.agent_to_leaf[&dave_id];
+            alice.agent_to_leaf.insert(bob_id, dave_leaf);
+            assert_eq!(
+                alice.member_leaf_present(&bob_id, Some(&bob_kp)),
+                Some(false),
+                "batch={batch_remove}: committed KeyPackage absent from tree must report Some(false)"
+            );
+            let _ = added_dave;
+        }
+    }
+
+    #[test]
+    fn process_commit_evicts_stale_leaf_alias_on_added_leaf() {
+        let alice_id = agent(1);
+        let bob_id = agent(2);
+        let carol_id = agent(3);
+        let dave_id = agent(4);
+        let ghost_id = agent(99);
+
+        let mut alice =
+            TreeKemMlsGroup::create(b"commit-evict".to_vec(), alice_id, &seed(1)).unwrap();
+        let bob_prepared = TreeKemMlsGroup::prepare_member(bob_id, &seed(2)).unwrap();
+        let bob_kp = bob_prepared.key_package_bytes().to_vec();
+        let add_bob = alice.add_member(bob_id, &bob_kp).unwrap();
+        let mut bob = TreeKemMlsGroup::join_from_welcome(bob_prepared, &add_bob.welcome).unwrap();
+
+        let carol_kp = TreeKemMlsGroup::prepare_member(carol_id, &seed(3))
+            .unwrap()
+            .key_package_bytes()
+            .to_vec();
+        let add_carol = alice.add_member(carol_id, &carol_kp).unwrap();
+        let carol_leaf = alice.agent_to_leaf[&carol_id];
+        bob.process_commit(&add_carol.commit).unwrap();
+
+        let remove_carol = alice.remove_member(carol_id).unwrap();
+        bob.process_commit(&remove_carol).unwrap();
+
+        bob.agent_to_leaf.insert(ghost_id, carol_leaf);
+        let dave_kp = TreeKemMlsGroup::prepare_member(dave_id, &seed(4))
+            .unwrap()
+            .key_package_bytes()
+            .to_vec();
+        let add_dave = alice.add_member(dave_id, &dave_kp).unwrap();
+        assert_eq!(alice.agent_to_leaf[&dave_id], carol_leaf);
+        bob.process_commit(&add_dave.commit).unwrap();
+        assert!(
+            !bob.tracks_member(&ghost_id),
+            "process_commit must evict stale entries targeting an added leaf index"
+        );
+    }
+
+    #[test]
+    fn restore_prunes_blank_own_colliding_and_aliased_leaf_entries() {
+        let alice_id = agent(1);
+        let bob_id = agent(2);
+        let carol_id = agent(3);
+        let mut alice =
+            TreeKemMlsGroup::create(b"restore-clean".to_vec(), alice_id, &seed(1)).unwrap();
+        let bob_kp = TreeKemMlsGroup::prepare_member(bob_id, &seed(2))
+            .unwrap()
+            .key_package_bytes()
+            .to_vec();
+        alice.add_member(bob_id, &bob_kp).unwrap();
+        let carol_kp = TreeKemMlsGroup::prepare_member(carol_id, &seed(3))
+            .unwrap()
+            .key_package_bytes()
+            .to_vec();
+        alice.add_member(carol_id, &carol_kp).unwrap();
+        let bob_leaf = alice.agent_to_leaf[&bob_id];
+        let carol_leaf = alice.agent_to_leaf[&carol_id];
+        let own_leaf = alice.own_leaf().unwrap();
+        alice.remove_member(bob_id).unwrap();
+
+        let inner_snapshot = alice.inner.to_snapshot_bytes().unwrap();
+        let mut snapshot = PERSISTED_SNAPSHOT_MAGIC.to_vec();
+        snapshot.extend(
+            encode(
+                &PersistedTreeKemSnapshot {
+                    version: PERSISTED_SNAPSHOT_VERSION,
+                    inner_snapshot,
+                    agent_to_leaf: vec![
+                        (*alice_id.as_bytes(), own_leaf),
+                        (*agent(9).as_bytes(), own_leaf),
+                        (*bob_id.as_bytes(), bob_leaf),
+                        (*carol_id.as_bytes(), carol_leaf),
+                        (*agent(8).as_bytes(), carol_leaf),
+                    ],
+                },
+                "persisted treekem snapshot",
+            )
+            .unwrap(),
+        );
+
+        let restored = TreeKemMlsGroup::restore(&snapshot, alice_id, &seed(1)).unwrap();
+        assert!(restored.tracks_member(&alice_id));
+        assert!(
+            !restored.tracks_member(&agent(9)),
+            "own-leaf collision pruned"
+        );
+        assert!(!restored.tracks_member(&bob_id), "blank leaf entry pruned");
+        assert!(
+            !restored.tracks_member(&carol_id),
+            "aliased leaf entries pruned"
+        );
+        assert!(
+            !restored.tracks_member(&agent(8)),
+            "aliased leaf entries pruned"
+        );
+        assert_eq!(restored.member_leaf_present(&bob_id, None), None);
     }
 }
