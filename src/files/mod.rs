@@ -150,6 +150,10 @@ pub struct TransferState {
     /// Output path for received file.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_path: Option<String>,
+    /// Whether the received file still exists as a regular file on disk.
+    /// Populated on read for completed receiving transfers with an `output_path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_exists: Option<bool>,
     /// Chunk size used for this transfer.
     #[serde(default = "default_chunk_size")]
     pub chunk_size: usize,
@@ -555,17 +559,20 @@ mod tests {
             completed_at_unix_ms: None,
             source_path: Some("/tmp/test.txt".to_string()),
             output_path: None,
+            file_exists: None,
             chunk_size: 32768,
             total_chunks: 1,
             accept_dispatched: false,
             chunk_admit_held: false,
         };
         let json = serde_json::to_string(&state).unwrap();
+        assert!(!json.contains("file_exists"));
         let decoded: TransferState = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded.transfer_id, "transfer-123");
         assert_eq!(decoded.direction, TransferDirection::Sending);
         assert_eq!(decoded.status, TransferStatus::InProgress);
         assert_eq!(decoded.chunk_size, 32768);
+        assert_eq!(decoded.file_exists, None);
     }
 
     #[test]

@@ -1534,6 +1534,7 @@ mod tests {
             ("/history/retain", Method::POST),
             ("/history", Method::DELETE),
             ("/files/send", Method::POST),
+            ("/files/transfers/tx-1", Method::DELETE),
             ("/forwards", Method::POST),
             // Empty scopes: POST /gui/show stays forbidden.
             ("/gui/show", Method::POST),
@@ -2468,6 +2469,11 @@ mod tests {
             &Method::POST,
             "/files/send",
             &[FILES_WRITE_SCOPE.to_string()]
+        ));
+        assert!(!rider_route_allowed(
+            &Method::DELETE,
+            "/files/transfers/tx-1",
+            &[FILES_READ_SCOPE.to_string(), FILES_WRITE_SCOPE.to_string()]
         ));
     }
 

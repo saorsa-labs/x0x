@@ -175,6 +175,11 @@ impl std::fmt::Debug for DaemonClient {
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Longer than the daemon's 30 s maximum `POST /stores/:id/join` `wait_ms`
+/// budget so `x0x store join --wait-ms 30000` receives the daemon's timeout
+/// response instead of racing the client's 30 s default timeout.
+const STORE_JOIN_WAIT_TIMEOUT: Duration = Duration::from_secs(40);
+
 /// Longer than the daemon's worst-case `ordinary_send_budget` (118.75 s at
 /// `ack_timeout_ms = 20_000`), so `x0x direct send --ack-timeout-ms` still
 /// receives the daemon's 504 body instead of timing out first.
@@ -211,6 +216,12 @@ fn post_timeout(path: &str) -> Duration {
             .is_some_and(is_single_path_segment)
     {
         DIRECT_SEND_TIMEOUT
+    } else if endpoint
+        .strip_prefix("/stores/")
+        .and_then(|rest| rest.strip_suffix("/join"))
+        .is_some_and(is_single_path_segment)
+    {
+        STORE_JOIN_WAIT_TIMEOUT
     } else {
         DEFAULT_REQUEST_TIMEOUT
     }
@@ -239,13 +250,38 @@ impl DaemonClient {
         api_override: Option<&str>,
         format: OutputFormat,
     ) -> Result<Self> {
-        let data_dir = dirs::data_dir().context("cannot determine data directory")?;
+        Self::new_with_data_dir(name, api_override, None, format)
+    }
+
+    /// Create a new client, optionally targeting an explicit daemon data
+    /// directory (`--data-dir`).
+    ///
+    /// When `data_dir_override` is `Some(dir)` and non-empty, `api.port` and
+    /// `api-token` are read directly from `dir` (unless `api_override` is
+    /// `Some`, in which case local `api-token` is never read). Otherwise the
+    /// platform data directory layout (`<data_dir>/x0x[-<name>]`) is used.
+    pub fn new_with_data_dir(
+        name: Option<&str>,
+        api_override: Option<&str>,
+        data_dir_override: Option<&std::path::Path>,
+        format: OutputFormat,
+    ) -> Result<Self> {
         let env_token = std::env::var("X0X_API_TOKEN").ok();
+        if let Some(dir) = data_dir_override.filter(|p| !p.as_os_str().is_empty()) {
+            return Self::new_in_instance_dir(
+                name,
+                api_override,
+                env_token.as_deref(),
+                dir,
+                format,
+            );
+        }
+        let data_dir = dirs::data_dir().context("cannot determine data directory")?;
         Self::new_in(name, api_override, env_token.as_deref(), &data_dir, format)
     }
 
-    /// Create a new client against an explicit data directory and optional
-    /// `X0X_API_TOKEN` value.
+    /// Create a new client against an explicit parent data directory and
+    /// optional `X0X_API_TOKEN` value (`<data_dir>/x0x[-<name>]`).
     ///
     /// When `api_override` is `Some(_)`, the local `api-token` file is never
     /// read; only an explicit `env_token` is attached.
@@ -261,8 +297,24 @@ impl DaemonClient {
             None => "x0x".to_string(),
         };
         let instance_path = data_dir.join(&dir_name);
-        let base_url = Self::resolve_base_url(name, api_override, data_dir)?;
-        let api_token = Self::resolve_api_token_in(api_override, env_token, &instance_path);
+        Self::new_in_instance_dir(name, api_override, env_token, &instance_path, format)
+    }
+
+    /// Create a new client directly against a daemon's own data directory
+    /// (containing `api.port` and `api-token`).
+    ///
+    /// When `api_override` is `Some(_)`, the local `api-token` file is never
+    /// read; only an explicit `env_token` is attached.
+    pub fn new_in_instance_dir(
+        name: Option<&str>,
+        api_override: Option<&str>,
+        env_token: Option<&str>,
+        instance_dir: &std::path::Path,
+        format: OutputFormat,
+    ) -> Result<Self> {
+        let base_url =
+            crate::http::resolve_base_url_in_instance_dir(name, api_override, instance_dir)?;
+        let api_token = Self::resolve_api_token_in(api_override, env_token, instance_dir);
 
         let client = build_http_client(
             &base_url,
@@ -276,7 +328,7 @@ impl DaemonClient {
             format,
             api_token,
             dump: false,
-            instance_dir: api_override.is_none().then_some(instance_path),
+            instance_dir: api_override.is_none().then(|| instance_dir.to_path_buf()),
         })
     }
 
@@ -2191,6 +2243,10 @@ mod tests {
             ("/files/requests/a/b", DEFAULT_REQUEST_TIMEOUT),
             ("/files/requests/tx-1/accept", DEFAULT_REQUEST_TIMEOUT),
             ("/files/transfers/tx-1", DEFAULT_REQUEST_TIMEOUT),
+            (
+                "/files/transfers/tx-1?delete_file=true",
+                DEFAULT_REQUEST_TIMEOUT,
+            ),
         ] {
             let delete_req = client.delete_request(path).build().expect("delete request");
             assert_eq!(delete_req.method(), reqwest::Method::DELETE);
@@ -3865,5 +3921,48 @@ mod tests {
         assert_eq!(delivered.logical_id.as_deref(), Some("order-42"));
         assert_eq!(delivered.status, "delivered_late");
         assert!(delivered.late);
+    }
+
+    #[test]
+    fn new_in_instance_dir_reads_port_and_token_directly_and_respects_api_override() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let custom = dir.path().join("custom-daemon-data");
+        std::fs::create_dir_all(&custom).expect("mkdir custom");
+        std::fs::write(custom.join("api.port"), "127.0.0.1:18234\n").expect("write port");
+        std::fs::write(custom.join("api-token"), "custom-dir-token\n").expect("write token");
+
+        let direct =
+            DaemonClient::new_in_instance_dir(None, None, None, &custom, OutputFormat::Json)
+                .expect("client from explicit data dir");
+        assert_eq!(direct.base_url(), "http://127.0.0.1:18234");
+        assert_eq!(direct.api_token(), Some("custom-dir-token"));
+        assert_eq!(direct.instance_dir(), Some(custom.as_path()));
+
+        // --api + --data-dir still never leaks local api-token (#2437).
+        let with_api = DaemonClient::new_in_instance_dir(
+            None,
+            Some("http://10.0.0.9:12700"),
+            None,
+            &custom,
+            OutputFormat::Json,
+        )
+        .expect("client with api override");
+        assert_eq!(with_api.base_url(), "http://10.0.0.9:12700");
+        assert_eq!(with_api.api_token(), None);
+        assert!(with_api.instance_dir().is_none());
+    }
+
+    #[test]
+    fn store_join_post_timeout_exceeds_max_server_wait() {
+        assert_eq!(
+            post_timeout("/stores/my-topic/join"),
+            STORE_JOIN_WAIT_TIMEOUT
+        );
+        assert_eq!(
+            post_timeout("/stores/x0x%2Fgroup%2Fabc%2Fkv%2Fwiki/join?wait_ms=30000"),
+            STORE_JOIN_WAIT_TIMEOUT
+        );
+        assert!(STORE_JOIN_WAIT_TIMEOUT > Duration::from_secs(30));
+        assert_eq!(post_timeout("/stores"), DEFAULT_REQUEST_TIMEOUT);
     }
 }

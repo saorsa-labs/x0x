@@ -825,6 +825,11 @@ fn retry_safe_matches_endpoint_registry_and_fails_closed_for_unknown() {
     assert!(retry_safe(Method::Get, "/files/requests"));
     assert!(!retry_safe(Method::Post, "/files/requests/t1/accept"));
     assert!(retry_safe(Method::Delete, "/files/requests/t1"));
+    assert!(retry_safe(Method::Delete, "/files/transfers/t1"));
+    assert!(retry_safe(
+        Method::Delete,
+        "/files/transfers/t1?delete_file=true"
+    ));
     assert!(!retry_safe(Method::Get, "/health/"));
     assert!(!retry_safe(Method::Get, "/nonexistent/endpoint"));
 }

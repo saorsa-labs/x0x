@@ -256,6 +256,11 @@ const COMMAND_HELP_GROUPS: &[HelpGroup] = &[
                 CommandSurface::Parked,
             ),
             (
+                "delete-transfer",
+                "Delete a file transfer record",
+                CommandSurface::Parked,
+            ),
+            (
                 "accept-file",
                 "Accept an incoming file transfer",
                 CommandSurface::Parked,
@@ -611,6 +616,14 @@ struct Cli {
     /// Never reads the local `api-token` file; set `X0X_API_TOKEN` for authenticated requests.
     #[arg(long, global = true, alias = "api-url")]
     api: Option<String>,
+
+    /// Daemon data directory override (`api.port`, `api-token`,
+    /// `named_groups.json`, `harnesses/`, `aliases.json`). Overrides the
+    /// platform default for daemon discovery and takes precedence over
+    /// `X0X_HOME` and the platform default for local data paths, without
+    /// moving identity files.
+    #[arg(long = "data-dir", global = true, value_name = "PATH")]
+    data_dir_override: Option<PathBuf>,
 
     /// Backward-compatible output format selector (`json` or `text`). [dev]
     #[arg(long, global = true, hide = true)]
@@ -1114,6 +1127,14 @@ enum Commands {
     TransferStatus {
         /// Transfer ID.
         transfer_id: String,
+    },
+    /// Delete a file transfer record (and optionally its received file on disk).
+    DeleteTransfer {
+        /// Transfer ID.
+        transfer_id: String,
+        /// Also remove the received file from disk (completed receiving transfers only).
+        #[arg(long)]
+        delete_file: bool,
     },
     /// Accept an incoming file transfer.
     AcceptFile {
@@ -3850,6 +3871,10 @@ enum StoreSub {
         /// stores (the daemon infers the default otherwise).
         #[arg(long)]
         policy: Option<String>,
+        /// Wait up to this many milliseconds on the server for the store's
+        /// initial sync to arrive before returning (bounded at 30000 ms).
+        #[arg(long, value_name = "MS")]
+        wait_ms: Option<u64>,
     },
     /// List keys in a store.
     Keys {
@@ -4139,10 +4164,20 @@ async fn run_cli() -> ExitCode {
         OutputFormat::Text
     };
 
+    if cli
+        .data_dir_override
+        .as_deref()
+        .is_some_and(|p| p.as_os_str().is_empty())
+    {
+        x0x::cli::print_error("--data-dir cannot be empty");
+        return ExitCode::FAILURE;
+    }
+
     let result = run(
         cli.command,
         cli.instance.as_deref(),
         cli.api.as_deref(),
+        cli.data_dir_override.as_deref(),
         format,
         cli.dump_request,
     )
@@ -4167,6 +4202,7 @@ async fn run(
     command: Commands,
     name: Option<&str>,
     api: Option<&str>,
+    data_dir_override: Option<&Path>,
     format: OutputFormat,
     dump_request: bool,
 ) -> anyhow::Result<()> {
@@ -4176,7 +4212,14 @@ async fn run(
         Commands::Feedback {
             sub: FeedbackSub::Draft { output },
         } => {
-            return commands::feedback::draft(name, api, output.as_deref(), format).await;
+            return commands::feedback::draft(
+                data_dir_override,
+                name,
+                api,
+                output.as_deref(),
+                format,
+            )
+            .await;
         }
         Commands::Alias { sub } => {
             return match sub {
@@ -4187,24 +4230,50 @@ async fn run(
                     harness_id,
                 } => {
                     let sub_id = harness_id.as_deref().or(positional_harness_id.as_deref());
-                    commands::alias::add(name, alias, agent_id, sub_id, format)
+                    commands::alias::add(data_dir_override, name, alias, agent_id, sub_id, format)
                 }
-                AliasSub::List => commands::alias::list(name, format),
-                AliasSub::Remove { alias } => commands::alias::remove(name, alias, format),
+                AliasSub::List => commands::alias::list(data_dir_override, name, format),
+                AliasSub::Remove { alias } => {
+                    commands::alias::remove(data_dir_override, name, alias, format)
+                }
             };
         }
         Commands::Tree(args) => {
             return print_command_tree(args.all || resolve_cli_show_parked(name))
         }
-        Commands::Uninstall => return uninstall().await,
-        Commands::Purge => return purge(name).await,
+        Commands::Uninstall => {
+            if data_dir_override.is_some() {
+                anyhow::bail!(
+                    "x0x uninstall does not accept --data-dir; it removes the installed x0x \
+                     binaries, service, and default data on this machine"
+                );
+            }
+            return uninstall().await;
+        }
+        Commands::Purge => {
+            if data_dir_override.is_some() {
+                anyhow::bail!(
+                    "x0x purge does not accept --data-dir; it removes the default or --name \
+                     instance data and identity directories"
+                );
+            }
+            return purge(name).await;
+        }
         Commands::Owner {
             sub: Some(OwnerSub::Unlink { yes }),
-        } => return commands::owner_unlink::unlink(name, *yes).await,
+        } => {
+            if data_dir_override.is_some() {
+                anyhow::bail!(
+                    "x0x owner unlink does not manage a daemon specified with --data-dir; it \
+                     stops and restarts the default or --name supervisor"
+                );
+            }
+            return commands::owner_unlink::unlink(name, *yes).await;
+        }
         Commands::Constitution { raw, json } => {
             // Daemon-served text when reachable (source of truth); the
             // embedded copy remains the offline fallback.
-            let client = DaemonClient::new(name, api, format).ok();
+            let client = DaemonClient::new_with_data_dir(name, api, data_dir_override, format).ok();
             return commands::constitution::display(client.as_ref(), *raw, *json).await;
         }
         Commands::Upgrade {
@@ -4215,11 +4284,27 @@ async fn run(
             announce: false,
             ..
         } if *check || !*apply => {
-            return commands::upgrade::run(*check, *force, name, api).await;
+            return commands::upgrade::run_with_data_dir(
+                data_dir_override,
+                *check,
+                *force,
+                name,
+                api,
+            )
+            .await;
         }
-        Commands::Instances => return commands::lifecycle::instances().await,
+        Commands::Instances => {
+            if data_dir_override.is_some() {
+                anyhow::bail!(
+                    "x0x instances does not accept --data-dir; it enumerates standard instances \
+                     in the platform data directory"
+                );
+            }
+            return commands::lifecycle::instances().await;
+        }
         Commands::Doctor { bundle } => {
             return commands::lifecycle::doctor(
+                data_dir_override,
                 name,
                 api,
                 format,
@@ -4261,9 +4346,15 @@ async fn run(
                     .as_ref()
                     .map(|v| v.iter().filter(|s| !s.trim().is_empty()).cloned().collect()),
             };
-            return commands::setup::run(name, api, format, &options).await;
+            return commands::setup::run(data_dir_override, name, api, format, &options).await;
         }
         Commands::Start { config, foreground } => {
+            if data_dir_override.is_some() {
+                anyhow::bail!(
+                    "x0x start does not manage a daemon specified with --data-dir; set \
+                     `data_dir` in a TOML config file and run `x0xd --config <FILE>`"
+                );
+            }
             return commands::lifecycle::start(name, config.as_deref(), *foreground).await;
         }
         Commands::Stop { for_good: true } if api.is_some() => {
@@ -4272,12 +4363,22 @@ async fn run(
                  supervisor on this machine. Drop --api, or drop --for-good"
             );
         }
+        Commands::Stop { for_good: true } if data_dir_override.is_some() => {
+            anyhow::bail!(
+                "x0x stop --for-good does not manage a daemon specified with --data-dir; it \
+                 unloads a supervisor on this machine. Drop --data-dir, or drop --for-good"
+            );
+        }
         Commands::Stop { for_good } if !dump_request && api.is_none() => {
-            return commands::lifecycle::stop_local(name, format, *for_good).await;
+            return commands::lifecycle::stop_local(data_dir_override, name, format, *for_good)
+                .await;
         }
         Commands::Restart => {
             if api.is_some() {
                 anyhow::bail!("x0x restart does not manage a daemon specified with --api");
+            }
+            if data_dir_override.is_some() {
+                anyhow::bail!("x0x restart does not manage a daemon specified with --data-dir");
             }
             return commands::lifecycle::restart(name).await;
         }
@@ -4287,6 +4388,9 @@ async fn run(
             launcher,
             dry_run,
         } => {
+            if data_dir_override.is_some() {
+                anyhow::bail!("x0x autostart does not manage a daemon specified with --data-dir");
+            }
             return if *remove {
                 commands::lifecycle::autostart_remove().await
             } else if *repair {
@@ -4304,6 +4408,12 @@ async fn run(
                     confirm_empty,
                 },
         } => {
+            if data_dir_override.is_some() {
+                anyhow::bail!(
+                    "x0x identity rebuild-revocation-store does not accept --data-dir; it \
+                     operates on the identity directory selected by --name or X0X_HOME"
+                );
+            }
             return commands::lifecycle::rebuild_revocation_store(
                 name,
                 carrier,
@@ -4335,7 +4445,11 @@ async fn run(
                     }
                     (None, None) => None,
                 };
-                let data_dir = commands::user_id::resolve_sync_data_dir(path.as_deref(), name);
+                let data_dir = commands::user_id::resolve_sync_data_dir_with(
+                    data_dir_override,
+                    path.as_deref(),
+                    name,
+                );
                 // #2416: when this instance's daemon is reachable and the
                 // key goes to its own identity directory, create (or
                 // return) the owner through POST /agent/user-id so the
@@ -4355,16 +4469,54 @@ async fn run(
                         "--dump-request prints POST /agent/user-id; --phrase, --recover, --rotate-owner and --from-seed-stdin have no request to print"
                     );
                 }
-                let mut tty_secret = commands::recovery_io::TtySecretPrompter;
-                let stdin_seed: Option<zeroize::Zeroizing<String>> = if *from_seed_stdin
-                    && path.is_none()
-                    && !*rotate_owner
-                    && commands::user_id::daemon_running(name)
-                {
-                    Some(commands::user_id::read_seed_hex_once(&mut tty_secret)?)
+                let non_empty_data_dir = data_dir_override.filter(|p| !p.as_os_str().is_empty());
+                let override_live =
+                    non_empty_data_dir.is_some_and(commands::user_id::daemon_live_in_data_dir);
+                let default_live = commands::user_id::daemon_live_for_instance(name);
+                let distinct_override = non_empty_data_dir
+                    .is_some_and(|dir| !commands::user_id::same_data_dir_as_instance(dir, name));
+                let selected_live = if non_empty_data_dir.is_some() {
+                    override_live
                 } else {
-                    None
+                    default_live
                 };
+                let any_live = override_live || default_live;
+                let local_only_flow = *phrase || *recover || *rotate_owner;
+                if !dump_request
+                    && path.is_none()
+                    && non_empty_data_dir.is_some()
+                    && any_live
+                    && (!override_live || local_only_flow)
+                {
+                    let name_sel = commands::user_id::format_stop_selector(None, name);
+                    let dir_sel = commands::user_id::format_stop_selector(non_empty_data_dir, name);
+                    if default_live && !override_live {
+                        anyhow::bail!(
+                            "cannot write the shared owner key locally while x0xd is running in \
+                             the default data directory and the --data-dir daemon is stopped; \
+                             stop it first with `x0x{name_sel} stop` or omit --data-dir to create \
+                             via the running daemon"
+                        );
+                    }
+                    if default_live && override_live && distinct_override {
+                        anyhow::bail!(
+                            "cannot write the shared owner key locally while x0xd is running in \
+                             both the default data directory and --data-dir; stop both first with \
+                             `x0x{name_sel} stop` and `x0x{dir_sel} stop`"
+                        );
+                    }
+                    anyhow::bail!(
+                        "cannot write the shared owner key locally while the --data-dir x0xd \
+                         daemon is running; stop it first with `x0x{dir_sel} stop`"
+                    );
+                }
+                let mut tty_secret = commands::recovery_io::TtySecretPrompter;
+                let stdin_seed: Option<zeroize::Zeroizing<String>> =
+                    if *from_seed_stdin && path.is_none() && !*rotate_owner && selected_live {
+                        Some(commands::user_id::read_seed_hex_once(&mut tty_secret)?)
+                    } else {
+                        None
+                    };
                 let online_eligible = path.is_none()
                     && !*phrase
                     && !*recover
@@ -4374,12 +4526,12 @@ async fn run(
                 // path would send, without needing a running daemon; the
                 // optional local output PATH is not a request field, so the
                 // parity harness's dummy positional does not suppress it.
-                if dump_request || (online_eligible && commands::user_id::daemon_running(name)) {
+                if dump_request || (online_eligible && selected_live) {
                     // Neither failure may fall through to the local write.
                     let online = if dump_request {
                         DaemonClient::new_dump(api, format).context("--dump-request failed")?
                     } else {
-                        DaemonClient::new(name, api, format).context(
+                        DaemonClient::new_with_data_dir(name, api, data_dir_override, format).context(
                             "the daemon is running but no API client could be built for POST /agent/user-id; not writing the key locally while the daemon runs",
                         )?
                     };
@@ -4409,7 +4561,8 @@ async fn run(
                                 None => commands::user_id::default_user_key_path()?,
                             };
                             let restart_required =
-                                resp["requires_restart"].as_bool().unwrap_or(false);
+                                resp["requires_restart"].as_bool().unwrap_or(false)
+                                    || (distinct_override && default_live);
                             match format {
                                 OutputFormat::Json => {
                                     let mut obj = resp.clone();
@@ -4447,8 +4600,15 @@ async fn run(
                             }
                             return Ok(());
                         }
-                        // Older daemon without the endpoint: local write.
-                        Ok((404 | 405, _)) => {}
+                        // Older daemon without the endpoint: local write only
+                        // when no `--data-dir` override is active.
+                        Ok((404 | 405, _)) if non_empty_data_dir.is_none() => {}
+                        Ok((404 | 405, _)) => {
+                            anyhow::bail!(
+                                "the --data-dir daemon is running but does not support POST \
+                                 /agent/user-id; not writing the key locally while a daemon runs"
+                            );
+                        }
                         Ok((status, resp)) => {
                             let err = resp["error"].as_str().unwrap_or("unknown error");
                             let detail = resp["detail"].as_str().unwrap_or("");
@@ -4544,7 +4704,7 @@ async fn run(
                 };
                 // x0xd loads the key only at start-up, so say
                 // when a running daemon needs a restart, and ask for a backup.
-                let running = commands::user_id::daemon_running(name);
+                let running = default_live || override_live;
                 let recovered_user_id = if source == x0x_identity::profile::KeySource::RecoverPhrase
                 {
                     let owner_path = x0x_identity::profile::OwnerProfile::path_for_key(&resolved);
@@ -4662,7 +4822,13 @@ async fn run(
                 return Ok(());
             }
             UserIdSub::Adopt { source_key, yes } => {
-                let report = commands::user_id::adopt(source_key.as_deref(), name, *yes).await?;
+                let report = commands::user_id::adopt_with_data_dir(
+                    data_dir_override,
+                    source_key.as_deref(),
+                    name,
+                    *yes,
+                )
+                .await?;
                 match format {
                     OutputFormat::Json => {
                         x0x::cli::print_value(format, &serde_json::to_value(&report)?)
@@ -4699,9 +4865,15 @@ async fn run(
             }
         },
         Commands::Mcp { label } => {
-            return commands::mcp::run_stdio(name, api, label).await;
+            return commands::mcp::run_stdio(data_dir_override, name, api, label).await;
         }
         Commands::Service { sub } => {
+            if data_dir_override.is_some() {
+                anyhow::bail!(
+                    "x0x service does not accept --data-dir; it manages remote MCP services in \
+                     the x0x home directory selected by --name or X0X_HOME"
+                );
+            }
             let data_dir = service_data_dir(name)?;
             return match sub {
                 ServiceSub::Add { url } => commands::service::add(&data_dir, url, format).await,
@@ -4710,6 +4882,12 @@ async fn run(
             };
         }
         Commands::Ai { sub } => {
+            if data_dir_override.is_some() {
+                anyhow::bail!(
+                    "x0x ai does not accept --data-dir; local models live in the x0x home \
+                     directory selected by X0X_HOME"
+                );
+            }
             let models_dir = x0x_identity::storage::default_home_dir()
                 .ok_or_else(|| {
                     anyhow::anyhow!("could not determine x0x home directory (set X0X_HOME or HOME)")
@@ -4731,6 +4909,12 @@ async fn run(
             };
         }
         Commands::Plugin { sub } => {
+            if data_dir_override.is_some() {
+                anyhow::bail!(
+                    "x0x plugin does not accept --data-dir; companion plugins live in the x0x \
+                     home directory selected by X0X_HOME"
+                );
+            }
             let x0x_home = x0x_identity::storage::default_home_dir().ok_or_else(|| {
                 anyhow::anyhow!("could not determine x0x home directory (set X0X_HOME or HOME)")
             })?;
@@ -4771,6 +4955,12 @@ async fn run(
             };
         }
         Commands::Voice { sub } => {
+            if data_dir_override.is_some() {
+                anyhow::bail!(
+                    "x0x voice does not accept --data-dir; the voice sidecar runs from the x0x \
+                     home directory selected by X0X_HOME"
+                );
+            }
             let x0x_home = x0x_identity::storage::default_home_dir().ok_or_else(|| {
                 anyhow::anyhow!("could not determine x0x home directory (set X0X_HOME or HOME)")
             })?;
@@ -4796,10 +4986,14 @@ async fn run(
             };
         }
         Commands::Harness { sub } => match sub {
-            HarnessSub::Who => return commands::harness::who(name, api, format).await,
-            HarnessSub::Wakes { limit } => return commands::harness::wakes(name, *limit, format),
+            HarnessSub::Who => {
+                return commands::harness::who(data_dir_override, name, api, format).await
+            }
+            HarnessSub::Wakes { limit } => {
+                return commands::harness::wakes(data_dir_override, name, *limit, format)
+            }
             HarnessSub::Setup { target, remove } => {
-                return commands::harness::setup(target, *remove)
+                return commands::harness::setup_with_data_dir(data_dir_override, target, *remove)
             }
             HarnessSub::AcpProbe { bin_path } => {
                 return commands::harness::acp_probe(bin_path, format).await;
@@ -4816,6 +5010,7 @@ async fn run(
             } => {
                 let text = message.join(" ");
                 return commands::harness::send(
+                    data_dir_override,
                     name,
                     api,
                     from,
@@ -4844,6 +5039,7 @@ async fn run(
                     *queue_on_timeout
                 };
                 return commands::harness::dm(
+                    data_dir_override,
                     name,
                     api,
                     from,
@@ -4868,6 +5064,7 @@ async fn run(
                 _hook_event: _,
             } => {
                 return commands::harness::inbox(
+                    data_dir_override,
                     name,
                     api,
                     label.as_deref(),
@@ -4881,29 +5078,49 @@ async fn run(
                 .await;
             }
             HarnessSub::Refresh { label } => {
-                return commands::harness::refresh(name, api, label, format).await;
+                return commands::harness::refresh(data_dir_override, name, api, label, format)
+                    .await;
             }
             HarnessSub::Ack {
                 label,
                 up_to_id,
                 msg_ids,
             } => {
-                return commands::harness::ack(name, api, label, *up_to_id, msg_ids, format).await;
+                return commands::harness::ack(
+                    data_dir_override,
+                    name,
+                    api,
+                    label,
+                    *up_to_id,
+                    msg_ids,
+                    format,
+                )
+                .await;
             }
             HarnessSub::Events { label, after_id } => {
-                return commands::harness::events(name, api, label, *after_id).await;
+                return commands::harness::events(data_dir_override, name, api, label, *after_id)
+                    .await;
             }
             HarnessSub::Status {
                 label: Some(label),
                 state: Some(state),
             } => {
-                return commands::harness::status(name, api, label, state, format).await;
+                return commands::harness::status(
+                    data_dir_override,
+                    name,
+                    api,
+                    label,
+                    state,
+                    format,
+                )
+                .await;
             }
             HarnessSub::Node { label } => {
-                return commands::harness::node(name, api, label, format).await;
+                return commands::harness::node(data_dir_override, name, api, label, format).await;
             }
             HarnessSub::Groups { label } => {
-                return commands::harness::groups(name, api, label, format).await;
+                return commands::harness::groups(data_dir_override, name, api, label, format)
+                    .await;
             }
             HarnessSub::Veto {
                 from,
@@ -4912,6 +5129,7 @@ async fn run(
                 reason,
             } => {
                 return commands::harness::veto(
+                    data_dir_override,
                     name,
                     api,
                     from,
@@ -4992,7 +5210,7 @@ async fn run(
     let client = if dump_request {
         DaemonClient::new_dump(api, format)?
     } else {
-        DaemonClient::new(name, api, format)?
+        DaemonClient::new_with_data_dir(name, api, data_dir_override, format)?
     };
 
     // Commands that need a running daemon.
@@ -5631,7 +5849,8 @@ async fn run(
                 to_rider,
             } => {
                 let effective_queue_on_timeout = if no_queue { Some(0) } else { queue_on_timeout };
-                let alias_dir = x0x_client::rider::resolve_data_dir(name).ok();
+                let alias_dir =
+                    x0x_client::rider::resolve_data_dir_with(data_dir_override, name).ok();
                 commands::direct::send_with_alias_dir(
                     &client,
                     &agent_id,
@@ -5661,7 +5880,8 @@ async fn run(
                 agent_id,
                 wait,
             } => {
-                let alias_dir = x0x_client::rider::resolve_data_dir(name).ok();
+                let alias_dir =
+                    x0x_client::rider::resolve_data_dir_with(data_dir_override, name).ok();
                 commands::direct::receipt(
                     &client,
                     &logical_id,
@@ -6126,7 +6346,17 @@ async fn run(
                 topic,
                 owner,
                 policy,
-            }) => commands::store::join(&client, &topic, owner.as_deref(), policy.as_deref()).await,
+                wait_ms,
+            }) => {
+                commands::store::join(
+                    &client,
+                    &topic,
+                    owner.as_deref(),
+                    policy.as_deref(),
+                    wait_ms,
+                )
+                .await
+            }
             Some(StoreSub::Keys { store_id }) => commands::store::keys(&client, &store_id).await,
             Some(StoreSub::Put {
                 store_id,
@@ -6253,9 +6483,12 @@ async fn run(
             x0x::cli::print_value(client.format(), &response);
             // #1104: the apply response stays unchanged. This process reports
             // when it sits apart from the daemon it just upgraded.
-            if let Some(notice) =
-                commands::upgrade::split_cli_notice_after_apply(&response, name, api)
-            {
+            if let Some(notice) = commands::upgrade::split_cli_notice_after_apply_with_data_dir(
+                &response,
+                data_dir_override,
+                name,
+                api,
+            ) {
                 eprintln!("{notice}");
             }
             Ok(())
@@ -6296,7 +6529,7 @@ async fn run(
             anyhow::bail!("command dispatched earlier — dispatch table out of sync")
         }
         Commands::SendFile { agent_id, path } => {
-            let alias_dir = x0x_client::rider::resolve_data_dir(name).ok();
+            let alias_dir = x0x_client::rider::resolve_data_dir_with(data_dir_override, name).ok();
             commands::files::send_file_with_alias_dir(
                 &client,
                 &agent_id,
@@ -6316,6 +6549,10 @@ async fn run(
         Commands::TransferStatus { transfer_id } => {
             commands::files::transfer_status(&client, &transfer_id).await
         }
+        Commands::DeleteTransfer {
+            transfer_id,
+            delete_file,
+        } => commands::files::delete_transfer(&client, &transfer_id, delete_file).await,
         Commands::AcceptFile { transfer_id } => {
             commands::files::accept_file(&client, &transfer_id).await
         }
@@ -6544,6 +6781,7 @@ async fn run(
                 };
                 commands::harness::enrol(
                     &client,
+                    data_dir_override,
                     name,
                     &label,
                     group.as_deref(),
@@ -6584,6 +6822,7 @@ async fn run(
             } => {
                 commands::harness::renew(
                     &client,
+                    data_dir_override,
                     name,
                     &label,
                     ttl_days,
@@ -6595,20 +6834,34 @@ async fn run(
                 .await
             }
             HarnessSub::Rekey { label, all: _ } => match label {
-                Some(label) => commands::harness::rekey(&client, name, &label).await,
-                None => commands::harness::rekey_all(&client, name).await,
+                Some(label) => {
+                    commands::harness::rekey(&client, data_dir_override, name, &label).await
+                }
+                None => commands::harness::rekey_all(&client, data_dir_override, name).await,
             },
             HarnessSub::GrantGroup {
                 label,
                 invite,
                 ttl_days,
-            } => commands::harness::grant_group(&client, name, &label, &invite, ttl_days).await,
-            HarnessSub::Remove { label } => commands::harness::remove(&client, name, &label).await,
+            } => {
+                commands::harness::grant_group(
+                    &client,
+                    data_dir_override,
+                    name,
+                    &label,
+                    &invite,
+                    ttl_days,
+                )
+                .await
+            }
+            HarnessSub::Remove { label } => {
+                commands::harness::remove(&client, data_dir_override, name, &label).await
+            }
             HarnessSub::List
             | HarnessSub::Status {
                 label: None,
                 state: None,
-            } => commands::harness::list(&client, name).await,
+            } => commands::harness::list(&client, data_dir_override, name).await,
             _ => {
                 anyhow::bail!("harness subcommand dispatched earlier — dispatch table out of sync")
             }
@@ -6942,6 +7195,10 @@ const TREE_SECTIONS: &[TreeSection] = &[
             TreeNode {
                 surface: CommandSurface::Parked,
                 lines: &["transfer-status    Check transfer progress"],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &["delete-transfer    Delete transfer record"],
             },
             TreeNode {
                 surface: CommandSurface::Parked,
