@@ -70,10 +70,18 @@ adr-gates-f1-live:
     python3 scripts/dev/test-isolated.py nextest -p x0x --all-features -- --no-fail-fast --test-threads=1 --run-ignored all -E 'test(/(^|::)f1_.*_live/)'
 
 build:
-    cargo build --features jemalloc,profile-heap,voice
+    cargo build --features jemalloc,voice
 
 build-release:
-    cargo build --release --features jemalloc,profile-heap,voice
+    cargo build --release --features jemalloc,voice
+
+# dhat build, for allocation call sites only: never measure RSS with it.
+build-profile-heap:
+    cargo build --features profile-heap,voice
+
+# As build-profile-heap, optimized, with the line tables that call sites need.
+build-release-profile-heap:
+    cargo build --profile release-profiling --features profile-heap,voice
 
 doc:
     cargo doc --workspace --all-features --no-deps
@@ -188,8 +196,11 @@ routes-json:
 
 # ── Cross-compilation (VPS deploy) ────────────────────────────────────────
 
+# AR and RANLIB: jemalloc's configure otherwise picks Apple's tools on macOS,
+# which drop ELF objects and leave an empty libjemalloc.a.
+# Cross-build x0xd with jemalloc for Linux x86_64 (glibc).
 build-linux:
-    cargo zigbuild --release --target x86_64-unknown-linux-gnu --bin x0xd
+    AR="cargo-zigbuild zig ar" RANLIB="cargo-zigbuild zig ranlib" cargo zigbuild --release --target x86_64-unknown-linux-gnu --features jemalloc --bin x0xd
 
 # ── Release ───────────────────────────────────────────────────────────────
 

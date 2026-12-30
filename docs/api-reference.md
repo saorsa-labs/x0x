@@ -694,7 +694,8 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:12700/status
 `allocator` (#1172) names the process's global allocator: `"jemalloc"`
 when `x0x::allocator::GlobalJemalloc` is installed (as in an `x0xd` built
 with `--features jemalloc`), otherwise `"system"`. An embedder built with
-the feature but without that global allocator reports `"system"`.
+the feature but without that global allocator reports `"system"`, and so does
+an `x0xd` built with `profile-heap`, where dhat replaces jemalloc.
 Release builds use jemalloc on Linux and macOS and the system allocator on
 Windows. For jemalloc, `jemalloc` holds
 the options read back from jemalloc at run time (`background_thread`,
