@@ -38,9 +38,9 @@ Before launching any test suite, verify prerequisites:
 
 ```
 1. Check binary exists:
-   - `cargo build --release` (or via `x0x-studio-cargo` if configured; if `target/release/x0xd` is missing or stale)
+   - `cargo build --release` (if `target/release/x0xd` or `target/release/x0x` is missing or stale)
    - Verify: `target/release/x0xd` and `target/release/x0x` both exist
-   - For local/loopback runs, isolate daemons (`X0X_TEST_ISOLATION=1` or private `network_id`) so test daemons do not join the live mesh.
+   - For local/loopback runs, isolate daemons (`X0X_TEST_ISOLATION=1`, as in the local suite command below, or a private `network_id` and `--no-hard-coded-bootstrap`) so test daemons do not join the live mesh.
 
 2. Check proof-reports directory:
    - mkdir -p tests/proof-reports
@@ -98,7 +98,7 @@ Agent(model: haiku, description: "Run local E2E tests"):
     Execute the local self-contained proof suite and capture all output.
 
     Run:
-      bash tests/e2e_full_audit.sh 2>&1 | tee tests/proof-reports/{RUN_ID}.log
+      X0X_TEST_ISOLATION=1 bash tests/e2e_full_audit.sh 2>&1 | tee tests/proof-reports/{RUN_ID}.log
 
     IMPORTANT:
     - tests/e2e_full_audit.sh is self-contained: it starts fresh local daemons,
@@ -263,7 +263,7 @@ Before generating the proof report, always run the coverage tool:
 bash tests/api-coverage.sh
 ```
 
-This automatically extracts all routes from `src/server/mod.rs`, compares them against the full E2E shell suite (`full_audit`, `comprehensive`, `full`, `vps`, `lan`, `live`, `stress`), and reports gaps. The evaluator should include the coverage percentage in the proof report and must call out any non-zero UNTESTED count explicitly.
+This automatically extracts all routes from `src/server/mod.rs`, compares them against the full E2E shell suite (`full_audit`, `comprehensive`, `full`, `vps`, `lan`, `live`, `stress`, `named_groups`), and reports gaps. The evaluator should include the coverage percentage in the proof report and must call out any non-zero UNTESTED count explicitly.
 
 Use `-v` for verbose (shows which suites cover each route), `--test-endpoints` to debug extraction.
 
