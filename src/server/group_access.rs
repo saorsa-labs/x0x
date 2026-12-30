@@ -622,6 +622,11 @@ pub(in crate::server) static GROUP_PLANE_ROUTES: &[RouteAccess] = &[
         level: AccessLevel::Member(MemberState::Active),
     },
     RouteAccess {
+        method: Method::DELETE,
+        path: "/task-lists/:id",
+        level: AccessLevel::SessionBearer,
+    },
+    RouteAccess {
         method: Method::POST,
         path: "/mls/groups",
         level: AccessLevel::OwnerDurable,
@@ -2199,6 +2204,11 @@ mod tests {
                 Method::PATCH,
                 "/task-lists/:id/tasks/:tid",
                 AccessLevel::Member(MemberState::Active),
+            ),
+            (
+                Method::DELETE,
+                "/task-lists/:id",
+                AccessLevel::SessionBearer,
             ),
             (Method::POST, "/mls/groups", AccessLevel::OwnerDurable),
             (Method::GET, "/mls/groups", AccessLevel::OwnerDurable),

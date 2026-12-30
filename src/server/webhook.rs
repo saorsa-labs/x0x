@@ -4250,8 +4250,8 @@ mod harness_selector_tests {
                     "file:complete",
                 ],
             ),
-            ("kv", &["kv:changed", "kv:evicted"]),
-            ("task", &["task:changed"]),
+            ("kv", &["kv:changed", "kv:evicted", "kv:deleted"]),
+            ("task", &["task:changed", "task:deleted"]),
             ("a2a", &["a2a.push", "a2a.stream_end"]),
             (
                 "direct_request",

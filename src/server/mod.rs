@@ -73,6 +73,8 @@ mod ws;
 #[cfg(test)]
 mod contract_sweep;
 #[cfg(test)]
+mod direct_pull_queue_tests;
+#[cfg(test)]
 mod issue1102;
 #[cfg(test)]
 mod issue1229_delivery;
@@ -107,29 +109,30 @@ use routes::{
     contact_requests_outbound, contact_requests_send, create_discovery_subscription,
     create_group_invite, create_group_kv_store, create_join_request, create_kv_store,
     create_mls_group, create_mls_welcome, create_named_group, create_task_list,
-    daemon_shutdown_hook, delete_contact, delete_discovery_subscription, delete_kv_value,
-    delete_machine, direct_cancel, direct_connections, direct_message_send_config, direct_receipt,
-    direct_requests_accept, direct_requests_drop, direct_requests_list, direct_send, direct_typing,
-    discover_groups, discover_groups_nearby, discovered_agent, discovered_agents,
-    discovered_machine, discovered_machines, dispatch_welcome_blob_message, dm_diagnostics,
-    enroll_device, evaluate_trust, exec_cancel, exec_diagnostics, exec_result, exec_run,
-    exec_sessions, file_accept_handler, file_reject_handler, file_request_accept_handler,
-    file_request_decline_handler, file_requests_handler, file_send_handler,
-    file_transfer_status_handler, file_transfers_handler, find_agent, forward_add, forward_list,
-    forward_remove, get_a2a_agent_card, get_agent_card, get_constitution, get_constitution_json,
-    get_group_card, get_group_join_status, get_group_public_messages, get_group_state,
-    get_group_state_commits, get_kv_value, get_mls_group, get_named_group, get_named_group_members,
-    get_onboard, get_profile, get_sync_devices, gossip_diagnostics, group_membership_lock,
-    groups_diagnostics, handle_control_blob_message, handle_file_message, health,
-    history_diagnostics, history_list, history_message, history_policy, history_purge,
-    history_retain, history_scopes, history_search, history_stats, identity_revocations,
-    identity_revoke, import_agent_card, import_group_card, ingest_public_message, introduction,
-    join_group_via_invite, join_kv_store, leave_group, list_contacts, list_discovery_subscriptions,
-    list_join_requests, list_kv_keys, list_kv_stores, list_machines, list_mls_groups,
-    list_named_groups, list_revocations, list_task_lists, list_tasks, listener_restart_context,
-    load_causal_approval_queue, load_named_groups_merged, load_predecessor_relay_outbox,
-    load_requester_offer_outbox, load_treekem_member_key_packages, machine_for_agent_handler,
-    machines_by_user_handler, migrate_unsplit_home_suite_store_if_needed, mls_decrypt, mls_encrypt,
+    daemon_shutdown_hook, delete_contact, delete_discovery_subscription, delete_kv_store,
+    delete_kv_value, delete_machine, delete_task_list, direct_cancel, direct_connections,
+    direct_message_send_config, direct_receipt, direct_requests_accept, direct_requests_drop,
+    direct_requests_list, direct_send, direct_typing, discover_groups, discover_groups_nearby,
+    discovered_agent, discovered_agents, discovered_machine, discovered_machines,
+    dispatch_welcome_blob_message, dm_diagnostics, enroll_device, evaluate_trust, exec_cancel,
+    exec_diagnostics, exec_result, exec_run, exec_sessions, file_accept_handler,
+    file_reject_handler, file_request_accept_handler, file_request_decline_handler,
+    file_requests_handler, file_send_handler, file_transfer_status_handler, file_transfers_handler,
+    find_agent, forward_add, forward_list, forward_remove, get_a2a_agent_card, get_agent_card,
+    get_constitution, get_constitution_json, get_group_card, get_group_join_status,
+    get_group_public_messages, get_group_state, get_group_state_commits, get_kv_value,
+    get_mls_group, get_named_group, get_named_group_members, get_onboard, get_profile,
+    get_sync_devices, gossip_diagnostics, group_membership_lock, groups_diagnostics,
+    handle_control_blob_message, handle_file_message, health, history_diagnostics, history_list,
+    history_message, history_policy, history_purge, history_retain, history_scopes, history_search,
+    history_stats, identity_revocations, identity_revoke, import_agent_card, import_group_card,
+    ingest_public_message, introduction, join_group_via_invite, join_kv_store, leave_group,
+    list_contacts, list_discovery_subscriptions, list_join_requests, list_kv_keys, list_kv_stores,
+    list_machines, list_mls_groups, list_named_groups, list_revocations, list_task_lists,
+    list_tasks, listener_restart_context, load_causal_approval_queue, load_named_groups_merged,
+    load_predecessor_relay_outbox, load_requester_offer_outbox, load_treekem_member_key_packages,
+    machine_for_agent_handler, machines_by_user_handler,
+    migrate_unsplit_home_suite_store_if_needed, mls_decrypt, mls_encrypt,
     named_group_metadata_event_group_id, network_status, now_millis_u64, open_join_named_group,
     owner_agents, owner_agents_issue, owner_agents_revoke, owner_device_lose,
     owner_group_recovery_mandate, owner_machines, owner_riders_clear_vetoes, owner_riders_issue,
@@ -1578,6 +1581,7 @@ async fn serve_with_options_inner(
         }
         Err(err) => return Err(anyhow::Error::new(err).context("failed to create agent")),
     };
+    agent.close_direct_pull_queue();
 
     tracing::info!("Agent ID: {}", agent.agent_id());
     tracing::info!("Machine ID: {}", agent.machine_id());
@@ -2116,6 +2120,7 @@ async fn serve_with_options_inner(
         ),
         data_changed_tracker: StdMutex::new(Default::default()),
         group_membership_locks: RwLock::new(HashMap::new()),
+        left_group_clock: Default::default(),
         reseat_stagings: Default::default(),
         treekem_groups: reseat_scope::ScopedGroupMap::new(treekem_groups),
         treekem_dir,
@@ -3631,6 +3636,12 @@ async fn serve_with_options_inner(
         "call_sweeper",
         tokio::spawn(routes::calls::run_call_sweeper(Arc::clone(&state))),
     ));
+    bg_tasks.push((
+        "left_group_sweeper",
+        tokio::spawn(routes::named_groups::run_left_group_sweeper(Arc::clone(
+            &state,
+        ))),
+    ));
     {
         let sweep_state = Arc::clone(&state);
         bg_tasks.push((
@@ -4692,6 +4703,7 @@ async fn serve_with_options_inner(
 
     if let Some(grant_outbox) = agent.share_grant_outbox() {
         let grant_agent = Arc::clone(&agent);
+        let grant_events = Arc::clone(&state);
         let mut shutdown_rx = state.shutdown_notify.subscribe();
         bg_tasks.push((
             "share_grant_outbox",
@@ -4717,7 +4729,11 @@ async fn serve_with_options_inner(
                             }
                         },
                     }
-                    let _ = grant_agent.share_grant_outbox_step().await;
+                    if let Some(report) = grant_agent.share_grant_outbox_step().await {
+                        for refused in &report.refused {
+                            routes::emit_grant_refused(&grant_events, refused);
+                        }
+                    }
                 }
             }),
         ));
@@ -5129,6 +5145,7 @@ fn build_api_router(state: &Arc<AppState>) -> Router {
         )
         .route("/task-lists", get(list_task_lists))
         .route("/task-lists", post(create_task_list))
+        .route("/task-lists/:id", delete(delete_task_list))
         .route("/task-lists/:id/tasks", get(list_tasks))
         .route("/task-lists/:id/tasks", post(add_task))
         .route("/task-lists/:id/tasks/:tid", patch(update_task))
@@ -5232,6 +5249,7 @@ fn build_api_router(state: &Arc<AppState>) -> Router {
         )
         .route("/stores", get(list_kv_stores))
         .route("/stores", post(create_kv_store))
+        .route("/stores/:id", delete(delete_kv_store))
         .route("/stores/:id/join", post(join_kv_store))
         .route("/stores/:id/keys", get(list_kv_keys))
         .route("/stores/:id/:key", get(get_kv_value))
@@ -5947,15 +5965,20 @@ pub(crate) fn valid_predecessor_relay_typed_dm(payload: &[u8]) -> bool {
 /// 0079 `x0x-sharegrant-v2\0` prefix goes to the names-carrying v2 handler:
 /// the owner-signed names go into the name store as ADR-0074 §1 defaults,
 /// gated on the owner being a Known or Trusted contact and on local hosting
-/// evidence for each machine. Every other payload is a v1 delivery.
+/// evidence for each machine. The `x0x-sharegrant-v3\0` envelope (v1 grant,
+/// optional names, `supersedes` link) goes the same way. Every other payload
+/// is a v1 delivery.
 pub(in crate::server) async fn dispatch_share_grant_typed(
     state: &Arc<AppState>,
     typed: x0x::dm_inbox::DmTypedPayload,
 ) -> x0x::dm_inbox::DmTypedPayloadCompletionResult {
-    use x0x::share_grant::{names::ShareGrantV2, ShareGrant};
+    use x0x::share_grant::{names::ShareGrantV2, supersedes::ShareGrantV3, ShareGrant};
     let sender = typed.sender;
-    let grant = ShareGrantV2::from_dm_payload_quiet(&typed.payload)
+    let grant = ShareGrantV3::from_dm_payload_quiet(&typed.payload)
         .map(|envelope| envelope.grant)
+        .or_else(|_| {
+            ShareGrantV2::from_dm_payload_quiet(&typed.payload).map(|envelope| envelope.grant)
+        })
         .or_else(|_| ShareGrant::from_dm_payload_quiet(&typed.payload));
     let outcome = store_share_grant_typed(state, typed).await;
     if let (Ok(x0x::dm_inbox::DmTypedPayloadCompletion::Inserted), Ok(grant)) = (&outcome, grant) {
@@ -5968,10 +5991,13 @@ async fn store_share_grant_typed(
     state: &Arc<AppState>,
     typed: x0x::dm_inbox::DmTypedPayload,
 ) -> x0x::dm_inbox::DmTypedPayloadCompletionResult {
-    if !typed
+    let carries_sections = typed
         .payload
         .starts_with(x0x::share_grant::names::SHARE_GRANT_V2_DM_PREFIX)
-    {
+        || typed
+            .payload
+            .starts_with(x0x::share_grant::supersedes::SHARE_GRANT_V3_DM_PREFIX);
+    if !carries_sections {
         return state.agent.handle_share_grant_delivery(typed).await;
     }
     let store = state.agent.share_grant_store();
@@ -6632,6 +6658,10 @@ async fn start_dm_inbox_when_gossip_ready(
             )
             .with_durable_typed_payload_route(
                 x0x::share_grant::names::SHARE_GRANT_V2_DM_PREFIX,
+                share_grant_route_tx.clone(),
+            )
+            .with_durable_typed_payload_route(
+                x0x::share_grant::supersedes::SHARE_GRANT_V3_DM_PREFIX,
                 share_grant_route_tx.clone(),
             )
             // ADR 0083 slice 3: durable, not validated. A validator would

@@ -87,8 +87,8 @@ pub(super) use files::{
     FILE_PROGRESS_EVENT,
 };
 pub(super) use grants::{
-    emit_grant_received, emit_grant_revoked, grants_issue, grants_list, grants_received,
-    grants_renew, grants_revoke,
+    emit_grant_received, emit_grant_refused, emit_grant_revoked, grants_issue, grants_list,
+    grants_received, grants_renew, grants_revoke,
 };
 pub(super) use groups::{
     add_mls_member, create_mls_group, create_mls_welcome, get_mls_group, list_mls_groups,
@@ -181,14 +181,14 @@ pub(super) use status::{
     get_constitution, get_constitution_json, health, shutdown_handler, status,
 };
 pub(super) use stores::{
-    apply_direct_kv_store_delta, create_group_kv_store, create_kv_store, delete_kv_value,
-    get_kv_value, join_kv_store, list_kv_keys, list_kv_stores, put_kv_value,
+    apply_direct_kv_store_delta, create_group_kv_store, create_kv_store, delete_kv_store,
+    delete_kv_value, get_kv_value, join_kv_store, list_kv_keys, list_kv_stores, put_kv_value,
     restore_bound_gss_store, retire_group_kv_stores, KvStoreDirectDelta, KV_STORE_DELTA_DM_PREFIX,
 };
 pub(super) use sync::{enroll_device, get_sync_devices, unenroll_device, DaemonView};
 pub(super) use tasks::{
-    add_task, apply_group_authorization, create_task_list, group_task_list_binding,
-    legacy_space_board_retired, list_task_lists, list_tasks, update_task,
+    add_task, apply_group_authorization, create_task_list, delete_task_list,
+    group_task_list_binding, legacy_space_board_retired, list_task_lists, list_tasks, update_task,
 };
 pub(super) use trust::evaluate_trust;
 #[cfg(unix)]

@@ -374,6 +374,22 @@ impl PersistOwner {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *current == self.generation
     }
+
+    /// Permanently revoke this generation's ownership of the snapshot path.
+    ///
+    /// Takes the same leaf mutex as [`write_if_owner`] and
+    /// [`Self::is_current_owner`], so any in-flight write completes before
+    /// this returns and any later write for this generation is suppressed.
+    pub(crate) fn revoke(&self) {
+        let mut current = self
+            .entry
+            .persist_owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *current == self.generation {
+            *current = 0;
+        }
+    }
 }
 
 /// Arm `path` for a new persist owner and return its retained lease.
@@ -678,6 +694,26 @@ mod tests {
             "younger owner writes"
         );
         assert_eq!(std::fs::read(&path).expect("file"), b"two");
+    }
+
+    #[test]
+    fn persist_owner_revoke_suppresses_late_writes_and_preserves_successor() {
+        let (_dir, path) = temp_path("persist-revoke");
+        let write = |p: &Path, b: &[u8]| write_snapshot_bytes(p, b);
+        let g1 = arm_persist(&path);
+        assert!(write_if_owner(&g1, b"before", write).expect("write"));
+        g1.revoke();
+        std::fs::remove_file(&path).expect("unlink");
+
+        assert!(!g1.is_current_owner());
+        assert!(!write_if_owner(&g1, b"late", write).expect("suppressed"));
+        assert!(!path.exists());
+
+        let g2 = arm_persist(&path);
+        g1.revoke();
+        assert!(g2.is_current_owner());
+        assert!(write_if_owner(&g2, b"fresh", write).expect("successor write"));
+        assert_eq!(std::fs::read(&path).expect("file"), b"fresh");
     }
 
     fn write_snapshot_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {

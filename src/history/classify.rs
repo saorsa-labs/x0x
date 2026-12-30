@@ -294,9 +294,10 @@ fn classify_dm_detailed(payload: &[u8]) -> (DmContentClassification, DmPayloadCl
             DmPayloadClass::Ephemeral,
         );
     }
-    // Share-grant v1/v2 frames have their own durable grant store.
+    // Share-grant v1/v2/v3 frames have their own durable grant store.
     if crate::share_grant::ShareGrant::from_dm_payload_quiet(payload).is_ok()
         || crate::share_grant::names::ShareGrantV2::from_dm_payload_quiet(payload).is_ok()
+        || crate::share_grant::supersedes::ShareGrantV3::from_dm_payload_quiet(payload).is_ok()
     {
         return (
             DmContentClassification::protocol("protocol/share_grant"),
@@ -1317,6 +1318,16 @@ mod tests {
         .expect("sign v2 grant")
         .to_dm_payload()
         .expect("encode v2 grant");
+        let grant_v3 = crate::share_grant::supersedes::ShareGrantV3 {
+            supersedes: crate::share_grant::supersedes::SignedSupersedes::sign(
+                &owner, &grant, [0x12; 32],
+            )
+            .expect("sign link"),
+            names: None,
+            grant: grant.clone(),
+        }
+        .to_dm_payload()
+        .expect("encode v3 grant");
 
         let rev_record = RevocationRecord::sign(
             RevokedSubject::ShareGrant(ShareGrantRevocation {
@@ -1486,6 +1497,12 @@ mod tests {
             (
                 SHARE_GRANT_V2_DM_PREFIX,
                 grant_v2,
+                "protocol/share_grant",
+                true,
+            ),
+            (
+                crate::share_grant::supersedes::SHARE_GRANT_V3_DM_PREFIX,
+                grant_v3,
                 "protocol/share_grant",
                 true,
             ),

@@ -38,11 +38,19 @@ static ALLOC: dhat::Alloc = dhat::Alloc;
 // arenas keep freed pages; jemalloc returns them. The options in
 // `x0x::allocator::JEMALLOC_CONF` reach jemalloc through the prefixed
 // `_rjem_malloc_conf` symbol that `export_jemalloc_conf!` defines here.
-#[cfg(all(feature = "jemalloc", not(feature = "profile-heap")))]
+#[cfg(all(
+    feature = "jemalloc",
+    not(feature = "profile-heap"),
+    not(target_env = "msvc")
+))]
 #[global_allocator]
 static ALLOC: x0x::allocator::GlobalJemalloc = x0x::allocator::GlobalJemalloc;
 
-#[cfg(all(feature = "jemalloc", not(feature = "profile-heap")))]
+#[cfg(all(
+    feature = "jemalloc",
+    not(feature = "profile-heap"),
+    not(target_env = "msvc")
+))]
 x0x::export_jemalloc_conf!();
 
 use x0x::server::{DaemonConfig, InstanceName, ServeOptions};
@@ -319,6 +327,9 @@ async fn run_daemon() -> anyhow::Result<()> {
         x0x::server::list_instances().await?;
         return Ok(());
     }
+
+    #[cfg(feature = "profile-heap")]
+    eprintln!("dhat is the global allocator, not jemalloc: do not measure RSS with this build");
 
     // dhat heap profiler. Each daemon writes its own file so multi-daemon
     // runs don't overwrite each other's dump. Set DHAT_OUT_DIR to override.

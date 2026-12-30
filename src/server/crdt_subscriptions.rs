@@ -112,13 +112,6 @@ impl CrdtSubscriptionManifest {
 
     /// Remove the entry with the given `(kind, id)`. Returns `true` if an
     /// entry was removed.
-    ///
-    /// No task-list/store delete or leave REST endpoint exists today (the
-    /// endpoint registry in `src/api/mod.rs` only has `DELETE
-    /// /stores/:id/:key`, which removes a key, not the store), so production
-    /// code has no caller yet — this is the removal half of the manifest API,
-    /// ready for when such endpoints land.
-    #[allow(dead_code)]
     pub(super) fn remove(&mut self, kind: &str, id: &str) -> bool {
         let before = self.entries.len();
         self.entries.retain(|e| !(e.kind == kind && e.id == id));
@@ -472,6 +465,51 @@ pub(super) async fn record(state: &AppState, entry: CrdtSubscriptionEntry) -> st
     .await
 }
 
+/// Look up a persisted `(kind, id)` entry in the in-memory manifest.
+pub(super) async fn find(state: &AppState, kind: &str, id: &str) -> Option<CrdtSubscriptionEntry> {
+    let manifest = state.crdt_subscriptions.read().await;
+    manifest
+        .entries
+        .iter()
+        .find(|e| e.kind == kind && e.id == id)
+        .cloned()
+}
+
+/// Durably remove a persisted `(kind, id)` subscription entry using the same
+/// stage-then-commit transaction as [`record`]. Returns `true` if an entry
+/// was present and removed.
+pub(super) async fn remove(state: &AppState, kind: &str, id: &str) -> std::io::Result<bool> {
+    persist_removed(
+        &state.crdt_subscriptions,
+        &state.crdt_subscriptions_persistence_lock,
+        &state.crdt_subscriptions_path,
+        kind,
+        id,
+    )
+    .await
+}
+
+async fn persist_removed(
+    manifest: &RwLock<CrdtSubscriptionManifest>,
+    persistence_lock: &Mutex<()>,
+    path: &Path,
+    kind: &str,
+    id: &str,
+) -> std::io::Result<bool> {
+    let _guard = persistence_lock.lock().await;
+    let staged = {
+        let current = manifest.read().await;
+        let mut candidate = current.clone();
+        if !candidate.remove(kind, id) {
+            return Ok(false);
+        }
+        candidate
+    };
+    write_manifest(path, &staged).await?;
+    *manifest.write().await = staged;
+    Ok(true)
+}
+
 /// Snapshot-and-write core of [`record`], factored out so the durable
 /// transaction is unit-testable without a full `AppState`.
 ///
@@ -640,11 +678,11 @@ pub(super) async fn rehydrate(state: Arc<AppState>) {
 }
 
 /// Outcome of rehydrating a single manifest entry.
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 enum RehydrateOutcome {
     /// A new handle was created and inserted.
     Restored,
-    /// Rehydration failed or was not applicable (logged); the entry stays in
-    /// the manifest for the next restart to retry.
+    /// Rehydration failed, was concurrently deleted, or was not applicable.
     Skipped,
     /// A live handle already existed (re-created via REST since startup).
     AlreadyPresent,
@@ -670,6 +708,12 @@ async fn rehydrate_one(state: Arc<AppState>, entry: CrdtSubscriptionEntry) -> Re
     // a concurrent REST create/join cannot spawn a duplicate listener.
     let reservation = handle_reservation(&state, &entry.kind, &entry.id).await;
     let _guard = reservation.lock().await;
+
+    // A concurrent DELETE may have dropped the manifest entry after `rehydrate`
+    // cloned the list; re-check under the reservation to avoid resurrecting it.
+    let Some(entry) = find(&state, &entry.kind, &entry.id).await else {
+        return RehydrateOutcome::Skipped;
+    };
 
     match entry.kind.as_str() {
         KIND_TASK_LIST => {
@@ -1888,5 +1932,194 @@ mod tests {
             .expect("delta present");
         assert_eq!(joined.role, ROLE_JOINED);
         assert_eq!(joined.extra["expected_owner"], serde_json::json!(owner_hex));
+    }
+
+    async fn rehydrate_test_state() -> (Arc<AppState>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().to_path_buf();
+        let net_cfg = crate::network::NetworkConfig {
+            bind_addr: Some("127.0.0.1:0".parse().expect("loopback addr")),
+            bootstrap_nodes: Vec::new(),
+            mdns_enabled: false,
+            port_mapping_enabled: false,
+            ..crate::network::NetworkConfig::default()
+        };
+        let agent = Arc::new(
+            crate::Agent::builder()
+                .with_identity_dir(&data_dir)
+                .with_machine_key(data_dir.join("machine.key"))
+                .with_agent_key(crate::identity::AgentKeypair::generate().expect("agent key"))
+                .with_agent_cert_path(data_dir.join("agent.cert"))
+                .with_peer_cache_disabled()
+                .with_contact_store_path(data_dir.join("contacts.json"))
+                .with_network_config(net_cfg)
+                .build()
+                .await
+                .expect("test agent"),
+        );
+        let state = crate::server::routes::named_groups::tests::secure_endpoint_test_state_at(
+            &data_dir, agent,
+        )
+        .await
+        .expect("test app state");
+        (state, dir)
+    }
+
+    #[tokio::test]
+    async fn rehydrate_one_skips_kv_store_deleted_before_reservation() {
+        let (state, _dir) = rehydrate_test_state().await;
+        let pubsub = state.agent.pubsub_for_test().expect("pubsub");
+        let deleted_topic = "m6-rehydrate-deleted-store";
+        let kept_topic = "m6-rehydrate-kept-store";
+
+        for topic in [deleted_topic, kept_topic] {
+            let handle = state
+                .agent
+                .create_kv_store_persistent(
+                    topic,
+                    topic,
+                    crate::kv::AccessPolicy::Signed,
+                    &state.kv_store_state_dir,
+                )
+                .await
+                .expect("create persistent store");
+            handle
+                .put("k".to_string(), b"v".to_vec(), "text/plain".to_string())
+                .await
+                .expect("put seed value");
+            handle.retire_and_unsubscribe().await;
+            record(&state, entry(KIND_KV_STORE, topic, ROLE_CREATED))
+                .await
+                .expect("record manifest entry");
+        }
+
+        let deleted_id =
+            crate::kv::KvStoreId::for_topic_owner(deleted_topic, &state.agent.agent_id());
+        let deleted_snapshot = crate::kv_snapshot_path(&state.kv_store_state_dir, &deleted_id);
+        assert!(deleted_snapshot.exists());
+
+        // Snapshot manifest entries before the concurrent DELETE, matching `rehydrate`.
+        let cloned_entries = state.crdt_subscriptions.read().await.entries.clone();
+        let deleted_entry = cloned_entries
+            .iter()
+            .find(|e| e.id == deleted_topic)
+            .cloned()
+            .expect("deleted entry cloned");
+        let kept_entry = cloned_entries
+            .iter()
+            .find(|e| e.id == kept_topic)
+            .cloned()
+            .expect("kept entry cloned");
+
+        let (status, _) = crate::server::routes::delete_kv_store(
+            None,
+            axum::extract::State(Arc::clone(&state)),
+            axum::extract::Path(deleted_topic.to_string()),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert!(!deleted_snapshot.exists());
+
+        assert_eq!(
+            rehydrate_one(Arc::clone(&state), deleted_entry).await,
+            RehydrateOutcome::Skipped
+        );
+        assert!(!state.kv_stores.read().await.contains_key(deleted_topic));
+        assert!(!deleted_snapshot.exists());
+        assert!(!pubsub.is_topic_subscribed(deleted_topic).await);
+        assert!(
+            !pubsub
+                .is_topic_subscribed(&format!("{deleted_topic}/state-sync"))
+                .await
+        );
+        assert!(find(&state, KIND_KV_STORE, deleted_topic).await.is_none());
+
+        assert_eq!(
+            rehydrate_one(Arc::clone(&state), kept_entry).await,
+            RehydrateOutcome::Restored
+        );
+        assert!(state.kv_stores.read().await.contains_key(kept_topic));
+    }
+
+    #[tokio::test]
+    async fn rehydrate_one_skips_task_list_deleted_before_reservation() {
+        let (state, _dir) = rehydrate_test_state().await;
+        let pubsub = state.agent.pubsub_for_test().expect("pubsub");
+        let deleted_topic = "m6-rehydrate-deleted-tasks";
+        let kept_topic = "m6-rehydrate-kept-tasks";
+
+        for topic in [deleted_topic, kept_topic] {
+            let handle = state
+                .agent
+                .create_task_list_persistent_bound(
+                    topic,
+                    topic,
+                    &state.task_list_state_dir,
+                    crate::TaskListBinding::default(),
+                )
+                .await
+                .expect("create persistent task list");
+            handle
+                .add_task_versioned("seed".to_string(), "desc".to_string())
+                .await
+                .expect("add seed task");
+            handle.cancel_sync_drain_and_unsubscribe().await;
+            record(&state, entry(KIND_TASK_LIST, topic, ROLE_CREATED))
+                .await
+                .expect("record manifest entry");
+        }
+
+        let deleted_list_id = crate::crdt::TaskListId::from_topic(deleted_topic);
+        let deleted_snapshot = state
+            .task_list_state_dir
+            .join(format!("{deleted_list_id}.bin"));
+        assert!(deleted_snapshot.exists());
+
+        // Snapshot manifest entries before the concurrent DELETE, matching `rehydrate`.
+        let cloned_entries = state.crdt_subscriptions.read().await.entries.clone();
+        let deleted_entry = cloned_entries
+            .iter()
+            .find(|e| e.id == deleted_topic)
+            .cloned()
+            .expect("deleted entry cloned");
+        let kept_entry = cloned_entries
+            .iter()
+            .find(|e| e.id == kept_topic)
+            .cloned()
+            .expect("kept entry cloned");
+
+        let (status, _) = crate::server::routes::delete_task_list(
+            None,
+            axum::extract::State(Arc::clone(&state)),
+            axum::extract::Path(deleted_topic.to_string()),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert!(!deleted_snapshot.exists());
+
+        assert_eq!(
+            rehydrate_one(Arc::clone(&state), deleted_entry).await,
+            RehydrateOutcome::Skipped
+        );
+        assert!(!state.task_lists.read().await.contains_key(deleted_topic));
+        assert!(!deleted_snapshot.exists());
+        assert!(!pubsub.is_topic_subscribed(deleted_topic).await);
+        assert!(
+            !pubsub
+                .is_topic_subscribed(&format!("{deleted_topic}/state-sync"))
+                .await
+        );
+        assert!(
+            !pubsub
+                .is_topic_subscribed(&format!("{deleted_topic}/ownership"))
+                .await
+        );
+        assert!(find(&state, KIND_TASK_LIST, deleted_topic).await.is_none());
+
+        assert_eq!(
+            rehydrate_one(Arc::clone(&state), kept_entry).await,
+            RehydrateOutcome::Restored
+        );
+        assert!(state.task_lists.read().await.contains_key(kept_topic));
     }
 }

@@ -700,6 +700,12 @@ const ROUTE_CLASSIFICATION: &[(&str, RouteClass)] = &[
         "POST /groups/secure/open-envelope",
         RouteClass::NotStateBound,
     ),
+    // Local leave/delete teardown: releases only this daemon's handle,
+    // subscriptions, manifest row, and local snapshot files without
+    // publishing or consulting group authority state, so fork quarantine
+    // has nothing to gate and must not block local cleanup.
+    ("DELETE /stores/:id", RouteClass::NotStateBound),
+    ("DELETE /task-lists/:id", RouteClass::NotStateBound),
     // ── Gaps in the §1 map (read paths only — see RouteClass::MapGap) ───
     // Empty: slice 4 absorbed the one gap slice 2 found
     // (`GET /groups/:id/messages`, reclassified as row 13 above).

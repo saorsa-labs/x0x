@@ -47,6 +47,8 @@ fn hermetic_mdns_line(extra_config: &str) -> &'static str {
     }
 }
 
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Per-test x0xd daemon fixture.
 pub struct DaemonFixture {
     process: Child,
@@ -56,6 +58,7 @@ pub struct DaemonFixture {
     identity_dir: PathBuf,
     /// Child stderr, retained only when the test asked for it.
     stderr_log: Option<PathBuf>,
+    startup_timeout: Duration,
 }
 
 #[allow(dead_code)]
@@ -70,15 +73,26 @@ impl DaemonFixture {
     /// `sigterm_exits_within_bounded_deadline` reads that log on failure. Other
     /// tests keep the null stderr of [`Self::start`].
     pub async fn start_retaining_child_stderr(prefix: &str) -> Self {
-        Self::start_inner(prefix, "", true).await
+        Self::start_inner(prefix, "", true, STARTUP_TIMEOUT).await
     }
 
     /// Start a daemon with extra TOML config appended to the generated config.
     pub async fn start_with_config(prefix: &str, extra_config: &str) -> Self {
-        Self::start_inner(prefix, extra_config, false).await
+        Self::start_inner(prefix, extra_config, false, STARTUP_TIMEOUT).await
     }
 
-    async fn start_inner(prefix: &str, extra_config: &str, retain_stderr: bool) -> Self {
+    /// Start a daemon that may take up to `startup_timeout` to write its port
+    /// file, and as long again to answer `/health`.
+    pub async fn start_with_startup_timeout(prefix: &str, startup_timeout: Duration) -> Self {
+        Self::start_inner(prefix, "", false, startup_timeout).await
+    }
+
+    async fn start_inner(
+        prefix: &str,
+        extra_config: &str,
+        retain_stderr: bool,
+        startup_timeout: Duration,
+    ) -> Self {
         let name = format!("{prefix}-{}", rand::random::<u32>());
         let binary = find_x0xd_binary();
         assert!(binary.exists(), "Build x0xd first: cargo build --bin x0xd");
@@ -157,6 +171,7 @@ impl DaemonFixture {
             tempdir,
             identity_dir,
             stderr_log,
+            startup_timeout,
         };
 
         fixture.wait_for_startup().await;
@@ -182,7 +197,7 @@ impl DaemonFixture {
 
     async fn wait_for_startup(&mut self) {
         let port_file = self.port_file();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let deadline = tokio::time::Instant::now() + self.startup_timeout;
         self.api_addr = loop {
             if tokio::time::Instant::now() > deadline {
                 self.panic_with_child_stderr("Timeout waiting for port file");
@@ -200,7 +215,7 @@ impl DaemonFixture {
         };
 
         let client = reqwest::Client::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let deadline = tokio::time::Instant::now() + self.startup_timeout;
         loop {
             if tokio::time::Instant::now() > deadline {
                 self.panic_with_child_stderr("Timeout waiting for health");

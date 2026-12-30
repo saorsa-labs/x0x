@@ -530,7 +530,7 @@ const DM_BODY_VARIANTS: u64 = 2;
 /// `DmBody::Ack` variant index.
 const DM_BODY_ACK: u64 = 1;
 /// Number of `DmAckOutcome` variants this node knows.
-const DM_ACK_OUTCOME_VARIANTS: u64 = 4;
+const DM_ACK_OUTCOME_VARIANTS: u64 = 5;
 
 /// After a postcard `DmEnvelope` decode failed: find whether the cause is
 /// an unknown `DmBody` or `DmAckOutcome` variant. If so, count and log it.

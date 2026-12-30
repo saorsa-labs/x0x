@@ -86,7 +86,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{broadcast, mpsc, Notify, RwLock};
+use tokio::sync::{broadcast, Notify, RwLock};
 
 /// Stream type byte for direct messages (distinct from gossip: 0, 1, 2).
 pub const DIRECT_MESSAGE_STREAM_TYPE: u8 = 0x10;
@@ -116,6 +116,13 @@ pub const MAX_DIRECT_QUIC_PAYLOAD_BYTES: usize = QUIC_STREAM_READ_LIMIT - DIRECT
 /// one slow SSE/WebSocket/file-transfer consumer cannot force drops for every
 /// other consumer.
 const DIRECT_SUBSCRIBER_BUFFER: usize = 8192;
+
+/// Most bytes the pull queue behind [`DirectMessaging::recv`] holds.
+///
+/// A remote peer chooses payload sizes, so a message-count limit alone lets it
+/// pin gigabytes in a process that never drains the queue. The cap must exceed
+/// [`MAX_DIRECT_QUIC_PAYLOAD_BYTES`], or the largest DM could not be delivered.
+pub const DIRECT_PULL_QUEUE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// Keep direct diagnostics for recently active disconnected peers for at most
 /// this long. Connected peers are always retained.
@@ -547,6 +554,19 @@ impl DirectMessage {
         self
     }
 
+    /// Bytes this message keeps alive while it is queued.
+    fn retained_bytes(&self) -> usize {
+        let text = |s: &Option<String>| s.as_ref().map_or(0, String::capacity);
+        std::mem::size_of::<Self>()
+            + self.payload.capacity()
+            + text(&self.request_id)
+            + text(&self.msg_id)
+            + self
+                .observed_origin
+                .as_ref()
+                .map_or(0, |origin| origin.observed_prefix.capacity())
+    }
+
     /// Returns the 32-hex sender request id when available.
     #[must_use]
     pub fn request_id(&self) -> Option<&str> {
@@ -671,6 +691,104 @@ impl DirectSubscriberQueue {
 
     fn close(&self) {
         self.closed.store(true, Ordering::Relaxed);
+        self.notify.notify_waiters();
+    }
+}
+
+#[derive(Debug, Default)]
+struct DirectPullQueueState {
+    messages: VecDeque<DirectMessage>,
+    bytes: usize,
+    closed: bool,
+}
+
+/// Single pull queue behind [`DirectMessaging::recv`], bounded by message
+/// count and by bytes. The oldest messages are evicted first.
+#[derive(Debug)]
+struct DirectPullQueue {
+    state: Mutex<DirectPullQueueState>,
+    notify: Notify,
+    /// Serialises concurrent `recv` calls: `notify_one` stores a single
+    /// permit, so two unregistered waiters could otherwise miss a message.
+    consumer: tokio::sync::Mutex<()>,
+    max_messages: usize,
+    max_bytes: usize,
+}
+
+impl DirectPullQueue {
+    fn new(max_messages: usize, max_bytes: usize) -> Self {
+        Self {
+            state: Mutex::new(DirectPullQueueState::default()),
+            notify: Notify::new(),
+            consumer: tokio::sync::Mutex::new(()),
+            max_messages,
+            max_bytes,
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, DirectPullQueueState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn push_drop_oldest(&self, msg: DirectMessage) {
+        let msg_bytes = msg.retained_bytes();
+        let mut state = self.state();
+        if state.closed {
+            return;
+        }
+        if msg_bytes > self.max_bytes {
+            drop(state);
+            tracing::debug!(
+                msg_bytes,
+                max_bytes = self.max_bytes,
+                "direct message exceeds the pull queue byte cap; not queued"
+            );
+            return;
+        }
+        let mut evicted = 0_usize;
+        while state.messages.len() >= self.max_messages
+            || state.bytes.saturating_add(msg_bytes) > self.max_bytes
+        {
+            let Some(oldest) = state.messages.pop_front() else {
+                break;
+            };
+            state.bytes = state.bytes.saturating_sub(oldest.retained_bytes());
+            evicted += 1;
+        }
+        state.bytes = state.bytes.saturating_add(msg_bytes);
+        state.messages.push_back(msg);
+        drop(state);
+        self.notify.notify_one();
+        if evicted > 0 {
+            tracing::debug!(evicted, "direct pull queue full; evicted oldest messages");
+        }
+    }
+
+    async fn recv(&self) -> Option<DirectMessage> {
+        let _consumer = self.consumer.lock().await;
+        loop {
+            let notified = self.notify.notified();
+            {
+                let mut state = self.state();
+                if let Some(msg) = state.messages.pop_front() {
+                    state.bytes = state.bytes.saturating_sub(msg.retained_bytes());
+                    return Some(msg);
+                }
+                if state.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    fn close(&self) {
+        *self.state() = DirectPullQueueState {
+            closed: true,
+            ..DirectPullQueueState::default()
+        };
         self.notify.notify_waiters();
     }
 }
@@ -941,6 +1059,7 @@ pub(crate) fn classify_dm_bus_payload_kind(payload: &[u8]) -> DmBusPayloadKind {
         || payload.starts_with(crate::exec::protocol::EXEC_DM_PREFIX)
         || payload.starts_with(crate::share_grant::SHARE_GRANT_DM_PREFIX)
         || payload.starts_with(crate::share_grant::names::SHARE_GRANT_V2_DM_PREFIX)
+        || payload.starts_with(crate::share_grant::supersedes::SHARE_GRANT_V3_DM_PREFIX)
         || payload.starts_with(crate::revocation_push::GRANT_REVOCATION_PUSH_PREFIX)
         || payload.starts_with(crate::share_grant::data_read::DATA_READ_REQUEST_DM_PREFIX)
         || payload.starts_with(crate::share_grant::data_read::DATA_WRITE_REQUEST_DM_PREFIX)
@@ -1280,6 +1399,9 @@ impl DurableSendOutcome {
                 Self::Refused("409:recipient_ack_semantics_unavailable")
             }
             DmError::IdempotencyConflict(_) => Self::Refused("409:idempotency_conflict"),
+            DmError::RecipientRefusedPayload { .. } => {
+                Self::Refused("409:recipient_refused_payload")
+            }
             DmError::RecipientUpgradeRequired { .. } => {
                 Self::Refused("409:recipient_upgrade_required")
             }
@@ -1387,11 +1509,8 @@ pub struct DirectMessaging {
     /// Test hook for deterministic raw-QUIC ACK/Replaced race coverage.
     raw_quic_ack_race_test_hook: Arc<Mutex<Option<Arc<RawQuicAckRaceTestHook>>>>,
 
-    /// Internal sender for the receiver task.
-    internal_tx: mpsc::Sender<DirectMessage>,
-
-    /// Internal receiver (owned by the processing task).
-    internal_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<DirectMessage>>>,
+    /// Queue behind [`Self::recv`]. `x0xd` closes it at startup.
+    pull_queue: DirectPullQueue,
 
     durable_sends: Mutex<VecDeque<DurableSendRecord>>,
 
@@ -1447,7 +1566,6 @@ impl DirectMessaging {
         // preserves fan-out semantics without tokio::sync::broadcast's global
         // lag/drop behaviour. If a subscriber fills its own queue, the oldest
         // buffered event in that subscriber queue is evicted and counted.
-        let (internal_tx, internal_rx) = mpsc::channel(subscriber_capacity);
         // X0X-0041: prefer-newest-connection broadcast. Capacity sized for
         // bursty supersede churn during reconnect storms; lagging subscribers
         // recover via lifecycle table reread.
@@ -1467,8 +1585,7 @@ impl DirectMessaging {
             lifecycle_replaced_tx,
             typing_tx,
             raw_quic_ack_race_test_hook: Arc::new(Mutex::new(None)),
-            internal_tx,
-            internal_rx: Arc::new(tokio::sync::Mutex::new(internal_rx)),
+            pull_queue: DirectPullQueue::new(subscriber_capacity, DIRECT_PULL_QUEUE_MAX_BYTES),
             durable_sends: Mutex::new(VecDeque::new()),
             last_ack_publish_ms: Mutex::new(None),
         }
@@ -2549,20 +2666,9 @@ impl DirectMessaging {
             self.remove_subscribers(&remove_ids);
         }
 
-        // Also enqueue on the internal pull-API channel (consumed by
-        // `recv_direct()`). This is a best-effort, non-blocking enqueue: the
-        // mpsc receiver is typically idle in long-running daemons that only
-        // use `subscribe_direct()` for SSE/WS fan-out. If we awaited a
-        // bounded `send` here, a cold `internal_rx` would back-pressure this
-        // task, which in turn stalls `start_direct_listener` →
-        // `NetworkNode::spawn_receiver` → `Node::recv` and causes ant-quic
-        // reader tasks to queue up on their forward channel. The per-subscriber
-        // queues above are the authoritative delivery surface for daemons; the
-        // internal channel is a convenience for library users that keep calling
-        // `recv_direct()`.
-        if self.internal_tx.try_send(msg).is_err() {
-            tracing::trace!("direct internal_tx full or closed, skipping pull-API copy");
-        }
+        // The push never waits. Back-pressure here would stall
+        // `start_direct_listener` and, through it, ant-quic's reader tasks.
+        self.pull_queue.push_drop_oldest(msg);
 
         delivered
     }
@@ -2706,9 +2812,25 @@ impl DirectMessaging {
     }
 
     /// Receive the next direct message (blocking).
+    ///
+    /// The queue holds at most [`DIRECT_PULL_QUEUE_MAX_BYTES`]; a caller that
+    /// falls behind loses the oldest messages. Returns `None` once the queue is
+    /// closed, as it is inside `x0xd`.
     pub async fn recv(&self) -> Option<DirectMessage> {
-        let mut rx = self.internal_rx.lock().await;
-        rx.recv().await
+        self.pull_queue.recv().await
+    }
+
+    /// Close the pull queue and free what it holds. Later messages are not
+    /// queued and [`Self::recv`] returns `None`. Subscribers are unaffected.
+    pub(crate) fn close_pull_queue(&self) {
+        self.pull_queue.close();
+    }
+
+    /// Messages and bytes held by the pull queue.
+    #[cfg(test)]
+    pub(crate) fn pull_queue_usage_for_test(&self) -> (usize, usize) {
+        let state = self.pull_queue.state();
+        (state.messages.len(), state.bytes)
     }
 
     /// Encode a direct message for transmission.
@@ -3475,6 +3597,133 @@ mod tests {
         assert_eq!(rx.recv().await.unwrap().payload, vec![3]);
         assert_eq!(rx.take_evicted(), 3);
         assert_eq!(rx.take_evicted(), 0);
+    }
+
+    async fn deliver(dm: &DirectMessaging, payload: Vec<u8>) {
+        dm.handle_incoming(
+            MachineId([6; 32]),
+            AgentId([5; 32]),
+            payload,
+            true,
+            None,
+            None,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn closed_pull_queue_retains_nothing_and_subscribers_still_receive() {
+        let dm = DirectMessaging::new();
+        deliver(&dm, vec![0; 40 * 1024]).await;
+        assert_eq!(dm.pull_queue_usage_for_test().0, 1);
+
+        dm.close_pull_queue();
+        assert_eq!(dm.pull_queue_usage_for_test(), (0, 0));
+
+        let mut rx = dm.subscribe();
+        for idx in 0_u32..10_000 {
+            let mut payload = vec![0; 40 * 1024];
+            payload[..4].copy_from_slice(&idx.to_be_bytes());
+            deliver(&dm, payload).await;
+            let got = rx.try_recv().expect("subscriber receives every DM");
+            assert_eq!(got.payload[..4], idx.to_be_bytes());
+            assert_eq!(dm.pull_queue_usage_for_test(), (0, 0));
+        }
+        assert!(dm.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn closing_the_pull_queue_wakes_a_waiting_recv() {
+        let dm = Arc::new(DirectMessaging::new());
+        let waiter = tokio::spawn({
+            let dm = Arc::clone(&dm);
+            async move { dm.recv().await }
+        });
+        tokio::task::yield_now().await;
+        dm.close_pull_queue();
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("recv returns")
+            .expect("join");
+        assert!(got.is_none());
+    }
+
+    #[tokio::test]
+    async fn library_agent_recv_direct_delivers_and_byte_cap_holds() {
+        const MESSAGE: usize = 4 * 1024 * 1024;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent = crate::Agent::builder()
+            .with_identity_dir(dir.path())
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .with_agent_cert_path(dir.path().join("agent.cert"))
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .with_peer_cache_disabled()
+            .build()
+            .await
+            .expect("agent");
+        assert!(agent.network().is_none(), "this test must open no network");
+        let dm = agent.direct_messaging_for_test();
+
+        deliver(dm, b"hello".to_vec()).await;
+        let got = agent.recv_direct().await.expect("recv_direct delivers");
+        assert_eq!(got.payload, b"hello");
+
+        for idx in 0_u32..400 {
+            let mut payload = vec![0; MESSAGE];
+            payload[..4].copy_from_slice(&idx.to_be_bytes());
+            deliver(dm, payload).await;
+            let (messages, bytes) = dm.pull_queue_usage_for_test();
+            assert!(messages >= 1);
+            assert!(bytes >= messages * MESSAGE);
+            assert!(bytes <= DIRECT_PULL_QUEUE_MAX_BYTES, "{bytes} bytes held");
+        }
+
+        // Per-message overhead leaves room for three 4 MiB payloads, not four.
+        for expected in 397_u32..400 {
+            let got = agent.recv_direct().await.expect("newest messages survive");
+            assert_eq!(got.payload[..4], expected.to_be_bytes());
+        }
+        assert_eq!(dm.pull_queue_usage_for_test(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn pull_queue_bounds_message_count_and_refuses_an_oversized_message() {
+        let queue = DirectPullQueue::new(2, 4096);
+        let msg = |payload| DirectMessage::new(AgentId([5; 32]), MachineId([6; 32]), payload);
+        for idx in 0_u8..3 {
+            queue.push_drop_oldest(msg(vec![idx]));
+        }
+        queue.push_drop_oldest(msg(vec![9; 4096]));
+        assert_eq!(queue.recv().await.unwrap().payload, vec![1]);
+        assert_eq!(queue.recv().await.unwrap().payload, vec![2]);
+        assert_eq!(queue.state().bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_pull_receivers_each_get_a_message() {
+        let dm = Arc::new(DirectMessaging::new());
+        let waiters: Vec<_> = (0..4)
+            .map(|_| {
+                let dm = Arc::clone(&dm);
+                tokio::spawn(async move { dm.recv().await })
+            })
+            .collect();
+        tokio::task::yield_now().await;
+        for idx in 0_u8..4 {
+            deliver(&dm, vec![idx]).await;
+        }
+        let mut got = Vec::new();
+        for waiter in waiters {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+                .await
+                .expect("no lost wakeup")
+                .expect("join")
+                .expect("message");
+            got.push(msg.payload[0]);
+        }
+        got.sort_unstable();
+        assert_eq!(got, vec![0, 1, 2, 3]);
     }
 
     #[tokio::test]

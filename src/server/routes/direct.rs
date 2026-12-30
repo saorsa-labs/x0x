@@ -1889,6 +1889,9 @@ pub(super) fn dm_error_status_code(e: &x0x::dm::DmError) -> (StatusCode, &'stati
         // "you reused an idempotency key; pick a new one or resend the
         // original bytes". Retrying this one is guaranteed to fail.
         x0x::dm::DmError::IdempotencyConflict(_) => (StatusCode::CONFLICT, "idempotency_conflict"),
+        x0x::dm::DmError::RecipientRefusedPayload { .. } => {
+            (StatusCode::CONFLICT, "recipient_refused_payload")
+        }
         x0x::dm::DmError::Timeout { .. } => (StatusCode::GATEWAY_TIMEOUT, "timeout"),
         x0x::dm::DmError::PeerLikelyOffline { .. } => {
             (StatusCode::BAD_GATEWAY, "peer_likely_offline")

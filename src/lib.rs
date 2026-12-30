@@ -18687,6 +18687,11 @@ impl Agent {
     ///
     /// The received [`DirectMessage`] containing sender, payload, and timestamp.
     ///
+    /// Undrained messages are held up to
+    /// [`DIRECT_PULL_QUEUE_MAX_BYTES`](direct::DIRECT_PULL_QUEUE_MAX_BYTES).
+    /// Past that the oldest are dropped, so call this in a loop or use
+    /// [`subscribe_direct()`](Self::subscribe_direct).
+    ///
     /// # Example
     ///
     /// ```rust,ignore
@@ -18892,12 +18897,19 @@ impl Agent {
 
     /// Internal helper for receiving direct messages.
     ///
-    /// Reads from the `DirectMessaging` internal channel, which is fed by
+    /// Reads from the `DirectMessaging` pull queue, which is fed by
     /// the background `start_direct_listener` task. This ensures there is
     /// only ONE consumer of `network.recv_direct()` (the listener), avoiding
     /// message-stealing races.
     async fn recv_direct_inner(&self) -> Option<direct::DirectMessage> {
         self.direct_messaging.recv().await
+    }
+
+    /// Close the queue behind [`recv_direct()`](Self::recv_direct). `x0xd`
+    /// reads only through [`subscribe_direct()`](Self::subscribe_direct), so
+    /// nothing there would ever drain it.
+    pub(crate) fn close_direct_pull_queue(&self) {
+        self.direct_messaging.close_pull_queue();
     }
 
     /// Subscribe to direct messages.
@@ -34341,6 +34353,12 @@ impl TaskListHandle {
         self.sync.cancel_sync_and_drain().await;
     }
 
+    /// Cancel sync loops, drain any in-flight receive section, and unsubscribe
+    /// this list's gossip topics when no other local subscriber remains.
+    pub async fn cancel_sync_drain_and_unsubscribe(&self) {
+        self.sync.cancel_sync_drain_and_unsubscribe().await;
+    }
+
     /// Generate a fresh per-replica epoch at handle construction.
     ///
     /// Uses a CSPRNG incarnation nonce (64-bit random from `OsRng`) so a
@@ -36589,6 +36607,22 @@ impl KvStoreHandle {
             .and_then(kv::snapshot_fence::StoreOpenLease::begin_retire);
         self.sync.invalidate_secure_context();
         self.sync.cancel_sync_and_drain().await;
+        if let Some(retirement) = retirement {
+            retirement.complete();
+        }
+    }
+
+    /// Retire and drain this store, permanently revoke its snapshot
+    /// persistence, and unsubscribe its gossip topics when no other local
+    /// subscriber remains.
+    pub async fn retire_and_unsubscribe(&self) {
+        let retirement = self
+            .snapshot_lease
+            .as_ref()
+            .and_then(kv::snapshot_fence::StoreOpenLease::begin_retire);
+        self.sync.invalidate_secure_context();
+        self.sync.cancel_sync_drain_and_unsubscribe().await;
+        self.sync.revoke_persistence();
         if let Some(retirement) = retirement {
             retirement.complete();
         }
@@ -39513,6 +39547,7 @@ mod tests {
             crate::history::classify::KV_STORE_DELTA_DM_PREFIX,
             crate::share_grant::SHARE_GRANT_DM_PREFIX,
             crate::share_grant::names::SHARE_GRANT_V2_DM_PREFIX,
+            crate::share_grant::supersedes::SHARE_GRANT_V3_DM_PREFIX,
             crate::history::classify::GROUP_PUBLIC_MESSAGE_DM_PREFIX,
             crate::exec::EXEC_DM_PREFIX,
             b"X0X-GROUP-PREDECESSOR-RELAY-V1\n".as_slice(),

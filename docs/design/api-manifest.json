@@ -1,5 +1,5 @@
 {
-  "endpoint_count": 272,
+  "endpoint_count": 274,
   "endpoints": [
     {
       "category": "status",
@@ -4039,6 +4039,16 @@
     },
     {
       "category": "tasks",
+      "cli_name": "tasks delete",
+      "description": "Delete a local task list, unsubscribe its gossip topics, and remove local state",
+      "method": "DELETE",
+      "path": "/task-lists/:id",
+      "request": {
+        "kind": "none"
+      }
+    },
+    {
+      "category": "tasks",
       "cli_name": "tasks show",
       "description": "Show tasks in list",
       "method": "GET",
@@ -4145,6 +4155,16 @@
           }
         ],
         "kind": "fields"
+      }
+    },
+    {
+      "category": "stores",
+      "cli_name": "store delete",
+      "description": "Delete a local key-value store, unsubscribe its gossip topics, and remove local state",
+      "method": "DELETE",
+      "path": "/stores/:id",
+      "request": {
+        "kind": "none"
       }
     },
     {
@@ -4766,6 +4786,12 @@
             "in": "body",
             "name": "include_names",
             "required": false
+          },
+          {
+            "cli": "json-doc",
+            "in": "body",
+            "name": "supersedes",
+            "required": false
           }
         ],
         "kind": "fields"
@@ -4784,7 +4810,7 @@
     {
       "category": "grants",
       "cli_name": "grant renew",
-      "description": "Renew an issued share grant: sign a new grant with the same grantee, agents and caps, valid from now (at most 90 days), and deliver it",
+      "description": "Renew an issued share grant: sign a new grant with the same grantee, agents and caps, valid from now (at most 90 days), that names the old one in `supersedes`, and deliver it. The old grant stays valid to its own expiry",
       "method": "POST",
       "path": "/grants/:id/renew",
       "request": {

@@ -26,7 +26,12 @@ Docs are in `docs/` (start with `docs/api-reference.md`); test detail is in
   `python3 scripts/dev/test-isolated.py nextest --all-features -- -E 'test(name)'`
   (Linux network namespace; macOS and Windows fail closed). Plain `cargo test`
   or `cargo nextest run` is only for a selector confirmed to open no network.
-- Linux cross-build: `cargo zigbuild --release --target x86_64-unknown-linux-gnu --bin x0xd`.
+- Linux cross-build: `just build-linux`.
+- Measure memory only on `--features jemalloc` builds (`just build`,
+  `just build-release`), as released on Linux and macOS. `profile-heap` and
+  `--all-features` install dhat instead; use `just build-profile-heap` for
+  call sites only. `GET /status` `allocator.name` must read `"jemalloc"`
+  (dhat builds read `"system"`).
 - Changes land on `main` through release trains, not single PRs: locally
   checked PRs are bundled into one `train/<N>` PR. Read `docs/release-train.md`.
 - Local gate: macOS checks on David's Mac; the full Linux suite on the studio1

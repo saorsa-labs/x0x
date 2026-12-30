@@ -1,6 +1,6 @@
 //! Collaborative task list CLI commands.
 
-use crate::cli::{print_value, DaemonClient};
+use crate::cli::{encode_segment, print_value, DaemonClient};
 use anyhow::Result;
 
 /// `x0x tasks [list]` — GET /task-lists
@@ -18,6 +18,13 @@ pub async fn create(client: &DaemonClient, name: &str, topic: &str) -> Result<()
     let resp = client.post("/task-lists", &body).await?;
     print_value(client.format(), &resp);
     Ok(())
+}
+
+/// `x0x tasks delete` — DELETE /task-lists/:id
+pub async fn delete(client: &DaemonClient, list_id: &str) -> Result<()> {
+    client
+        .run_delete(&format!("/task-lists/{}", encode_segment(list_id)?))
+        .await
 }
 
 /// `x0x tasks show` — GET /task-lists/:id/tasks
@@ -117,5 +124,16 @@ mod tests {
         let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
         let result = show(&client, "list-1").await;
         assert!(result.is_ok(), "show should succeed: {:?}", result);
+    }
+
+    #[tokio::test]
+    async fn delete_calls_task_list_delete_route() {
+        let (url, _shutdown, captured) =
+            start_capturing_mock_server(serde_json::json!({"ok": true, "id": "list-1"})).await;
+        let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
+        delete(&client, "list-1").await.unwrap();
+        let reqs = captured.lock().unwrap().clone();
+        let (path, _) = reqs.iter().find(|(path, _)| path != "/health").unwrap();
+        assert_eq!(path, "/task-lists/list-1");
     }
 }

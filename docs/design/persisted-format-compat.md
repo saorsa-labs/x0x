@@ -194,7 +194,8 @@ HEAD adds `GroupSigned` (5) and `TreeKemEncrypted` (6).
 | Agent KEM key | `agent_kem.key` | bincode | No | SAFE | |
 | Announce-blob cache | `announce-blob-cache.bin` | bincode `Vec<CachedBlob>` | No | SAFE | A load failure is non-fatal |
 | Share grants | `share-grants.bin` (`X0SG`) | magic + bincode | New in 0.46 | n/a | Latent: no body version; future `ShareGrant` fields need a new magic |
-| Share-grant outbox | `share-grant-outbox.bin` (`X0GO`) | magic + bincode | New in 0.46 | n/a | Same latent hazard |
+| Share-grant outbox | `share-grant-outbox.bin` (`X0GO`, or `X0G2` while it holds a renewal with a `supersedes` link) | magic + bincode | New in 0.46 | n/a | Same latent hazard. **Downgrade:** a build without `X0G2` leaves such a file as it is and queues nothing until the upgrade |
+| Share-grant `supersedes` links | `share-grant-links.bin` (`X0SL`) | magic + bincode | New | n/a | A separate file, so `share-grants.bin` keeps its format. Older builds ignore it. A load failure loses only the links |
 | TreeKEM state | `treekem/<gid>.snap`, `.journal`, `.hsjournal`; `member-key-packages.json` | postcard (positional); JSON | No (types and codec functions identical) | SAFE | |
 | MLS groups | `mls_groups.bin` | n/a | Never written in either version | n/a | |
 | History | `history.db` | sqlite, `SCHEMA_VERSION = 4` in both | Only a connection-local TEMP table | SAFE | |

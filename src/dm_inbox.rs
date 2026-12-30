@@ -49,11 +49,12 @@ pub const GROUP_PREDECESSOR_RELAY_DM_PREFIX: &[u8] = b"X0X-GROUP-PREDECESSOR-REL
 ///
 /// `PUBLIC_GROUP_BOOTSTRAP_DM_PREFIX` is defined in the server layer; its
 /// literal is repeated here and pinned equal by a server-side test.
-pub(crate) const PRODUCTION_TYPED_DM_PREFIXES: [&[u8]; 24] = [
+pub(crate) const PRODUCTION_TYPED_DM_PREFIXES: [&[u8]; 25] = [
     crate::exec::EXEC_DM_PREFIX,
     GROUP_PREDECESSOR_RELAY_DM_PREFIX,
     crate::share_grant::SHARE_GRANT_DM_PREFIX,
     crate::share_grant::names::SHARE_GRANT_V2_DM_PREFIX,
+    crate::share_grant::supersedes::SHARE_GRANT_V3_DM_PREFIX,
     crate::history::classify::GROUP_PUBLIC_MESSAGE_DM_PREFIX,
     crate::history::classify::KV_STORE_DELTA_DM_PREFIX,
     b"X0X-PUBLIC-GROUP-BOOTSTRAP-V2\n",
@@ -2580,6 +2581,7 @@ pub fn is_internal_plumbing_payload(payload: &[u8]) -> bool {
 pub(crate) fn is_share_grant_typed_payload(payload: &[u8]) -> bool {
     payload.starts_with(crate::share_grant::SHARE_GRANT_DM_PREFIX)
         || payload.starts_with(crate::share_grant::names::SHARE_GRANT_V2_DM_PREFIX)
+        || payload.starts_with(crate::share_grant::supersedes::SHARE_GRANT_V3_DM_PREFIX)
 }
 
 /// Whether `agent_id` is exempt from the pre-decrypt stranger DM rate limit
@@ -2801,17 +2803,24 @@ pub(crate) enum TypedRouteOutcome {
     NoPrefix,
 }
 
-/// What a typed-route handler reports once it has durably recorded a payload.
+/// What a typed-route handler reports once it has decided on a payload.
 ///
-/// Mirrors the history store's own vocabulary deliberately: these are the two
-/// outcomes that prove exactly one durable record exists for the request, and
-/// they are the only two that let the inbox emit a v2 ACK.
+/// `Inserted` and `Duplicate` mirror the history store's own vocabulary
+/// deliberately: they are the two outcomes that prove exactly one durable
+/// record exists for the request, and the only two that let the inbox emit an
+/// accepting v2 ACK.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DmTypedPayloadCompletion {
     /// Newly recorded in the handler's durable store.
     Inserted,
     /// Already present — an idempotent replay of the same logical request.
     Duplicate,
+    /// Refused for good and not recorded. The inbox answers
+    /// [`DmAckOutcome::PayloadRefused`] with this code, and only when the
+    /// sender's trust decision is `Accept` and `silent_reject` is off;
+    /// otherwise the ACK is withheld. A handler reports a refusal that a
+    /// later retry could reverse as `Err`, not as this.
+    Refused(&'static str),
 }
 
 /// Outcome a handler sends back on [`DmTypedPayload::completion`]. `Err`
@@ -5844,6 +5853,37 @@ impl InboxPipeline {
                 )
                 .await;
             let completion = match decision {
+                Ok(DmTypedPayloadCompletion::Refused(code)) => {
+                    // Not cached: a replay asks the handler again, so it is
+                    // judged under the sender's trust and the store's state
+                    // at that time.
+                    if self.silent_reject || admission.beyond_dm() != TrustDecision::Accept {
+                        return DurableAckDecision::Withheld("typed_handler_refused");
+                    }
+                    tracing::info!(
+                        target: "dm.trace",
+                        stage = "inbound_durable_typed_refused",
+                        request_id = %hex::encode(request_id),
+                        sender = %crate::logging::LogAgentId::from(&sender_agent_id),
+                        code,
+                        "typed-route handler refused the payload for good; refusal ACK sent"
+                    );
+                    let _ = self
+                        .publish_ack_for_protocol(
+                            sender_agent_id,
+                            request_id,
+                            DmAckOutcome::PayloadRefused {
+                                code: code.to_string(),
+                            },
+                            envelope.protocol_version,
+                            ack_legacy_bus,
+                        )
+                        .await;
+                    return DurableAckDecision::Acked {
+                        protocol_version: envelope.protocol_version,
+                        accepted: false,
+                    };
+                }
                 Ok(completion) => completion,
                 Err(stage) => return DurableAckDecision::Withheld(stage),
             };
@@ -6184,7 +6224,7 @@ impl InboxPipeline {
     /// - the handler reported an error;
     /// - the handler did not answer inside the budget.
     ///
-    /// Only `Inserted | Duplicate` returns `Ok`.
+    /// `Ok` is the handler's own answer: recorded, or refused for good.
     async fn dispatch_durable_typed_route(
         &self,
         sender_agent_id: AgentId,
@@ -8343,6 +8383,100 @@ pub(crate) mod tests {
         );
     }
 
+    /// Deliver one share-grant typed DM whose handler always refuses.
+    /// Returns the decision and the ACK that reached the sender's topic.
+    async fn refused_grant_delivery(
+        trust: TrustDecision,
+        silent_reject: bool,
+    ) -> (DurableAckDecision, Option<DmAckOutcome>) {
+        let sender = test_keypair();
+        let machine = MachineId([0xD9; 32]);
+        let mut harness = make_inbox_harness(&sender, Some(machine), None).await;
+        let _service = attach_history(&mut harness);
+        harness.pipeline.silent_reject = silent_reject;
+        let (tx, mut rx) = mpsc::channel::<DmTypedPayload>(8);
+        harness.pipeline.typed_payload_routes = vec![DmTypedPayloadRoute {
+            durable_completion: true,
+            prefix: crate::share_grant::SHARE_GRANT_DM_PREFIX.to_vec(),
+            sender: tx,
+            validator: None,
+        }];
+        let handler = tokio::spawn(async move {
+            while let Some(typed) = rx.recv().await {
+                if let Some(done) = typed.completion {
+                    let _ = done.send(Ok(DmTypedPayloadCompletion::Refused(
+                        "recipient_store_full",
+                    )));
+                }
+            }
+        });
+        let mut acks = watch_acks_to(&harness, &sender).await;
+        let payload = [crate::share_grant::SHARE_GRANT_DM_PREFIX, b"grant"].concat();
+        let envelope = signed_durable_envelope(&harness, &sender, machine, 0x5C, &payload);
+        let key = envelope.dedupe_key();
+        let decision = harness
+            .pipeline
+            .handle_payload_durable(
+                envelope,
+                payload,
+                trust,
+                machine,
+                true,
+                sender.public_key().as_bytes().to_vec(),
+                false,
+            )
+            .await;
+        assert!(
+            harness.pipeline.cache.lookup(&key).is_none(),
+            "a refusal is judged again on a replay"
+        );
+        handler.abort();
+        let ack = if matches!(decision, DurableAckDecision::Acked { .. }) {
+            Some(next_ack_outcome(&mut acks).await)
+        } else {
+            assert_no_ack(&mut acks).await;
+            None
+        };
+        (decision, ack)
+    }
+
+    /// XX-312 G4: an accepted sender gets the typed refusal, which its send
+    /// maps to `RecipientRefusedPayload`, not to "peer blocked you".
+    #[tokio::test]
+    async fn a_typed_refusal_reaches_an_accepted_sender() {
+        let (decision, ack) = refused_grant_delivery(TrustDecision::Accept, false).await;
+        assert_eq!(
+            decision,
+            DurableAckDecision::Acked {
+                protocol_version: DM_PROTOCOL_DURABLE_ACK,
+                accepted: false,
+            }
+        );
+        assert_eq!(
+            ack,
+            Some(DmAckOutcome::PayloadRefused {
+                code: "recipient_store_full".to_string()
+            })
+        );
+    }
+
+    /// Even if a handler reports a refusal, the inbox tells nobody but an
+    /// accepted sender, and nobody at all under `silent_reject`.
+    #[tokio::test]
+    async fn a_typed_refusal_is_never_told_to_strangers_or_under_silent_reject() {
+        for (trust, silent_reject) in [
+            (TrustDecision::Unknown, false),
+            (TrustDecision::AcceptWithFlag, false),
+            (TrustDecision::Accept, true),
+        ] {
+            assert_eq!(
+                refused_grant_delivery(trust, silent_reject).await,
+                (DurableAckDecision::Withheld("typed_handler_refused"), None),
+                "{trust:?} silent_reject={silent_reject}"
+            );
+        }
+    }
+
     #[test]
     fn cached_v1_completion_refuses_a_v2_request() {
         let cached = crate::dm::CachedOutcome {
@@ -9929,7 +10063,16 @@ pub(crate) mod tests {
         assert_eq!(
             conflict.first(),
             Some(&3u8),
-            "IdempotencyConflict must be appended last"
+            "IdempotencyConflict must stay variant 3"
+        );
+        let refused = postcard::to_stdvec(&DmAckOutcome::PayloadRefused {
+            code: String::new(),
+        })
+        .expect("encode refused");
+        assert_eq!(
+            refused.first(),
+            Some(&4u8),
+            "PayloadRefused must be appended last"
         );
     }
 
