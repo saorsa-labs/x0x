@@ -315,6 +315,26 @@ impl TaskListStorage {
         Ok(())
     }
 
+    /// Delete a task list's snapshot and ownership sidecar if present.
+    ///
+    /// Missing files are ignored; other I/O errors are returned.
+    pub async fn delete_task_list_if_present(
+        &self,
+        list_id: &TaskListId,
+    ) -> crate::crdt::error::Result<()> {
+        for path in [
+            self.list_file_path(list_id),
+            self.ownership_sidecar_path(list_id),
+        ] {
+            match fs::remove_file(&path).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
     fn list_file_path(&self, list_id: &TaskListId) -> PathBuf {
         self.storage_path.join(format!("{}.bin", list_id))
     }

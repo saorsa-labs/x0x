@@ -1,5 +1,5 @@
 {
-  "endpoint_count": 272,
+  "endpoint_count": 275,
   "endpoints": [
     {
       "category": "status",
@@ -4039,6 +4039,16 @@
     },
     {
       "category": "tasks",
+      "cli_name": "tasks delete",
+      "description": "Delete a local task list, unsubscribe its gossip topics, and remove local state",
+      "method": "DELETE",
+      "path": "/task-lists/:id",
+      "request": {
+        "kind": "none"
+      }
+    },
+    {
+      "category": "tasks",
       "cli_name": "tasks show",
       "description": "Show tasks in list",
       "method": "GET",
@@ -4145,6 +4155,16 @@
           }
         ],
         "kind": "fields"
+      }
+    },
+    {
+      "category": "stores",
+      "cli_name": "store delete",
+      "description": "Delete a local key-value store, unsubscribe its gossip topics, and remove local state",
+      "method": "DELETE",
+      "path": "/stores/:id",
+      "request": {
+        "kind": "none"
       }
     },
     {
@@ -4313,6 +4333,24 @@
       "path": "/files/transfers/:id",
       "request": {
         "kind": "none"
+      }
+    },
+    {
+      "category": "files",
+      "cli_name": "delete-transfer",
+      "description": "Delete transfer record",
+      "method": "DELETE",
+      "path": "/files/transfers/:id",
+      "request": {
+        "fields": [
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "delete_file",
+            "required": false
+          }
+        ],
+        "kind": "fields"
       }
     },
     {

@@ -109,30 +109,30 @@ use routes::{
     contact_requests_outbound, contact_requests_send, create_discovery_subscription,
     create_group_invite, create_group_kv_store, create_join_request, create_kv_store,
     create_mls_group, create_mls_welcome, create_named_group, create_task_list,
-    daemon_shutdown_hook, delete_contact, delete_discovery_subscription, delete_kv_value,
-    delete_machine, direct_cancel, direct_connections, direct_message_send_config, direct_receipt,
-    direct_requests_accept, direct_requests_drop, direct_requests_list, direct_send, direct_typing,
-    discover_groups, discover_groups_nearby, discovered_agent, discovered_agents,
-    discovered_machine, discovered_machines, dispatch_welcome_blob_message, dm_diagnostics,
-    enroll_device, evaluate_trust, exec_cancel, exec_diagnostics, exec_result, exec_run,
-    exec_sessions, file_accept_handler, file_reject_handler, file_request_accept_handler,
-    file_request_decline_handler, file_requests_handler, file_send_handler,
-    file_transfer_delete_handler, file_transfer_status_handler, file_transfers_handler, find_agent,
-    forward_add, forward_list, forward_remove, get_a2a_agent_card, get_agent_card,
-    get_constitution, get_constitution_json, get_group_card, get_group_join_status,
-    get_group_public_messages, get_group_state, get_group_state_commits, get_kv_value,
-    get_mls_group, get_named_group, get_named_group_members, get_onboard, get_profile,
-    get_sync_devices, gossip_diagnostics, group_membership_lock, groups_diagnostics,
-    handle_control_blob_message, handle_file_message, health, history_diagnostics, history_list,
-    history_message, history_policy, history_purge, history_retain, history_scopes, history_search,
-    history_stats, identity_revocations, identity_revoke, import_agent_card, import_group_card,
-    ingest_public_message, introduction, join_group_via_invite, join_kv_store, leave_group,
-    list_contacts, list_discovery_subscriptions, list_join_requests, list_kv_keys, list_kv_stores,
-    list_machines, list_mls_groups, list_named_groups, list_revocations, list_task_lists,
-    list_tasks, listener_restart_context, load_causal_approval_queue, load_named_groups_merged,
-    load_predecessor_relay_outbox, load_requester_offer_outbox, load_treekem_member_key_packages,
-    machine_for_agent_handler, machines_by_user_handler,
-    migrate_unsplit_home_suite_store_if_needed, mls_decrypt, mls_encrypt,
+    daemon_shutdown_hook, delete_contact, delete_discovery_subscription, delete_kv_store,
+    delete_kv_value, delete_machine, delete_task_list, direct_cancel, direct_connections,
+    direct_message_send_config, direct_receipt, direct_requests_accept, direct_requests_drop,
+    direct_requests_list, direct_send, direct_typing, discover_groups, discover_groups_nearby,
+    discovered_agent, discovered_agents, discovered_machine, discovered_machines,
+    dispatch_welcome_blob_message, dm_diagnostics, enroll_device, evaluate_trust, exec_cancel,
+    exec_diagnostics, exec_result, exec_run, exec_sessions, file_accept_handler,
+    file_reject_handler, file_request_accept_handler, file_request_decline_handler,
+    file_requests_handler, file_send_handler, file_transfer_delete_handler,
+    file_transfer_status_handler, file_transfers_handler, find_agent, forward_add, forward_list,
+    forward_remove, get_a2a_agent_card, get_agent_card, get_constitution, get_constitution_json,
+    get_group_card, get_group_join_status, get_group_public_messages, get_group_state,
+    get_group_state_commits, get_kv_value, get_mls_group, get_named_group, get_named_group_members,
+    get_onboard, get_profile, get_sync_devices, gossip_diagnostics, group_membership_lock,
+    groups_diagnostics, handle_control_blob_message, handle_file_message, health,
+    history_diagnostics, history_list, history_message, history_policy, history_purge,
+    history_retain, history_scopes, history_search, history_stats, identity_revocations,
+    identity_revoke, import_agent_card, import_group_card, ingest_public_message, introduction,
+    join_group_via_invite, join_kv_store, leave_group, list_contacts, list_discovery_subscriptions,
+    list_join_requests, list_kv_keys, list_kv_stores, list_machines, list_mls_groups,
+    list_named_groups, list_revocations, list_task_lists, list_tasks, listener_restart_context,
+    load_causal_approval_queue, load_named_groups_merged, load_predecessor_relay_outbox,
+    load_requester_offer_outbox, load_treekem_member_key_packages, machine_for_agent_handler,
+    machines_by_user_handler, migrate_unsplit_home_suite_store_if_needed, mls_decrypt, mls_encrypt,
     named_group_metadata_event_group_id, network_status, now_millis_u64, open_join_named_group,
     owner_agents, owner_agents_issue, owner_agents_revoke, owner_device_lose,
     owner_group_recovery_mandate, owner_machines, owner_riders_clear_vetoes, owner_riders_issue,
@@ -5145,6 +5145,7 @@ fn build_api_router(state: &Arc<AppState>) -> Router {
         )
         .route("/task-lists", get(list_task_lists))
         .route("/task-lists", post(create_task_list))
+        .route("/task-lists/:id", delete(delete_task_list))
         .route("/task-lists/:id/tasks", get(list_tasks))
         .route("/task-lists/:id/tasks", post(add_task))
         .route("/task-lists/:id/tasks/:tid", patch(update_task))
@@ -5248,6 +5249,7 @@ fn build_api_router(state: &Arc<AppState>) -> Router {
         )
         .route("/stores", get(list_kv_stores))
         .route("/stores", post(create_kv_store))
+        .route("/stores/:id", delete(delete_kv_store))
         .route("/stores/:id/join", post(join_kv_store))
         .route("/stores/:id/keys", get(list_kv_keys))
         .route("/stores/:id/:key", get(get_kv_value))

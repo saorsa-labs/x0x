@@ -768,12 +768,22 @@ const COVERED: &[CoveredEndpoint] = &[
     // ── Task lists ──────────────────────────────────────────────────────
     covered!(Get, "/task-lists", daemon_api_list_tasks),
     covered!(Post, "/task-lists", daemon_api_create_task_list),
+    covered!(
+        Delete,
+        "/task-lists/:id",
+        delete_task_list_removes_state_files_and_unsubscribes
+    ),
     covered!(Get, "/task-lists/:id/tasks", "GET /task-lists/:id/tasks"),
     covered!(Post, "/task-lists/:id/tasks", daemon_api_add_task),
     covered!(Patch, "/task-lists/:id/tasks/:tid", daemon_api_claim_task),
     // ── Key-value stores ────────────────────────────────────────────────
     covered!(Get, "/stores", "GET /stores"),
     covered!(Post, "/stores", "POST /stores"),
+    covered!(
+        Delete,
+        "/stores/:id",
+        delete_kv_store_removes_state_files_and_unsubscribes
+    ),
     covered!(
         Post,
         "/groups/:id/stores",
@@ -951,6 +961,10 @@ const COVERAGE_MARKER_SOURCES: &[(&str, &str)] = &[
     (
         "src/server/routes/network.rs",
         include_str!("../src/server/routes/network.rs"),
+    ),
+    (
+        "src/server/routes/tasks.rs",
+        include_str!("../src/server/routes/tasks.rs"),
     ),
     (
         "src/server/routes/upgrade.rs",
