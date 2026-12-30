@@ -676,6 +676,208 @@ async fn downgrade_quarantine_placeholder_older_than_48h_survives_tombstone_expi
 }
 
 #[tokio::test]
+async fn legacy_unmarked_downgrade_quarantine_placeholder_survives_upgrade_reload_and_expiry(
+) -> Result<()> {
+    let (state, _dir) = secure_endpoint_test_state().await?;
+    let owner_kp = state.agent.identity().agent_keypair();
+    let now_ms = now_millis_u64();
+    let old_ts = now_ms - 72 * HOUR_MS;
+
+    // Simulate a #1604 placeholder saved by v0.49.0–v0.73.0: default policy,
+    // empty commit_log, withdrawn = true, no downgrade_quarantined marker, and
+    // no Unknown variants remaining on disk.
+    let mut original_live =
+        build_multi_commit_group(owner_kp, "m7-legacy-unmarked-1604", old_ts, 2)?;
+    original_live.updated_at = old_ts;
+    let legacy_id = original_live.stable_group_id().to_string();
+    let mut unmarked_placeholder = legacy_safe_placeholder(&original_live);
+    unmarked_placeholder.withdrawn = true;
+    unmarked_placeholder.downgrade_quarantined = false;
+
+    let placeholder_json = serde_json::to_value(&unmarked_placeholder)?;
+    assert!(
+        placeholder_json.get("downgrade_quarantined").is_none(),
+        "pre-M7 saved placeholder must have no downgrade_quarantined field on disk"
+    );
+
+    // An ordinary PrivateSecure (GroupPolicy::default()) withdrawn tombstone has
+    // a withdrawn commit in commit_log, so it must NOT be backfilled and must expire.
+    let mut ordinary_hidden = GroupInfo::with_policy(
+        "Ordinary Hidden".to_string(),
+        "hidden".to_string(),
+        owner_kp.agent_id(),
+        hex::encode(blake3::hash(b"m7-ordinary-hidden-expired").as_bytes()),
+        x0x::groups::GroupPolicy::default(),
+    );
+    ordinary_hidden.seal_commit(owner_kp, old_ts)?;
+    ordinary_hidden.seal_withdrawal(owner_kp, now_ms - 49 * HOUR_MS)?;
+    let ordinary_hidden_id = ordinary_hidden.stable_group_id().to_string();
+
+    // A public card-only withdrawal stub has no commit_log but non-default policy,
+    // so it must NOT be backfilled and must expire.
+    let mut card_stub = build_multi_commit_group(owner_kp, "m7-card-stub-expired", old_ts, 0)?;
+    card_stub.withdrawn = true;
+    card_stub.commit_log.clear();
+    card_stub.shared_secret = None;
+    card_stub.updated_at = now_ms - 49 * HOUR_MS;
+    let card_stub_id = card_stub.stable_group_id().to_string();
+
+    let saved = serde_json::json!({
+        legacy_id.clone(): placeholder_json,
+        ordinary_hidden_id.clone(): serde_json::to_value(&ordinary_hidden)?,
+        card_stub_id.clone(): serde_json::to_value(&card_stub)?,
+    });
+    tokio::fs::write(&state.named_groups_path, serde_json::to_vec(&saved)?).await?;
+
+    let mut loaded =
+        load_named_groups_merged(&state.named_groups_path, &state.home_suite_groups_path).await?;
+    assert_eq!(compact_loaded_withdrawn_tombstones(&mut loaded), 0);
+
+    let backfilled = loaded
+        .get(&legacy_id)
+        .expect("legacy unmarked #1604 placeholder loaded");
+    assert!(backfilled.withdrawn);
+    assert!(
+        backfilled.downgrade_quarantined,
+        "load must backfill downgrade_quarantined on unmarked v0.49–v0.73 placeholders"
+    );
+    assert_eq!(backfilled.updated_at, old_ts);
+    assert_eq!(backfilled.state_hash, original_live.state_hash);
+    assert!(
+        !loaded[&ordinary_hidden_id].downgrade_quarantined,
+        "ordinary PrivateSecure tombstone with withdrawal commit must not be marked"
+    );
+    assert!(
+        !loaded[&card_stub_id].downgrade_quarantined,
+        "public card-only withdrawal stub must not be marked"
+    );
+
+    {
+        let mut groups = state.named_groups.write().await;
+        *groups = loaded;
+    }
+
+    assert_eq!(
+        expire_withdrawn_group_tombstones_at(&state, now_ms).await,
+        2,
+        "ordinary hidden tombstone and public card stub expire; legacy #1604 placeholder survives"
+    );
+
+    {
+        let groups = state.named_groups.read().await;
+        assert!(!groups.contains_key(&ordinary_hidden_id));
+        assert!(!groups.contains_key(&card_stub_id));
+        let kept = groups
+            .get(&legacy_id)
+            .expect("legacy #1604 placeholder must survive expiry");
+        assert!(kept.withdrawn);
+        assert!(kept.downgrade_quarantined);
+        assert_eq!(kept.updated_at, old_ts);
+        assert_eq!(kept.state_hash, original_live.state_hash);
+    }
+
+    let reloaded_after_expiry =
+        load_named_groups_merged(&state.named_groups_path, &state.home_suite_groups_path).await?;
+    assert!(!reloaded_after_expiry.contains_key(&ordinary_hidden_id));
+    assert!(!reloaded_after_expiry.contains_key(&card_stub_id));
+    let disk_kept = reloaded_after_expiry
+        .get(&legacy_id)
+        .expect("legacy #1604 placeholder must remain on disk after expiry");
+    assert!(disk_kept.withdrawn);
+    assert!(disk_kept.downgrade_quarantined);
+    assert_eq!(disk_kept.updated_at, old_ts);
+
+    let app = m7_router(&state);
+    let session = state.sessions.issue();
+    let pre_downgrade_card = original_live
+        .to_signed_group_card_at(owner_kp, now_ms)?
+        .expect("public card");
+    let (imp_status, _) = post_json(
+        &app,
+        &session,
+        "/groups/cards/import",
+        serde_json::to_value(&pre_downgrade_card)?,
+    )
+    .await?;
+    assert_eq!(
+        imp_status,
+        StatusCode::CONFLICT,
+        "surviving legacy #1604 placeholder must keep blocking card reinstall"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn tombstone_expiry_removes_treekem_journals_before_persisting_absence() -> Result<()> {
+    let (state, _dir) = secure_endpoint_test_state().await?;
+    let owner_kp = state.agent.identity().agent_keypair();
+    let now_ms = now_millis_u64();
+
+    let mut clean = build_multi_commit_group(
+        owner_kp,
+        "m7-journal-clean-expire",
+        now_ms - 55 * HOUR_MS,
+        1,
+    )?;
+    clean.seal_withdrawal(owner_kp, now_ms - 49 * HOUR_MS)?;
+    let clean_id = clean.stable_group_id().to_string();
+
+    let mut blocked =
+        build_multi_commit_group(owner_kp, "m7-journal-blocked", now_ms - 55 * HOUR_MS, 1)?;
+    blocked.seal_withdrawal(owner_kp, now_ms - 49 * HOUR_MS)?;
+    let blocked_id = blocked.stable_group_id().to_string();
+
+    let outcome = persist_named_groups_mutation(&state, |groups| {
+        groups.insert(clean_id.clone(), clean.clone());
+        groups.insert(blocked_id.clone(), blocked.clone());
+        true
+    })
+    .await?;
+    assert_eq!(outcome, AtomicWriteOutcome::Durable);
+
+    let clean_journal = state.treekem_dir.join(format!("{clean_id}.journal"));
+    let clean_hsjournal = state.treekem_dir.join(format!("{clean_id}.hsjournal"));
+    tokio::fs::write(&clean_journal, b"stale-journal").await?;
+    tokio::fs::write(&clean_hsjournal, b"stale-hsjournal").await?;
+
+    // A non-empty directory at the journal path makes unlink fail, proving
+    // expiry refuses to persist absence while a journal cannot be removed.
+    let blocked_journal = state.treekem_dir.join(format!("{blocked_id}.journal"));
+    tokio::fs::create_dir_all(blocked_journal.join("nonempty")).await?;
+
+    assert_eq!(
+        expire_withdrawn_group_tombstones_at(&state, now_ms).await,
+        1,
+        "only the group whose TreeKEM journals unlinked cleanly may expire"
+    );
+    assert!(!state.named_groups.read().await.contains_key(&clean_id));
+    assert!(!tokio::fs::try_exists(&clean_journal).await?);
+    assert!(!tokio::fs::try_exists(&clean_hsjournal).await?);
+    assert!(
+        state.named_groups.read().await.contains_key(&blocked_id),
+        "tombstone with unremovable journal must stay present in memory"
+    );
+    let reloaded =
+        load_named_groups_merged(&state.named_groups_path, &state.home_suite_groups_path).await?;
+    assert!(!reloaded.contains_key(&clean_id));
+    assert!(
+        reloaded.contains_key(&blocked_id),
+        "tombstone with unremovable journal must stay present on disk"
+    );
+
+    // Once the journal can be unlinked, the next expiry pass removes it and expires the tombstone.
+    tokio::fs::remove_dir_all(&blocked_journal).await?;
+    tokio::fs::write(&blocked_journal, b"stale-journal-now-removable").await?;
+    assert_eq!(
+        expire_withdrawn_group_tombstones_at(&state, now_ms).await,
+        1
+    );
+    assert!(!tokio::fs::try_exists(&blocked_journal).await?);
+    assert!(!state.named_groups.read().await.contains_key(&blocked_id));
+    Ok(())
+}
+
+#[tokio::test]
 async fn retired_advertised_home_tombstone_survives_expiry_until_replacement_pointer_supersedes_it(
 ) -> Result<()> {
     let dir = tempfile::tempdir()?;

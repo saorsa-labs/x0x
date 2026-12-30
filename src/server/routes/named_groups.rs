@@ -35554,11 +35554,7 @@ fn collect_expired_withdrawn_tombstone_groups(
     let mut by_stable: HashMap<&str, (bool, bool, u64)> = HashMap::new();
     for (key, info) in groups {
         let stable = info.stable_group_id();
-        // #1604 downgrade-quarantine placeholders must stay present past 48 h to
-        // keep blocking reinstall/refresh on a downgraded build, and a retired
-        // Home tombstone must stay while the stored owner-sync ("home") pointer
-        // still names it so effective_canonical_home / canonical_pointer_is_retired
-        // keep proving its retirement until a replacement pointer supersedes it.
+        // Keep #1604 quarantine placeholders and any retired Home still named by the stored pointer (A06).
         let exempt = info.downgrade_quarantined
             || canonical_home_id.is_some_and(|canonical| {
                 key.as_str() == canonical
@@ -35583,6 +35579,14 @@ fn collect_expired_withdrawn_tombstone_groups(
         })
         .map(|(stable, _)| stable.to_string())
         .collect()
+}
+
+fn sync_treekem_dir_if_present(treekem_dir: &FsPath) -> std::io::Result<()> {
+    match sync_dir_contents(treekem_dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 async fn prune_idle_group_membership_locks<'a>(
@@ -35633,11 +35637,9 @@ pub(in crate::server) async fn expire_withdrawn_group_tombstones_at(
         return 0;
     }
 
-    // Lock order (see `OwnerSyncStore::canonical_home_gate`): acquire the
-    // canonical-Home read gate and read the stored pointer before taking any
-    // per-group membership lock, and hold the gate through
-    // `persist_named_groups_mutation` so a concurrent HomePointer commit
-    // cannot name a retiring Home between this read and tombstone removal.
+    // Lock order (`OwnerSyncStore::canonical_home_gate`): take the read gate
+    // before per-group membership locks and hold it across persist to serialize
+    // with HomePointer commits.
     let canonical_gate = match state.owner_sync.as_ref() {
         Some(sync) => Some(sync.store().canonical_home_gate_read().await),
         None => None,
@@ -35651,10 +35653,8 @@ pub(in crate::server) async fn expire_withdrawn_group_tombstones_at(
         }
     }
 
-    // Acquire each candidate's membership lock(s) via non-blocking try_lock_owned()
-    // before persist_named_groups_mutation so expiry preserves the global
-    // group_membership_lock -> named_groups_persistence_lock order without
-    // deadlock and defers any group whose mutation/teardown is still running.
+    // Non-blocking try_lock_owned preserves membership -> persistence lock
+    // order and defers groups with an in-flight mutation.
     let mut created_lock_keys: HashSet<String> = HashSet::new();
     let candidate_locks: Vec<(String, Vec<Arc<Mutex<()>>>)> = {
         let mut locks = state.group_membership_locks.write().await;
@@ -35712,32 +35712,123 @@ pub(in crate::server) async fn expire_withdrawn_group_tombstones_at(
     }
 
     let mut removed_entries: Vec<(String, x0x::groups::GroupInfo)> = Vec::new();
-    let outcome = persist_named_groups_mutation(state, |groups| {
-        removed_entries.clear();
-        let mut expired_stables = collect_expired_withdrawn_tombstone_groups(
-            groups,
-            now_ms,
-            canonical_home_id.as_deref(),
-        );
-        expired_stables.retain(|stable| {
-            locked_candidates.contains(stable) && !group_recovery::is_held_back(state, stable)
-        });
-        if expired_stables.is_empty() {
-            return false;
-        }
-        let keys_to_remove: Vec<String> = groups
-            .iter()
-            .filter(|(_, info)| expired_stables.contains(info.stable_group_id()))
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in keys_to_remove {
-            if let Some(info) = groups.remove(&key) {
-                removed_entries.push((key, info));
+    let outcome = {
+        let _persistence_guard = state.named_groups_persistence_lock.lock().await;
+        if let Err(err) = group_recovery::refuse_roster_write_during_failed_swap(state, None).await
+        {
+            tracing::warn!(
+                error = %err,
+                "deferring withdrawn tombstone expiry while a re-seat swap has failed"
+            );
+            Ok(AtomicWriteOutcome::NotReplaced)
+        } else {
+            let candidate_aliases_to_drop: BTreeMap<String, BTreeSet<String>> = {
+                let groups = state.named_groups.read().await;
+                let expired_stables = collect_expired_withdrawn_tombstone_groups(
+                    &groups,
+                    now_ms,
+                    canonical_home_id.as_deref(),
+                );
+                let mut by_stable: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+                for (key, info) in groups.iter() {
+                    let stable = info.stable_group_id();
+                    if !expired_stables.contains(stable)
+                        || !locked_candidates.contains(stable)
+                        || group_recovery::is_held_back(state, stable)
+                    {
+                        continue;
+                    }
+                    let aliases = by_stable.entry(stable.to_string()).or_default();
+                    aliases.insert(stable.to_string());
+                    aliases.insert(key.clone());
+                    aliases.insert(info.mls_group_id.clone());
+                }
+                by_stable
+            };
+
+            if candidate_aliases_to_drop.is_empty() {
+                Ok(AtomicWriteOutcome::NotReplaced)
+            } else if let Err(err) = sync_treekem_dir_if_present(&state.treekem_dir) {
+                tracing::warn!(
+                    dir = %state.treekem_dir.display(),
+                    error = %err,
+                    "deferring withdrawn tombstone expiry: failed to fsync treekem dir before journal removal"
+                );
+                Ok(AtomicWriteOutcome::NotReplaced)
+            } else {
+                // Remove TreeKEM journals and fsync before persisting absence so
+                // a leftover journal can never resurrect an expired tombstone
+                // (same order as `drop_local_named_group_state`).
+                let mut journal_ready: HashSet<String> = HashSet::new();
+                for (stable, aliases) in &candidate_aliases_to_drop {
+                    let mut ok = true;
+                    for alias in aliases {
+                        if treekem_journal_path_for_drop_in_dir(&state.treekem_dir, alias).is_none()
+                        {
+                            continue;
+                        }
+                        if let Err(err) = remove_group_journals_failing(
+                            &state.treekem_dir,
+                            alias,
+                            "withdrawn_tombstone_expired",
+                        )
+                        .await
+                        {
+                            tracing::warn!(
+                                group_id = %LogHexId::group(alias),
+                                error = %err,
+                                "deferring withdrawn tombstone expiry: failed to remove TreeKEM journal"
+                            );
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        journal_ready.insert(stable.clone());
+                    }
+                }
+
+                if journal_ready.is_empty() {
+                    Ok(AtomicWriteOutcome::NotReplaced)
+                } else if let Err(err) = sync_treekem_dir_if_present(&state.treekem_dir) {
+                    tracing::warn!(
+                        dir = %state.treekem_dir.display(),
+                        error = %err,
+                        "deferring withdrawn tombstone expiry: failed to fsync treekem dir after journal removal"
+                    );
+                    Ok(AtomicWriteOutcome::NotReplaced)
+                } else {
+                    persist_named_groups_mutation_unlocked(state, |groups| {
+                        removed_entries.clear();
+                        let mut expired_stables = collect_expired_withdrawn_tombstone_groups(
+                            groups,
+                            now_ms,
+                            canonical_home_id.as_deref(),
+                        );
+                        expired_stables.retain(|stable| {
+                            journal_ready.contains(stable)
+                                && !group_recovery::is_held_back(state, stable)
+                        });
+                        if expired_stables.is_empty() {
+                            return false;
+                        }
+                        let keys_to_remove: Vec<String> = groups
+                            .iter()
+                            .filter(|(_, info)| expired_stables.contains(info.stable_group_id()))
+                            .map(|(key, _)| key.clone())
+                            .collect();
+                        for key in keys_to_remove {
+                            if let Some(info) = groups.remove(&key) {
+                                removed_entries.push((key, info));
+                            }
+                        }
+                        !removed_entries.is_empty()
+                    })
+                    .await
+                }
             }
         }
-        !removed_entries.is_empty()
-    })
-    .await;
+    };
     drop(canonical_gate);
 
     if !matches!(
@@ -52308,6 +52399,24 @@ async fn write_durably(path: &FsPath, bytes: &[u8]) -> Result<()> {
         .with_context(|| format!("failed to write {}", path.display()))
 }
 
+/// Backfill `downgrade_quarantined` on `#1604` placeholders already saved by
+/// v0.49.0–v0.73.0 (before the marker existed): they load as withdrawn records
+/// with `GroupPolicy::default()` and no withdrawn commit in `commit_log`.
+fn backfill_legacy_downgrade_quarantine_markers(
+    groups: &mut HashMap<String, x0x::groups::GroupInfo>,
+) {
+    let default_policy = x0x::groups::GroupPolicy::default();
+    for info in groups.values_mut() {
+        if info.withdrawn
+            && !info.downgrade_quarantined
+            && info.policy == default_policy
+            && !info.commit_log.iter().any(|rc| rc.commit.withdrawn)
+        {
+            info.downgrade_quarantined = true;
+        }
+    }
+}
+
 pub(in crate::server) async fn load_named_groups_merged(
     named_groups_path: &FsPath,
     sidecar_path: &FsPath,
@@ -52342,6 +52451,7 @@ pub(in crate::server) async fn load_named_groups_merged(
         if let Some(data_dir) = named_groups_path.parent() {
             group_recovery::splice_authoritative_records(data_dir, &mut merged).await;
         }
+        backfill_legacy_downgrade_quarantine_markers(&mut merged);
         warn_non_canonical_member_keys(&merged);
         Ok(merged)
     })
