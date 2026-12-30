@@ -1543,6 +1543,7 @@ pub(in crate::server) struct FileOfferRequestSummary {
     pub(in crate::server) chunk_size: usize,
     pub(in crate::server) total_chunks: u64,
     pub(in crate::server) received_at_unix_ms: u64,
+    pub(in crate::server) received_at_utc: String,
     pub(in crate::server) expires_at_unix_ms: u64,
 }
 
@@ -1559,6 +1560,7 @@ impl FileOfferRequest {
             chunk_size: self.chunk_size,
             total_chunks: self.total_chunks,
             received_at_unix_ms: self.received_at_unix_ms,
+            received_at_utc: x0x_api::timestamp::format_utc_rfc3339_ms(self.received_at_unix_ms),
             expires_at_unix_ms: self.received_at_unix_ms.saturating_add(ttl_ms),
         }
     }

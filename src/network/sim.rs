@@ -2122,9 +2122,19 @@ impl SimLink {
         }
         let mut last = not_connected(&peer_id);
         for addr in candidates {
+            let pre_connected: std::collections::HashSet<PeerId> = self
+                .connected_peers()
+                .into_iter()
+                .map(|c| c.peer_id)
+                .collect();
             match self.connect_addr(addr).await {
                 Ok(conn) if conn.peer_id == peer_id => return Ok(conn),
-                Ok(_) => last = NodeError::Connection("sim: peer id mismatch".into()),
+                Ok(conn) => {
+                    if !pre_connected.contains(&conn.peer_id) {
+                        let _ = self.disconnect(&conn.peer_id);
+                    }
+                    last = NodeError::Connection("sim: peer id mismatch".into());
+                }
                 Err(e) => last = e,
             }
         }
