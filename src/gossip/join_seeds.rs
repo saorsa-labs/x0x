@@ -16,7 +16,11 @@ use saorsa_gossip_transport::GossipTransport;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::network::{NetworkNode, PeerAdmission, PLANE_HELLO_RETRY_INTERVAL, PLANE_LEGACY_GRACE};
+use crate::network::{
+    normalize_v4_mapped_addr, NetworkNode, PeerAdmission, PLANE_HELLO_RETRY_INTERVAL,
+    PLANE_LEGACY_GRACE,
+};
+use crate::seed_links::{same_seed_host, PRIMARY_SEED_PORT};
 
 pub(crate) const JOIN_SEED_VERDICT_WAIT: Duration =
     PLANE_LEGACY_GRACE.saturating_add(PLANE_HELLO_RETRY_INTERVAL);
@@ -57,16 +61,29 @@ pub(crate) fn plan_join_seeds(
     candidates: &[(SocketAddr, ant_quic::PeerId)],
     verdicts: &[PeerAdmission],
 ) -> JoinSeedPlan {
+    let pins = crate::network::dial_pin_table();
     let mut plan = JoinSeedPlan::default();
-    let mut admitted: Vec<ant_quic::PeerId> = Vec::new();
+    let mut admitted: Vec<(SocketAddr, ant_quic::PeerId)> = Vec::new();
     for ((addr, peer), verdict) in candidates.iter().zip(verdicts) {
         match verdict {
             PeerAdmission::Admitted => {
-                if !plan.seeds.contains(addr) {
+                if let Some(pos) = plan
+                    .seeds
+                    .iter()
+                    .position(|existing| same_seed_host(*existing, *addr, pins))
+                {
+                    if addr.port() == PRIMARY_SEED_PORT
+                        && plan.seeds[pos].port() != PRIMARY_SEED_PORT
+                    {
+                        plan.seeds[pos] = *addr;
+                    }
+                } else {
                     plan.seeds.push(*addr);
                 }
-                if !admitted.contains(peer) {
-                    admitted.push(*peer);
+                if !admitted.iter().any(|(existing_addr, existing_peer)| {
+                    existing_peer == peer || same_seed_host(*existing_addr, *addr, pins)
+                }) {
+                    admitted.push((*addr, *peer));
                 }
             }
             PeerAdmission::Suppressed => plan.suppressed += 1,
@@ -144,9 +161,22 @@ impl JoinCandidates {
         &mut self,
         dialled: impl IntoIterator<Item = (SocketAddr, ant_quic::PeerId)>,
     ) {
+        let pins = crate::network::dial_pin_table();
         for (addr, peer) in dialled {
-            match self.connected.iter_mut().find(|known| known.addr == addr) {
-                Some(record) => record.peer = peer,
+            match self
+                .connected
+                .iter_mut()
+                .find(|known| same_seed_host(known.addr, addr, pins))
+            {
+                Some(record) => {
+                    if normalize_v4_mapped_addr(record.addr) == normalize_v4_mapped_addr(addr)
+                        || (addr.port() == PRIMARY_SEED_PORT
+                            && record.addr.port() != PRIMARY_SEED_PORT)
+                    {
+                        record.addr = addr;
+                        record.peer = peer;
+                    }
+                }
                 None => self.connected.push(Candidate { addr, peer }),
             }
         }
@@ -157,7 +187,15 @@ impl JoinCandidates {
     }
 
     pub(crate) fn contains_addr(&self, addr: &SocketAddr) -> bool {
-        self.refused.contains(addr) || self.connected.iter().any(|known| known.addr == *addr)
+        let norm = normalize_v4_mapped_addr(*addr);
+        let pins = crate::network::dial_pin_table();
+        self.refused
+            .iter()
+            .any(|refused| normalize_v4_mapped_addr(*refused) == norm)
+            || self
+                .connected
+                .iter()
+                .any(|known| same_seed_host(known.addr, norm, pins))
     }
 
     fn drop_candidate(&mut self, addr: SocketAddr) {
@@ -195,14 +233,19 @@ impl JoinCandidates {
         admission: &A,
         shutdown: &CancellationToken,
     ) -> Option<usize> {
-        let mut usable: Vec<ant_quic::PeerId> = Vec::new();
-        for (_, peer, verdict) in self.read_verdicts(admission, false, shutdown).await? {
+        let pins = crate::network::dial_pin_table();
+        let mut usable: Vec<(SocketAddr, ant_quic::PeerId)> = Vec::new();
+        for (addr, peer, verdict) in self.read_verdicts(admission, false, shutdown).await? {
             let connected = matches!(
                 verdict,
                 PeerAdmission::Admitted | PeerAdmission::PlanePending
             );
-            if connected && !usable.contains(&peer) {
-                usable.push(peer);
+            if connected
+                && !usable.iter().any(|(existing_addr, existing_peer)| {
+                    *existing_peer == peer || same_seed_host(*existing_addr, addr, pins)
+                })
+            {
+                usable.push((addr, peer));
             }
         }
         Some(usable.len())
