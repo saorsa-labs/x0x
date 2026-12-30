@@ -39,7 +39,7 @@ Docs are in `docs/` (start with `docs/api-reference.md`); test detail is in
 - Write a comment only when code cannot express the reason: an external constraint,
   a safety invariant, or a non-obvious why.
 - Do not narrate, restate code, or record history. Version control holds history.
-- Run `/no-comments` on the diff before opening a PR.
+- Run `/no-comments` (if installed in your local Claude harness) on the diff before opening a PR.
 
 ## Architecture
 Every ID is SHA-256 of an ML-DSA-65 public key:
@@ -55,8 +55,8 @@ enable `clippy::panic`.
 
 Layers, bottom to top: `network.rs` (wraps `ant_quic::Node`; seeds in
 `DEFAULT_BOOTSTRAP_PEERS` are hints only), `gossip/`, `presence.rs`, then
-`crdt/`, `kv/`, `mls/`, `groups/`, then `server/` + `api/` (`src/api/mod.rs` is
-the endpoint registry shared by routes and CLI).
+`crdt/`, `kv/`, `mls/`, `groups/`, then `server/` + `crates/x0x-api/`
+(`crates/x0x-api/src/api/mod.rs` is the endpoint registry shared by routes and CLI).
 
 `x0x exec` is off unless the exec ACL sets `[exec].enabled = true`
 (`/etc/x0x/exec-acl.toml`; macOS `/usr/local/etc/x0x/exec-acl.toml`).
