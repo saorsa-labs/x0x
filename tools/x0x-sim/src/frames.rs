@@ -76,15 +76,15 @@ pub const VERIFY_WORKERS: u64 = 2;
 /// `[C]` PlumTree constants.
 pub const GRAFT_PRIMARY: u64 = 80 * MS;
 pub const GRAFT_FALLBACK: u64 = 120 * MS;
-/// `IHAVE` flush ticks: `WAVE2_NORMAL_COALESCE_INTERVAL`, the fast tick of Critical topics
-/// and graft timers, and `IHAVE_FLUSH_INTERVAL_MS` of sessions without Wave 2.
+/// Flusher ticks: `WAVE2_NORMAL_COALESCE_INTERVAL`, the fast tick of graft timers, and
+/// `IHAVE_FLUSH_INTERVAL_MS` of sessions without Wave 2.
 pub const COALESCE_NORMAL: u64 = 300 * MS;
 pub const FAST_TICK: u64 = 20 * MS;
 pub const COALESCE_LEGACY: u64 = 100 * MS;
 pub const MAINTAIN: u64 = 30 * SEC;
 /// `DUPLICATE_PRUNE_BACKOFF`: no graft of a pruned peer for this long.
 pub const PRUNE_BACKOFF: u64 = 10 * SEC;
-/// A duplicate triggers at most one wire PRUNE per peer in this time.
+/// A duplicate triggers at most one wire PRUNE per topic and peer in this time.
 pub const WIRE_PRUNE_EVERY: u64 = SEC;
 /// `IHAVE` targets per Normal topic and flush. Critical topics go to every lazy peer.
 pub const D_LAZY: usize = 6;

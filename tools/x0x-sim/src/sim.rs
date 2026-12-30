@@ -61,8 +61,8 @@ pub struct Link {
     pub conn: u32,
     /// Per topic: no graft of `peer` before this time (ms), after a prune.
     pub backoff: [u32; TOPICS],
-    /// Last wire PRUNE sent to `peer` (ms, plus one).
-    pub pruned_at: u32,
+    /// Per topic: last wire PRUNE sent to `peer` (ms, plus one).
+    pub pruned_at: [u32; TOPICS],
 }
 
 impl Link {
@@ -76,7 +76,7 @@ impl Link {
             since: (now / MS) as u32,
             conn: NIL,
             backoff: [0; TOPICS],
-            pruned_at: 0,
+            pruned_at: [0; TOPICS],
         }
     }
 

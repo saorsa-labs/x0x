@@ -131,11 +131,13 @@ cooldown; the identity re-announce backoff.
   period and no growth while the application limits the sender. Frames that share a link take
   turns, one datagram each. Data and ACK datagrams are lost at the same rate. The sender
   retransmits after three later datagrams or 9/8 RTT, and otherwise probes after a PTO that
-  doubles. Losses of keepalives, SWIM datagrams and beacons are applied to the window when
-  the link is next used. Losses are independent; bursts that drop a whole GSO batch are not
-  modelled. Behind the windows each node has a FIFO uplink of 20 Mbit/s. There is no traffic
-  priority. A node above 100% load builds an endless queue, so its messages arrive late or
-  never. A real node would shed background traffic instead.
+  doubles. As in the crate, the ACKs up to the one that exposes a loss grow the window
+  before the cut, and later ACKs of that flight do not. Losses of keepalives, SWIM datagrams
+  and beacons are applied to the window when the link is next used. Losses are independent;
+  bursts that drop a whole GSO batch are not modelled. Behind the windows each node has a
+  FIFO uplink of 20 Mbit/s. There is no traffic priority. A node above 100% load builds an
+  endless queue, so its messages arrive late or never. A real node would shed background
+  traffic instead.
 - *Leaf upload cap.* A token bucket of 125 KB/s with a burst of one second of rate and at
   least 64 KiB, as `upload_cap.rs` computes it. Below 25% of the burst a Leaf announces
   forwarded messages instead of pushing them (`LazyForward`), until 50% is back. Revocation
@@ -149,16 +151,23 @@ cooldown; the identity re-announce backoff.
   seed (`relay_forward`) and in its load, but do not delay its other frames.
 - *Steady flows.* Keepalives, SWIM, shuffles, presence beacons, anti-entropy digests, lease
   renewals and redials are charged as bytes per minute, not as events. They count toward
-  the load, and their losses toward the window of the link. A topic whose 60 s cache is
-  empty sends no digest.
+  the load, and their losses toward the window of the link. They bypass the rest of the link
+  state: they take no space in the window, never wait for it and do not delay other frames.
+  A topic whose 60 s cache is empty sends no digest.
+- *Whole datagrams.* The window counts datagrams of 1,200 B. Every frame starts its own, so an
+  80 B GRAFT takes a full slot and pays for a whole header. The crate counts bytes and can
+  pack small frames together. This slows bursts of control frames on a small window and
+  overstates their overhead.
 - *Key cache control.* A new session sends Hello and Capabilities. After that it returns one
   signed frame of 5,440 B per origin key that is new to it, on a 250 ms tick. When a sampled
   run or the 4,096-key cache rules out exact tracking, the model uses the expected number of
   new keys, with all origins equally likely.
-- *IHAVE batching.* Every node flushes on aligned ticks: Critical topics (identity and
-  revocations) after at most 20 ms to every lazy peer, other topics every 300 ms to six peers
-  picked once per topic and tick. Each peer gets one frame for all topics. Sessions without
-  Wave 2 get one signed frame per topic every 100 ms. Graft timers fire on the 20 ms tick.
+- *IHAVE batching.* Critical topics (identity and revocations) flush at once to every lazy
+  peer, other topics every 300 ms to six peers picked once per topic and tick. Each peer gets
+  one frame for all topics. Sessions without Wave 2 get one signed frame per topic every
+  100 ms. Graft timers fire on a 20 ms tick. Each node has a start time drawn from the seed
+  that sets the phase of all its timers, so nodes are spread over the whole interval. The
+  T1 start times were not recorded, so the model cannot replay their real phases.
   A frame of a sampled topic shares its header with the messages expected in the same tick.
 - *Not modelled in gossip.* The crate answers an IHAVE from a session without Wave 2 with an
   immediate IWANT, retries an unanswered IWANT after 500 ms and holds back a second batch to
@@ -208,9 +217,8 @@ exceeds the warmup.
 
 Byte rates from few samples are noisy; `sampling.floods_simulated` shows the count.
 The peak load of the busiest node is an upper estimate in a sampled run, because one
-sample stands for many floods that take the same path. At N = 10,000, Step 4 peaks near 1.0
-with the default budget and at 0.89 with `--budget 1e9`; the means agree. Repeat a
-peak close to 1.0 with a larger budget before acting on it. In an overloaded run, lost
+sample stands for many floods that take the same path. Repeat a peak
+close to 1.0 with a larger `--budget` before acting on it. In an overloaded run, lost
 floods also cut the traffic, so its ratios to other steps mean little.
 
 **Sybils.** 20% of Fulls withhold records. In the targeted test they also hold the ids
@@ -247,13 +255,13 @@ two rounds.
 - No constant is tuned to close a calibration miss. Read the calibration tables before
   trusting an absolute rate, and treat results at 10k to 100k as extrapolation from N = 45.
 - **The model does not reproduce the lossy T1 soak.** `t1-netem45` measured 2.06 duplicates
-  per message at a Leaf; the model gives 0.09. The CUBIC window was expected to close this
-  gap and does not. A pull reply mostly travels alone and arrives after about 30 ms, before
-  the 120 ms fallback. A test run with every window held at its 2-datagram floor gives 1.0,
-  so slower links are a candidate, but the capture has no window counters to check. Results
-  under loss are optimistic.
-- The 300 ms flush is what the crate does, and it makes `t1-base45` match worse than the
-  100 ms used before: seeds answer more pulls and send about 37% too many payloads.
+  per message at a Leaf; the model gives 0.07. Only 3 of 35 emergent metrics are within 20%.
+  The cause is not known. The CUBIC window was expected to close the gap and does not. The
+  capture has no queue-discipline, congestion-window or GRAFT-to-payload figures that could
+  tell a cause in the network from one in the test rig, so a new T1 measurement is needed.
+  Until then, treat results under loss as optimistic.
+- On the clean soak, 24 of 35 emergent metrics are within 20%. The model sends too few
+  duplicates, IHAVE and PRUNE bytes, and too much key cache control at Leaves.
 - The simulator cannot find implementation bugs, and it cannot replace the T2
   mixed-version testnet for `saorsa-gossip#165`.
 - Heal time covers detection, dial timeouts and redial from a full list of Fulls. A real node

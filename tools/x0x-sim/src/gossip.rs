@@ -22,8 +22,9 @@ const STRIPPED: u32 = 1 << 31;
 /// Tags the peer of a `GraftTimer` event armed for a fallback advertiser.
 const FALLBACK: u32 = 1 << 31;
 
-/// Lists in `Cells`: peers to graft from next, and peers that are known to hold the message.
-const FALLBACKS: usize = 0;
+/// Lists in `Cells`: the peer of the armed graft timer with its fallbacks behind it, and
+/// peers that are known to hold the message.
+const GRAFTS: usize = 0;
 const HOLDS: usize = 1;
 
 /// Flush timers of a node, as indices into `Node::announce`.
@@ -155,6 +156,21 @@ impl Flood {
         self.cells.cell(x).1[list] = self.peers.len() as u32 - 1;
     }
 
+    /// Like `enlist`, at the end of the list.
+    fn append(&mut self, x: u32, list: usize, peer: u32) {
+        let new = self.peers.len() as u32;
+        self.peers.push((peer, NIL));
+        let mut at = self.cells.head(x, list);
+        if at == NIL {
+            self.cells.cell(x).1[list] = new;
+            return;
+        }
+        while self.peers[at as usize].1 != NIL {
+            at = self.peers[at as usize].1;
+        }
+        self.peers[at as usize].1 = new;
+    }
+
     /// Notes that `peer` holds the message, while a flush of `x` can still use that.
     fn note_holder(&mut self, x: u32, peer: u32) {
         if self.cells.flags(x) & (SEEN | QUEUED[0] | QUEUED[1]) != SEEN {
@@ -163,9 +179,9 @@ impl Flood {
     }
 }
 
-/// First tick of a timer of `x` at or after `t`. All timers of a node share one phase.
-fn tick(x: u32, t: u64, every: u64) -> u64 {
-    let phase = mix(u64::from(x) ^ 0x71c) % FAST_TICK;
+/// First tick at or after `t` of a timer whose node started at `start`.
+fn tick(start: u64, t: u64, every: u64) -> u64 {
+    let phase = start % every;
     phase + t.saturating_sub(phase).div_ceil(every) * every
 }
 
@@ -179,6 +195,13 @@ fn shared(mean: f64) -> f64 {
 }
 
 impl Sim {
+    /// `[C]` `spawn_ihave_flusher` starts all its intervals at the start of the process, and
+    /// nodes start at unrelated times. The offset is far longer than any interval, so each
+    /// timer has a uniform phase while those of one node stay aligned.
+    fn started_at(&self, x: u32) -> u64 {
+        mix(mix(self.cfg.seed ^ 0x71c) ^ u64::from(x))
+    }
+
     /// Starts a flood at `origin`. The caller has already applied sampling.
     pub fn start_flood(
         &mut self,
@@ -271,21 +294,24 @@ impl Sim {
     }
 
     /// Bytes of one payload frame to `to`, and whether the outer signature is dropped.
-    /// `None` when `from` holds only `SGSS` and `to` cannot read it.
+    /// `None` when `from` holds only a stripped copy and `to` needs a signed one.
     fn payload_frame(&mut self, m: u32, from: u32, to: u32) -> Option<(u64, bool)> {
         let f = &self.floods[m as usize];
         let full = self.cfg.topic_frame[f.topic];
-        if self.cfg.single_sig != SingleSig::Send || f.topic == GROUP {
-            return Some((full, false));
-        }
+        let send = self.cfg.single_sig == SingleSig::Send && f.topic != GROUP;
         // Only a node that negotiated `CAP_SINGLE_SIG_V1` can send or read `SGSS`.
-        if !self.nodes[from as usize].old && !self.nodes[to as usize].old {
+        if send && !self.nodes[from as usize].old && !self.nodes[to as usize].old {
             return Some((full - OUTER_SIG, true));
         }
+        // A relay push can leave a stripped copy whatever the single-signature mode is, and
+        // nobody but the origin can sign it again.
         if f.cells.flags(from) & SIGNED != 0 {
             return Some((full, false));
         }
-        self.metrics.single_sig_unservable += 1;
+        // The crate's counter exists only where `SGSS` is sent.
+        if send {
+            self.metrics.single_sig_unservable += 1;
+        }
         None
     }
 
@@ -338,8 +364,16 @@ impl Sim {
 
     // ---- IHAVE flushes ----
 
+    /// Flush interval. `[C]` `critical_flush_notify` flushes Critical topics at once.
     fn flush_every(&self, slot: usize) -> u64 {
-        [FAST_TICK, self.cfg.ihave_flush, COALESCE_LEGACY][slot]
+        [0, self.cfg.ihave_flush, COALESCE_LEGACY][slot]
+    }
+
+    fn flush_at(&self, x: u32, slot: usize, ready: u64) -> u64 {
+        match self.flush_every(slot) {
+            0 => ready,
+            every => tick(self.started_at(x), ready, every),
+        }
     }
 
     /// Queues `m` for the next flush of `slot` after `ready`.
@@ -350,7 +384,7 @@ impl Sim {
         let first = queue.iter().all(|a| ready < a.ready);
         queue.push(Announce { m, ready, withheld });
         if first {
-            let t = tick(x, ready, self.flush_every(slot));
+            let t = self.flush_at(x, slot, ready);
             self.engine.at(t, Kind::Flush, x, slot as u32, 0);
         }
     }
@@ -364,7 +398,7 @@ impl Sim {
         let (mut due, later): (Vec<_>, Vec<_>) = queue.into_iter().partition(|a| a.ready <= now);
         // With nothing due, an earlier message has left and the next flush is scheduled.
         if let (Some(t), false) = (later.iter().map(|a| a.ready).min(), due.is_empty()) {
-            let t = tick(x, t, self.flush_every(slot));
+            let t = self.flush_at(x, slot, t);
             self.engine.at(t, Kind::Flush, x, slot as u32, 0);
         }
         self.nodes[x as usize].announce[slot] = later;
@@ -534,8 +568,9 @@ impl Sim {
             self.demote(x, i, topic);
         }
         let now = self.now_ms();
-        if link.pruned_at == 0 || now + 1 >= link.pruned_at + (WIRE_PRUNE_EVERY / MS) as u32 {
-            self.mesh_mut(x)[i].pruned_at = now + 1;
+        let last = link.pruned_at[topic];
+        if last == 0 || now + 1 >= last + (WIRE_PRUNE_EVERY / MS) as u32 {
+            self.mesh_mut(x)[i].pruned_at[topic] = now + 1;
             self.send_control(m, x, peer, Kind::Prune);
         }
     }
@@ -601,7 +636,7 @@ impl Sim {
     /// Whether a 30 s `maintain_degree` tick of `x` fell between two times in seconds.
     fn ticked(&self, x: u32, from: u32, to: u32) -> bool {
         let every = (MAINTAIN / SEC) as u32;
-        let phase = (mix(u64::from(x) ^ 0x3a) % u64::from(every)) as u32;
+        let phase = (mix(self.started_at(x) ^ 0x3a) % u64::from(every)) as u32;
         (from + phase) / every < (to + phase) / every
     }
 
@@ -792,6 +827,7 @@ impl Sim {
         // Every session and origin that competes for the node's cache.
         let pairs = self.mesh(x).len() * n;
         let exact = self.sample_p.iter().all(|p| *p >= 1.0);
+        let at = tick(self.started_at(x), now, KEY_CACHE_TICK);
         let conn = &mut self.quic.conns[c as usize];
         if exact && n <= 128 && pairs <= KEY_CACHE_ENTRIES {
             let bit = 1u128 << origin;
@@ -799,7 +835,6 @@ impl Sim {
                 return;
             }
             conn.keys.known |= bit;
-            let at = tick(x, now, KEY_CACHE_TICK);
             let queued = std::mem::replace(&mut conn.keys.ack_tick, at) == at;
             let p = Purpose::Repair;
             if queued {
@@ -891,16 +926,17 @@ impl Sim {
         if !self.fixed(x) {
             return base;
         }
-        // P1 #7: clamp(1.5 * SRTT + flush, 80 ms, 1 s).
+        // P1 #7: clamp(1.5 * SRTT + flush, 80 ms, 1 s). Critical topics have no flush
+        // interval, so allow one fast tick.
         let slot = if is_critical(topic) { CRITICAL } else { NORMAL };
-        let flush = self.flush_every(slot);
+        let flush = self.flush_every(slot).max(FAST_TICK);
         (self.rtt(x, peer) * 3 / 2 + flush).clamp(GRAFT_PRIMARY, SEC)
     }
 
     fn arm_graft(&mut self, m: u32, x: u32, peer: u32, base: u64, tag: u32) {
         let topic = self.floods[m as usize].topic;
         let deadline = self.engine.now + self.graft_delay(x, peer, topic, base);
-        let t = tick(x, deadline, FAST_TICK);
+        let t = tick(self.started_at(x), deadline, FAST_TICK);
         self.engine.at(t, Kind::GraftTimer, m, x, peer | tag);
     }
 
@@ -926,13 +962,14 @@ impl Sim {
                 continue;
             }
             if f.cells.flags(x) & PENDING != 0 {
-                let known = f.list(x, FALLBACKS).any(|p| p == from);
-                if !known && f.list(x, FALLBACKS).count() < MAX_FALLBACK_PEERS {
-                    f.enlist(x, FALLBACKS, from);
+                let known = f.list(x, GRAFTS).any(|p| p == from);
+                if !known && f.list(x, GRAFTS).count() <= MAX_FALLBACK_PEERS {
+                    f.append(x, GRAFTS, from);
                 }
                 continue;
             }
             f.cells.set(x, PENDING);
+            f.append(x, GRAFTS, from);
             let w = f.weight;
             if !self.nodes[x as usize].full {
                 self.metrics.graft_armed += w;
@@ -948,10 +985,11 @@ impl Sim {
             return;
         }
         let (topic, w) = (f.topic, f.weight);
-        let next = f.peers.get(f.cells.head(x, FALLBACKS) as usize).copied();
-        match next {
-            Some((_, rest)) => f.cells.cell(x).1[FALLBACKS] = rest,
-            None => f.cells.clear(x, PENDING),
+        let armed = f.peers.get(f.cells.head(x, GRAFTS) as usize);
+        f.cells.cell(x).1[GRAFTS] = armed.map_or(NIL, |e| e.1);
+        let next = f.list(x, GRAFTS).next();
+        if next.is_none() {
+            f.cells.clear(x, PENDING);
         }
         // The live counts to compare with come from Leaves.
         if !self.nodes[x as usize].full {
@@ -962,7 +1000,7 @@ impl Sim {
                 &mut m.graft_fallback
             } += w;
         }
-        if let Some((q, _)) = next {
+        if let Some(q) = next {
             self.arm_graft(m, x, q, GRAFT_FALLBACK, FALLBACK);
         }
         self.graft(x, peer, topic);
@@ -999,7 +1037,7 @@ impl Sim {
         rounds.start.resize(n + 1, 0);
         let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(n / 4);
         for x in 0..n as u32 {
-            let phase = mix(u64::from(x) ^ 0xae);
+            let phase = mix(self.started_at(x) ^ 0xae);
             let covered = self.covered(x, topic);
             let every = if covered { LEASE_RENEW_S } else { 30.0 };
             if !slice
@@ -1327,6 +1365,106 @@ mod tests {
         // A relay that holds only the stripped copy cannot serve a legacy node.
         assert_eq!(s.payload_frame(1, new[1], old[0]), None);
         assert_eq!(s.metrics.single_sig_unservable, 1);
+    }
+
+    #[test]
+    fn a_leaf_with_a_stripped_push_cannot_repair_a_peer_that_needs_the_signature() {
+        for (mode, counted) in [
+            (SingleSig::Off, 0),
+            (SingleSig::Accept, 0),
+            (SingleSig::Send, 1),
+        ] {
+            let mut s = sim(Scenario::Step1, 0.5);
+            s.cfg.single_sig = mode;
+            // Anti-entropy of a legacy node asks an upgraded Leaf on its overlay links.
+            let pair = (0..60u32).find_map(|x| {
+                let node = |x: u32| &s.nodes[x as usize];
+                let leaf = |p: &u32| !node(*p).old && s.covered(*p, APP);
+                let peer = s.mesh(x).iter().map(|l| l.peer).find(leaf);
+                peer.filter(|_| node(x).old).map(|p| (x, p))
+            });
+            let (old, leaf) = pair.expect("a legacy node linked to an upgraded Leaf");
+            let origin = (0..60).find(|&x| x != old && x != leaf).unwrap();
+            s.start_flood(origin, APP, 1.0, Probe::Background, 0, false);
+            let relay = s.nodes[leaf as usize].relays[0].peer;
+            s.on_payload(0, leaf, relay | STRIPPED, true);
+            assert_eq!(s.floods[0].cells.flags(leaf) & (SEEN | SIGNED), SEEN);
+            s.repair(0, APP, old, leaf);
+            assert_eq!(s.accounts[leaf as usize].eager_frames[APP], 0.0);
+            assert_eq!(s.metrics.single_sig_unservable, counted);
+            // The origin's own copy is signed.
+            let full = Some((TOPIC_FRAME[APP], false));
+            assert_eq!(s.payload_frame(0, origin, old), full);
+        }
+    }
+
+    #[test]
+    fn timer_phases_cover_the_interval_and_change_with_the_seed() {
+        let phases = |seed: u64, every: u64| -> Vec<u64> {
+            let mut c = Config::t1(false);
+            c.seed = seed;
+            let s = Sim::new(c);
+            (0..1_000)
+                .map(|x| tick(s.started_at(x), 0, every))
+                .collect()
+        };
+        for every in [FAST_TICK, COALESCE_LEGACY, KEY_CACHE_TICK, COALESCE_NORMAL] {
+            let p = phases(1, every);
+            assert!(p.iter().all(|&t| t < every));
+            for tenth in 0..10 {
+                let within = p.iter().filter(|&&t| t * 10 / every == tenth).count();
+                assert!((60..150).contains(&within), "{every} {tenth} {within}");
+            }
+            assert_eq!(p, phases(1, every));
+            let same = p.iter().zip(phases(2, every)).filter(|(a, b)| **a == *b);
+            assert!(same.count() < 10);
+        }
+        // One start time drives every timer of a node.
+        let fast = phases(1, FAST_TICK);
+        for every in [COALESCE_LEGACY, COALESCE_NORMAL] {
+            let aligned: Vec<u64> = phases(1, every).iter().map(|t| t % FAST_TICK).collect();
+            assert_eq!(fast, aligned);
+        }
+    }
+
+    #[test]
+    fn fallback_grafts_go_to_other_advertisers_in_order_of_arrival() {
+        let mut s = Sim::new(Config::t1(false));
+        s.start_flood(1, MACHINE, 1.0, Probe::Background, 0, false);
+        s.engine = crate::engine::Engine::default();
+        let x = 20;
+        for from in [5, 5, 6, 7, 5, 6] {
+            s.on_ihave(&[0], x, from);
+        }
+        assert_eq!(s.floods[0].list(x, GRAFTS).collect::<Vec<_>>(), [5, 6, 7]);
+        let mut fired = Vec::new();
+        while let Some(e) = s.engine.pop(SEC) {
+            if e.kind == Kind::GraftTimer {
+                fired.push(e.c & !FALLBACK);
+                s.on_graft_timer(e.a, e.b, e.c);
+            }
+        }
+        assert_eq!(fired, [5, 6, 7]);
+        assert_eq!(s.floods[0].cells.flags(x) & PENDING, 0);
+    }
+
+    #[test]
+    fn a_wire_prune_on_one_topic_does_not_hold_back_another() {
+        let mut s = Sim::new(Config::t1(false));
+        let (x, peer) = (20u32, s.nodes[20].links[0].peer);
+        for topic in [MACHINE, CAPS] {
+            s.start_flood(1, topic, 1.0, Probe::Background, 0, false);
+        }
+        for (m, topic) in [(0, MACHINE), (1, CAPS)] {
+            for l in &mut s.nodes[x as usize].links {
+                l.eager &= !(1 << topic);
+            }
+            for _ in 0..2 {
+                s.prune_duplicate(m, x, peer, topic);
+            }
+            let sent = s.accounts[x as usize].frames[topic][Frame::Prune as usize];
+            assert_eq!(sent, PRUNE_OP as f64);
+        }
     }
 
     #[test]

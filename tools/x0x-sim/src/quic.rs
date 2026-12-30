@@ -143,6 +143,24 @@ impl Cubic {
     }
 }
 
+/// Fates of a flight's datagrams in order. Returns how many arrive, and how many of those
+/// the sender has credited when an ACK first exposes a loss by the packet threshold. Every
+/// second arrival brings an ACK, and so does an odd last one.
+fn exposure(lost: impl Iterator<Item = bool>) -> (u32, Option<u32>) {
+    let (mut arrived, mut hole, mut exposed) = (0u32, None, None);
+    for (i, lost) in lost.enumerate() {
+        if lost {
+            hole = hole.or(Some(i));
+            continue;
+        }
+        arrived += 1;
+        if exposed.is_none() && hole.is_some_and(|h| i - h >= PACKET_THRESHOLD) {
+            exposed = Some(arrived.next_multiple_of(2));
+        }
+    }
+    (arrived, exposed.map(|e| e.min(arrived)))
+}
+
 /// Independent losses at a fixed rate, drawn as the distance to the next one.
 struct Losses {
     /// `ln(1 - loss)`; 0 without loss.
@@ -423,12 +441,14 @@ impl Conn {
         let (mut t, mut left) = (now, n);
         for _ in 0..32 {
             let sent = left.min(self.cubic.packets());
-            let lost = (0..sent).filter(|_| losses.lost(rng)).count() as u32;
+            let (acked, exposed) = exposure((0..sent).map(|_| losses.lost(rng)));
+            let lost = sent - acked;
             left -= sent;
             let more = left > 0 || (load > 0.0 && rng.chance(load));
             if more {
                 let useful = if left > 0 { left } else { sent };
-                self.grow(t + rtt, t, sent - lost, useful);
+                // ACKs after the cut belong to the recovery period and add nothing.
+                self.grow(t + rtt, t, exposed.unwrap_or(acked), useful);
             }
             if lost > 0 {
                 self.cubic.on_loss(t + rtt, t, false);
@@ -444,16 +464,16 @@ impl Conn {
 
     /// Grows the window for `acked` datagrams while `backlog` more wait. In slow start
     /// every ACK releases two of them, later one; after that the sender is limited by the
-    /// application and further ACKs do not count.
-    fn grow(&mut self, now: u64, sent: u64, acked: u32, backlog: u32) {
-        let mut wait = backlog;
+    /// application and further ACKs do not count. Returns the backlog that is left.
+    fn grow(&mut self, now: u64, sent: u64, acked: u32, mut backlog: u32) -> u32 {
         for _ in 0..acked {
-            if wait == 0 {
+            if backlog == 0 {
                 break;
             }
-            wait = wait.saturating_sub(if self.cubic.slow_start() { 2 } else { 1 });
+            backlog = backlog.saturating_sub(if self.cubic.slow_start() { 2 } else { 1 });
             self.cubic.on_ack(now, sent, u64::from(self.rtt.max(1)));
         }
+        backlog
     }
 }
 
@@ -462,6 +482,9 @@ impl Conn {
 pub struct Flight {
     sent: u64,
     acked: u32,
+    /// Of `acked`, those in the first ACK, and those up to the ACK that exposes a loss.
+    first: u32,
+    exposed: u32,
     /// Lost, with three or more later datagrams acknowledged.
     fast: Vec<Packet>,
     /// Lost, found by the time threshold.
@@ -679,7 +702,8 @@ impl Sim {
                 conn.grow(now, now, f.packets, f.packets);
             }
             conn.sample_rtt(f.packets.div_ceil(2));
-            let depart = self.depart(c, start, f.packets, &f.packet);
+            let wire = f64::from(f.packets) * f64::from(f.packet.wire);
+            let depart = self.depart(c, start, wire, f.packet.class);
             let conn = &mut self.quic.conns[c as usize];
             conn.busy.retain(|b| b.0 > now);
             let ack = depart + u64::from(conn.rtt) + ack_delay(f.packets);
@@ -714,12 +738,12 @@ impl Sim {
 
     /// Puts datagrams on the uplink and returns when the last one leaves. A receiver that
     /// is stalled answers nothing, so its flight repeats until it is back.
-    fn depart(&mut self, c: u32, start: u64, packets: u32, p: &Packet) -> u64 {
+    fn depart(&mut self, c: u32, start: u64, wire: f64, class: Class) -> u64 {
         let now = self.engine.now;
         let conn = &self.quic.conns[c as usize];
         let (from, to, half, pto) = (conn.from, conn.to, u64::from(conn.rtt) / 2, conn.pto());
-        let service = self.airtime(f64::from(packets) * f64::from(p.wire));
-        let rng = stream(&mut self.rng, &mut self.rev_rng, p.class);
+        let service = self.airtime(wire);
+        let rng = stream(&mut self.rng, &mut self.rev_rng, class);
         let sender = &mut self.nodes[from as usize];
         let clear = sender.uplink.push(now, service, rng);
         let depart = clear.max(start.max(sender.stall_until) + service as u64);
@@ -728,7 +752,7 @@ impl Sim {
             return depart;
         }
         let held = stall - depart;
-        let rng = stream(&mut self.rng, &mut self.rev_rng, p.class);
+        let rng = stream(&mut self.rng, &mut self.rev_rng, class);
         let backoff = held.min(6 * SEC) as f64 / 2.0;
         let again = stall + (rng.f64() * backoff) as u64;
         let conn = &mut self.quic.conns[c as usize];
@@ -797,7 +821,8 @@ impl Sim {
 
     fn launch(&mut self, c: u32, start: u64, packets: Vec<(Packet, bool)>, mut losses: Losses) {
         let n = packets.len();
-        let first = packets[0].0;
+        let class = packets[0].0.class;
+        let wire = packets.iter().map(|(p, _)| f64::from(p.wire)).sum();
         let conn = &self.quic.conns[c as usize];
         let (from, to, gen, rtt) = (conn.from, conn.to, conn.gen, u64::from(conn.rtt));
         for (p, again) in &packets {
@@ -805,9 +830,9 @@ impl Sim {
                 self.charge_again(from, to, p);
             }
         }
-        let depart = self.depart(c, start, n as u32, &first);
+        let depart = self.depart(c, start, wire, class);
         let up = self.nodes[to as usize].up;
-        let rng = stream(&mut self.rng, &mut self.rev_rng, first.class);
+        let rng = stream(&mut self.rng, &mut self.rev_rng, class);
         let lost: Vec<bool> = packets.iter().map(|_| losses.lost(rng) || !up).collect();
         // Every second datagram brings an ACK, and so does an odd last one. An ACK covers
         // all that came before it, so only the last surviving one matters.
@@ -820,9 +845,26 @@ impl Sim {
         let last = covered
             .checked_sub(1)
             .and_then(|k| (0..n).filter(|&i| !lost[i]).nth(k));
+        let acked = covered as u32;
+        // What a lost ACK covered is credited by the next one.
+        let mut credited = |mut by: u32| {
+            while by < acked && losses.lost(rng) {
+                by += 2;
+            }
+            by.min(acked)
+        };
+        let first = credited(2);
+        let known = last.map_or(0, |l| l + 1);
+        let exposed = match exposure(lost[..known].iter().copied()).1 {
+            Some(e) if e > first => credited(e),
+            Some(_) => first,
+            None => acked,
+        };
         let mut f = Flight {
             sent: depart,
-            acked: covered as u32,
+            acked,
+            first,
+            exposed,
             ..Flight::default()
         };
         let conn = &mut self.quic.conns[c as usize];
@@ -904,11 +946,12 @@ impl Sim {
         a.timer += 1;
         a.in_flight -= f.acked + f.fast.len() as u32;
         let backlog = a.backlog + if busy_link { f.acked } else { 0 };
-        let mut lost_at = (!f.fast.is_empty()).then_some(f.sent);
+        let fast = !f.fast.is_empty();
+        let mut overtaken = None;
         a.unacked.retain(|u| {
             let known = u.sent < f.sent;
             if known && u.lost {
-                lost_at = lost_at.max(Some(u.sent));
+                overtaken = overtaken.max(Some(u.sent));
                 f.fast.push(u.packet);
             }
             a.in_flight -= u32::from(known);
@@ -918,10 +961,19 @@ impl Sim {
             a.requeue(p);
         }
         a.unacked.append(&mut f.tail);
-        conn.grow(now, f.sent, f.acked, backlog);
-        if let Some(sent) = lost_at {
+        // `[C]` `on_ack_received` credits the datagrams of one ACK and then looks for losses.
+        // The first ACK exposes those of earlier flights. After a cut, the other ACKs of the
+        // flight fall into the recovery period.
+        let backlog = conn.grow(now, f.sent, f.first, backlog);
+        if let Some(sent) = overtaken {
             conn.cubic.on_loss(now, sent, persistent);
         }
+        let backlog = conn.grow(now, f.sent, f.exposed - f.first, backlog);
+        if fast {
+            conn.cubic
+                .on_loss(now, f.sent, persistent && overtaken.is_none());
+        }
+        conn.grow(now, f.sent, f.acked - f.exposed, backlog);
         if late {
             let wait = (u64::from(conn.rtt) / 8).max(TIMER_GRANULARITY);
             let i = self.quic.flights.insert(f);
@@ -1088,6 +1140,92 @@ mod tests {
             c.on_loss(t * 100, t * 100, false);
         }
         assert_eq!(c.window, MINIMUM_WINDOW);
+    }
+
+    /// The first datagram of a flight is lost and nothing after it.
+    fn first_lost() -> Losses {
+        Losses {
+            ln_keep: -1e-15,
+            clean: 0,
+        }
+    }
+
+    #[test]
+    fn only_acks_up_to_the_one_that_exposes_a_loss_grow_the_window() {
+        assert_eq!(exposure([false; 5].into_iter()), (5, None));
+        let lost = |at: usize, n: usize| exposure((0..n).map(|i| i == at));
+        assert_eq!(lost(0, 10), (9, Some(4)));
+        assert_eq!(lost(4, 10), (9, Some(8)));
+        // An odd last arrival brings its own ACK.
+        assert_eq!(lost(6, 10), (9, Some(9)));
+        // Fewer than three later datagrams: the time threshold finds it.
+        assert_eq!(lost(7, 10), (9, None));
+
+        let mut s = lossy();
+        s.cfg.loss = 0.0;
+        let to = s.nodes[5].links[0].peer;
+        let c = s.link_conn(5, to).unwrap();
+        let packet = Packet {
+            stream: 0,
+            class: Class::Identity,
+            purpose: Purpose::Payload,
+            wire: 1_240.0,
+            w: 1.0,
+            injected: false,
+        };
+        s.quic.conns[c as usize].active = Some(Box::new(Active {
+            streams: vec![Stream {
+                id: 0,
+                packet,
+                left: 75,
+                again: 0,
+                missing: 75,
+                lag: 0,
+                then: None,
+            }],
+            backlog: 75,
+            ..Active::default()
+        }));
+        s.pump(c, 0, first_lost());
+        let e = s.engine.pop(SEC).expect("the ACK of the flight");
+        assert_eq!(e.kind, Kind::Acked);
+        s.on_acked(e.a, e.b, e.c);
+        // Ten datagrams grow to fourteen, and the cut leaves 70% of that.
+        let cubic = &s.quic.conns[c as usize].cubic;
+        assert_eq!((cubic.w_max, cubic.window), (16_800.0, 11_760));
+
+        let mut conn = Conn::new(5, to, 20 * MS, 0, false);
+        conn.replay(0, 75, &mut first_lost(), &mut Rng::new(1));
+        assert_eq!(conn.cubic.w_max, 16_800.0);
+    }
+
+    #[test]
+    fn a_mixed_flight_occupies_the_uplink_for_all_its_bytes() {
+        let ack_after = |sizes: [u64; 2]| {
+            let mut s = lossy();
+            s.cfg.loss = 0.0;
+            let to = s.nodes[5].links[0].peer;
+            let (class, p) = (Class::Identity, Purpose::Payload);
+            let c = s.link_conn(5, to).unwrap() as usize;
+            // Block the window, so that both frames leave in one flight.
+            s.quic.conns[c].busy.push((SEC, 10));
+            for bytes in sizes {
+                s.send(0, 5, to, class, p, bytes, 1.0, false, None, None);
+            }
+            s.engine = crate::engine::Engine::default();
+            s.engine.now = SEC;
+            s.on_pump(c as u32, s.quic.conns[c].gen);
+            let e = s.engine.pop(2 * SEC).expect("the ACK of the flight");
+            e.t - SEC
+        };
+        let mixed = ack_after([80, 5 * DATAGRAM]);
+        assert_eq!(mixed, ack_after([5 * DATAGRAM, 80]));
+        let small = ack_after([80, 80]);
+        let extra = lossy().airtime((5 * DATAGRAM - 80) as f64) as u64;
+        assert!(
+            extra > 0 && mixed > small + extra,
+            "{mixed} {small} {extra}"
+        );
     }
 
     #[test]
