@@ -1883,6 +1883,9 @@ impl PublishFanoutOutcome {
 #[cfg(test)]
 #[path = "pubsub/issue901_tests.rs"]
 mod issue901_tests;
+#[cfg(test)]
+#[path = "pubsub/revocation_relay_tests.rs"]
+mod revocation_relay_tests;
 
 #[cfg(test)]
 mod observed_fanout_controls {
@@ -2958,7 +2961,25 @@ impl PubSubManager {
             Arc::clone(&subscribed_topic_ids),
             Arc::clone(network.upload_cap()),
         );
-        crate::storm_control::register_announce_validators(plumtree.as_ref(), &relay_fanout);
+        let group_identity = Arc::new(std::sync::OnceLock::<GroupIdentityContext>::new());
+        let waits_for_resync = {
+            let group_identity = Arc::clone(&group_identity);
+            Arc::new(move |carrier| {
+                group_identity.get().is_some_and(|context| {
+                    // A validator cannot await. Delivery is the safe answer
+                    // while a writer holds the set.
+                    context
+                        .revoked
+                        .try_read()
+                        .map_or(true, |set| set.carrier_resync_pending(carrier))
+                })
+            })
+        };
+        crate::storm_control::register_announce_validators(
+            plumtree.as_ref(),
+            &relay_fanout,
+            waits_for_resync,
+        );
         {
             let registry_plumtree = Arc::downgrade(&plumtree);
             relay_fanout.set_relayed_inbox_priority_hook(move |topic| {
@@ -3035,7 +3056,7 @@ impl PubSubManager {
             topic_id_by_name: Arc::new(std::sync::RwLock::new(HashMap::new())),
             group_rosters: RwLock::new(HashMap::new()),
             group_topic_by_id: Arc::new(RwLock::new(HashMap::new())),
-            group_identity: Arc::new(std::sync::OnceLock::new()),
+            group_identity,
             group_preference_apply_locks: Arc::new(GroupTopicApplyLocks::new()),
             #[cfg(test)]
             drop_completed: Arc::new(AtomicU64::new(0)),

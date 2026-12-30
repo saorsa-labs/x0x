@@ -40,7 +40,9 @@
 //! The classifier is pure and deterministic (caller supplies `now`), so the
 //! whole policy is unit-testable without a network.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+pub(crate) mod revocation_guard;
+
+use std::collections::HashMap;
 use std::time::Duration;
 
 /// What to do with an inbound announce payload.
@@ -482,7 +484,7 @@ pub struct BroadcastGuard {
 
 impl BroadcastGuard {
     /// Classify a wire payload on a broadcast topic with no per-format
-    /// timestamp semantics (revocation sets, group cards):
+    /// timestamp semantics (group cards):
     ///
     /// - identical INNER payload (envelope stripped) seen inside
     ///   `INNER_REPLAY_WINDOW` → `Drop` (pure replay; receivers already
@@ -562,347 +564,6 @@ fn classify_broadcast_wire(
         Err(_) => (None, *blake3::hash(payload).as_bytes()),
     };
     guard.classify(author, inner_hash, now_unix)
-}
-
-/// Minimum spacing before the same author's empty-set statement is forwarded
-/// across the mesh again. Matches the 2 h heartbeat fallback so
-/// reconnect-triggered empty-set snapshots stay 1-hop (`DeliverOnly`).
-pub const EMPTY_SET_STATEMENT_FORWARD_WINDOW: Duration = Duration::from_secs(7_200);
-
-/// Maximum number of revocation record hashes / pairs remembered per topic.
-const MAX_TRACKED_REVOCATIONS: usize = 65_536;
-
-/// Maximum novel revocation batches forwarded per authenticated author per
-/// [`PER_AUTHOR_FORWARD_WINDOW`], leaving headroom for multi-batch rounds and
-/// rapid local revocations while bounding throwaway-key spam.
-const MAX_NOVEL_BATCHES_PER_AUTHOR_WINDOW: u32 = 16;
-
-/// Stop verifying unseen records in one batch after this many invalid
-/// signatures to bound CPU cost on crafted spam batches.
-const MAX_INVALID_SIGS_PER_BATCH: usize = 4;
-
-#[derive(Debug, Clone, Copy)]
-struct StatementSeen {
-    last_seen: u64,
-    last_forwarded: Option<u64>,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct AuthorNovelWindow {
-    window_started: u64,
-    count: u32,
-}
-
-/// Content-aware forward guard for `x0x.revocation.{v1,v2,v3}`.
-///
-/// Decodes inbound revocation batches and checks record-level novelty against
-/// the records already held/seen on this carrier. Snapshots containing no
-/// novel valid records return `Verdict::DeliverOnly` so they stop after 1 hop
-/// instead of re-flooding the mesh on peer reconnects.
-#[derive(Debug, Default)]
-pub struct RevocationGuard {
-    known_hashes: HashSet<[u8; 32]>,
-    known_hash_order: VecDeque<[u8; 32]>,
-    known_pairs: HashMap<[u8; 32], crate::revocation::RecordRank>,
-    known_pair_order: VecDeque<[u8; 32]>,
-    statement_seen: HashMap<[u8; 32], StatementSeen>,
-    novel_author_windows: HashMap<[u8; 32], AuthorNovelWindow>,
-    fallback: BroadcastGuard,
-}
-
-impl RevocationGuard {
-    /// Pre-populate known records from an already-verified list.
-    pub fn seed_known_records(
-        &mut self,
-        records: &[crate::revocation::RevocationRecord],
-        now_unix: u64,
-    ) {
-        for record in records {
-            self.remember_record(record, now_unix);
-        }
-    }
-
-    /// Pre-populate known records for `topic` from an existing [`crate::revocation::RevocationSet`].
-    pub fn seed_from_revocation_set(
-        &mut self,
-        set: &crate::revocation::RevocationSet,
-        topic: &str,
-        now_unix: u64,
-    ) {
-        let records = match topic {
-            crate::REVOCATION_TOPIC => set.all_records(),
-            crate::REVOCATION_V2_TOPIC => set.binding_records(),
-            crate::REVOCATION_V3_TOPIC => set.share_grant_records(),
-            _ => return,
-        };
-        self.seed_known_records(&records, now_unix);
-    }
-
-    fn covers_record(&self, record: &crate::revocation::RevocationRecord, now_unix: u64) -> bool {
-        let hash = record.record_hash();
-        if self.known_hashes.contains(&hash) {
-            return true;
-        }
-        record
-            .pair_key()
-            .and_then(|pair| self.known_pairs.get(&pair))
-            .is_some_and(|held| *held <= record.rank_at(now_unix))
-    }
-
-    fn remember_record(&mut self, record: &crate::revocation::RevocationRecord, now_unix: u64) {
-        let hash = record.record_hash();
-        if self.known_hashes.insert(hash) {
-            self.known_hash_order.push_back(hash);
-            while self.known_hashes.len() > MAX_TRACKED_REVOCATIONS {
-                let Some(oldest) = self.known_hash_order.pop_front() else {
-                    break;
-                };
-                self.known_hashes.remove(&oldest);
-            }
-        }
-        if let Some(pair) = record.pair_key() {
-            let rank = record.rank_at(now_unix);
-            match self.known_pairs.entry(pair) {
-                std::collections::hash_map::Entry::Occupied(mut slot) => {
-                    if rank < *slot.get() {
-                        *slot.get_mut() = rank;
-                    }
-                }
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert(rank);
-                    self.known_pair_order.push_back(pair);
-                    while self.known_pairs.len() > MAX_TRACKED_REVOCATIONS {
-                        let Some(oldest) = self.known_pair_order.pop_front() else {
-                            break;
-                        };
-                        self.known_pairs.remove(&oldest);
-                    }
-                }
-            }
-        }
-    }
-
-    fn author_novel_budget_allows(&self, author: [u8; 32], now_unix: u64) -> bool {
-        match self.novel_author_windows.get(&author) {
-            Some(w)
-                if now_unix.saturating_sub(w.window_started)
-                    < PER_AUTHOR_FORWARD_WINDOW.as_secs() =>
-            {
-                w.count < MAX_NOVEL_BATCHES_PER_AUTHOR_WINDOW
-            }
-            _ => true,
-        }
-    }
-
-    fn charge_author_novel_budget(&mut self, author: [u8; 32], now_unix: u64) {
-        let window_secs = PER_AUTHOR_FORWARD_WINDOW.as_secs();
-        if self.novel_author_windows.len() >= MAX_TRACKED_AUTHORS
-            && !self.novel_author_windows.contains_key(&author)
-        {
-            self.novel_author_windows
-                .retain(|_, w| now_unix.saturating_sub(w.window_started) < window_secs);
-        }
-        if let Some(w) = self.novel_author_windows.get_mut(&author) {
-            if now_unix.saturating_sub(w.window_started) < window_secs {
-                w.count = w.count.saturating_add(1);
-            } else {
-                w.window_started = now_unix;
-                w.count = 1;
-            }
-            return;
-        }
-        if self.novel_author_windows.len() < MAX_TRACKED_AUTHORS {
-            self.novel_author_windows.insert(
-                author,
-                AuthorNovelWindow {
-                    window_started: now_unix,
-                    count: 1,
-                },
-            );
-        }
-    }
-
-    fn classify_empty_set_statement(
-        &mut self,
-        author: Option<[u8; 32]>,
-        inner: &[u8],
-        now_unix: u64,
-    ) -> Verdict {
-        let Some(author) = author else {
-            return self
-                .fallback
-                .classify(None, *blake3::hash(inner).as_bytes(), now_unix);
-        };
-        let replay_secs = INNER_REPLAY_WINDOW.as_secs();
-        let forward_secs = EMPTY_SET_STATEMENT_FORWARD_WINDOW.as_secs();
-        if let Some(entry) = self.statement_seen.get_mut(&author) {
-            if now_unix.saturating_sub(entry.last_seen) < replay_secs {
-                return Verdict::Drop;
-            }
-            if entry
-                .last_forwarded
-                .is_some_and(|t| now_unix.saturating_sub(t) < forward_secs)
-            {
-                entry.last_seen = now_unix;
-                return Verdict::DeliverOnly;
-            }
-            if !self
-                .fallback
-                .rate
-                .allow(author, now_unix, PER_AUTHOR_FORWARD_WINDOW)
-            {
-                entry.last_seen = now_unix;
-                return Verdict::DeliverOnly;
-            }
-            entry.last_seen = now_unix;
-            entry.last_forwarded = Some(now_unix);
-            return Verdict::Forward;
-        }
-        if self.statement_seen.len() >= MAX_TRACKED_AUTHORS {
-            self.statement_seen.retain(|_, entry| {
-                entry
-                    .last_forwarded
-                    .is_some_and(|t| now_unix.saturating_sub(t) < forward_secs)
-                    || now_unix.saturating_sub(entry.last_seen) < replay_secs
-            });
-            if self.statement_seen.len() >= MAX_TRACKED_AUTHORS {
-                self.statement_seen
-                    .retain(|_, entry| now_unix.saturating_sub(entry.last_seen) < replay_secs);
-            }
-        }
-        if !self
-            .fallback
-            .rate
-            .allow(author, now_unix, PER_AUTHOR_FORWARD_WINDOW)
-        {
-            if self.statement_seen.len() < MAX_TRACKED_AUTHORS {
-                self.statement_seen.insert(
-                    author,
-                    StatementSeen {
-                        last_seen: now_unix,
-                        last_forwarded: None,
-                    },
-                );
-            }
-            return Verdict::DeliverOnly;
-        }
-        if self.statement_seen.len() < MAX_TRACKED_AUTHORS {
-            self.statement_seen.insert(
-                author,
-                StatementSeen {
-                    last_seen: now_unix,
-                    last_forwarded: Some(now_unix),
-                },
-            );
-        }
-        Verdict::Forward
-    }
-
-    /// Classify one wire payload on a revocation carrier topic.
-    pub fn classify_wire(&mut self, topic: &str, payload: &[u8], now_unix: u64) -> Verdict {
-        let decoded_env = crate::gossip::pubsub::decode_v2(payload);
-        let (author, inner): (Option<[u8; 32]>, &[u8]) = match &decoded_env {
-            Ok(msg) if !msg.verified || msg.topic != topic => return Verdict::Drop,
-            Ok(msg) => (msg.sender.map(|a| a.0), msg.payload.as_ref()),
-            Err(_) => (None, payload),
-        };
-
-        let Some(expected_carrier) = crate::revocation::carrier_for_topic(topic) else {
-            return self
-                .fallback
-                .classify(author, *blake3::hash(inner).as_bytes(), now_unix);
-        };
-
-        if inner.len() > crate::revocation::MAX_REVOCATION_PAYLOAD_BYTES {
-            return Verdict::DeliverOnly;
-        }
-
-        let Ok(batch) = crate::revocation::decode_revocation_batch_for_relay(inner) else {
-            return self
-                .fallback
-                .classify(author, *blake3::hash(inner).as_bytes(), now_unix);
-        };
-
-        if batch.has_unknown_variant {
-            return self
-                .fallback
-                .classify(author, *blake3::hash(inner).as_bytes(), now_unix);
-        }
-
-        if batch.records.is_empty() {
-            if batch.round
-                == crate::revocation::BatchRound::Part(
-                    crate::revocation::empty_set_statement_marker(),
-                )
-            {
-                return self.classify_empty_set_statement(author, inner, now_unix);
-            }
-            return Verdict::DeliverOnly;
-        }
-
-        let mut known_count = 0usize;
-        let mut candidate_indices = Vec::new();
-        for (idx, record) in batch.records.iter().enumerate() {
-            if self.covers_record(record, now_unix) {
-                known_count += 1;
-                continue;
-            }
-            if crate::revocation::subject_carrier(&record.subject) != Some(expected_carrier)
-                || !record.revoked_at_is_credible(now_unix)
-            {
-                continue;
-            }
-            if let crate::revocation::RevokedSubject::ShareGrant(grant) = &record.subject {
-                if grant.gc_eligible_at(now_unix) {
-                    continue;
-                }
-            }
-            candidate_indices.push(idx);
-        }
-
-        if candidate_indices.is_empty() {
-            return Verdict::DeliverOnly;
-        }
-
-        if let Some(author) = author {
-            if !self.author_novel_budget_allows(author, now_unix) {
-                return Verdict::DeliverOnly;
-            }
-        }
-
-        let mut newly_verified = Vec::new();
-        let mut invalid_sigs = 0usize;
-        for idx in candidate_indices {
-            if batch.records[idx].verify_signature_for_relay() {
-                newly_verified.push(idx);
-            } else {
-                invalid_sigs += 1;
-                if invalid_sigs >= MAX_INVALID_SIGS_PER_BATCH {
-                    break;
-                }
-            }
-        }
-
-        if newly_verified.is_empty() {
-            if invalid_sigs > 0 {
-                if let Some(author) = author {
-                    self.charge_author_novel_budget(author, now_unix);
-                }
-                if known_count == 0 {
-                    return Verdict::Drop;
-                }
-            }
-            return Verdict::DeliverOnly;
-        }
-
-        for idx in newly_verified {
-            self.remember_record(&batch.records[idx], now_unix);
-        }
-        if let Some(author) = author {
-            self.charge_author_novel_budget(author, now_unix);
-        }
-        Verdict::Forward
-    }
 }
 
 /// Domain tag for the content digest of a V3 machine announce (#1964).
@@ -1285,6 +946,15 @@ impl MachineAnnounceV3Guard {
     }
 }
 
+fn to_action(verdict: Verdict) -> saorsa_gossip_pubsub::ValidationAction {
+    use saorsa_gossip_pubsub::ValidationAction;
+    match verdict {
+        Verdict::Forward => ValidationAction::ForwardAndDeliver,
+        Verdict::DeliverOnly => ValidationAction::DeliverOnly,
+        Verdict::Drop => ValidationAction::Drop,
+    }
+}
+
 /// Register announce-topic validators as the BASE (content) layer of the
 /// #674 relay fan-out composite.
 ///
@@ -1306,15 +976,17 @@ impl MachineAnnounceV3Guard {
 pub(crate) fn register_announce_validators<T>(
     plumtree: &saorsa_gossip_pubsub::PlumtreePubSub<T>,
     fanout: &std::sync::Arc<crate::gossip::relay_fanout::RelayFanout>,
+    waits_for_resync: revocation_guard::ResyncProbe,
 ) where
     T: saorsa_gossip_transport::GossipTransport + Send + Sync + 'static,
 {
-    register_announce_validators_with(plumtree, fanout);
+    register_announce_validators_with(plumtree, fanout, waits_for_resync);
 }
 
 fn register_announce_validators_with<R>(
     registry: &R,
     fanout: &std::sync::Arc<crate::gossip::relay_fanout::RelayFanout>,
+    waits_for_resync: revocation_guard::ResyncProbe,
 ) where
     R: crate::gossip::relay_fanout::ValidatorRegistry + ?Sized,
 {
@@ -1326,13 +998,6 @@ fn register_announce_validators_with<R>(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0)
-    }
-    fn to_action(v: Verdict) -> ValidationAction {
-        match v {
-            Verdict::Forward => ValidationAction::ForwardAndDeliver,
-            Verdict::DeliverOnly => ValidationAction::DeliverOnly,
-            Verdict::Drop => ValidationAction::Drop,
-        }
     }
 
     let identity_rate = std::sync::Arc::new(std::sync::Mutex::new(AuthorRate::default()));
@@ -1387,26 +1052,16 @@ fn register_announce_validators_with<R>(
     fanout.register_base(machine_v3_topic, machine_v3_validator);
     fanout.ensure_registered(registry, machine_v3_topic);
 
-    // Revocation topics use the record-aware guard so repeat snapshots whose
-    // records are already held stop after 1 hop (DeliverOnly) instead of
-    // re-flooding the mesh on peer reconnects.
     for topic in [
         crate::REVOCATION_TOPIC,
         crate::REVOCATION_V2_TOPIC,
         crate::REVOCATION_V3_TOPIC,
     ] {
-        let guard = std::sync::Arc::new(std::sync::Mutex::new(RevocationGuard::default()));
-        let validator: saorsa_gossip_pubsub::TopicValidator = {
-            let guard = std::sync::Arc::clone(&guard);
-            std::sync::Arc::new(move |_topic, payload| {
-                let Ok(mut guard) = guard.lock() else {
-                    return ValidationAction::ForwardAndDeliver;
-                };
-                to_action(guard.classify_wire(topic, payload, now_unix()))
-            })
-        };
         let topic_id = TopicId::from_entity(topic.as_bytes());
-        fanout.register_base(topic_id, validator);
+        fanout.register_base(
+            topic_id,
+            revocation_guard::validator(topic, std::sync::Arc::clone(&waits_for_resync), now_unix),
+        );
         fanout.ensure_registered(registry, topic_id);
     }
 
@@ -1591,7 +1246,11 @@ mod tests {
         );
     }
 
-    fn statement_1867() -> Vec<u8> {
+    pub(super) fn no_resync() -> revocation_guard::ResyncProbe {
+        std::sync::Arc::new(|_carrier| false)
+    }
+
+    pub(super) fn statement_1867() -> Vec<u8> {
         crate::revocation::encode_empty_set_statement().unwrap()
     }
 
@@ -1658,7 +1317,7 @@ mod tests {
     /// A copy of `genuine` with one signature byte changed: the envelope
     /// still names the same author, but the inner signature is wrong. A
     /// peer that cannot sign for the author can make these bytes.
-    fn forged_copy_1877(genuine: &[u8]) -> Vec<u8> {
+    pub(super) fn forged_copy_1877(genuine: &[u8]) -> Vec<u8> {
         let decoded = crate::gossip::pubsub::decode_v2(genuine).unwrap();
         assert!(decoded.verified);
         let key_len = decoded.sender_public_key.unwrap().len();
@@ -2578,7 +2237,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct RecordingValidatorRegistry {
+    pub(super) struct RecordingValidatorRegistry {
         installed: std::sync::Mutex<std::collections::HashSet<saorsa_gossip_types::TopicId>>,
     }
 
@@ -2611,7 +2270,7 @@ mod tests {
             ])));
         let fanout = crate::gossip::relay_fanout::RelayFanout::new(subscribed);
         let registry = RecordingValidatorRegistry::default();
-        register_announce_validators_with(&registry, &fanout);
+        register_announce_validators_with(&registry, &fanout, no_resync());
 
         let installed = registry.installed.lock().unwrap();
         assert!(installed.contains(&v1_id), "v1 guard row must exist");
@@ -2681,7 +2340,7 @@ mod tests {
             ])));
         let fanout = crate::gossip::relay_fanout::RelayFanout::new(subscribed);
         let registry = RecordingValidatorRegistry::default();
-        register_announce_validators_with(&registry, &fanout);
+        register_announce_validators_with(&registry, &fanout, no_resync());
 
         let statement = bytes::Bytes::from(statement_1867());
         let authority = signing_context();
@@ -3345,7 +3004,7 @@ mod tests {
             ])));
         let fanout = crate::gossip::relay_fanout::RelayFanout::new(subscribed);
         let registry = RecordingValidatorRegistry::default();
-        register_announce_validators_with(&registry, &fanout);
+        register_announce_validators_with(&registry, &fanout, no_resync());
 
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3872,456 +3531,6 @@ mod tests {
 
         // Every entry is live replay memory: all of it goes.
         assert_eq!(fill(MAX_TRACKED_AUTHORS).last_forward.len(), 1);
-    }
-
-    fn sign_agent_self_revocation(revoked_at: u64) -> crate::revocation::RevocationRecord {
-        let kp = crate::identity::AgentKeypair::generate().unwrap();
-        crate::revocation::RevocationRecord::sign(
-            crate::revocation::RevokedSubject::Agent(kp.agent_id()),
-            kp.public_key(),
-            kp.secret_key(),
-            revoked_at,
-            None,
-        )
-        .unwrap()
-    }
-
-    fn sign_machine_self_revocation(revoked_at: u64) -> crate::revocation::RevocationRecord {
-        let kp = crate::identity::MachineKeypair::generate().unwrap();
-        crate::revocation::RevocationRecord::sign(
-            crate::revocation::RevokedSubject::Machine(kp.machine_id()),
-            kp.public_key(),
-            kp.secret_key(),
-            revoked_at,
-            None,
-        )
-        .unwrap()
-    }
-
-    fn sign_binding_revocation(revoked_at: u64) -> crate::revocation::RevocationRecord {
-        let owner = crate::identity::UserKeypair::generate().unwrap();
-        let agent = crate::identity::AgentKeypair::generate().unwrap();
-        let machine = crate::identity::MachineKeypair::generate().unwrap();
-        crate::revocation::RevocationRecord::sign(
-            crate::revocation::RevokedSubject::AgentMachineBinding(
-                crate::revocation::AgentMachineBinding {
-                    agent: agent.agent_id(),
-                    machine: machine.machine_id(),
-                    move_epoch: 1,
-                },
-            ),
-            owner.public_key(),
-            owner.secret_key(),
-            revoked_at,
-            None,
-        )
-        .unwrap()
-    }
-
-    fn sign_share_grant_revocation(
-        revoked_at: u64,
-        grant_expiry: u64,
-    ) -> crate::revocation::RevocationRecord {
-        let owner = crate::identity::UserKeypair::generate().unwrap();
-        crate::revocation::RevocationRecord::sign(
-            crate::revocation::RevokedSubject::ShareGrant(
-                crate::revocation::ShareGrantRevocation {
-                    grant_id: [0xA7; 32],
-                    owner: owner.user_id(),
-                    grant_expiry,
-                },
-            ),
-            owner.public_key(),
-            owner.secret_key(),
-            revoked_at,
-            None,
-        )
-        .unwrap()
-    }
-
-    fn wrap_revocation_batch(
-        signer: &crate::gossip::pubsub::SigningContext,
-        topic: &str,
-        records: &[crate::revocation::RevocationRecord],
-    ) -> bytes::Bytes {
-        let inner = crate::revocation::encode_revocation_batch(records).unwrap();
-        crate::gossip::pubsub::test_support::signed_inner_v2(
-            signer,
-            topic,
-            &bytes::Bytes::from(inner),
-        )
-    }
-
-    #[test]
-    fn revocation_novel_records_propagate_globally_across_all_carriers() {
-        use crate::gossip::pubsub::test_support::signing_context;
-
-        let sender_a = signing_context();
-        let sender_b = signing_context();
-        let owner = crate::identity::UserKeypair::generate().unwrap();
-        let agent = crate::identity::AgentKeypair::generate().unwrap();
-
-        let issuer_agent = crate::revocation::RevocationRecord::sign(
-            crate::revocation::RevokedSubject::Agent(agent.agent_id()),
-            owner.public_key(),
-            owner.secret_key(),
-            NOW,
-            None,
-        )
-        .unwrap();
-
-        let cases = [
-            (crate::REVOCATION_TOPIC, sign_agent_self_revocation(NOW)),
-            (crate::REVOCATION_TOPIC, issuer_agent),
-            (crate::REVOCATION_TOPIC, sign_machine_self_revocation(NOW)),
-            (crate::REVOCATION_V2_TOPIC, sign_binding_revocation(NOW)),
-            (
-                crate::REVOCATION_V3_TOPIC,
-                sign_share_grant_revocation(NOW, NOW + 86_400),
-            ),
-        ];
-
-        for (topic, record) in cases {
-            // 3-hop chain A -> B -> C: novel revocation propagates through every relay.
-            let mut relay_b = RevocationGuard::default();
-            let mut relay_c = RevocationGuard::default();
-            let wire_a = wrap_revocation_batch(&sender_a, topic, std::slice::from_ref(&record));
-            assert_eq!(
-                relay_b.classify_wire(topic, &wire_a, NOW),
-                Verdict::Forward,
-                "{topic}: relay B must forward novel revocation"
-            );
-            assert_eq!(
-                relay_c.classify_wire(topic, &wire_a, NOW),
-                Verdict::Forward,
-                "{topic}: relay C must forward novel revocation"
-            );
-
-            // Repeat snapshot from A or B after reconnect stops at relay B (DeliverOnly).
-            let wire_b = wrap_revocation_batch(&sender_b, topic, std::slice::from_ref(&record));
-            for dt in [1, 301, 601, 7_201, 86_400] {
-                assert_eq!(
-                    relay_b.classify_wire(topic, &wire_a, NOW + dt),
-                    Verdict::DeliverOnly,
-                    "{topic}: repeat snapshot from sender A at +{dt}s must stop at 1 hop"
-                );
-                assert_eq!(
-                    relay_b.classify_wire(topic, &wire_b, NOW + dt),
-                    Verdict::DeliverOnly,
-                    "{topic}: repeat snapshot from sender B at +{dt}s must stop at 1 hop"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn revocation_repeat_snapshot_stops_after_one_hop_and_mixed_novel_forwards() {
-        use crate::gossip::pubsub::test_support::signing_context;
-
-        let peer_a = signing_context();
-        let peer_b = signing_context();
-        let peer_c = signing_context();
-        let r1 = sign_agent_self_revocation(NOW - 100);
-        let r2 = sign_agent_self_revocation(NOW - 50);
-        let s_a = sign_agent_self_revocation(NOW - 30);
-        let s_b = sign_agent_self_revocation(NOW - 20);
-        let r_new = sign_agent_self_revocation(NOW);
-
-        // Receiver already holds r1, r2, s_a, s_b in its local RevocationSet.
-        let mut set = crate::revocation::RevocationSet::new();
-        for rec in [&r1, &r2, &s_a, &s_b] {
-            assert!(set.verify_and_insert(rec.clone(), None).unwrap());
-        }
-        let mut relay_b = RevocationGuard::default();
-        relay_b.seed_from_revocation_set(&set, crate::REVOCATION_TOPIC, NOW);
-
-        // Even distinct #1863 subsets of already-held records return DeliverOnly.
-        let subset_a = wrap_revocation_batch(
-            &peer_a,
-            crate::REVOCATION_TOPIC,
-            &[r1.clone(), r2.clone(), s_a.clone()],
-        );
-        let subset_b = wrap_revocation_batch(
-            &peer_b,
-            crate::REVOCATION_TOPIC,
-            &[r1.clone(), r2.clone(), s_b.clone()],
-        );
-        let subset_c =
-            wrap_revocation_batch(&peer_c, crate::REVOCATION_TOPIC, &[r1.clone(), r2.clone()]);
-
-        let mut relay_c = RevocationGuard::default();
-        let mut forwarded_to_c = 0usize;
-        for (dt, wire) in [(0, &subset_a), (305, &subset_b), (610, &subset_c)] {
-            let verdict = relay_b.classify_wire(crate::REVOCATION_TOPIC, wire, NOW + dt);
-            assert_eq!(verdict, Verdict::DeliverOnly);
-            if verdict == Verdict::Forward {
-                forwarded_to_c += 1;
-                let _ = relay_c.classify_wire(crate::REVOCATION_TOPIC, wire, NOW + dt);
-            }
-        }
-        assert_eq!(
-            forwarded_to_c, 0,
-            "repeat snapshots must stop at relay B and never reach relay C"
-        );
-
-        // Adding one novel record to the snapshot causes it to forward to relay C.
-        let with_novel = wrap_revocation_batch(
-            &peer_a,
-            crate::REVOCATION_TOPIC,
-            &[r1.clone(), r2.clone(), r_new.clone()],
-        );
-        assert_eq!(
-            relay_b.classify_wire(crate::REVOCATION_TOPIC, &with_novel, NOW + 700),
-            Verdict::Forward
-        );
-        assert_eq!(
-            relay_c.classify_wire(crate::REVOCATION_TOPIC, &with_novel, NOW + 700),
-            Verdict::Forward
-        );
-        // Once learned, repeats of the updated snapshot stop at 1 hop too.
-        assert_eq!(
-            relay_b.classify_wire(crate::REVOCATION_TOPIC, &with_novel, NOW + 1_500),
-            Verdict::DeliverOnly
-        );
-    }
-
-    #[test]
-    fn revocation_reconnect_storm_does_not_flood_snapshots_or_empty_statements() {
-        use crate::gossip::pubsub::test_support::signing_context;
-
-        let peers: Vec<_> = (0..20).map(|_| signing_context()).collect();
-        let records = vec![
-            sign_agent_self_revocation(NOW - 300),
-            sign_machine_self_revocation(NOW - 200),
-        ];
-
-        // 1. Non-empty v1 revocation set under a 24h reconnect storm (every 300s across 20 peers).
-        let mut v1_guard = RevocationGuard::default();
-        let mut v1_forwards = 0usize;
-        let mut v1_deliver_only = 0usize;
-        for step in 0..288u64 {
-            let t = NOW + step * 300;
-            let sender = &peers[(step as usize) % peers.len()];
-            let wire = wrap_revocation_batch(sender, crate::REVOCATION_TOPIC, &records);
-            match v1_guard.classify_wire(crate::REVOCATION_TOPIC, &wire, t) {
-                Verdict::Forward => v1_forwards += 1,
-                Verdict::DeliverOnly => v1_deliver_only += 1,
-                Verdict::Drop => panic!("valid repeat snapshot must DeliverOnly, not Drop"),
-            }
-        }
-        assert_eq!(
-            v1_forwards, 1,
-            "unchanged v1 snapshot must forward only once across a 24h reconnect storm"
-        );
-        assert_eq!(v1_deliver_only, 287);
-
-        // 2. Empty-set statements on v2 under reconnect storms: at most 1 forward per author
-        // per 2h window, never re-flooded every 5-10 min.
-        let statement = bytes::Bytes::from(statement_1867());
-        let mut v2_guard = RevocationGuard::default();
-        let peer_0 = &peers[0];
-        let peer_1 = &peers[1];
-        let stmt_0 = crate::gossip::pubsub::test_support::signed_inner_v2(
-            peer_0,
-            crate::REVOCATION_V2_TOPIC,
-            &statement,
-        );
-        let stmt_1 = crate::gossip::pubsub::test_support::signed_inner_v2(
-            peer_1,
-            crate::REVOCATION_V2_TOPIC,
-            &statement,
-        );
-
-        assert_eq!(
-            v2_guard.classify_wire(crate::REVOCATION_V2_TOPIC, &stmt_0, NOW),
-            Verdict::Forward
-        );
-        assert_eq!(
-            v2_guard.classify_wire(crate::REVOCATION_V2_TOPIC, &stmt_1, NOW + 1),
-            Verdict::Forward,
-            "second author's empty-set statement must not be suppressed"
-        );
-        // Immediate repeat inside INNER_REPLAY_WINDOW drops.
-        assert_eq!(
-            v2_guard.classify_wire(crate::REVOCATION_V2_TOPIC, &stmt_0, NOW + 30),
-            Verdict::Drop
-        );
-        // Reconnect storm every 10 min for nearly 2 hours stays DeliverOnly (no mesh flood).
-        for mins in (10..120u64).step_by(10) {
-            assert_eq!(
-                v2_guard.classify_wire(crate::REVOCATION_V2_TOPIC, &stmt_0, NOW + mins * 60),
-                Verdict::DeliverOnly,
-                "reconnect empty-set statement at +{mins}m must stay DeliverOnly"
-            );
-        }
-        // After the 2h heartbeat fallback window (and outside 300s replay), one forward is allowed.
-        assert_eq!(
-            v2_guard.classify_wire(
-                crate::REVOCATION_V2_TOPIC,
-                &stmt_0,
-                NOW + EMPTY_SET_STATEMENT_FORWARD_WINDOW.as_secs() + 600
-            ),
-            Verdict::Forward
-        );
-    }
-
-    #[test]
-    fn revocation_guard_pair_rank_multi_batch_and_forgery_resistance() {
-        use crate::gossip::pubsub::test_support::signing_context;
-
-        let sender = signing_context();
-        let owner = crate::identity::UserKeypair::generate().unwrap();
-        let victim = crate::identity::AgentKeypair::generate().unwrap();
-
-        let earlier = crate::revocation::RevocationRecord::sign(
-            crate::revocation::RevokedSubject::Agent(victim.agent_id()),
-            owner.public_key(),
-            owner.secret_key(),
-            NOW - 100,
-            None,
-        )
-        .unwrap();
-        let later = crate::revocation::RevocationRecord::sign(
-            crate::revocation::RevokedSubject::Agent(victim.agent_id()),
-            owner.public_key(),
-            owner.secret_key(),
-            NOW - 10,
-            None,
-        )
-        .unwrap();
-
-        // 1. Forged record must Drop and MUST NOT poison known_hashes for the genuine record.
-        let mut forged = earlier.clone();
-        forged.signature[0] ^= 0xFF;
-        assert_eq!(forged.record_hash(), earlier.record_hash());
-
-        let mut guard = RevocationGuard::default();
-        let forged_wire = wrap_revocation_batch(&sender, crate::REVOCATION_TOPIC, &[forged]);
-        assert_eq!(
-            guard.classify_wire(crate::REVOCATION_TOPIC, &forged_wire, NOW),
-            Verdict::Drop
-        );
-
-        let earlier_wire = wrap_revocation_batch(
-            &sender,
-            crate::REVOCATION_TOPIC,
-            std::slice::from_ref(&earlier),
-        );
-        assert_eq!(
-            guard.classify_wire(crate::REVOCATION_TOPIC, &earlier_wire, NOW + 1),
-            Verdict::Forward,
-            "forged record must not poison the genuine record's hash"
-        );
-
-        // 2. #1857 pair rule: a worse-ranked record for the same (subject, issuer) is covered.
-        let later_wire = wrap_revocation_batch(&sender, crate::REVOCATION_TOPIC, &[later]);
-        assert_eq!(
-            guard.classify_wire(crate::REVOCATION_TOPIC, &later_wire, NOW + 2),
-            Verdict::DeliverOnly
-        );
-
-        // 3. Multi-batch round from the same author: consecutive novel batches both forward.
-        let novel_a = sign_agent_self_revocation(NOW);
-        let novel_b = sign_agent_self_revocation(NOW);
-        let wire_a = wrap_revocation_batch(&sender, crate::REVOCATION_TOPIC, &[novel_a]);
-        let wire_b = wrap_revocation_batch(&sender, crate::REVOCATION_TOPIC, &[novel_b]);
-        assert_eq!(
-            guard.classify_wire(crate::REVOCATION_TOPIC, &wire_a, NOW + 3),
-            Verdict::Forward
-        );
-        assert_eq!(
-            guard.classify_wire(crate::REVOCATION_TOPIC, &wire_b, NOW + 3),
-            Verdict::Forward
-        );
-        assert_eq!(
-            guard.classify_wire(crate::REVOCATION_TOPIC, &wire_a, NOW + 500),
-            Verdict::DeliverOnly
-        );
-        assert_eq!(
-            guard.classify_wire(crate::REVOCATION_TOPIC, &wire_b, NOW + 500),
-            Verdict::DeliverOnly
-        );
-
-        // 4. Wrong carrier, far-future timestamp, and expired share grant never forward.
-        let wrong_carrier = wrap_revocation_batch(
-            &sender,
-            crate::REVOCATION_TOPIC,
-            &[sign_binding_revocation(NOW)],
-        );
-        assert_eq!(
-            guard.classify_wire(crate::REVOCATION_TOPIC, &wrong_carrier, NOW + 4),
-            Verdict::DeliverOnly
-        );
-        let far_future = wrap_revocation_batch(
-            &sender,
-            crate::REVOCATION_TOPIC,
-            &[sign_agent_self_revocation(
-                NOW + crate::revocation::REVOCATION_MAX_FUTURE_SKEW_SECS + 100,
-            )],
-        );
-        assert_eq!(
-            guard.classify_wire(crate::REVOCATION_TOPIC, &far_future, NOW + 4),
-            Verdict::DeliverOnly
-        );
-        let mut v3_guard = RevocationGuard::default();
-        let expired_grant = wrap_revocation_batch(
-            &sender,
-            crate::REVOCATION_V3_TOPIC,
-            &[sign_share_grant_revocation(
-                NOW - 10_000,
-                NOW - crate::revocation::SHARE_GRANT_REVOCATION_GC_SLACK_SECS - 1,
-            )],
-        );
-        assert_eq!(
-            v3_guard.classify_wire(crate::REVOCATION_V3_TOPIC, &expired_grant, NOW),
-            Verdict::DeliverOnly
-        );
-    }
-
-    #[test]
-    fn revocation_guard_registered_validators_forward_novel_and_deliver_only_repeats() {
-        use crate::gossip::pubsub::test_support::signing_context;
-        use saorsa_gossip_pubsub::ValidationAction;
-        use saorsa_gossip_types::TopicId;
-
-        let v1_id = TopicId::from_entity(crate::REVOCATION_TOPIC.as_bytes());
-        let v2_id = TopicId::from_entity(crate::REVOCATION_V2_TOPIC.as_bytes());
-        let v3_id = TopicId::from_entity(crate::REVOCATION_V3_TOPIC.as_bytes());
-        let subscribed =
-            std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashSet::from([
-                v1_id, v2_id, v3_id,
-            ])));
-        let fanout = crate::gossip::relay_fanout::RelayFanout::new(subscribed);
-        let registry = RecordingValidatorRegistry::default();
-        register_announce_validators_with(&registry, &fanout);
-
-        let peer_a = signing_context();
-        let peer_b = signing_context();
-        let v1_rec = sign_agent_self_revocation(1_000);
-        let v2_rec = sign_binding_revocation(1_000);
-        let v3_rec = sign_share_grant_revocation(
-            1_000,
-            u64::MAX - crate::revocation::SHARE_GRANT_REVOCATION_GC_SLACK_SECS - 1,
-        );
-
-        for (topic_name, topic_id, record) in [
-            (crate::REVOCATION_TOPIC, v1_id, v1_rec),
-            (crate::REVOCATION_V2_TOPIC, v2_id, v2_rec),
-            (crate::REVOCATION_V3_TOPIC, v3_id, v3_rec),
-        ] {
-            let first = wrap_revocation_batch(&peer_a, topic_name, std::slice::from_ref(&record));
-            let repeat = wrap_revocation_batch(&peer_b, topic_name, std::slice::from_ref(&record));
-            assert_eq!(
-                fanout.verdict_for_test(&topic_id, &first),
-                ValidationAction::ForwardAndDeliver,
-                "{topic_name}: novel revocation must forward through registered validator"
-            );
-            assert_eq!(
-                fanout.verdict_for_test(&topic_id, &repeat),
-                ValidationAction::DeliverOnly,
-                "{topic_name}: repeat revocation snapshot must DeliverOnly through registered validator"
-            );
-        }
     }
 }
 

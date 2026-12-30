@@ -106,7 +106,8 @@ A03). It opens a carrier only from a sender that is a trusted authority:
 - The round is a snapshot only when the daemon holds all `n` parts and the
   digest of all the offered record hashes equals `set`. Then the #1116
   rule applies to the union. A lost first, middle or last batch leaves the
-  carrier closed until the sender's next full publish (at most 2 hours).
+  carrier closed until the sender's next full publish (at most 2 hours;
+  through relays at most 3 hours, see "Storm control").
   The daemon logs this state at WARN after each part.
 - An **empty-set statement** (a one-part round with no data records) from a
   trusted authority counts as that sender's snapshot of the empty set. The
@@ -336,19 +337,43 @@ again (at most 2 hours). Before, the waiter stayed closed in that time.
 This is accepted: the same result was already possible with a snapshot of
 one record.
 
-**Storm control.** The relay guard on the v1 and v3 topics drops a payload
-whose bytes it saw in the last 5 minutes, from any sender
-(`src/storm_control.rs`). The statement has the same bytes from every
-sender, and a waiter needs the statement of its own authority. So for the
-statement only, the guard counts a repeat for each sender. Each other
-payload keeps the rule. The guard drops an envelope whose inner signature
-is wrong, or whose signed topic is not the topic it arrived on, and that
-envelope changes no replay or rate entry. Thus a peer cannot forge the name
-of an authority, or copy the authority's statement from another carrier
-topic, to make the guard drop the genuine statement. One limit stays from before #1867: when many
-daemons hold the same non-empty set, a relay passes only the first copy
-in 5 minutes, so the copy of the waiter's authority can be dropped, and
-the waiter then waits for a later publish.
+**Storm control.** Each relay has one guard for each of the v1, v2 and v3
+topics (`src/storm_control/revocation_guard.rs`). A reconnect snapshot and
+the 2 h heartbeat have the same form on the wire, and a waiter needs the
+snapshot of its own authority. So the guard does not stop known records for
+good. It decodes the batch and decides:
+
+| Payload | Relay action |
+|---|---|
+| The same content that it forwarded in the last 5 minutes, from any sender | Drop. The empty-set statement has the same bytes from every sender, so it counts for each sender. |
+| The same content from the same sender that it forwarded in the last hour | Drop. |
+| A batch with a record that the relay has not seen, with a valid signature | Forward, at most 16 batches for each sender in 60 s. |
+| A batch of known records, or an empty-set statement | Forward, at most 64 batches for each sender in one hour. |
+| Over one of these limits, or records that no receiver can apply | Deliver locally, do not forward. |
+| Unseen records, and no checked signature is valid | Drop. |
+| No signed envelope | At most 16 in 60 s for all such senders together, then drop. No receiver delivers such a payload. |
+
+A repeat is dropped, not delivered locally, because PlumTree keeps a
+delivered message in its cache and anti-entropy and IWANT serve that cache to
+the next node. A daemon that waits for a resync of the carrier is the
+exception: it delivers repeats locally.
+
+The hour is well below the 2 h heartbeat, so a reconnect in the first hour
+after a heartbeat does not hold back the next one. A reconnect that is
+forwarded in the last hour before a heartbeat does. Thus the longest time
+between two crossings of an unchanged snapshot from one sender is 3 hours,
+not 2. One limit stays from before #1867: when many daemons hold the same
+non-empty set, a relay passes only the first copy in 5 minutes, so the copy
+of the waiter's authority can be dropped, and the waiter then waits for a
+later publish. The dropped copy does not start the hour of that authority.
+
+The guard drops an envelope whose inner signature is wrong, or whose signed
+topic is not the topic it arrived on, and that envelope changes no table.
+Thus a peer cannot forge the name of an authority, or copy the authority's
+statement from another carrier topic, to make the guard drop the genuine
+statement. Each table has a fixed cap and removes its oldest entry when it is
+full. A relay checks at most 32 record signatures in one batch, and stops at
+4 invalid ones; it does this without the guard's lock.
 
 A sender is in the empty-v1-set state when its
 `identity_authority.revocation_stranger_self_held` count equals its number
