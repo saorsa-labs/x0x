@@ -7387,6 +7387,26 @@ impl NetworkNode {
         }
     }
 
+    /// Allow background redials and ant-quic coordinator selection for one
+    /// previously shed seed again (for example, when its host's `:443` link
+    /// dies after its duplicate `:5483` link was shed).
+    pub(crate) async fn clear_shed_seed_link(&self, peer_id: &AntPeerId) {
+        let Some(addrs) = self.lock_shed_seed_links().remove(&peer_id.0) else {
+            return;
+        };
+        if addrs.is_empty() {
+            return;
+        }
+        let Some(node) = self.node.read().await.as_ref().cloned() else {
+            return;
+        };
+        if let Some(quic) = node.quic() {
+            for addr in addrs {
+                quic.unblock_bootstrap_node(addr);
+            }
+        }
+    }
+
     /// Allow background redials of shed seeds again, ant-quic's included.
     pub(crate) async fn clear_shed_seed_links(&self) {
         let shed = std::mem::take(&mut *self.lock_shed_seed_links());

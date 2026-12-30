@@ -2180,21 +2180,36 @@ are configured.
 ```
 
 - `connected_seeds`: seed links open after the check.
-- `non_seed_peers`: admitted peers that are not seeds. The node closes a seed
-  link only after it has held at least 6 of them for 60 s.
+- `non_seed_peers`: admitted peers that are not seeds.
 - `kept_all_reason`: present only on a seed, which keeps every seed link:
   `compiled_in_seed` or `listens_on_seed_address`.
 - `seeds[].peer_id`: the seed's peer ID, as the full 64-character hex string.
 - `seeds[].keep_reason`: why the link stays open. Absent when the node can
-  close it once it has enough peers.
+  close it under one of the rules below.
   - `operator_pinned`: the seed is in `pinned_bootstrap_peers`.
-  - `relay_host`: the seed hosts this node's relay address.
+  - `relay_host`: the seed hosts this node's relay address. If another link to
+    the same host carries the relay session, this link is a duplicate and can
+    still close.
   - `relay_session`: the link carries a relay session. ant-quic never clears
     this mark on a connection, so it can stay after the relay is gone.
   - `shed_recently`: the node closed this link in the last 30 min and it came
     back. While it is connected, ant-quic can use it as a coordinator again.
+    Not shown for a link closed as a duplicate if the node lost every link to
+    that host before this one came back.
   - `last_seed_link`: the node always keeps one seed link.
   - `compiled_in_seed` or `listens_on_seed_address`: as `kept_all_reason`.
+
+A node that is not a seed closes at most one seed link per check, for one of
+two reasons:
+
+- **Duplicate link to one host.** A seed host listens on ports 443 and 5483, and
+  each port has its own peer ID. When the node holds more than one link to the
+  same host, it closes the extra link at the next check, whatever
+  `non_seed_peers` is. It prefers to keep an admitted link, then port 443. If
+  the port 443 link is not admitted yet, the node waits up to 30 s before it
+  closes one of a pair.
+- **Enough other peers.** After the node has held at least 6 `non_seed_peers`
+  for 60 s, it closes seed links that have no `keep_reason`, down to one.
 
 ### `/network/bootstrap-cache` response
 
