@@ -341,6 +341,7 @@ daemon and are never sent to a peer.
 | `spaces` | Gauges: `withdrawn` Spaces held locally, `withdrawn_past_cutoff` that are no longer announced, `expired_cards_cached`. |
 | `bootstrap_outbox` | `pending` obligations, `retries` sent, and `reconnect_retries` brought forward because the member returned. |
 | `capability_digest_extension` | `sent`, and `delayed` by the limit of one request-triggered extension per 60 s. |
+| `identity_publishes` | Individual identity-class topic publishes originated by this daemon (one announce can publish to multiple topics/versions), broken down by trigger: `periodic_heartbeat`, `on_connect`, `on_change`, `manual`, `other`, plus `total`, 60 s sliding-window `recent_per_minute`, and `avg_per_minute` since first counter use. |
 
 ## Per-kind efficiency counters (#1170 / Track E M1)
 

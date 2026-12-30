@@ -1135,6 +1135,14 @@ async fn fetch_and_verify_with_retries(
                 Bytes::from(request.clone()),
             ),
         );
+        if targeted.is_ok() {
+            crate::bandwidth_stats::stats()
+                .record_identity_publish(crate::bandwidth_stats::IdentityPublishTrigger::Other);
+        }
+        if warm.is_ok() {
+            crate::bandwidth_stats::stats()
+                .record_identity_publish(crate::bandwidth_stats::IdentityPublishTrigger::Other);
+        }
         if let (Err(t), Err(w)) = (&targeted, &warm) {
             if attempt_idx == 0 {
                 #[cfg(test)]
@@ -1519,6 +1527,8 @@ pub(crate) async fn spawn_blob_responder_with_consent(
                     .fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(target: "announce.blob", %e, "blob response publish failed");
             } else {
+                crate::bandwidth_stats::stats()
+                    .record_identity_publish(crate::bandwidth_stats::IdentityPublishTrigger::Other);
                 #[cfg(test)]
                 cache
                     .diagnostics
