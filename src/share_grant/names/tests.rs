@@ -1098,6 +1098,21 @@ async fn xx312_g1_v2_handler_evicts_revoked_received_at_cap_and_refuses_replay()
         Ok(DmTypedPayloadCompletion::Inserted),
         "v2 handler must evict revoked received grant at per-owner cap"
     );
+    let received = store.grants(crate::share_grant::GrantRole::Received);
+    assert_eq!(
+        received.len(),
+        crate::share_grant::MAX_RECEIVED_GRANTS_PER_OWNER
+    );
+    assert!(
+        !received
+            .iter()
+            .any(|g| g.grant_id == first_envelope.grant.grant_id),
+        "evicted revoked v2 grant must be absent from store"
+    );
+    assert!(
+        received.iter().any(|g| g.grant_id == env_33.grant.grant_id),
+        "33rd v2 grant must be stored"
+    );
 
     let replay = handle_share_grant_v2_dm(
         Some(&store),

@@ -58,18 +58,16 @@ pub(in crate::server) fn emit_grant_revoked(
     grant: &x0x::revocation::ShareGrantRevocation,
     revoked_at: u64,
 ) {
-    let role = if state.agent.user_id() == Some(grant.owner) {
-        GrantRole::Issued
-    } else if state.agent.share_grant_store().is_some_and(|store| {
-        store
-            .grants(GrantRole::Received)
-            .iter()
-            .any(|held| held.grant_id == grant.grant_id)
-    }) {
-        GrantRole::Received
-    } else {
-        return;
-    };
+    let role =
+        if state.agent.user_id() == Some(grant.owner) {
+            GrantRole::Issued
+        } else if state.agent.share_grant_store().is_some_and(|store| {
+            store.matches_received_for_revocation(&grant.grant_id, &grant.owner)
+        }) {
+            GrantRole::Received
+        } else {
+            return;
+        };
     emit_broadcast(
         state,
         GRANT_REVOKED_EVENT,
@@ -2682,6 +2680,149 @@ mod tests {
         assert!(
             matches!(&replay, Err(msg) if msg.contains("revoked")),
             "replayed evicted grant must be refused: {replay:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn xx312_g1_grant_revoked_event_fires_once_when_evicted_before_emit() -> anyhow::Result<()>
+    {
+        let (state, _dir) = owner_state().await?;
+        let mut events = state.broadcast_tx.subscribe();
+        let mut rev_rx = state.agent.subscribe_revocation_events();
+
+        let foreign_owner = x0x::identity::UserKeypair::generate()?;
+        let shared_agent = AgentId([0x77; 32]);
+        let now = unix_now_secs();
+        let mut first_grant = None;
+        for i in 0..x0x::share_grant::MAX_RECEIVED_GRANTS_PER_OWNER {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            let grant = ShareGrant::sign(
+                &foreign_owner,
+                id,
+                Grantee::Agent(state.agent.agent_id()),
+                vec![shared_agent],
+                vec![ShareCap::Dm],
+                now - 60,
+                now + 3600,
+            )?;
+            if i == 0 {
+                first_grant = Some(grant.clone());
+            }
+            let typed = x0x::dm_inbox::DmTypedPayload {
+                sender: shared_agent,
+                machine_id: x0x::identity::MachineId([0x88; 32]),
+                payload: grant.to_dm_payload()?,
+                verified: true,
+                trust_decision: None,
+                received_at_unix_ms: now * 1000,
+                request_id: [i as u8; 16],
+                completion: None,
+            };
+            assert_eq!(
+                crate::server::dispatch_share_grant_typed(&state, typed).await,
+                Ok(x0x::dm_inbox::DmTypedPayloadCompletion::Inserted)
+            );
+        }
+
+        // Drain grant.received events from seeding so only post-revocation events remain.
+        while events.try_recv().is_ok() {}
+
+        let first_grant = first_grant.expect("first received grant");
+        let record = x0x::revocation::RevocationRecord::sign(
+            x0x::revocation::RevokedSubject::ShareGrant(x0x::revocation::ShareGrantRevocation {
+                grant_id: first_grant.grant_id,
+                owner: foreign_owner.user_id(),
+                grant_expiry: first_grant.expiry,
+            }),
+            foreign_owner.public_key(),
+            foreign_owner.secret_key(),
+            now,
+            None,
+        )?;
+        // 1. Record the revocation without running the bridge yet.
+        state
+            .agent
+            .revocation_set()
+            .write()
+            .await
+            .verify_and_insert_at(record, None, now)?;
+
+        // 2. Evict the revoked grant at the per-owner cap before emit_grant_revoked runs.
+        let grant_33 = ShareGrant::sign(
+            &foreign_owner,
+            [0xAD; 32],
+            Grantee::Agent(state.agent.agent_id()),
+            vec![shared_agent],
+            vec![ShareCap::Dm],
+            now - 60,
+            now + 3600,
+        )?;
+        let typed_33 = x0x::dm_inbox::DmTypedPayload {
+            sender: shared_agent,
+            machine_id: x0x::identity::MachineId([0x88; 32]),
+            payload: grant_33.to_dm_payload()?,
+            verified: true,
+            trust_decision: None,
+            received_at_unix_ms: now * 1000,
+            request_id: [0xAD; 16],
+            completion: None,
+        };
+        assert_eq!(
+            crate::server::dispatch_share_grant_typed(&state, typed_33).await,
+            Ok(x0x::dm_inbox::DmTypedPayloadCompletion::Inserted)
+        );
+
+        let store = state.agent.share_grant_store().expect("share grant store");
+        let received = store.grants(GrantRole::Received);
+        assert!(
+            !received.iter().any(|g| g.grant_id == first_grant.grant_id),
+            "revoked grant must already be evicted before emit runs"
+        );
+        assert!(
+            received.iter().any(|g| g.grant_id == grant_33.grant_id),
+            "33rd grant must be stored"
+        );
+
+        // Drain the grant.received event for grant_33 and confirm grant.revoked has not fired yet.
+        while let Ok(ev) = events.try_recv() {
+            assert_ne!(
+                ev.event_type, GRANT_REVOKED_EVENT,
+                "grant.revoked must not fire before the revocation bridge emit path runs"
+            );
+        }
+
+        // 3. Now run the queued revocation bridge emit path after cap eviction.
+        let queued = rev_rx.try_recv()?;
+        let record = match queued {
+            x0x::revocation::RevocationLocalEvent::Revoked { record } => record,
+            other => anyhow::bail!("expected Revoked event, got {other:?}"),
+        };
+        let x0x::revocation::RevokedSubject::ShareGrant(revoked) = &record.subject else {
+            anyhow::bail!("expected ShareGrant revocation subject");
+        };
+        emit_grant_revoked(&state, revoked, record.revoked_at);
+
+        let ev = events.try_recv()?;
+        assert_eq!(ev.event_type, GRANT_REVOKED_EVENT);
+        assert_eq!(ev.data["grant_id"], hex::encode(first_grant.grant_id));
+        assert_eq!(
+            ev.data["owner"],
+            hex::encode(foreign_owner.user_id().as_bytes())
+        );
+        assert_eq!(ev.data["role"], "received");
+        assert_eq!(ev.data["revoked_at"], now);
+        assert!(
+            events.try_recv().is_err(),
+            "grant.revoked must fire exactly once"
+        );
+
+        // Calling emit again after consumption must not emit a duplicate.
+        emit_grant_revoked(&state, revoked, record.revoked_at);
+        assert!(
+            events.try_recv().is_err(),
+            "consumed evicted revocation must not emit a second time"
         );
         Ok(())
     }

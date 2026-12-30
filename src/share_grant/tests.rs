@@ -1693,6 +1693,7 @@ async fn xx312_g1_stranger_cap_evicts_revoked_received() {
     let mut first_owner_and_grant: Option<(UserKeypair, ShareGrant)> = None;
     for owner_idx in 0..owners_needed {
         let owner = UserKeypair::generate().expect("stranger owner");
+        let mut captured_first = None;
         for slot in 0..MAX_RECEIVED_GRANTS_PER_OWNER {
             let mut id = [0u8; 32];
             id[..4].copy_from_slice(&(owner_idx as u32).to_be_bytes());
@@ -1712,12 +1713,10 @@ async fn xx312_g1_stranger_cap_evicts_revoked_received() {
                 .await
                 .expect("accept within stranger cap");
             if owner_idx == 0 && slot == 0 {
-                first_owner_and_grant =
-                    Some((UserKeypair::from_seed(&[0u8; 32]).expect("placeholder"), g));
+                captured_first = Some(g);
             }
         }
-        if owner_idx == 0 {
-            let (_, g) = first_owner_and_grant.take().expect("captured first grant");
+        if let Some(g) = captured_first {
             first_owner_and_grant = Some((owner, g));
         }
     }
@@ -2055,6 +2054,12 @@ async fn xx312_g1_persist_failure_after_eviction_restores_evicted_rows() {
                 .contains(&revoked_grant.grant_id),
             "stranger classification of restored grant must be preserved"
         );
+        assert!(
+            !state
+                .evicted_revoked_received
+                .contains(&(revoked_grant.grant_id, foreign_owner.user_id())),
+            "pre-rename rollback must clear remembered eviction entry"
+        );
         assert!(!state.received.contains_key(&grant_33.grant_id));
     }
 
@@ -2073,6 +2078,14 @@ async fn xx312_g1_persist_failure_after_eviction_restores_evicted_rows() {
             .expect("retry succeeds once directory is writable"),
         DmTypedPayloadCompletion::Inserted
     );
+    assert!(
+        store.matches_received_for_revocation(&revoked_grant.grant_id, &foreign_owner.user_id()),
+        "successful eviction must remain observable once for grant.revoked"
+    );
+    assert!(
+        !store.matches_received_for_revocation(&revoked_grant.grant_id, &foreign_owner.user_id()),
+        "remembered eviction entry must be consumed after matching once"
+    );
     let reloaded_after =
         ShareGrantStore::load(path, local_agent, Some(local_owner.user_id())).await;
     assert!(!reloaded_after
@@ -2083,4 +2096,130 @@ async fn xx312_g1_persist_failure_after_eviction_restores_evicted_rows() {
         .grants(GrantRole::Received)
         .iter()
         .any(|g| g.grant_id == grant_33.grant_id));
+}
+
+#[test]
+fn xx312_g1_evicted_revoked_received_tracking_is_bounded_and_single_use() {
+    let store = ShareGrantStore::in_memory(agent(1), None);
+    let owner = UserId([0x42; 32]);
+    let total = MAX_EVICTED_REVOKED_RECEIVED + 16;
+    {
+        let mut state = store.write_state();
+        for i in 0..total {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            state.record_evicted_revoked_received((id, owner));
+        }
+        assert_eq!(
+            state.evicted_revoked_received.len(),
+            MAX_EVICTED_REVOKED_RECEIVED
+        );
+        assert_eq!(
+            state.evicted_revoked_received_order.len(),
+            MAX_EVICTED_REVOKED_RECEIVED
+        );
+    }
+
+    let mut oldest_id = [0u8; 32];
+    oldest_id[..8].copy_from_slice(&0u64.to_be_bytes());
+    assert!(
+        !store.matches_received_for_revocation(&oldest_id, &owner),
+        "oldest entries beyond cap must be FIFO-evicted"
+    );
+
+    let mut newest_id = [0u8; 32];
+    newest_id[..8].copy_from_slice(&((total - 1) as u64).to_be_bytes());
+    assert!(
+        store.matches_received_for_revocation(&newest_id, &owner),
+        "recent evicted revoked grant must match once"
+    );
+    assert!(
+        !store.matches_received_for_revocation(&newest_id, &owner),
+        "second lookup after consumption must return false"
+    );
+}
+
+#[tokio::test]
+async fn xx312_g1_restore_received_rows_tracks_concurrent_reclassify() {
+    let local_agent = agent(1);
+    let foreign_owner = UserKeypair::generate().expect("foreign owner");
+    let foreign_agent_kp = crate::identity::AgentKeypair::generate().expect("foreign agent");
+    let now = unix_now_secs();
+    let store = ShareGrantStore::in_memory(local_agent, None);
+
+    let grant = ShareGrant::sign(
+        &foreign_owner,
+        [0x55; 32],
+        Grantee::Agent(local_agent),
+        vec![foreign_agent_kp.agent_id()],
+        vec![ShareCap::Dm],
+        now - 10,
+        now + 3_600,
+    )
+    .expect("sign");
+    store
+        .accept_reporting_with_class(grant.clone(), now, true)
+        .await
+        .expect("insert as stranger");
+
+    // Simulate eviction before `persist().await` suspends.
+    let (evicted, gen_before) = {
+        let mut state = store.write_state();
+        let gen_before = state.reclassify_gen;
+        let mut evicted = Vec::new();
+        evict_received_rows(&mut state, vec![grant.grant_id], None, &mut evicted);
+        (evicted, gen_before)
+    };
+    assert_eq!(evicted.len(), 1);
+    assert!(evicted[0].was_stranger);
+
+    // While `persist().await` is suspended, `reclassify_stranger_received` promotes the owner.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut contacts = crate::contacts::ContactStore::new(dir.path().join("contacts.json"));
+    contacts.set_trust(
+        &foreign_agent_kp.agent_id(),
+        crate::contacts::TrustLevel::Trusted,
+    );
+    let cert =
+        crate::identity::AgentCertificate::issue(&foreign_owner, &foreign_agent_kp).expect("cert");
+    let mut discovery_cache = std::collections::HashMap::new();
+    discovery_cache.insert(
+        foreign_agent_kp.agent_id(),
+        discovered_with_cert(&foreign_agent_kp, cert, now),
+    );
+    let revocations = RevocationSet::new();
+    store.reclassify_stranger_received(&contacts, &discovery_cache, &revocations, now);
+
+    // Now `persist().await` fails before rename and restores evicted rows.
+    {
+        let mut state = store.write_state();
+        restore_received_rows(&mut state, evicted, gen_before);
+        assert!(state.received.contains_key(&grant.grant_id));
+        assert!(
+            !state.stranger_received_ids.contains(&grant.grant_id),
+            "restored grant must reflect concurrent reclassification to trusted owner"
+        );
+    }
+
+    // Reverse case: trusted -> untrusted during a failing persist.
+    let (evicted_trusted, gen_before_demote) = {
+        let mut state = store.write_state();
+        let gen_before = state.reclassify_gen;
+        let mut evicted = Vec::new();
+        evict_received_rows(&mut state, vec![grant.grant_id], None, &mut evicted);
+        (evicted, gen_before)
+    };
+    assert!(!evicted_trusted[0].was_stranger);
+
+    let empty_contacts = crate::contacts::ContactStore::new(dir.path().join("contacts2.json"));
+    store.reclassify_stranger_received(&empty_contacts, &discovery_cache, &revocations, now);
+    {
+        let mut state = store.write_state();
+        restore_received_rows(&mut state, evicted_trusted, gen_before_demote);
+        assert!(state.received.contains_key(&grant.grant_id));
+        assert!(
+            state.stranger_received_ids.contains(&grant.grant_id),
+            "restored grant must reflect concurrent reclassification back to stranger"
+        );
+    }
 }
