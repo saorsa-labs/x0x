@@ -1368,3 +1368,68 @@ async fn join_overlay_automatically_falls_back_to_5483_when_443_is_refused() {
         JoinOutcome::Joined(p5483)
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn can_continue_phase2_checks_untried_fallback_after_zero_dial_zero_untried_pass() {
+    let p443 = ip_addr(10, 443);
+    let p5483 = ip_addr(10, 5483);
+    let bootstrap = [p443, p5483];
+    let shutdown = CancellationToken::new();
+
+    // When Phase 1 connected every configured host on :443, the pre-settle
+    // Phase 2 pass gets remaining = [] and returns dialled == 0, untried == 0.
+    let zero_empty = SeedDialReport {
+        dialled: 0,
+        untried: 0,
+        failed: Vec::new(),
+    };
+    // When :443 settles as Admitted (or stays PlanePending), the host is live
+    // and its :5483 fallback must NOT trigger another pass.
+    for live_verdict in [PeerAdmission::Admitted, PeerAdmission::PlanePending] {
+        let fake = fake();
+        fake.set(peer(1), live_verdict);
+        let mut cands = candidates_for_seeds(&bootstrap, &[], &[(p443, peer(1))]);
+        assert!(
+            !cands
+                .can_continue_phase2(fake.as_ref(), Some(&zero_empty), &bootstrap, &shutdown)
+                .await,
+            "live host ({live_verdict:?}) must not repeat Phase 2 for its :5483 fallback"
+        );
+    }
+
+    // When settle fails that :443 link (Suppressed or NotConnected), the
+    // never-dialled :5483 fallback MUST still be eligible for continuation.
+    for failed_verdict in [PeerAdmission::Suppressed, PeerAdmission::NotConnected] {
+        let fake = fake();
+        fake.set(peer(1), failed_verdict);
+        let mut cands = candidates_for_seeds(&bootstrap, &[], &[(p443, peer(1))]);
+        assert!(
+            cands
+                .can_continue_phase2(fake.as_ref(), Some(&zero_empty), &bootstrap, &shutdown)
+                .await,
+            "failed :443 ({failed_verdict:?}) must allow continuation to never-dialled :5483"
+        );
+    }
+
+    // By contrast, dialled == 0 with untried > 0 means units were available
+    // but skipped because usable >= min_connected; stop to avoid a spin loop.
+    let skipped_because_full = SeedDialReport {
+        dialled: 0,
+        untried: 1,
+        failed: Vec::new(),
+    };
+    let fake = fake();
+    fake.set(peer(1), PeerAdmission::NotConnected);
+    let mut cands = candidates_for_seeds(&bootstrap, &[], &[(p443, peer(1))]);
+    assert!(
+        !cands
+            .can_continue_phase2(
+                fake.as_ref(),
+                Some(&skipped_because_full),
+                &bootstrap,
+                &shutdown
+            )
+            .await,
+        "dialled == 0 with untried > 0 must stop to prevent a spin loop"
+    );
+}

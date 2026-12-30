@@ -30754,7 +30754,7 @@ where
             return ((ok, Vec::new()), fallback);
         }
         if fallback.is_empty() || stop.is_cancelled() {
-            return ((Vec::new(), failed), Vec::new());
+            return ((Vec::new(), failed), fallback);
         }
         let (fb_ok, fb_failed) = dial_stage(fallback).await;
         if !fb_ok.is_empty() {
@@ -68825,6 +68825,153 @@ mod bootstrap_happy_eyeballs_tests {
                 assert_eq!(count(&dials, fallback[i]), 3, "dead seeds are not repeated");
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn phase2_reaches_5483_fallback_when_phase1_connected_all_hosts_on_443_then_settle_failed_them(
+    ) {
+        let addr = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let nyc_443 = addr("142.93.199.50:443");
+        let nyc_5483 = addr("142.93.199.50:5483");
+        let sfo_443 = addr("147.182.234.192:443");
+        let sfo_5483 = addr("147.182.234.192:5483");
+
+        // Cover both 1-host (0 admitted seeds if fallback is skipped) and 2-host
+        // configurations below min_connected = 3, for Suppressed and NotConnected.
+        for (bootstrap, phase1_addrs, expected_admitted) in [
+            (vec![nyc_443, nyc_5483], vec![nyc_443], 1usize),
+            (
+                vec![nyc_443, nyc_5483, sfo_443, sfo_5483],
+                vec![nyc_443, sfo_443],
+                2usize,
+            ),
+        ] {
+            for failed_verdict in [
+                network::PeerAdmission::Suppressed,
+                network::PeerAdmission::NotConnected,
+            ] {
+                let admission = Phase2FakeAdmission::default();
+                let dialled = std::sync::Mutex::new(Vec::<SocketAddr>::new());
+                let mut candidates = gossip::join_seeds::JoinCandidates::for_bootstrap(&bootstrap);
+                let stop = tokio_util::sync::CancellationToken::new();
+
+                // Phase 1 connected every configured host on :443 in PlanePending.
+                for &a in &phase1_addrs {
+                    let peer = pinned_peer_for(a);
+                    admission.set(peer, network::PeerAdmission::PlanePending);
+                    candidates.extend([(a, peer)]);
+                }
+
+                // Pre-settle Phase 2 runs because usable < min_connected (3),
+                // sees every configured host live, and returns dialled == 0, untried == 0.
+                let (adm, log, stop_ref) = (&admission, &dialled, &stop);
+                let mut phase2 = Some(
+                    join_phase2_bootstrap_with(
+                        adm,
+                        &bootstrap,
+                        network::SEED_PEER_ID_PINS,
+                        &mut candidates,
+                        3,
+                        stop_ref,
+                        |batch| async move {
+                            dial_seed_batch_staged_with(&batch, stop_ref, |stage| async move {
+                                log.lock().unwrap().extend(stage.iter().copied());
+                                (Vec::new(), stage)
+                            })
+                            .await
+                        },
+                    )
+                    .await,
+                );
+                assert_eq!(phase2.as_ref().unwrap().dialled, 0);
+                assert_eq!(phase2.as_ref().unwrap().untried, 0);
+                assert!(dialled.lock().unwrap().is_empty());
+
+                // Settle resolves NYC :443 as failed (and SFO :443 as Admitted if present).
+                admission.set(pinned_peer_for(nyc_443), failed_verdict);
+                if phase1_addrs.contains(&sfo_443) {
+                    admission.set(pinned_peer_for(sfo_443), network::PeerAdmission::Admitted);
+                }
+                let mut plan = candidates.settle(adm, 3, stop_ref).await;
+                assert_eq!(plan.admitted_peers, expected_admitted - 1);
+
+                // Exact join_network continuation loop: must dial NYC :5483 once
+                // and terminate without touching live SFO :5483 or repeating.
+                let mut continuation_passes = 0;
+                while plan.admitted_peers < 3
+                    && candidates
+                        .can_continue_phase2(adm, phase2.as_ref(), &bootstrap, stop_ref)
+                        .await
+                {
+                    assert!(continuation_passes < 3, "continuation loop must terminate");
+                    phase2 = Some(
+                        join_phase2_bootstrap_with(
+                            adm,
+                            &bootstrap,
+                            network::SEED_PEER_ID_PINS,
+                            &mut candidates,
+                            3,
+                            stop_ref,
+                            |batch| async move {
+                                dial_seed_batch_staged_with(&batch, stop_ref, |stage| async move {
+                                    log.lock().unwrap().extend(stage.iter().copied());
+                                    match stage.iter().copied().find(|a| *a == nyc_5483) {
+                                        Some(a) => {
+                                            let peer = pinned_peer_for(a);
+                                            adm.set(peer, network::PeerAdmission::Admitted);
+                                            (vec![(a, peer)], Vec::new())
+                                        }
+                                        None => (Vec::new(), stage),
+                                    }
+                                })
+                                .await
+                            },
+                        )
+                        .await,
+                    );
+                    continuation_passes += 1;
+                    plan = candidates.settle(adm, 3, stop_ref).await;
+                }
+
+                assert_eq!(
+                    continuation_passes, 1,
+                    "must run exactly one continuation pass for NYC :5483 ({failed_verdict:?})"
+                );
+                assert_eq!(*dialled.lock().unwrap(), vec![nyc_5483]);
+                assert_eq!(plan.admitted_peers, expected_admitted);
+                assert!(plan.seeds.contains(&nyc_5483));
+            }
+        }
+
+        // Control: when Phase 1 :443 settles as Admitted (still < min_connected),
+        // continuation must NOT dial :5483 on the live host.
+        let bootstrap = [nyc_443, nyc_5483];
+        let admission = Phase2FakeAdmission::default();
+        let mut candidates = gossip::join_seeds::JoinCandidates::for_bootstrap(&bootstrap);
+        let stop = tokio_util::sync::CancellationToken::new();
+        let nyc_peer = pinned_peer_for(nyc_443);
+        admission.set(nyc_peer, network::PeerAdmission::PlanePending);
+        candidates.extend([(nyc_443, nyc_peer)]);
+        let report = join_phase2_bootstrap_with(
+            &admission,
+            &bootstrap,
+            network::SEED_PEER_ID_PINS,
+            &mut candidates,
+            3,
+            &stop,
+            |_| async { ((Vec::new(), Vec::new()), Vec::new()) },
+        )
+        .await;
+        assert_eq!((report.dialled, report.untried), (0, 0));
+        admission.set(nyc_peer, network::PeerAdmission::Admitted);
+        let plan = candidates.settle(&admission, 3, &stop).await;
+        assert_eq!(plan.admitted_peers, 1);
+        assert!(
+            !candidates
+                .can_continue_phase2(&admission, Some(&report), &bootstrap, &stop)
+                .await,
+            "live host's :5483 fallback must stay undialled when :443 settled as Admitted"
+        );
     }
 }
 

@@ -695,6 +695,10 @@ struct SeedShedder {
     /// Peers shed as same-host duplicates, keyed by host so their shed blocks
     /// clear immediately if that host's surviving link dies.
     duplicate_shed_by_host: HashMap<SeedHost, Vec<PeerId>>,
+    /// Peers shed by normal healthy shedding, unblocked when non-seed peers
+    /// drop below [`SHED_MIN_NON_SEED_PEERS`] without disturbing duplicate-host
+    /// blocks on hosts that still hold a live seed link.
+    healthy_shed_peers: HashSet<PeerId>,
     /// Hosts intentionally shed down to zero links by normal healthy shedding.
     normal_shed_hosts: HashSet<SeedHost>,
 }
@@ -771,12 +775,22 @@ impl SeedShedder {
         if non_seed_peers < SHED_MIN_NON_SEED_PEERS {
             self.healthy_since = None;
         }
-        if connected_seeds(peers) == 0 || (was_healthy && non_seed_peers < SHED_MIN_NON_SEED_PEERS)
-        {
+        if connected_seeds(peers) == 0 {
             network.clear_shed_seed_links().await;
-            self.duplicate_shed_by_host.clear();
+            for shed_peers in self.duplicate_shed_by_host.drain().map(|(_, ids)| ids) {
+                for shed_peer in shed_peers {
+                    self.recently_shed.remove(&shed_peer);
+                }
+            }
+            self.healthy_shed_peers.clear();
             self.normal_shed_hosts.clear();
         } else {
+            if was_healthy && non_seed_peers < SHED_MIN_NON_SEED_PEERS {
+                for shed_peer in self.healthy_shed_peers.drain() {
+                    network.clear_shed_seed_link(&shed_peer).await;
+                }
+                self.normal_shed_hosts.clear();
+            }
             // If a host whose duplicate `:5483` was shed later loses its
             // surviving `:443` link (without us having intentionally shed that
             // whole host while healthy), unblock its duplicate fallback at once.
@@ -828,19 +842,26 @@ impl SeedShedder {
                 self.recently_shed.insert(peer_id, now);
                 match kind {
                     ShedKind::Duplicate(host) => {
+                        self.healthy_shed_peers.remove(&peer_id);
                         let entry = self.duplicate_shed_by_host.entry(host).or_default();
                         if !entry.contains(&peer_id) {
                             entry.push(peer_id);
                         }
                     }
                     ShedKind::Healthy => {
+                        self.healthy_shed_peers.insert(peer_id);
                         if let Some(host) = peer_host {
+                            if let Some(entry) = self.duplicate_shed_by_host.get_mut(&host) {
+                                entry.retain(|id| *id != peer_id);
+                                if entry.is_empty() {
+                                    self.duplicate_shed_by_host.remove(&host);
+                                }
+                            }
                             let host_still_connected = peers
                                 .iter()
                                 .any(|p| p.seed && p.peer_id != peer_id && p.host == Some(host));
                             if !host_still_connected {
                                 self.normal_shed_hosts.insert(host);
-                                self.duplicate_shed_by_host.remove(&host);
                             }
                         }
                     }
@@ -1862,5 +1883,202 @@ mod tests {
         let _ = client.shutdown().await;
         let _ = nyc_5483.0.shutdown().await;
         let _ = sfo_443.0.shutdown().await;
+    }
+
+    async fn shutdown_and_wait_disconnect(client: &NetworkNode, peer: NetworkNode) {
+        let mut events = client.subscribe_all_peer_events().await.unwrap();
+        let peer_id = peer.peer_id();
+        let _ = peer.shutdown().await;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while client.is_connected(&peer_id).await {
+                if events.recv().await.is_err() {
+                    tokio::task::yield_now().await;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn brief_non_seed_dip_preserves_duplicate_host_block_while_unblocking_healthy_shed_seeds()
+    {
+        let nyc_443 = loopback_nodes(1).await.pop().unwrap();
+        let nyc_5483 = loopback_nodes(1).await.pop().unwrap();
+        let sfo_443 = loopback_nodes(1).await.pop().unwrap();
+        let sgp_443 = loopback_nodes(1).await.pop().unwrap();
+        let sgp_5483 = loopback_nodes(1).await.pop().unwrap();
+        let mut others = loopback_nodes(SHED_MIN_NON_SEED_PEERS + 1).await;
+        let extra_peer_2 = others.pop().unwrap();
+        let extra_peer_1 = others.pop().unwrap();
+
+        let mut client_cfg = loopback_config(Vec::new());
+        // Pin NYC :443 and SFO :443 so healthy shedding deterministically picks SGP :443.
+        client_cfg.pinned_bootstrap_peers =
+            HashSet::from([nyc_443.0.peer_id().0, sfo_443.0.peer_id().0]);
+        let client = NetworkNode::new(client_cfg, None, None).await.unwrap();
+
+        let id_nyc_443: &'static [u8; 32] = Box::leak(Box::new(nyc_443.0.peer_id().0));
+        let id_nyc_5483: &'static [u8; 32] = Box::leak(Box::new(nyc_5483.0.peer_id().0));
+        let id_sfo_443: &'static [u8; 32] = Box::leak(Box::new(sfo_443.0.peer_id().0));
+        let id_sgp_443: &'static [u8; 32] = Box::leak(Box::new(sgp_443.0.peer_id().0));
+        let id_sgp_5483: &'static [u8; 32] = Box::leak(Box::new(sgp_5483.0.peer_id().0));
+        let pins: &'static [SeedPeerPin] = Box::leak(Box::new([
+            SeedPeerPin {
+                addr: "203.0.113.10:443",
+                expected_peer_ids: Box::leak(Box::new([id_nyc_443])),
+            },
+            SeedPeerPin {
+                addr: "203.0.113.10:5483",
+                expected_peer_ids: Box::leak(Box::new([id_nyc_5483])),
+            },
+            SeedPeerPin {
+                addr: "198.51.100.20:443",
+                expected_peer_ids: Box::leak(Box::new([id_sfo_443])),
+            },
+            SeedPeerPin {
+                addr: "192.0.2.30:443",
+                expected_peer_ids: Box::leak(Box::new([id_sgp_443])),
+            },
+            SeedPeerPin {
+                addr: "192.0.2.30:5483",
+                expected_peer_ids: Box::leak(Box::new([id_sgp_5483])),
+            },
+        ]));
+        let seeds = SeedIndex::new(
+            &[
+                sa("203.0.113.10:443"),
+                sa("203.0.113.10:5483"),
+                sa("198.51.100.20:443"),
+                sa("192.0.2.30:443"),
+                sa("192.0.2.30:5483"),
+            ],
+            pins,
+        );
+
+        for (_, addr) in [&nyc_443, &nyc_5483, &sfo_443, &sgp_443, &sgp_5483] {
+            client.connect_addr(*addr).await.unwrap();
+        }
+        // Start with 5 non-seed peers (< SHED_MIN_NON_SEED_PEERS = 6).
+        for (_, addr) in &others {
+            client.connect_addr(*addr).await.unwrap();
+        }
+
+        let stop = CancellationToken::new();
+        let mut shedder = SeedShedder::default();
+
+        // Checks 1-2: shed duplicate :5483 on NYC and SGP below non-seed threshold.
+        shedder.check(&client, &seeds, pins, &stop).await;
+        shedder.check(&client, &seeds, pins, &stop).await;
+        assert!(!client.is_connected(&nyc_5483.0.peer_id()).await);
+        assert!(!client.is_connected(&sgp_5483.0.peer_id()).await);
+        assert!(client.is_seed_link_shed(nyc_5483.0.peer_id().0));
+        assert!(client.is_seed_link_shed(sgp_5483.0.peer_id().0));
+        assert!(
+            client
+                .is_bootstrap_addr_blocked(sa("203.0.113.10:5483"))
+                .await
+        );
+        assert!(
+            client
+                .is_bootstrap_addr_blocked(sa("192.0.2.30:5483"))
+                .await
+        );
+
+        // Brief >= 6 -> < 6 dip before SHED_STABILITY_WINDOW elapses (no healthy shed).
+        client.connect_addr(extra_peer_1.1).await.unwrap();
+        shedder.check(&client, &seeds, pins, &stop).await;
+        assert!(shedder.healthy_since.is_some());
+        shutdown_and_wait_disconnect(&client, extra_peer_1.0).await;
+
+        shedder.check(&client, &seeds, pins, &stop).await;
+        assert!(shedder.healthy_since.is_none());
+        assert!(
+            client.is_seed_link_shed(nyc_5483.0.peer_id().0)
+                && client
+                    .is_bootstrap_addr_blocked(sa("203.0.113.10:5483"))
+                    .await,
+            "brief non-seed dip must not unblock duplicate :5483 on live NYC host"
+        );
+        assert!(
+            client.is_seed_link_shed(sgp_5483.0.peer_id().0)
+                && client
+                    .is_bootstrap_addr_blocked(sa("192.0.2.30:5483"))
+                    .await,
+            "brief non-seed dip must not unblock duplicate :5483 on live SGP host"
+        );
+
+        // Now become stably healthy and healthy-shed SGP :443.
+        client.connect_addr(extra_peer_2.1).await.unwrap();
+        shedder.check(&client, &seeds, pins, &stop).await;
+        shedder.healthy_since = shedder
+            .healthy_since
+            .and_then(|since| since.checked_sub(SHED_STABILITY_WINDOW));
+        assert!(shedder.healthy_since.is_some());
+
+        shedder.check(&client, &seeds, pins, &stop).await;
+        assert!(!client.is_connected(&sgp_443.0.peer_id()).await);
+        assert!(client.is_seed_link_shed(sgp_443.0.peer_id().0));
+        assert!(client.is_bootstrap_addr_blocked(sa("192.0.2.30:443")).await);
+        assert!(
+            client.is_seed_link_shed(sgp_5483.0.peer_id().0)
+                && client
+                    .is_bootstrap_addr_blocked(sa("192.0.2.30:5483"))
+                    .await,
+            "SGP :5483 stays blocked while SGP is intentionally healthy-shed"
+        );
+
+        // Dip back below 6 non-seed peers while NYC :443 and SFO :443 remain live:
+        // healthy-shed SGP (:443 and prior duplicate :5483) unblocks, while live
+        // NYC's duplicate :5483 remains blocked.
+        shutdown_and_wait_disconnect(&client, extra_peer_2.0).await;
+
+        shedder.check(&client, &seeds, pins, &stop).await;
+        assert!(
+            !client.is_seed_link_shed(sgp_443.0.peer_id().0)
+                && !client.is_bootstrap_addr_blocked(sa("192.0.2.30:443")).await,
+            "healthy-shed SGP :443 must unblock when non-seed peers drop below threshold"
+        );
+        assert!(
+            !client.is_seed_link_shed(sgp_5483.0.peer_id().0)
+                && !client
+                    .is_bootstrap_addr_blocked(sa("192.0.2.30:5483"))
+                    .await,
+            "prior duplicate SGP :5483 on disconnected healthy-shed host must also unblock"
+        );
+        assert!(
+            !shedder.recently_shed.contains_key(&sgp_5483.0.peer_id()),
+            "unblocked duplicate SGP :5483 must not remain trapped in ShedRecently cooldown"
+        );
+        assert!(
+            client.is_seed_link_shed(nyc_5483.0.peer_id().0)
+                && client
+                    .is_bootstrap_addr_blocked(sa("203.0.113.10:5483"))
+                    .await,
+            "live NYC host's duplicate :5483 block must survive unhealthy transition"
+        );
+
+        // If NYC :443 later dies while SFO :443 remains connected, NYC :5483 unblocks
+        // at once and leaves recently_shed.
+        shutdown_and_wait_disconnect(&client, nyc_443.0).await;
+
+        shedder.check(&client, &seeds, pins, &stop).await;
+        assert!(
+            !client.is_seed_link_shed(nyc_5483.0.peer_id().0)
+                && !client
+                    .is_bootstrap_addr_blocked(sa("203.0.113.10:5483"))
+                    .await,
+            "duplicate NYC :5483 must unblock when NYC :443 dies"
+        );
+        assert!(!shedder.recently_shed.contains_key(&nyc_5483.0.peer_id()));
+
+        let _ = client.shutdown().await;
+        let _ = nyc_5483.0.shutdown().await;
+        let _ = sfo_443.0.shutdown().await;
+        let _ = sgp_443.0.shutdown().await;
+        let _ = sgp_5483.0.shutdown().await;
+        for (node, _) in others {
+            let _ = node.shutdown().await;
+        }
     }
 }

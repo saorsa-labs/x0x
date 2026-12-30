@@ -78,11 +78,19 @@ pub(crate) fn plan_join_seeds(
                     {
                         let replaced = plan.seeds[pos];
                         plan.seeds[pos] = *addr;
-                        if let Some(entry) = admitted
-                            .iter_mut()
-                            .find(|(existing_addr, _)| *existing_addr == replaced)
+                        if let Some(idx) = admitted
+                            .iter()
+                            .position(|(existing_addr, _)| *existing_addr == replaced)
                         {
-                            *entry = (*addr, *peer);
+                            if admitted
+                                .iter()
+                                .enumerate()
+                                .any(|(i, (_, existing_peer))| i != idx && existing_peer == peer)
+                            {
+                                admitted.remove(idx);
+                            } else {
+                                admitted[idx] = (*addr, *peer);
+                            }
                         }
                     }
                 } else {
@@ -294,8 +302,11 @@ impl JoinCandidates {
         let Some(last) = last else {
             return true;
         };
-        if last.dialled == 0 || last.can_continue() {
-            return last.can_continue();
+        if last.can_continue() {
+            return true;
+        }
+        if last.dialled == 0 && last.untried > 0 {
+            return false;
         }
         self.untried_seed_addrs(admission, bootstrap_nodes, shutdown)
             .await
