@@ -93,12 +93,12 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
 # Check a specific transfer's status
 x0x transfer-status <transfer_id>
 
-# Delete a transfer record (add --delete-file to also delete the received file)
-x0x delete-transfer <transfer_id> [--delete-file]
-
 # Or via REST
 curl -H "Authorization: Bearer $TOKEN" \
   "http://$API/files/transfers/<transfer_id>"
+
+# Delete a transfer record (add --delete-file to also delete the received file)
+x0x delete-transfer <transfer_id> [--delete-file]
 ```
 
 Transfer state includes:

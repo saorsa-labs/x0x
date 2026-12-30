@@ -1395,7 +1395,7 @@ pub(in crate::server) async fn file_transfer_delete_handler(
         let Some(removed) = transfers.remove(&id) else {
             return not_found("transfer not found");
         };
-        state.file_transfers.mark_deleted(&id);
+        state.file_transfers.mark_deleted(&removed);
         let mut data = transfer_event_data(&removed);
         data["file_deleted"] = serde_json::json!(file_deleted);
         emit_broadcast(&state, FILE_DELETED_EVENT, data);
@@ -1406,7 +1406,13 @@ pub(in crate::server) async fn file_transfer_delete_handler(
     state.receive_hashers.write().await.remove(&id);
     state.pending_file_chunks.write().await.remove(&id);
     state.file_chunk_acks.write().await.remove(&id);
-    lock_pending_chunk_acks(&state).remove(&id);
+    // Keep any coalesced final-chunk ack for a completed receive so deleting
+    // on `file:complete` cannot strand the sender waiting for that ack.
+    if !(removed.direction == x0x::files::TransferDirection::Receiving
+        && removed.status == x0x::files::TransferStatus::Complete)
+    {
+        lock_pending_chunk_acks(&state).remove(&id);
+    }
 
     (
         StatusCode::OK,
@@ -2721,6 +2727,13 @@ async fn begin_chunk_admission(
     {
         let transfers = state.file_transfers.read().await;
         let Some(transfer) = transfers.get(transfer_id) else {
+            if state.file_transfers.should_reack_deleted_chunk(
+                transfer_id,
+                sender_hex,
+                chunk_sequence,
+            ) {
+                return ChunkAdmissionDecision::ReAck;
+            }
             tracing::warn!("Ignoring chunk for unknown transfer {transfer_id}");
             return ChunkAdmissionDecision::Drop;
         };
@@ -2738,6 +2751,12 @@ async fn begin_chunk_admission(
 
     let mut transfers = state.file_transfers.write().await;
     let Some(transfer) = transfers.get_mut(transfer_id) else {
+        if state
+            .file_transfers
+            .should_reack_deleted_chunk(transfer_id, sender_hex, chunk_sequence)
+        {
+            return ChunkAdmissionDecision::ReAck;
+        }
         tracing::warn!("Ignoring chunk for unknown transfer {transfer_id}");
         return ChunkAdmissionDecision::Drop;
     };
@@ -7787,7 +7806,6 @@ mod tests {
             seed_completed_received_transfer(&state, peer, "moved-sample.txt", payload).await;
         assert!(final_path.is_file());
 
-        // Before move: GET list and GET single report Complete and file_exists: true.
         let (status, list_before) =
             authed_router_json(&app, &token, axum::http::Method::GET, "/files/transfers").await;
         assert_eq!(status, StatusCode::OK);
@@ -7807,7 +7825,6 @@ mod tests {
         assert_eq!(single_before["transfer"]["status"], "Complete");
         assert_eq!(single_before["transfer"]["file_exists"], true);
 
-        // Move received file elsewhere on disk.
         let moved_dir = tempfile::tempdir().expect("moved_dir");
         let moved_path = moved_dir.path().join("moved-copy.txt");
         tokio::fs::rename(&final_path, &moved_path)
@@ -7816,7 +7833,6 @@ mod tests {
         assert!(!final_path.exists());
         assert!(moved_path.is_file());
 
-        // After move: GET list and GET single still report Complete, now file_exists: false.
         let (status, list_after) =
             authed_router_json(&app, &token, axum::http::Method::GET, "/files/transfers").await;
         assert_eq!(status, StatusCode::OK);
@@ -7847,7 +7863,6 @@ mod tests {
         assert_eq!(del_body["transfer_id"], id);
         assert_eq!(del_body["file_deleted"], false);
 
-        // Moved copy is untouched, record is gone, and file:deleted was emitted.
         assert_eq!(
             std::fs::read(&moved_path).expect("read moved copy"),
             payload
@@ -7879,7 +7894,6 @@ mod tests {
             seed_completed_received_transfer(&state, peer, "deleted-sample.txt", payload).await;
         assert!(final_path.is_file());
 
-        // Before external delete: Complete + file_exists: true.
         let (status, list_before) =
             authed_router_json(&app, &token, axum::http::Method::GET, "/files/transfers").await;
         assert_eq!(status, StatusCode::OK);
@@ -7897,13 +7911,11 @@ mod tests {
         assert_eq!(single_before["transfer"]["status"], "Complete");
         assert_eq!(single_before["transfer"]["file_exists"], true);
 
-        // Delete file outside x0x.
         tokio::fs::remove_file(&final_path)
             .await
             .expect("remove received file outside x0x");
         assert!(!final_path.exists());
 
-        // After external delete: Complete + file_exists: false.
         let (status, list_after) =
             authed_router_json(&app, &token, axum::http::Method::GET, "/files/transfers").await;
         assert_eq!(status, StatusCode::OK);
@@ -7956,7 +7968,6 @@ mod tests {
         let token = state.api_token.clone();
         let peer = x0x::identity::AgentId([0x69; 32]);
 
-        // 1. Default delete removes only the record and keeps the file on disk.
         let (keep_id, keep_path) =
             seed_completed_received_transfer(&state, peer, "keep.txt", b"keep-on-disk").await;
         let mut sse_rx = state.broadcast_tx.subscribe();
@@ -7977,7 +7988,6 @@ mod tests {
         assert_eq!(ev.data["transfer_id"], keep_id);
         assert_eq!(ev.data["file_deleted"], false);
 
-        // Repeated delete returns 404.
         let (status, _) = authed_router_json(
             &app,
             &token,
@@ -7987,7 +7997,6 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
 
-        // 2. delete_file=true with an existing file removes both record and file.
         let (rm_id, rm_path) =
             seed_completed_received_transfer(&state, peer, "remove.txt", b"remove-both").await;
         let mut sse_rx = state.broadcast_tx.subscribe();
@@ -8008,7 +8017,6 @@ mod tests {
         assert_eq!(ev.data["transfer_id"], rm_id);
         assert_eq!(ev.data["file_deleted"], true);
 
-        // Repeated delete returns 404.
         let (status, _) = authed_router_json(
             &app,
             &token,
@@ -8018,7 +8026,6 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
 
-        // Late duplicate offer for a deleted transfer must not resurrect it.
         handle_file_message(
             &state,
             &peer,
@@ -8049,7 +8056,6 @@ mod tests {
             "correlation index must drop deleted transfer"
         );
 
-        // 3. InProgress transfer returns 409 Conflict and retains the record; no file_exists field.
         let active_id = uuid::Uuid::new_v4().to_string();
         state.file_transfers.write().await.insert(
             active_id.clone(),
@@ -8105,7 +8111,6 @@ mod tests {
         assert!(state.file_transfers.read().await.contains_key(&active_id));
         assert!(sse_rx.try_recv().is_err(), "409 must not emit file:deleted");
 
-        // 4. Sending Complete transfer never sets file_exists and delete_file=true never removes source_path.
         let src_dir = tempfile::tempdir().expect("src_dir");
         let src_path = src_dir.path().join("sent.txt");
         std::fs::write(&src_path, b"sender-source").expect("write source");
@@ -8154,7 +8159,6 @@ mod tests {
         assert_eq!(send_del["file_deleted"], false);
         assert!(src_path.is_file(), "sender source file must remain intact");
 
-        // 5. Unknown id returns 404.
         let (status, _) = authed_router_json(
             &app,
             &token,
@@ -8197,7 +8201,6 @@ mod tests {
             chunk_admit_held: false,
         };
 
-        // Outside transfers_dir.
         let outside_dir = tempfile::tempdir().expect("outside_dir");
         let outside_file = outside_dir.path().join("outside.txt");
         std::fs::write(&outside_file, b"do-not-delete").expect("write outside");
@@ -8220,7 +8223,6 @@ mod tests {
             "record must be kept on rejected delete"
         );
 
-        // Path traversal via `..`.
         let sibling_file = state
             .transfers_dir
             .parent()
@@ -8247,7 +8249,6 @@ mod tests {
         );
         assert!(state.file_transfers.read().await.contains_key(&trav_id));
 
-        // Nested subdirectory inside transfers_dir (not directly inside transfers_dir).
         let nested_dir = state.transfers_dir.join("nested");
         std::fs::create_dir_all(&nested_dir).expect("create nested");
         let nested_file = nested_dir.join("child.txt");
@@ -8268,7 +8269,6 @@ mod tests {
         assert!(nested_file.is_file(), "nested file must not be deleted");
         assert!(state.file_transfers.read().await.contains_key(&nested_id));
 
-        // Symlink directly inside transfers_dir pointing to outside file.
         #[cfg(unix)]
         {
             let link_path = state.transfers_dir.join("evil_link.txt");
@@ -8310,7 +8310,6 @@ mod tests {
             assert!(outside_file.is_file(), "symlink target must not be deleted");
             assert!(state.file_transfers.read().await.contains_key(&sym_id));
 
-            // Default delete (delete_file=false) still removes the record without touching disk.
             let (status, body) = authed_router_json(
                 &app,
                 &token,
@@ -8323,5 +8322,363 @@ mod tests {
             assert!(std::fs::symlink_metadata(&link_path).is_ok());
             assert!(outside_file.is_file());
         }
+    }
+
+    #[tokio::test]
+    async fn issue2967_delete_completed_receive_preserves_pending_ack_and_reacks_original_sender_only(
+    ) {
+        let _hook_tests = FILE_ROUTE_HOOK_TEST_LOCK.lock().await;
+        let (state, _dir) = route_state().await;
+        let app = crate::server::build_api_router(&state);
+        let token = state.api_token.clone();
+        let sender = x0x::identity::AgentId([0x6b; 32]);
+        let other_peer = x0x::identity::AgentId([0x6c; 32]);
+        let payload = b"completed-receive-reack-bytes";
+
+        let (id, _) = seed_completed_received_transfer(&state, sender, "reack.txt", payload).await;
+
+        let sent_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _hook = install_file_route_hook(FileRouteTestHook {
+            stub_egress: true,
+            egress_sent: Some(Arc::clone(&sent_log)),
+            ..FileRouteTestHook::default()
+        });
+
+        let held_permits = Arc::clone(&state.file_ack_permits)
+            .try_acquire_many_owned(FILE_ACK_MAX_IN_FLIGHT as u32)
+            .expect("saturate ack permits");
+        dispatch_chunk_ack(&state, &sender, &id, 0);
+        assert_eq!(lock_pending_chunk_acks(&state).get_sequence(&id), Some(0));
+
+        let (status, body) = authed_router_json(
+            &app,
+            &token,
+            axum::http::Method::DELETE,
+            &format!("/files/transfers/{id}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ok"], true);
+        assert_eq!(
+            lock_pending_chunk_acks(&state).get_sequence(&id),
+            Some(0),
+            "deleting a Complete receive must preserve its queued final-chunk ack"
+        );
+
+        let acks_for_id = || -> Vec<u64> {
+            sent_log
+                .lock()
+                .expect("egress log")
+                .iter()
+                .filter_map(|m| match m {
+                    x0x::files::FileMessage::ChunkAck {
+                        transfer_id: tid,
+                        sequence,
+                    } if tid == &id => Some(*sequence),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        drop(held_permits);
+        dispatch_chunk_ack(&state, &other_peer, &uuid::Uuid::new_v4().to_string(), 0);
+        wait_until("preserved pending final-chunk ack drains", || {
+            acks_for_id().len() == 1
+        })
+        .await;
+        assert!(lock_pending_chunk_acks(&state).is_empty());
+
+        let retransmit = x0x::files::FileChunk {
+            transfer_id: id.clone(),
+            sequence: 0,
+            data: BASE64.encode(payload),
+        };
+        handle_file_chunk(&state, &sender, retransmit.clone()).await;
+        wait_until("tombstone re-ack for original sender", || {
+            acks_for_id().len() == 2
+        })
+        .await;
+
+        handle_file_chunk(&state, &other_peer, retransmit).await;
+        handle_file_chunk(
+            &state,
+            &sender,
+            x0x::files::FileChunk {
+                transfer_id: id.clone(),
+                sequence: 1,
+                data: BASE64.encode(payload),
+            },
+        )
+        .await;
+        handle_file_chunk(
+            &state,
+            &sender,
+            x0x::files::FileChunk {
+                transfer_id: id.clone(),
+                sequence: u64::MAX,
+                data: BASE64.encode(payload),
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        assert_eq!(acks_for_id(), vec![0, 0]);
+    }
+
+    #[tokio::test]
+    async fn issue2967_stranger_offer_tombstone_and_eviction() {
+        let _hook_tests = FILE_ROUTE_HOOK_TEST_LOCK.lock().await;
+        let _hook = install_file_route_hook(FileRouteTestHook {
+            stub_egress: true,
+            ..FileRouteTestHook::default()
+        });
+        let (state, _dir) = route_state().await;
+        let app = crate::server::build_api_router(&state);
+        let token = state.api_token.clone();
+        let stranger = x0x::identity::AgentId([0x6d; 32]);
+
+        let (deleted_id, _) =
+            seed_completed_received_transfer(&state, stranger, "stranger.txt", b"stranger-data")
+                .await;
+        let (status, _) = authed_router_json(
+            &app,
+            &token,
+            axum::http::Method::DELETE,
+            &format!("/files/transfers/{deleted_id}?delete_file=true"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let mut sse_rx = state.broadcast_tx.subscribe();
+        handle_file_message(
+            &state,
+            &stranger,
+            None,
+            x0x::files::FileMessage::Offer(x0x::files::FileOffer {
+                transfer_id: deleted_id.clone(),
+                filename: "stranger.txt".to_string(),
+                size: 13,
+                sha256: "ee".repeat(32),
+                chunk_size: x0x::files::DEFAULT_CHUNK_SIZE,
+                total_chunks: 1,
+            }),
+            None,
+            true,
+        )
+        .await;
+        assert!(
+            state
+                .file_requests
+                .list(std::time::Instant::now())
+                .is_empty(),
+            "late stranger offer for deleted transfer must not enter file_requests"
+        );
+        assert!(!state.file_transfers.read().await.contains_key(&deleted_id));
+        assert!(
+            sse_rx.try_recv().is_err(),
+            "dropped stranger offer must not emit file:request"
+        );
+
+        let fresh_id = uuid::Uuid::new_v4().to_string();
+        handle_file_message(
+            &state,
+            &stranger,
+            None,
+            x0x::files::FileMessage::Offer(x0x::files::FileOffer {
+                transfer_id: fresh_id.clone(),
+                filename: "fresh.txt".to_string(),
+                size: 13,
+                sha256: "ee".repeat(32),
+                chunk_size: x0x::files::DEFAULT_CHUNK_SIZE,
+                total_chunks: 1,
+            }),
+            None,
+            true,
+        )
+        .await;
+        let queued = state.file_requests.list(std::time::Instant::now());
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].transfer_id, fresh_id);
+
+        let base_transfer = |tid: &str| x0x::files::TransferState {
+            transfer_id: tid.to_string(),
+            direction: x0x::files::TransferDirection::Receiving,
+            remote_agent_id: hex::encode(stranger.as_bytes()),
+            filename: "evict.txt".to_string(),
+            total_size: 4,
+            bytes_transferred: 4,
+            status: x0x::files::TransferStatus::Complete,
+            sha256: "ff".repeat(32),
+            error: None,
+            started_at: 0,
+            started_at_unix_ms: 0,
+            completed_at_unix_ms: Some(1),
+            source_path: None,
+            output_path: None,
+            file_exists: None,
+            chunk_size: x0x::files::DEFAULT_CHUNK_SIZE,
+            total_chunks: 1,
+            accept_dispatched: true,
+            chunk_admit_held: false,
+        };
+        assert!(state.file_transfers.is_deleted(&deleted_id));
+        for i in 0..super::super::state::MAX_DELETED_TRANSFER_TOMBSTONES {
+            let tid = format!("evict-{i:05}");
+            state.file_transfers.mark_deleted(&base_transfer(&tid));
+        }
+        assert!(
+            !state.file_transfers.is_deleted(&deleted_id),
+            "oldest tombstone must evict past MAX_DELETED_TRANSFER_TOMBSTONES"
+        );
+        assert!(state.file_transfers.is_deleted(&format!(
+            "evict-{:05}",
+            super::super::state::MAX_DELETED_TRANSFER_TOMBSTONES - 1
+        )));
+    }
+
+    #[tokio::test]
+    async fn issue2967_chunk_admit_held_conflicts_and_pending_transfers_delete() {
+        let _hook_tests = FILE_ROUTE_HOOK_TEST_LOCK.lock().await;
+        let (state, _dir) = route_state().await;
+        let app = crate::server::build_api_router(&state);
+        let token = state.api_token.clone();
+        let peer = x0x::identity::AgentId([0x6e; 32]);
+
+        let recv_id = uuid::Uuid::new_v4().to_string();
+        state.file_transfers.write().await.insert(
+            recv_id.clone(),
+            x0x::files::TransferState {
+                transfer_id: recv_id.clone(),
+                direction: x0x::files::TransferDirection::Receiving,
+                remote_agent_id: hex::encode(peer.as_bytes()),
+                filename: "pending-recv.bin".to_string(),
+                total_size: 16,
+                bytes_transferred: 0,
+                status: x0x::files::TransferStatus::Pending,
+                sha256: "11".repeat(32),
+                error: None,
+                started_at: 0,
+                started_at_unix_ms: 0,
+                completed_at_unix_ms: None,
+                source_path: None,
+                output_path: None,
+                file_exists: None,
+                chunk_size: x0x::files::DEFAULT_CHUNK_SIZE,
+                total_chunks: 1,
+                accept_dispatched: true,
+                chunk_admit_held: true,
+            },
+        );
+
+        let mut sse_rx = state.broadcast_tx.subscribe();
+        let (status, _) = authed_router_json(
+            &app,
+            &token,
+            axum::http::Method::DELETE,
+            &format!("/files/transfers/{recv_id}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, _) = authed_router_json(
+            &app,
+            &token,
+            axum::http::Method::DELETE,
+            &format!("/files/transfers/{recv_id}?delete_file=true"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(state.file_transfers.read().await.contains_key(&recv_id));
+        assert!(sse_rx.try_recv().is_err());
+
+        state
+            .file_transfers
+            .write()
+            .await
+            .get_mut(&recv_id)
+            .expect("pending receive")
+            .chunk_admit_held = false;
+        lock_pending_chunk_acks(&state).record(recv_id.clone(), peer, 0);
+
+        let (status, body) = authed_router_json(
+            &app,
+            &token,
+            axum::http::Method::DELETE,
+            &format!("/files/transfers/{recv_id}?delete_file=true"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["transfer_id"], recv_id);
+        assert_eq!(body["file_deleted"], false);
+        assert!(!state.file_transfers.read().await.contains_key(&recv_id));
+        assert_eq!(lock_pending_chunk_acks(&state).get_sequence(&recv_id), None);
+        let ev = sse_rx.try_recv().expect("file:deleted event");
+        assert_eq!(ev.event_type, "file:deleted");
+        assert_eq!(ev.data["transfer_id"], recv_id);
+        assert_eq!(ev.data["file_deleted"], false);
+
+        let sent_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _hook = install_file_route_hook(FileRouteTestHook {
+            stub_egress: true,
+            egress_sent: Some(Arc::clone(&sent_log)),
+            ..FileRouteTestHook::default()
+        });
+        handle_file_chunk(
+            &state,
+            &peer,
+            x0x::files::FileChunk {
+                transfer_id: recv_id.clone(),
+                sequence: 0,
+                data: BASE64.encode(b"0123456789abcdef"),
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            sent_log.lock().expect("egress log").is_empty(),
+            "deleted Pending transfer must not re-ack chunks"
+        );
+
+        let send_id = uuid::Uuid::new_v4().to_string();
+        state.file_transfers.write().await.insert(
+            send_id.clone(),
+            x0x::files::TransferState {
+                transfer_id: send_id.clone(),
+                direction: x0x::files::TransferDirection::Sending,
+                remote_agent_id: hex::encode(peer.as_bytes()),
+                filename: "pending-send.bin".to_string(),
+                total_size: 16,
+                bytes_transferred: 0,
+                status: x0x::files::TransferStatus::Pending,
+                sha256: "22".repeat(32),
+                error: None,
+                started_at: 0,
+                started_at_unix_ms: 0,
+                completed_at_unix_ms: None,
+                source_path: None,
+                output_path: None,
+                file_exists: None,
+                chunk_size: x0x::files::DEFAULT_CHUNK_SIZE,
+                total_chunks: 1,
+                accept_dispatched: false,
+                chunk_admit_held: false,
+            },
+        );
+        let (status, body) = authed_router_json(
+            &app,
+            &token,
+            axum::http::Method::DELETE,
+            &format!("/files/transfers/{send_id}?delete_file=true"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["transfer_id"], send_id);
+        assert_eq!(body["file_deleted"], false);
+        assert!(!state.file_transfers.read().await.contains_key(&send_id));
+        let ev = sse_rx.try_recv().expect("file:deleted event");
+        assert_eq!(ev.event_type, "file:deleted");
+        assert_eq!(ev.data["transfer_id"], send_id);
+        assert_eq!(ev.data["file_deleted"], false);
     }
 }

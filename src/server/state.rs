@@ -1283,29 +1283,49 @@ pub(super) struct DelegationFloorsPersistenceState {
 }
 
 /// Maximum number of deleted transfer IDs remembered in memory to block late
-/// duplicate offers from resurrecting a deleted transfer.
-const MAX_DELETED_TRANSFER_TOMBSTONES: usize = 4096;
+/// duplicate offers from resurrecting a deleted transfer and to re-ack
+/// retransmitted chunks for recently deleted completed receives.
+pub(in crate::server) const MAX_DELETED_TRANSFER_TOMBSTONES: usize = 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompletedReceiveReack {
+    remote_agent_id_lower: String,
+    total_chunks: u64,
+}
 
 #[derive(Default)]
 struct DeletedTransferTombstones {
-    set: HashSet<String>,
+    entries: HashMap<String, Option<CompletedReceiveReack>>,
     order: std::collections::VecDeque<String>,
 }
 
 impl DeletedTransferTombstones {
-    fn insert(&mut self, id_lower: String) {
-        if self.set.insert(id_lower.clone()) {
-            self.order.push_back(id_lower);
-            while self.order.len() > MAX_DELETED_TRANSFER_TOMBSTONES {
-                if let Some(oldest) = self.order.pop_front() {
-                    self.set.remove(&oldest);
-                }
+    fn insert(&mut self, id_lower: String, completed_receive: Option<CompletedReceiveReack>) {
+        if let Some(slot) = self.entries.get_mut(&id_lower) {
+            *slot = completed_receive;
+            return;
+        }
+        self.entries.insert(id_lower.clone(), completed_receive);
+        self.order.push_back(id_lower);
+        while self.order.len() > MAX_DELETED_TRANSFER_TOMBSTONES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
             }
         }
     }
 
     fn contains(&self, id_lower: &str) -> bool {
-        self.set.contains(id_lower)
+        self.entries.contains_key(id_lower)
+    }
+
+    fn should_reack_chunk(&self, id_lower: &str, sender_hex: &str, sequence: u64) -> bool {
+        self.entries
+            .get(id_lower)
+            .and_then(Option::as_ref)
+            .is_some_and(|reack| {
+                reack.remote_agent_id_lower.eq_ignore_ascii_case(sender_hex)
+                    && sequence < reack.total_chunks
+            })
     }
 }
 
@@ -1320,7 +1340,6 @@ pub(in crate::server) struct FileTransferTable {
     index: x0x::files::FileCorrelationIndex,
     /// Transfers with a `file:progress` event already scheduled.
     progress_armed: StdMutex<HashSet<String>>,
-    /// Lowercase IDs of deleted transfers so late duplicate offers cannot resurrect them.
     deleted_ids: StdMutex<DeletedTransferTombstones>,
 }
 
@@ -1334,11 +1353,21 @@ impl FileTransferTable {
         }
     }
 
-    pub(in crate::server) fn mark_deleted(&self, transfer_id: &str) {
+    pub(in crate::server) fn mark_deleted(&self, transfer: &x0x::files::TransferState) {
+        let completed_receive = (transfer.direction == x0x::files::TransferDirection::Receiving
+            && transfer.status == x0x::files::TransferStatus::Complete)
+            .then(|| CompletedReceiveReack {
+                remote_agent_id_lower: transfer.remote_agent_id.to_ascii_lowercase(),
+                total_chunks: x0x::files::total_chunks_for_size(
+                    transfer.total_size,
+                    transfer.chunk_size,
+                )
+                .min(transfer.total_chunks),
+            });
         self.deleted_ids
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(transfer_id.to_ascii_lowercase());
+            .insert(transfer.transfer_id.to_ascii_lowercase(), completed_receive);
     }
 
     pub(in crate::server) fn is_deleted(&self, transfer_id: &str) -> bool {
@@ -1346,6 +1375,22 @@ impl FileTransferTable {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains(&transfer_id.to_ascii_lowercase())
+    }
+
+    pub(in crate::server) fn should_reack_deleted_chunk(
+        &self,
+        transfer_id: &str,
+        sender_hex: &str,
+        chunk_sequence: u64,
+    ) -> bool {
+        self.deleted_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .should_reack_chunk(
+                &transfer_id.to_ascii_lowercase(),
+                sender_hex,
+                chunk_sequence,
+            )
     }
 
     /// `false` when a progress event for this transfer is already scheduled.
