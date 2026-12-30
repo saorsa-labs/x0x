@@ -2150,6 +2150,9 @@ pub(super) struct AppState {
     /// permanently diverged. This per-group mutex serializes those applies so
     /// the second observes the committed add and cleanly no-ops.
     pub(super) group_membership_locks: RwLock<HashMap<String, Arc<Mutex<()>>>>,
+    /// Since when each group id has had per-group memory but no stored
+    /// record; the left-group sweeper reads it.
+    pub(super) left_group_clock: crate::server::routes::named_groups::LeftGroupClock,
     /// Live real-TreeKEM groups (ADR-0012), keyed by group-id hex. Each is
     /// wrapped in its own async mutex so a group's encrypt/decrypt/commit op
     /// and the snapshot-persist that follows it are serialized per group
