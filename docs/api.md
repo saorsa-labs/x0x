@@ -188,10 +188,14 @@ Disabled unless an exec ACL is loaded with `[exec].enabled = true`. See
 | POST | `/groups/join` | `x0x group join` | Join from invite |
 | PUT | `/groups/:id/display-name` | `x0x group set-name` | Set display name |
 
-Deleted/withdrawn groups keep a withdrawn tombstone locally (anti-resurrection
-record). `GET /groups` hides withdrawn tombstones; `GET /groups/:id` still
-serves them with `"withdrawn": true`; `GET /groups/discover` deliberately
-still emits withdrawn cards so stale public listings are superseded.
+Deleted/withdrawn groups keep a compacted withdrawn tombstone locally for 48 hours
+(retaining only the final signed withdrawal commit when present; S3
+`group_recovery` held-back groups, `#1604` downgrade-quarantine placeholders,
+and a retired Home still named by the stored owner-sync `("home")` pointer stay
+exempt). `GET /groups` hides withdrawn
+tombstones; `GET /groups/:id` serves them with `"withdrawn": true` until expiry
+(then `404`); `GET /groups/discover` emits withdrawn cards during the 48-hour
+window so stale public listings are superseded.
 
 ## Named groups — public messaging (Phase E)
 

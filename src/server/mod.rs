@@ -1028,12 +1028,31 @@ impl GroupCardSchedule {
     }
 }
 
+pub(in crate::server) async fn expire_withdrawn_group_tombstones_step(
+    state: &Arc<AppState>,
+    shutdown: &watch::Receiver<bool>,
+) -> bool {
+    if *shutdown.borrow() || state.shutdown_started.is_cancelled() {
+        return false;
+    }
+    let step_state = Arc::clone(state);
+    state
+        .run_shielded(async move {
+            routes::named_groups::expire_withdrawn_group_tombstones(&step_state).await;
+        })
+        .await
+        .is_some()
+}
+
 pub(in crate::server) async fn run_group_card_republish_and_remint_step(
     state: &Arc<AppState>,
     shutdown: &mut watch::Receiver<bool>,
     publish: bool,
 ) -> bool {
     if !remint_expiring_card_delegations_step(state, shutdown).await {
+        return false;
+    }
+    if !expire_withdrawn_group_tombstones_step(state, shutdown).await {
         return false;
     }
     if *shutdown.borrow() || state.shutdown_started.is_cancelled() {
@@ -1494,6 +1513,14 @@ async fn serve_with_options_inner(
         tracing::info!(
             migrated,
             "member join timestamps stored in seconds were read as milliseconds"
+        );
+    }
+    let compacted_tombstones =
+        routes::named_groups::compact_loaded_withdrawn_tombstones(&mut named_groups);
+    if compacted_tombstones > 0 {
+        tracing::info!(
+            compacted_tombstones,
+            "compacted loaded withdrawn group tombstones to their final withdrawal commit"
         );
     }
     let treekem_member_key_packages = load_treekem_member_key_packages(

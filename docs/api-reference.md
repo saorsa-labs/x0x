@@ -4168,8 +4168,11 @@ irreversible: **group over for everyone, permanently**. It seals the unchanged
 signed terminal `GroupDeleted` commit over metadata/direct delivery; the
 withdrawn public card supersedes discovery. After delete, each recipient keeps
 only a withdrawn keyless tombstone/terminality marker: MLS/TreeKEM/GSS key
-material is wiped, the terminal record remains to block stale-card reanimation,
-and all authoring is rejected. Delivery is best-effort to online/reachable peers;
+material is wiped, the tombstone's commit log is compacted to the final signed
+withdrawal commit, all authoring is rejected, and the tombstone expires from
+memory and disk after the 48-hour withdrawal retention window (matching the
+48-hour withdrawn-card announcement window, after which all pre-deletion 24 h
+cards have expired). Delivery is best-effort to online/reachable peers;
 offline peers are not guaranteed to receive the delete event.
 
 ### Phase C.2 — distributed shard discovery
@@ -4418,8 +4421,10 @@ Each named group maintains a signed commit chain:
   `withdrawn=true`. Members are notified with the unchanged signed
   `GroupDeleted` metadata event over the group metadata topic plus direct
   delivery; recipients verify the terminal commit, retain the withdrawn
-  tombstone/terminality marker, and wipe local MLS/TreeKEM/GSS key material. The
-  terminal commit remains signed/verifiable in that retained record.
+  tombstone/terminality marker, compact its commit log to that final withdrawal
+  commit, and wipe local MLS/TreeKEM/GSS key material. The terminal commit
+  remains signed/verifiable in that retained record for the 48-hour withdrawal
+  retention window, after which the tombstone expires from memory and disk.
   A withdrawn card is also refreshed to supersede public discovery listings on
   receipt regardless of TTL; Hidden groups rely on the metadata/direct delete
   event, not public-card discovery.
@@ -4473,8 +4478,18 @@ commits — paired with the roster projection it effected:
 
 - `GET /groups/:id/state/commits?from_revision=0&limit=100` —
   **members only while live** (retained roster projections are member content,
-  so this does *not* use `/state`'s public-projection gate). Withdrawn local
-  tombstones remain readable so terminal delete preserves keyless audit history.
+  so this does *not* use `/state`'s public-projection gate). While a withdrawn
+  local tombstone is retained (for 48 hours after withdrawal, except S3
+  `group_recovery` held-back groups, `#1604` downgrade-quarantine placeholders,
+  and a retired Home still named by the stored owner-sync `("home")` pointer),
+  its commit log is compacted to **only the final signed withdrawal commit**
+  when present (pre-withdrawal commits are dropped; card-only withdrawal stubs
+  hold no commit, while member and owner tombstones keep the final commit
+  readable so callers and peers can verify the withdrawal without retaining
+  full pre-delete history). After
+  the 48-hour retention window expires, the tombstone is removed from memory
+  and disk and `/groups/:id`, `/groups/:id/state`, and
+  `/groups/:id/state/commits` return `404`.
   Returns `{ ok, group_id, state_revision, withdrawn, total_retained,
   first_available_revision, latest_retained_revision, from_revision,
   limit, count, has_more, next_from_revision, commits }`, where each
@@ -4493,9 +4508,10 @@ commits — paired with the roster projection it effected:
   therefore surfaces instead of serving silently-wrong history. While the
   group is live, the endpoint is members-only. These owner certificates
   therefore go only to a local caller whose agent holds an active seat.
-  After the group is withdrawn, the local tombstone's history is
-  `PublicRead` to the local API caller. The newest retained commits still
-  carry their certificate bytes. `limit` is capped at 500.
+  After the group is withdrawn, the compacted tombstone's final withdrawal
+  commit is `PublicRead` to the local API caller until the 48-hour retention
+  window expires, and still carries its certificate bytes. `limit` is capped at
+  500.
 
 Scope and honest limits: retention is **not retroactive** — history begins
 at the first release that retains it, and each daemon holds only the suffix
