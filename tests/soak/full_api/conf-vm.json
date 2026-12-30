@@ -1,0 +1,5 @@
+{"host": "vm", "root": "/home/studio1.guest/soak-xx311", "bin": "/home/studio1.guest/soak/src/target/soak-jemalloc/release",
+ "arm": "jemalloc", "object_mode": "reuse", "cycles": 41, "cycle_period_s": 180, "primary": "a",
+ "nodes": {"a": {"name": "soak-a-studio1", "api": 18701, "quic": 18801, "boot": []},
+              "b": {"name": "soak-b-studio1", "api": 18702, "quic": 18802, "boot": [18801]},
+              "d": {"name": "soak-d-studio1", "api": 18704, "quic": 18804, "boot": [18801]}}}

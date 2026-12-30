@@ -366,6 +366,11 @@ const COMMAND_HELP_GROUPS: &[HelpGroup] = &[
                 "Run a stdio MCP server for an enrolled harness rider",
                 CommandSurface::Launch,
             ),
+            (
+                "service",
+                "Manage remote MCP services (RFC 9728 metadata, OS keychain)",
+                CommandSurface::Parked,
+            ),
             ("ai", "Local AI model management", CommandSurface::Parked),
         ],
     },
@@ -1205,6 +1210,11 @@ enum Commands {
         #[arg(long = "as", value_name = "LABEL")]
         label: String,
     },
+    /// Manage remote MCP services (RFC 9728 metadata discovery and OS keychain cleanup).
+    Service {
+        #[command(subcommand)]
+        sub: ServiceSub,
+    },
     /// Local AI model management.
     Ai {
         #[command(subcommand)]
@@ -1220,6 +1230,23 @@ enum Commands {
     Voice {
         #[command(subcommand)]
         sub: VoiceSub,
+    },
+}
+
+/// `x0x service` sub-actions.
+#[derive(Subcommand)]
+enum ServiceSub {
+    /// Validate an HTTPS remote MCP service URL, probe RFC 9728 metadata, and register it.
+    Add {
+        /// HTTPS URL of the remote MCP service.
+        url: String,
+    },
+    /// List configured remote MCP service URLs.
+    List,
+    /// Remove a configured remote MCP service URL and delete its OS keychain entry.
+    Remove {
+        /// HTTPS URL of the remote MCP service.
+        url: String,
     },
 }
 
@@ -1703,6 +1730,7 @@ enum GrantSub {
     Issue {
         /// Grant JSON, e.g. '{"grantee_user":"<hex>","agents":["<hex>"],
         /// "caps":["dm",{"connect":{"ports":[22]}}],"ttl_secs":86400}'.
+        /// Optional "supersedes":"<grant id>" names the grant this one renews.
         #[arg(value_name = "GRANT_JSON")]
         grant: String,
         /// ADR 0079: withhold the owner and machine names from this grant
@@ -1778,7 +1806,8 @@ enum GrantSub {
     },
     /// Renew an issued grant: sign a new grant with the same grantee,
     /// agents and caps, valid from now (default and maximum 90 days), and
-    /// deliver it. The old grant stays valid to its own expiry.
+    /// deliver it. The new grant names the old one in `supersedes`; the old
+    /// grant stays valid to its own expiry.
     Renew {
         /// Grant id (64 hex chars) from `list`.
         id: String,
@@ -4765,6 +4794,14 @@ async fn run(
         Commands::Mcp { label } => {
             return commands::mcp::run_stdio(data_dir_override, name, api, label).await;
         }
+        Commands::Service { sub } => {
+            let data_dir = service_data_dir(name)?;
+            return match sub {
+                ServiceSub::Add { url } => commands::service::add(&data_dir, url, format).await,
+                ServiceSub::List => commands::service::list(&data_dir, format),
+                ServiceSub::Remove { url } => commands::service::remove(&data_dir, url, format),
+            };
+        }
         Commands::Ai { sub } => {
             let models_dir = x0x_identity::storage::default_home_dir()
                 .ok_or_else(|| {
@@ -6729,6 +6766,7 @@ async fn run(
         | Commands::Plugin { .. }
         | Commands::Voice { .. }
         | Commands::Mcp { .. }
+        | Commands::Service { .. }
         | Commands::Tree(_)
         | Commands::Uninstall
         | Commands::Purge
@@ -7209,6 +7247,14 @@ const TREE_SECTIONS: &[TreeSection] = &[
             },
             TreeNode {
                 surface: CommandSurface::Parked,
+                lines: &[
+                    "service add <url>  Register a remote MCP service (RFC 9728 probe)",
+                    "service list       List configured remote MCP services",
+                    "service remove     Remove a remote MCP service and its keychain entry",
+                ],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
                 lines: &["show <view>        Show a GUI view (ADR 0083; local)"],
             },
             TreeNode {
@@ -7557,6 +7603,19 @@ async fn uninstall() -> anyhow::Result<()> {
         "To reinstall: curl -sfL https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh | sh"
     );
     Ok(())
+}
+
+/// Data directory for the offline `x0x service` commands, which skip the
+/// `--name` validation in `DaemonClient::new`.
+fn service_data_dir(instance: Option<&str>) -> anyhow::Result<std::path::PathBuf> {
+    match instance {
+        Some(name) => {
+            x0x::cli::validate_instance_name(name)?;
+            x0x_identity::storage::default_instance_dir(name)
+        }
+        None => x0x_identity::storage::default_home_dir(),
+    }
+    .ok_or_else(|| anyhow::anyhow!("could not determine x0x home directory (set X0X_HOME or HOME)"))
 }
 
 // ── Purge ──────────────────────────────────────────────────────────────────
@@ -9331,6 +9390,25 @@ mod tests {
     fn resolve_cli_show_parked_rejects_invalid_instance_name() {
         assert!(!resolve_cli_show_parked(Some("../evil")));
         assert!(!resolve_cli_show_parked(Some("a/b")));
+    }
+
+    #[test]
+    fn service_data_dir_rejects_invalid_instance_name() {
+        for name in ["../evil", "a/b", "a/../../tmp/evil", ""] {
+            let err = service_data_dir(Some(name)).expect_err(name);
+            assert!(err.to_string().contains("instance name"), "{name:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn service_data_dir_resolves_valid_instance_name() -> anyhow::Result<()> {
+        let dir = service_data_dir(Some("alice"))?;
+        assert_eq!(dir.file_name(), Some(std::ffi::OsStr::new(".x0x-alice")));
+        assert_eq!(
+            Some(dir),
+            x0x_identity::storage::default_instance_dir("alice")
+        );
+        Ok(())
     }
 
     #[test]

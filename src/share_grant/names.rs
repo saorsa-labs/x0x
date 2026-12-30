@@ -28,6 +28,8 @@ use ant_quic::crypto::raw_public_keys::pqc::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::refusal::{GrantReceiveError, GrantRefusal};
+use super::supersedes::{ShareGrantV3, SHARE_GRANT_V3_DM_PREFIX};
 use super::{strict_decode, ShareGrant, ShareGrantError, MAX_GRANT_AGENTS};
 use crate::identity::{MachineId, UserId, UserKeypair};
 
@@ -294,7 +296,9 @@ impl ShareGrantV2 {
     }
 }
 
-/// Handle one typed v2 share-grant DM (ADR 0079 §1): decode and verify the
+/// Handle one typed v2 share-grant DM (ADR 0079 §1), or a v3 one
+/// ([`super::supersedes`]: the same, with names optional and a link to the
+/// renewed grant, which is kept next to the grant): decode and verify the
 /// envelope, refuse a revoked grant, store the grant exactly as a v1
 /// delivery would ([`super::handle_share_grant_dm_checked`] semantics), then
 /// apply the names as ADR-0074 §1 defaults to `name_store`.
@@ -343,7 +347,7 @@ where
         Some(crate::trust::TrustDecision::Unknown | crate::trust::TrustDecision::AcceptWithFlag)
     );
     let result = if is_stranger && store.is_some_and(|s| !s.admit_stranger_dm_grant(sender)) {
-        Err("share grant rate limit exceeded".to_string())
+        Err("share grant rate limit exceeded".to_string().into())
     } else {
         handle_v2_bytes(
             store,
@@ -357,7 +361,13 @@ where
         )
         .await
     };
+    let result = super::refusal::receive_completion(result, trust_decision);
     match &result {
+        Ok(crate::dm_inbox::DmTypedPayloadCompletion::Refused(code)) => tracing::info!(
+            sender = %hex::encode(sender.as_bytes()),
+            code,
+            "v2 share grant refused for good; not stored, refusal ACK requested"
+        ),
         Ok(outcome) => tracing::info!(
             sender = %hex::encode(sender.as_bytes()),
             ?outcome,
@@ -385,7 +395,7 @@ async fn handle_v2_bytes<F, Fut, H, HFut>(
     verified_hosts: H,
     payload: &[u8],
     from_stranger: bool,
-) -> crate::dm_inbox::DmTypedPayloadCompletionResult
+) -> Result<crate::dm_inbox::DmTypedPayloadCompletion, GrantReceiveError>
 where
     F: FnOnce(UserId) -> Fut,
     Fut: std::future::Future<Output = bool>,
@@ -393,28 +403,59 @@ where
     HFut: std::future::Future<Output = std::collections::BTreeSet<[u8; 32]>>,
 {
     let Some(store) = store else {
-        return Err("share grants are not enabled on this daemon".to_string());
+        return Err("share grants are not enabled on this daemon"
+            .to_string()
+            .into());
     };
-    let envelope = ShareGrantV2::from_dm_payload(payload).map_err(|e| e.to_string())?;
+    let (grant, named, link) = if payload.starts_with(SHARE_GRANT_V3_DM_PREFIX) {
+        let v3 = ShareGrantV3::from_dm_payload(payload).map_err(|e| e.to_string())?;
+        let named = v3
+            .names
+            .map(|names| ShareGrantV2::from_parts(v3.grant.clone(), names));
+        (v3.grant, named, Some(v3.supersedes))
+    } else {
+        let v2 = ShareGrantV2::from_dm_payload(payload).map_err(|e| e.to_string())?;
+        (v2.grant.clone(), Some(v2), None)
+    };
     if let Some(set) = revocations {
         let revoked = set
             .read()
             .await
-            .is_share_grant_revoked(&envelope.grant.grant_id, &envelope.grant.owner);
+            .is_share_grant_revoked(&grant.grant_id, &grant.owner);
         if revoked {
-            return Err("share grant is revoked; not stored".to_string());
+            return Err(GrantReceiveError::refused(
+                GrantRefusal::Revoked,
+                "share grant is revoked; not stored",
+            ));
         }
     }
-    envelope.verify().map_err(|e| e.to_string())?;
-    let owner = envelope.grant.owner;
+    let verified = match &named {
+        Some(envelope) => envelope.verify(),
+        None => grant.verify(),
+    };
+    verified.map_err(|e| GrantReceiveError::refused(GrantRefusal::Invalid, e.to_string()))?;
+    if let Some(link) = &link {
+        store.check_link(&grant, link).map_err(|e| {
+            GrantReceiveError::refused(GrantRefusal::SupersedesInvalid, e.to_string())
+        })?;
+    }
+    let start_reached = grant.check_start(super::unix_now_secs()).is_ok();
+    let owner = grant.owner;
     let outcome = store
-        .accept_reporting_with_class(
-            envelope.grant.clone(),
+        .accept_reporting_with_revocations(
+            grant.clone(),
             super::unix_now_secs(),
             from_stranger,
+            revocations,
         )
         .await
-        .map_err(|refusal| refusal.error.to_string())?;
+        .map_err(|refusal| refusal.into_receive_error(start_reached))?;
+    if let Some(link) = link {
+        store.record_link(grant.grant_id, link).await;
+    }
+    let Some(envelope) = named else {
+        return Ok(outcome);
+    };
     // ADR 0079 §2/§3: the names go only into the grantee's name store. The
     // local owner's own grants carry no useful default (`me` is reserved).
     if local_user == Some(owner) {
@@ -432,7 +473,7 @@ where
         return Ok(outcome);
     }
     let trusted = owner_trusted(owner).await;
-    let hosts = verified_hosts(envelope.grant.clone()).await;
+    let hosts = verified_hosts(grant).await;
     let defaults = envelope.name_defaults(hosts);
     match name_store
         .apply_grant_names(&defaults, trusted, super::unix_now_secs())
@@ -453,7 +494,7 @@ where
         }
         // A name-store write failure withholds the ACK: the sender retries
         // the same bytes and both stores take the replay idempotently.
-        Err(e) => Err(format!("grant stored, but name defaults not durable: {e}")),
+        Err(e) => Err(format!("grant stored, but name defaults not durable: {e}").into()),
     }
 }
 
@@ -502,10 +543,7 @@ impl ShareGrantV2 {
 pub fn grant_delivery_request_v2(
     envelope: &ShareGrantV2,
 ) -> Result<(Vec<u8>, [u8; 16]), ShareGrantError> {
-    let payload = envelope.to_dm_payload()?;
-    let mut request_id = [0u8; 16];
-    request_id.copy_from_slice(&blake3::hash(&payload).as_bytes()[..16]);
-    Ok((payload, request_id))
+    Ok(super::with_request_id(envelope.to_dm_payload()?))
 }
 
 /// The machines a grant names (ADR 0079 §1): machines with a current,

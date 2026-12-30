@@ -780,6 +780,7 @@ fn ack_outcome_to_receipt(
         // ADR 0030 slice 4: distinct from the line above precisely because the
         // caller's next move differs — a fresh logical id, not a retry.
         DmAckOutcome::IdempotencyConflict { reason } => Err(DmError::IdempotencyConflict(reason)),
+        DmAckOutcome::PayloadRefused { code } => Err(DmError::RecipientRefusedPayload { code }),
     }
 }
 

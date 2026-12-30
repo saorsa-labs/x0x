@@ -2286,6 +2286,12 @@ impl RevocationSet {
         self.revoked_share_grants.contains_key(&(*grant_id, *owner))
     }
 
+    /// Snapshot of all revoked `(grant_id, owner)` pairs currently held.
+    #[must_use]
+    pub(crate) fn revoked_share_grant_keys(&self) -> HashSet<([u8; 32], UserId)> {
+        self.revoked_share_grants.keys().copied().collect()
+    }
+
     /// Highest epoch of any tombstone for the agent across both carriers,
     /// ordering placement records against tombstones (§9 check **P**).
     #[must_use]

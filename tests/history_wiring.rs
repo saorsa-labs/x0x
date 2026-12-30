@@ -487,6 +487,10 @@ fn typed_dm_prefix_collision_text_is_durable() {
             x0x::share_grant::names::SHARE_GRANT_V2_DM_PREFIX,
         ),
         (
+            "share-grant-v3",
+            x0x::share_grant::supersedes::SHARE_GRANT_V3_DM_PREFIX,
+        ),
+        (
             "group-public",
             x0x::history::classify::GROUP_PUBLIC_MESSAGE_DM_PREFIX,
         ),

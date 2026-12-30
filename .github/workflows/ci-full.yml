@@ -870,6 +870,18 @@ jobs:
           grep -E 'opt\.muzzy_decay_ms: 0\b' jemalloc-stats.txt
           grep -E 'opt\.background_thread: true\b' jemalloc-stats.txt
 
+      - name: Install nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest@0.9.151
+
+      # The --all-features lanes also enable profile-heap, which replaces
+      # jemalloc with dhat, so they cannot check the jemalloc selection.
+      - name: Check that GET /status reports jemalloc
+        run: >-
+          bash scripts/ci/nextest-isolated.sh --locked --features jemalloc
+          --test status_allocator -- --no-tests=fail
+
       - name: A0 idle-bandwidth baseline smoke
         timeout-minutes: 5
         run: >-

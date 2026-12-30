@@ -242,6 +242,7 @@ x0x harness send --as claude antigravity "Review PR" # room post (unacked gossip
 x0x harness dm --as claude <peer> "Hi" # acked waking DM (queues 24 h; --no-queue); --auto marks replies; peer: <label>[@<machine>], alias, or <daemon_id> <sub_id>
 x0x harness inbox --as antigravity [--peek] # read once on demand (durable cursor)
 x0x grant dm --user <uid> [--harness <L>] [--include-harnesses] # allow DM + wake
+x0x grant renew <id> # new grant with `supersedes`; old one stays valid; 409 = recipient refused
 x0x alias add <a@owner> <id> [--harness-id <sub_id>] # local alias
 x0x feedback draft # local debrief, never sends
 x0x mcp --as claude # stdio MCP server (rider token only)

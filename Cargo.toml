@@ -183,7 +183,8 @@ upgrade-test-signing = ["x0x-release/upgrade-test-signing"]
 # allocator (#1172).
 jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
 # Enable dhat heap profiling in x0xd. Outputs dhat-heap.json at exit.
-# Build: cargo build --bin x0xd --features profile-heap
+# Build: just build-profile-heap. dhat is then the global allocator, even when
+# `jemalloc` is also enabled (as in --all-features): never measure RSS with it.
 profile-heap = ["dep:dhat"]
 # Voice/video adapters for saorsa-webrtc: X0xSignaling over DMs and
 # X0xLinkTransport over ADR-0022 byte streams (StreamProtocol::WebRtcV1).

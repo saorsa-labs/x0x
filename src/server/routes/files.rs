@@ -763,6 +763,7 @@ fn is_permanent_dm_error(err: &x0x::dm::DmError) -> bool {
             | x0x::dm::DmError::RecipientUpgradeRequired { .. }
             | x0x::dm::DmError::AckSemanticsUnavailable { .. }
             | x0x::dm::DmError::IdempotencyConflict { .. }
+            | x0x::dm::DmError::RecipientRefusedPayload { .. }
     )
 }
 
