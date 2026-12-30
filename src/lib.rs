@@ -2043,6 +2043,19 @@ fn connect_stage_budget(
     (!budget.is_zero()).then_some(budget)
 }
 
+/// Timeout for Step 5's coordinated dial: uses the remaining
+/// [`CONNECT_TO_AGENT_OVERALL_BUDGET`] (at least `min_budget`) instead of
+/// capping at the shorter per-stage `dial_timeout`, so ant-quic has room for
+/// direct -> hole-punch -> relay when earlier stages did not consume the budget.
+fn connect_step5_timeout(
+    remaining: std::time::Duration,
+    min_budget: std::time::Duration,
+) -> std::time::Duration {
+    remaining
+        .max(min_budget)
+        .min(CONNECT_TO_AGENT_OVERALL_BUDGET)
+}
+
 fn append_relay_public_addr(
     addresses: &mut Vec<std::net::SocketAddr>,
     relay_public_addr: Option<std::net::SocketAddr>,
@@ -13106,8 +13119,9 @@ impl Agent {
                         "failed to seed transport peer hints: {e}"
                     )))
                 })?;
+            let step5_timeout = connect_step5_timeout(remaining(), dial_timeout);
             let coordinated_result = tokio::time::timeout(
-                dial_timeout,
+                step5_timeout,
                 network.connect_peer_with_addrs(peer_id_hint, info.addresses.clone()),
             )
             .await;
@@ -13175,7 +13189,7 @@ impl Agent {
                         target: "x0x::connect",
                         %agent_prefix,
                         strategy = "coordinated_fallback",
-                        timeout_s = dial_timeout.as_secs(),
+                        timeout_s = step5_timeout.as_secs(),
                         "coordinated dial timed out"
                     );
                 }
@@ -63378,6 +63392,31 @@ fn stage_budget_keeps_step5_reserve_with_dead_addresses() {
     assert_eq!(
         connect_stage_budget(Duration::from_secs(17), Duration::from_secs(5)),
         Some(Duration::from_secs(2))
+    );
+}
+
+#[test]
+fn step5_timeout_uses_remaining_budget_for_holepunch_and_relay() {
+    use std::time::Duration;
+    let dial_timeout = Duration::from_secs(15);
+    let ant_quic_establishment_timeout = Duration::from_secs(30);
+
+    let remaining_after_step3 = CONNECT_TO_AGENT_OVERALL_BUDGET - dial_timeout;
+    let step5 = connect_step5_timeout(remaining_after_step3, dial_timeout);
+    assert_eq!(step5, Duration::from_secs(35));
+    assert!(step5 >= ant_quic_establishment_timeout);
+
+    assert_eq!(
+        connect_step5_timeout(CONNECT_TO_AGENT_OVERALL_BUDGET, dial_timeout),
+        CONNECT_TO_AGENT_OVERALL_BUDGET
+    );
+    assert_eq!(
+        connect_step5_timeout(CONNECT_TO_AGENT_STEP5_RESERVE, dial_timeout),
+        dial_timeout
+    );
+    assert_eq!(
+        connect_step5_timeout(Duration::ZERO, dial_timeout),
+        dial_timeout
     );
 }
 
