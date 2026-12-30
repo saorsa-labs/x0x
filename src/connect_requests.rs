@@ -14,6 +14,7 @@ use ant_quic::crypto::raw_public_keys::pqc::{
 use ant_quic::MlDsaPublicKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use x0x_api::harness::is_unsafe_note_char;
 use x0x_identity::card_wire::{decode_card_link_payload, DecodedCardPayload};
 
 use crate::groups::card::AgentCard;
@@ -172,32 +173,7 @@ pub struct ConnectRequest {
     pub signature: Vec<u8>,
 }
 
-fn is_unsafe_note_char(c: char) -> bool {
-    c.is_control()
-        || ('\u{200b}'..='\u{200f}').contains(&c)
-        || ('\u{2028}'..='\u{202e}').contains(&c)
-        || ('\u{2066}'..='\u{2069}').contains(&c)
-        || c == '\u{061c}'
-        || c == '\u{feff}'
-}
-
-/// Replaces line breaks/tabs with spaces, drops control/BiDi/BOM characters, and trims.
-#[must_use]
-pub fn sanitize_note(raw: &str) -> String {
-    raw.chars()
-        .filter_map(|c| {
-            if matches!(c, '\n' | '\r' | '\t') {
-                Some(' ')
-            } else if is_unsafe_note_char(c) {
-                None
-            } else {
-                Some(c)
-            }
-        })
-        .collect::<String>()
-        .trim()
-        .to_string()
-}
+pub use x0x_api::harness::sanitize_note;
 
 fn decode_v3_card_link(link: &str) -> Result<AgentCard, ConnectRequestError> {
     match decode_card_link_payload(link) {

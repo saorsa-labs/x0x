@@ -9197,6 +9197,308 @@ fn setup_in_env(
     Ok(())
 }
 
+const MAX_ACP_REGISTRY_BYTES: usize = 4 * 1024 * 1024;
+const ACP_REGISTRY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn validate_acp_probe_bin_path(raw: &str) -> Result<PathBuf> {
+    if raw.is_empty() {
+        bail!("acp-probe bin path cannot be empty");
+    }
+    let path = Path::new(raw);
+    if !path.is_absolute() {
+        bail!("acp-probe requires an absolute path: {raw:?}");
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        bail!("acp-probe bin path must not contain parent-directory traversal: {raw:?}");
+    }
+    if !is_executable_file(path) {
+        bail!("acp-probe bin path must be an existing executable file: {raw:?}");
+    }
+    Ok(path.to_path_buf())
+}
+
+async fn acp_probe_on_streams<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<(
+    x0x_api::acp::AcpProtocolVersion,
+    Vec<x0x_api::acp::AuthMethod>,
+)>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use super::harness_acp;
+    use x0x_api::acp;
+
+    harness_acp::write_frame(writer, &acp::initialize_request(1)).await?;
+    loop {
+        let Some(frame) = harness_acp::read_frame(reader, acp::MAX_ACP_LINE_BYTES).await? else {
+            bail!("ACP agent closed stdout before responding to initialize");
+        };
+        if frame.get("method").is_none() && frame.get("id").and_then(|v| v.as_u64()) == Some(1) {
+            if let Some(err) = frame.get("error") {
+                let code = err.get("code").and_then(|v| v.as_i64());
+                let msg = x0x_api::harness::sanitize_note(
+                    err.get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown error"),
+                );
+                bail!("ACP initialize RPC error (code={code:?}): {msg}");
+            }
+            let version = acp::AcpProtocolVersion::negotiate(acp::AcpProtocolVersion::V1, &frame)
+                .ok_or_else(|| {
+                anyhow::anyhow!("ACP agent did not negotiate protocol version 1")
+            })?;
+            let auth_methods = acp::parse_auth_methods(&frame);
+            return Ok((version, auth_methods));
+        }
+    }
+}
+
+/// `x0x harness acp-probe <bin-path>` — spawns `<bin-path>` with a cleared environment
+/// containing only a minimal allowlist, sends `initialize` (protocol v1), and prints
+/// the negotiated version and advertised `authMethods`. Never sends a prompt.
+pub async fn acp_probe(bin_path: &str, format: OutputFormat) -> Result<()> {
+    use std::process::Stdio;
+    use tokio::io::BufReader;
+
+    use super::harness_acp;
+
+    let path = validate_acp_probe_bin_path(bin_path)?;
+    let mut cmd = tokio::process::Command::new(&path);
+    harness_acp::apply_minimal_env(&mut cmd);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed to spawn ACP agent {}", path.display()))?;
+    let guard = harness_acp::ProcessGroupGuard::of(&child);
+    let mut stdin = child
+        .stdin
+        .take()
+        .context("ACP child missing piped stdin")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("ACP child missing piped stdout")?;
+    let mut reader = BufReader::new(stdout);
+
+    let probe_res = tokio::time::timeout(
+        harness_acp::DEFAULT_INIT_TIMEOUT,
+        acp_probe_on_streams(&mut reader, &mut stdin),
+    )
+    .await;
+
+    drop(stdin);
+    guard
+        .shutdown_and_reap(&mut child, harness_acp::DEFAULT_CANCEL_GRACE)
+        .await;
+
+    let (version, auth_methods) =
+        probe_res.map_err(|_| anyhow::anyhow!("ACP initialize timed out"))??;
+
+    match format {
+        OutputFormat::Json => {
+            let payload = serde_json::json!({
+                "bin_path": path.display().to_string(),
+                "protocol_version": version.as_u64(),
+                "auth_methods": auth_methods,
+            });
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+        }
+        OutputFormat::Text => {
+            println!("protocolVersion: {}", version.as_u64());
+            if auth_methods.is_empty() {
+                println!("authMethods: (none advertised)");
+            } else {
+                println!("authMethods:");
+                for method in &auth_methods {
+                    let id = x0x_api::harness::sanitize_note(&method.id);
+                    let name = x0x_api::harness::sanitize_note(&method.name);
+                    let desc = method
+                        .description
+                        .as_deref()
+                        .map(x0x_api::harness::sanitize_note)
+                        .filter(|s| !s.is_empty());
+                    match desc {
+                        Some(desc) => {
+                            println!("  - {id} ({name}): {desc}");
+                        }
+                        None if !name.is_empty() => {
+                            println!("  - {id} ({name})");
+                        }
+                        None => {
+                            println!("  - {id}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn summarize_distribution(dist: &serde_json::Value) -> String {
+    match dist.as_object() {
+        Some(map) if !map.is_empty() => {
+            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            keys.join(", ")
+        }
+        _ => "(none listed)".to_string(),
+    }
+}
+
+fn extract_registry_publisher(raw_json: &str, registry_id: &str) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_str(raw_json).ok()?;
+    let entry = parsed["agents"]
+        .as_array()?
+        .iter()
+        .find(|item| item["id"].as_str() == Some(registry_id))?;
+    if let Some(publisher) = entry["publisher"].as_str().filter(|s| !s.is_empty()) {
+        return Some(publisher.to_string());
+    }
+    let authors: Vec<&str> = entry["authors"]
+        .as_array()?
+        .iter()
+        .filter_map(|v| v.as_str().filter(|s| !s.is_empty()))
+        .collect();
+    (!authors.is_empty()).then(|| authors.join(", "))
+}
+
+fn lookup_registry_entry(
+    raw_json: &str,
+    registry_id: &str,
+) -> Result<(x0x_api::acp::RegistryEntry, Option<String>)> {
+    if registry_id.trim().is_empty() {
+        bail!("registry id cannot be empty");
+    }
+    let index = x0x_api::acp::RegistryIndex::parse(raw_json)
+        .context("failed to parse ACP Registry JSON")?;
+    let entry = index
+        .find(registry_id)
+        .ok_or_else(|| anyhow::anyhow!("agent {registry_id:?} not found in ACP Registry"))?;
+    let publisher = extract_registry_publisher(raw_json, registry_id);
+    Ok((entry.clone(), publisher))
+}
+
+fn format_registry_entry(entry: &x0x_api::acp::RegistryEntry, publisher: Option<&str>) -> String {
+    use x0x_api::harness::sanitize_note;
+
+    let id = sanitize_note(&entry.id);
+    let name = sanitize_note(&entry.name);
+    let publisher = publisher.map(sanitize_note).filter(|s| !s.is_empty());
+    let version = sanitize_note(&entry.version);
+    let description = sanitize_note(&entry.description);
+    let repository = entry
+        .repository
+        .as_deref()
+        .map(sanitize_note)
+        .filter(|s| !s.is_empty());
+    let distribution = sanitize_note(&summarize_distribution(&entry.distribution));
+
+    let lines = vec![
+        format!("id: {id}"),
+        format!("name: {name}"),
+        format!("publisher: {}", publisher.as_deref().unwrap_or("(unspecified)")),
+        format!(
+            "version: {}",
+            if version.is_empty() {
+                "(unspecified)"
+            } else {
+                &version
+            }
+        ),
+        format!(
+            "description: {}",
+            if description.is_empty() {
+                "(none)"
+            } else {
+                &description
+            }
+        ),
+        format!(
+            "repository: {}",
+            repository.as_deref().unwrap_or("(none)")
+        ),
+        format!("distribution: {distribution}"),
+        "note: no code was downloaded or executed; verify the publisher and distribution before installing".to_string(),
+        String::new(),
+    ];
+    lines.join("\n")
+}
+
+/// `x0x harness add <registry-id>` — fetches the ACP Registry over HTTPS and prints
+/// metadata for `<registry-id>` without downloading or executing untrusted code.
+pub async fn add_from_registry(registry_id: &str, format: OutputFormat) -> Result<()> {
+    if registry_id.trim().is_empty() {
+        bail!("registry id cannot be empty");
+    }
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .connect_timeout(ACP_REGISTRY_TIMEOUT)
+        .timeout(ACP_REGISTRY_TIMEOUT)
+        .build()
+        .context("failed to build HTTPS client for ACP Registry")?;
+    let resp = client
+        .get(x0x_api::acp::ACP_REGISTRY_URL)
+        .send()
+        .await
+        .context("failed to fetch ACP Registry")?
+        .error_for_status()
+        .context("ACP Registry returned an error status")?;
+    if let Some(len) = resp.content_length() {
+        if len > MAX_ACP_REGISTRY_BYTES as u64 {
+            bail!("ACP Registry response exceeded {MAX_ACP_REGISTRY_BYTES} bytes");
+        }
+    }
+    let mut bytes = Vec::new();
+    let mut resp = resp;
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .context("failed to read ACP Registry response body")?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_ACP_REGISTRY_BYTES {
+            bail!("ACP Registry response exceeded {MAX_ACP_REGISTRY_BYTES} bytes");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let raw = std::str::from_utf8(&bytes).context("ACP Registry response is not valid UTF-8")?;
+    let (entry, publisher) = lookup_registry_entry(raw, registry_id)?;
+
+    match format {
+        OutputFormat::Json => {
+            let payload = serde_json::json!({
+                "id": entry.id,
+                "name": entry.name,
+                "publisher": publisher,
+                "version": entry.version,
+                "description": entry.description,
+                "repository": entry.repository,
+                "distribution": entry.distribution,
+                "distribution_summary": summarize_distribution(&entry.distribution),
+                "downloaded": false,
+                "executed": false,
+            });
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+        }
+        OutputFormat::Text => {
+            print!("{}", format_registry_entry(&entry, publisher.as_deref()));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -11935,5 +12237,141 @@ mod tests {
         let mut mock = inbox_wait_mock(200, Vec::new(), Vec::new()).await;
         let err = run_inbox_wait(&mut mock, u64::MAX).await.unwrap_err();
         assert!(err.to_string().contains("is too large"), "{err:#}");
+    }
+
+    #[test]
+    fn legacy_enrol_emits_no_premature_deprecation_warning() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let inferred =
+            resolve_enrol_adapter(data_dir.path(), "cursor", None, None, None, false).unwrap();
+        assert_eq!(inferred.name, "legacy");
+        assert!(inferred.warnings.is_empty(), "{:?}", inferred.warnings);
+
+        let explicit =
+            resolve_enrol_adapter(data_dir.path(), "cursor", Some("legacy"), None, None, false)
+                .unwrap();
+        assert_eq!(explicit.name, "legacy");
+        assert!(explicit.warnings.is_empty(), "{:?}", explicit.warnings);
+    }
+
+    #[test]
+    fn acp_probe_rejects_relative_and_traversal_paths() {
+        assert!(validate_acp_probe_bin_path("").is_err());
+        assert!(validate_acp_probe_bin_path("relative/agent").is_err());
+        assert!(validate_acp_probe_bin_path("./agent").is_err());
+        assert!(validate_acp_probe_bin_path("/usr/bin/../bin/true").is_err());
+    }
+
+    #[tokio::test]
+    async fn acp_probe_on_streams_negotiates_v1_and_lists_auth_methods() {
+        use tokio::io::{duplex, BufReader};
+
+        use super::super::harness_acp::{read_frame, write_frame};
+        use x0x_api::acp::{AcpProtocolVersion, MAX_ACP_LINE_BYTES};
+
+        let (client_io, agent_io) = duplex(8 * 1024);
+        let (client_r, mut client_w) = tokio::io::split(client_io);
+        let (agent_r, mut agent_w) = tokio::io::split(agent_io);
+        let mut client_r = BufReader::new(client_r);
+        let mut agent_r = BufReader::new(agent_r);
+
+        let agent = tokio::spawn(async move {
+            let init = read_frame(&mut agent_r, MAX_ACP_LINE_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(init["method"], "initialize");
+            assert_eq!(init["id"], 1);
+            write_frame(
+                &mut agent_w,
+                &serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "protocolVersion": 1,
+                        "authMethods": [
+                            { "id": "oauth", "name": "OAuth", "description": "Browser sign-in" }
+                        ]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+            // Ensure probe never sends a prompt or another request after initialize.
+            assert!(read_frame(&mut agent_r, MAX_ACP_LINE_BYTES)
+                .await
+                .unwrap()
+                .is_none());
+        });
+
+        let (version, auth_methods) = acp_probe_on_streams(&mut client_r, &mut client_w)
+            .await
+            .unwrap();
+        drop(client_w);
+        drop(client_r);
+        agent.await.unwrap();
+
+        assert_eq!(version, AcpProtocolVersion::V1);
+        assert_eq!(auth_methods.len(), 1);
+        assert_eq!(auth_methods[0].id, "oauth");
+        assert_eq!(auth_methods[0].name, "OAuth");
+    }
+
+    #[test]
+    fn registry_lookup_and_format_report_metadata_without_executing() {
+        let raw = r#"{
+            "agents": [
+                {
+                    "id": "goose",
+                    "name": "Goose",
+                    "publisher": "Block",
+                    "version": "1.2.3",
+                    "description": "Local coding agent",
+                    "repository": "https://github.com/block/goose",
+                    "distribution": { "npx": { "package": "@block/goose" }, "binary": {} }
+                }
+            ]
+        }"#;
+        let (entry, publisher) = lookup_registry_entry(raw, "goose").unwrap();
+        assert_eq!(publisher.as_deref(), Some("Block"));
+        let rendered = format_registry_entry(&entry, publisher.as_deref());
+        assert!(rendered.contains("publisher: Block"), "{rendered}");
+        assert!(rendered.contains("name: Goose"), "{rendered}");
+        assert!(rendered.contains("version: 1.2.3"), "{rendered}");
+        assert!(
+            rendered.contains("description: Local coding agent"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("repository: https://github.com/block/goose"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("distribution: binary, npx"), "{rendered}");
+        assert!(
+            rendered.contains("no code was downloaded or executed"),
+            "{rendered}"
+        );
+        assert!(lookup_registry_entry(raw, "missing").is_err());
+    }
+
+    #[test]
+    fn format_registry_entry_strips_control_and_bidi_chars() {
+        let entry = x0x_api::acp::RegistryEntry {
+            id: "evil\x1b[31m".to_string(),
+            name: "Agent\u{202e}Name".to_string(),
+            version: "1.0\r\n2".to_string(),
+            description: "line1\n\x07line2".to_string(),
+            repository: Some("https://example.com/\x1b]0;spoof\x07repo".to_string()),
+            distribution: serde_json::json!({ "npx": {} }),
+        };
+        let rendered = format_registry_entry(&entry, Some("Pub\x1b[32m\u{202e}Corp"));
+        assert!(!rendered.contains('\x1b'), "{rendered}");
+        assert!(!rendered.contains('\u{202e}'), "{rendered}");
+        assert!(!rendered.contains('\x07'), "{rendered}");
+        assert!(!rendered.contains('\r'), "{rendered}");
+        assert!(rendered.contains("publisher: Pub[32mCorp"), "{rendered}");
+        assert!(rendered.contains("name: AgentName"), "{rendered}");
+        assert!(rendered.contains("version: 1.0  2"), "{rendered}");
+        assert!(rendered.contains("description: line1 line2"), "{rendered}");
     }
 }
