@@ -521,7 +521,7 @@ pub(crate) fn format_direct_request_text(payload: &serde_json::Value) -> String 
         .or_else(|| {
             payload["received_at_ms"]
                 .as_u64()
-                .map(x0x_api::timestamp::format_utc_rfc3339_ms)
+                .and_then(x0x_api::timestamp::try_format_utc_rfc3339_ms)
         });
     let at_part = match received_utc {
         Some(ts) => format!(" at={ts}"),
@@ -2237,6 +2237,19 @@ mod tests {
         assert!(
             fallback_text.contains(&format!("at={VECTOR_UTC}")),
             "expected fallback UTC timestamp in text output: {fallback_text}"
+        );
+
+        // Out-of-range fallback omits at= rather than printing a 5-digit year.
+        let out_of_range = serde_json::json!({
+            "id": "req-318c",
+            "sender_agent_id": "aa".repeat(32),
+            "payload_bytes": 5,
+            "received_at_ms": x0x_api::timestamp::MAX_RFC3339_UNIX_MS + 1,
+        });
+        let oor_text = format_direct_request_text(&out_of_range);
+        assert!(
+            !oor_text.contains(" at="),
+            "out-of-range fallback must omit timestamp: {oor_text}"
         );
 
         // JSON mode preserves received_at_ms and received_at_utc unchanged.

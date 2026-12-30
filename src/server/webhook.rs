@@ -1262,6 +1262,10 @@ impl Serialize for WebhookPayloadItem {
             #[serde(skip_serializing_if = "std::ops::Not::not")]
             local_rider: bool,
         }
+        let ts_utc = match kind.as_str() {
+            "mention" | "group" => x0x_api::timestamp::try_format_sender_utc_rfc3339_ms(*ts),
+            _ => x0x_api::timestamp::try_format_utc_rfc3339_ms(*ts),
+        };
         View {
             kind,
             from,
@@ -1269,7 +1273,7 @@ impl Serialize for WebhookPayloadItem {
             group_id,
             topic,
             ts: *ts,
-            ts_utc: x0x_api::timestamp::try_format_utc_rfc3339_ms(*ts),
+            ts_utc,
             text,
             msg_id,
             request_id,

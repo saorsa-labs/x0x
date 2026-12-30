@@ -76,7 +76,7 @@ pub(crate) fn format_pending_transfer_line(t: &serde_json::Value) -> String {
         .or_else(|| {
             t.get("started_at_unix_ms")
                 .and_then(|v| v.as_u64())
-                .map(x0x_api::timestamp::format_utc_rfc3339_ms)
+                .and_then(x0x_api::timestamp::try_format_utc_rfc3339_ms)
         });
     match received_utc {
         Some(utc) => format!("  {id}  {name}  ({size} bytes)  received {utc}"),
@@ -444,5 +444,14 @@ mod tests {
             fallback_line,
             "  tx-318b  notes.txt  (42 bytes)  received 2026-12-30T15:44:00.123Z"
         );
+
+        let out_of_range = serde_json::json!({
+            "transfer_id": "tx-318c",
+            "filename": "notes.txt",
+            "total_size": 42,
+            "started_at_unix_ms": x0x_api::timestamp::MAX_RFC3339_UNIX_MS + 1,
+        });
+        let oor_line = format_pending_transfer_line(&out_of_range);
+        assert_eq!(oor_line, "  tx-318c  notes.txt  (42 bytes)");
     }
 }

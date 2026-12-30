@@ -2264,4 +2264,37 @@ fn xx318_webhook_payload_item_serializes_ts_utc_matching_ts() {
     assert_eq!(future_val["ts"], future.ts);
     assert!(future_val.get("ts_utc").is_none());
     assert!(future_val.get("local_rider").is_none());
+
+    // Local receive kinds keep formatting ts == 0 via the local clock formatter.
+    let mut dm_epoch = item.clone();
+    dm_epoch.ts = 0;
+    let dm_epoch_val = serde_json::to_value(&dm_epoch).expect("serialize dm epoch webhook item");
+    assert_eq!(dm_epoch_val["ts"], 0);
+    assert_eq!(dm_epoch_val["ts_utc"], "1970-01-01T00:00:00.000Z");
+
+    // Sender-claimed kinds ("mention" and "group") omit ts_utc when ts == 0,
+    // and format positive in-range timestamps via the sender formatter.
+    for sender_kind in ["mention", "group"] {
+        let mut zero = item.clone();
+        zero.kind = sender_kind.to_string();
+        zero.ts = 0;
+        let zero_val = serde_json::to_value(&zero).expect("serialize sender-kind ts==0 item");
+        assert_eq!(zero_val["ts"], 0);
+        assert!(
+            zero_val.get("ts_utc").is_none(),
+            "sender-claimed webhook kind {sender_kind} with ts == 0 must omit ts_utc"
+        );
+
+        let mut valid = zero.clone();
+        valid.ts = VECTOR_MS;
+        let valid_val = serde_json::to_value(&valid).expect("serialize sender-kind valid item");
+        assert_eq!(valid_val["ts"], VECTOR_MS);
+        assert_eq!(valid_val["ts_utc"], VECTOR_UTC);
+
+        let mut oor = zero.clone();
+        oor.ts = x0x_api::timestamp::MAX_RFC3339_UNIX_MS + 1;
+        let oor_val = serde_json::to_value(&oor).expect("serialize sender-kind out-of-range item");
+        assert_eq!(oor_val["ts"], oor.ts);
+        assert!(oor_val.get("ts_utc").is_none());
+    }
 }
