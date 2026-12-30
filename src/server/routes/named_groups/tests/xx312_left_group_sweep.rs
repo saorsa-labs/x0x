@@ -50,6 +50,10 @@ fn minutes(count: u64) -> Duration {
     Duration::from_secs(count * 60)
 }
 
+fn clock_now() -> tokio::time::Instant {
+    tokio::time::Instant::now()
+}
+
 async fn sweep_after(state: &AppState, start: tokio::time::Instant, elapsed: Duration) {
     sweep_left_groups(state, start + elapsed, LEFT_GROUP_GRACE).await;
 }
@@ -122,6 +126,7 @@ async fn seat_group(state: &Arc<AppState>, id: &str, path: LeavePath) -> x0x::gr
     }
     info.recompute_state_hash();
     let stable = info.stable_group_id().to_string();
+    let now = clock_now();
     state
         .named_groups
         .write()
@@ -135,11 +140,10 @@ async fn seat_group(state: &Arc<AppState>, id: &str, path: LeavePath) -> x0x::gr
         VecDeque::from([PendingTreeKemMetadataEvent {
             event: add.clone(),
             sender: state.agent.agent_id(),
-            queued_at: Instant::now(),
+            queued_at: now.into_std(),
         }]),
     );
     {
-        let now = tokio::time::Instant::now();
         let mut throttle = state.treekem_catchup_throttle.write().await;
         throttle.insert(format!("{id}:{member_hex}:7:3"), now);
         throttle.insert(format!("{id}:member:{member_hex}:{member_hex}"), now);
@@ -164,7 +168,7 @@ async fn seat_group(state: &Arc<AppState>, id: &str, path: LeavePath) -> x0x::gr
         vec![ParkedRoleUpdate {
             event: add.clone(),
             sender: state.agent.agent_id(),
-            parked_at: Instant::now(),
+            parked_at: now.into_std(),
         }]
     };
     state
@@ -186,7 +190,7 @@ async fn seat_group(state: &Arc<AppState>, id: &str, path: LeavePath) -> x0x::gr
             TreeKemCatchupRefusalNote {
                 reason: TreeKemCatchupRefusalReason::MachineRevoked,
                 peer: [0x22; 32],
-                at: Instant::now(),
+                at: now.into_std(),
             },
         );
     state
@@ -196,7 +200,7 @@ async fn seat_group(state: &Arc<AppState>, id: &str, path: LeavePath) -> x0x::gr
         .expect("stopped peers")
         .insert(
             id.to_string(),
-            HashMap::from([(member_hex, (MachineId([0x22; 32]), Instant::now()))]),
+            HashMap::from([(member_hex, (MachineId([0x22; 32]), now.into_std()))]),
         );
     info
 }
@@ -325,7 +329,7 @@ async fn many_groups_leave_nothing(path: LeavePath) -> Result<()> {
     for id in &ids {
         leave_through(&state, id, path).await?;
     }
-    let left = tokio::time::Instant::now();
+    let left = clock_now();
     assert_leave_cleared(&state, "right after the leaves").await;
     for minute in 1..=9 {
         sweep_after(&state, left, minutes(minute)).await;
@@ -380,7 +384,7 @@ async fn xx312_m3_a_cached_add_peer_is_served_until_the_grace_ends() -> Result<(
     let id = "a1".repeat(16);
     seat_group(&state, &id, LeavePath::TreeKem).await;
     leave_through(&state, &id, LeavePath::TreeKem).await?;
-    let left = tokio::time::Instant::now();
+    let left = clock_now();
     let peer = AgentId([0x44; 32]);
     let request = || TreeKemCatchupRequest {
         message_type: "treekem_catchup_request".to_string(),
@@ -409,7 +413,7 @@ async fn xx312_m3_a_treekem_leavers_log_holds_its_own_removal_during_the_grace()
     let id = "a2".repeat(16);
     let info = seat_group(&state, &id, LeavePath::TreeKem).await;
     leave_through(&state, &id, LeavePath::TreeKem).await?;
-    sweep_after(&state, tokio::time::Instant::now(), minutes(9)).await;
+    sweep_after(&state, clock_now(), minutes(9)).await;
     let local = local_hex(&state);
     let logs = state.treekem_event_log.read().await;
     assert!(
@@ -430,7 +434,7 @@ async fn xx312_m3_a_rejoin_during_the_grace_keeps_its_log() -> Result<()> {
     let info = seat_group(&state, &id, LeavePath::Gss).await;
     let stable = info.stable_group_id().to_string();
     leave_through(&state, &id, LeavePath::Gss).await?;
-    let left = tokio::time::Instant::now();
+    let left = clock_now();
     sweep_after(&state, left, minutes(5)).await;
     state
         .named_groups
@@ -452,9 +456,7 @@ async fn xx312_m3_a_second_leave_starts_a_full_grace() -> Result<()> {
     let id = "a4".repeat(16);
     let info = seat_group(&state, &id, LeavePath::Gss).await;
     let stable = info.stable_group_id().to_string();
-    let first_leave = tokio::time::Instant::now()
-        .checked_sub(minutes(9))
-        .context("clock")?;
+    let first_leave = clock_now();
     for alias in [&id, &stable] {
         state
             .left_group_clock
@@ -462,8 +464,14 @@ async fn xx312_m3_a_second_leave_starts_a_full_grace() -> Result<()> {
             .insert(alias.clone(), first_leave);
     }
     leave_through(&state, &id, LeavePath::Gss).await?;
-    sweep_after(&state, first_leave, minutes(11)).await;
-    assert!(state.treekem_event_log.read().await.contains_key(&stable));
+    let second_leave = clock_now();
+    sweep_after(&state, first_leave, LEFT_GROUP_GRACE).await;
+    assert!(
+        state.treekem_event_log.read().await.contains_key(&stable),
+        "the first absence has run its grace, the second has not"
+    );
+    sweep_after(&state, second_leave, LEFT_GROUP_GRACE).await;
+    assert_all_empty(&state, "after the grace of the second leave").await;
     Ok(())
 }
 
@@ -478,7 +486,7 @@ async fn xx312_m3_a_live_sibling_alias_keeps_the_shared_state() -> Result<()> {
         .write()
         .await
         .insert(left_key.to_string(), info.clone());
-    let now = tokio::time::Instant::now();
+    let now = clock_now();
     state
         .treekem_catchup_throttle
         .write()
@@ -526,7 +534,7 @@ async fn xx312_m3_the_self_leave_rekey_outbox_file_survives() -> Result<()> {
     tokio::fs::create_dir_all(path.parent().context("outbox dir")?).await?;
     tokio::fs::write(&path, b"{}").await?;
     leave_through(&state, &id, LeavePath::TreeKem).await?;
-    let left = tokio::time::Instant::now();
+    let left = clock_now();
     sweep_after(&state, left, minutes(11)).await;
     assert_all_empty(&state, "after the sweep").await;
     assert_eq!(tokio::fs::read(&path).await?, b"{}");
@@ -537,7 +545,7 @@ async fn xx312_m3_the_self_leave_rekey_outbox_file_survives() -> Result<()> {
 async fn xx312_m3_a_held_membership_lock_is_not_removed() -> Result<()> {
     let (state, _dir) = secure_endpoint_test_state().await?;
     let id = "a7".repeat(16);
-    let start = tokio::time::Instant::now();
+    let start = clock_now();
     let held = group_membership_lock(&state, &id).await;
     for minute in [0, 11, 12, 23] {
         sweep_after(&state, start, minutes(minute)).await;
@@ -565,7 +573,7 @@ async fn xx312_m3_a_live_listener_keeps_its_public_messages() -> Result<()> {
         .write()
         .await
         .insert(id.clone(), tokio::spawn(std::future::pending()));
-    let start = tokio::time::Instant::now();
+    let start = clock_now();
     for minute in [0, 11, 12] {
         sweep_after(&state, start, minutes(minute)).await;
         assert!(state.public_messages.read().await.contains_key(&id));
@@ -593,7 +601,7 @@ async fn xx312_m3_a_leave_cut_after_the_durable_removal_is_still_cleaned() -> Re
     assert!(!state.named_groups.read().await.contains_key(&id));
     assert!(!state.treekem_pending_events.read().await.is_empty());
     listener_lifecycle::retire_unwanted_public_message_listener(&state, &stable).await;
-    let left = tokio::time::Instant::now();
+    let left = clock_now();
     sweep_after(&state, left, minutes(1)).await;
     assert!(!state.treekem_event_log.read().await.is_empty());
     sweep_after(&state, left, minutes(11)).await;
@@ -640,6 +648,7 @@ async fn xx312_m3_a_concurrent_withdrawal_cannot_be_followed_by_a_log_entry() ->
     insert.await?;
     assert!(withdrawal.await?, "the withdrawal is durable");
     assert!(state.treekem_event_log.read().await.is_empty());
+    assert!(state.treekem_catchup_throttle.read().await.is_empty());
     assert_eq!(saved_logs(&state), 0);
     Ok(())
 }
@@ -652,7 +661,7 @@ async fn xx312_m3_an_entry_logged_after_the_leave_does_not_stay() -> Result<()> 
     let id = "ab".repeat(16);
     let info = seat_group(&state, &id, LeavePath::Gss).await;
     leave_through(&state, &id, LeavePath::Gss).await?;
-    let left = tokio::time::Instant::now();
+    let left = clock_now();
     sweep_after(&state, left, minutes(11)).await;
     assert_all_empty(&state, "after the first grace").await;
 
