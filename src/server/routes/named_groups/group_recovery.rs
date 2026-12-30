@@ -14,6 +14,7 @@
 //!
 //! Pure wire types, limits and checks live in `crate::groups::recovery`.
 
+use std::borrow::Cow;
 use std::collections::{hash_map::Entry, BTreeMap, HashMap, HashSet};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
@@ -25,6 +26,7 @@ use axum::response::IntoResponse;
 use axum::Json;
 use tokio::time::Instant;
 
+use super::RosterView;
 use crate as x0x;
 use crate::server::state::AppState;
 use x0x::groups::recovery::{
@@ -1681,12 +1683,8 @@ fn record_json(info: &GroupInfo) -> std::io::Result<(Vec<u8>, [u8; 32])> {
 
 /// The key of a placeheld group's record in `groups`: its registered key,
 /// or else the lowest key that holds the same stable ID.
-fn placeheld_key<'a>(
-    groups: &'a HashMap<String, GroupInfo>,
-    stable: &str,
-    entry: &Placeheld,
-) -> Option<&'a String> {
-    if let Some((key, info)) = groups.get_key_value(&entry.key) {
+fn placeheld_key<'a>(groups: &RosterView<'a>, stable: &str, entry: &Placeheld) -> Option<&'a str> {
+    if let Some((key, info)) = groups.get_key_value(entry.key.as_str()) {
         if info.stable_group_id() == stable {
             return Some(key);
         }
@@ -1694,8 +1692,19 @@ fn placeheld_key<'a>(
     groups
         .iter()
         .filter(|(_, info)| info.stable_group_id() == stable)
-        .map(|(key, _)| key)
+        .map(|(key, _)| *key)
         .min()
+}
+
+/// The legacy files' content: `groups` by reference, with the replaced
+/// entries owned.
+type LegacyView<'a> = HashMap<String, Cow<'a, GroupInfo>>;
+
+fn legacy_view<'a>(groups: &RosterView<'a>) -> LegacyView<'a> {
+    groups
+        .iter()
+        .map(|(key, info)| ((*key).to_string(), Cow::Borrowed(*info)))
+        .collect()
 }
 
 /// §4 "Transactions", for the roster encoder: the view of `groups` to
@@ -1718,10 +1727,10 @@ fn placeheld_key<'a>(
 /// `authoritative_failed` (no change to it is acknowledged or published:
 /// [`confirm_placeheld_write`], [`change_held_back`]), and the other
 /// groups are saved.
-pub(super) async fn legacy_store_view(
+pub(super) async fn legacy_store_view<'a>(
     state: &AppState,
-    groups: &HashMap<String, GroupInfo>,
-) -> Option<HashMap<String, GroupInfo>> {
+    groups: &RosterView<'a>,
+) -> Option<LegacyView<'a>> {
     let placeheld = placeheld_snapshot(state);
     let journals = open_reseat_journals(state).await;
     if placeheld.is_empty() && journals.is_empty() {
@@ -1731,7 +1740,7 @@ pub(super) async fn legacy_store_view(
     // #1533 r10: a staged re-seat keeps the original's authoritative
     // record; the live record under the key is the staged join.
     let frozen = staging_frozen_groups(state).await;
-    let mut view: Option<HashMap<String, GroupInfo>> = None;
+    let mut view: Option<LegacyView<'a>> = None;
     for (stable, entry) in placeheld {
         // #1570 (Engineer ruling, 29 Oct 2026): the pass un-placeheld the
         // group, so the view holds its real record — no placeholder, no
@@ -1748,18 +1757,19 @@ pub(super) async fn legacy_store_view(
             // the newer record.
             let encoded = placeheld_key(groups, &stable, &entry)
                 .and_then(|key| groups.get(key))
+                .copied()
                 .map(LegacyForm::real);
             record_encode_outcome(state, &stable, false, encoded);
             continue;
         }
         // A group absent from the view, lost or frozen has no
         // authoritative write in this encode, so nothing of it is held back.
-        let Some(canonical) = placeheld_key(groups, &stable, &entry).cloned() else {
+        let Some(canonical) = placeheld_key(groups, &stable, &entry) else {
             record_encode_outcome(state, &stable, false, None);
             continue;
         };
         let held_back = if !entry.lost && !frozen.contains(&stable) {
-            let failed = sync_authoritative(state, &stable, &entry, &canonical, groups)
+            let failed = sync_authoritative(state, &stable, &entry, canonical, groups)
                 .await
                 .is_err();
             // #1570 rc4: a held-back group keeps its last COMMITTED legacy
@@ -1767,7 +1777,7 @@ pub(super) async fn legacy_store_view(
             let encoded = if failed {
                 None
             } else {
-                groups.get(&canonical).map(LegacyForm::placeholder)
+                groups.get(canonical).copied().map(LegacyForm::placeholder)
             };
             record_encode_outcome(state, &stable, failed, encoded);
             failed.then(|| entry.committed.entry())
@@ -1784,17 +1794,12 @@ pub(super) async fn legacy_store_view(
                     Some(held) => held.clone(),
                     None => s3_placeholder(info),
                 };
-                view.get_or_insert_with(|| groups.clone())
-                    .insert(key.clone(), legacy);
+                view.get_or_insert_with(|| legacy_view(groups))
+                    .insert((*key).to_string(), Cow::Owned(legacy));
             }
         }
     }
-    if let Some(overlaid) =
-        reseat_overlay(view.as_ref().unwrap_or(groups), &journals, &placeheld_ids)
-    {
-        view = Some(overlaid);
-    }
-    view
+    reseat_overlay(view, groups, &journals, &placeheld_ids)
 }
 
 /// The re-seat journals that are open and not yet swapping.
@@ -1833,13 +1838,14 @@ pub(super) async fn staging_journal_for_key(
 /// staging stub, or a staged record that is not yet swapped. So a crash at
 /// any point, or a downgrade, loads the original containment. Only the
 /// swap (`Swapping`, then a durable legacy write) puts the staged record
-/// on disk. `None` when no journal applies.
-fn reseat_overlay(
-    groups: &HashMap<String, GroupInfo>,
+/// on disk. `view` is what replaces `groups` so far, and comes back as it is
+/// when no journal applies.
+fn reseat_overlay<'a>(
+    mut view: Option<LegacyView<'a>>,
+    groups: &RosterView<'a>,
     journals: &[ReseatJournalV1],
     placeheld: &HashSet<String>,
-) -> Option<HashMap<String, GroupInfo>> {
-    let mut view: Option<HashMap<String, GroupInfo>> = None;
+) -> Option<LegacyView<'a>> {
     for journal in journals {
         if journal.phase == ReseatPhase::Swapping {
             continue;
@@ -1848,14 +1854,14 @@ fn reseat_overlay(
             continue;
         };
         let stable = original.stable_group_id().to_string();
-        let view = view.get_or_insert_with(|| groups.clone());
+        let view = view.get_or_insert_with(|| legacy_view(groups));
         view.retain(|_, info| info.stable_group_id() != stable);
         let entry = if placeheld.contains(&stable) {
             s3_placeholder(&original)
         } else {
             original
         };
-        view.insert(journal.live_key.clone(), entry);
+        view.insert(journal.live_key.clone(), Cow::Owned(entry));
     }
     view
 }
@@ -1887,7 +1893,7 @@ async fn sync_authoritative(
     stable: &str,
     entry: &Placeheld,
     key: &str,
-    groups: &HashMap<String, GroupInfo>,
+    groups: &RosterView<'_>,
 ) -> std::io::Result<()> {
     let Some(info) = groups.get(key) else {
         return Ok(());
@@ -8975,6 +8981,7 @@ pub(super) async fn seed_attempt_flags_for_test(
 
 #[cfg(test)]
 mod tests {
+    use super::super::roster_view;
     use super::*;
 
     /// A contained original record (marker set) and its re-seat journal
@@ -9062,8 +9069,13 @@ mod tests {
             open.phase = phase;
             let groups: HashMap<String, GroupInfo> =
                 live.into_iter().map(|info| (key.clone(), info)).collect();
-            let view = reseat_overlay(&groups, std::slice::from_ref(&open), &none)
-                .expect("an open journal overlays the legacy view");
+            let view = reseat_overlay(
+                None,
+                &roster_view(&groups),
+                std::slice::from_ref(&open),
+                &none,
+            )
+            .expect("an open journal overlays the legacy view");
             let on_disk = view.get(&key).expect("the group stays on disk");
             assert!(on_disk.fork_quarantine.is_some(), "{phase:?}: the marker");
             assert_eq!(on_disk.state_hash, original.state_hash, "{phase:?}");
@@ -9071,15 +9083,20 @@ mod tests {
         }
         // Placeheld: the original's S3 placeholder, with no Active seat.
         let placeheld = HashSet::from([original.stable_group_id().to_string()]);
-        let view = reseat_overlay(&HashMap::new(), std::slice::from_ref(&journal), &placeheld)
-            .expect("overlay");
+        let view = reseat_overlay(
+            None,
+            &HashMap::new(),
+            std::slice::from_ref(&journal),
+            &placeheld,
+        )
+        .expect("overlay");
         assert!(view[&key].fork_quarantine.is_some());
         assert_eq!(view[&key].active_members().count(), 0);
         // `Swapping` lifts the overlay: the staged record is written.
         let mut swapping = journal;
         swapping.phase = ReseatPhase::Swapping;
         let groups = HashMap::from([(key, staged)]);
-        assert!(reseat_overlay(&groups, &[swapping], &none).is_none());
+        assert!(reseat_overlay(None, &roster_view(&groups), &[swapping], &none).is_none());
         Ok(())
     }
 
