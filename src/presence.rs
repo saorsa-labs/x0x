@@ -49,9 +49,14 @@ const ADAPTIVE_TIMEOUT_CEILING_SECS: f64 = 600.0;
 
 /// Maximum number of peers retained in `PresenceWrapper::peer_stats`.
 ///
-/// Bounds memory under peer churn or beacon bursts; evicted peers fall back
-/// to `PresenceConfig::adaptive_timeout_fallback_secs` and the neutral FOAF score.
+/// Bounds memory under peer churn or beacon bursts. When the cap is exceeded,
+/// absent grace-window peers are evicted first (emitting `AgentOffline`
+/// immediately) before online peers; evicted peers lose adaptive grace-window
+/// tracking and FOAF candidate entries until they next reconnect.
 const MAX_PEER_STATS_ENTRIES: usize = 4096;
+
+/// Minimum backing capacity retained before shrinking internal presence maps/sets.
+const SHRINK_CAPACITY_FLOOR: usize = 64;
 
 /// The global presence topic used for FOAF queries.
 ///
@@ -257,6 +262,9 @@ pub struct PeerBeaconStats {
     /// Wall-clock timestamps (unix seconds) of the last N beacon arrivals.
     /// The VecDeque is capped at `INTER_ARRIVAL_WINDOW` entries.
     last_seen: VecDeque<u64>,
+    /// Wall-clock timestamp (unix seconds) when the peer was last observed
+    /// present in a poll, refreshed while online without adding beacon samples.
+    last_present: Option<u64>,
 }
 
 impl PeerBeaconStats {
@@ -265,6 +273,7 @@ impl PeerBeaconStats {
     pub fn new() -> Self {
         Self {
             last_seen: VecDeque::with_capacity(INTER_ARRIVAL_WINDOW + 1),
+            last_present: None,
         }
     }
 
@@ -283,6 +292,19 @@ impl PeerBeaconStats {
         while self.last_seen.len() > INTER_ARRIVAL_WINDOW {
             self.last_seen.pop_front();
         }
+        self.last_present = Some(now_secs);
+    }
+
+    fn mark_present(&mut self, now_secs: u64) {
+        self.last_present = Some(now_secs);
+    }
+
+    fn last_observed(&self) -> Option<u64> {
+        self.last_present.or_else(|| self.last_seen())
+    }
+
+    fn sample_count(&self) -> usize {
+        self.last_seen.len()
     }
 
     /// Return `(mean, stddev)` of beacon inter-arrival intervals in seconds.
@@ -597,7 +619,7 @@ impl PresenceWrapper {
         let network = Arc::clone(&self.network);
 
         let handle = tokio::spawn(async move {
-            let mut previous: HashSet<PeerId> = HashSet::new();
+            let mut poll_state = PresencePollState::default();
 
             loop {
                 tokio::time::sleep(poll_interval).await;
@@ -613,7 +635,7 @@ impl PresenceWrapper {
                 let delta = {
                     let mut stats_guard = peer_stats.write().await;
                     reconcile_presence_poll(
-                        &mut previous,
+                        &mut poll_state,
                         current,
                         &mut stats_guard,
                         now_secs,
@@ -718,13 +740,41 @@ impl PresenceWrapper {
     }
 }
 
+#[derive(Default)]
+struct PresencePollState {
+    present: HashSet<PeerId>,
+    grace: HashSet<PeerId>,
+}
+
 struct PresencePollDelta {
     online: Vec<PeerId>,
     offline: Vec<PeerId>,
 }
 
+fn shrink_hash_map<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
+    if map.capacity() <= SHRINK_CAPACITY_FLOOR {
+        return;
+    }
+    if map.is_empty() {
+        map.shrink_to_fit();
+    } else if map.len() <= map.capacity() / 4 {
+        map.shrink_to(map.len().saturating_mul(2).max(SHRINK_CAPACITY_FLOOR));
+    }
+}
+
+fn shrink_hash_set<T: Eq + std::hash::Hash>(set: &mut HashSet<T>) {
+    if set.capacity() <= SHRINK_CAPACITY_FLOOR {
+        return;
+    }
+    if set.is_empty() {
+        set.shrink_to_fit();
+    } else if set.len() <= set.capacity() / 4 {
+        set.shrink_to(set.len().saturating_mul(2).max(SHRINK_CAPACITY_FLOOR));
+    }
+}
+
 fn reconcile_presence_poll(
-    previous: &mut HashSet<PeerId>,
+    state: &mut PresencePollState,
     current: HashSet<PeerId>,
     peer_stats: &mut HashMap<PeerId, PeerBeaconStats>,
     now_secs: u64,
@@ -732,37 +782,48 @@ fn reconcile_presence_poll(
     max_peer_stats: usize,
 ) -> PresencePollDelta {
     let mut online = Vec::new();
-    for &peer in current.difference(previous) {
-        peer_stats.entry(peer).or_default().record(now_secs);
-        online.push(peer);
+    for &peer in &current {
+        if state.present.contains(&peer) {
+            if let Some(stats) = peer_stats.get_mut(&peer) {
+                stats.mark_present(now_secs);
+            }
+        } else if state.grace.contains(&peer) {
+            peer_stats.entry(peer).or_default().record(now_secs);
+        } else {
+            peer_stats.entry(peer).or_default().record(now_secs);
+            online.push(peer);
+        }
     }
 
-    let mut retained = HashSet::new();
+    let mut next_grace = HashSet::new();
     let mut offline = Vec::new();
-    for &peer in previous.difference(&current) {
-        let keep = peer_stats.get(&peer).is_some_and(|stats| {
-            let timeout = stats.adaptive_timeout_secs(adaptive_fallback);
-            let last_seen_ts = stats.last_seen().unwrap_or(0);
-            now_secs.saturating_sub(last_seen_ts) < timeout
-        });
-        if keep {
-            retained.insert(peer);
+    for &peer in state.present.iter().chain(state.grace.iter()) {
+        if current.contains(&peer) {
             continue;
         }
-        peer_stats.remove(&peer);
-        offline.push(peer);
+        let keep = peer_stats.get(&peer).is_some_and(|stats| {
+            let timeout = stats.adaptive_timeout_secs(adaptive_fallback);
+            let last_observed = stats.last_observed().unwrap_or(0);
+            now_secs.saturating_sub(last_observed) < timeout
+        });
+        if keep {
+            next_grace.insert(peer);
+        } else {
+            peer_stats.remove(&peer);
+            offline.push(peer);
+        }
     }
 
-    peer_stats.retain(|peer, _| current.contains(peer) || retained.contains(peer));
+    peer_stats.retain(|peer, _| current.contains(peer) || next_grace.contains(peer));
     if peer_stats.len() > max_peer_stats {
         let excess = peer_stats.len() - max_peer_stats;
-        // Evict absent grace-window peers before online peers, then oldest last_seen.
-        let mut order: Vec<(bool, u64, PeerId)> = peer_stats
+        let mut order: Vec<(bool, u64, usize, PeerId)> = peer_stats
             .iter()
             .map(|(&peer, stats)| {
                 (
                     current.contains(&peer),
-                    stats.last_seen().unwrap_or(0),
+                    stats.last_observed().unwrap_or(0),
+                    stats.sample_count(),
                     peer,
                 )
             })
@@ -770,27 +831,23 @@ fn reconcile_presence_poll(
         order.sort_unstable_by(|a, b| {
             a.0.cmp(&b.0)
                 .then_with(|| a.1.cmp(&b.1))
-                .then_with(|| a.2.as_bytes().cmp(b.2.as_bytes()))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.as_bytes().cmp(b.3.as_bytes()))
         });
-        for (_, _, peer) in order.into_iter().take(excess) {
+        for (_, _, _, peer) in order.into_iter().take(excess) {
             peer_stats.remove(&peer);
+            if next_grace.remove(&peer) {
+                offline.push(peer);
+            }
         }
     }
 
-    let mut next_previous = current;
-    next_previous.extend(retained);
-    *previous = next_previous;
+    state.present = current;
+    state.grace = next_grace;
 
-    if peer_stats.is_empty() && peer_stats.capacity() > 64 {
-        peer_stats.shrink_to_fit();
-    } else if peer_stats.capacity() > 64 && peer_stats.len() <= peer_stats.capacity() / 4 {
-        peer_stats.shrink_to(peer_stats.len().saturating_mul(2).max(64));
-    }
-    if previous.is_empty() && previous.capacity() > 64 {
-        previous.shrink_to_fit();
-    } else if previous.capacity() > 64 && previous.len() <= previous.capacity() / 4 {
-        previous.shrink_to(previous.len().saturating_mul(2).max(64));
-    }
+    shrink_hash_map(peer_stats);
+    shrink_hash_set(&mut state.present);
+    shrink_hash_set(&mut state.grace);
 
     PresencePollDelta { online, offline }
 }
@@ -1373,11 +1430,11 @@ mod tests {
     #[test]
     fn test_peer_stats_evicted_after_adaptive_timeout_grace_window() {
         let peer = peer_id_from_u32(1);
-        let mut previous = HashSet::new();
+        let mut state = PresencePollState::default();
         let mut peer_stats = HashMap::new();
 
         let delta = reconcile_presence_poll(
-            &mut previous,
+            &mut state,
             HashSet::from([peer]),
             &mut peer_stats,
             1_000,
@@ -1389,7 +1446,7 @@ mod tests {
         assert!(peer_stats.contains_key(&peer));
 
         let delta = reconcile_presence_poll(
-            &mut previous,
+            &mut state,
             HashSet::new(),
             &mut peer_stats,
             1_200,
@@ -1399,13 +1456,14 @@ mod tests {
         assert!(delta.online.is_empty());
         assert!(delta.offline.is_empty());
         assert!(
-            previous.contains(&peer),
+            state.grace.contains(&peer),
             "peer inside adaptive-timeout grace window must remain tracked"
         );
+        assert!(state.present.is_empty());
         assert!(peer_stats.contains_key(&peer));
 
         let delta = reconcile_presence_poll(
-            &mut previous,
+            &mut state,
             HashSet::new(),
             &mut peer_stats,
             1_300,
@@ -1414,7 +1472,8 @@ mod tests {
         );
         assert!(delta.online.is_empty());
         assert_eq!(delta.offline, vec![peer]);
-        assert!(!previous.contains(&peer));
+        assert!(state.present.is_empty());
+        assert!(state.grace.is_empty());
         assert!(
             peer_stats.is_empty(),
             "peer_stats must evict the peer once its adaptive timeout elapses"
@@ -1424,11 +1483,11 @@ mod tests {
     #[test]
     fn test_peer_reappearing_within_grace_window_is_not_re_emitted() {
         let peer = peer_id_from_u32(2);
-        let mut previous = HashSet::new();
+        let mut state = PresencePollState::default();
         let mut peer_stats = HashMap::new();
 
         let delta = reconcile_presence_poll(
-            &mut previous,
+            &mut state,
             HashSet::from([peer]),
             &mut peer_stats,
             1_000,
@@ -1438,7 +1497,7 @@ mod tests {
         assert_eq!(delta.online, vec![peer]);
 
         let delta = reconcile_presence_poll(
-            &mut previous,
+            &mut state,
             HashSet::new(),
             &mut peer_stats,
             1_200,
@@ -1446,10 +1505,10 @@ mod tests {
             MAX_PEER_STATS_ENTRIES,
         );
         assert!(delta.offline.is_empty());
-        assert!(previous.contains(&peer));
+        assert!(state.grace.contains(&peer));
 
         let delta = reconcile_presence_poll(
-            &mut previous,
+            &mut state,
             HashSet::from([peer]),
             &mut peer_stats,
             1_250,
@@ -1458,86 +1517,304 @@ mod tests {
         );
         assert!(delta.online.is_empty());
         assert!(delta.offline.is_empty());
+        assert!(state.present.contains(&peer));
+        assert!(state.grace.is_empty());
+        assert_eq!(peer_stats[&peer].last_seen(), Some(1_250));
+        assert_eq!(peer_stats[&peer].adaptive_timeout_secs(300), 250);
 
         let delta = reconcile_presence_poll(
-            &mut previous,
+            &mut state,
             HashSet::new(),
             &mut peer_stats,
             1_350,
             300,
             MAX_PEER_STATS_ENTRIES,
         );
+        assert!(
+            delta.offline.is_empty(),
+            "returning at t=1250 must refresh grace window so t=1350 is not offline"
+        );
+        assert!(state.grace.contains(&peer));
+        assert!(peer_stats.contains_key(&peer));
+
+        let delta = reconcile_presence_poll(
+            &mut state,
+            HashSet::new(),
+            &mut peer_stats,
+            1_499,
+            300,
+            MAX_PEER_STATS_ENTRIES,
+        );
+        assert!(delta.offline.is_empty());
+        assert!(state.grace.contains(&peer));
+
+        let delta = reconcile_presence_poll(
+            &mut state,
+            HashSet::new(),
+            &mut peer_stats,
+            1_500,
+            300,
+            MAX_PEER_STATS_ENTRIES,
+        );
         assert_eq!(delta.offline, vec![peer]);
-        assert!(previous.is_empty());
+        assert!(state.present.is_empty());
+        assert!(state.grace.is_empty());
         assert!(peer_stats.is_empty());
+    }
+
+    #[test]
+    fn test_reconcile_accumulates_adaptive_timeout_and_foaf_scores_across_returns() {
+        let steady = peer_id_from_u32(10);
+        let jittery = peer_id_from_u32(11);
+        let mut state = PresencePollState::default();
+        let mut peer_stats = HashMap::new();
+
+        let delta = reconcile_presence_poll(
+            &mut state,
+            HashSet::from([steady, jittery]),
+            &mut peer_stats,
+            1_000,
+            300,
+            MAX_PEER_STATS_ENTRIES,
+        );
+        assert_eq!(delta.online.len(), 2);
+        assert!(delta.offline.is_empty());
+
+        let mut steady_online_events = 1usize;
+        let mut jittery_online_events = 1usize;
+
+        for step in [
+            (1_010, HashSet::from([steady])),
+            (1_020, HashSet::from([steady, jittery])),
+            (1_030, HashSet::from([jittery])),
+            (1_060, HashSet::from([steady, jittery])),
+            (1_090, HashSet::from([jittery])),
+            (1_100, HashSet::new()),
+            (1_120, HashSet::from([steady])),
+            (1_150, HashSet::new()),
+            (1_180, HashSet::from([steady, jittery])),
+            (1_190, HashSet::from([steady])),
+            (1_200, HashSet::from([steady, jittery])),
+            (1_210, HashSet::from([jittery])),
+            (1_240, HashSet::from([steady, jittery])),
+            (1_350, HashSet::from([steady])),
+            (1_460, HashSet::from([steady, jittery])),
+        ] {
+            let delta = reconcile_presence_poll(
+                &mut state,
+                step.1,
+                &mut peer_stats,
+                step.0,
+                300,
+                MAX_PEER_STATS_ENTRIES,
+            );
+            steady_online_events += delta.online.iter().filter(|&&p| p == steady).count();
+            jittery_online_events += delta.online.iter().filter(|&&p| p == jittery).count();
+            assert!(
+                delta.offline.is_empty(),
+                "neither peer should go offline during grace-window returns at t={}",
+                step.0
+            );
+        }
+
+        assert_eq!(steady_online_events, 1);
+        assert_eq!(jittery_online_events, 1);
+
+        let (steady_mean, steady_stddev) = peer_stats[&steady]
+            .inter_arrival_stats()
+            .expect("steady peer must accumulate inter-arrival stats across returns");
+        assert!((steady_mean - 60.0).abs() < 0.001);
+        assert!(steady_stddev < 0.001);
+        assert_eq!(peer_stats[&steady].adaptive_timeout_secs(300), 180);
+
+        let (jittery_mean, jittery_stddev) = peer_stats[&jittery]
+            .inter_arrival_stats()
+            .expect("jittery peer must accumulate inter-arrival stats across returns");
+        assert!((jittery_mean - 115.0).abs() < 0.001);
+        assert!(jittery_stddev > 100.0);
+        let jittery_timeout = peer_stats[&jittery].adaptive_timeout_secs(300);
+        assert!(
+            jittery_timeout > 300,
+            "jittery peer timeout ({jittery_timeout}) must exceed 300 s fallback"
+        );
+
+        let steady_score = foaf_peer_score(&peer_stats[&steady]);
+        let jittery_score = foaf_peer_score(&peer_stats[&jittery]);
+        assert!(steady_score > 0.99);
+        assert!(jittery_score < 0.05);
+        assert!(steady_score > jittery_score);
+
+        let delta = reconcile_presence_poll(
+            &mut state,
+            HashSet::new(),
+            &mut peer_stats,
+            1_460 + 180 - 1,
+            300,
+            MAX_PEER_STATS_ENTRIES,
+        );
+        assert!(delta.offline.is_empty());
+
+        let delta = reconcile_presence_poll(
+            &mut state,
+            HashSet::new(),
+            &mut peer_stats,
+            1_460 + 180,
+            300,
+            MAX_PEER_STATS_ENTRIES,
+        );
+        assert_eq!(delta.offline, vec![steady]);
+        assert!(!peer_stats.contains_key(&steady));
+        assert!(peer_stats.contains_key(&jittery));
+
+        let delta = reconcile_presence_poll(
+            &mut state,
+            HashSet::new(),
+            &mut peer_stats,
+            1_460 + jittery_timeout - 1,
+            300,
+            MAX_PEER_STATS_ENTRIES,
+        );
+        assert!(delta.offline.is_empty());
+        assert!(peer_stats.contains_key(&jittery));
+
+        let delta = reconcile_presence_poll(
+            &mut state,
+            HashSet::new(),
+            &mut peer_stats,
+            1_460 + jittery_timeout,
+            300,
+            MAX_PEER_STATS_ENTRIES,
+        );
+        assert_eq!(delta.offline, vec![jittery]);
+        assert!(peer_stats.is_empty());
+        assert!(state.present.is_empty());
+        assert!(state.grace.is_empty());
+    }
+
+    #[test]
+    fn test_continuously_online_peer_retains_grace_without_poll_interval_samples() {
+        let peer = peer_id_from_u32(12);
+        let mut state = PresencePollState::default();
+        let mut peer_stats = HashMap::new();
+
+        let delta = reconcile_presence_poll(
+            &mut state,
+            HashSet::from([peer]),
+            &mut peer_stats,
+            1_000,
+            300,
+            MAX_PEER_STATS_ENTRIES,
+        );
+        assert_eq!(delta.online, vec![peer]);
+
+        for t in [1_010, 1_500, 2_000] {
+            let delta = reconcile_presence_poll(
+                &mut state,
+                HashSet::from([peer]),
+                &mut peer_stats,
+                t,
+                300,
+                MAX_PEER_STATS_ENTRIES,
+            );
+            assert!(delta.online.is_empty());
+            assert!(delta.offline.is_empty());
+        }
+
+        assert!(
+            peer_stats[&peer].inter_arrival_stats().is_none(),
+            "steady polls while online must not inject poll-interval samples"
+        );
+        assert_eq!(peer_stats[&peer].last_seen(), Some(1_000));
+
+        let delta = reconcile_presence_poll(
+            &mut state,
+            HashSet::new(),
+            &mut peer_stats,
+            2_100,
+            300,
+            MAX_PEER_STATS_ENTRIES,
+        );
+        assert!(
+            delta.offline.is_empty(),
+            "peer continuously online until t=2000 must still get its grace window at t=2100"
+        );
+        assert!(state.grace.contains(&peer));
+
+        let delta = reconcile_presence_poll(
+            &mut state,
+            HashSet::new(),
+            &mut peer_stats,
+            2_300,
+            300,
+            MAX_PEER_STATS_ENTRIES,
+        );
+        assert_eq!(delta.offline, vec![peer]);
+        assert!(peer_stats.is_empty());
+        assert!(state.grace.is_empty());
     }
 
     #[test]
     fn test_peer_stats_bounded_under_churn_and_drains_after_timeout() {
         let cap = 32;
-        let mut previous = HashSet::new();
+        let mut state = PresencePollState::default();
         let mut peer_stats = HashMap::new();
 
         let wave1: HashSet<PeerId> = (0..40).map(peer_id_from_u32).collect();
-        let _ = reconcile_presence_poll(
-            &mut previous,
-            wave1.clone(),
-            &mut peer_stats,
-            1_000,
-            300,
-            cap,
-        );
+        let delta =
+            reconcile_presence_poll(&mut state, wave1.clone(), &mut peer_stats, 1_000, 300, cap);
+        assert_eq!(delta.online.len(), 40);
+        assert!(delta.offline.is_empty());
         assert_eq!(peer_stats.len(), cap);
 
         let wave2: HashSet<PeerId> = (100..140).map(peer_id_from_u32).collect();
-        let _ = reconcile_presence_poll(
-            &mut previous,
-            wave2.clone(),
-            &mut peer_stats,
-            1_050,
-            300,
-            cap,
+        let delta =
+            reconcile_presence_poll(&mut state, wave2.clone(), &mut peer_stats, 1_050, 300, cap);
+        assert_eq!(delta.online.len(), 40);
+        assert_eq!(
+            delta.offline.iter().copied().collect::<HashSet<_>>(),
+            wave1,
+            "all absent wave1 peers must emit offline once cap evicts their grace entries"
         );
         assert_eq!(peer_stats.len(), cap);
         assert!(
             peer_stats.keys().all(|peer| wave2.contains(peer)),
             "absent grace-window peers must be evicted before online peers"
         );
+        assert!(state.grace.is_empty());
 
-        let delta = reconcile_presence_poll(
-            &mut previous,
-            HashSet::new(),
-            &mut peer_stats,
-            1_060,
-            300,
-            cap,
-        );
+        let delta =
+            reconcile_presence_poll(&mut state, HashSet::new(), &mut peer_stats, 1_060, 300, cap);
         assert_eq!(peer_stats.len(), cap);
-        assert!(
-            delta.offline.iter().any(|peer| wave1.contains(peer)),
-            "peers evicted from peer_stats must exit previous when absent"
+        assert_eq!(state.grace.len(), cap);
+        assert_eq!(
+            delta.offline.len(),
+            wave2.len() - cap,
+            "online wave2 peers evicted from peer_stats must emit offline immediately when absent"
         );
+        assert!(delta.offline.iter().all(|peer| wave2.contains(peer)));
 
-        let _ = reconcile_presence_poll(
-            &mut previous,
-            HashSet::new(),
-            &mut peer_stats,
-            1_400,
-            300,
-            cap,
-        );
+        let delta_final =
+            reconcile_presence_poll(&mut state, HashSet::new(), &mut peer_stats, 1_400, 300, cap);
+        assert_eq!(delta_final.offline.len(), cap);
+        let all_wave2_offline: HashSet<PeerId> = delta
+            .offline
+            .into_iter()
+            .chain(delta_final.offline)
+            .collect();
+        assert_eq!(all_wave2_offline, wave2);
         assert!(peer_stats.is_empty());
-        assert!(previous.is_empty());
+        assert!(state.present.is_empty());
+        assert!(state.grace.is_empty());
     }
 
     #[test]
     fn test_peer_stats_shrinks_capacity_after_burst_drains() {
-        let mut previous = HashSet::new();
+        let mut state = PresencePollState::default();
         let mut peer_stats = HashMap::new();
 
         let burst: HashSet<PeerId> = (0..500).map(peer_id_from_u32).collect();
         let _ = reconcile_presence_poll(
-            &mut previous,
+            &mut state,
             burst,
             &mut peer_stats,
             1_000,
@@ -1545,20 +1822,41 @@ mod tests {
             MAX_PEER_STATS_ENTRIES,
         );
         assert_eq!(peer_stats.len(), 500);
-        assert!(peer_stats.capacity() >= 500);
+        let peak_capacity = peer_stats.capacity();
+        assert!(peak_capacity >= 500);
 
-        let _ = reconcile_presence_poll(
-            &mut previous,
-            HashSet::new(),
+        let survivors: HashSet<PeerId> = (0..10).map(peer_id_from_u32).collect();
+        let delta = reconcile_presence_poll(
+            &mut state,
+            survivors,
             &mut peer_stats,
             1_400,
             300,
             MAX_PEER_STATS_ENTRIES,
         );
+        assert_eq!(delta.offline.len(), 490);
+        assert_eq!(peer_stats.len(), 10);
+        assert!(
+            peer_stats.capacity() < peak_capacity / 2,
+            "partial drain should shrink non-empty peer_stats capacity from {peak_capacity}, got {}",
+            peer_stats.capacity()
+        );
+
+        let delta = reconcile_presence_poll(
+            &mut state,
+            HashSet::new(),
+            &mut peer_stats,
+            1_800,
+            300,
+            MAX_PEER_STATS_ENTRIES,
+        );
+        assert_eq!(delta.offline.len(), 10);
         assert!(peer_stats.is_empty());
-        assert!(previous.is_empty());
-        assert!(peer_stats.capacity() <= 64);
-        assert!(previous.capacity() <= 64);
+        assert!(state.present.is_empty());
+        assert!(state.grace.is_empty());
+        assert!(peer_stats.capacity() <= SHRINK_CAPACITY_FLOOR);
+        assert!(state.present.capacity() <= SHRINK_CAPACITY_FLOOR);
+        assert!(state.grace.capacity() <= SHRINK_CAPACITY_FLOOR);
     }
 
     // ── Phase 1.5: proptest property tests ────────────────────────────────────
