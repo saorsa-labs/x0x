@@ -16,6 +16,7 @@ pub mod crypto_exclusion;
 pub mod diagnostics;
 pub mod directory;
 pub mod discovery;
+pub mod displaced_self_leave;
 pub mod eviction;
 pub mod invite;
 pub mod join_outcome;
