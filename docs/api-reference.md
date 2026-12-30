@@ -4857,6 +4857,7 @@ exactly this (saorsa-labs/x0x-symphony#10).
 | POST | `/files/send` | `x0x send-file <agent_id> <path>` | Create an outgoing transfer |
 | GET | `/files/transfers` | `x0x transfers` | List transfers |
 | GET | `/files/transfers/:id` | `x0x transfer-status <transfer_id>` | Inspect one transfer |
+| DELETE | `/files/transfers/:id` | `x0x delete-transfer <transfer_id> [--delete-file]` | Delete a transfer record (`?delete_file=true` also removes the received file on disk) |
 | POST | `/files/accept/:id` | `x0x accept-file <transfer_id>` | Accept a pending transfer |
 | POST | `/files/reject/:id` | `x0x reject-file <transfer_id> [--reason ...]` | Reject a pending transfer |
 | GET | `/files/requests` | `x0x file-requests list` | List pending file transfer requests (no inbound offer enters this queue since v0.68) |
@@ -4866,6 +4867,10 @@ exactly this (saorsa-labs/x0x-symphony#10).
 `POST /files/send` and `POST /files/accept/:id` wait for `file-control-ack` only when the peer's current verified advert sets capability bit 3, `file_control_ack_v1`. The peer sends that frame after it stores the offer, accept, or reject. A raw QUIC receive-ACK is not that commitment. The ack names the peer the frame was sent to. An ack from any other agent is ignored. If that peer does not commit an offer, send returns 500 and marks the local transfer failed. Accept returns 500 when that sender does not confirm the frame. An empty receive returns to pending so the caller can retry. Bytes already stored stay. A later accept does not start a second send when the sender is already in progress or complete. Reject stays rejected locally. When that peer's verified advert sets bit 3 and the ack is missing, reject returns 500. When the peer does not advertise bit 3, a stored reject still returns 200.
 
 A verified advert without bit 3 is a v0.47.0 peer. A stored offer counts as success. The sender does not return HTTP 500 and does not mark the send Failed. The sender does not wait, and this build does not send the frame. No verified advert uses that same success path. The sender does not wait. This build still sends the frame, because the peer may already be waiting on this node's advert. A v0.47.0 peer ignores an unknown JSON tag.
+
+`GET /files/transfers` and `GET /files/transfers/:id` populate an additive `file_exists` boolean on completed `Receiving` transfers that have an `output_path` (`true` when the regular file is present on disk, `false` when moved or deleted; omitted otherwise). `TransferStatus` stays `Complete`.
+
+`DELETE /files/transfers/:id` (`x0x delete-transfer <transfer_id> [--delete-file]`) removes the transfer record from memory and emits a local `file:deleted` broadcast event. It returns `409 Conflict` while the transfer is `InProgress` or a chunk is being admitted, and `404 Not Found` when unknown. By default (`delete_file=false`), files on disk are left alone. With `?delete_file=true` on a completed `Receiving` transfer, the daemon verifies `output_path` is a regular file directly inside its `transfers` directory (never following or deleting symlinks or paths outside that directory) and removes it; if the file is already missing (`NotFound`), the record is still removed and the call returns `200 OK` with `{"ok": true, "transfer_id": "<id>", "file_deleted": false}`. Other filesystem or path-validation errors keep the record and return an error. Rider tokens are refused, matching the other `/files/*` routes.
 
 ### Stranger file requests
 
@@ -5844,7 +5849,7 @@ command is needed.
 | `type` | Session token |
 |---|---|
 | `status` | Delivered |
-| `file:offer`, `file:request`, `file:accepted`, `file:rejected`, `file:declined`, `file:progress`, `file:failed`, `file:complete` | Delivered |
+| `file:offer`, `file:request`, `file:accepted`, `file:rejected`, `file:declined`, `file:progress`, `file:failed`, `file:complete`, `file:deleted` | Delivered |
 | `identity.revoked` | Delivered |
 | `owner.synced` | Delivered only when `registers` has `devices` or `home`, and with only those names in it |
 | `group.discovered` | Delivered, except for a Home or `OwnerCertified` group that this daemon holds |
@@ -6069,6 +6074,7 @@ structured push.
 | `GET /events` | `message` | outer `{"type":"message","data":{subscription_id, topic, payload, sender?, verified, trust_level?}}` — only for active REST `/subscribe` subscriptions |
 | `GET /events` | `file:accepted` / `file:rejected` / `file:failed` / `file:progress` | `{"transfer_id","direction":"Sending"\|"Receiving","remote_agent_id","filename","status","bytes_transferred","total_size","error"?}` in `data`, on both the sending and the receiving daemon. `file:accepted` is sent each time a transfer goes from `Pending` to `InProgress`; an accept that the sender does not confirm goes back to `Pending` without an event, and the accept call returns 500. `file:progress` is sent at most once per 250 ms for each transfer and never after its terminal event. Each transfer has one terminal event on each daemon: the first terminal status stands |
 | `GET /events` | `file:declined` | `{"transfer_id","direction":"Receiving","remote_agent_id","filename","total_size"}` in `data` — a stranger request was declined on this daemon |
+| `GET /events` | `file:deleted` | `{"transfer_id","direction":"Sending"\|"Receiving","remote_agent_id","filename","status","bytes_transferred","total_size","error"?,"file_deleted":<bool>}` in `data` — a transfer record was deleted locally via `DELETE /files/transfers/:id` |
 | `GET /events` | `file:offer` / `file:request` / `file:complete` | outer `{"type":"file:offer"\|"file:request"\|"file:complete","data":{...}}`; `file:offer` (trusted offers in `/files/transfers`) and `file:request` (offers queued in `/files/requests`; not emitted for inbound offers since #2476) carry `transfer_id`, `filename`, `size`, `sender`, while `file:complete` carries the `file:accepted` fields and `sha256`, on both daemons. Only the receiver has `path`, and there `filename` is the name of the stored file |
 | `GET /events` | `kv:changed` | (#1094) `{"type":"kv:changed","data":{"store_id":"<topic>","origins":["local"\|"remote"]}}` — a KV store this daemon has open changed: a local write or delete, or a merged peer record or direct delta. Notices within 200 ms are merged into one event per store. No keys or values: read the store through `/stores/:id/*`. `{"store_id":null,"lagged":true}` means notices were lost; re-read every store you show |
 | `GET /events` | `kv:deleted` | `{"type":"kv:deleted","data":{"store_id":"<topic>"}}` — emitted when `DELETE /stores/:id` removes a local KV store (`kv` webhook selector) |

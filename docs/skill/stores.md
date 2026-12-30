@@ -131,7 +131,7 @@ Exit 1 means a compromised key is left, or not every member's key could be check
 
 ```bash
 x0x send-file <agent_id> <path>          # POST /files/send {"agent_id","filename","size","sha256","data_b64"|"path"}
-x0x transfers                             # GET /files/transfers (also transfer-status/accept/reject)
+x0x transfers                             # GET /files/transfers (also transfer-status/delete-transfer/accept/reject)
 ```
 
 Recipient must be a reachable, known peer; `sha256` = hex digest of the bytes.

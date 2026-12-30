@@ -2191,6 +2191,10 @@ mod tests {
             ("/files/requests/a/b", DEFAULT_REQUEST_TIMEOUT),
             ("/files/requests/tx-1/accept", DEFAULT_REQUEST_TIMEOUT),
             ("/files/transfers/tx-1", DEFAULT_REQUEST_TIMEOUT),
+            (
+                "/files/transfers/tx-1?delete_file=true",
+                DEFAULT_REQUEST_TIMEOUT,
+            ),
         ] {
             let delete_req = client.delete_request(path).build().expect("delete request");
             assert_eq!(delete_req.method(), reqwest::Method::DELETE);

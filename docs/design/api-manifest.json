@@ -1,5 +1,5 @@
 {
-  "endpoint_count": 274,
+  "endpoint_count": 275,
   "endpoints": [
     {
       "category": "status",
@@ -4333,6 +4333,24 @@
       "path": "/files/transfers/:id",
       "request": {
         "kind": "none"
+      }
+    },
+    {
+      "category": "files",
+      "cli_name": "delete-transfer",
+      "description": "Delete transfer record",
+      "method": "DELETE",
+      "path": "/files/transfers/:id",
+      "request": {
+        "fields": [
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "delete_file",
+            "required": false
+          }
+        ],
+        "kind": "fields"
       }
     },
     {
