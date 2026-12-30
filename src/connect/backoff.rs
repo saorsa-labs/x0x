@@ -28,6 +28,7 @@ const FIRST_EPISODE_WINDOW: Duration = Duration::from_secs(45);
 const EPISODE_WINDOW: Duration = Duration::from_secs(15);
 const FORGET_AFTER: Duration = Duration::from_secs(24 * 3600);
 const MAX_PEERS: usize = 4096;
+pub(crate) const MAX_LINKED_PEERS: usize = 4096;
 const FILE_VERSION: u32 = 1;
 
 fn millis(duration: Duration) -> u64 {
@@ -42,7 +43,12 @@ pub(crate) fn dead_peer_delay(failures: u32, jitter_unit: f64) -> Duration {
     let nominal = DEAD_PEER_BASE_BACKOFF
         .saturating_mul(1 << doublings)
         .min(DEAD_PEER_MAX_BACKOFF);
-    let factor = 1.0 - JITTER + 2.0 * JITTER * jitter_unit.clamp(0.0, 1.0);
+    let unit = if jitter_unit.is_finite() {
+        jitter_unit.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let factor = 1.0 - JITTER + 2.0 * JITTER * unit;
     nominal.mul_f64(factor).min(DEAD_PEER_MAX_BACKOFF)
 }
 
@@ -152,7 +158,7 @@ impl DeadPeerBackoff {
             next_retry_ms: now_ms.saturating_add(millis(delay)),
             while_isolated: isolated && previous.is_none_or(|entry| entry.while_isolated),
         };
-        if previous.is_none() && peers.len() >= MAX_PEERS {
+        if !peers.contains_key(&peer) && peers.len() >= MAX_PEERS {
             let oldest = peers
                 .iter()
                 .min_by_key(|(_, entry)| entry.last_failure_ms)
@@ -214,6 +220,16 @@ impl DeadPeerBackoff {
     pub(crate) fn failures(&self, peer: &[u8; 32]) -> Option<u32> {
         self.lock().get(peer).map(|entry| entry.failures)
     }
+
+    #[cfg(test)]
+    pub(crate) fn age_for_test(&self, peer: &[u8; 32], by: Duration) {
+        let delta = millis(by);
+        if let Some(entry) = self.lock().get_mut(peer) {
+            entry.episode_started_ms = entry.episode_started_ms.saturating_sub(delta);
+            entry.last_failure_ms = entry.last_failure_ms.saturating_sub(delta);
+            entry.next_retry_ms = entry.next_retry_ms.saturating_sub(delta);
+        }
+    }
 }
 
 /// Read the record file. `Ok(None)` when there is none yet.
@@ -244,19 +260,25 @@ async fn load(path: &Path, now_ms: u64) -> HashMap<[u8; 32], DeadPeer> {
             return HashMap::new();
         }
     };
-    file.peers
+    let mut entries: Vec<([u8; 32], DeadPeer)> = file
+        .peers
         .into_iter()
         .filter(|(_, entry)| !entry.is_forgotten(now_ms))
         .filter_map(|(id, entry)| {
             let id: [u8; 32] = hex::decode(id).ok()?.try_into().ok()?;
             Some((id, entry))
         })
-        .take(MAX_PEERS)
-        .collect()
+        .collect();
+    if entries.len() > MAX_PEERS {
+        entries.sort_by_key(|(_, entry)| std::cmp::Reverse(entry.last_failure_ms));
+        entries.truncate(MAX_PEERS);
+    }
+    entries.into_iter().collect()
 }
 
-/// Peers that have opened a connection. An entry can outlive its connection
-/// for a moment, so ask the transport whether it is still live.
+/// Peers that have opened a connection. Bounded at [`MAX_LINKED_PEERS`];
+/// entries that outlive their connection are pruned when checked or when the
+/// set fills.
 #[derive(Debug, Default)]
 pub(crate) struct LinkedPeers {
     peers: Mutex<HashSet<PeerId>>,
@@ -267,8 +289,20 @@ impl LinkedPeers {
         self.peers.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn insert(&self, peer: PeerId) {
-        self.lock().insert(peer);
+    pub(crate) fn insert_live(&self, peer: PeerId, mut is_live: impl FnMut(&PeerId) -> bool) {
+        if !is_live(&peer) {
+            return;
+        }
+        let mut peers = self.lock();
+        if !peers.contains(&peer) && peers.len() >= MAX_LINKED_PEERS {
+            peers.retain(|existing| is_live(existing));
+            if peers.len() >= MAX_LINKED_PEERS {
+                return;
+            }
+        }
+        if is_live(&peer) {
+            peers.insert(peer);
+        }
     }
 
     pub(crate) fn remove(&self, peer: &PeerId) {
@@ -279,8 +313,30 @@ impl LinkedPeers {
         self.lock().retain(is_live);
     }
 
-    pub(crate) fn any(&self, is_live: impl FnMut(&PeerId) -> bool) -> bool {
-        self.lock().iter().any(is_live)
+    pub(crate) fn has_any_live(&self, mut is_live: impl FnMut(&PeerId) -> bool) -> bool {
+        let mut peers = self.lock();
+        let mut stale = Vec::new();
+        let mut found_live = false;
+        for &peer in peers.iter() {
+            if is_live(&peer) {
+                found_live = true;
+                break;
+            }
+            stale.push(peer);
+        }
+        if !found_live {
+            peers.clear();
+        } else if !stale.is_empty() {
+            for peer in stale {
+                peers.remove(&peer);
+            }
+        }
+        found_live
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.lock().len()
     }
 }
 
@@ -317,17 +373,21 @@ impl std::fmt::Display for DialCaller {
 /// The key set is bounded by the number of dial call sites in the binary.
 #[derive(Debug, Default)]
 pub(crate) struct ConnectedDialGuard {
-    skipped: Mutex<BTreeMap<String, u64>>,
+    skipped: Mutex<BTreeMap<(&'static str, &'static str, u32), u64>>,
 }
 
 impl ConnectedDialGuard {
     /// Count and log one skipped dial. A caller's first skip is a warning;
     /// repeats are debug, with the running count.
     pub(crate) fn record_skip(&self, peer: &[u8; 32], caller: DialCaller) {
-        let caller = caller.to_string();
+        let key = (
+            caller.origin,
+            caller.location.file(),
+            caller.location.line(),
+        );
         let count = {
             let mut skipped = self.skipped.lock().unwrap_or_else(PoisonError::into_inner);
-            let count = skipped.entry(caller.clone()).or_insert(0);
+            let count = skipped.entry(key).or_insert(0);
             *count = count.saturating_add(1);
             *count
         };
@@ -355,7 +415,9 @@ impl ConnectedDialGuard {
         self.skipped
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .iter()
+            .map(|((origin, file, line), count)| (format!("{origin}@{file}:{line}"), *count))
+            .collect()
     }
 }
 
@@ -512,5 +574,105 @@ mod tests {
             let reloaded = DeadPeerBackoff::open(Some(path.clone()), now).await;
             assert_eq!(reloaded.failures(&PEER), None);
         }
+    }
+
+    #[test]
+    fn non_finite_jitter_falls_back_to_nominal_delay() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(dead_peer_delay(1, bad), dead_peer_delay(1, MID));
+        }
+    }
+
+    #[tokio::test]
+    async fn overwriting_a_forgotten_entry_at_capacity_evicts_nothing() {
+        let backoff = DeadPeerBackoff::open(None, START_MS).await;
+        let peer_id = |i: usize| {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            id
+        };
+        let oldest_live = peer_id(1);
+        backoff.record_failure(peer_id(0), START_MS, false, MID);
+        let later = START_MS + 25 * 3_600_000;
+        for i in 1..MAX_PEERS {
+            backoff.record_failure(peer_id(i), later + i as u64, false, MID);
+        }
+        assert_eq!(backoff.lock().len(), MAX_PEERS);
+
+        backoff.record_failure(peer_id(0), later + MAX_PEERS as u64, false, MID);
+        assert_eq!(backoff.lock().len(), MAX_PEERS);
+        assert_eq!(backoff.failures(&oldest_live), Some(1));
+    }
+
+    #[tokio::test]
+    async fn load_keeps_most_recent_entries_when_file_exceeds_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DEAD_PEER_BACKOFF_FILE);
+        let mut peers = BTreeMap::new();
+        for i in 0..(MAX_PEERS + 16) {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            peers.insert(
+                hex::encode(id),
+                DeadPeer {
+                    failures: 1,
+                    episode_started_ms: START_MS + i as u64,
+                    last_failure_ms: START_MS + i as u64,
+                    next_retry_ms: START_MS + i as u64 + 60_000,
+                    while_isolated: false,
+                },
+            );
+        }
+        let file = BackoffFile {
+            version: FILE_VERSION,
+            peers,
+        };
+        tokio::fs::write(&path, serde_json::to_vec(&file).unwrap())
+            .await
+            .unwrap();
+
+        let loaded = DeadPeerBackoff::open(Some(path), START_MS + 10_000).await;
+        assert_eq!(loaded.lock().len(), MAX_PEERS);
+        let mut oldest = [0u8; 32];
+        oldest[..8].copy_from_slice(&0u64.to_be_bytes());
+        let mut newest = [0u8; 32];
+        newest[..8].copy_from_slice(&((MAX_PEERS + 15) as u64).to_be_bytes());
+        assert_eq!(loaded.failures(&oldest), None);
+        assert_eq!(loaded.failures(&newest), Some(1));
+    }
+
+    #[test]
+    fn linked_peers_prunes_stale_entries_and_enforces_cap() {
+        let linked = LinkedPeers::default();
+        let make_peer = |i: usize| {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            PeerId(id)
+        };
+
+        // Already-closed peers are never inserted.
+        linked.insert_live(make_peer(0), |_| false);
+        assert_eq!(linked.len(), 0);
+
+        // Filling to capacity then having peers die lets a new live peer in
+        // by pruning dead entries on insert.
+        for i in 0..MAX_LINKED_PEERS {
+            linked.insert_live(make_peer(i), |_| true);
+        }
+        assert_eq!(linked.len(), MAX_LINKED_PEERS);
+
+        // Live peers beyond the cap do not grow the set past MAX_LINKED_PEERS.
+        let extra = make_peer(MAX_LINKED_PEERS + 1);
+        linked.insert_live(extra, |_| true);
+        assert_eq!(linked.len(), MAX_LINKED_PEERS);
+
+        // Once earlier peers are dead, inserting a live peer prunes them.
+        linked.insert_live(extra, |p| *p == extra);
+        assert_eq!(linked.len(), 1);
+        assert!(linked.has_any_live(|p| *p == extra));
+
+        // When no peer is live, `has_any_live` clears all stale entries.
+        assert!(!linked.has_any_live(|_| false));
+        assert_eq!(linked.len(), 0);
     }
 }
