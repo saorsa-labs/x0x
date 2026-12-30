@@ -19,6 +19,7 @@
 //!   missing-at-default-vs-explicit semantics stay bit-identical forever.
 
 pub mod acl;
+pub(crate) mod backoff;
 pub mod diagnostics;
 pub mod gate;
 pub mod reconnector;
