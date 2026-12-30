@@ -1563,3 +1563,524 @@ async fn received_dm_candidates_filters_by_target_survives_reload_and_fails_busy
         vec![grant]
     );
 }
+
+fn revoke_grant_in(
+    revocations: &mut RevocationSet,
+    owner: &UserKeypair,
+    grant: &ShareGrant,
+    now: u64,
+) {
+    let record = crate::revocation::RevocationRecord::sign(
+        crate::revocation::RevokedSubject::ShareGrant(crate::revocation::ShareGrantRevocation {
+            grant_id: grant.grant_id,
+            owner: owner.user_id(),
+            grant_expiry: grant.expiry,
+        }),
+        owner.public_key(),
+        owner.secret_key(),
+        now,
+        Some("xx312 g1 test".to_string()),
+    )
+    .expect("sign share-grant revocation");
+    revocations
+        .verify_and_insert_at(record, None, now)
+        .expect("insert revocation");
+}
+
+#[tokio::test]
+async fn xx312_g1_per_owner_cap_evicts_revoked_received_and_refuses_live_and_replay() {
+    let local_agent = agent(1);
+    let local_owner = UserKeypair::generate().expect("local owner");
+    let foreign_owner = UserKeypair::generate().expect("foreign owner");
+    let shared_agent = agent(2);
+    let now = unix_now_secs();
+    let store = ShareGrantStore::in_memory(local_agent, Some(local_owner.user_id()));
+    let revocations = RwLock::new(RevocationSet::new());
+
+    let mut held_grants = Vec::with_capacity(MAX_RECEIVED_GRANTS_PER_OWNER);
+    for i in 0..MAX_RECEIVED_GRANTS_PER_OWNER {
+        let mut id = [0u8; 32];
+        id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        let g = ShareGrant::sign(
+            &foreign_owner,
+            id,
+            Grantee::Agent(local_agent),
+            vec![shared_agent],
+            vec![ShareCap::Dm],
+            now - 10,
+            now + 3_600,
+        )
+        .expect("sign");
+        let (dm, _rx) = typed(g.to_dm_payload().expect("encode"));
+        assert_eq!(
+            handle_share_grant_dm_checked(Some(&store), Some(&revocations), dm).await,
+            Ok(DmTypedPayloadCompletion::Inserted)
+        );
+        held_grants.push(g);
+    }
+
+    let grant_33 = ShareGrant::sign(
+        &foreign_owner,
+        [0xAA; 32],
+        Grantee::Agent(local_agent),
+        vec![shared_agent],
+        vec![ShareCap::Dm],
+        now - 10,
+        now + 3_600,
+    )
+    .expect("sign 33rd");
+    let (dm_33_live, _rx) = typed(grant_33.to_dm_payload().expect("encode 33rd"));
+    assert!(
+        handle_share_grant_dm_checked(Some(&store), Some(&revocations), dm_33_live)
+            .await
+            .is_err(),
+        "33rd grant must be refused when all 32 per-owner slots are live"
+    );
+
+    let revoked_grant = held_grants[0].clone();
+    revoke_grant_in(
+        &mut *revocations.write().await,
+        &foreign_owner,
+        &revoked_grant,
+        now,
+    );
+
+    let (dm_33_after_revoke, _rx) = typed(grant_33.to_dm_payload().expect("encode 33rd"));
+    assert_eq!(
+        handle_share_grant_dm_checked(Some(&store), Some(&revocations), dm_33_after_revoke).await,
+        Ok(DmTypedPayloadCompletion::Inserted),
+        "33rd grant must be accepted after revoking one of the 32 per-owner grants"
+    );
+
+    let received = store.grants(GrantRole::Received);
+    assert_eq!(received.len(), MAX_RECEIVED_GRANTS_PER_OWNER);
+    assert!(
+        !received
+            .iter()
+            .any(|g| g.grant_id == revoked_grant.grant_id),
+        "revoked grant must have been evicted"
+    );
+    assert!(
+        received.iter().any(|g| g.grant_id == grant_33.grant_id),
+        "33rd grant must be stored"
+    );
+
+    let (replay_dm, _rx) = typed(revoked_grant.to_dm_payload().expect("encode replay"));
+    let replay = handle_share_grant_dm_checked(Some(&store), Some(&revocations), replay_dm).await;
+    assert!(
+        matches!(&replay, Err(msg) if msg.contains("revoked")),
+        "replaying an evicted revoked grant must be refused: {replay:?}"
+    );
+    assert!(
+        !store
+            .grants(GrantRole::Received)
+            .iter()
+            .any(|g| g.grant_id == revoked_grant.grant_id),
+        "replayed revoked grant must not be re-inserted"
+    );
+}
+
+#[tokio::test]
+async fn xx312_g1_stranger_cap_evicts_revoked_received() {
+    let local_agent = agent(1);
+    let local_owner = UserKeypair::generate().expect("local owner");
+    let shared_agent = agent(2);
+    let now = unix_now_secs();
+    let store = ShareGrantStore::in_memory(local_agent, Some(local_owner.user_id()));
+    let revocations = RwLock::new(RevocationSet::new());
+
+    let owners_needed = MAX_STRANGER_RECEIVED_GRANTS / MAX_RECEIVED_GRANTS_PER_OWNER;
+    let mut first_owner_and_grant: Option<(UserKeypair, ShareGrant)> = None;
+    for owner_idx in 0..owners_needed {
+        let owner = UserKeypair::generate().expect("stranger owner");
+        for slot in 0..MAX_RECEIVED_GRANTS_PER_OWNER {
+            let mut id = [0u8; 32];
+            id[..4].copy_from_slice(&(owner_idx as u32).to_be_bytes());
+            id[4..8].copy_from_slice(&(slot as u32).to_be_bytes());
+            let g = ShareGrant::sign(
+                &owner,
+                id,
+                Grantee::Agent(local_agent),
+                vec![shared_agent],
+                vec![ShareCap::Dm],
+                now - 10,
+                now + 3_600,
+            )
+            .expect("sign");
+            store
+                .accept_reporting_with_revocations(g.clone(), now, true, Some(&revocations))
+                .await
+                .expect("accept within stranger cap");
+            if owner_idx == 0 && slot == 0 {
+                first_owner_and_grant =
+                    Some((UserKeypair::from_seed(&[0u8; 32]).expect("placeholder"), g));
+            }
+        }
+        if owner_idx == 0 {
+            let (_, g) = first_owner_and_grant.take().expect("captured first grant");
+            first_owner_and_grant = Some((owner, g));
+        }
+    }
+
+    let extra_stranger_owner = UserKeypair::generate().expect("extra stranger owner");
+    let extra_grant = ShareGrant::sign(
+        &extra_stranger_owner,
+        [0xE9; 32],
+        Grantee::Agent(local_agent),
+        vec![shared_agent],
+        vec![ShareCap::Dm],
+        now - 10,
+        now + 3_600,
+    )
+    .expect("sign extra stranger grant");
+
+    assert!(
+        store
+            .accept_reporting_with_revocations(extra_grant.clone(), now, true, Some(&revocations))
+            .await
+            .is_err(),
+        "stranger cap must refuse when all 256 stranger grants are live"
+    );
+
+    let (first_owner, first_grant) = first_owner_and_grant.expect("first owner and grant");
+    revoke_grant_in(
+        &mut *revocations.write().await,
+        &first_owner,
+        &first_grant,
+        now,
+    );
+
+    assert_eq!(
+        store
+            .accept_reporting_with_revocations(extra_grant.clone(), now, true, Some(&revocations))
+            .await
+            .expect("stranger grant accepted after revoking one stranger grant"),
+        DmTypedPayloadCompletion::Inserted
+    );
+    let state = store.read_state();
+    assert_eq!(state.received.len(), MAX_STRANGER_RECEIVED_GRANTS);
+    assert_eq!(
+        state.stranger_received_ids.len(),
+        MAX_STRANGER_RECEIVED_GRANTS
+    );
+    assert!(!state.received.contains_key(&first_grant.grant_id));
+    assert!(!state.stranger_received_ids.contains(&first_grant.grant_id));
+    assert!(state.received.contains_key(&extra_grant.grant_id));
+    assert!(state.stranger_received_ids.contains(&extra_grant.grant_id));
+}
+
+#[tokio::test]
+async fn xx312_g1_global_cap_evicts_revoked_received() {
+    let local_agent = agent(1);
+    let local_owner = UserKeypair::generate().expect("local owner");
+    let shared_agent = agent(2);
+    let now = unix_now_secs();
+    let store = ShareGrantStore::in_memory(local_agent, Some(local_owner.user_id()));
+    let revocations = RwLock::new(RevocationSet::new());
+
+    let owners_needed = MAX_STORED_GRANTS / MAX_RECEIVED_GRANTS_PER_OWNER;
+    let first_owner = UserKeypair::generate().expect("first trusted owner");
+    let mut first_grant = None;
+    for owner_idx in 0..owners_needed {
+        let generated;
+        let owner = if owner_idx == 0 {
+            &first_owner
+        } else {
+            generated = UserKeypair::generate().expect("trusted owner");
+            &generated
+        };
+        for slot in 0..MAX_RECEIVED_GRANTS_PER_OWNER {
+            let mut id = [0u8; 32];
+            id[..4].copy_from_slice(&(owner_idx as u32).to_be_bytes());
+            id[4..8].copy_from_slice(&(slot as u32).to_be_bytes());
+            let g = ShareGrant::sign(
+                owner,
+                id,
+                Grantee::Agent(local_agent),
+                vec![shared_agent],
+                vec![ShareCap::Dm],
+                now - 10,
+                now + 3_600,
+            )
+            .expect("sign");
+            if owner_idx == 0 && slot == 0 {
+                first_grant = Some(g.clone());
+            }
+            store
+                .accept_reporting_with_revocations(g, now, false, Some(&revocations))
+                .await
+                .expect("accept within global cap");
+        }
+    }
+
+    let extra_owner = UserKeypair::generate().expect("33rd owner");
+    let extra_grant = ShareGrant::sign(
+        &extra_owner,
+        [0xF7; 32],
+        Grantee::Agent(local_agent),
+        vec![shared_agent],
+        vec![ShareCap::Dm],
+        now - 10,
+        now + 3_600,
+    )
+    .expect("sign extra grant");
+
+    assert!(
+        store
+            .accept_reporting_with_revocations(extra_grant.clone(), now, false, Some(&revocations))
+            .await
+            .is_err(),
+        "global cap must refuse when all 1024 received grants are live"
+    );
+
+    let first_grant = first_grant.expect("first grant");
+    revoke_grant_in(
+        &mut *revocations.write().await,
+        &first_owner,
+        &first_grant,
+        now,
+    );
+
+    assert_eq!(
+        store
+            .accept_reporting_with_revocations(extra_grant.clone(), now, false, Some(&revocations))
+            .await
+            .expect("1025th received grant accepted after revoking one grant"),
+        DmTypedPayloadCompletion::Inserted
+    );
+    assert_eq!(store.grants(GrantRole::Received).len(), MAX_STORED_GRANTS);
+    assert!(!store
+        .grants(GrantRole::Received)
+        .iter()
+        .any(|g| g.grant_id == first_grant.grant_id));
+    assert!(store
+        .grants(GrantRole::Received)
+        .iter()
+        .any(|g| g.grant_id == extra_grant.grant_id));
+}
+
+#[tokio::test]
+async fn xx312_g1_issued_grants_are_never_evicted_when_revoked() {
+    let local_agent = agent(1);
+    let local_owner = UserKeypair::generate().expect("local owner");
+    let foreign_owner = UserKeypair::generate().expect("foreign owner");
+    let now = unix_now_secs();
+    let store = ShareGrantStore::in_memory(local_agent, Some(local_owner.user_id()));
+    let revocations = RwLock::new(RevocationSet::new());
+
+    let mut revoked_issued = None;
+    for i in 0..MAX_STORED_GRANTS {
+        let mut id = [0u8; 32];
+        id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        let g = ShareGrant::sign(
+            &local_owner,
+            id,
+            Grantee::Agent(agent(7)),
+            vec![local_agent],
+            vec![ShareCap::Dm],
+            now - 10,
+            now + 3_600,
+        )
+        .expect("sign issued");
+        if i == 0 {
+            revoked_issued = Some(g.clone());
+        }
+        store
+            .accept_reporting_with_revocations(g, now, false, Some(&revocations))
+            .await
+            .expect("accept issued within cap");
+    }
+
+    let revoked_issued = revoked_issued.expect("first issued grant");
+    revoke_grant_in(
+        &mut *revocations.write().await,
+        &local_owner,
+        &revoked_issued,
+        now,
+    );
+
+    let overflow_issued = ShareGrant::sign(
+        &local_owner,
+        [0xFE; 32],
+        Grantee::Agent(agent(7)),
+        vec![local_agent],
+        vec![ShareCap::Dm],
+        now - 10,
+        now + 3_600,
+    )
+    .expect("sign overflow issued");
+    assert!(
+        store
+            .accept_reporting_with_revocations(overflow_issued, now, false, Some(&revocations))
+            .await
+            .is_err(),
+        "issued store must not evict revoked issued grants at cap"
+    );
+    assert_eq!(
+        store.issued(&revoked_issued.grant_id),
+        Some(revoked_issued.clone()),
+        "revoked issued grant must remain held so retries keep its expiry"
+    );
+
+    // Received-side cap eviction must also leave issued grants untouched.
+    let mut first_received = None;
+    for i in 0..MAX_RECEIVED_GRANTS_PER_OWNER {
+        let mut id = [0x99; 32];
+        id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        let g = ShareGrant::sign(
+            &foreign_owner,
+            id,
+            Grantee::Agent(local_agent),
+            vec![agent(2)],
+            vec![ShareCap::Dm],
+            now - 10,
+            now + 3_600,
+        )
+        .expect("sign received");
+        if i == 0 {
+            first_received = Some(g.clone());
+        }
+        store
+            .accept_reporting_with_revocations(g, now, false, Some(&revocations))
+            .await
+            .expect("accept received");
+    }
+    let first_received = first_received.expect("first received");
+    revoke_grant_in(
+        &mut *revocations.write().await,
+        &foreign_owner,
+        &first_received,
+        now,
+    );
+    let grant_33 = ShareGrant::sign(
+        &foreign_owner,
+        [0xDD; 32],
+        Grantee::Agent(local_agent),
+        vec![agent(2)],
+        vec![ShareCap::Dm],
+        now - 10,
+        now + 3_600,
+    )
+    .expect("sign 33rd received");
+    store
+        .accept_reporting_with_revocations(grant_33, now, false, Some(&revocations))
+        .await
+        .expect("33rd received accepted");
+    assert_eq!(store.grants(GrantRole::Issued).len(), MAX_STORED_GRANTS);
+    assert_eq!(
+        store.issued(&revoked_issued.grant_id),
+        Some(revoked_issued),
+        "issued grants must remain intact across received eviction"
+    );
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn xx312_g1_persist_failure_after_eviction_restores_evicted_rows() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join(SHARE_GRANT_STORE_FILE);
+    let local_agent = agent(1);
+    let local_owner = UserKeypair::generate().expect("local owner");
+    let foreign_owner = UserKeypair::generate().expect("foreign owner");
+    let shared_agent = agent(2);
+    let now = unix_now_secs();
+    let store = ShareGrantStore::load(path.clone(), local_agent, Some(local_owner.user_id())).await;
+    let revocations = RwLock::new(RevocationSet::new());
+
+    let mut revoked_grant = None;
+    for i in 0..MAX_RECEIVED_GRANTS_PER_OWNER {
+        let mut id = [0u8; 32];
+        id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        let g = ShareGrant::sign(
+            &foreign_owner,
+            id,
+            Grantee::Agent(local_agent),
+            vec![shared_agent],
+            vec![ShareCap::Dm],
+            now - 10,
+            now + 3_600,
+        )
+        .expect("sign");
+        if i == 0 {
+            revoked_grant = Some(g.clone());
+        }
+        store
+            .accept_reporting_with_revocations(g, now, true, Some(&revocations))
+            .await
+            .expect("seed received grant");
+    }
+
+    let revoked_grant = revoked_grant.expect("revoked grant");
+    revoke_grant_in(
+        &mut *revocations.write().await,
+        &foreign_owner,
+        &revoked_grant,
+        now,
+    );
+
+    let grant_33 = ShareGrant::sign(
+        &foreign_owner,
+        [0xCC; 32],
+        Grantee::Agent(local_agent),
+        vec![shared_agent],
+        vec![ShareCap::Dm],
+        now - 10,
+        now + 3_600,
+    )
+    .expect("sign 33rd");
+
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).expect("chmod");
+    let failed = store
+        .accept_reporting_with_revocations(grant_33.clone(), now, true, Some(&revocations))
+        .await;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("restore");
+
+    assert!(
+        matches!(failed, Err(refusal) if matches!(refusal.error, ShareGrantError::Store(_))),
+        "pre-rename persist failure must return Store error"
+    );
+    assert!(store.poisoned_reason().is_none());
+
+    {
+        let state = store.read_state();
+        assert_eq!(state.received.len(), MAX_RECEIVED_GRANTS_PER_OWNER);
+        assert!(
+            state.received.contains_key(&revoked_grant.grant_id),
+            "evicted revoked grant must be restored on pre-rename persist failure"
+        );
+        assert!(
+            state
+                .stranger_received_ids
+                .contains(&revoked_grant.grant_id),
+            "stranger classification of restored grant must be preserved"
+        );
+        assert!(!state.received.contains_key(&grant_33.grant_id));
+    }
+
+    let reloaded =
+        ShareGrantStore::load(path.clone(), local_agent, Some(local_owner.user_id())).await;
+    assert_eq!(
+        reloaded.grants(GrantRole::Received),
+        store.grants(GrantRole::Received),
+        "in-memory state must match disk after failed write rollback"
+    );
+
+    assert_eq!(
+        store
+            .accept_reporting_with_revocations(grant_33.clone(), now, true, Some(&revocations))
+            .await
+            .expect("retry succeeds once directory is writable"),
+        DmTypedPayloadCompletion::Inserted
+    );
+    let reloaded_after =
+        ShareGrantStore::load(path, local_agent, Some(local_owner.user_id())).await;
+    assert!(!reloaded_after
+        .grants(GrantRole::Received)
+        .iter()
+        .any(|g| g.grant_id == revoked_grant.grant_id));
+    assert!(reloaded_after
+        .grants(GrantRole::Received)
+        .iter()
+        .any(|g| g.grant_id == grant_33.grant_id));
+}

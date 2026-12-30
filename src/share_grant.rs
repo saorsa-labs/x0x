@@ -37,7 +37,7 @@
 //! Unknown, not-yet-valid, expired, revoked, malformed or wrong-owner
 //! grants evaluate as if no grant existed.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -45,8 +45,6 @@ use ant_quic::crypto::raw_public_keys::pqc::{
     sign_with_ml_dsa, verify_with_ml_dsa, MlDsaPublicKey, MlDsaSignature,
 };
 use serde::{Deserialize, Serialize};
-
-use std::collections::HashMap;
 
 use tokio::sync::RwLock;
 
@@ -82,8 +80,8 @@ pub const MAX_GRANT_AGENTS: usize = 64;
 /// Maximum ports in one `Connect` capability.
 pub const MAX_GRANT_PORTS: usize = 64;
 
-/// Maximum grants held per role; beyond it expired grants are pruned and a
-/// still-full store refuses new grants.
+/// Maximum grants held per role; beyond it expired grants (and revoked
+/// received grants) are pruned and a still-full store refuses new grants.
 pub const MAX_STORED_GRANTS: usize = 1024;
 /// Maximum received grants retained per foreign grantor (`grant.owner`).
 pub const MAX_RECEIVED_GRANTS_PER_OWNER: usize = 32;
@@ -1224,6 +1222,17 @@ impl ShareGrantStore {
         now_unix: u64,
         from_stranger: bool,
     ) -> Result<DmTypedPayloadCompletion, WriteRefusal<ShareGrantError>> {
+        self.accept_reporting_with_revocations(grant, now_unix, from_stranger, None)
+            .await
+    }
+
+    pub(crate) async fn accept_reporting_with_revocations(
+        &self,
+        grant: ShareGrant,
+        now_unix: u64,
+        from_stranger: bool,
+        revocations: Option<&RwLock<RevocationSet>>,
+    ) -> Result<DmTypedPayloadCompletion, WriteRefusal<ShareGrantError>> {
         grant.verify()?;
         grant.check_lifetime()?;
         grant.check_start(now_unix)?;
@@ -1236,6 +1245,21 @@ impl ShareGrantStore {
                 "store not writable (unreadable file): {e}"
             ))
             .into());
+        }
+        // Snapshot revoked received grant keys before taking `write_lock` or
+        // the synchronous `state` lock to preserve the `revocations` -> store
+        // lock order and never hold a sync lock across `.await`. Issued grants
+        // are never evicted on revocation so retries keep `grant.expiry`
+        // instead of falling back to `u64::MAX`.
+        let revoked_received = match (role, revocations) {
+            (GrantRole::Received, Some(set)) => set.read().await.revoked_share_grant_keys(),
+            _ => HashSet::new(),
+        };
+        if role == GrantRole::Received && revoked_received.contains(&(grant.grant_id, grant.owner))
+        {
+            return Err(
+                ShareGrantError::Invalid("share grant is revoked; not stored".into()).into(),
+            );
         }
         let _write = self.write_lock.lock().await;
         // Checked under `write_lock`: `poison` runs while a writer holds
@@ -1251,6 +1275,8 @@ impl ShareGrantStore {
                 held,
             });
         }
+        let mut evicted_received: Vec<(ShareGrant, bool)> = Vec::new();
+        let mut evicted_issued: Vec<ShareGrant> = Vec::new();
         {
             let mut state = self.write_state();
             if role == GrantRole::Received {
@@ -1265,18 +1291,22 @@ impl ShareGrantStore {
                         Err(ShareGrantError::Conflict.into())
                     };
                 }
+                let is_evictable = |g: &ShareGrant| {
+                    now_unix >= g.expiry || revoked_received.contains(&(g.grant_id, g.owner))
+                };
                 let owner_count = held_state
                     .received
                     .values()
                     .filter(|g| g.owner == grant.owner)
                     .count();
                 if owner_count >= MAX_RECEIVED_GRANTS_PER_OWNER {
-                    held_state
+                    let to_evict: Vec<[u8; 32]> = held_state
                         .received
-                        .retain(|_, g| g.owner != grant.owner || now_unix < g.expiry);
-                    held_state
-                        .stranger_received_ids
-                        .retain(|id| held_state.received.contains_key(id));
+                        .values()
+                        .filter(|g| g.owner == grant.owner && is_evictable(g))
+                        .map(|g| g.grant_id)
+                        .collect();
+                    evict_received_rows(held_state, to_evict, &mut evicted_received);
                 }
                 let owner_count = held_state
                     .received
@@ -1284,6 +1314,7 @@ impl ShareGrantStore {
                     .filter(|g| g.owner == grant.owner)
                     .count();
                 if owner_count >= MAX_RECEIVED_GRANTS_PER_OWNER {
+                    restore_received_rows(held_state, evicted_received);
                     return Err(ShareGrantError::Store(
                         "received grant cap per owner reached".into(),
                     )
@@ -1294,23 +1325,16 @@ impl ShareGrantStore {
                         .stranger_received_ids
                         .retain(|id| held_state.received.contains_key(id));
                     if held_state.stranger_received_ids.len() >= MAX_STRANGER_RECEIVED_GRANTS {
-                        let expired_ids: Vec<[u8; 32]> = held_state
+                        let to_evict: Vec<[u8; 32]> = held_state
                             .stranger_received_ids
                             .iter()
                             .copied()
-                            .filter(|id| {
-                                held_state
-                                    .received
-                                    .get(id)
-                                    .is_some_and(|g| now_unix >= g.expiry)
-                            })
+                            .filter(|id| held_state.received.get(id).is_some_and(&is_evictable))
                             .collect();
-                        for id in expired_ids {
-                            held_state.received.remove(&id);
-                            held_state.stranger_received_ids.remove(&id);
-                        }
+                        evict_received_rows(held_state, to_evict, &mut evicted_received);
                     }
                     if held_state.stranger_received_ids.len() >= MAX_STRANGER_RECEIVED_GRANTS {
+                        restore_received_rows(held_state, evicted_received);
                         return Err(ShareGrantError::Store(
                             "stranger received grant cap reached".into(),
                         )
@@ -1318,12 +1342,16 @@ impl ShareGrantStore {
                     }
                 }
                 if held_state.received.len() >= MAX_STORED_GRANTS {
-                    held_state.received.retain(|_, g| now_unix < g.expiry);
-                    held_state
-                        .stranger_received_ids
-                        .retain(|id| held_state.received.contains_key(id));
+                    let to_evict: Vec<[u8; 32]> = held_state
+                        .received
+                        .values()
+                        .filter(|g| is_evictable(g))
+                        .map(|g| g.grant_id)
+                        .collect();
+                    evict_received_rows(held_state, to_evict, &mut evicted_received);
                 }
                 if held_state.received.len() >= MAX_STORED_GRANTS {
+                    restore_received_rows(held_state, evicted_received);
                     return Err(ShareGrantError::Store("grant store is full".into()).into());
                 }
                 held_state.received.insert(grant.grant_id, grant.clone());
@@ -1340,9 +1368,21 @@ impl ShareGrantStore {
                     };
                 }
                 if map.len() >= MAX_STORED_GRANTS {
-                    map.retain(|_, g| now_unix < g.expiry);
+                    let expired_ids: Vec<[u8; 32]> = map
+                        .values()
+                        .filter(|g| now_unix >= g.expiry)
+                        .map(|g| g.grant_id)
+                        .collect();
+                    for id in expired_ids {
+                        if let Some(removed) = map.remove(&id) {
+                            evicted_issued.push(removed);
+                        }
+                    }
                 }
                 if map.len() >= MAX_STORED_GRANTS {
+                    for removed in evicted_issued {
+                        map.insert(removed.grant_id, removed);
+                    }
                     return Err(ShareGrantError::Store("grant store is full".into()).into());
                 }
                 map.insert(grant.grant_id, grant.clone());
@@ -1367,11 +1407,17 @@ impl ShareGrantStore {
             }
             Err(e) => {
                 // Roll back: a grant that is not durable must not be
-                // reported as stored (the durable ACK would be a lie).
+                // reported as stored (the durable ACK would be a lie), and any
+                // evicted rows must be restored so memory matches disk.
                 let mut state = self.write_state();
                 state.role_mut(role).remove(&grant.grant_id);
                 if role == GrantRole::Received {
                     state.stranger_received_ids.remove(&grant.grant_id);
+                    restore_received_rows(&mut state, evicted_received);
+                } else {
+                    for removed in evicted_issued {
+                        state.issued.insert(removed.grant_id, removed);
+                    }
                 }
                 return Err(ShareGrantError::Store(format!("write {e}")).into());
             }
@@ -1429,6 +1475,29 @@ impl ShareGrantStore {
         crate::storage::write_private_bytes_durable_typed(path, bytes)
             .await
             .map_err(|e| e.with_path(path))
+    }
+}
+
+fn evict_received_rows(
+    state: &mut StoreState,
+    ids: Vec<[u8; 32]>,
+    evicted: &mut Vec<(ShareGrant, bool)>,
+) {
+    for id in ids {
+        let was_stranger = state.stranger_received_ids.remove(&id);
+        if let Some(removed) = state.received.remove(&id) {
+            evicted.push((removed, was_stranger));
+        }
+    }
+}
+
+fn restore_received_rows(state: &mut StoreState, evicted: Vec<(ShareGrant, bool)>) {
+    for (removed, was_stranger) in evicted {
+        let id = removed.grant_id;
+        state.received.insert(id, removed);
+        if was_stranger {
+            state.stranger_received_ids.insert(id);
+        }
     }
 }
 
@@ -1975,7 +2044,12 @@ pub async fn handle_share_grant_dm_checked(
                     Err("share grant is revoked; not stored".to_string())
                 } else {
                     store
-                        .accept_reporting_with_class(grant, unix_now_secs(), is_stranger)
+                        .accept_reporting_with_revocations(
+                            grant,
+                            unix_now_secs(),
+                            is_stranger,
+                            revocations,
+                        )
                         .await
                         .map_err(|refusal| {
                             held = refusal.held;

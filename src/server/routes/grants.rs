@@ -2560,4 +2560,129 @@ mod tests {
         }];
         assert!(queued_capability_delivery_hint(&upgrade_needed).is_none());
     }
+
+    #[tokio::test]
+    async fn xx312_g1_grant_revoked_event_still_fires_before_cap_eviction() -> anyhow::Result<()> {
+        let (state, _dir) = owner_state().await?;
+        let app = grants_router(Arc::clone(&state), false);
+        let mut events = state.broadcast_tx.subscribe();
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let bridge =
+            crate::server::push_bridges::spawn_revocation_bridge(Arc::clone(&state), shutdown_rx)
+                .await;
+
+        let foreign_owner = x0x::identity::UserKeypair::generate()?;
+        let shared_agent = AgentId([0x77; 32]);
+        let now = unix_now_secs();
+        let mut first_grant = None;
+        for i in 0..x0x::share_grant::MAX_RECEIVED_GRANTS_PER_OWNER {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            let grant = ShareGrant::sign(
+                &foreign_owner,
+                id,
+                Grantee::Agent(state.agent.agent_id()),
+                vec![shared_agent],
+                vec![ShareCap::Dm],
+                now - 60,
+                now + 3600,
+            )?;
+            if i == 0 {
+                first_grant = Some(grant.clone());
+            }
+            let typed = x0x::dm_inbox::DmTypedPayload {
+                sender: shared_agent,
+                machine_id: x0x::identity::MachineId([0x88; 32]),
+                payload: grant.to_dm_payload()?,
+                verified: true,
+                trust_decision: None,
+                received_at_unix_ms: now * 1000,
+                request_id: [i as u8; 16],
+                completion: None,
+            };
+            let outcome = crate::server::dispatch_share_grant_typed(&state, typed).await;
+            assert_eq!(
+                outcome,
+                Ok(x0x::dm_inbox::DmTypedPayloadCompletion::Inserted)
+            );
+        }
+
+        let first_grant = first_grant.expect("first received grant");
+        let record = x0x::revocation::RevocationRecord::sign(
+            x0x::revocation::RevokedSubject::ShareGrant(x0x::revocation::ShareGrantRevocation {
+                grant_id: first_grant.grant_id,
+                owner: foreign_owner.user_id(),
+                grant_expiry: first_grant.expiry,
+            }),
+            foreign_owner.public_key(),
+            foreign_owner.secret_key(),
+            now,
+            None,
+        )?;
+        state
+            .agent
+            .revocation_set()
+            .write()
+            .await
+            .verify_and_insert_at(record, None, now)?;
+
+        let event = next_event(&mut events, GRANT_REVOKED_EVENT).await?;
+        assert_eq!(event["grant_id"], hex::encode(first_grant.grant_id));
+        assert_eq!(
+            event["owner"],
+            hex::encode(foreign_owner.user_id().as_bytes())
+        );
+        assert_eq!(event["role"], "received");
+        bridge.abort();
+
+        let grant_33 = ShareGrant::sign(
+            &foreign_owner,
+            [0xAB; 32],
+            Grantee::Agent(state.agent.agent_id()),
+            vec![shared_agent],
+            vec![ShareCap::Dm],
+            now - 60,
+            now + 3600,
+        )?;
+        let typed_33 = x0x::dm_inbox::DmTypedPayload {
+            sender: shared_agent,
+            machine_id: x0x::identity::MachineId([0x88; 32]),
+            payload: grant_33.to_dm_payload()?,
+            verified: true,
+            trust_decision: None,
+            received_at_unix_ms: now * 1000,
+            request_id: [0xAB; 16],
+            completion: None,
+        };
+        assert_eq!(
+            crate::server::dispatch_share_grant_typed(&state, typed_33).await,
+            Ok(x0x::dm_inbox::DmTypedPayloadCompletion::Inserted)
+        );
+
+        let (status, json) = send(&app, owner_req("GET", "/grants/received", "")?).await?;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let rows = json["grants"].as_array().expect("grants array");
+        assert_eq!(rows.len(), x0x::share_grant::MAX_RECEIVED_GRANTS_PER_OWNER);
+        let revoked_hex = hex::encode(first_grant.grant_id);
+        let grant_33_hex = hex::encode(grant_33.grant_id);
+        assert!(!rows.iter().any(|r| r["grant_id"] == revoked_hex));
+        assert!(rows.iter().any(|r| r["grant_id"] == grant_33_hex));
+
+        let replay_typed = x0x::dm_inbox::DmTypedPayload {
+            sender: shared_agent,
+            machine_id: x0x::identity::MachineId([0x88; 32]),
+            payload: first_grant.to_dm_payload()?,
+            verified: true,
+            trust_decision: None,
+            received_at_unix_ms: now * 1000,
+            request_id: [0xAC; 16],
+            completion: None,
+        };
+        let replay = crate::server::dispatch_share_grant_typed(&state, replay_typed).await;
+        assert!(
+            matches!(&replay, Err(msg) if msg.contains("revoked")),
+            "replayed evicted grant must be refused: {replay:?}"
+        );
+        Ok(())
+    }
 }

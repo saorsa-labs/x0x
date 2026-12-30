@@ -1010,3 +1010,107 @@ fn envelope_choice_gives_v2_only_to_a_bit_14_grantee() {
         "no envelope: every recipient gets v1"
     );
 }
+
+#[tokio::test]
+async fn xx312_g1_v2_handler_evicts_revoked_received_at_cap_and_refuses_replay() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let local_agent = AgentId([0x01; 32]);
+    let local_owner = UserKeypair::generate().expect("local owner");
+    let foreign_owner = UserKeypair::generate().expect("foreign owner");
+    let store = ShareGrantStore::in_memory(local_agent, Some(local_owner.user_id()));
+    let name_store = NameStore::load(dir.path().join("names.json")).await;
+    let revocations = tokio::sync::RwLock::new(crate::revocation::RevocationSet::new());
+    let now_s = now();
+
+    let mut first_envelope = None;
+    for i in 0..crate::share_grant::MAX_RECEIVED_GRANTS_PER_OWNER {
+        let mut id = [0u8; 32];
+        id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        let grant = ShareGrant::sign(
+            &foreign_owner,
+            id,
+            Grantee::Agent(local_agent),
+            vec![AgentId([0x22; 32])],
+            vec![ShareCap::Dm],
+            now_s - 60,
+            now_s + 3600,
+        )
+        .expect("sign");
+        let env = ShareGrantV2::sign(&foreign_owner, grant, names_section()).expect("sign v2");
+        if i == 0 {
+            first_envelope = Some(env.clone());
+        }
+        let outcome = handle_share_grant_v2_dm(
+            Some(&store),
+            Some(&revocations),
+            &name_store,
+            Some(local_owner.user_id()),
+            |_| async { true },
+            |_| async { hosts() },
+            typed(env.to_dm_payload().expect("encode v2")),
+        )
+        .await;
+        assert_eq!(outcome, Ok(DmTypedPayloadCompletion::Inserted));
+    }
+
+    let first_envelope = first_envelope.expect("first v2 envelope");
+    let record = crate::revocation::RevocationRecord::sign(
+        crate::revocation::RevokedSubject::ShareGrant(crate::revocation::ShareGrantRevocation {
+            grant_id: first_envelope.grant.grant_id,
+            owner: foreign_owner.user_id(),
+            grant_expiry: first_envelope.grant.expiry,
+        }),
+        foreign_owner.public_key(),
+        foreign_owner.secret_key(),
+        now_s,
+        None,
+    )
+    .expect("sign revocation");
+    revocations
+        .write()
+        .await
+        .verify_and_insert_at(record, None, now_s)
+        .expect("insert revocation");
+
+    let grant_33 = ShareGrant::sign(
+        &foreign_owner,
+        [0xBB; 32],
+        Grantee::Agent(local_agent),
+        vec![AgentId([0x22; 32])],
+        vec![ShareCap::Dm],
+        now_s - 60,
+        now_s + 3600,
+    )
+    .expect("sign 33rd");
+    let env_33 = ShareGrantV2::sign(&foreign_owner, grant_33, names_section()).expect("sign v2");
+    let outcome = handle_share_grant_v2_dm(
+        Some(&store),
+        Some(&revocations),
+        &name_store,
+        Some(local_owner.user_id()),
+        |_| async { true },
+        |_| async { hosts() },
+        typed(env_33.to_dm_payload().expect("encode 33rd")),
+    )
+    .await;
+    assert_eq!(
+        outcome,
+        Ok(DmTypedPayloadCompletion::Inserted),
+        "v2 handler must evict revoked received grant at per-owner cap"
+    );
+
+    let replay = handle_share_grant_v2_dm(
+        Some(&store),
+        Some(&revocations),
+        &name_store,
+        Some(local_owner.user_id()),
+        |_| async { true },
+        |_| async { hosts() },
+        typed(first_envelope.to_dm_payload().expect("encode replay")),
+    )
+    .await;
+    assert!(
+        matches!(&replay, Err(msg) if msg.contains("revoked")),
+        "v2 handler must refuse replay of evicted revoked grant: {replay:?}"
+    );
+}
