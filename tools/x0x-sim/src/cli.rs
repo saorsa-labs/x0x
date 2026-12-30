@@ -38,7 +38,7 @@ Common options
   --profile P      calibrate only t1-base45, t1-netem45 or xx315 (default all)
   --calibrate FILE other measured values for the chosen --profile (default xx315)
   --leaf-cap B     Leaf upload cap in B/s, 0 for none (default 125000; xx315 250000)
-  --ihave-flush-ms M  longest IHAVE flush delay on Normal topics (default 100)
+  --ihave-flush-ms M  IHAVE flush interval of Normal topics (default 300)
   --dht-via-relay  what-if: Leaves publish DHT records through their relay
   --split-subjects sensitivity: agent and machine records have separate DHT keys
   --app-messages K probes per run on the application topic (default 120)
@@ -388,14 +388,15 @@ fn sweep(a: &Args) -> Result<(), String> {
     Ok(())
 }
 
-const COLUMNS: [(&str, &str); 30] = [
-    ("Leaf idle", "leaf.idle_plan"),
+const COLUMNS: [(&str, &str); 31] = [
+    ("Leaf idle, plan", "leaf.idle_plan"),
+    ("Leaf idle, all", "leaf.idle_all"),
     ("Leaf idle TX", "leaf.tx.idle_plan"),
     ("Leaf idle RX", "leaf.rx.idle_plan"),
     ("Leaf injected rev", "leaf.injected"),
-    ("Leaf idle + groups/cards", "leaf.idle_all"),
-    ("Full idle excl.", "full.idle_excl_service"),
-    ("Full idle + groups/cards", "full.idle_all"),
+    ("Full idle, plan", "full.idle_plan"),
+    ("Full idle, all", "full.idle_all"),
+    ("Full idle excl. service", "full.idle_excl_service"),
     ("Full idle TX", "all_full.tx.idle_plan"),
     ("Full idle RX", "all_full.rx.idle_plan"),
     ("Full uplink load", "all_full.uplink_load"),
@@ -423,6 +424,7 @@ const COLUMNS: [(&str, &str); 30] = [
 
 fn summary(reports: &[Report], rows: &[Vec<gates::Row>]) -> String {
     let mut s = String::from("# x0x-sim sweep\n\nRates are B/s, TX+RX, mean over seeds.\n\n");
+    let _ = writeln!(s, "{}\n", gates::IDLE_NOTE);
     s.push_str("| Scenario | N | Loss % |");
     for (name, _) in COLUMNS {
         let _ = write!(s, " {name} |");

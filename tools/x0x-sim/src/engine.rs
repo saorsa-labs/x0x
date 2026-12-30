@@ -42,6 +42,16 @@ pub enum Kind {
     Shock,
     TopologyCheck,
     WarmupEnd,
+    /// One announcement frame with several message ids.
+    IHaveBatch,
+    Flush,
+    RevSyncAsk,
+    /// QUIC connection events, see `quic.rs`.
+    Open,
+    Pump,
+    Acked,
+    LostLate,
+    Pto,
 }
 
 #[derive(Clone, Copy, Debug)]

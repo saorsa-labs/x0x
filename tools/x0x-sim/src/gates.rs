@@ -330,6 +330,34 @@ pub fn evaluate(r: &Report, previous: Option<&Report>, at_1k: Option<&Report>) -
     t.rows
 }
 
+/// Goes next to every table of idle figures.
+pub const IDLE_NOTE: &str = "`idle, plan` is what the SIM-PLAN gates measure. It leaves out \
+space cards, group sync and refused traffic. `idle, all` includes them and has no ceiling; it \
+is what an idle node moves.";
+
+/// Idle bytes with and without the classes that the gates leave out.
+fn idle_table(r: &Report) -> String {
+    let mut s = format!("\n## Idle traffic (B/s, TX+RX)\n\n{IDLE_NOTE}\n\n");
+    s.push_str("| Node | idle, plan | space cards | group sync | refused | idle, all |\n");
+    s.push_str("|---|---|---|---|---|---|\n");
+    for (name, node) in [("Leaf", "leaf"), ("Full", "full")] {
+        let class = |c: &str| {
+            let of = |d: &str| r.full_or_relay(&format!("{node}.{d}.{c}"));
+            Some(of("tx")? + of("rx")?)
+        };
+        let cells = [
+            r.full_or_relay(&format!("{node}.idle_plan")),
+            class("space_cards"),
+            class("group_sync"),
+            class("refused"),
+            r.full_or_relay(&format!("{node}.idle_all")),
+        ]
+        .map(format_value);
+        let _ = writeln!(s, "| {name} | {} |", cells.join(" | "));
+    }
+    s
+}
+
 pub fn format_value(v: Option<f64>) -> String {
     match v {
         None => "-".into(),
@@ -375,6 +403,7 @@ pub fn markdown(r: &Report, rows: &[Row]) -> String {
             row.verdict.name()
         );
     }
+    s.push_str(&idle_table(r));
     s
 }
 
@@ -539,6 +568,25 @@ mod tests {
             verdict(&at(Faults::Churn), "Revocation delivery <= 30 s, churn"),
             Verdict::Pass
         );
+    }
+
+    #[test]
+    fn the_report_shows_idle_traffic_with_and_without_the_ungated_classes() {
+        let v = [
+            ("leaf.idle_plan", 140.0),
+            ("leaf.idle_all", 2_140.0),
+            ("leaf.tx.space_cards", 500.0),
+            ("leaf.rx.space_cards", 1_500.0),
+            ("relay_full.idle_all", 9_000.0),
+        ];
+        let r = report(Scenario::Step4, 100, Faults::Churn, &v);
+        let text = markdown(&r, &evaluate(&r, None, None));
+        assert!(
+            text.contains("| Leaf | 140 | 2000 | - | - | 2140 |"),
+            "{text}"
+        );
+        assert!(text.contains("| Full | - | - | - | - | 9000 |"), "{text}");
+        assert!(text.contains(IDLE_NOTE));
     }
 
     #[test]

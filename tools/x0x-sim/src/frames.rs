@@ -23,8 +23,16 @@ pub const CARRIER_CAP: u64 = 49_152;
 /// `[D]` `SGPX\x01` hint, upper bound per peer.
 pub const SGPX_HINT: u64 = 112;
 
-/// `[M]` Unsigned control op: 167,015,125 B / 2,217,075 ops on M5.
-pub const CONTROL_OP: u64 = 75;
+/// `[C]` `control_batch.rs`: a Wave 2 control frame is a head, one op per topic and 32 B per
+/// message id. M5 averages 75 B per op.
+pub const CONTROL_HEAD: u64 = 14;
+pub const CONTROL_TOPIC: u64 = 34;
+pub const MESSAGE_ID: u64 = 32;
+/// `[C]` GRAFT, IDONTWANT or `IHAVE` with one id, and wire PRUNE.
+pub const CONTROL_OP: u64 = CONTROL_HEAD + CONTROL_TOPIC + MESSAGE_ID;
+pub const PRUNE_OP: u64 = 47;
+/// `[C]` Signed control frame of a session without Wave 2, before its message ids.
+pub const SIGNED_CONTROL: u64 = OUTER_SIG + 43;
 /// `[M]` 28,284,876 B / 37,731 anti-entropy messages on M5.
 pub const ANTI_ENTROPY: u64 = 750;
 /// `[M]` SWIM ping or ack: T1 Leaves send 1,950 B of membership traffic per minute at
@@ -47,10 +55,12 @@ pub const ACK_BYTES: f64 = 45.0 / 2.0;
 /// `[M]` One presence beacon: T1 sends 237,248 B to 44 peers per round. `[C]` Every 60 s
 /// to every peer; Step 4 retires it.
 pub const BEACON: u64 = 5_392;
-/// `[M]` Signed `KEY_CACHE_CONTROL` frame, and how many a node returns per gossip payload
-/// it receives: 85 for 375 in T1 base45, 185 for 1,131 in netem45, mean of the two ratios.
+/// `[M]` Signed `KEY_CACHE_CONTROL` frame. `[C]` `key_cache.rs`: a session sends its Hello
+/// and Capabilities when it opens, then one ACK per origin key that is new to it. ACKs
+/// leave on a 250 ms tick, and a node remembers 4,096 keys over all sessions.
 pub const KEY_CACHE_CONTROL: u64 = 5_440;
-pub const KEY_CACHE_PER_PAYLOAD: f64 = 0.196;
+pub const KEY_CACHE_TICK: u64 = 250 * MS;
+pub const KEY_CACHE_ENTRIES: usize = 4_096;
 /// `[A]` QUIC handshake with ML-KEM-768 and mutual raw ML-DSA-65 keys: a padded
 /// two-datagram ClientHello plus client key+sig, against ciphertext plus server key+sig.
 pub const HANDSHAKE_CLIENT: u64 = 2_400 + OUTER_SIG;
@@ -66,16 +76,17 @@ pub const VERIFY_WORKERS: u64 = 2;
 /// `[C]` PlumTree constants.
 pub const GRAFT_PRIMARY: u64 = 80 * MS;
 pub const GRAFT_FALLBACK: u64 = 120 * MS;
-/// `IHAVE_FLUSH_INTERVAL_MS`. The crate uses it for sessions without Wave 2 control
-/// frames; `WAVE2_NORMAL_COALESCE_INTERVAL` is 300 ms. The team settled on 100 ms for the
-/// model, and `--ihave-flush-ms 300` measures the difference.
-pub const COALESCE_NORMAL: u64 = 100 * MS;
-pub const COALESCE_CRITICAL: u64 = 20 * MS;
+/// `IHAVE` flush ticks: `WAVE2_NORMAL_COALESCE_INTERVAL`, the fast tick of Critical topics
+/// and graft timers, and `IHAVE_FLUSH_INTERVAL_MS` of sessions without Wave 2.
+pub const COALESCE_NORMAL: u64 = 300 * MS;
+pub const FAST_TICK: u64 = 20 * MS;
+pub const COALESCE_LEGACY: u64 = 100 * MS;
 pub const MAINTAIN: u64 = 30 * SEC;
 /// `DUPLICATE_PRUNE_BACKOFF`: no graft of a pruned peer for this long.
 pub const PRUNE_BACKOFF: u64 = 10 * SEC;
 /// A duplicate triggers at most one wire PRUNE per peer in this time.
 pub const WIRE_PRUNE_EVERY: u64 = SEC;
+/// `IHAVE` targets per Normal topic and flush. Critical topics go to every lazy peer.
 pub const D_LAZY: usize = 6;
 /// `[C]` x0x installs `FULL_EAGER_DEGREE_CEILING = 3` (`src/gossip/pubsub.rs`), below the
 /// 6 to 12 of saorsa-gossip-pubsub 0.7.12 and 0.7.13. The crate refills to `6.min(ceiling)`

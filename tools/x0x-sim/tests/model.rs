@@ -348,18 +348,31 @@ fn t1_leaves_degrade_in_lockstep_rounds_and_never_without_a_cap() {
     let open = simulate(c);
     assert_eq!(get(&open, "leaf.degraded_forwards"), 0.0);
     assert!(get(&capped, "leaf.degraded_forwards") > 0.0);
-    // Two 600 s rounds of four heartbeat topics from the 44 other nodes.
-    assert_eq!(get(&capped, "leaf.unique_messages"), 352.0);
+    // Two 600 s rounds of four heartbeat topics from the 44 other nodes. IHAVEs go to a
+    // sample of lazy peers and anti-entropy repairs nothing here, so a few can miss a Leaf.
+    let unique = get(&capped, "leaf.unique_messages");
+    assert!((351.8..=352.0).contains(&unique), "{unique}");
 }
 
 #[test]
-fn an_empty_store_publishes_no_snapshot() {
+fn an_empty_store_publishes_empty_snapshots() {
     let mut c = quick(Scenario::Baseline, 60);
     c.work.revocations = 0;
-    let r = simulate(c.clone());
-    assert_eq!(get(&r, "leaf.app_tx.revocation"), 0.0);
-    c.work.revoked_before = true;
     assert!(get(&simulate(c), "leaf.app_tx.revocation") > 0.0);
+    // T1 nodes start together, and their 2 h fallback timer lies outside the window.
+    let t1 = simulate(Config::t1(true));
+    assert_eq!(get(&t1, "leaf.app_tx.revocation"), 0.0);
+}
+
+#[test]
+fn delay_without_loss_leaves_duplicates_near_the_base() {
+    let base = simulate(Config::t1(false));
+    let mut c = Config::t1(true);
+    c.loss = 0.0;
+    let delay = simulate(c);
+    let dups = |r: &Report| get(r, "leaf.dups_per_unique");
+    let (a, b) = (dups(&base), dups(&delay));
+    assert!((a - b).abs() < 0.05, "{a} {b}");
 }
 
 #[test]

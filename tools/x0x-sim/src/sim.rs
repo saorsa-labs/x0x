@@ -5,9 +5,10 @@ use crate::config::{is_discovery, Config, Faults, Policy};
 use crate::dht::Ring;
 use crate::engine::{Engine, Event, Kind};
 use crate::frames::*;
-use crate::gossip::{Flood, Rounds};
+use crate::gossip::{Announce, Flood, Rounds, SLOTS};
 use crate::metrics::{Account, Class, Metrics, Purpose};
 use crate::queue::Queue;
+use crate::quic::{Quic, Slab, Then, NIL};
 use crate::rng::{inv_norm, mix, unit, Rng};
 use crate::upload::UploadCap;
 
@@ -30,6 +31,12 @@ pub const BUDGET: u64 = 30 * SEC;
 /// SIM-PLAN gives the overlay 60 s to heal after a mass crash.
 pub const HEAL_WINDOW: u64 = 60 * SEC;
 
+/// Removes the link to `peer` and returns its connection.
+fn take_link(links: &mut Vec<Link>, peer: u32) -> u32 {
+    let at = links.iter().position(|l| l.peer == peer);
+    at.map_or(NIL, |i| links.remove(i).conn)
+}
+
 /// Position of a message relative to the mass crash.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -46,6 +53,12 @@ pub struct Link {
     pub eager: u16,
     pub role: u8,
     pub relayed: bool,
+    /// The session never negotiated Wave 2 control frames.
+    pub legacy: bool,
+    /// Time of the connection (ms) and its slot in `Quic::conns`, `NIL` before the first
+    /// frame.
+    pub since: u32,
+    pub conn: u32,
     /// Per topic: no graft of `peer` before this time (ms), after a prune.
     pub backoff: [u32; TOPICS],
     /// Last wire PRUNE sent to `peer` (ms, plus one).
@@ -53,12 +66,15 @@ pub struct Link {
 }
 
 impl Link {
-    fn new(peer: u32, eager: u16, role: u8, relayed: bool) -> Self {
+    fn new(peer: u32, role: u8, now: u64) -> Self {
         Self {
             peer,
-            eager,
+            eager: 0,
             role,
-            relayed,
+            relayed: false,
+            legacy: false,
+            since: (now / MS) as u32,
+            conn: NIL,
             backoff: [0; TOPICS],
             pruned_at: 0,
         }
@@ -82,8 +98,6 @@ pub struct Node {
     pub full: bool,
     /// Runs today's release in a mixed fleet.
     pub old: bool,
-    /// Sessions with this node never negotiated Wave 2 control frames.
-    pub unnegotiated: bool,
     pub nat: Nat,
     pub up: bool,
     pub since: u64,
@@ -111,6 +125,8 @@ pub struct Node {
     pub cached: [u32; TOPICS],
     /// Open snapshot floods that this relay holds, for Leaves that attach.
     pub recent: Vec<u32>,
+    /// Messages that wait for the next `IHAVE` flush, per flush interval.
+    pub announce: [Vec<Announce>; SLOTS],
     pub reannounce_s: u64,
     pub reannounce_next: u64,
     pub reannounce_reset: u64,
@@ -159,7 +175,10 @@ pub struct Sim {
     pub metrics: Metrics,
     pub floods: Vec<Flood>,
     pub live: Vec<u32>,
-    pub pool: Vec<(Vec<u8>, Vec<u32>)>,
+    pub pool: Vec<(Vec<u8>, Vec<[u32; 2]>)>,
+    /// Message ids of the `IHAVE` frames in flight that carry more than one.
+    pub batches: Slab<Vec<u32>>,
+    pub quic: Quic,
     pub rounds: Vec<Rounds>,
     /// Floods started per topic in this minute and in the last one, skipped ones included.
     pub started: [[f64; 2]; TOPICS],
@@ -228,7 +247,6 @@ impl Sim {
                 Node {
                     full,
                     old,
-                    unnegotiated: old || (!policy.fixed && rng.chance(cfg.work.unnegotiated)),
                     nat: nats[i],
                     up: true,
                     since: 0,
@@ -250,6 +268,7 @@ impl Sim {
                     links_changed: 0,
                     cached: [0; TOPICS],
                     recent: Vec::new(),
+                    announce: Default::default(),
                     reannounce_s: REANNOUNCE_MIN_S,
                     reannounce_next: 0,
                     reannounce_reset: 0,
@@ -296,6 +315,8 @@ impl Sim {
             floods: Vec::new(),
             live: Vec::new(),
             pool: Vec::new(),
+            batches: Slab::default(),
+            quic: Quic::default(),
             rounds: vec![Rounds::default(); TOPICS],
             started: [[0.0; 2]; TOPICS],
             sample_p: [1.0; TOPICS],
@@ -330,12 +351,12 @@ impl Sim {
         self.finish_control();
     }
 
-    fn dispatch(&mut self, e: Event) {
+    pub fn dispatch(&mut self, e: Event) {
         let (a, b, c) = (e.a, e.b, e.c);
         match e.kind {
             Kind::Publish => self.on_publish(a, b as usize, c),
             Kind::Payload => self.on_payload(a, b, c, false),
-            Kind::IHave => self.on_ihave(a, b, c),
+            Kind::IHave => self.on_ihave(&[a], b, c),
             Kind::GraftTimer => self.on_graft_timer(a, b, c),
             Kind::Graft => self.on_graft(a, b, c),
             Kind::Prune => self.on_wire_prune(b, c, a as usize),
@@ -367,10 +388,21 @@ impl Sim {
             Kind::DhtRefresh => self.on_dht_refresh(a, b),
             Kind::DhtProbe => self.on_dht_probe(a),
             Kind::RevSync => self.on_rev_sync(a, b == 0),
+            Kind::RevSyncAsk => self.on_rev_sync_ask(a, b, c),
             Kind::RevSyncDone => self.learn_revocations(a, self.nodes[b as usize].revoked),
             Kind::Shock => self.on_shock(),
             Kind::TopologyCheck => self.on_topology_check(),
             Kind::WarmupEnd => self.on_warmup_end(),
+            Kind::IHaveBatch => {
+                let ids = self.batches.take(a);
+                self.on_ihave(&ids, b, c);
+            }
+            Kind::Flush => self.on_flush(a, b as usize),
+            Kind::Open => self.on_open(a),
+            Kind::Pump => self.on_pump(a, b),
+            Kind::Acked => self.on_acked(a, b, c),
+            Kind::LostLate => self.on_lost_late(a, b, c),
+            Kind::Pto => self.on_pto(a, b, c),
         }
     }
 
@@ -449,7 +481,7 @@ impl Sim {
     /// Adds bytes to one end of a transfer, plus the leaf-service share of a Full.
     /// `app` counts the frame, `wire` everything in UDP payloads.
     #[allow(clippy::too_many_arguments)]
-    fn charge(
+    pub fn charge(
         &mut self,
         x: u32,
         other: u32,
@@ -525,9 +557,8 @@ impl Sim {
         self.nodes[to as usize].uplink.note(back);
     }
 
-    /// Sends one frame on a QUIC stream. Loss costs retransmitted datagrams and
-    /// round trips; a stalled end holds the frame; a sleeping receiver loses it.
-    /// `flood` names the flood that the frame belongs to.
+    /// Sends one frame on a QUIC stream and raises `then` when all of it has arrived. A
+    /// sleeping receiver loses it. `flood` names the flood that the frame belongs to.
     #[allow(clippy::too_many_arguments)]
     pub fn send(
         &mut self,
@@ -540,78 +571,77 @@ impl Sim {
         w: f64,
         relayed: bool,
         flood: Option<u32>,
-    ) -> Option<u64> {
-        let rng = stream(&mut self.rng, &mut self.rev_rng, class);
-        let dgrams = bytes.div_ceil(DATAGRAM);
-        let wire = bytes + dgrams * DATAGRAM_OVERHEAD;
-        let mut sent = dgrams;
-        let mut rounds = 0;
-        if self.cfg.loss > 0.0 {
-            let mut left = dgrams;
-            while left > 0 && rounds < 10 {
-                let clean = (1.0 - self.cfg.loss).powi(left as i32);
-                if rng.f64() < clean {
-                    break;
-                }
-                let mut lost = 0;
-                for _ in 0..left {
-                    lost += u64::from(rng.chance(self.cfg.loss));
-                }
-                left = lost.max(1);
-                sent += left;
-                rounds += 1;
+        then: Option<Then>,
+    ) {
+        let parts = [(class, bytes as f64)];
+        self.send_parts(start, from, to, &parts, purpose, w, relayed, flood, then);
+    }
+
+    /// As `send`, for a frame whose bytes belong to several classes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_parts(
+        &mut self,
+        start: u64,
+        from: u32,
+        to: u32,
+        parts: &[(Class, f64)],
+        purpose: Purpose,
+        w: f64,
+        relayed: bool,
+        flood: Option<u32>,
+        then: Option<Then>,
+    ) {
+        let now = self.engine.now;
+        let bytes: f64 = parts.iter().map(|p| p.1).sum();
+        let dgrams = (bytes / DATAGRAM as f64).ceil();
+        let up = self.nodes[to as usize].up;
+        // Retransmissions are charged when they leave.
+        let wire = (bytes + dgrams * DATAGRAM_OVERHEAD as f64) * w;
+        let acks = dgrams * ACK_BYTES * w;
+        for &(class, part) in parts {
+            let share = part / bytes;
+            let app = part * w;
+            self.charge(from, to, class, purpose, app, wire * share, true);
+            if up {
+                self.charge(to, from, class, purpose, app, wire * share, false);
+                self.charge(to, from, class, purpose, 0.0, acks * share, true);
+                self.charge(from, to, class, purpose, 0.0, acks * share, false);
             }
         }
-        let late = rng.f64();
-        let out = wire as f64 * sent as f64 / dgrams as f64;
-        let service = self.airtime(out);
-        self.charge(from, to, class, purpose, bytes as f64 * w, out * w, true);
-        let now = self.engine.now;
         let injected = flood.is_some_and(|m| self.floods[m as usize].injected);
         if injected {
-            self.accounts[from as usize].injected += out * w;
+            self.accounts[from as usize].injected += wire;
         }
+        let mut gap = 0;
+        // What the uplink carries for one frame, retransmissions included.
+        let service = self.airtime(wire / w / (1.0 - self.cfg.loss));
         let sender = &mut self.nodes[from as usize];
         if let (Some(m), true) = (flood, w > 1.0) {
             let topic = self.floods[m as usize].topic;
-            let gap = self.sample_gap[topic] as u64;
+            gap = self.sample_gap[topic] as u64;
             sender.uplink.represent(now, topic, service, w, gap);
-            sender.cap.represent(now, topic, bytes as f64, w, gap);
+            sender.cap.represent(now, topic, bytes, w, gap);
         }
-        sender.cap.spend(now, bytes as f64);
-        // The queue is reserved from now, so a send planned for later does not block
-        // frames that leave before it.
-        let rng = stream(&mut self.rng, &mut self.rev_rng, class);
-        let clear = sender.uplink.push(now, service, rng);
-        let depart = clear.max(start.max(sender.stall_until) + service as u64);
-        if !self.nodes[to as usize].up {
-            return None;
+        sender.cap.spend(now, bytes);
+        if up {
+            let back = self.airtime(acks);
+            self.nodes[to as usize].uplink.note(back);
+            if injected {
+                self.accounts[to as usize].injected += wire;
+            }
+            if relayed {
+                let r = self.relay_for(from, to);
+                self.accounts[r as usize].tx[Class::Relay as usize][0] += wire;
+                self.accounts[r as usize].rx[Class::Relay as usize][0] += wire;
+                let through = self.airtime(wire);
+                self.nodes[r as usize].uplink.note(through);
+            }
         }
-        let acks = dgrams as f64 * ACK_BYTES * w;
-        let received = wire as f64 * w;
-        self.charge(to, from, class, purpose, bytes as f64 * w, received, false);
-        self.charge(to, from, class, purpose, 0.0, acks, true);
-        self.charge(from, to, class, purpose, 0.0, acks, false);
-        let back = self.airtime(acks);
-        self.nodes[to as usize].uplink.note(back);
-        if injected {
-            self.accounts[to as usize].injected += received;
-        }
-        if relayed {
-            let r = self.relay_for(from, to);
-            self.accounts[r as usize].tx[Class::Relay as usize][0] += received;
-            self.accounts[r as usize].rx[Class::Relay as usize][0] += received;
-            let through = self.airtime(received);
-            self.nodes[r as usize].uplink.note(through);
-        }
-        let rtt = self.path_rtt(from, to, relayed);
-        let mut arrive = depart + rtt / 2 + rounds * (rtt * 5 / 4 + 25 * MS);
-        let stall = self.nodes[to as usize].stall_until;
-        if arrive < stall {
-            let backoff = (stall - arrive).min(6 * SEC) as f64 / 2.0;
-            arrive = stall + rtt / 2 + (late * backoff) as u64;
-        }
-        Some(arrive)
+        let class = parts[0].0;
+        let bytes = bytes.ceil() as u64;
+        self.open_stream(
+            start, from, to, relayed, class, purpose, bytes, w, gap, injected, then,
+        );
     }
 
     /// Queues one ML-DSA-65 verify on the node's workers and returns its finish time.
@@ -726,11 +756,18 @@ impl Sim {
     fn join(&mut self, x: u32, y: u32) {
         let direct = self.direct_odds(x, y);
         let relayed = !self.life.chance(direct);
+        let legacy = self.nodes[x as usize].old
+            || self.nodes[y as usize].old
+            || (!self.policy.fixed && self.life.chance(self.cfg.work.unnegotiated));
+        let now = self.engine.now;
         for (a, b) in [(x, y), (y, x)] {
-            self.nodes[a as usize]
-                .links
-                .push(Link::new(b, 0, MESH, relayed));
+            self.nodes[a as usize].links.push(Link {
+                relayed,
+                legacy,
+                ..Link::new(b, MESH, now)
+            });
             self.links_changed(a);
+            self.key_cache_hello(a, b);
         }
     }
 
@@ -739,10 +776,11 @@ impl Sim {
     }
 
     fn unlink(&mut self, x: u32, y: u32) {
-        self.nodes[x as usize].links.retain(|l| l.peer != y);
-        self.nodes[y as usize].links.retain(|l| l.peer != x);
-        self.links_changed(x);
-        self.links_changed(y);
+        for (a, b) in [(x, y), (y, x)] {
+            let c = take_link(&mut self.nodes[a as usize].links, b);
+            self.close_conn(c);
+            self.links_changed(a);
+        }
     }
 
     fn build_topology(&mut self) {
@@ -818,19 +856,27 @@ impl Sim {
         let role = self.nodes[leaf as usize].relays.len() as u8;
         // The Primary pushes every topic; the Leaf publishes through it.
         let eager = if role == PRIMARY { u16::MAX } else { 0 };
-        let link = |peer| Link::new(peer, eager, role, false);
+        let legacy = self.nodes[leaf as usize].old || self.nodes[full as usize].old;
+        let now = self.engine.now;
+        let link = |peer| Link {
+            eager,
+            legacy,
+            ..Link::new(peer, role, now)
+        };
         self.nodes[leaf as usize].relays.push(link(full));
-        let leaves = &mut self.nodes[full as usize].leaves;
         // A Leaf that returns before the Full noticed its absence replaces its old lease.
-        leaves.retain(|l| l.peer != leaf);
-        leaves.push(link(leaf));
+        let c = take_link(&mut self.nodes[full as usize].leaves, leaf);
+        self.close_conn(c);
+        self.nodes[full as usize].leaves.push(link(leaf));
         self.links_changed(leaf);
     }
 
     /// Drops one lease and promotes the remaining relays in order.
     fn detach(&mut self, leaf: u32, full: u32) {
-        self.nodes[leaf as usize].relays.retain(|l| l.peer != full);
-        self.nodes[full as usize].leaves.retain(|l| l.peer != leaf);
+        let c = take_link(&mut self.nodes[leaf as usize].relays, full);
+        self.close_conn(c);
+        let c = take_link(&mut self.nodes[full as usize].leaves, leaf);
+        self.close_conn(c);
         self.links_changed(leaf);
         for i in 0..self.nodes[leaf as usize].relays.len() {
             let link = &mut self.nodes[leaf as usize].relays[i];
@@ -934,6 +980,8 @@ impl Sim {
         );
         self.catch_up(leaf, full);
         if self.uses_relays(leaf) {
+            self.key_cache_hello(leaf, full);
+            self.key_cache_hello(full, leaf);
             self.mark_attached(leaf);
             self.peer_appeared(leaf);
             if self.policy.dht {
@@ -968,6 +1016,10 @@ impl Sim {
         let links = std::mem::take(&mut node.links);
         let relays = std::mem::take(&mut node.relays);
         let leaves = std::mem::take(&mut node.leaves);
+        node.announce = Default::default();
+        for l in links.iter().chain(&relays).chain(&leaves) {
+            self.close_conn(l.conn);
+        }
         for l in links {
             self.engine
                 .at(now + DETECT_SWIM, Kind::LinkDead, l.peer, x, 0);
@@ -1067,7 +1119,8 @@ impl Sim {
         {
             let live = back && self.nodes[gone as usize].relays.iter().any(|l| l.peer == x);
             if !live {
-                self.nodes[x as usize].leaves.retain(|l| l.peer != gone);
+                let c = take_link(&mut self.nodes[x as usize].leaves, gone);
+                self.close_conn(c);
             }
         }
         if self.nodes[x as usize].relays.iter().any(|l| l.peer == gone)
@@ -1077,7 +1130,8 @@ impl Sim {
             self.ensure_relays(x);
         }
         if self.linked(x, gone) && !(back && self.linked(gone, x)) {
-            self.nodes[x as usize].links.retain(|l| l.peer != gone);
+            let c = take_link(&mut self.nodes[x as usize].links, gone);
+            self.close_conn(c);
             self.links_changed(x);
             if self.bounded_full(x)
                 && self.nodes[x as usize].up
@@ -1130,7 +1184,8 @@ impl Sim {
             return;
         }
         // `y` may still list the link from before `x` went down.
-        self.nodes[y as usize].links.retain(|l| l.peer != x);
+        let c = take_link(&mut self.nodes[y as usize].links, x);
+        self.close_conn(c);
         self.join(x, y);
         for (a, b) in [(x, y), (y, x)] {
             self.mark_attached(a);

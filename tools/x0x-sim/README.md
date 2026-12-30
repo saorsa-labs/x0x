@@ -104,8 +104,10 @@ split it.
 still stale at the end, after 60 s awake counts as unresolved, and the time it waited
 enters the latency figures. `revocation.waking_ended_before_60s` counts shorter wakes.
 
-`idle_plan` holds the SIM-PLAN control classes. `idle_all` adds group sync, space cards
-and refused traffic, which SIM-PLAN has no gate for.
+`idle_plan` holds the SIM-PLAN control classes, which is what the idle gates measure. It
+leaves out space cards, group sync and refused traffic. `idle_all` includes them. SIM-PLAN
+has no ceiling for `idle_all`, but it is what an idle node moves, so `gates.md` and
+`summary.md` show both. A pass on the idle gate says nothing about `idle_all`.
 
 ## Determinism
 
@@ -124,10 +126,16 @@ cooldown; the identity re-announce backoff.
 
 **Approximated:**
 
-- *Links.* RTT is a fixed value per pair. A lost datagram costs a retransmission and
-  1.25 RTT plus 25 ms. Each node has a FIFO uplink of 20 Mbit/s. There is no congestion
-  control and no traffic priority. A node above 100% load builds an endless queue, so its
-  messages arrive late or never. A real node would shed background traffic instead.
+- *Links.* RTT is a fixed value per pair. Each direction of a link has one ant-quic CUBIC
+  window (`src/quic.rs`): 12,000 B at first, a floor of 2,400 B, a cut to 0.7 per recovery
+  period and no growth while the application limits the sender. Frames that share a link take
+  turns, one datagram each. Data and ACK datagrams are lost at the same rate. The sender
+  retransmits after three later datagrams or 9/8 RTT, and otherwise probes after a PTO that
+  doubles. Losses of keepalives, SWIM datagrams and beacons are applied to the window when
+  the link is next used. Losses are independent; bursts that drop a whole GSO batch are not
+  modelled. Behind the windows each node has a FIFO uplink of 20 Mbit/s. There is no traffic
+  priority. A node above 100% load builds an endless queue, so its messages arrive late or
+  never. A real node would shed background traffic instead.
 - *Leaf upload cap.* A token bucket of 125 KB/s with a burst of one second of rate and at
   least 64 KiB, as `upload_cap.rs` computes it. Below 25% of the burst a Leaf announces
   forwarded messages instead of pushing them (`LazyForward`), until 50% is back. Revocation
@@ -141,14 +149,24 @@ cooldown; the identity re-announce backoff.
   seed (`relay_forward`) and in its load, but do not delay its other frames.
 - *Steady flows.* Keepalives, SWIM, shuffles, presence beacons, anti-entropy digests, lease
   renewals and redials are charged as bytes per minute, not as events. They count toward
-  the load. A topic whose 60 s cache is empty sends no digest.
-- *Key cache control.* Each gossip payload that arrives costs 0.196 signed frames of 5,440 B
-  in return, the ratio of the T1 soaks.
-- *IHAVE batching.* Each IHAVE is its own event with a random flush delay. Batching
-  across messages is not modelled. The flush takes up to 100 ms on Normal topics. The crate
-  uses that value for sessions without Wave 2 control frames and 300 ms for the others;
-  `--ihave-flush-ms 300` measures the difference. The model announces a revocation to six
-  lazy peers, where the crate announces it to all of them.
+  the load, and their losses toward the window of the link. A topic whose 60 s cache is
+  empty sends no digest.
+- *Key cache control.* A new session sends Hello and Capabilities. After that it returns one
+  signed frame of 5,440 B per origin key that is new to it, on a 250 ms tick. When a sampled
+  run or the 4,096-key cache rules out exact tracking, the model uses the expected number of
+  new keys, with all origins equally likely.
+- *IHAVE batching.* Every node flushes on aligned ticks: Critical topics (identity and
+  revocations) after at most 20 ms to every lazy peer, other topics every 300 ms to six peers
+  picked once per topic and tick. Each peer gets one frame for all topics. Sessions without
+  Wave 2 get one signed frame per topic every 100 ms. Graft timers fire on the 20 ms tick.
+  A frame of a sampled topic shares its header with the messages expected in the same tick.
+- *Not modelled in gossip.* The crate answers an IHAVE from a session without Wave 2 with an
+  immediate IWANT, retries an unanswered IWANT after 500 ms and holds back a second batch to
+  a peer while one is in flight. SWIM does not react to late replies, so loss never breaks a
+  link.
+- *Known small errors.* A frame that carries several topics counts as injected, and charges
+  its retransmissions, by its first topic. A sender that falls asleep during a direct message
+  to a peer without an overlay link still retransmits it.
 - *IDONTWANT.* Bytes only. It suppressed 0.6% of live pushes.
 - *DHT.* A lookup runs inside one event and reads node liveness when it starts. Routing
   tables are drawn from the id space, as a converged table would hold them. Holders do
@@ -183,8 +201,10 @@ another, so the same seed gives the same wakes at every sampling fraction.
 The uplink and verify work of skipped floods still enters the queues. It is spread evenly
 over the smoothed time between two samples of the topic. A frame that finds the queue idle
 draws a random wait behind the skipped bursts (Pollaczek-Khinchine), which then runs out in
-real time (`src/queue.rs`). `gates.md` warns when the time between samples exceeds the
-warmup.
+real time (`src/queue.rs`). On a link, skipped frames take their share of the window, and up
+to 8 of them (32 at the first sample) are replayed without events so that the window follows
+the real mix of frames and idle losses. `gates.md` warns when the time between samples
+exceeds the warmup.
 
 Byte rates from few samples are noisy; `sampling.floods_simulated` shows the count.
 The peak load of the busiest node is an upper estimate in a sampled run, because one
@@ -205,7 +225,7 @@ rates come from four sources:
 |---|---|
 | Heartbeats every 600 s, re-announce 30 to 600 s, snapshot bucket of 2 that refills one per 300 s | x0x source |
 | Full eager degree 3 (`FULL_EAGER_DEGREE_CEILING`), Leaf eager degree 2 | x0x source, measured |
-| Frame size per topic, unnegotiated sessions, link breaks | XX-315 capture |
+| Frame size per topic, share of sessions without Wave 2 (8%, drawn per session), link breaks | XX-315 capture |
 | Capability requests 17.7/h and extra machine announces 4.3/h per node | Fitted: M5 eager sends per topic divided by its 2.15 forwards per unique message |
 | Group sync, space cards and DM bus rates | Measured workload, mean of M5 and Studio1 |
 
@@ -226,6 +246,14 @@ two rounds.
 
 - No constant is tuned to close a calibration miss. Read the calibration tables before
   trusting an absolute rate, and treat results at 10k to 100k as extrapolation from N = 45.
+- **The model does not reproduce the lossy T1 soak.** `t1-netem45` measured 2.06 duplicates
+  per message at a Leaf; the model gives 0.09. The CUBIC window was expected to close this
+  gap and does not. A pull reply mostly travels alone and arrives after about 30 ms, before
+  the 120 ms fallback. A test run with every window held at its 2-datagram floor gives 1.0,
+  so slower links are a candidate, but the capture has no window counters to check. Results
+  under loss are optimistic.
+- The 300 ms flush is what the crate does, and it makes `t1-base45` match worse than the
+  100 ms used before: seeds answer more pulls and send about 37% too many payloads.
 - The simulator cannot find implementation bugs, and it cannot replace the T2
   mixed-version testnet for `saorsa-gossip#165`.
 - Heal time covers detection, dial timeouts and redial from a full list of Fulls. A real node

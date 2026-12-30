@@ -100,7 +100,7 @@ pub struct Config {
     pub uplink_bytes_per_s: f64,
     /// Upload cap of every Leaf; 0 switches it off. Fulls have none.
     pub leaf_cap_bytes_per_s: f64,
-    /// Longest wait of a Normal `IHAVE` for its flush, in microseconds.
+    /// Flush interval of a Normal `IHAVE` on Wave 2 sessions, in microseconds.
     pub ihave_flush: u64,
     /// One host or LAN: every pair has the median RTT and connects directly.
     pub lan: bool,
@@ -134,6 +134,7 @@ pub struct Workload {
     pub dm_bus_network: f64,
     pub link_breaks: f64,
     pub absent_peers: f64,
+    /// Fraction of sessions that never negotiate Wave 2 control frames.
     pub unnegotiated: f64,
     pub refused_rx_per_s: f64,
     pub revocations: usize,
@@ -301,6 +302,11 @@ pub struct Policy {
 
 pub fn is_revocation(topic: usize) -> bool {
     (REV1..=REV3).contains(&topic)
+}
+
+/// `[C]` `src/gossip/pubsub.rs`: topics that x0x registers as `TopicPriority::Critical`.
+pub fn is_critical(topic: usize) -> bool {
+    topic == IDENT || is_revocation(topic)
 }
 
 /// Global control topics that Change 1b suppresses and Change 3B retires.

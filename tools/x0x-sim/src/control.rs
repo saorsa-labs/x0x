@@ -7,6 +7,7 @@ use crate::engine::Kind;
 use crate::frames::*;
 use crate::gossip::Probe;
 use crate::metrics::{Class, Frame, Purpose};
+use crate::quic::Then;
 use crate::rng::{mix, Rng};
 use crate::sim::{class_of, Phase, Sim, BUDGET, D_TARGET, STANDBY};
 
@@ -121,8 +122,12 @@ impl Sim {
                     let t = start.unwrap_or_else(|| self.rng.below(hb) as u64);
                     self.engine.at(t, Kind::Publish, x, topic as u32, 0);
                 }
-                let fallback = (SNAPSHOT_FALLBACK_S * SEC as f64) as usize;
-                let t = self.rng.below(fallback) as u64;
+                // The fallback timer starts with the process.
+                let fallback = (SNAPSHOT_FALLBACK_S * SEC as f64) as u64;
+                let t = match start {
+                    Some(s) => s + fallback,
+                    None => self.rng.below(fallback as usize) as u64,
+                };
                 self.engine.at(t, Kind::Publish, x, REV1 as u32, 0);
                 for topic in [CAPS_REQ, MACHINE] {
                     self.publish_later(x, topic, 2);
@@ -323,12 +328,10 @@ impl Sim {
         self.publish_snapshot(x);
     }
 
-    /// Floods the revocation set of `x`. An empty store publishes nothing.
+    /// Floods the revocation set of `x`. `[C]` `revocation_heartbeat_batches`: an empty
+    /// store publishes an empty-set statement.
     pub fn publish_snapshot(&mut self, x: u32) {
         let held = self.nodes[x as usize].revoked;
-        if held == 0 {
-            return;
-        }
         for topic in [REV1, REV2, REV3] {
             self.start_flood(x, topic, 1.0, Probe::Background, held, true);
         }
@@ -373,28 +376,28 @@ impl Sim {
             .take(2)
             .map(|l| (l.peer, l.relayed))
             .collect();
-        let class = Class::Revocation;
         for (p, relayed) in peers {
-            let request = self.send(
-                now,
-                x,
-                p,
-                class,
-                Purpose::Repair,
-                SMALL_RPC,
-                1.0,
-                relayed,
-                None,
-            );
-            let Some(at) = request else { continue };
-            let missing = self.nodes[p as usize].revoked & !self.nodes[x as usize].revoked;
-            let bytes = SMALL_RPC
-                + u64::from(missing.count_ones()) * (self.cfg.topic_frame[REV3] - OUTER_SIG);
-            if let Some(t) = self.send(at, p, x, class, Purpose::Repair, bytes, 1.0, relayed, None)
-            {
-                self.engine.at(t, Kind::RevSyncDone, x, p, 0);
-            }
+            let then = Some((Kind::RevSyncAsk, p, x, u32::from(relayed)));
+            self.rev_sync_frame(x, p, SMALL_RPC, relayed, then);
         }
+    }
+
+    fn rev_sync_frame(&mut self, x: u32, to: u32, bytes: u64, relayed: bool, then: Option<Then>) {
+        let (now, class, p) = (self.engine.now, Class::Revocation, Purpose::Repair);
+        self.send(now, x, to, class, p, bytes, 1.0, relayed, None, then);
+    }
+
+    /// `x` answers with the revocations that `peer` misses.
+    pub fn on_rev_sync_ask(&mut self, x: u32, peer: u32, relayed: u32) {
+        let node = &self.nodes[x as usize];
+        if !node.up {
+            return;
+        }
+        let missing = node.revoked & !self.nodes[peer as usize].revoked;
+        let record = self.cfg.topic_frame[REV3] - OUTER_SIG;
+        let bytes = SMALL_RPC + u64::from(missing.count_ones()) * record;
+        let then = Some((Kind::RevSyncDone, peer, x, 0));
+        self.rev_sync_frame(x, peer, bytes, relayed == 1, then);
     }
 
     pub fn random_up(&mut self) -> u32 {
@@ -751,9 +754,11 @@ impl Sim {
             relayed
         };
         let p = Purpose::Payload;
-        if let Some(at) = self.send(start, src, dst, Class::Dm, p, DM_FRAME, 1.0, relayed, None) {
-            self.engine.at(at, Kind::DmArrive, id, 0, 0);
-        }
+        let then = Some((Kind::DmArrive, id, 0, 0));
+        let class = Class::Dm;
+        self.send(
+            start, src, dst, class, p, DM_FRAME, 1.0, relayed, None, then,
+        );
         self.engine
             .at(now.max(start) + backoff, Kind::DmStart, id, 0, 0);
     }

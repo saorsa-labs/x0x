@@ -1,9 +1,10 @@
 //! PlumTree floods and leaf delivery (relay push, digest, pull, LightPush).
 
-use crate::config::{is_discovery, is_revocation, SingleSig};
+use crate::config::{is_critical, is_discovery, is_revocation, SingleSig};
 use crate::engine::Kind;
 use crate::frames::*;
 use crate::metrics::{Class, Frame, Purpose, PLAN_CLASSES};
+use crate::quic::NIL;
 use crate::rng::{mix, Rng};
 use crate::sim::{class_of, stream, Phase, Sim, BACKUP, BUDGET, STANDBY};
 use std::collections::HashMap;
@@ -14,11 +15,32 @@ const PENDING: u8 = 2;
 /// Holds a copy that still carries the origin's outer signature.
 const SIGNED: u8 = 4;
 const LATE: u8 = 8;
+/// Waits for a flush to Wave 2 sessions, and to the others.
+const QUEUED: [u8; 2] = [16, 32];
 /// Tags the sender of a payload event whose outer signature was dropped.
 const STRIPPED: u32 = 1 << 31;
 /// Tags the peer of a `GraftTimer` event armed for a fallback advertiser.
 const FALLBACK: u32 = 1 << 31;
-const NIL: u32 = u32::MAX;
+
+/// Lists in `Cells`: peers to graft from next, and peers that are known to hold the message.
+const FALLBACKS: usize = 0;
+const HOLDS: usize = 1;
+
+/// Flush timers of a node, as indices into `Node::announce`.
+pub const SLOTS: usize = 3;
+const CRITICAL: usize = 0;
+const NORMAL: usize = 1;
+/// Signed frames to sessions without Wave 2.
+const LEGACY: usize = 2;
+
+/// A message that waits for a flush.
+#[derive(Clone)]
+pub struct Announce {
+    m: u32,
+    ready: u64,
+    /// Eager peers that did not get the payload because the upload cap was low.
+    withheld: Vec<u32>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Probe {
@@ -46,11 +68,11 @@ impl Hasher for IdHasher {
     }
 }
 
-/// Per-node flags and the head of the node's fallback advertiser list.
+/// Per-node flags and the heads of the node's two peer lists.
 enum Cells {
-    Dense(Vec<u8>, Vec<u32>),
+    Dense(Vec<u8>, Vec<[u32; 2]>),
     /// For snapshots that stop at informed receivers and so reach few nodes.
-    Sparse(HashMap<u32, (u8, u32), BuildHasherDefault<IdHasher>>),
+    Sparse(HashMap<u32, (u8, [u32; 2]), BuildHasherDefault<IdHasher>>),
 }
 
 impl Cells {
@@ -61,18 +83,18 @@ impl Cells {
         }
     }
 
-    fn head(&self, x: u32) -> u32 {
+    fn head(&self, x: u32, list: usize) -> u32 {
         match self {
-            Self::Dense(_, head) => head[x as usize],
-            Self::Sparse(map) => map.get(&x).map_or(NIL, |c| c.1),
+            Self::Dense(_, head) => head[x as usize][list],
+            Self::Sparse(map) => map.get(&x).map_or(NIL, |c| c.1[list]),
         }
     }
 
-    fn cell(&mut self, x: u32) -> (&mut u8, &mut u32) {
+    fn cell(&mut self, x: u32) -> (&mut u8, &mut [u32; 2]) {
         match self {
             Self::Dense(state, head) => (&mut state[x as usize], &mut head[x as usize]),
             Self::Sparse(map) => {
-                let c = map.entry(x).or_insert((0, NIL));
+                let c = map.entry(x).or_insert((0, [NIL; 2]));
                 (&mut c.0, &mut c.1)
             }
         }
@@ -109,12 +131,51 @@ pub struct Flood {
     /// A revocation that the simulator issued, or one of its extra carriers.
     pub injected: bool,
     cells: Cells,
-    fallback: Vec<(u32, u32)>,
+    /// Entries of the lists in `cells`: a peer and the next entry.
+    peers: Vec<(u32, u32)>,
     /// Nodes that hold the message, for sparse floods.
     holders: Vec<u32>,
     open: bool,
     copies: [f64; 2],
     first: [f64; 2],
+}
+
+impl Flood {
+    fn list(&self, x: u32, list: usize) -> impl Iterator<Item = u32> + '_ {
+        let mut at = self.cells.head(x, list);
+        std::iter::from_fn(move || {
+            let (peer, next) = *self.peers.get(at as usize)?;
+            at = next;
+            Some(peer)
+        })
+    }
+
+    fn enlist(&mut self, x: u32, list: usize, peer: u32) {
+        self.peers.push((peer, self.cells.head(x, list)));
+        self.cells.cell(x).1[list] = self.peers.len() as u32 - 1;
+    }
+
+    /// Notes that `peer` holds the message, while a flush of `x` can still use that.
+    fn note_holder(&mut self, x: u32, peer: u32) {
+        if self.cells.flags(x) & (SEEN | QUEUED[0] | QUEUED[1]) != SEEN {
+            self.enlist(x, HOLDS, peer);
+        }
+    }
+}
+
+/// First tick of a timer of `x` at or after `t`. All timers of a node share one phase.
+fn tick(x: u32, t: u64, every: u64) -> u64 {
+    let phase = mix(u64::from(x) ^ 0x71c) % FAST_TICK;
+    phase + t.saturating_sub(phase).div_ceil(every) * every
+}
+
+/// Frames per message when `mean` messages share a tick on average.
+fn shared(mean: f64) -> f64 {
+    if mean > 1e-6 {
+        -(-mean).exp_m1() / mean
+    } else {
+        1.0
+    }
 }
 
 impl Sim {
@@ -138,7 +199,7 @@ impl Sim {
             state.clear();
             state.resize(n, 0);
             head.clear();
-            head.resize(n, NIL);
+            head.resize(n, [NIL; 2]);
             Cells::Dense(state, head)
         };
         cells.set(origin, SEEN | SIGNED);
@@ -153,7 +214,7 @@ impl Sim {
             snapshot,
             injected: is_revocation(topic) && !snapshot,
             cells,
-            fallback: Vec::new(),
+            peers: Vec::new(),
             holders: Vec::new(),
             open: true,
             copies: [0.0; 2],
@@ -239,59 +300,193 @@ impl Sim {
         }
         self.count_frame(from, topic, Frame::Eager, bytes as f64 * w);
         self.accounts[from as usize].eager_frames[topic] += w;
-        if let Some(at) = self.send(
-            t,
-            from,
-            to,
-            class,
-            Purpose::Payload,
-            bytes,
-            w,
-            relayed,
-            Some(m),
-        ) {
-            let tag = if stripped { from | STRIPPED } else { from };
-            self.engine.at(at, Kind::Payload, m, to, tag);
+        let tag = if stripped { from | STRIPPED } else { from };
+        let then = Some((Kind::Payload, m, to, tag));
+        let p = Purpose::Payload;
+        self.send(t, from, to, class, p, bytes, w, relayed, Some(m), then);
+    }
+
+    /// Whether the session is relayed, and whether it lacks Wave 2 control frames.
+    fn session(&self, x: u32, peer: u32) -> (bool, bool) {
+        let mut links = self.mesh(x).iter().chain(&self.nodes[x as usize].leaves);
+        match links.find(|l| l.peer == peer) {
+            Some(l) => (l.relayed, l.legacy),
+            None => (
+                false,
+                self.nodes[x as usize].old || self.nodes[peer as usize].old,
+            ),
         }
     }
 
-    /// Charges and schedules a small control op; unnegotiated sessions need it signed.
-    fn send_control(&mut self, m: u32, from: u32, to: u32, t: u64, relayed: bool, kind: Kind) {
+    /// Sends a GRAFT or a wire PRUNE.
+    fn send_control(&mut self, m: u32, from: u32, to: u32, kind: Kind) {
         let f = &self.floods[m as usize];
         let (topic, w) = (f.topic, f.weight);
-        let signed = self.nodes[from as usize].unnegotiated || self.nodes[to as usize].unnegotiated;
-        if signed && kind == Kind::Prune {
+        let (relayed, legacy) = self.session(from, to);
+        let (frame, bytes, a) = match kind {
             // `[C]` Wire PRUNE needs a negotiated session.
-            return;
-        }
-        let bytes = CONTROL_OP + if signed { OUTER_SIG } else { 0 };
-        if kind == Kind::IHave {
-            self.metrics.ihave_bytes += bytes as f64 * w;
-            if signed {
-                self.metrics.ihave_signed_bytes += bytes as f64 * w;
-            }
-        }
-        let frame = match kind {
-            Kind::IHave => Frame::IHave,
-            Kind::Prune => Frame::Prune,
-            _ => Frame::Graft,
+            Kind::Prune if legacy => return,
+            Kind::Prune => (Frame::Prune, PRUNE_OP, topic as u32),
+            _ if legacy => (Frame::Graft, SIGNED_CONTROL + MESSAGE_ID, m),
+            _ => (Frame::Graft, CONTROL_OP, m),
         };
         self.count_frame(from, topic, frame, bytes as f64 * w);
-        let class = class_of(topic);
-        if let Some(at) = self.send(
-            t,
-            from,
-            to,
-            class,
-            Purpose::Repair,
-            bytes,
-            w,
-            relayed,
-            Some(m),
-        ) {
-            let a = if kind == Kind::Prune { topic as u32 } else { m };
-            self.engine.at(at, kind, a, to, from);
+        let (now, class, p) = (self.engine.now, class_of(topic), Purpose::Repair);
+        let then = Some((kind, a, to, from));
+        self.send(now, from, to, class, p, bytes, w, relayed, Some(m), then);
+    }
+
+    // ---- IHAVE flushes ----
+
+    fn flush_every(&self, slot: usize) -> u64 {
+        [FAST_TICK, self.cfg.ihave_flush, COALESCE_LEGACY][slot]
+    }
+
+    /// Queues `m` for the next flush of `slot` after `ready`.
+    fn announce(&mut self, x: u32, slot: usize, m: u32, ready: u64, withheld: Vec<u32>) {
+        let queued = QUEUED[usize::from(slot == LEGACY)];
+        self.floods[m as usize].cells.set(x, queued);
+        let queue = &mut self.nodes[x as usize].announce[slot];
+        let first = queue.iter().all(|a| ready < a.ready);
+        queue.push(Announce { m, ready, withheld });
+        if first {
+            let t = tick(x, ready, self.flush_every(slot));
+            self.engine.at(t, Kind::Flush, x, slot as u32, 0);
         }
+    }
+
+    /// `[C]` One flush tick. Wave 2 sessions get one unsigned frame per peer for all topics,
+    /// the others one signed frame per topic. A Normal topic picks its lazy peers once per
+    /// tick. Peers that already hold a message are left out.
+    pub fn on_flush(&mut self, x: u32, slot: usize) {
+        let now = self.engine.now;
+        let queue = std::mem::take(&mut self.nodes[x as usize].announce[slot]);
+        let (mut due, later): (Vec<_>, Vec<_>) = queue.into_iter().partition(|a| a.ready <= now);
+        // With nothing due, an earlier message has left and the next flush is scheduled.
+        if let (Some(t), false) = (later.iter().map(|a| a.ready).min(), due.is_empty()) {
+            let t = tick(x, t, self.flush_every(slot));
+            self.engine.at(t, Kind::Flush, x, slot as u32, 0);
+        }
+        self.nodes[x as usize].announce[slot] = later;
+        due.retain(|a| self.floods[a.m as usize].open);
+        due.sort_by_key(|a| self.floods[a.m as usize].topic);
+        // Peer, then topic and message in the order of `due`.
+        let mut out: Vec<(u32, u32)> = Vec::new();
+        let mut peers = Vec::new();
+        let mut holders: Vec<u32> = Vec::new();
+        let mut last = TOPICS;
+        for a in &due {
+            let topic = self.floods[a.m as usize].topic;
+            if topic != last {
+                last = topic;
+                peers = self.lazy_peers(x, topic, slot);
+            }
+            let f = &mut self.floods[a.m as usize];
+            f.cells.clear(x, QUEUED[usize::from(slot == LEGACY)]);
+            holders.clear();
+            holders.extend(f.list(x, HOLDS));
+            let extra = a.withheld.iter().filter(|p| !peers.contains(p));
+            for &p in peers.iter().chain(extra) {
+                if p != f.origin && !holders.contains(&p) {
+                    out.push((p, a.m));
+                }
+            }
+        }
+        out.sort_by_key(|o| o.0);
+        let mut ids: Vec<u32> = Vec::new();
+        for (i, &(p, m)) in out.iter().enumerate() {
+            ids.push(m);
+            let f = &self.floods[m as usize];
+            let more = out.get(i + 1).is_some_and(|&(q, n)| {
+                let g = &self.floods[n as usize];
+                // The skipped copies of a sampled flood have their own neighbours.
+                q == p
+                    && f.weight <= 1.0
+                    && g.weight <= 1.0
+                    && (slot != LEGACY || f.topic == g.topic)
+            });
+            if !more {
+                self.send_ihave(x, p, &ids, slot);
+                ids.clear();
+            }
+        }
+    }
+
+    /// Announcement targets of one topic and tick.
+    fn lazy_peers(&mut self, x: u32, topic: usize, slot: usize) -> Vec<u32> {
+        let lazy = |l: &&crate::sim::Link| {
+            !l.is_eager(topic) && l.legacy == (slot == LEGACY) && !self.covered(l.peer, topic)
+        };
+        let mut peers: Vec<u32> = self.mesh(x).iter().filter(lazy).map(|l| l.peer).collect();
+        let node = &self.nodes[x as usize];
+        let mut leaves = Vec::new();
+        if self.policy.bounded && node.full {
+            // A v1 lease of a Leaf on today's release is not a PlumTree link.
+            let own = node.leaves.iter().filter(|l| self.uses_relays(l.peer));
+            leaves.extend(own.filter(lazy).map(|l| l.peer));
+        }
+        if slot == NORMAL && peers.len() > D_LAZY {
+            for i in 0..D_LAZY {
+                let j = i + self.draws(topic).below(peers.len() - i);
+                peers.swap(i, j);
+            }
+            peers.truncate(D_LAZY);
+        }
+        peers.append(&mut leaves);
+        peers
+    }
+
+    /// Sends one announcement frame. `ids` are in topic order.
+    fn send_ihave(&mut self, x: u32, to: u32, ids: &[u32], slot: usize) {
+        let first = &self.floods[ids[0] as usize];
+        let (topic, w) = (first.topic, first.weight);
+        let head = if slot == LEGACY {
+            SIGNED_CONTROL
+        } else {
+            CONTROL_HEAD + CONTROL_TOPIC
+        } as f64;
+        let mut frames = w;
+        let mut parts: Vec<(usize, f64)> = Vec::new();
+        if w > 1.0 {
+            let per_tick = w / self.sample_gap[topic] * self.flush_every(slot) as f64;
+            frames = (w * shared(per_tick)).max(1.0);
+            parts.push((topic, head + MESSAGE_ID as f64 * w / frames));
+        } else {
+            for &m in ids {
+                let topic = self.floods[m as usize].topic;
+                match parts.last_mut() {
+                    Some(p) if p.0 == topic => p.1 += MESSAGE_ID as f64,
+                    Some(_) => parts.push((topic, (CONTROL_TOPIC + MESSAGE_ID) as f64)),
+                    None => parts.push((topic, head + MESSAGE_ID as f64)),
+                }
+            }
+        }
+        for &(topic, bytes) in &parts {
+            self.count_frame(x, topic, Frame::IHave, bytes * frames);
+            self.metrics.ihave_bytes += bytes * frames;
+            if slot == LEGACY {
+                self.metrics.ihave_signed_bytes += bytes * frames;
+            }
+        }
+        let parts: Vec<(Class, f64)> = parts.iter().map(|p| (class_of(p.0), p.1)).collect();
+        let then = if let [m] = ids {
+            (Kind::IHave, *m, to, x)
+        } else {
+            let batch = self.batches.insert(ids.to_vec());
+            (Kind::IHaveBatch, batch, to, x)
+        };
+        let (now, relayed) = (self.engine.now, self.session(x, to).0);
+        self.send_parts(
+            now,
+            x,
+            to,
+            &parts,
+            Purpose::Repair,
+            frames,
+            relayed,
+            Some(ids[0]),
+            Some(then),
+        );
     }
 
     /// Refill target and ceiling of the eager set; x0x sets one value for both.
@@ -341,7 +536,7 @@ impl Sim {
         let now = self.now_ms();
         if link.pruned_at == 0 || now + 1 >= link.pruned_at + (WIRE_PRUNE_EVERY / MS) as u32 {
             self.mesh_mut(x)[i].pruned_at = now + 1;
-            self.send_control(m, x, peer, self.engine.now, link.relayed, Kind::Prune);
+            self.send_control(m, x, peer, Kind::Prune);
         }
     }
 
@@ -461,39 +656,28 @@ impl Sim {
         }
     }
 
-    /// Eager push to the topic's eager set, `IHAVE` to a sample of the rest.
+    /// Eager push to the topic's eager set; the rest waits for an `IHAVE` flush.
     fn forward(&mut self, x: u32, m: u32, t: u64, except: u32) {
         let topic = self.floods[m as usize].topic;
         self.maintain(x, topic);
         let mut eager = Vec::with_capacity(16);
-        let mut lazy = Vec::with_capacity(48);
-        let mut always = Vec::new();
-        for l in self.mesh(x) {
+        // Whether some lazy session has Wave 2, and whether some lacks it.
+        let mut lazy = [false; 2];
+        let node = &self.nodes[x as usize];
+        let plane_d = self.policy.bounded && node.full;
+        // A v1 lease of a Leaf on today's release is not a PlumTree link.
+        let leaves = node
+            .leaves
+            .iter()
+            .filter(|l| plane_d && self.uses_relays(l.peer));
+        for l in self.mesh(x).iter().chain(leaves) {
             if l.peer == except || self.covered(l.peer, topic) {
                 continue;
             }
             if l.is_eager(topic) {
-                eager.push((l.peer, l.relayed));
-            } else if self.nodes[l.peer as usize].unnegotiated
-                || self.nodes[x as usize].unnegotiated
-            {
-                // `[C]` The D_lazy sample applies only to Wave 2 sessions.
-                always.push((l.peer, l.relayed));
+                eager.push((l.peer, l.relayed, l.legacy));
             } else {
-                lazy.push((l.peer, l.relayed));
-            }
-        }
-        if self.policy.bounded && self.nodes[x as usize].full {
-            for l in &self.nodes[x as usize].leaves {
-                // A v1 lease of a Leaf on today's release is not a PlumTree link.
-                if l.peer == except || !self.uses_relays(l.peer) || self.covered(l.peer, topic) {
-                    continue;
-                }
-                if l.is_eager(topic) {
-                    eager.push((l.peer, false));
-                } else {
-                    always.push((l.peer, false));
-                }
+                lazy[usize::from(l.legacy)] = true;
             }
         }
         let (origin, w) = {
@@ -510,28 +694,25 @@ impl Sim {
             self.metrics.degraded += w;
         }
         let sends_idontwant = forwarded && self.cfg.topic_frame[topic] >= 1_024;
-        for &(p, r) in &eager {
+        let mut withheld = [Vec::new(), Vec::new()];
+        for &(p, relayed, legacy) in &eager {
             if degraded {
-                always.push((p, r));
+                withheld[usize::from(legacy)].push(p);
             } else {
-                self.send_payload(m, x, p, t, r);
+                self.send_payload(m, x, p, t, relayed);
             }
-            if sends_idontwant {
+            if sends_idontwant && !legacy {
                 // IDONTWANT: counted as bytes only; it suppressed 0.6% of live pushes.
                 let bytes = CONTROL_OP as f64;
                 self.count_frame(x, topic, Frame::IDontWant, bytes * w);
                 self.charge_pair(x, p, class_of(topic), Purpose::Repair, bytes, w);
             }
         }
-        for i in 0..lazy.len().min(D_LAZY) {
-            let j = i + self.draws(topic).below(lazy.len() - i);
-            lazy.swap(i, j);
-        }
-        lazy.truncate(D_LAZY);
-        let window = self.flush_window(topic);
-        let flush = t + self.draws(topic).below(window as usize) as u64;
-        for (p, r) in lazy.into_iter().chain(always) {
-            self.send_control(m, x, p, flush, r, Kind::IHave);
+        let wave2 = if is_critical(topic) { CRITICAL } else { NORMAL };
+        for ((slot, lazy), withheld) in [wave2, LEGACY].into_iter().zip(lazy).zip(withheld) {
+            if lazy || !withheld.is_empty() {
+                self.announce(x, slot, m, t, withheld);
+            }
         }
     }
 
@@ -557,7 +738,12 @@ impl Sim {
             };
             c[0] += w;
             c[1] += if first { w } else { 0.0 };
-            self.key_cache_reply(x, from, topic, w);
+            f.note_holder(x, from);
+            let origin = f.origin;
+            // `SGSS` carries no outer key.
+            if tagged & STRIPPED == 0 {
+                self.key_cache_reply(x, from, topic, origin, w);
+            }
         } else if first {
             self.metrics.push_first += w;
         } else {
@@ -581,20 +767,77 @@ impl Sim {
         self.push_to_leaves(x, m, t);
     }
 
-    /// `KEY_CACHE_CONTROL` frames that answer gossip payloads. SIM-PLAN gates only control
-    /// topics, so replies on other topics belong to the class of that topic.
-    fn key_cache_reply(&mut self, x: u32, to: u32, topic: usize, w: f64) {
+    /// Hello and Capabilities of a new session.
+    pub fn key_cache_hello(&mut self, x: u32, to: u32) {
+        // The start-up handshakes fall into the warmup.
+        if self.engine.now > 0 {
+            let bytes = KEY_CACHE_CONTROL as f64;
+            self.count_frame(x, IDENT, Frame::KeyCache, 2.0 * bytes);
+            self.charge_pair(x, to, Class::KeyCache, Purpose::Repair, bytes, 2.0);
+        }
+    }
+
+    /// The ACK for the outer key of a gossip payload, once per session and origin. SIM-PLAN
+    /// gates only control topics, so ACKs on other topics belong to the class of that topic.
+    fn key_cache_reply(&mut self, x: u32, to: u32, topic: usize, origin: u32, w: f64) {
+        let Some(c) = self.link_conn(x, to) else {
+            return;
+        };
         let class = match class_of(topic) {
             c if (c as usize) < PLAN_CLASSES => Class::KeyCache,
             c => c,
         };
-        let (bytes, w) = (KEY_CACHE_CONTROL as f64, w * KEY_CACHE_PER_PAYLOAD);
-        self.count_frame(x, topic, Frame::KeyCache, bytes * w);
-        self.charge_pair(x, to, class, Purpose::Repair, bytes, w);
-    }
-
-    fn link_relayed(&self, x: u32, peer: u32) -> bool {
-        self.mesh(x).iter().any(|l| l.peer == peer && l.relayed)
+        let now = self.engine.now;
+        let n = self.cfg.n;
+        // Every session and origin that competes for the node's cache.
+        let pairs = self.mesh(x).len() * n;
+        let exact = self.sample_p.iter().all(|p| *p >= 1.0);
+        let conn = &mut self.quic.conns[c as usize];
+        if exact && n <= 128 && pairs <= KEY_CACHE_ENTRIES {
+            let bit = 1u128 << origin;
+            if conn.keys.known & bit != 0 {
+                return;
+            }
+            conn.keys.known |= bit;
+            let at = tick(x, now, KEY_CACHE_TICK);
+            let queued = std::mem::replace(&mut conn.keys.ack_tick, at) == at;
+            let p = Purpose::Repair;
+            if queued {
+                let bytes = MESSAGE_ID as f64;
+                self.count_frame(x, topic, Frame::KeyCache, bytes);
+                self.charge(x, to, class, p, bytes, bytes, true);
+                self.charge(to, x, class, p, bytes, bytes, false);
+            } else {
+                let bytes = KEY_CACHE_CONTROL;
+                self.count_frame(x, topic, Frame::KeyCache, bytes as f64);
+                let relayed = self.session(x, to).0;
+                self.send(at, x, to, class, p, bytes, 1.0, relayed, None, None);
+            }
+            return;
+        }
+        // Origins are equally likely, so a session that heard `k` payloads misses a key with
+        // probability `exp(-k / n)`, or more when the cache cannot hold every pair.
+        let nodes = n as f64;
+        let limit = -(1.0 - KEY_CACHE_ENTRIES as f64 / pairs as f64)
+            .max(0.0)
+            .ln();
+        let acked = |k: f64| {
+            let r = (k / nodes).min(limit);
+            nodes * (1.0 - (-r).exp()) + (k - r * nodes) * (-r).exp()
+        };
+        let before = conn.keys.heard;
+        conn.keys.heard += w;
+        let new = acked(before + w) - acked(before);
+        // The first minute of a session is too short for a rate.
+        let age = (now - conn.opened).max(60 * SEC) as f64;
+        let per_tick = new / w * (before + w) / age * KEY_CACHE_TICK as f64;
+        let frames = new * shared(per_tick);
+        if frames > 0.0 {
+            let more = MESSAGE_ID as f64 * (new / frames - 1.0);
+            let bytes = KEY_CACHE_CONTROL as f64 + more;
+            self.count_frame(x, topic, Frame::KeyCache, bytes * frames);
+            self.charge_pair(x, to, class, Purpose::Repair, bytes, frames);
+        }
     }
 
     /// Marks first receipt and records latency. Returns whether every carried
@@ -644,55 +887,57 @@ impl Sim {
         }
     }
 
-    /// Longest wait of an `IHAVE` for its flush.
-    fn flush_window(&self, topic: usize) -> u64 {
-        if is_revocation(topic) {
-            COALESCE_CRITICAL
-        } else {
-            self.cfg.ihave_flush
-        }
-    }
-
     pub fn graft_delay(&self, x: u32, peer: u32, topic: usize, base: u64) -> u64 {
         if !self.fixed(x) {
             return base;
         }
         // P1 #7: clamp(1.5 * SRTT + flush, 80 ms, 1 s).
-        let flush = self.flush_window(topic);
+        let slot = if is_critical(topic) { CRITICAL } else { NORMAL };
+        let flush = self.flush_every(slot);
         (self.rtt(x, peer) * 3 / 2 + flush).clamp(GRAFT_PRIMARY, SEC)
     }
 
-    pub fn on_ihave(&mut self, m: u32, x: u32, from: u32) {
-        let f = &self.floods[m as usize];
-        if !f.open || !self.nodes[x as usize].up || f.cells.flags(x) & SEEN != 0 {
+    fn arm_graft(&mut self, m: u32, x: u32, peer: u32, base: u64, tag: u32) {
+        let topic = self.floods[m as usize].topic;
+        let deadline = self.engine.now + self.graft_delay(x, peer, topic, base);
+        let t = tick(x, deadline, FAST_TICK);
+        self.engine.at(t, Kind::GraftTimer, m, x, peer | tag);
+    }
+
+    /// One announcement frame arrives at `x`.
+    pub fn on_ihave(&mut self, ids: &[u32], x: u32, from: u32) {
+        if !self.nodes[x as usize].up {
             return;
         }
-        let (topic, w) = (f.topic, f.weight);
-        if self.nodes[from as usize].unnegotiated || self.nodes[x as usize].unnegotiated {
-            self.verify(x, m);
+        let is_new = |m: u32| {
+            let f = &self.floods[m as usize];
+            f.open && f.cells.flags(x) & SEEN == 0
+        };
+        if self.session(x, from).1 && ids.iter().any(|&m| is_new(m)) {
+            self.verify(x, ids[0]);
         }
-        let f = &mut self.floods[m as usize];
-        if f.cells.flags(x) & PENDING == 0 {
+        for &m in ids {
+            let f = &mut self.floods[m as usize];
+            if !f.open {
+                continue;
+            }
+            f.note_holder(x, from);
+            if f.cells.flags(x) & SEEN != 0 {
+                continue;
+            }
+            if f.cells.flags(x) & PENDING != 0 {
+                let known = f.list(x, FALLBACKS).any(|p| p == from);
+                if !known && f.list(x, FALLBACKS).count() < MAX_FALLBACK_PEERS {
+                    f.enlist(x, FALLBACKS, from);
+                }
+                continue;
+            }
             f.cells.set(x, PENDING);
+            let w = f.weight;
             if !self.nodes[x as usize].full {
                 self.metrics.graft_armed += w;
             }
-            let t = self.engine.now + self.graft_delay(x, from, topic, GRAFT_PRIMARY);
-            self.engine.at(t, Kind::GraftTimer, m, x, from);
-            return;
-        }
-        let mut len = 0;
-        let mut at = f.cells.head(x);
-        while at != NIL {
-            len += 1;
-            if f.fallback[at as usize].0 == from {
-                return;
-            }
-            at = f.fallback[at as usize].1;
-        }
-        if len < MAX_FALLBACK_PEERS {
-            f.fallback.push((from, f.cells.head(x)));
-            *f.cells.cell(x).1 = f.fallback.len() as u32 - 1;
+            self.arm_graft(m, x, from, GRAFT_PRIMARY, 0);
         }
     }
 
@@ -703,10 +948,9 @@ impl Sim {
             return;
         }
         let (topic, w) = (f.topic, f.weight);
-        let next = f.cells.head(x);
-        let next = (next != NIL).then(|| f.fallback[next as usize]);
+        let next = f.peers.get(f.cells.head(x, FALLBACKS) as usize).copied();
         match next {
-            Some((_, rest)) => *f.cells.cell(x).1 = rest,
+            Some((_, rest)) => f.cells.cell(x).1[FALLBACKS] = rest,
             None => f.cells.clear(x, PENDING),
         }
         // The live counts to compare with come from Leaves.
@@ -719,12 +963,10 @@ impl Sim {
             } += w;
         }
         if let Some((q, _)) = next {
-            let t = self.engine.now + self.graft_delay(x, q, topic, GRAFT_FALLBACK);
-            self.engine.at(t, Kind::GraftTimer, m, x, q | FALLBACK);
+            self.arm_graft(m, x, q, GRAFT_FALLBACK, FALLBACK);
         }
         self.graft(x, peer, topic);
-        let relayed = self.link_relayed(x, peer);
-        self.send_control(m, x, peer, self.engine.now, relayed, Kind::Graft);
+        self.send_control(m, x, peer, Kind::Graft);
     }
 
     pub fn on_graft(&mut self, m: u32, x: u32, from: u32) {
@@ -734,8 +976,11 @@ impl Sim {
         }
         let topic = f.topic;
         self.graft(x, from, topic);
-        let relayed = self.link_relayed(x, from);
-        self.send_payload(m, x, from, self.engine.now, relayed);
+        // `[C]` `claim_eager_reply_for_iwant`: one reply per peer and message at a time.
+        if !self.is_sending(m, x, from) {
+            let relayed = self.session(x, from).0;
+            self.send_payload(m, x, from, self.engine.now, relayed);
+        }
     }
 
     /// Fills the table of the current 5 s slice: which nodes start their 30 s round now,
@@ -857,20 +1102,10 @@ impl Sim {
             // A Leaf on today's release keeps v1: payload from both relays.
             let digest = v2 && !old && l.role == BACKUP && !critical;
             if digest {
-                let class = class_of(topic);
-                if let Some(at) = self.send(
-                    t,
-                    x,
-                    l.peer,
-                    class,
-                    Purpose::Push,
-                    PUSH_DIGEST,
-                    w,
-                    false,
-                    Some(m),
-                ) {
-                    self.engine.at(at, Kind::LeafDigest, m, l.peer, x);
-                }
+                let (class, p) = (class_of(topic), Purpose::Push);
+                let then = Some((Kind::LeafDigest, m, l.peer, x));
+                let bytes = PUSH_DIGEST;
+                self.send(t, x, l.peer, class, p, bytes, w, false, Some(m), then);
             } else {
                 self.push_payload(m, x, l.peer, t);
             }
@@ -880,25 +1115,22 @@ impl Sim {
     fn push_payload(&mut self, m: u32, relay: u32, leaf: u32, t: u64) {
         let f = &self.floods[m as usize];
         let (topic, w) = (f.topic, f.weight);
+        let signed = f.cells.flags(relay) & SIGNED != 0;
         // Topics without a registered inner-signature validator keep the outer one.
         let old = self.nodes[leaf as usize].old;
-        let strip = self.policy.suppress_app && !old && topic != GROUP;
-        let bytes = self.cfg.topic_frame[topic] - if strip { OUTER_SIG } else { 0 };
-        let class = class_of(topic);
-        if let Some(at) = self.send(
-            t,
-            relay,
-            leaf,
-            class,
-            Purpose::Push,
-            bytes,
-            w,
-            false,
-            Some(m),
-        ) {
-            let tag = if strip { relay | STRIPPED } else { relay };
-            self.engine.at(at, Kind::LeafPush, m, leaf, tag);
+        let mut strip = self.policy.suppress_app && !old && topic != GROUP;
+        if self.cfg.single_sig == SingleSig::Send && topic != GROUP && !signed {
+            if old {
+                self.metrics.single_sig_unservable += 1;
+                return;
+            }
+            strip = true;
         }
+        let bytes = self.cfg.topic_frame[topic] - if strip { OUTER_SIG } else { 0 };
+        let tag = if strip { relay | STRIPPED } else { relay };
+        let then = Some((Kind::LeafPush, m, leaf, tag));
+        let (class, p) = (class_of(topic), Purpose::Push);
+        self.send(t, relay, leaf, class, p, bytes, w, false, Some(m), then);
     }
 
     pub fn on_digest(&mut self, m: u32, leaf: u32, relay: u32) {
@@ -919,20 +1151,20 @@ impl Sim {
     fn pull(&mut self, m: u32, leaf: u32, relay: u32) {
         let f = &self.floods[m as usize];
         let (class, w) = (class_of(f.topic), f.weight);
-        let now = self.engine.now;
-        if let Some(at) = self.send(
+        let (now, p) = (self.engine.now, Purpose::Push);
+        let then = Some((Kind::Pull, m, relay, leaf));
+        self.send(
             now,
             leaf,
             relay,
             class,
-            Purpose::Push,
+            p,
             SMALL_RPC,
             w,
             false,
             Some(m),
-        ) {
-            self.engine.at(at, Kind::Pull, m, relay, leaf);
-        }
+            then,
+        );
     }
 
     pub fn on_pull(&mut self, m: u32, relay: u32, leaf: u32) {
@@ -946,49 +1178,30 @@ impl Sim {
         if !self.floods[m as usize].open || !self.nodes[leaf as usize].up || attempt > 12 {
             return;
         }
+        let relays = &self.nodes[leaf as usize].relays;
+        // Any relay that holds the Leaf's own message has acknowledged it.
+        if attempt > 0 && relays.iter().any(|l| self.seen(m, l.peer)) {
+            return;
+        }
         let f = &self.floods[m as usize];
         let (topic, w) = (f.topic, f.weight);
-        let now = self.engine.now;
-        let relays = &self.nodes[leaf as usize].relays;
+        let mut t = self.engine.now;
         if !relays.is_empty() {
             let relay = relays[attempt % relays.len()].peer;
-            let class = class_of(topic);
+            let (class, p) = (class_of(topic), Purpose::Push);
             let bytes = self.cfg.topic_frame[topic];
-            let t = now + self.nodes[leaf as usize].cap.pace(now, bytes as f64);
-            if let Some(at) = self.send(
-                t,
-                leaf,
-                relay,
-                class,
-                Purpose::Push,
-                bytes,
-                w,
-                false,
-                Some(m),
-            ) {
-                self.engine.at(at, Kind::LightPush, m, relay, leaf);
-                return;
-            }
+            t += self.nodes[leaf as usize].cap.pace(t, bytes as f64);
+            let then = Some((Kind::LightPush, m, relay, leaf));
+            self.send(t, leaf, relay, class, p, bytes, w, false, Some(m), then);
         }
-        self.engine.at(
-            now + 2 * SEC,
-            Kind::LightPushRetry,
-            m,
-            leaf,
-            attempt as u32 + 1,
-        );
+        let next = attempt as u32 + 1;
+        self.engine
+            .at(t + 2 * SEC, Kind::LightPushRetry, m, leaf, next);
     }
 
     pub fn on_light_push(&mut self, m: u32, relay: u32, leaf: u32) {
-        if !self.floods[m as usize].open || self.seen(m, relay) {
-            return;
-        }
-        if !self.nodes[relay as usize].up {
-            let next = self.engine.now + 2 * SEC;
-            let relays = &self.nodes[leaf as usize].relays;
-            let failed = relays.iter().position(|l| l.peer == relay);
-            let attempt = failed.map_or(0, |i| i as u32 + 1);
-            self.engine.at(next, Kind::LightPushRetry, m, leaf, attempt);
+        let up = self.nodes[relay as usize].up;
+        if !up || !self.floods[m as usize].open || self.seen(m, relay) {
             return;
         }
         let t = self.verify(relay, m);
@@ -1027,7 +1240,7 @@ impl Sim {
         let f = &mut self.floods[m as usize];
         f.open = false;
         let cells = std::mem::replace(&mut f.cells, Cells::Dense(Vec::new(), Vec::new()));
-        f.fallback = Vec::new();
+        f.peers = Vec::new();
         f.holders = Vec::new();
         let (t0, probe, origin) = (f.t0, f.probe, f.origin);
         let Cells::Dense(state, head) = cells else {
@@ -1138,6 +1351,154 @@ mod tests {
         assert_eq!(s.eager_count(0, APP), 1);
     }
 
+    #[test]
+    fn a_relay_with_a_stripped_copy_cannot_push_a_signed_one() {
+        let mut s = sim(Scenario::Step1, 0.5);
+        let is_old = |s: &Sim, x: u32| s.nodes[x as usize].old;
+        let new: Vec<u32> = (0..60).filter(|&x| !is_old(&s, x)).collect();
+        let (relay, origin) = (new[0], new[1]);
+        let old = (12..60).find(|&x| is_old(&s, x)).expect("a legacy Leaf");
+        let bytes = |s: &Sim| s.accounts[relay as usize].app_tx[Class::App as usize][2];
+        let full = TOPIC_FRAME[APP] as f64;
+        s.start_flood(origin, APP, 1.0, Probe::Background, 0, false);
+        s.floods[0].cells.set(relay, SEEN);
+        s.push_payload(0, relay, old, 0);
+        assert_eq!((bytes(&s), s.metrics.single_sig_unservable), (0.0, 1));
+        // The outer signature arrives with a later copy.
+        s.floods[0].cells.set(relay, SIGNED);
+        s.push_payload(0, relay, old, 0);
+        assert_eq!((bytes(&s), s.metrics.single_sig_unservable), (full, 1));
+    }
+
+    #[test]
+    fn a_v1_push_of_a_stripped_copy_stays_stripped() {
+        let mut s = sim(Scenario::P0p1, 0.0);
+        s.start_flood(1, APP, 1.0, Probe::Background, 0, false);
+        s.engine = crate::engine::Engine::default();
+        let leaf = s.nodes[0].leaves[0].peer;
+        s.floods[0].cells.set(0, SEEN);
+        s.push_payload(0, 0, leaf, 0);
+        let sent = s.accounts[0].app_tx[Class::App as usize][2];
+        assert_eq!(sent, (TOPIC_FRAME[APP] - OUTER_SIG) as f64);
+        s.on_payload(0, leaf, STRIPPED, true);
+        assert_eq!(s.floods[0].cells.flags(leaf) & SIGNED, 0);
+    }
+
+    #[test]
+    fn a_flush_sends_one_frame_per_peer_and_critical_topics_reach_every_lazy_peer() {
+        let mut c = Config::t1(false);
+        c.leaf_cap_bytes_per_s = 0.0;
+        let mut s = Sim::new(c);
+        s.engine = crate::engine::Engine::default();
+        let x = 20;
+        for topic in [MACHINE, CAPS, MACHINE] {
+            s.start_flood(x, topic, 1.0, Probe::Background, 0, false);
+        }
+        s.start_flood(x, IDENT, 1.0, Probe::Background, 0, false);
+        assert_eq!(s.nodes[x as usize].announce[NORMAL].len(), 3);
+        s.engine = crate::engine::Engine::default();
+        s.engine.now = SEC / 2;
+        s.on_flush(x, CRITICAL);
+        let ihave =
+            |s: &Sim, topic: usize| s.accounts[x as usize].frames[topic][Frame::IHave as usize];
+        let lazy = s.nodes[x as usize].links.len() - LEAF_EAGER;
+        assert_eq!(ihave(&s, IDENT), (lazy as u64 * CONTROL_OP) as f64);
+        s.on_flush(x, NORMAL);
+        // Two samples of six peers, one per topic; a peer in both gets one frame.
+        let batches: Vec<&Vec<u32>> = s.batches.items.iter().filter(|b| !b.is_empty()).collect();
+        assert_eq!(batches.len(), 6);
+        assert!(batches.iter().all(|b| b.starts_with(&[0, 2])));
+        let both = batches.iter().filter(|b| b.len() == 3).count() as u64;
+        let bytes = (12 - both) * CONTROL_HEAD + 12 * CONTROL_TOPIC + 18 * MESSAGE_ID;
+        assert_eq!(ihave(&s, MACHINE) + ihave(&s, CAPS), bytes as f64);
+    }
+
+    #[test]
+    fn a_paced_message_does_not_delay_a_later_one() {
+        let mut s = Sim::new(Config::t1(false));
+        let x = 20;
+        for _ in 0..2 {
+            s.start_flood(x, IDENT, 1.0, Probe::Background, 0, false);
+        }
+        s.nodes[x as usize].announce = Default::default();
+        s.engine = crate::engine::Engine::default();
+        s.engine.now = SEC;
+        for (m, ready) in [(0, SEC + 250 * MS), (1, SEC)] {
+            s.announce(x, CRITICAL, m, ready, Vec::new());
+        }
+        let mut left = Vec::new();
+        while let Some(e) = s.engine.pop(2 * SEC) {
+            if matches!(e.kind, Kind::Flush) {
+                s.on_flush(x, CRITICAL);
+                left.push((s.engine.now, s.nodes[x as usize].announce[CRITICAL].len()));
+            }
+        }
+        assert!(left[0].0 <= SEC + FAST_TICK && left[0].1 == 1);
+        assert_eq!(left.last().map(|l| l.1), Some(0));
+        assert_eq!(left.len(), 3);
+    }
+
+    #[test]
+    fn concurrent_replies_on_a_lossy_link_trigger_fallback_grafts() {
+        let run = |messages: u32| {
+            let mut fallbacks = 0.0;
+            for seed in 1..=40 {
+                let mut c = Config::t1(true);
+                c.seed = seed;
+                let mut s = Sim::new(c);
+                s.engine = crate::engine::Engine::default();
+                // Ten idle minutes, as between two heartbeats.
+                s.engine.now = 600 * SEC;
+                let x = 20;
+                let (p, q) = (s.nodes[x].links[0].peer, s.nodes[x].links[1].peer);
+                let ids: Vec<u32> = (0..messages).collect();
+                for &m in &ids {
+                    s.start_flood(p, MACHINE, 1.0, Probe::Background, 0, false);
+                    s.floods[m as usize].cells.set(q, SEEN | SIGNED);
+                }
+                s.engine = crate::engine::Engine::default();
+                s.engine.now = 600 * SEC;
+                s.nodes[p as usize].announce = Default::default();
+                s.on_ihave(&ids, x as u32, p);
+                s.on_ihave(&ids, x as u32, q);
+                s.end = 602 * SEC;
+                while let Some(e) = s.engine.pop(s.end) {
+                    let fallback = e.kind == Kind::Graft && (e.b, e.c) == (q, x as u32);
+                    fallbacks += f64::from(u8::from(fallback));
+                    s.dispatch(e);
+                }
+                assert!(ids.iter().all(|&m| s.seen(m, x as u32)));
+            }
+            fallbacks / 40.0 / f64::from(messages)
+        };
+        let (alone, five) = (run(1), run(5));
+        println!("fallback GRAFTs per message: {alone} alone, {five} in a burst of five");
+        assert!(alone < 0.5 && five > 0.5, "{alone} {five}");
+    }
+
+    #[test]
+    fn a_session_acknowledges_an_origin_key_once() {
+        let mut s = Sim::new(Config::t1(false));
+        s.engine = crate::engine::Engine::default();
+        let (x, y) = (20u32, s.nodes[20].links[0].peer);
+        let sent = |s: &Sim| {
+            let rows = s.accounts[x as usize].frames.iter();
+            rows.map(|r| r[Frame::KeyCache as usize]).sum::<f64>()
+        };
+        for _ in 0..3 {
+            s.key_cache_reply(x, y, IDENT, 7, 1.0);
+        }
+        assert_eq!(sent(&s), KEY_CACHE_CONTROL as f64);
+        // A second key before the tick shares the frame.
+        s.key_cache_reply(x, y, IDENT, 8, 1.0);
+        assert_eq!(sent(&s), (KEY_CACHE_CONTROL + MESSAGE_ID) as f64);
+        // A new session starts without keys.
+        let c = std::mem::replace(&mut s.nodes[x as usize].links[0].conn, NIL);
+        s.close_conn(c);
+        s.key_cache_reply(x, y, IDENT, 7, 1.0);
+        assert_eq!(sent(&s), (2 * KEY_CACHE_CONTROL + MESSAGE_ID) as f64);
+    }
+
     fn eager_peers(s: &Sim, x: u32) -> Vec<u32> {
         let on = |l: &&crate::sim::Link| l.is_eager(APP);
         s.mesh(x).iter().filter(on).map(|l| l.peer).collect()
@@ -1209,10 +1570,8 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_stops_at_informed_receivers_and_skips_an_empty_store() {
+    fn a_snapshot_stops_at_informed_receivers() {
         let mut s = sim(Scenario::Step2, 0.0);
-        s.publish_snapshot(0);
-        assert!(s.floods.is_empty());
         for n in &mut s.nodes {
             n.revoked = 1;
         }

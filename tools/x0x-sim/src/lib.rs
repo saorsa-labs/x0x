@@ -13,6 +13,7 @@ pub mod gossip;
 pub mod json;
 pub mod metrics;
 pub mod queue;
+pub mod quic;
 pub mod report;
 pub mod rng;
 pub mod sim;
