@@ -123,7 +123,6 @@ async fn withdrawn_tombstone_compacts_commit_log_and_preserves_state_and_commits
     .await?;
     assert_eq!(status, StatusCode::OK, "withdraw failed: {withdraw_body}");
 
-    // In-memory tombstone is compacted to the single final withdrawal commit.
     let mem = state
         .named_groups
         .read()
@@ -149,7 +148,6 @@ async fn withdrawn_tombstone_compacts_commit_log_and_preserves_state_and_commits
     final_retained.commit.verify_structure()?;
     assert!(final_retained.roster_root_consistent());
 
-    // Persisted disk state matches the compacted tombstone.
     let reloaded =
         load_named_groups_merged(&state.named_groups_path, &state.home_suite_groups_path).await?;
     let on_disk = reloaded
@@ -159,7 +157,6 @@ async fn withdrawn_tombstone_compacts_commit_log_and_preserves_state_and_commits
     assert_eq!(on_disk.commit_log.len(), 1);
     assert_eq!(on_disk.commit_log[0].commit, final_retained.commit);
 
-    // GET /groups/:id/state still reports the exact verified terminal state.
     let (state_status, state_body) =
         get_json(&app, &session, &format!("/groups/{group_id}/state")).await?;
     assert_eq!(state_status, StatusCode::OK, "{state_body}");
@@ -175,7 +172,6 @@ async fn withdrawn_tombstone_compacts_commit_log_and_preserves_state_and_commits
         x0x::groups::compute_roster_root(&mem.members_v2)
     );
 
-    // GET /groups/:id/state/commits serves only the final withdrawal commit and verifies it.
     let (commits_status, commits_body) =
         get_json(&app, &session, &format!("/groups/{group_id}/state/commits")).await?;
     assert_eq!(commits_status, StatusCode::OK, "{commits_body}");
@@ -346,18 +342,15 @@ async fn expired_tombstones_are_removed_after_48h_freeing_memory_and_disk_while_
     let owner_kp = state.agent.identity().agent_keypair();
     let now_ms = now_millis_u64();
 
-    // 1. Live group untouched even when its updated_at is older than 48h.
     let live = build_multi_commit_group(owner_kp, "m7-live", now_ms - 72 * HOUR_MS, 3)?;
     let live_id = live.stable_group_id().to_string();
     assert_eq!(live.commit_log.len(), 4);
 
-    // 2. Withdrawn tombstone right at the 48h boundary (must NOT expire yet).
     let mut fresh = build_multi_commit_group(owner_kp, "m7-fresh-48h", now_ms - 50 * HOUR_MS, 2)?;
     fresh.seal_withdrawal(owner_kp, now_ms - 48 * HOUR_MS)?;
     let fresh_id = fresh.stable_group_id().to_string();
     assert_eq!(fresh.commit_log.len(), 1);
 
-    // 3. Withdrawn tombstone older than 48h (stored under two aliases + card cache + lock).
     let mut expired =
         build_multi_commit_group(owner_kp, "m7-expired-49h", now_ms - 55 * HOUR_MS, 2)?;
     expired.seal_withdrawal(owner_kp, now_ms - 48 * HOUR_MS - 1)?;
@@ -365,7 +358,6 @@ async fn expired_tombstones_are_removed_after_48h_freeing_memory_and_disk_while_
     let expired_alias = format!("alias-{expired_id}");
     assert_eq!(expired.commit_log.len(), 1);
 
-    // 4. Another expired tombstone whose membership lock is actively held (lock must not be pruned).
     let mut expired_held_lock =
         build_multi_commit_group(owner_kp, "m7-expired-held-lock", now_ms - 55 * HOUR_MS, 1)?;
     expired_held_lock.seal_withdrawal(owner_kp, now_ms - 49 * HOUR_MS)?;
@@ -382,7 +374,6 @@ async fn expired_tombstones_are_removed_after_48h_freeing_memory_and_disk_while_
     .await?;
     assert_eq!(outcome, AtomicWriteOutcome::Durable);
 
-    // Seed card cache and membership locks for expired groups.
     let expired_card = expired
         .to_signed_group_card_at(owner_kp, now_ms)?
         .expect("card");
@@ -393,11 +384,15 @@ async fn expired_tombstones_are_removed_after_48h_freeing_memory_and_disk_while_
         .insert(expired_id.clone(), expired_card);
     let _ = group_membership_lock(&state, &expired_id).await;
     let held_lock = group_membership_lock(&state, &held_lock_id).await;
+    let held_guard = held_lock.lock().await;
 
     let disk_size_before = tokio::fs::metadata(&state.named_groups_path).await?.len();
 
     let expired_count = expire_withdrawn_group_tombstones_at(&state, now_ms).await;
-    assert_eq!(expired_count, 2, "only the two >48h tombstones expire");
+    assert_eq!(
+        expired_count, 1,
+        "only the unlocked >48h tombstone expires; the held-lock group is deferred"
+    );
 
     let disk_size_after = tokio::fs::metadata(&state.named_groups_path).await?.len();
     assert!(
@@ -405,12 +400,14 @@ async fn expired_tombstones_are_removed_after_48h_freeing_memory_and_disk_while_
         "named_groups.json must shrink after tombstone expiry ({disk_size_after} < {disk_size_before})"
     );
 
-    // Memory checks.
     {
         let groups = state.named_groups.read().await;
         assert!(!groups.contains_key(&expired_id));
         assert!(!groups.contains_key(&expired_alias));
-        assert!(!groups.contains_key(&held_lock_id));
+        assert!(
+            groups.contains_key(&held_lock_id),
+            "expired tombstone whose membership lock is held must be deferred until unlocked"
+        );
 
         let kept_fresh = groups
             .get(&fresh_id)
@@ -426,7 +423,6 @@ async fn expired_tombstones_are_removed_after_48h_freeing_memory_and_disk_while_
         assert_eq!(kept_live.state_hash, live.state_hash);
     }
 
-    // Auxiliary cache and lock cleanup checks.
     assert!(!state
         .group_card_cache
         .read()
@@ -440,17 +436,15 @@ async fn expired_tombstones_are_removed_after_48h_freeing_memory_and_disk_while_
         );
         assert!(
             locks.contains_key(&held_lock_id),
-            "held membership lock (strong_count > 1) must not be pruned"
+            "held membership lock must remain until released"
         );
     }
-    drop(held_lock);
 
-    // Disk persistence consistency check.
     let reloaded =
         load_named_groups_merged(&state.named_groups_path, &state.home_suite_groups_path).await?;
     assert!(!reloaded.contains_key(&expired_id));
     assert!(!reloaded.contains_key(&expired_alias));
-    assert!(!reloaded.contains_key(&held_lock_id));
+    assert!(reloaded.contains_key(&held_lock_id));
     assert!(reloaded.contains_key(&fresh_id));
     assert_eq!(
         reloaded
@@ -460,6 +454,24 @@ async fn expired_tombstones_are_removed_after_48h_freeing_memory_and_disk_while_
             .len(),
         4
     );
+
+    drop(held_guard);
+    drop(held_lock);
+
+    assert_eq!(
+        expire_withdrawn_group_tombstones_at(&state, now_ms).await,
+        1,
+        "deferred tombstone must expire cleanly once its membership lock is released"
+    );
+    assert!(!state.named_groups.read().await.contains_key(&held_lock_id));
+    assert!(!state
+        .group_membership_locks
+        .read()
+        .await
+        .contains_key(&held_lock_id));
+    let reloaded_after_unlock =
+        load_named_groups_merged(&state.named_groups_path, &state.home_suite_groups_path).await?;
+    assert!(!reloaded_after_unlock.contains_key(&held_lock_id));
 
     // Expired tombstone returns 404 on /state and /state/commits; fresh tombstone still verifies.
     let app = m7_router(&state);
@@ -556,5 +568,229 @@ fn compact_loaded_withdrawn_tombstones_trims_legacy_tombstones_without_touching_
     let untouched_live = groups.get(&live_id).expect("live group");
     assert_eq!(untouched_live.commit_log.len(), 5);
     assert_eq!(*untouched_live, live);
+    Ok(())
+}
+
+#[tokio::test]
+async fn downgrade_quarantine_placeholder_older_than_48h_survives_tombstone_expiry() -> Result<()> {
+    let (state, _dir) = secure_endpoint_test_state().await?;
+    let owner_kp = state.agent.identity().agent_keypair();
+    let now_ms = now_millis_u64();
+    let old_ts = now_ms - 72 * HOUR_MS;
+
+    let mut unsupported = build_multi_commit_group(owner_kp, "m7-issue1604-quarantine", old_ts, 1)?;
+    unsupported.updated_at = old_ts;
+    let quarantined_id = unsupported.stable_group_id().to_string();
+
+    let mut normal_expired =
+        build_multi_commit_group(owner_kp, "m7-normal-expired-alongside-1604", old_ts, 1)?;
+    normal_expired.seal_withdrawal(owner_kp, now_ms - 49 * HOUR_MS)?;
+    let normal_expired_id = normal_expired.stable_group_id().to_string();
+
+    let mut odd_json = serde_json::to_value(&unsupported)?;
+    odd_json["policy"]["read_access"] = "future_read_mode_v99".into();
+    let saved = serde_json::json!({
+        quarantined_id.clone(): odd_json,
+        normal_expired_id.clone(): serde_json::to_value(&normal_expired)?,
+    });
+    tokio::fs::write(&state.named_groups_path, serde_json::to_vec(&saved)?).await?;
+
+    let mut loaded =
+        load_named_groups_merged(&state.named_groups_path, &state.home_suite_groups_path).await?;
+    assert_eq!(compact_loaded_withdrawn_tombstones(&mut loaded), 0);
+    let placeholder = loaded
+        .get(&quarantined_id)
+        .expect("#1604 placeholder loaded");
+    assert!(placeholder.withdrawn);
+    assert!(placeholder.downgrade_quarantined);
+    assert_eq!(
+        placeholder.updated_at, old_ts,
+        "quarantine exemption must not rely on bumping updated_at"
+    );
+
+    let outcome = persist_named_groups_mutation(&state, |groups| {
+        *groups = loaded.clone();
+        true
+    })
+    .await?;
+    assert_eq!(outcome, AtomicWriteOutcome::Durable);
+
+    // Reload after the placeholder itself has been saved (no Unknown variant left on disk)
+    // to prove the persisted downgrade_quarantined marker still exempts it across restarts.
+    let reloaded_before_expiry =
+        load_named_groups_merged(&state.named_groups_path, &state.home_suite_groups_path).await?;
+    assert!(
+        reloaded_before_expiry
+            .get(&quarantined_id)
+            .expect("persisted placeholder")
+            .downgrade_quarantined
+    );
+    {
+        let mut groups = state.named_groups.write().await;
+        *groups = reloaded_before_expiry;
+    }
+
+    assert_eq!(
+        expire_withdrawn_group_tombstones_at(&state, now_ms).await,
+        1,
+        "only the ordinary >48h withdrawn tombstone expires; the #1604 placeholder survives"
+    );
+
+    let mem = state.named_groups.read().await;
+    assert!(!mem.contains_key(&normal_expired_id));
+    let kept = mem
+        .get(&quarantined_id)
+        .expect("#1604 placeholder must survive tombstone expiry");
+    assert!(kept.withdrawn);
+    assert!(kept.downgrade_quarantined);
+    assert_eq!(kept.updated_at, old_ts);
+    drop(mem);
+
+    let reloaded_after_expiry =
+        load_named_groups_merged(&state.named_groups_path, &state.home_suite_groups_path).await?;
+    assert!(!reloaded_after_expiry.contains_key(&normal_expired_id));
+    let disk_kept = reloaded_after_expiry
+        .get(&quarantined_id)
+        .expect("#1604 placeholder must stay on disk after expiry");
+    assert!(disk_kept.withdrawn);
+    assert!(disk_kept.downgrade_quarantined);
+
+    let app = m7_router(&state);
+    let session = state.sessions.issue();
+    let pre_downgrade_card = unsupported
+        .to_signed_group_card_at(owner_kp, now_ms)?
+        .expect("public card");
+    let (imp_status, _) = post_json(
+        &app,
+        &session,
+        "/groups/cards/import",
+        serde_json::to_value(&pre_downgrade_card)?,
+    )
+    .await?;
+    assert_eq!(
+        imp_status,
+        StatusCode::CONFLICT,
+        "surviving #1604 placeholder must keep blocking card reinstall"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn retired_advertised_home_tombstone_survives_expiry_until_replacement_pointer_supersedes_it(
+) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let state = crate::server::routes::home::tests::owned_state(dir.path(), [0x67; 32]).await?;
+    let owner_kp = state
+        .agent
+        .identity()
+        .user_keypair()
+        .expect("owned state has user key");
+    let owner_id = owner_kp.user_id();
+    let sync = state.owner_sync.as_ref().expect("owned state wires sync");
+    crate::server::routes::sync::DaemonView::attach(sync, &state).await;
+
+    crate::server::routes::home::provision_home(&state).await;
+    let (advertised, _) = crate::server::routes::home::find_home(&state, &owner_id)
+        .await
+        .expect("initial Home provisioned");
+
+    sync.store()
+        .mint(
+            crate::owner_sync::SyncKind::HomePointer,
+            crate::owner_sync::HOME_POINTER_KEY,
+            &crate::owner_sync::SyncValue::HomePointer {
+                group_id: advertised.clone(),
+                policy: crate::server::routes::home::home_policy(&owner_id),
+                roster: vec![],
+                primary_agent: hex::encode(state.agent.agent_id().as_bytes()),
+                provisioned_at_ms: 1,
+            },
+            owner_kp,
+            state.agent.machine_id(),
+        )
+        .await?;
+
+    let app = m7_router(&state);
+    let (w_status, w_body) = post_json(
+        &app,
+        &state.api_token,
+        &format!("/groups/{advertised}/state/withdraw"),
+        serde_json::json!({}),
+    )
+    .await?;
+    assert_eq!(w_status, StatusCode::OK, "Home withdraw failed: {w_body}");
+
+    let withdrawn_at = state
+        .named_groups
+        .read()
+        .await
+        .get(&advertised)
+        .expect("withdrawn Home tombstone present")
+        .updated_at;
+
+    assert_eq!(
+        expire_withdrawn_group_tombstones_at(&state, withdrawn_at + 49 * HOUR_MS).await,
+        0,
+        "retired Home tombstone must not expire while stored Home pointer still names it"
+    );
+    assert!(
+        state
+            .named_groups
+            .read()
+            .await
+            .get(&advertised)
+            .is_some_and(|info| info.withdrawn),
+        "retired Home tombstone must remain in memory"
+    );
+    assert!(
+        crate::server::routes::home::effective_canonical_home(&state)
+            .await
+            .is_none(),
+        "stored pointer to retired Home must stay overridden after expiry pass"
+    );
+
+    crate::server::routes::home::provision_home(&state).await;
+    let (replacement, replacement_info) = crate::server::routes::home::find_home(&state, &owner_id)
+        .await
+        .expect("replacement Home must be provisioned after expiry pass");
+    assert_ne!(replacement, advertised);
+    assert!(!replacement_info.withdrawn);
+
+    let replacement_pointer = crate::owner_sync::SyncValue::HomePointer {
+        group_id: replacement.clone(),
+        policy: replacement_info.policy.clone(),
+        roster: vec![],
+        primary_agent: hex::encode(state.agent.agent_id().as_bytes()),
+        provisioned_at_ms: withdrawn_at + 50 * HOUR_MS,
+    };
+    assert!(
+        sync.should_mint_home_pointer(&replacement_pointer).await,
+        "replacement Home pointer must be mintable over the older retired Home pointer"
+    );
+
+    sync.store()
+        .mint(
+            crate::owner_sync::SyncKind::HomePointer,
+            crate::owner_sync::HOME_POINTER_KEY,
+            &replacement_pointer,
+            owner_kp,
+            state.agent.machine_id(),
+        )
+        .await?;
+    assert_eq!(
+        sync.canonical_home()
+            .await
+            .map(|home| home.group_id)
+            .as_deref(),
+        Some(replacement.as_str())
+    );
+
+    assert_eq!(
+        expire_withdrawn_group_tombstones_at(&state, withdrawn_at + 49 * HOUR_MS).await,
+        1,
+        "once superseded by the replacement Home pointer, the old retired Home tombstone expires"
+    );
+    assert!(!state.named_groups.read().await.contains_key(&advertised));
+    assert!(state.named_groups.read().await.contains_key(&replacement));
     Ok(())
 }

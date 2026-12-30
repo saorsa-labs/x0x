@@ -4477,10 +4477,13 @@ commits — paired with the roster projection it effected:
 - `GET /groups/:id/state/commits?from_revision=0&limit=100` —
   **members only while live** (retained roster projections are member content,
   so this does *not* use `/state`'s public-projection gate). While a withdrawn
-  local tombstone is retained (for 48 hours after withdrawal), its commit log
-  is compacted to **only the final signed withdrawal commit** (pre-withdrawal
-  commits are dropped; the final commit remains readable so callers and peers
-  can verify the withdrawal without retaining full pre-delete history). After
+  local tombstone is retained (for 48 hours after withdrawal, except `#1604`
+  downgrade-quarantine placeholders and a retired Home still named by the
+  stored owner-sync `("home")` pointer), its commit log is compacted to **only
+  the final signed withdrawal commit** when present (pre-withdrawal commits
+  are dropped; card-only withdrawal stubs hold no commit, while member and
+  owner tombstones keep the final commit readable so callers and peers can
+  verify the withdrawal without retaining full pre-delete history). After
   the 48-hour retention window expires, the tombstone is removed from memory
   and disk and `/groups/:id`, `/groups/:id/state`, and
   `/groups/:id/state/commits` return `404`.

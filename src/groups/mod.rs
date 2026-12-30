@@ -794,6 +794,12 @@ pub struct GroupInfo {
     /// non-member stub, re-checked at event time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stub_delegated_authority: Option<StubDelegatedAuthority>,
+    /// #1604 / ADR-0085: local-only marker set on inert downgrade-quarantine
+    /// placeholders created when a saved group holds an unknown variant after
+    /// downgrade. Persisted so the placeholder remains exempt from 48-hour
+    /// withdrawn-tombstone expiry across subsequent saves and restarts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub downgrade_quarantined: bool,
 
     /// Counts deep clones of this record in tests.
     #[cfg(test)]
@@ -1193,6 +1199,7 @@ impl GroupInfo {
             max_minted_delegation_expires_at: None,
             minted_delegations: BTreeMap::new(),
             stub_delegated_authority: None,
+            downgrade_quarantined: false,
             #[cfg(test)]
             clone_probe: CloneProbe::default(),
         };
@@ -2109,7 +2116,7 @@ impl GroupInfo {
     /// certificate carry bytes) and non-terminal admission/recovery caches are
     /// cleared. Returns `true` when any field changed.
     pub fn compact_withdrawn_tombstone(&mut self) -> bool {
-        if !self.withdrawn {
+        if !self.withdrawn || self.downgrade_quarantined {
             return false;
         }
         let mut changed = false;
@@ -2124,10 +2131,7 @@ impl GroupInfo {
             .find(|rc| rc.commit.withdrawn)
             .cloned();
         let expected_len = usize::from(final_commit.is_some());
-        let log_needs_compaction = self.commit_log.len() != expected_len
-            || final_commit
-                .as_ref()
-                .is_some_and(|fc| self.commit_log.first() != Some(fc));
+        let log_needs_compaction = self.commit_log.len() != expected_len;
         if log_needs_compaction || self.commit_log.capacity() > expected_len {
             self.commit_log = final_commit.into_iter().collect();
             if log_needs_compaction {
@@ -2138,12 +2142,12 @@ impl GroupInfo {
             self.join_requests.clear();
             changed = true;
         }
-        if !self.issued_invite_secrets.is_empty() || self.issued_invite_secrets.capacity() > 0 {
+        if self.issued_invite_secrets.capacity() > 0 {
             let was_non_empty = !self.issued_invite_secrets.is_empty();
             self.issued_invite_secrets = HashSet::new();
             changed |= was_non_empty;
         }
-        if !self.issued_invites.is_empty() || self.issued_invites.capacity() > 0 {
+        if self.issued_invites.capacity() > 0 {
             let was_non_empty = !self.issued_invites.is_empty();
             self.issued_invites = HashMap::new();
             changed |= was_non_empty;
