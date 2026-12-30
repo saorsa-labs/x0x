@@ -402,12 +402,14 @@ Direct HTTP requests need `Authorization: Bearer <token>` too.
 ### 5.2 Commands
 
 The CLI defaults to Text. Every capture must request `--json`; changing
-the filename extension does not change the output format. The helper below
-runs `x0x diagnostics gossip --json`, `x0x diagnostics transport --json`,
-and `x0x health --json` at both endpoints, preserves their responses and
-ranks **t1−t0** topic EAGER bytes. It also supplies the name map (§5.3).
+the filename extension does not change the output format. The helper reads
+`GET /diagnostics/gossip`, `x0x diagnostics transport --json` and
+`x0x health --json` at t0 and t1, preserves the responses and ranks **t1−t0**
+topic EAGER bytes. It also supplies the name map (§5.3). It reads all pages of
+the gossip endpoint over HTTP, because `x0x diagnostics gossip` returns only the
+first page of topics.
 
-This recipe ships in-repo as `scripts/capture-egress.py` (`--window-secs` /
+The helper is `scripts/capture-egress.py` (`--window-secs` /
 `--out-dir` flags; extra topic names remain positional). Run it from a new
 evidence directory. Requires Python 3 and `x0x` on PATH. Install the BLAKE3
 helper and run:
@@ -426,107 +428,6 @@ py -3 -m venv .venv
 .\.venv\Scripts\python.exe C:\path\to\x0x\scripts\capture-egress.py
 ```
 
-```python
-import json
-import subprocess
-import sys
-import time
-from pathlib import Path
-from blake3 import blake3
-
-TOPICS = """
-x0x.identity.announce.v2
-x0x.machine.announce.v2
-x0x.machine.announce.v3
-x0x.user.announce.v2
-x0x.revocation.v1
-x0x.revocation.v2
-x0x.move.activation.v1
-x0x/dm/v1/bus
-x0x/caps/v1
-x0x/caps/v2/digest
-x0x/caps/v1/request/targeted-v2
-x0x/caps/v1/response/targeted-v2
-x0x/announce/v2/blob
-x0x.discovery.groups
-x0x.groups.public.v1
-x0x/announce/v3/blob
-x0x/release
-""".split() + sys.argv[1:]
-def topic_hex8(name):
-    # DM inbox names already contain the full raw TopicId, not an entity name.
-    prefix = "x0x/dm/v1/inbox/"
-    if name.startswith(prefix):
-        raw_hex = name[len(prefix):]
-        if len(raw_hex) != 64 or len(bytes.fromhex(raw_hex)) != 32:
-            raise ValueError("Inbox name must end in its full 32-byte topic hex")
-        return raw_hex[:16].lower()
-    return blake3(name.encode("utf-8")).hexdigest()[:16]
-
-
-NAMES = {topic_hex8(t): t for t in TOPICS}
-Path("topic-names.json").write_text(json.dumps(NAMES, indent=2), encoding="utf-8")
-
-
-def snapshot(label):
-    result = {}
-    for name, args in (("gossip", ["diagnostics", "gossip"]),
-                       ("transport", ["diagnostics", "transport"]),
-                       ("health", ["health"])):
-        raw = subprocess.check_output(["x0x", *args, "--json"], encoding="utf-8")
-        obj = json.loads(raw)  # Reject errors/Text output rather than treating as zero.
-        if obj.get("ok") is False:
-            raise RuntimeError(f"{name} failed: {obj}")
-        Path(f"{name}-{label}.json").write_text(raw, encoding="utf-8")
-        result[name] = obj.get("data", obj)
-    result["epoch"] = time.time()
-    result["monotonic"] = time.monotonic()
-    Path(f"{label}.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
-    return result
-
-
-def checked_delta(before, after, label):
-    if after < before:
-        raise RuntimeError(f"Counter reset: {label}; reject/restart window")
-    return after - before
-
-
-a = snapshot("t0")
-time.sleep(1200)  # Idle: no publishes or extra subscriptions during this interval.
-b = snapshot("t1")
-dt = b["monotonic"] - a["monotonic"]
-uptime_delta = b["health"]["uptime_secs"] - a["health"]["uptime_secs"]
-if dt < 300 or abs(uptime_delta - dt) > 5:
-    raise RuntimeError("Restart or invalid timing: reject/restart window")
-for sample in (a, b):
-    p = sample["gossip"]["participation"]
-    if (p["mode"] != "leaf" or p["reason"] != "default_leaf"
-            or p["passthrough_refresh_runs"] != 0 or sample["health"]["peers"] == 0):
-        raise RuntimeError("Not a usable default Leaf window")
-for key in ("epidemic_forward_bytes", "epidemic_forward_msgs", "relay_bytes",
-            "relay_msgs", "unsubscribed_refused_frames", "passthrough_refresh_runs"):
-    d = checked_delta(a["gossip"]["participation"][key],
-                      b["gossip"]["participation"][key], key)
-    if key.endswith("_bytes"):
-        print(f"{key}: {d / dt / 1024:.2f} KiB/s; {d / dt * 60 / 1e6:.2f} MB/min")
-old = a["gossip"]["pubsub_stages"]["outbound_by_topic"]
-new = b["gossip"]["pubsub_stages"]["outbound_by_topic"]
-rows = []
-for topic in old.keys() | new.keys():
-    before, after = old.get(topic, {}), new.get(topic, {})
-    if topic in old and topic not in new:
-        raise RuntimeError("Topic counters disappeared: reject/restart window")
-    for kind in before.keys() | after.keys():
-        for metric in ("bytes", "msgs"):
-            checked_delta(before.get(kind, {}).get(metric, 0),
-                          after.get(kind, {}).get(metric, 0), f"{topic}/{kind}/{metric}")
-    delta = checked_delta(before.get("eager", {}).get("bytes", 0),
-                          after.get("eager", {}).get("bytes", 0), topic)
-    rows.append((delta, topic, NAMES.get(topic, "unknown-hex")))
-for delta, topic, name in sorted(rows, reverse=True)[:8]:
-    print(f"{delta:12d} bytes  {delta / dt / 1024:9.2f} KiB/s  {topic}  {name}")
-```
-
 Retain the console output with the JSON. Reject and restart the entire
 window on daemon restart, any counter reset/disappearance, CLI failure, or
 invalid JSON. A restart can grow counters past t0 again, so nonnegative
@@ -536,8 +437,9 @@ samples cannot establish mode/peer continuity throughout; discard a run if
 logs show a mode change or isolation between samples. A newly appearing
 topic may use zero at t0 only within a confirmed uninterrupted run.
 
-Equivalent HTTP: `GET /diagnostics/gossip`, `GET /diagnostics/transport`,
-`GET /health`, with the same timing and validation rules.
+Equivalent HTTP: all pages of `GET /diagnostics/gossip`,
+`GET /diagnostics/transport` and `GET /health`, with the same timing and
+validation rules.
 
 ### 5.3 Counters to delta
 
@@ -545,7 +447,7 @@ From `participation` (already subscription-aware):
 
 | field | meaning |
 |---|---|
-| `epidemic_forward_bytes` / `_msgs` | subscribed-topic outbound — **#504 primary** |
+| `epidemic_forward_bytes` / `_msgs` | EAGER forwards of other nodes' messages — **#504 primary**. Before XX-316 it was all subscribed-topic outbound |
 | `relay_bytes` / `_msgs` | unsubscribed forward — must stay ~0 on Leaf |
 | `unsubscribed_refused_frames` | C0 still live |
 | `passthrough_refresh_runs` | must stay 0 |

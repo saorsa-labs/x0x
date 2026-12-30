@@ -245,13 +245,22 @@ pub struct RelayMetering {
     /// EAGER forwards of other nodes' messages on topics this node
     /// subscribes to or publishes to. saorsa-gossip's origin meter
     /// (`outbound_publish_origin.relay_bytes`) mis-labels this as relay.
+    /// See [`Self::repair_bytes`] for the accuracy of the byte fields.
     pub epidemic_forward_bytes: u64,
     pub epidemic_forward_msgs: u64,
     /// EAGER sends of messages this node published itself.
     pub own_publish_bytes: u64,
     pub own_publish_msgs: u64,
-    /// IHAVE, IWANT, anti-entropy and IWANT-served EAGER on the same topics
-    /// as `epidemic_forward_bytes`, plus node-wide GRAFT and PRUNE.
+    /// IHAVE, IWANT, anti-entropy, and EAGER sent in reply to an IWANT or an
+    /// anti-entropy digest, on the same topics as `epidemic_forward_bytes`,
+    /// plus node-wide GRAFT and PRUNE.
+    ///
+    /// Message counts split by send cause and are exact on a node that does
+    /// not relay. saorsa-gossip meters the bytes of deferred IWANT replies
+    /// and anti-entropy pushes by message origin only, so those bytes stay in
+    /// `own_publish_bytes` or `epidemic_forward_bytes` once the node has
+    /// published or forwarded; until then they are here with their messages.
+    /// So `repair_bytes` can drop once, at the first publish or forward.
     pub repair_bytes: u64,
     pub repair_msgs: u64,
     pub relay_bytes_semantics: &'static str,
@@ -272,17 +281,27 @@ impl NodeOutboundMeters {
     pub(crate) fn from_stages(stages: &saorsa_gossip_pubsub::PubSubStageStatsSnapshot) -> Self {
         let origin = &stages.outbound_publish_origin;
         let causes = &stages.eager_send_causes;
+        let own_publish_msgs = causes
+            .publish_fanout
+            .saturating_add(causes.publish_targeted)
+            .saturating_add(causes.stranded_publish_retry);
+        let forward_msgs = causes.relay_forward;
+        // The origin meters also hold anti-entropy pushes and deferred IWANT
+        // replies, whose causes carry no origin. With no publish (or forward)
+        // send, all bytes of that origin are such repair sends.
         let mut meters = Self {
-            own_publish_bytes: origin.local_bytes,
-            own_publish_msgs: causes
-                .publish_fanout
-                .saturating_add(causes.publish_targeted)
-                .saturating_add(causes.stranded_publish_retry),
-            forward_bytes: origin.relay_bytes,
-            forward_msgs: causes
-                .relay_forward
-                .saturating_add(causes.anti_entropy_push)
-                .saturating_add(causes.iwant_reply_deferred_retry),
+            own_publish_bytes: if own_publish_msgs == 0 {
+                0
+            } else {
+                origin.local_bytes
+            },
+            own_publish_msgs,
+            forward_bytes: if forward_msgs == 0 {
+                0
+            } else {
+                origin.relay_bytes
+            },
+            forward_msgs,
             ..Self::default()
         };
         for kind in ["graft", "prune"] {
@@ -295,7 +314,7 @@ impl NodeOutboundMeters {
     }
 }
 
-/// Split non-relay EAGER traffic into `(own, forwarded, served on IWANT)`.
+/// Split non-relay EAGER traffic into `(own, forwarded, served as repair)`.
 fn split_eager(eager: u64, own: u64, forwarded: u64) -> (u64, u64, u64) {
     let own = own.min(eager);
     let forwarded = forwarded.min(eager - own);
@@ -319,11 +338,11 @@ impl RelayMetering {
     }
 
     /// Re-split the non-relay EAGER traffic by message origin, which the
-    /// per-topic meters cannot tell apart. The origin meters are node-wide
-    /// and do not count IWANT serves, so what they leave over is repair.
+    /// per-topic meters cannot tell apart. What the node-wide publish and
+    /// forward meters leave over is repair.
     ///
-    /// Exact while `relay_bytes` is zero. On a relaying node the forwards
-    /// include relayed topics, so `epidemic_forward_bytes` is an upper bound.
+    /// Those meters include relayed topics, so on a node with `relay_bytes`
+    /// above zero the forwards are an upper bound and repair a lower bound.
     #[must_use]
     pub(crate) fn split_by_origin(mut self, node: NodeOutboundMeters) -> Self {
         let (own, forwarded, served) = split_eager(

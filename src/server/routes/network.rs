@@ -12,7 +12,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -396,7 +396,11 @@ where
 }
 
 const LOSS_WINDOW: Duration = Duration::from_secs(60);
-const LOSS_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
+const LOSS_SAMPLE_INTERVAL: Duration = if cfg!(test) {
+    Duration::from_millis(50)
+} else {
+    Duration::from_secs(5)
+};
 const LOSS_MIN_SENT_PACKETS: u64 = 200;
 
 #[derive(Debug, Clone, Copy)]
@@ -417,8 +421,9 @@ impl From<&ant_quic::ConnectionTransportStats> for PathCounters {
 }
 
 impl PathCounters {
-    /// Counters restart with the connection generation, and also when QUIC
-    /// migrates to a new path within one generation.
+    /// ant-quic counts per connection, so the counters restart with the
+    /// generation and run on across a QUIC path migration. The counter checks
+    /// only keep the window subtraction from underflowing.
     fn continues(&self, earlier: &Self) -> bool {
         self.generation == earlier.generation
             && self.sent >= earlier.sent
@@ -453,23 +458,23 @@ impl PeerLossWindow {
         self.samples.push_back((now, counters));
     }
 
-    fn measure(&self, now: Instant, current: PathCounters) -> WindowedLoss {
-        if self
-            .samples
-            .back()
-            .is_none_or(|(_, last)| !current.continues(last))
-        {
-            return WindowedLoss::default();
-        }
-        let Some((_, base)) = self
+    /// Loss between the oldest and newest sample inside the window. Reads
+    /// only the sampler's own samples: a caller's reading can be older than
+    /// the newest sample, and would look like a counter restart. `generation`
+    /// is the caller's live connection; a replaced one has no window yet.
+    fn measure(&self, now: Instant, generation: Option<u64>) -> WindowedLoss {
+        let base = self
             .samples
             .iter()
-            .find(|(at, _)| now.saturating_duration_since(*at) <= LOSS_WINDOW)
-        else {
+            .find(|(at, _)| now.saturating_duration_since(*at) <= LOSS_WINDOW);
+        let (Some((_, base)), Some((_, newest))) = (base, self.samples.back()) else {
             return WindowedLoss::default();
         };
-        let sent = current.sent - base.sent;
-        let lost = current.lost - base.lost;
+        if newest.generation != generation {
+            return WindowedLoss::default();
+        }
+        let sent = newest.sent - base.sent;
+        let lost = newest.lost - base.lost;
         WindowedLoss {
             rate: (sent >= LOSS_MIN_SENT_PACKETS)
                 .then(|| (lost as f64 / sent as f64).clamp(0.0, 1.0)),
@@ -481,38 +486,47 @@ impl PeerLossWindow {
 
 type LossWindows = HashMap<ant_quic::PeerId, PeerLossWindow>;
 
+/// Forget disconnected peers and record `samples`. A connected peer whose
+/// stats were unavailable for one tick keeps its window.
 fn record_loss_samples(
     windows: &mut LossWindows,
     now: Instant,
+    connected: &HashSet<ant_quic::PeerId>,
     samples: &[(ant_quic::PeerId, PathCounters)],
 ) {
-    windows.retain(|peer, _| samples.iter().any(|(sampled, _)| sampled == peer));
+    windows.retain(|peer, _| connected.contains(peer));
     for (peer, counters) in samples {
         windows.entry(*peer).or_default().record(now, *counters);
     }
 }
 
 struct LossSampler {
+    /// Keeps the allocation, so its address cannot be reused by another node
+    /// while this entry exists.
+    network: Weak<x0x::network::NetworkNode>,
     task: tokio::task::JoinHandle<()>,
     windows: Arc<Mutex<LossWindows>>,
 }
 
-/// One sampler per local node, keyed by its transport peer id.
-static LOSS_SAMPLERS: LazyLock<Mutex<HashMap<ant_quic::PeerId, LossSampler>>> =
-    LazyLock::new(Mutex::default);
+/// One sampler per `NetworkNode`, keyed by its address. A peer id would not
+/// do: a node restarted in this process keeps it.
+static LOSS_SAMPLERS: LazyLock<Mutex<HashMap<usize, LossSampler>>> = LazyLock::new(Mutex::default);
 
 /// The loss windows of `network`, starting its sampler on first use so a
 /// daemon nobody asks for diagnostics does no extra work.
 fn loss_windows(network: &Arc<x0x::network::NetworkNode>) -> Arc<Mutex<LossWindows>> {
     let mut samplers = LOSS_SAMPLERS.lock().unwrap_or_else(PoisonError::into_inner);
-    samplers.retain(|_, sampler| !sampler.task.is_finished());
-    let sampler = samplers.entry(network.peer_id()).or_insert_with(|| {
-        let windows = Arc::new(Mutex::new(LossWindows::new()));
-        LossSampler {
-            task: tokio::spawn(sample_loss(Arc::downgrade(network), Arc::clone(&windows))),
-            windows,
-        }
-    });
+    samplers.retain(|_, sampler| sampler.network.strong_count() > 0 && !sampler.task.is_finished());
+    let sampler = samplers
+        .entry(Arc::as_ptr(network) as usize)
+        .or_insert_with(|| {
+            let windows = Arc::new(Mutex::new(LossWindows::new()));
+            LossSampler {
+                network: Arc::downgrade(network),
+                task: tokio::spawn(sample_loss(Arc::downgrade(network), Arc::clone(&windows))),
+                windows,
+            }
+        });
     Arc::clone(&sampler.windows)
 }
 
@@ -524,15 +538,17 @@ async fn sample_loss(network: Weak<x0x::network::NetworkNode>, windows: Arc<Mute
         let Some(network) = network.upgrade() else {
             return;
         };
+        let connected: HashSet<_> = network.connected_peers().await.into_iter().collect();
         let mut samples = Vec::new();
-        for peer in network.connected_peers().await {
-            if let Some(stats) = network.connection_transport_stats(peer).await {
-                samples.push((peer, PathCounters::from(&stats)));
+        for peer in &connected {
+            if let Some(stats) = network.connection_transport_stats(*peer).await {
+                samples.push((*peer, PathCounters::from(&stats)));
             }
         }
         record_loss_samples(
             &mut windows.lock().unwrap_or_else(PoisonError::into_inner),
             Instant::now(),
+            &connected,
             &samples,
         );
     }
@@ -614,7 +630,7 @@ pub(in crate::server) async fn connectivity_diagnostics(
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
                             .get(&peer_id)
-                            .map(|window| window.measure(Instant::now(), stats.into()))
+                            .map(|window| window.measure(Instant::now(), stats.generation))
                     })
                     .unwrap_or_default();
                 let mut row = match transport_stats {
@@ -950,7 +966,9 @@ async fn bandwidth_diagnostics(
     bandwidth
 }
 
-const GOSSIP_PAGE_DEFAULT_LIMIT: usize = 50;
+/// Keeps the default response of a busy node (300 topics, 75 peers) under
+/// 100 KB.
+const GOSSIP_PAGE_DEFAULT_LIMIT: usize = 20;
 const GOSSIP_PAGE_MAX_LIMIT: usize = 500;
 
 /// Paging of the per-topic and per-peer collections; totals are never paged.
@@ -981,8 +999,20 @@ fn outbound_bytes(row: &serde_json::Value) -> f64 {
         .sum()
 }
 
+/// Inbound counters of one class: `{ kind: { "bytes": n, .. } }`.
+fn inbound_bytes(row: &serde_json::Value) -> f64 {
+    row.as_object()
+        .into_iter()
+        .flat_map(|kinds| kinds.values())
+        .filter_map(|kind| kind["bytes"].as_f64())
+        .sum()
+}
+
+/// Sort key of an array row. A row with none of the known id fields, such as
+/// a plain string, sorts by its whole value so its place never depends on the
+/// order of the source collection.
 fn row_label(row: &serde_json::Value) -> String {
-    [
+    let label = [
         "name",
         "topic",
         "topic_id",
@@ -994,7 +1024,12 @@ fn row_label(row: &serde_json::Value) -> String {
     .filter_map(|field| row.get(*field))
     .map(ToString::to_string)
     .collect::<Vec<_>>()
-    .join(" ")
+    .join(" ");
+    if label.is_empty() {
+        row.to_string()
+    } else {
+        label
+    }
 }
 
 /// Applies one `offset`/`limit` window to every collection of a response.
@@ -1181,7 +1216,8 @@ impl GossipPager {
 /// drops under load.
 ///
 /// `limit` and `offset` page every per-topic and per-peer collection;
-/// `pubsub_stages_paging` reports what was cut.
+/// `pubsub_stages_paging` reports what was cut. Each request takes a new
+/// snapshot, so rows can move between pages.
 pub(in crate::server) async fn gossip_diagnostics(
     State(state): State<Arc<AppState>>,
     axum::extract::Query(query): axum::extract::Query<GossipDiagnosticsQuery>,
@@ -1222,11 +1258,11 @@ pub(in crate::server) async fn gossip_diagnostics(
                 Ok(peers) => Some(peers.len()),
                 Err(_) => None,
             };
-            let caps_churn = caps_churn_diagnostics(
-                &serde_json::to_value(state.agent.gossip_inbound_by_topic().unwrap_or_default())
-                    .unwrap_or_else(|_| serde_json::json!({})),
-                &egress["outbound_by_topic_named"],
-            );
+            let mut inbound_by_topic =
+                serde_json::to_value(state.agent.gossip_inbound_by_topic().unwrap_or_default())
+                    .unwrap_or_else(|_| serde_json::json!({}));
+            let caps_churn =
+                caps_churn_diagnostics(&inbound_by_topic, &egress["outbound_by_topic_named"]);
             let bandwidth = bandwidth_diagnostics(&state, &egress["outbound_by_topic_named"]).await;
             let mut relay_fanout = state.agent.gossip_relay_fanout().unwrap_or_default();
             let mut recv_pump =
@@ -1236,6 +1272,7 @@ pub(in crate::server) async fn gossip_diagnostics(
             let mut pager = GossipPager::new(&query);
             pager.page_pubsub_stages(&mut pubsub_stages);
             pager.page_egress(&mut egress);
+            pager.page("inbound_by_topic", &mut inbound_by_topic, inbound_bytes);
             pager.page_at(
                 &mut relay_fanout,
                 "relay_fanout",
@@ -1299,10 +1336,7 @@ pub(in crate::server) async fn gossip_diagnostics(
                 "gossip_publish_zero_fanout": snap.publish_zero_fanout,
                 "pubsub_stages": pubsub_stages,
                 "pubsub_stages_paging": pager.metadata(),
-                "inbound_by_topic": state
-                    .agent
-                    .gossip_inbound_by_topic()
-                    .unwrap_or_default(),
+                "inbound_by_topic": inbound_by_topic,
                 "inbound_hop_local_control": state
                     .agent
                     .gossip_inbound_hop_local_control()
@@ -1735,7 +1769,7 @@ mod participation_diagnostics_tests {
             }
             let paging = &body["pubsub_stages_paging"];
             assert_eq!(paging["offset"], 0, "{paging}");
-            assert_eq!(paging["limit"], 50, "{paging}");
+            assert_eq!(paging["limit"], GOSSIP_PAGE_DEFAULT_LIMIT, "{paging}");
             assert!(paging["total"].is_u64(), "{paging}");
             assert_eq!(paging["truncated"], false, "{paging}");
             for collection in [
@@ -1748,6 +1782,7 @@ mod participation_diagnostics_tests {
                 "egress_budget.leaf_egress.by_topic_and_purpose",
                 "relay_fanout.lazy_msgs_by_topic",
                 "recv_pump.per_peer",
+                "inbound_by_topic",
             ] {
                 assert!(
                     paging["collections"][collection]["total"].is_u64(),
@@ -2910,99 +2945,128 @@ mod windowed_loss_tests {
         *START + Duration::from_secs(secs)
     }
 
+    fn window(samples: &[(u64, PathCounters)]) -> PeerLossWindow {
+        let mut window = PeerLossWindow::default();
+        for (secs, counters) in samples {
+            window.record(at(*secs), *counters);
+        }
+        window
+    }
+
     #[test]
     fn rate_needs_200_packets_in_the_window() {
-        let mut window = PeerLossWindow::default();
-        window.record(at(0), counters(1, 1_000, 500));
-        assert_eq!(
-            window.measure(at(5), counters(1, 1_199, 510)),
-            WindowedLoss {
-                rate: None,
-                sent: 199,
-                lost: 10
-            }
-        );
-        assert_eq!(
-            window.measure(at(5), counters(1, 1_200, 510)),
-            WindowedLoss {
-                rate: Some(0.05),
-                sent: 200,
-                lost: 10
-            }
-        );
+        for (sent, rate) in [(199, None), (200, Some(0.05))] {
+            let window = window(&[
+                (0, counters(1, 1_000, 500)),
+                (5, counters(1, 1_000 + sent, 510)),
+            ]);
+            assert_eq!(
+                window.measure(at(5), Some(1)),
+                WindowedLoss {
+                    rate,
+                    sent,
+                    lost: 10
+                }
+            );
+        }
     }
 
     #[test]
     fn late_loss_reports_clamp_the_rate_to_one() {
-        let mut window = PeerLossWindow::default();
-        window.record(at(0), counters(1, 1_000, 0));
-        let loss = window.measure(at(5), counters(1, 1_200, 300));
-        assert_eq!(loss.rate, Some(1.0));
-        assert_eq!(loss.lost, 300);
+        let window = window(&[(0, counters(1, 1_000, 0)), (5, counters(1, 1_200, 300))]);
+        let loss = window.measure(at(5), Some(1));
+        assert_eq!((loss.rate, loss.lost), (Some(1.0), 300));
+    }
+
+    /// The handler reads a peer's stats, the sampler then records newer ones,
+    /// and only then does the handler measure. Its older reading must not
+    /// erase the window.
+    #[test]
+    fn a_sample_recorded_during_a_request_keeps_the_window() {
+        let mut window = window(&[(0, counters(1, 1_000, 0)), (5, counters(1, 1_300, 3))]);
+        let read_by_handler = counters(1, 1_350, 3);
+        window.record(at(10), counters(1, 1_400, 4));
+        assert_eq!(
+            window.measure(at(10), read_by_handler.generation),
+            WindowedLoss {
+                rate: Some(0.01),
+                sent: 400,
+                lost: 4
+            }
+        );
     }
 
     #[test]
-    fn new_generation_or_path_restarts_the_window() {
+    fn restarted_counters_restart_the_window() {
         for restarted in [counters(2, 5_000, 900), counters(1, 10, 0)] {
-            let mut window = PeerLossWindow::default();
-            window.record(at(0), counters(1, 1_000, 500));
-            window.record(at(5), counters(1, 2_000, 800));
-            assert_eq!(window.measure(at(6), restarted), WindowedLoss::default());
-
+            let mut window = window(&[(0, counters(1, 1_000, 500)), (5, counters(1, 2_000, 800))]);
             window.record(at(10), restarted);
-            assert_eq!(window.samples.len(), 1);
-            let later = PathCounters {
-                sent: restarted.sent + 400,
-                lost: restarted.lost + 4,
-                ..restarted
-            };
-            assert_eq!(window.measure(at(15), later).rate, Some(0.01));
+            assert_eq!(
+                window.measure(at(10), restarted.generation),
+                WindowedLoss::default()
+            );
+            window.record(
+                at(15),
+                PathCounters {
+                    sent: restarted.sent + 400,
+                    lost: restarted.lost + 4,
+                    ..restarted
+                },
+            );
+            assert_eq!(
+                window.measure(at(15), restarted.generation).rate,
+                Some(0.01)
+            );
         }
+    }
+
+    #[test]
+    fn a_replaced_connection_does_not_inherit_the_window() {
+        let window = window(&[(0, counters(1, 0, 0)), (5, counters(1, 1_000, 500))]);
+        assert_eq!(window.measure(at(6), Some(2)), WindowedLoss::default());
     }
 
     #[test]
     fn an_old_burst_ages_out_of_the_window() {
-        let mut window = PeerLossWindow::default();
-        window.record(at(0), counters(1, 0, 0));
+        let mut window = window(&[(0, counters(1, 0, 0))]);
         for tick in 1..=12 {
             window.record(at(tick * 5), counters(1, 1_000 + tick * 100, 500));
         }
         assert_eq!(
-            window.measure(at(60), counters(1, 2_200, 500)).rate,
+            window.measure(at(60), Some(1)).rate,
             Some(500.0 / 2_200.0),
             "the burst is inside the window until it is 60 s old"
         );
         window.record(at(65), counters(1, 2_300, 500));
-        let live = window.measure(at(65), counters(1, 2_300, 500));
+        let live = window.measure(at(65), Some(1));
         assert_eq!((live.rate, live.lost), (Some(0.0), 0));
         assert!(window.samples.len() <= 13, "samples stay bounded");
     }
 
     #[test]
     fn no_recent_sample_reports_nothing() {
-        let mut window = PeerLossWindow::default();
         assert_eq!(
-            window.measure(at(0), counters(1, 9_000, 9)),
+            PeerLossWindow::default().measure(at(0), Some(1)),
             WindowedLoss::default()
         );
-        window.record(at(0), counters(1, 0, 0));
-        assert_eq!(
-            window.measure(at(61), counters(1, 9_000, 9)),
-            WindowedLoss::default()
-        );
+        let window = window(&[(0, counters(1, 0, 0)), (1, counters(1, 9_000, 9))]);
+        assert_eq!(window.measure(at(62), Some(1)), WindowedLoss::default());
     }
 
     #[test]
-    fn disconnected_peers_are_pruned() {
+    fn only_disconnected_peers_are_pruned() {
         let other = ant_quic::PeerId([8; 32]);
+        let both = HashSet::from([PEER, other]);
         let mut windows = LossWindows::new();
         record_loss_samples(
             &mut windows,
             at(0),
+            &both,
             &[(PEER, counters(1, 1, 0)), (other, counters(1, 1, 0))],
         );
-        assert_eq!(windows.len(), 2);
-        record_loss_samples(&mut windows, at(5), &[(PEER, counters(1, 2, 0))]);
+        record_loss_samples(&mut windows, at(5), &both, &[(PEER, counters(1, 2, 0))]);
+        assert_eq!(windows.len(), 2, "one missed reading keeps the window");
+        record_loss_samples(&mut windows, at(10), &HashSet::from([PEER]), &[]);
         assert_eq!(windows.keys().collect::<Vec<_>>(), [&PEER]);
     }
 
@@ -3022,51 +3086,56 @@ mod windowed_loss_tests {
         );
     }
 
-    #[tokio::test]
-    async fn connectivity_route_measures_a_live_peer() {
-        use tower::ServiceExt;
+    async fn loopback_agent(dir: &std::path::Path) -> Arc<x0x::Agent> {
+        Arc::new(
+            x0x::Agent::builder()
+                .with_machine_key(dir.join("machine.key"))
+                .with_agent_key(x0x::identity::AgentKeypair::generate().unwrap())
+                .with_agent_cert_path(dir.join("agent.cert"))
+                .with_contact_store_path(dir.join("contacts.json"))
+                .with_peer_cache_disabled()
+                .with_network_config(x0x::network::NetworkConfig {
+                    bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+                    bootstrap_nodes: Vec::new(),
+                    mdns_enabled: false,
+                    port_mapping_enabled: false,
+                    ..Default::default()
+                })
+                .build()
+                .await
+                .unwrap(),
+        )
+    }
 
-        async fn loopback_agent(dir: &std::path::Path) -> Arc<x0x::Agent> {
-            Arc::new(
-                x0x::Agent::builder()
-                    .with_machine_key(dir.join("machine.key"))
-                    .with_agent_key(x0x::identity::AgentKeypair::generate().unwrap())
-                    .with_agent_cert_path(dir.join("agent.cert"))
-                    .with_contact_store_path(dir.join("contacts.json"))
-                    .with_peer_cache_disabled()
-                    .with_network_config(x0x::network::NetworkConfig {
-                        bind_addr: Some("127.0.0.1:0".parse().unwrap()),
-                        bootstrap_nodes: Vec::new(),
-                        mdns_enabled: false,
-                        port_mapping_enabled: false,
-                        ..Default::default()
-                    })
-                    .build()
-                    .await
-                    .unwrap(),
-            )
-        }
+    /// A node restarted in one process keeps its peer id. It must not read
+    /// the windows of the node it replaced.
+    #[tokio::test]
+    async fn each_network_node_has_its_own_sampler() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = loopback_agent(dir.path()).await;
+        let second = loopback_agent(dir.path()).await;
+        let (first_node, second_node) = (first.network().unwrap(), second.network().unwrap());
+        assert_eq!(first_node.peer_id(), second_node.peer_id());
+
+        let windows = loss_windows(first_node);
+        assert!(Arc::ptr_eq(&windows, &loss_windows(first_node)));
+        assert!(!Arc::ptr_eq(&windows, &loss_windows(second_node)));
+        first.shutdown().await;
+        second.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn connectivity_route_measures_live_traffic() {
+        use tower::ServiceExt;
 
         let (dir, peer_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let agent = loopback_agent(dir.path()).await;
         let peer = loopback_agent(peer_dir.path()).await;
         let network = agent.network().unwrap();
         let peer_network = peer.network().unwrap();
+        let peer_id = peer_network.peer_id();
         let peer_addr = peer_network.node_status().await.unwrap().local_addr;
         network.connect_addr(peer_addr).await.unwrap();
-
-        let windows = loss_windows(network);
-        assert!(
-            Arc::ptr_eq(&windows, &loss_windows(network)),
-            "one sampler per node"
-        );
-        tokio::time::timeout(Duration::from_secs(20), async {
-            while windows.lock().unwrap().is_empty() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the sampler records the connected peer");
 
         let state = crate::server::routes::named_groups::tests::secure_endpoint_test_state_at(
             dir.path(),
@@ -3074,31 +3143,60 @@ mod windowed_loss_tests {
         )
         .await
         .unwrap();
-        let response = axum::Router::new()
+        let app = axum::Router::new()
             .route(
                 "/diagnostics/connectivity",
                 axum::routing::get(connectivity_diagnostics),
             )
-            .with_state(state)
-            .oneshot(
-                axum::http::Request::get("/diagnostics/connectivity")
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        let row = &body["per_peer_transport"][0];
-        assert_eq!(row["peer_id"], hex::encode(peer_network.peer_id().0));
-        assert!(row["packet_loss_rate"].is_number(), "{row}");
-        assert_eq!(row["window_secs"], 60);
-        assert!(row["window_sent_packets"].is_u64(), "{row}");
-        assert!(row["window_lost_packets"].is_u64(), "{row}");
-        assert!(row.get("windowed_packet_loss_rate").is_some(), "{row}");
+            .with_state(state);
+        let peer_row = || async {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::get("/diagnostics/connectivity")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let rows = body["per_peer_transport"].as_array().unwrap();
+            let id = hex::encode(peer_id.0);
+            rows.iter().find(|row| row["peer_id"] == id).cloned()
+        };
+
+        // The first request starts the sampler, so it cannot have a rate.
+        let first = peer_row().await.expect("the connected peer has a row");
+        assert!(first["windowed_packet_loss_rate"].is_null(), "{first}");
+        assert_eq!(first["window_secs"], 60);
+
+        let payload = vec![0u8; 32 * 1024];
+        let measured = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                network
+                    .send_direct(&peer_id, &agent.agent_id().0, &payload)
+                    .await
+                    .unwrap();
+                let row = peer_row().await.expect("the peer stays connected");
+                if !row["windowed_packet_loss_rate"].is_null() {
+                    return row;
+                }
+            }
+        })
+        .await
+        .expect("sent traffic must produce a windowed rate");
+        let sent = measured["window_sent_packets"].as_u64().unwrap();
+        let lost = measured["window_lost_packets"].as_u64().unwrap();
+        assert!(sent >= LOSS_MIN_SENT_PACKETS, "{measured}");
+        assert_eq!(
+            measured["windowed_packet_loss_rate"].as_f64().unwrap(),
+            (lost as f64 / sent as f64).min(1.0),
+            "{measured}"
+        );
         agent.shutdown().await;
         peer.shutdown().await;
     }
@@ -3157,11 +3255,11 @@ mod gossip_paging_tests {
         let mut pager = pager(None, None);
         pager.page_pubsub_stages(&mut stages);
 
-        assert_eq!(stages["outbound_by_topic"].as_object().unwrap().len(), 50);
-        assert_eq!(stages["peer_scores"].as_array().unwrap().len(), 50);
+        assert_eq!(stages["outbound_by_topic"].as_object().unwrap().len(), 20);
+        assert_eq!(stages["peer_scores"].as_array().unwrap().len(), 20);
         assert_eq!(
             stages["admission_state_by_peer"].as_object().unwrap().len(),
-            50
+            20
         );
         let nested: usize = stages["peer_scores_by_topic"]
             .as_object()
@@ -3169,7 +3267,7 @@ mod gossip_paging_tests {
             .values()
             .map(|peers| peers.as_object().unwrap().len())
             .sum();
-        assert_eq!(nested, 50, "limit counts (topic, peer) pairs, not topics");
+        assert_eq!(nested, 20, "limit counts (topic, peer) pairs, not topics");
         assert!(stages.to_string().len() * 10 < full.to_string().len());
         for summary in ["verify", "outbound_by_kind", "republish_per_peer_timeout"] {
             assert_eq!(stages[summary], full[summary], "{summary}");
@@ -3178,13 +3276,129 @@ mod gossip_paging_tests {
 
         let paging = pager.metadata();
         assert_eq!(paging["offset"], 0);
-        assert_eq!(paging["limit"], 50);
+        assert_eq!(paging["limit"], 20);
         assert_eq!(paging["total"], 74 * 40);
         assert_eq!(paging["truncated"], true);
         assert_eq!(
             paging["collections"]["pubsub_stages.outbound_by_topic"],
-            json!({ "total": 300, "returned": 50 })
+            json!({ "total": 300, "returned": 20 })
         );
+    }
+
+    /// The default page keeps a busy node's response under 100 KB. The rows
+    /// have the shape and size of a real Leaf with 325 topics and 73 peers;
+    /// 10 KB are left for the counters that are never paged.
+    #[test]
+    fn default_page_of_a_busy_node_stays_small() {
+        let topic = |i: usize| format!("{i:016x}");
+        let peer = |i: usize| format!("{:016x}", i * 7_919);
+        let kind = |label: &str| json!({ "label": label, "msgs": 109_999, "bytes": 1_786_856_123 });
+        let outbound = json!({
+            "eager": kind("eager"),
+            "ihave": kind("ihave"),
+            "iwant": kind("iwant"),
+            "anti_entropy": kind("anti_entropy"),
+        });
+        let score = 0.818_700_143_666_666_7;
+        let mut stages = json!({
+            "outbound_by_topic": {}, "ingress_by_topic": {}, "peer_scores_by_topic": {},
+            "admission_state_by_peer": {}, "validator": { "by_topic": {} },
+            "peer_scores": [], "peer_scores_v2": [], "topic_caches": [],
+        });
+        let mut egress = json!({
+            "subscribed_topics": [], "outbound_by_topic_named": [],
+            "egress_budget": { "leaf_egress": { "by_topic_and_purpose": [] } },
+        });
+        let mut recv_pump = json!({ "per_peer": {} });
+        let push = |rows: &mut serde_json::Value, row| rows.as_array_mut().unwrap().push(row);
+        for i in 0..325 {
+            stages["outbound_by_topic"][topic(i)] = outbound.clone();
+            push(
+                &mut egress["outbound_by_topic_named"],
+                json!({ "name": "x0x/announce/v3/blob", "names": ["x0x/announce/v3/blob"],
+                        "topic_id_hex8": topic(i), "outbound": outbound }),
+            );
+            for purpose in ["forward", "publish"] {
+                push(
+                    &mut egress["egress_budget"]["leaf_egress"]["by_topic_and_purpose"],
+                    json!({ "topic": vec![199; 32], "purpose": purpose, "admitted_bytes": 1_786_856_123,
+                            "demanded_bytes": 1_786_856_123, "refused_bytes": 0, "shed_bytes": 0 }),
+                );
+            }
+        }
+        for i in 0..43 {
+            let signer = json!({ "signer": "a".repeat(64), "msgs": 3_174, "max_overcount": 0,
+                                 "payload_replays": 0 });
+            stages["ingress_by_topic"][topic(i)] = json!({
+                "accepted_unique": 13_342, "distinct_signers_estimate": 128,
+                "payload_replay_dropped": 507, "top_signers": vec![signer; 8],
+            });
+            stages["validator"]["by_topic"][topic(i)] =
+                json!({ "deliver_only": 2_695, "dropped": 3_844, "lazy_forward": 1_263 });
+            push(
+                &mut stages["topic_caches"],
+                json!({ "topic": topic(i), "cache": { "evicted_by_age": 13_580, "evicted_by_bytes": 0,
+                        "evicted_by_count": 0, "msg_count": 8, "oldest_age_secs": 57,
+                        "total_bytes": 168_370 } }),
+            );
+            push(
+                &mut egress["subscribed_topics"],
+                json!({ "name": "x0x/dm/v1/inbox/".to_owned() + &"a".repeat(64),
+                        "topic_id_hex8": topic(i) }),
+            );
+        }
+        for i in 0..73 {
+            stages["admission_state_by_peer"][peer(i)] = json!({
+                "cooled_topics_count": 0, "recovery_probe_topics_count": 0,
+                "recovery_ready_topics_count": 0, "state": "alive", "suppressed_topics_count": 0,
+                "priority_queue_depths": { "bulk": 0, "critical": 0, "normal": 0 },
+            });
+            recv_pump["per_peer"][peer(i)] = json!({
+                "pubsub_produced": 109_999, "membership_produced": 109_999, "bulk_produced": 109_999,
+                "pubsub_dropped_full": 0, "membership_dropped_full": 0, "bulk_dropped_full": 0,
+                "last_seen_unix_ms": 1_798_000_000_000_u64,
+            });
+            for t in 0..25 {
+                stages["peer_scores_by_topic"][topic(t)][peer(i)] = json!({
+                    "cooldown_ms": null, "cooling_events": 0.0, "eager_eligible": true,
+                    "last_cool_at_unix_ms": null, "outbound_send_timeouts": 0.0,
+                    "recent_timeout_count": null, "role": "lazy", "score": score,
+                    "send_health": 1.0, "suppression_state": null,
+                });
+                push(
+                    &mut stages["peer_scores"],
+                    json!({ "cooling_events": 0.0, "eager_eligible": true, "iwant_response_rate": 0.8,
+                            "outbound_send_successes": score, "outbound_send_timeouts": 0.0,
+                            "peer_id": peer(i), "recency": score, "recovery_probes": 0.0,
+                            "recovery_successes": 0.0, "role": "lazy", "score": score,
+                            "send_health": 1.0, "topic": topic(t) }),
+                );
+                push(
+                    &mut stages["peer_scores_v2"],
+                    json!({ "gossiped": true, "graylisted": false, "p1_time_in_mesh_secs": score,
+                            "p2_first_deliveries": score, "p3b_delivery_deficit": score,
+                            "p4_invalid_messages": 0.0, "p7_behavioral_penalty": 0.0,
+                            "peer_id": peer(i), "publishable": true, "score": score,
+                            "topic_id": topic(t) }),
+                );
+            }
+        }
+        let size =
+            |stages: &serde_json::Value, egress: &serde_json::Value, pump: &serde_json::Value| {
+                let leaf_copy = &egress["egress_budget"]["leaf_egress"];
+                [stages, egress, leaf_copy, pump]
+                    .map(|value| value.to_string().len())
+                    .iter()
+                    .sum::<usize>()
+            };
+        assert!(size(&stages, &egress, &recv_pump) > 1_500_000);
+
+        let mut pager = pager(None, None);
+        pager.page_pubsub_stages(&mut stages);
+        pager.page_egress(&mut egress);
+        pager.page_at(&mut recv_pump, "recv_pump", "/per_peer", unweighted);
+        let paged = size(&stages, &egress, &recv_pump) + pager.metadata().to_string().len();
+        assert!(paged < 90_000, "default page is {paged} bytes");
     }
 
     #[test]
@@ -3215,6 +3429,146 @@ mod gossip_paging_tests {
             pager(Some(1), Some(1)).page("rows", rows, unweighted);
             assert_eq!(*rows, json!([{ "topic": "b" }]));
         }
+    }
+
+    #[test]
+    fn rows_without_id_fields_page_in_one_order() {
+        let mut forward = json!(["b", "a", "c"]);
+        let mut reverse = json!(["c", "b", "a"]);
+        for rows in [&mut forward, &mut reverse] {
+            pager(Some(1), Some(1)).page("rows", rows, unweighted);
+            assert_eq!(*rows, json!(["b"]));
+        }
+        let mut forward = json!([{ "port": 2 }, { "port": 1 }]);
+        let mut reverse = json!([{ "port": 1 }, { "port": 2 }]);
+        for rows in [&mut forward, &mut reverse] {
+            pager(Some(1), Some(0)).page("rows", rows, unweighted);
+            assert_eq!(*rows, json!([{ "port": 1 }]));
+        }
+    }
+
+    #[test]
+    fn inbound_classes_page_by_bytes() {
+        let kind = |bytes: u64| json!({ "eager": { "frames": 1, "bytes": bytes } });
+        let mut inbound = json!({ "caps": kind(5), "dm_bus": kind(9), "other": kind(7) });
+        let mut pager = pager(Some(2), None);
+        pager.page("inbound_by_topic", &mut inbound, inbound_bytes);
+        assert_eq!(keys(&inbound), ["dm_bus", "other"]);
+        assert_eq!(
+            pager.metadata()["collections"]["inbound_by_topic"],
+            json!({ "total": 3, "returned": 2 })
+        );
+    }
+
+    /// `limit` and `offset` work through the real route: the pages cover the
+    /// whole collection once, and derived objects still see all of it.
+    #[tokio::test]
+    async fn gossip_route_pages_every_topic_once() {
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Arc::new(
+            x0x::Agent::builder()
+                .with_machine_key(dir.path().join("machine.key"))
+                .with_agent_key(x0x::identity::AgentKeypair::generate().unwrap())
+                .with_agent_cert_path(dir.path().join("agent.cert"))
+                .with_contact_store_path(dir.path().join("contacts.json"))
+                .with_peer_cache_disabled()
+                .with_network_config(x0x::network::NetworkConfig {
+                    bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+                    bootstrap_nodes: Vec::new(),
+                    mdns_enabled: false,
+                    port_mapping_enabled: false,
+                    ..Default::default()
+                })
+                .build()
+                .await
+                .unwrap(),
+        );
+        let mut subscriptions = Vec::new();
+        for topic in 0..25 {
+            subscriptions.push(agent.subscribe(&format!("paging-{topic}")).await.unwrap());
+        }
+        let mut header = saorsa_gossip_types::MessageHeader::new(
+            saorsa_gossip_types::TopicId::from_entity(b"x0x/caps/v1"),
+            saorsa_gossip_types::MessageKind::Eager,
+            10,
+        );
+        header.msg_id = [3; 32];
+        let frame = postcard::to_stdvec(&saorsa_gossip_pubsub::GossipMessage {
+            header,
+            payload: Some(bytes::Bytes::from_static(b"caps")),
+            // The header is only read from a frame with ML-DSA-65 lengths.
+            signature: vec![0; 3309],
+            public_key: vec![0; 1952],
+        })
+        .unwrap();
+        agent
+            .handle_gossip_incoming_for_test(
+                saorsa_gossip_types::PeerId::new([13; 32]),
+                frame.into(),
+            )
+            .await;
+
+        let state = crate::server::routes::named_groups::tests::secure_endpoint_test_state_at(
+            dir.path(),
+            Arc::clone(&agent),
+        )
+        .await
+        .unwrap();
+        let app = axum::Router::new()
+            .route(
+                "/diagnostics/gossip",
+                axum::routing::get(gossip_diagnostics),
+            )
+            .with_state(state);
+        let get = |query: &'static str| {
+            let app = app.clone();
+            async move {
+                let request = axum::http::Request::get(format!("/diagnostics/gossip{query}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let body = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+                (status, body)
+            }
+        };
+
+        let (_, default_page) = get("").await;
+        let topics = &default_page["pubsub_stages_paging"]["collections"]["subscribed_topics"];
+        let total = topics["total"].as_u64().unwrap();
+        assert!(total >= 25, "{topics}");
+        assert_eq!(topics["returned"], 20);
+        assert_eq!(default_page["pubsub_stages_paging"]["truncated"], true);
+
+        let mut seen = Vec::new();
+        for query in [
+            "?limit=15",
+            "?limit=15&offset=15",
+            "?limit=15&offset=30",
+            "?limit=15&offset=45",
+        ] {
+            let (status, page) = get(query).await;
+            assert_eq!(status, StatusCode::OK);
+            for row in page["subscribed_topics"].as_array().unwrap() {
+                seen.push(row["topic_id_hex8"].as_str().unwrap().to_owned());
+            }
+        }
+        assert_eq!(seen.len() as u64, total);
+        assert_eq!(seen.iter().collect::<HashSet<_>>().len() as u64, total);
+
+        let (_, past_end) = get("?offset=400").await;
+        assert_eq!(past_end["inbound_by_topic"], json!({}));
+        assert_eq!(
+            past_end["caps_churn"]["inbound"]["eager"]["frames"], 1,
+            "derived objects are computed before paging"
+        );
+        assert_eq!(get("?limit=many").await.0, StatusCode::BAD_REQUEST);
+        agent.shutdown().await;
     }
 
     #[test]

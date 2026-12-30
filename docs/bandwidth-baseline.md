@@ -150,7 +150,9 @@ only at the sender (before encryption) and the recipient (after decryption).
 
 ## Running the analyser and harness
 
-Compare two `/diagnostics/gossip` snapshots:
+Compare two `/diagnostics/gossip` snapshots. Each must hold every topic, so
+save all pages of the endpoint (`scripts/gossip_diagnostics_pages.py`). The
+analyser refuses a single page:
 
 ```bash
 python3 scripts/bandwidth_baseline_analyze.py \

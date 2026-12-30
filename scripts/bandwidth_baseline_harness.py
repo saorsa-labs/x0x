@@ -30,6 +30,7 @@ REPO_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
 import bandwidth_baseline_analyze as analyzer  # noqa: E402
+import gossip_diagnostics_pages as pages  # noqa: E402
 
 NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -202,11 +203,13 @@ class LocalDaemon:
         raise RuntimeError(f"{self.name}: api-token not created within {timeout}s")
 
     def sample(self) -> dict[str, Any]:
-        g_code, gossip = http_get_json(
-            self.base, "/diagnostics/gossip", token=self._token, timeout=15.0
-        )
-        if g_code != 200 or not isinstance(gossip, dict):
-            raise RuntimeError(f"{self.name}: /diagnostics/gossip failed ({g_code})")
+        def fetch_gossip(path: str) -> dict[str, Any]:
+            code, body = http_get_json(self.base, path, token=self._token, timeout=15.0)
+            if code != 200 or not isinstance(body, dict):
+                raise RuntimeError(f"{self.name}: /diagnostics/gossip failed ({code})")
+            return body
+
+        gossip = pages.fetch_all(fetch_gossip, require=analyzer.TOPIC_COLLECTIONS)
         s_code, status = http_get_json(
             self.base, "/status", token=self._token, timeout=15.0
         )
