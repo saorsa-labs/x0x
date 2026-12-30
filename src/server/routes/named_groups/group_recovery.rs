@@ -392,6 +392,15 @@ struct ReseatBases {
     at: Instant,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct JoinCarryCacheKey {
+    group: String,
+    subject: String,
+    base_state_hash: String,
+    attempt_id: String,
+    from_revision: u64,
+}
+
 #[derive(Default)]
 struct S3Inner {
     /// Per group (stable ID): this node's own recovery as a subject.
@@ -407,8 +416,9 @@ struct S3Inner {
     /// Bounded per §11: at most `RECOVERY_LIST_CAP` subjects per group,
     /// each kept for `RECOVERY_LIST_TTL` from its last request.
     reseat_bases: HashMap<(String, String), ReseatBases>,
-    /// The join carry: one ATA per `(attempt_id, from_revision)` (§2).
-    join_carry: HashMap<(String, u64), AdminTerminalAttestation>,
+    /// The join carry: one ATA per `(group, subject, base_state_hash, attempt_id, from_revision)` (§2),
+    /// reused until [`s3::ATA_ARM_WINDOW`] expires.
+    join_carry: HashMap<JoinCarryCacheKey, AdminTerminalAttestation>,
     /// The §11 responder limits.
     responder: ResponderBudget,
     /// #1941: groups (stable ID) whose revocation marker is on disk; their
@@ -3670,9 +3680,21 @@ pub(super) async fn join_carry_attestation(
         refuse("signer_contained");
         return None;
     }
-    let cache_key = (attempt_id.to_string(), from_revision);
+    let subject_lower = member_hex.to_ascii_lowercase();
+    let cache_key = JoinCarryCacheKey {
+        group: info.stable_group_id().to_string(),
+        subject: subject_lower.clone(),
+        base_state_hash: base_state_hash.to_string(),
+        attempt_id: attempt_id.to_string(),
+        from_revision,
+    };
+    let window = u64::try_from(s3::ATA_ARM_WINDOW.as_millis()).unwrap_or(u64::MAX);
     {
         let mut inner = state.group_recovery.inner.lock().await;
+        let now = now_ms();
+        inner
+            .join_carry
+            .retain(|_, ata| now.saturating_sub(ata.fields.issued_at_ms) < window);
         if let Some(cached) = inner.join_carry.get(&cache_key).cloned() {
             return Some(cached);
         }
@@ -3705,7 +3727,7 @@ pub(super) async fn join_carry_attestation(
     let keypair = state.agent.identity().agent_keypair();
     let fields = AtaFields {
         group: info.stable_group_id().to_string(),
-        subject: member_hex.to_ascii_lowercase(),
+        subject: subject_lower,
         attested_by: local,
         signer_public_key: hex::encode(keypair.public_key().as_bytes()),
         from_revision,
@@ -4180,6 +4202,75 @@ async fn apply_kept_chain(
     ) else {
         return false;
     };
+    if chain.is_empty() {
+        // Every intervening link was applied by earlier segments; only the
+        // queued terminal remains, so arm the final segment ATA and replay it.
+        if terminal.revision != info.state_revision.saturating_add(1)
+            || terminal.prev_state_hash.as_deref() != Some(info.state_hash.as_str())
+        {
+            return false;
+        }
+        let local = local_hex(state);
+        let stable = info.stable_group_id().to_string();
+        let signer_revoked = match parse_raw(&ata.fields.attested_by) {
+            Some(raw) => agent_revoked(state, &AgentId(raw)).await,
+            None => true,
+        };
+        if ata
+            .verify_for_subject(
+                &stable,
+                &local,
+                info.state_revision,
+                &info.state_hash,
+                now_ms(),
+                signer_revoked,
+            )
+            .is_err()
+            || !ata.signer_verified_on(info)
+        {
+            return false;
+        }
+        if !ata.agrees_with(std::slice::from_ref(&terminal.state_hash)) {
+            set_view(
+                state,
+                &stable,
+                info.state_revision,
+                SubjectView::Reseat {
+                    cause: "attestation_conflict",
+                    recovery_ref: RecoveryRef::live_refs(info).into_iter().next(),
+                },
+            )
+            .await;
+            return false;
+        }
+        let owner_armed = info
+            .invite_lineage
+            .as_ref()
+            .and_then(|lineage| lineage.anchored_gap_refusal.as_ref())
+            .is_some_and(|record| {
+                record.reason == s3::OWNER_ATTESTED_GAP_REASON
+                    && info.state_revision < record.terminal_revision
+            });
+        if owner_armed
+            || armed_admin_ata(state, info).await.is_some()
+            || conflict_recorded(state, &stable).await
+        {
+            return false;
+        }
+        if !arm_in_place(state, group_key, info, ata.clone()).await {
+            return false;
+        }
+        let _ = Box::pin(super::apply_named_group_metadata_event(
+            state,
+            event,
+            AgentId(actor),
+            true,
+            None,
+        ))
+        .await;
+        retire_converged(state, group_key).await;
+        return true;
+    }
     if !Box::pin(apply_join_carry(
         state, group_key, &chain, &terminal, &event, ata,
     ))
@@ -4187,17 +4278,18 @@ async fn apply_kept_chain(
     {
         return false;
     }
-    let accepted = Box::pin(super::apply_named_group_metadata_event(
-        state,
-        event,
-        AgentId(actor),
-        true,
-        None,
-    ))
-    .await
-    .accepted;
+    if terminal.revision <= ata.fields.segment_terminal_revision {
+        let _ = Box::pin(super::apply_named_group_metadata_event(
+            state,
+            event,
+            AgentId(actor),
+            true,
+            None,
+        ))
+        .await;
+    }
     retire_converged(state, group_key).await;
-    accepted
+    true
 }
 
 /// #1661: this node's own seal (`MemberAdded` or `JoinRequestApproved`
@@ -7397,7 +7489,7 @@ fn check_reseat_invite(
     if invite
         .intended_joiner
         .as_deref()
-        .is_some_and(|joiner| !joiner.eq_ignore_ascii_case(local))
+        .is_none_or(|joiner| !joiner.eq_ignore_ascii_case(local))
     {
         return Err("invite_not_addressed");
     }
@@ -9761,9 +9853,13 @@ mod tests {
                 "the member's verified fetch signs exactly once"
             );
             assert!(
-                inner
-                    .join_carry
-                    .contains_key(&("real-attempt".to_string(), base.state_revision)),
+                inner.join_carry.contains_key(&JoinCarryCacheKey {
+                    group: base.stable_group_id().to_string(),
+                    subject: joiner_hex.to_ascii_lowercase(),
+                    base_state_hash: base.state_hash.clone(),
+                    attempt_id: "real-attempt".to_string(),
+                    from_revision: base.state_revision,
+                }),
                 "the carry ATA is cached for the real attempt"
             );
         }
@@ -9776,6 +9872,71 @@ mod tests {
         assert!(
             admin_attestation.is_some(),
             "the member's verified fetch carries its ATA"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn join_carry_cache_isolates_subjects_and_expires_past_arm_window() -> anyhow::Result<()>
+    {
+        let (state, _dir, key, base, links, terminal) =
+            carry_fixture("issue2373-carry-cache-isolation").await?;
+        let joiner_a = hex::encode(carry_joiner(&state)?.agent_id().as_bytes());
+        let joiner_b = hex::encode(carry_joiner(&state)?.agent_id().as_bytes());
+        assert_ne!(joiner_a, joiner_b);
+
+        let ata_a = carry(
+            &state,
+            &key,
+            &joiner_a,
+            &base,
+            &links,
+            &terminal,
+            "shared-attempt",
+        )
+        .await
+        .expect("first joiner receives a carry ATA");
+        assert_eq!(ata_a.fields.subject, joiner_a);
+
+        let ata_b = carry(
+            &state,
+            &key,
+            &joiner_b,
+            &base,
+            &links,
+            &terminal,
+            "shared-attempt",
+        )
+        .await
+        .expect("second joiner with same attempt_id receives its own carry ATA");
+        assert_eq!(
+            ata_b.fields.subject, joiner_b,
+            "joiner_b must not receive joiner_a's cached carry ATA"
+        );
+
+        let window = u64::try_from(s3::ATA_ARM_WINDOW.as_millis()).unwrap_or(u64::MAX);
+        let expired_ts = now_ms().saturating_sub(window.saturating_add(5_000));
+        {
+            let mut inner = state.group_recovery.inner.lock().await;
+            for cached in inner.join_carry.values_mut() {
+                cached.fields.issued_at_ms = expired_ts;
+            }
+            inner.responder.carry_per_member.clear();
+        }
+        let refreshed = carry(
+            &state,
+            &key,
+            &joiner_a,
+            &base,
+            &links,
+            &terminal,
+            "shared-attempt",
+        )
+        .await
+        .expect("expired carry ATA must be re-signed");
+        assert!(
+            refreshed.fields.issued_at_ms > expired_ts,
+            "expired cached carry ATA must not be served past ATA_ARM_WINDOW"
         );
         Ok(())
     }
@@ -10344,6 +10505,12 @@ mod tests {
         assert_eq!(
             check_reseat_invite(&seated, &authorisation, "stable", &subject_hex),
             Err("base_seats_subject")
+        );
+        let mut unaddressed = invite.clone();
+        unaddressed.intended_joiner = None;
+        assert_eq!(
+            check_reseat_invite(&unaddressed, &authorisation, "stable", &subject_hex),
+            Err("invite_not_addressed")
         );
     }
     /// The coverage marker for `POST /groups/:id/members/:agent_id/reseat`
@@ -15883,6 +16050,221 @@ mod tests {
                 links[1].commit.state_hash
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn apply_kept_chain_replays_terminal_when_remainder_is_empty() -> anyhow::Result<()> {
+        let (state, _dir) = super::super::tests::secure_endpoint_test_state().await?;
+        let local = local_hex(&state);
+        let owner = x0x::identity::AgentKeypair::generate()?;
+        let owner_hex = hex::encode(owner.agent_id().as_bytes());
+        let mut base = GroupInfo::new(
+            "kept-chain-empty-remainder".to_string(),
+            String::new(),
+            owner.agent_id(),
+            "7209".repeat(16),
+        );
+        base.seal_commit(&owner, 1_000)?;
+        let key = base.mls_group_id.clone();
+        let stable = base.stable_group_id().to_string();
+        state
+            .named_groups
+            .write()
+            .await
+            .insert(key.clone(), base.clone());
+        assert!(matches!(
+            super::super::save_named_groups_checked(&state).await?,
+            super::super::AtomicWriteOutcome::Durable
+        ));
+
+        let mut ahead = base.clone();
+        ahead.name = "rename-1".to_string();
+        ahead.seal_commit(&owner, 2_000)?;
+        ahead.name = "rename-2".to_string();
+        ahead.seal_commit(&owner, 3_000)?;
+        let links = links_after(&base, &ahead);
+        assert_eq!(links.len(), 2);
+
+        let mut joined = ahead.clone();
+        joined.add_member(
+            local.clone(),
+            x0x::groups::GroupRole::Member,
+            Some(owner_hex.clone()),
+            None,
+        );
+        joined.seal_commit(&owner, 4_000)?;
+        let terminal = joined
+            .commit_log
+            .last()
+            .map(|entry| entry.commit.clone())
+            .ok_or_else(|| anyhow::anyhow!("terminal"))?;
+        let event = super::super::NamedGroupMetadataEvent::MemberAdded {
+            group_id: stable.clone(),
+            revision: terminal.revision,
+            actor: owner_hex.clone(),
+            agent_id: local.clone(),
+            display_name: None,
+            treekem_commit_b64: None,
+            treekem_welcome_b64: None,
+            welcome_ref: None,
+            treekem_epoch: None,
+            treekem_key_package_hash: None,
+            member_joined_recovery: None,
+            member_recovery_history: Vec::new(),
+            certificate_b64: None,
+            owner_mandate: None,
+            reseat_mandate: None,
+            roster_certificates_b64: Vec::new(),
+            commit: Some(terminal.clone()),
+        };
+
+        let ata_seg1 = sign_ata(&owner, &local, &base, &links)?;
+        assert!(apply_join_carry(&state, &key, &links, &terminal, &event, &ata_seg1).await);
+        let at_seg1_end = state
+            .named_groups
+            .read()
+            .await
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("record after seg1"))?;
+        assert_eq!(at_seg1_end.state_revision, ahead.state_revision);
+        assert!(!at_seg1_end.has_active_member(&local));
+
+        let terminal_links = links_after(&ahead, &joined);
+        assert_eq!(terminal_links.len(), 1);
+        let ata_seg2 = sign_ata(&owner, &local, &at_seg1_end, &terminal_links)?;
+        assert!(
+            apply_kept_chain(&state, &key, &at_seg1_end, &ata_seg2).await,
+            "final segment with empty remainder must replay queued_terminal"
+        );
+        let final_info = state
+            .named_groups
+            .read()
+            .await
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("record after seg2"))?;
+        assert_eq!(final_info.state_revision, terminal.revision);
+        assert_eq!(final_info.state_hash, terminal.state_hash);
+        assert!(final_info.has_active_member(&local));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn apply_kept_chain_non_final_segment_preserves_verified_provisional_signer(
+    ) -> anyhow::Result<()> {
+        let (state, _dir) = super::super::tests::secure_endpoint_test_state().await?;
+        let local = local_hex(&state);
+        let owner = x0x::identity::AgentKeypair::generate()?;
+        let owner_hex = hex::encode(owner.agent_id().as_bytes());
+        let promoted = x0x::identity::AgentKeypair::generate()?;
+        let promoted_hex = hex::encode(promoted.agent_id().as_bytes());
+        let mut base = GroupInfo::new(
+            "kept-chain-provisional-seg1".to_string(),
+            String::new(),
+            owner.agent_id(),
+            "7309".repeat(16),
+        );
+        base.add_member(
+            promoted_hex.clone(),
+            x0x::groups::GroupRole::Member,
+            Some(owner_hex.clone()),
+            None,
+        );
+        base.seal_commit(&owner, 1_000)?;
+        let key = base.mls_group_id.clone();
+        let stable = base.stable_group_id().to_string();
+        state
+            .named_groups
+            .write()
+            .await
+            .insert(key.clone(), base.clone());
+        assert!(matches!(
+            super::super::save_named_groups_checked(&state).await?,
+            super::super::AtomicWriteOutcome::Durable
+        ));
+
+        let mut ahead = base.clone();
+        ahead.set_member_role(&promoted_hex, x0x::groups::GroupRole::Admin);
+        ahead.seal_commit(&owner, 2_000)?;
+        ahead.name = "rename-2".to_string();
+        ahead.seal_commit(&owner, 3_000)?;
+        ahead.name = "rename-3".to_string();
+        ahead.seal_commit(&owner, 4_000)?;
+        let links = links_after(&base, &ahead);
+        assert_eq!(links.len(), 3);
+
+        let mut joined = ahead.clone();
+        joined.add_member(
+            local.clone(),
+            x0x::groups::GroupRole::Member,
+            Some(owner_hex.clone()),
+            None,
+        );
+        joined.seal_commit(&owner, 5_000)?;
+        let terminal = joined
+            .commit_log
+            .last()
+            .map(|entry| entry.commit.clone())
+            .ok_or_else(|| anyhow::anyhow!("terminal"))?;
+        let event = super::super::NamedGroupMetadataEvent::MemberAdded {
+            group_id: stable.clone(),
+            revision: terminal.revision,
+            actor: owner_hex.clone(),
+            agent_id: local.clone(),
+            display_name: None,
+            treekem_commit_b64: None,
+            treekem_welcome_b64: None,
+            welcome_ref: None,
+            treekem_epoch: None,
+            treekem_key_package_hash: None,
+            member_joined_recovery: None,
+            member_recovery_history: Vec::new(),
+            certificate_b64: None,
+            owner_mandate: None,
+            reseat_mandate: None,
+            roster_certificates_b64: Vec::new(),
+            commit: Some(terminal.clone()),
+        };
+
+        let served_json: Vec<Vec<u8>> = links
+            .iter()
+            .filter_map(|link| serde_json::to_vec(link).ok())
+            .collect();
+        let terminal_json = serde_json::to_vec(&event)?;
+        assert!(
+            update_sidecar(&state, &stable, |body| {
+                body.served_chain = served_json;
+                body.queued_terminal = Some(terminal_json);
+            })
+            .await
+        );
+
+        let ata_seg1 = sign_ata(&promoted, &local, &base, &links[..2])?;
+        assert!(!ata_seg1.signer_verified_on(&base), "provisional at base");
+        arm_from_response(&state, &key, &base, ata_seg1).await;
+
+        assert_eq!(
+            head_of(&state, &key).await.as_deref(),
+            Some(links[1].commit.state_hash.as_str()),
+            "segment 1 must advance head through the promotion prefix"
+        );
+        let view = state
+            .group_recovery
+            .inner
+            .lock()
+            .await
+            .subjects
+            .get(&stable)
+            .map(|s| s.view.clone());
+        assert_ne!(
+            view,
+            Some(SubjectView::Awaiting {
+                reason: "provisional_unverified".to_string(),
+            }),
+            "non-final kept-chain segment must not overwrite verified provisional view"
+        );
         Ok(())
     }
 
