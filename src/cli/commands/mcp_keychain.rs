@@ -152,11 +152,17 @@ fn classify_linux_lookup_failure(
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn classify_linux_clear_result(exit_code: Option<i32>, stderr: &str) -> Result<bool, String> {
+fn classify_linux_clear_result(
+    exit_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> Result<bool, String> {
+    let trimmed = stderr.trim();
     match exit_code {
         Some(0) => Ok(true),
+        // libsecret `secret-tool clear` exits 1 with empty output when no entry matches.
+        Some(1) if stdout.trim().is_empty() && trimmed.is_empty() => Ok(false),
         Some(code) => {
-            let trimmed = stderr.trim();
             if trimmed.is_empty() {
                 Err(format!("Linux keyring delete failed (exit {code})"))
             } else {
@@ -344,8 +350,9 @@ mod platform {
                 ))
             }
         };
+        let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        super::classify_linux_clear_result(output.status.code(), &stderr)
+        super::classify_linux_clear_result(output.status.code(), &stdout, &stderr)
     }
 }
 
@@ -469,11 +476,14 @@ mod tests {
     }
 
     #[test]
-    fn linux_clear_only_treats_exit_zero_as_success() {
-        assert_eq!(classify_linux_clear_result(Some(0), ""), Ok(true));
-        assert!(classify_linux_clear_result(Some(1), "").is_err());
-        assert!(classify_linux_clear_result(Some(1), "locked").is_err());
-        assert!(classify_linux_clear_result(None, "").is_err());
+    fn linux_clear_distinguishes_success_missing_and_error() {
+        assert_eq!(classify_linux_clear_result(Some(0), "", ""), Ok(true));
+        assert_eq!(classify_linux_clear_result(Some(1), "", ""), Ok(false));
+        assert_eq!(classify_linux_clear_result(Some(1), " \n", "  "), Ok(false));
+        assert!(classify_linux_clear_result(Some(1), "unexpected", "").is_err());
+        assert!(classify_linux_clear_result(Some(1), "", "locked").is_err());
+        assert!(classify_linux_clear_result(Some(2), "", "").is_err());
+        assert!(classify_linux_clear_result(None, "", "").is_err());
     }
 
     #[test]
