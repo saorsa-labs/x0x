@@ -2218,22 +2218,36 @@ fn xx318_webhook_payload_item_serializes_ts_utc_matching_ts() {
         kind: "dm".to_string(),
         from: "bb".repeat(32),
         from_name: Some("Alice".to_string()),
-        group_id: None,
-        topic: None,
+        group_id: Some("11".repeat(32)),
+        topic: Some("updates".to_string()),
         ts: VECTOR_MS,
         text: Some("hello".to_string()),
         msg_id: Some("cc".repeat(32)),
         request_id: Some("dd".repeat(16)),
-        grant_id: None,
-        store_id: None,
-        revision: None,
-        flags: Vec::new(),
-        rider_agent_id: None,
-        local_rider: false,
+        grant_id: Some("ee".repeat(32)),
+        store_id: Some("store-1".to_string()),
+        revision: Some(42),
+        flags: vec!["verified".to_string()],
+        rider_agent_id: Some("ff".repeat(32)),
+        local_rider: true,
     };
     let val = serde_json::to_value(&item).expect("serialize webhook item");
+    assert_eq!(val["kind"], "dm");
+    assert_eq!(val["from"], "bb".repeat(32));
+    assert_eq!(val["from_name"], "Alice");
+    assert_eq!(val["group_id"], "11".repeat(32));
+    assert_eq!(val["topic"], "updates");
     assert_eq!(val["ts"], VECTOR_MS);
     assert_eq!(val["ts_utc"], VECTOR_UTC);
+    assert_eq!(val["text"], "hello");
+    assert_eq!(val["msg_id"], "cc".repeat(32));
+    assert_eq!(val["request_id"], "dd".repeat(16));
+    assert_eq!(val["grant_id"], "ee".repeat(32));
+    assert_eq!(val["store_id"], "store-1");
+    assert_eq!(val["revision"], 42);
+    assert_eq!(val["flags"], serde_json::json!(["verified"]));
+    assert_eq!(val["rider_agent_id"], "ff".repeat(32));
+    assert_eq!(val["local_rider"], true);
     assert_eq!(
         x0x_api::timestamp::parse_utc_rfc3339_ms(val["ts_utc"].as_str().unwrap()),
         Some(VECTOR_MS)
@@ -2241,4 +2255,13 @@ fn xx318_webhook_payload_item_serializes_ts_utc_matching_ts() {
     let round_trip: WebhookPayloadItem =
         serde_json::from_value(val).expect("deserialize ignores additive ts_utc");
     assert_eq!(round_trip, item);
+
+    // Out-of-range year (> 9999) omits ts_utc rather than emitting non-RFC-3339 text.
+    let mut future = item.clone();
+    future.ts = x0x_api::timestamp::MAX_RFC3339_UNIX_MS + 1;
+    future.local_rider = false;
+    let future_val = serde_json::to_value(&future).expect("serialize future webhook item");
+    assert_eq!(future_val["ts"], future.ts);
+    assert!(future_val.get("ts_utc").is_none());
+    assert!(future_val.get("local_rider").is_none());
 }

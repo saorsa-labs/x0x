@@ -1213,6 +1213,24 @@ pub(crate) struct WebhookPayloadItem {
 
 impl Serialize for WebhookPayloadItem {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            kind,
+            from,
+            from_name,
+            group_id,
+            topic,
+            ts,
+            text,
+            msg_id,
+            request_id,
+            grant_id,
+            store_id,
+            revision,
+            flags,
+            rider_agent_id,
+            local_rider,
+        } = self;
+
         #[derive(Serialize)]
         struct View<'a> {
             kind: &'a str,
@@ -1224,7 +1242,8 @@ impl Serialize for WebhookPayloadItem {
             #[serde(skip_serializing_if = "Option::is_none")]
             topic: &'a Option<String>,
             ts: u64,
-            ts_utc: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            ts_utc: Option<String>,
             #[serde(skip_serializing_if = "Option::is_none")]
             text: &'a Option<String>,
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -1244,22 +1263,22 @@ impl Serialize for WebhookPayloadItem {
             local_rider: bool,
         }
         View {
-            kind: &self.kind,
-            from: &self.from,
-            from_name: &self.from_name,
-            group_id: &self.group_id,
-            topic: &self.topic,
-            ts: self.ts,
-            ts_utc: x0x_api::timestamp::format_utc_rfc3339_ms(self.ts),
-            text: &self.text,
-            msg_id: &self.msg_id,
-            request_id: &self.request_id,
-            grant_id: &self.grant_id,
-            store_id: &self.store_id,
-            revision: self.revision,
-            flags: &self.flags,
-            rider_agent_id: &self.rider_agent_id,
-            local_rider: self.local_rider,
+            kind,
+            from,
+            from_name,
+            group_id,
+            topic,
+            ts: *ts,
+            ts_utc: x0x_api::timestamp::try_format_utc_rfc3339_ms(*ts),
+            text,
+            msg_id,
+            request_id,
+            grant_id,
+            store_id,
+            revision: *revision,
+            flags,
+            rider_agent_id,
+            local_rider: *local_rider,
         }
         .serialize(serializer)
     }

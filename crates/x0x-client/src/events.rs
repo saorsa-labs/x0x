@@ -384,9 +384,8 @@ pub struct ExecCompletedEvent {
     pub error_kind: Option<String>,
 }
 
-#[allow(clippy::large_enum_variant)]
 enum Decoded {
-    Event(DaemonEvent),
+    Event(Box<DaemonEvent>),
     Lagged(String),
 }
 
@@ -427,10 +426,12 @@ fn decode(event_type: String, data: &str) -> Decoded {
         "owner.synced" => typed(&data, DaemonEvent::OwnerSynced),
         "system.network_resume" => typed(&data, DaemonEvent::NetworkResume),
         "exec.completed" => typed(&data, DaemonEvent::ExecCompleted),
-        "inbox" => return Decoded::Event(DaemonEvent::Inbox(data)),
+        "inbox" => return Decoded::Event(Box::new(DaemonEvent::Inbox(data))),
         _ => None,
     };
-    Decoded::Event(known.unwrap_or(DaemonEvent::Other { event_type, data }))
+    Decoded::Event(Box::new(
+        known.unwrap_or(DaemonEvent::Other { event_type, data }),
+    ))
 }
 
 /// A refusal that a retry cannot change.
@@ -717,7 +718,7 @@ impl EventStream {
                     .push_back(StreamItem::Resync(Resync::Lagged { stream }));
                 return;
             }
-            Decoded::Event(event) => event,
+            Decoded::Event(event) => *event,
         };
         if let DaemonEvent::DirectMessage(DirectMessageEvent {
             msg_id: Some(msg_id),

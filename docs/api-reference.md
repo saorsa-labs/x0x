@@ -53,17 +53,25 @@ Errors use:
 
 ### Readable UTC timestamps
 
-Every received message, history row, file request, file transfer, push event
-(SSE `/events`, `/direct/events`, `/rider/events`, WebSocket `/ws`,
-`/ws/direct`), received problem report, and webhook item carries an additive
-RFC 3339 UTC string with millisecond precision and a `Z` suffix (for example
-`"2026-12-30T15:44:00.123Z"`) next to its existing numeric Unix-millisecond
-field. All existing numeric fields are unchanged.
+Received messages, history rows, file requests, file transfers, receive-path
+push events (SSE `/events`, `/direct/events`, `/rider/events` `inbox`,
+WebSocket `/ws`, `/ws/direct`), received problem reports, and webhook items
+carry an additive RFC 3339 UTC string with millisecond precision and a `Z`
+suffix (for example `"2026-12-30T15:44:00.123Z"`) next to their existing
+numeric Unix-millisecond field. All existing numeric fields are unchanged.
 
 - **Format:** `YYYY-MM-DDTHH:MM:SS.mmmZ`, always UTC, always 3 fractional
-  digits so the string round-trips exactly to the Unix-millisecond value.
-  Apps convert to local time themselves; there is no server-side timezone
-  setting.
+  digits so canonical timestamps in years `1970..=9999` (`0..=253402300799999`
+  ms) round-trip exactly to the Unix-millisecond value. Apps convert to local
+  time themselves; there is no server-side timezone setting.
+- **Unknown or out-of-range timestamps:** when an untrusted sender timestamp
+  is unknown/non-positive (`sent_at_ms <= 0` or `timestamp == 0`) or exceeds
+  year `9999` (`> 253402300799999` ms), or a signed history timestamp is
+  negative/out-of-range, the sibling `*_utc` field is emitted as `null` (on
+  history, rider inbox, `group.secure_message`, and `history_direct_message`
+  objects) or omitted (on optional fields such as `GET /groups/:id/messages`,
+  WebSocket `mention`, and webhook items) rather than emitting a misleading
+  epoch or non-RFC-3339 5-digit year.
 - **Naming rule:** drop any trailing `_ms` or `_unix_ms` from the numeric
   field name and append `_utc`: `received_at` / `received_at_ms` /
   `received_at_unix_ms` → `received_at_utc`, `seen_at_ms` → `seen_at_utc`,
@@ -74,7 +82,10 @@ field. All existing numeric fields are unchanged.
 - **Receive time vs. sender time:** `received_at_utc` and `seen_at_utc`
   record this daemon's local receive clock. `sent_at_utc` and `timestamp_utc`
   convert the sender's claimed clock to UTC — they are **not** verified and
-  **not** local receive time.
+  **not** local receive time. On webhook items, `ts` / `ts_utc` use this
+  daemon's local receive/observation clock for `dm`, `grant.data_changed`,
+  `topic`, `resync`, and daemon broadcast events, and the sender's claimed
+  timestamp for `mention` and `group` items.
 
 ## Authentication and token classes
 

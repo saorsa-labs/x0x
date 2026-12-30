@@ -2065,9 +2065,9 @@ async fn serialize_inbox_row(
         "scope": r.scope.canonical(),
         "author_agent": r.author_agent,
         "sent_at_ms": r.sent_at_ms,
-        "sent_at_utc": x0x_api::timestamp::format_utc_rfc3339_i64_ms(r.sent_at_ms),
+        "sent_at_utc": x0x_api::timestamp::try_format_sender_utc_rfc3339_i64_ms(r.sent_at_ms),
         "seen_at_ms": r.seen_at_ms,
-        "seen_at_utc": x0x_api::timestamp::format_utc_rfc3339_i64_ms(r.seen_at_ms),
+        "seen_at_utc": x0x_api::timestamp::try_format_utc_rfc3339_i64_ms(r.seen_at_ms),
         "content_type": content_type,
         "body_b64": body_b64,
         "mentions": mentions,
@@ -6817,6 +6817,19 @@ mod tests {
             item_after_import["sender_self_reported_name"],
             "Peer Chosen"
         );
+        let expected_row_ms = u64::try_from(row.record.seen_at_ms).unwrap();
+        assert_eq!(
+            x0x_api::timestamp::parse_utc_rfc3339_ms(
+                item_after_import["sent_at_utc"].as_str().unwrap()
+            ),
+            Some(expected_row_ms)
+        );
+        assert_eq!(
+            x0x_api::timestamp::parse_utc_rfc3339_ms(
+                item_after_import["seen_at_utc"].as_str().unwrap()
+            ),
+            Some(expected_row_ms)
+        );
 
         let defaults = x0x::names::GrantNameDefaults {
             owner: foreign_owner_id,
@@ -7645,5 +7658,88 @@ mod tests {
             serde_json::from_str(data_line.trim_start_matches("data:").trim()).unwrap();
         assert_eq!(event["scope"], format!("group:{group_id}"), "{event}");
         assert_eq!(event["sender_standing"], "same_owner", "{event}");
+        let seen_ms = event["seen_at_ms"].as_u64().expect("seen_at_ms u64");
+        let seen_utc = event["seen_at_utc"].as_str().expect("seen_at_utc str");
+        assert_eq!(
+            x0x_api::timestamp::parse_utc_rfc3339_ms(seen_utc),
+            Some(seen_ms),
+            "rider/events inbox seen_at_utc must match seen_at_ms: {event}"
+        );
+    }
+
+    #[tokio::test]
+    async fn xx318_serialize_inbox_row_emits_utc_siblings_and_null_for_unknown_sent_at() {
+        const SENT_MS: i64 = 1_798_645_440_000;
+        const SEEN_MS: i64 = 1_798_645_440_123;
+
+        let local_owner = x0x::identity::UserKeypair::generate().unwrap();
+        let (state, _dir) = owner_certified_test_state(&local_owner).await.unwrap();
+        let target_sub_hex = "dd".repeat(32);
+        let acked = HashSet::new();
+
+        let make_row = |sent_at_ms: i64| StoredRecord {
+            id: 91,
+            record: x0x::history::HistoryRecord {
+                msg_id: [0x31; 32],
+                scope: Scope::Dm("aa".repeat(32)),
+                author_agent: Some("aa".repeat(32)),
+                author_machine: None,
+                author_pubkey: None,
+                sent_at_ms,
+                seen_at_ms: SEEN_MS,
+                direction: x0x::history::Direction::Inbound,
+                content_type: "text/plain".to_string(),
+                payload: b"hello".to_vec(),
+                signed_artifact: None,
+                signature: None,
+                sig_context: None,
+                provenance: x0x::history::Provenance::VerifiedEnvelope,
+                replace_key: None,
+                thread_root: None,
+                thread_parent: None,
+                ingress_sender_agent: None,
+                logical_request_id: None,
+            },
+        };
+
+        let valid = serialize_inbox_row(
+            &state,
+            &make_row(SENT_MS),
+            &target_sub_hex,
+            0,
+            &acked,
+            &mut StandingCache::default(),
+        )
+        .await;
+        assert_eq!(valid["sent_at_ms"], SENT_MS);
+        assert_eq!(valid["sent_at_utc"], "2026-12-30T15:44:00.000Z");
+        assert_eq!(valid["seen_at_ms"], SEEN_MS);
+        assert_eq!(valid["seen_at_utc"], "2026-12-30T15:44:00.123Z");
+        assert_eq!(
+            x0x_api::timestamp::parse_utc_rfc3339_ms(valid["sent_at_utc"].as_str().unwrap()),
+            Some(SENT_MS as u64)
+        );
+        assert_eq!(
+            x0x_api::timestamp::parse_utc_rfc3339_ms(valid["seen_at_utc"].as_str().unwrap()),
+            Some(SEEN_MS as u64)
+        );
+
+        for bad_sent in [0_i64, -10, i64::MAX] {
+            let item = serialize_inbox_row(
+                &state,
+                &make_row(bad_sent),
+                &target_sub_hex,
+                0,
+                &acked,
+                &mut StandingCache::default(),
+            )
+            .await;
+            assert_eq!(item["sent_at_ms"], bad_sent);
+            assert!(
+                item["sent_at_utc"].is_null(),
+                "expected null sent_at_utc for sent_at_ms={bad_sent}: {item}"
+            );
+            assert_eq!(item["seen_at_utc"], "2026-12-30T15:44:00.123Z");
+        }
     }
 }

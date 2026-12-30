@@ -445,6 +445,21 @@ pub struct DmRequestSummary {
 
 impl Serialize for DmRequestSummary {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            id,
+            request_id,
+            sender_agent_id,
+            sender_machine_id,
+            sender_user_id,
+            origin_authenticated,
+            content_type,
+            payload_bytes,
+            preview,
+            received_at_ms,
+            expires_at_ms,
+            protocol_version,
+        } = self;
+
         #[derive(Serialize)]
         struct View<'a> {
             id: &'a str,
@@ -457,24 +472,25 @@ impl Serialize for DmRequestSummary {
             payload_bytes: usize,
             preview: &'a Option<String>,
             received_at_ms: u64,
-            received_at_utc: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            received_at_utc: Option<String>,
             expires_at_ms: u64,
             protocol_version: u16,
         }
         View {
-            id: &self.id,
-            request_id: &self.request_id,
-            sender_agent_id: &self.sender_agent_id,
-            sender_machine_id: &self.sender_machine_id,
-            sender_user_id: &self.sender_user_id,
-            origin_authenticated: self.origin_authenticated,
-            content_type: &self.content_type,
-            payload_bytes: self.payload_bytes,
-            preview: &self.preview,
-            received_at_ms: self.received_at_ms,
-            received_at_utc: x0x_api::timestamp::format_utc_rfc3339_ms(self.received_at_ms),
-            expires_at_ms: self.expires_at_ms,
-            protocol_version: self.protocol_version,
+            id,
+            request_id,
+            sender_agent_id,
+            sender_machine_id,
+            sender_user_id,
+            origin_authenticated: *origin_authenticated,
+            content_type,
+            payload_bytes: *payload_bytes,
+            preview,
+            received_at_ms: *received_at_ms,
+            received_at_utc: x0x_api::timestamp::try_format_utc_rfc3339_ms(*received_at_ms),
+            expires_at_ms: *expires_at_ms,
+            protocol_version: *protocol_version,
         }
         .serialize(serializer)
     }
@@ -1987,5 +2003,37 @@ mod tests {
             .is_err());
         store.set_fail_writes_for_test(false);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn xx318_dm_request_summary_serializes_all_fields_and_matching_received_at_utc() {
+        const VECTOR_MS: u64 = 1_798_645_440_123;
+        const VECTOR_UTC: &str = "2026-12-30T15:44:00.123Z";
+
+        let store = DmRequestsStore::open_in_memory().expect("open");
+        let mut rx = store.subscribe();
+        let req = sample_req(9, 4, 1, VECTOR_MS);
+        let EnqueueOutcome::Inserted(id) = store.enqueue(req, VECTOR_MS).expect("enqueue") else {
+            panic!("expected Inserted");
+        };
+        let summary = rx.try_recv().expect("inserted summary");
+        let val = serde_json::to_value(&summary).expect("serialize summary");
+        assert_eq!(val["id"], id);
+        assert_eq!(val["request_id"], summary.request_id);
+        assert_eq!(val["sender_agent_id"], summary.sender_agent_id);
+        assert_eq!(val["sender_machine_id"], summary.sender_machine_id);
+        assert_eq!(val["sender_user_id"], summary.sender_user_id);
+        assert_eq!(val["origin_authenticated"], summary.origin_authenticated);
+        assert_eq!(val["content_type"], summary.content_type);
+        assert_eq!(val["payload_bytes"], summary.payload_bytes);
+        assert_eq!(val["preview"], "hello-9-1");
+        assert_eq!(val["received_at_ms"], VECTOR_MS);
+        assert_eq!(val["received_at_utc"], VECTOR_UTC);
+        assert_eq!(val["expires_at_ms"], summary.expires_at_ms);
+        assert_eq!(val["protocol_version"], summary.protocol_version);
+        assert_eq!(
+            x0x_api::timestamp::parse_utc_rfc3339_ms(val["received_at_utc"].as_str().unwrap()),
+            Some(VECTOR_MS)
+        );
     }
 }

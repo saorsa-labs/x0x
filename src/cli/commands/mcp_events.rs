@@ -469,7 +469,9 @@ impl EventType {
                         "scope": { "type": "string", "description": "dm:<agent id> or group:<group id>" },
                         "author_agent": { "type": ["string", "null"] },
                         "sent_at_ms": { "type": "integer", "description": "Sender's clock" },
+                        "sent_at_utc": { "type": ["string", "null"], "description": "Sender's claimed clock as RFC 3339 UTC ms (null when unknown or out of range)" },
                         "seen_at_ms": { "type": "integer", "description": "This daemon's clock" },
+                        "seen_at_utc": { "type": ["string", "null"], "description": "This daemon's local receive clock as RFC 3339 UTC ms" },
                         "content_type": { "type": "string" },
                         "mentions": { "type": "array", "items": { "type": "string" } },
                         "rider_provenance": {

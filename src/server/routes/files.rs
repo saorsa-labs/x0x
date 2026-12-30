@@ -32,23 +32,30 @@ const FILE_DELETED_EVENT: &str = "file:deleted";
 /// At most one `file:progress` event per transfer in this window.
 const FILE_PROGRESS_WINDOW: Duration = Duration::from_millis(250);
 
-fn transfer_state_api_json(t: &x0x::files::TransferState) -> serde_json::Value {
-    let mut value = serde_json::to_value(t).unwrap_or_default();
+fn transfer_state_api_json(
+    t: &x0x::files::TransferState,
+) -> Result<serde_json::Value, serde_json::Error> {
+    let mut value = serde_json::to_value(t)?;
     if let Some(obj) = value.as_object_mut() {
-        obj.insert(
-            "started_at_utc".to_string(),
-            serde_json::Value::String(x0x_api::timestamp::format_utc_rfc3339_ms(
-                t.started_at_unix_ms,
-            )),
-        );
-        if let Some(completed_ms) = t.completed_at_unix_ms {
+        if let Some(started_utc) =
+            x0x_api::timestamp::try_format_utc_rfc3339_ms(t.started_at_unix_ms)
+        {
             obj.insert(
-                "completed_at_utc".to_string(),
-                serde_json::Value::String(x0x_api::timestamp::format_utc_rfc3339_ms(completed_ms)),
+                "started_at_utc".to_string(),
+                serde_json::Value::String(started_utc),
             );
         }
+        if let Some(completed_ms) = t.completed_at_unix_ms {
+            if let Some(completed_utc) = x0x_api::timestamp::try_format_utc_rfc3339_ms(completed_ms)
+            {
+                obj.insert(
+                    "completed_at_utc".to_string(),
+                    serde_json::Value::String(completed_utc),
+                );
+            }
+        }
     }
-    value
+    Ok(value)
 }
 
 fn transfer_event_data(t: &x0x::files::TransferState) -> serde_json::Value {
@@ -1357,11 +1364,22 @@ pub(in crate::server) async fn file_transfers_handler(
     for transfer in &mut list {
         populate_transfer_file_exists(transfer).await;
     }
-    let views: Vec<serde_json::Value> = list.iter().map(transfer_state_api_json).collect();
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({"ok": true, "transfers": views})),
-    )
+    match list
+        .iter()
+        .map(transfer_state_api_json)
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(views) => (
+            StatusCode::OK,
+            Json(serde_json::json!({"ok": true, "transfers": views})),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(
+                serde_json::json!({"ok": false, "error": format!("failed to serialize transfers: {e}")}),
+            ),
+        ),
+    }
 }
 
 /// GET /files/transfers/:id — get a single transfer's status.
@@ -1376,10 +1394,18 @@ pub(in crate::server) async fn file_transfer_status_handler(
     match maybe {
         Some(mut t) => {
             populate_transfer_file_exists(&mut t).await;
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({"ok": true, "transfer": transfer_state_api_json(&t)})),
-            )
+            match transfer_state_api_json(&t) {
+                Ok(view) => (
+                    StatusCode::OK,
+                    Json(serde_json::json!({"ok": true, "transfer": view})),
+                ),
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(
+                        serde_json::json!({"ok": false, "error": format!("failed to serialize transfer: {e}")}),
+                    ),
+                ),
+            }
         }
         None => not_found("transfer not found"),
     }
@@ -4334,6 +4360,18 @@ mod tests {
         let ev = sse_rx.try_recv().expect("SSE event emitted");
         assert_eq!(ev.event_type, "file:request");
         assert_eq!(ev.data["transfer_id"], req_id);
+        let req_ev_ms = ev.data["received_at_unix_ms"]
+            .as_u64()
+            .expect("file:request received_at_unix_ms");
+        let req_ev_utc = ev.data["received_at_utc"]
+            .as_str()
+            .expect("file:request received_at_utc");
+        assert_eq!(
+            x0x_api::timestamp::parse_utc_rfc3339_ms(req_ev_utc),
+            Some(req_ev_ms),
+            "file:request received_at_utc must match received_at_unix_ms: {}",
+            ev.data
+        );
 
         let (_, reqs_body) = json_body(
             file_requests_handler(State(Arc::clone(&state)))
@@ -4344,6 +4382,8 @@ mod tests {
         assert_eq!(reqs_body["count"], 1);
         assert_eq!(reqs_body["requests"][0]["transfer_id"], req_id);
         assert_eq!(reqs_body["requests"][0]["remote_agent_id"], stranger_hex);
+        assert_eq!(reqs_body["requests"][0]["received_at_unix_ms"], req_ev_ms);
+        assert_eq!(reqs_body["requests"][0]["received_at_utc"], req_ev_utc);
 
         let (_, tx_body) = json_body(
             file_transfers_handler(State(Arc::clone(&state)))
@@ -4539,6 +4579,18 @@ mod tests {
         assert_eq!(event_names(&declined), ["file:declined"]);
         assert_eq!(declined[0].1["transfer_id"], decline_id);
         assert_eq!(declined[0].1["remote_agent_id"], stranger_hex);
+        let declined_ms = declined[0].1["received_at_unix_ms"]
+            .as_u64()
+            .expect("file:declined received_at_unix_ms");
+        let declined_utc = declined[0].1["received_at_utc"]
+            .as_str()
+            .expect("file:declined received_at_utc");
+        assert_eq!(
+            x0x_api::timestamp::parse_utc_rfc3339_ms(declined_utc),
+            Some(declined_ms),
+            "file:declined received_at_utc must match received_at_unix_ms: {}",
+            declined[0].1
+        );
         assert!(state
             .file_requests
             .list(std::time::Instant::now())
@@ -5676,6 +5728,42 @@ mod tests {
         let trusted_ev = sse_rx.try_recv().expect("file:offer SSE event");
         assert_eq!(trusted_ev.event_type, "file:offer");
         assert_eq!(trusted_ev.data["transfer_id"], trusted_id);
+        let offer_ms = trusted_ev.data["received_at_unix_ms"]
+            .as_u64()
+            .expect("file:offer received_at_unix_ms");
+        let offer_utc = trusted_ev.data["received_at_utc"]
+            .as_str()
+            .expect("file:offer received_at_utc");
+        assert_eq!(
+            x0x_api::timestamp::parse_utc_rfc3339_ms(offer_utc),
+            Some(offer_ms),
+            "file:offer received_at_utc must match received_at_unix_ms: {}",
+            trusted_ev.data
+        );
+        {
+            let transfers = state.file_transfers.read().await;
+            let entry = transfers.get(&trusted_id).expect("trusted transfer stored");
+            assert_eq!(
+                entry.started_at_unix_ms, offer_ms,
+                "file:offer timestamp must equal stored TransferState.started_at_unix_ms"
+            );
+        }
+        let (_, status_body) = json_body(
+            file_transfer_status_handler(State(Arc::clone(&state)), Path(trusted_id.clone()))
+                .await
+                .into_response(),
+        )
+        .await;
+        assert_eq!(status_body["transfer"]["started_at_unix_ms"], offer_ms);
+        assert_eq!(status_body["transfer"]["started_at_utc"], offer_utc);
+        let (_, list_body) = json_body(
+            file_transfers_handler(State(Arc::clone(&state)))
+                .await
+                .into_response(),
+        )
+        .await;
+        assert_eq!(list_body["transfers"][0]["started_at_unix_ms"], offer_ms);
+        assert_eq!(list_body["transfers"][0]["started_at_utc"], offer_utc);
         wait_for_sent_len(&sent, 1).await;
         assert_eq!(sent.lock().unwrap().len(), 1);
 
@@ -8987,7 +9075,7 @@ mod tests {
         assert!(raw_struct.get("completed_at_utc").is_none());
 
         // API view adds started_at_utc and omits completed_at_utc while pending.
-        let pending_api = transfer_state_api_json(&transfer);
+        let pending_api = transfer_state_api_json(&transfer).expect("pending api json");
         assert_eq!(pending_api["started_at"], STARTED_MS / 1_000);
         assert_eq!(pending_api["started_at_unix_ms"], STARTED_MS);
         assert_eq!(pending_api["started_at_utc"], "2026-12-30T15:44:00.123Z");
@@ -9010,7 +9098,7 @@ mod tests {
         transfer.bytes_transferred = 4096;
         transfer.completed_at_unix_ms = Some(COMPLETED_MS);
 
-        let complete_api = transfer_state_api_json(&transfer);
+        let complete_api = transfer_state_api_json(&transfer).expect("complete api json");
         assert_eq!(complete_api["completed_at_unix_ms"], COMPLETED_MS);
         assert_eq!(complete_api["completed_at_utc"], "2026-12-30T15:44:01.456Z");
         assert_eq!(

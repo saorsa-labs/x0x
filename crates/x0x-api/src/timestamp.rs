@@ -50,6 +50,10 @@ pub fn format_utc_compact_secs(secs: u64) -> String {
     format!("{year:04}{month:02}{day:02}T{hour:02}{min:02}{sec:02}Z")
 }
 
+/// Largest Unix millisecond timestamp representable as a 4-digit RFC 3339 year
+/// (`"9999-12-31T23:59:59.999Z"`).
+pub const MAX_RFC3339_UNIX_MS: u64 = 253_402_300_799_999;
+
 /// Format Unix milliseconds as RFC 3339 UTC with millisecond precision and a `Z` suffix
 /// (e.g. `"2026-12-30T15:44:00.123Z"`).
 #[must_use]
@@ -59,11 +63,51 @@ pub fn format_utc_rfc3339_ms(unix_ms: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z")
 }
 
+/// Format Unix milliseconds as canonical 4-digit-year RFC 3339 UTC, returning
+/// `None` if `unix_ms` exceeds [`MAX_RFC3339_UNIX_MS`] (year > 9999).
+#[must_use]
+pub fn try_format_utc_rfc3339_ms(unix_ms: u64) -> Option<String> {
+    (unix_ms <= MAX_RFC3339_UNIX_MS).then(|| format_utc_rfc3339_ms(unix_ms))
+}
+
 /// Format signed Unix milliseconds as RFC 3339 UTC with millisecond precision,
 /// clamping negative timestamps to the Unix epoch (`"1970-01-01T00:00:00.000Z"`).
 #[must_use]
 pub fn format_utc_rfc3339_i64_ms(unix_ms: i64) -> String {
     format_utc_rfc3339_ms(u64::try_from(unix_ms).unwrap_or(0))
+}
+
+/// Format signed Unix milliseconds as canonical 4-digit-year RFC 3339 UTC,
+/// returning `None` if negative or above [`MAX_RFC3339_UNIX_MS`].
+#[must_use]
+pub fn try_format_utc_rfc3339_i64_ms(unix_ms: i64) -> Option<String> {
+    u64::try_from(unix_ms)
+        .ok()
+        .and_then(try_format_utc_rfc3339_ms)
+}
+
+/// Format an untrusted sender-claimed `u64` timestamp (Unix ms) as canonical
+/// RFC 3339 UTC, returning `None` when zero (unset) or above
+/// [`MAX_RFC3339_UNIX_MS`].
+#[must_use]
+pub fn try_format_sender_utc_rfc3339_ms(unix_ms: u64) -> Option<String> {
+    if unix_ms == 0 {
+        None
+    } else {
+        try_format_utc_rfc3339_ms(unix_ms)
+    }
+}
+
+/// Format an untrusted sender-claimed `i64` timestamp (Unix ms) as canonical
+/// RFC 3339 UTC, returning `None` when non-positive (unknown/negative) or above
+/// [`MAX_RFC3339_UNIX_MS`].
+#[must_use]
+pub fn try_format_sender_utc_rfc3339_i64_ms(unix_ms: i64) -> Option<String> {
+    if unix_ms <= 0 {
+        None
+    } else {
+        try_format_utc_rfc3339_i64_ms(unix_ms)
+    }
 }
 
 /// Parse a canonical `YYYY-MM-DDTHH:MM:SS.mmmZ` UTC string back to Unix milliseconds.
@@ -188,5 +232,44 @@ mod tests {
         assert_eq!(parse_utc_rfc3339_ms("2026-12-30T15:44:00.123+00:00"), None);
         assert_eq!(parse_utc_rfc3339_ms("2026-02-29T00:00:00.000Z"), None);
         assert_eq!(parse_utc_rfc3339_ms("1969-12-31T23:59:59.999Z"), None);
+    }
+
+    #[test]
+    fn checked_formatters_bound_years_and_unknown_sender_times() {
+        assert_eq!(
+            try_format_utc_rfc3339_ms(MAX_RFC3339_UNIX_MS).as_deref(),
+            Some("9999-12-31T23:59:59.999Z")
+        );
+        assert_eq!(
+            parse_utc_rfc3339_ms("9999-12-31T23:59:59.999Z"),
+            Some(MAX_RFC3339_UNIX_MS)
+        );
+        assert_eq!(try_format_utc_rfc3339_ms(MAX_RFC3339_UNIX_MS + 1), None);
+        assert_eq!(try_format_utc_rfc3339_ms(u64::MAX), None);
+
+        assert_eq!(
+            try_format_utc_rfc3339_i64_ms(0).as_deref(),
+            Some("1970-01-01T00:00:00.000Z")
+        );
+        assert_eq!(try_format_utc_rfc3339_i64_ms(-1), None);
+        assert_eq!(try_format_utc_rfc3339_i64_ms(i64::MAX), None);
+
+        assert_eq!(try_format_sender_utc_rfc3339_ms(0), None);
+        assert_eq!(
+            try_format_sender_utc_rfc3339_ms(1_798_645_440_123).as_deref(),
+            Some("2026-12-30T15:44:00.123Z")
+        );
+        assert_eq!(
+            try_format_sender_utc_rfc3339_ms(MAX_RFC3339_UNIX_MS + 1),
+            None
+        );
+
+        assert_eq!(try_format_sender_utc_rfc3339_i64_ms(0), None);
+        assert_eq!(try_format_sender_utc_rfc3339_i64_ms(-42), None);
+        assert_eq!(
+            try_format_sender_utc_rfc3339_i64_ms(1_798_645_440_123).as_deref(),
+            Some("2026-12-30T15:44:00.123Z")
+        );
+        assert_eq!(try_format_sender_utc_rfc3339_i64_ms(i64::MAX), None);
     }
 }

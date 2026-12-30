@@ -229,8 +229,20 @@ fn assert_secure_message_is_metadata_only(event: &serde_json::Value) {
             "secret_epoch",
             "sender",
             "sent_at_ms",
+            "sent_at_utc",
             "stored"
         ]
+    );
+    let sent_at_ms = event["sent_at_ms"].as_u64().expect("sent_at_ms u64");
+    let sent_at_utc = event["sent_at_utc"].as_str().expect("sent_at_utc str");
+    assert_eq!(
+        x0x_api::timestamp::parse_utc_rfc3339_ms(sent_at_utc),
+        Some(sent_at_ms),
+        "outbound group.secure_message sent_at_utc must match sent_at_ms: {event}"
+    );
+    assert!(
+        event.get("received_at").is_none() && event.get("received_at_utc").is_none(),
+        "outbound group.secure_message must not carry received_at fields: {event}"
     );
 }
 

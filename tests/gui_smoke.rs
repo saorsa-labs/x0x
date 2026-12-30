@@ -4757,3 +4757,145 @@ const settle=async()=>{for(let i=0;i<20;i++)await Promise.resolve()};
 "##,
     );
 }
+
+/// XX-318: GUI UTC receive timestamps never label sender-claimed clocks or
+/// own/outbound messages as "Received (UTC)", never duplicate "Z UTC", and
+/// preserve hydration of true daemon receive times.
+#[test]
+fn xx318_gui_utc_timestamps_distinguish_receive_and_sender_clocks() {
+    run_gui_node_behavior(
+        "XX-318 GUI UTC clock labeling check",
+        r##"const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+const html=fs.readFileSync(process.env.X0X_GUI_HTML_PATH,'utf8');
+const script=html.match(/<script>([\s\S]*?)<\/script>/)[1].split('// Apply theme on startup')[0];
+function makeEl(id=''){
+  const el={
+    id,innerHTML:'',textContent:'',value:'',style:{},children:[],parentNode:null,
+    classList:{add(){},remove(){},toggle(){},contains(){return false}},
+    appendChild(c){c.parentNode=this;this.children.push(c);return c},
+    replaceWith(next){
+      if(!this.parentNode)return;
+      const idx=this.parentNode.children.indexOf(this);
+      if(idx>=0){next.parentNode=this.parentNode;this.parentNode.children[idx]=next}
+    },
+    get firstChild(){return this.children[0]||null},
+    remove(){},focus(){},querySelector(){return null},querySelectorAll(){return []},
+    addEventListener(){},setAttribute(){},getAttribute(){return null},removeAttribute(){},
+    scrollTop:0,scrollHeight:0,clientHeight:0,
+  };
+  return el;
+}
+const b64=s=>Buffer.from(s,'utf8').toString('base64');
+const b64Json=o=>b64(JSON.stringify(o));
+const settle=async()=>{for(let i=0;i<20;i++)await Promise.resolve()};
+(async()=>{
+  const els=new Map();
+  const getEl=id=>{if(!els.has(id))els.set(id,makeEl(id));return els.get(id)};
+  const store=new Map();
+  const storage={getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)};
+  const ctx=vm.createContext({
+    console,crypto,URL,URLSearchParams,Intl,TextDecoder,TextEncoder,
+    setTimeout:()=>0,clearTimeout:()=>{},setInterval:()=>0,clearInterval:()=>{},
+    location:{origin:'http://127.0.0.1:12700',href:'http://127.0.0.1:12700/gui',hash:'',search:'',pathname:'/gui'},
+    history:{replaceState(){}},localStorage:storage,sessionStorage:storage,
+    navigator:{clipboard:{writeText:async()=>{}}},
+    matchMedia:()=>({matches:false,addEventListener(){}}),
+    document:{
+      getElementById:getEl,querySelector:()=>null,querySelectorAll:()=>[],
+      createElement:()=>makeEl(),documentElement:{setAttribute(){}},addEventListener(){},visibilityState:'visible',
+    },
+    confirm:()=>true,prompt:()=>null,fetch:async()=>{throw new Error('unexpected fetch')},WebSocket:function(){},
+    btoa:s=>Buffer.from(s,'binary').toString('base64'),atob:s=>Buffer.from(s,'base64').toString('binary'),
+  });
+  ctx.window=ctx;ctx.globalThis=ctx;
+  vm.runInContext(script,ctx);
+  const S=vm.runInContext('S',ctx);
+  const dmHistory=vm.runInContext('dmHistory',ctx);
+  const ME='00'.repeat(32),ALICE='aa'.repeat(32),SID='33'.repeat(32);
+  S.set('agentId',ME);
+  ctx.renderSidebar=()=>{};ctx.toast=()=>{};ctx.refreshUnsettledDm=()=>{};
+
+  const SENT_MS=1798645440000, SENT_UTC='2026-12-30T15:44:00.000Z';
+  const RECV_MS=1798645440123, RECV_UTC='2026-12-30T15:44:00.123Z';
+
+  // 1. SignedPublic message WITHOUT seen_at_utc must NOT store sender time in received_at_utc.
+  const spCache=ctx.normalizeSignedPublicMsg(SID,{
+    author_agent_id:ALICE,body:'cache-only',timestamp:SENT_MS,timestamp_utc:SENT_UTC,signature:'sig1'
+  }).msg;
+  assert.equal(spCache.received_at_utc,'','sender timestamp must never populate received_at_utc');
+  assert.equal(spCache.sent_at_utc,SENT_UTC);
+  const box1=makeEl();
+  ctx.appendChatMsg(box1,spCache,SID);
+  const h1=box1.children[0].innerHTML;
+  assert(!h1.includes('Received (UTC)'),'cache-only signed-public must not be labeled Received (UTC)');
+  assert(h1.includes('Sender claimed time (UTC)'),'cache-only signed-public labeled as sender claimed time');
+  assert(h1.includes(SENT_UTC)&&!h1.includes(SENT_UTC+' UTC'),'no redundant Z UTC');
+
+  // 2. SignedPublic message WITH seen_at_utc renders Received (UTC) with exact seen_at_utc.
+  const spHist=ctx.normalizeSignedPublicMsg(SID,{
+    author_agent_id:ALICE,body:'with-history',timestamp:SENT_MS,timestamp_utc:SENT_UTC,
+    seen_at_ms:RECV_MS,seen_at_utc:RECV_UTC,signature:'sig2',msg_id:'11'.repeat(32)
+  }).msg;
+  assert.equal(spHist.received_at_utc,RECV_UTC);
+  const box2=makeEl();
+  ctx.appendChatMsg(box2,spHist,SID);
+  const h2=box2.children[0].innerHTML;
+  assert(h2.includes('title="Received (UTC)"')&&h2.includes(RECV_UTC));
+  assert(!h2.includes(RECV_UTC+' UTC'),'no redundant Z UTC');
+
+  // 3. Own SignedPublic and own channel history messages are NEVER labeled Received (UTC).
+  const spOwn=ctx.normalizeSignedPublicMsg(SID,{
+    author_agent_id:ME,body:'my-msg',timestamp:SENT_MS,timestamp_utc:SENT_UTC,
+    seen_at_ms:RECV_MS,seen_at_utc:RECV_UTC,signature:'sig3'
+  }).msg;
+  assert.equal(spOwn.own,true);
+  assert.equal(spOwn.received_at_utc,'','own signed-public message has no received_at_utc');
+  const box3=makeEl();
+  ctx.appendChatMsg(box3,spOwn,SID);
+  assert(!box3.children[0].innerHTML.includes('Received (UTC)'));
+
+  const chOut=await ctx.normalizeChannelHistoryRow(SID,'general',{
+    msg_id:'22'.repeat(32),direction:'Outbound',author_agent:ME,
+    sent_at_ms:SENT_MS,sent_at_utc:SENT_UTC,seen_at_ms:RECV_MS,seen_at_utc:RECV_UTC,
+    payload:b64Json({text:'own channel msg',ts:SENT_MS,channel:'general'}),
+  },ME,false,'general');
+  assert.equal(chOut.msg.own,true);
+  assert.equal(chOut.msg.received_at_utc,'','outbound channel row must not set received_at_utc');
+  const box4=makeEl();
+  ctx.appendChatMsg(box4,chOut.msg,SID);
+  assert(!box4.children[0].innerHTML.includes('Received (UTC)'));
+  assert(box4.children[0].innerHTML.includes('Sent (UTC)'));
+
+  // 4. Live DM without daemon receive time leaves received_at_utc empty so hydrateDm can populate it.
+  const payloadB64=b64Json({text:'dm hi',ts:SENT_MS});
+  ctx.handleWsMsg({type:'direct_message',sender:ALICE,payload:payloadB64});
+  assert.equal(dmHistory[ALICE][0].received_at_utc,'','must not fall back to sender data.ts');
+  ctx.api=async(path)=>{
+    if(path.startsWith('/history?'))return {ok:true,records:[{
+      msg_id:'33'.repeat(32),direction:'Inbound',author_agent:ALICE,
+      sent_at_ms:SENT_MS,sent_at_utc:SENT_UTC,seen_at_ms:RECV_MS,seen_at_utc:RECV_UTC,
+      payload:payloadB64,
+    }]};
+    if(path==='/files/transfers')return {ok:true,transfers:[{
+      transfer_id:'t1',filename:'doc.pdf',direction:'Receiving',status:'Pending',
+      total_size:100,bytes_transferred:0,remote_agent_id:ALICE,
+      started_at_unix_ms:RECV_MS,started_at_utc:RECV_UTC,
+    }]};
+    return {ok:true};
+  };
+  await ctx.hydrateDm(ALICE);
+  assert.equal(dmHistory[ALICE][0].received_at_utc,RECV_UTC,'hydrateDm fills true daemon receive time');
+
+  // 5. File transfers view renders UTC without redundant "Z UTC".
+  await ctx.pollTransfers();
+  await settle();
+  assert(getEl('file-transfers').innerHTML.includes(RECV_UTC));
+  assert(!getEl('file-transfers').innerHTML.includes(RECV_UTC+' UTC'));
+  assert(getEl('file-incoming').innerHTML.includes(RECV_UTC));
+  assert(!getEl('file-incoming').innerHTML.includes(RECV_UTC+' UTC'));
+
+  console.log('PASS xx318_gui_utc_timestamps_distinguish_receive_and_sender_clocks');
+})().catch(e=>{console.error(e);process.exit(1)});
+"##,
+    );
+}

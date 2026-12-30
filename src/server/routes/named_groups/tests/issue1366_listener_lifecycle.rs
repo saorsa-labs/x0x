@@ -1329,3 +1329,166 @@ async fn issue2124_at_the_cap_the_read_serves_stored_history() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn xx318_get_group_public_messages_emits_timestamp_utc_and_seen_at_utc_join() -> Result<()> {
+    const SENT_WITH_HIST_MS: u64 = 1_798_645_440_123;
+    const SEEN_MS: i64 = 1_798_645_440_999;
+    const SENT_CACHE_ONLY_MS: u64 = 1_798_645_441_250;
+    const SENT_OUT_OF_RANGE_MS: u64 = x0x_api::timestamp::MAX_RFC3339_UNIX_MS + 1;
+
+    let group_id = "xx318-public-utc-key";
+    let (state, _dir) = networked_test_state_with_history("xx318-public-utc").await?;
+    let (mut info, _, member_hex) = metadata_terminality_test_group(&state, group_id);
+    info.policy.confidentiality = x0x::groups::GroupConfidentiality::SignedPublic;
+    info.metadata_topic = format!("local:xx318-public-utc-metadata-{group_id}");
+    if let Some(member) = info.members_v2.get_mut(&member_hex) {
+        member.role = x0x::groups::GroupRole::Admin;
+    }
+    info.recompute_state_hash();
+    let stable = info.stable_group_id().to_string();
+    state
+        .named_groups
+        .write()
+        .await
+        .insert(group_id.to_string(), info);
+    let author = x0x::identity::AgentKeypair::generate()?;
+
+    // 1. Message stored in history: should gain seen_at_ms + seen_at_utc from
+    //    the seen_by_sig join, alongside sender-claimed timestamp_utc.
+    let hist_msg = x0x::groups::GroupPublicMessage::sign(
+        stable.clone(),
+        "state-hash-1".into(),
+        1,
+        &author,
+        None,
+        x0x::groups::GroupPublicMessageKind::Chat,
+        "from-history".to_string(),
+        SENT_WITH_HIST_MS,
+        None,
+        None,
+        None,
+    )?;
+    let wire = serde_json::to_vec(&hist_msg)?;
+    let record = x0x::history::HistoryRecord {
+        msg_id: x0x::history::HistoryRecord::compute_msg_id(None, &wire),
+        scope: x0x::history::Scope::Group(stable.clone()),
+        author_agent: Some(hist_msg.author_agent_id.clone()),
+        author_machine: None,
+        author_pubkey: None,
+        sent_at_ms: i64::try_from(SENT_WITH_HIST_MS)?,
+        seen_at_ms: SEEN_MS,
+        direction: x0x::history::Direction::Inbound,
+        content_type: "application/x0x-group-public-msg+json".to_string(),
+        payload: hist_msg.body.as_bytes().to_vec(),
+        signed_artifact: Some(wire),
+        signature: None,
+        sig_context: None,
+        provenance: x0x::history::Provenance::VerifiedEnvelope,
+        replace_key: None,
+        thread_root: None,
+        thread_parent: None,
+        ingress_sender_agent: None,
+        logical_request_id: None,
+    };
+    state
+        .agent
+        .history()
+        .expect("fixture enables history")
+        .record_committed(record)
+        .await?;
+
+    // 2. Cache-only message (no history row): has timestamp_utc, omits seen_at_*.
+    let cache_only_msg = x0x::groups::GroupPublicMessage::sign(
+        stable.clone(),
+        "state-hash-1".into(),
+        1,
+        &author,
+        None,
+        x0x::groups::GroupPublicMessageKind::Chat,
+        "cache-only".to_string(),
+        SENT_CACHE_ONLY_MS,
+        None,
+        None,
+        None,
+    )?;
+
+    // 3. Cache-only message with out-of-range sender timestamp (> year 9999):
+    //    omits timestamp_utc rather than emitting a 5-digit non-RFC-3339 year.
+    let future_msg = x0x::groups::GroupPublicMessage::sign(
+        stable.clone(),
+        "state-hash-1".into(),
+        1,
+        &author,
+        None,
+        x0x::groups::GroupPublicMessageKind::Chat,
+        "far-future".to_string(),
+        SENT_OUT_OF_RANGE_MS,
+        None,
+        None,
+        None,
+    )?;
+
+    {
+        let mut cache = state.public_messages.write().await;
+        let entries = cache.entry(stable.clone()).or_default();
+        entries.push(cache_only_msg);
+        entries.push(future_msg);
+    }
+
+    let (status, body) = response_json(
+        get_group_public_messages(
+            State(Arc::clone(&state)),
+            Extension(crate::server::rider_auth::ActorContext::Owner { durable: true }),
+            Path(group_id.to_string()),
+            Query(GetMessagesQuery::default()),
+            crate::server::group_access::GroupAccess::for_test_unknown(&stable),
+        )
+        .await
+        .into_response(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let msgs = body["messages"].as_array().expect("messages array");
+    assert_eq!(msgs.len(), 3, "{body}");
+
+    let row_hist = msgs
+        .iter()
+        .find(|m| m["body"] == "from-history")
+        .expect("history message present");
+    assert_eq!(row_hist["timestamp"], SENT_WITH_HIST_MS);
+    assert_eq!(row_hist["timestamp_utc"], "2026-12-30T15:44:00.123Z");
+    assert_eq!(row_hist["seen_at_ms"], SEEN_MS);
+    assert_eq!(row_hist["seen_at_utc"], "2026-12-30T15:44:00.999Z");
+    assert_eq!(
+        x0x_api::timestamp::parse_utc_rfc3339_ms(row_hist["timestamp_utc"].as_str().unwrap()),
+        Some(SENT_WITH_HIST_MS)
+    );
+    assert_eq!(
+        x0x_api::timestamp::parse_utc_rfc3339_ms(row_hist["seen_at_utc"].as_str().unwrap()),
+        Some(SEEN_MS as u64)
+    );
+
+    let row_cache = msgs
+        .iter()
+        .find(|m| m["body"] == "cache-only")
+        .expect("cache-only message present");
+    assert_eq!(row_cache["timestamp"], SENT_CACHE_ONLY_MS);
+    assert_eq!(row_cache["timestamp_utc"], "2026-12-30T15:44:01.250Z");
+    assert!(
+        row_cache.get("seen_at_ms").is_none() && row_cache.get("seen_at_utc").is_none(),
+        "cache-only row must not invent seen_at fields: {row_cache}"
+    );
+
+    let row_future = msgs
+        .iter()
+        .find(|m| m["body"] == "far-future")
+        .expect("far-future message present");
+    assert_eq!(row_future["timestamp"], SENT_OUT_OF_RANGE_MS);
+    assert!(
+        row_future.get("timestamp_utc").is_none(),
+        "year > 9999 sender timestamp must omit timestamp_utc: {row_future}"
+    );
+
+    Ok(())
+}

@@ -1363,6 +1363,9 @@ async fn secure_group_chat_listener_subscribes_promptly_under_500ms_and_shuts_do
         }
     })
     .await??;
+    let expected_received_at =
+        u64::try_from(rows[0].record.seen_at_ms).expect("stored seen_at_ms must be non-negative");
+    let expected_received_at_utc = x0x_api::timestamp::format_utc_rfc3339_ms(expected_received_at);
     assert_eq!(
         event,
         serde_json::json!({
@@ -1370,10 +1373,21 @@ async fn secure_group_chat_listener_subscribes_promptly_under_500ms_and_shuts_do
             "msg_id": hex::encode(rows[0].record.msg_id),
             "sender": peer_hex,
             "sent_at_ms": 12_345,
+            "sent_at_utc": "1970-01-01T00:00:12.345Z",
+            "received_at": expected_received_at,
+            "received_at_utc": expected_received_at_utc,
             "secret_epoch": 1,
             "direction": "inbound",
             "stored": true,
         })
+    );
+    assert_eq!(
+        x0x_api::timestamp::parse_utc_rfc3339_ms(event["sent_at_utc"].as_str().unwrap()),
+        Some(12_345)
+    );
+    assert_eq!(
+        x0x_api::timestamp::parse_utc_rfc3339_ms(event["received_at_utc"].as_str().unwrap()),
+        Some(expected_received_at)
     );
     // The frame is delivered again under a new outer message id.
     ingest_secure_group_wire_frame(&state, event["group_id"].as_str().unwrap(), &frame_bytes)

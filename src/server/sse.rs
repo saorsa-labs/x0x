@@ -763,7 +763,7 @@ fn history_direct_message_event_data(
         "payload": BASE64.encode(&record.payload),
         "content_type": content_type,
         "received_at": record.seen_at_ms,
-        "received_at_utc": x0x_api::timestamp::format_utc_rfc3339_i64_ms(record.seen_at_ms),
+        "received_at_utc": x0x_api::timestamp::try_format_utc_rfc3339_i64_ms(record.seen_at_ms),
         "verified": matches!(
             record.provenance,
             crate::history::Provenance::VerifiedEnvelope

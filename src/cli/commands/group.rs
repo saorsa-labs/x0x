@@ -1507,18 +1507,20 @@ fn is_secure_envelope(env: &SecureGroupMessageEnvelopeView) -> bool {
 
 fn attach_encrypted_history_utc_fields(mut obj: Value, record: &Value, timestamp: u64) -> Value {
     if let Some(map) = obj.as_object_mut() {
-        map.insert(
-            "timestamp_utc".to_string(),
-            Value::String(x0x_api::timestamp::format_utc_rfc3339_ms(timestamp)),
-        );
+        if let Some(ts_utc) = x0x_api::timestamp::try_format_sender_utc_rfc3339_ms(timestamp) {
+            map.insert("timestamp_utc".to_string(), Value::String(ts_utc));
+        }
         if let Some(seen_at_ms) = record.get("seen_at_ms").and_then(|v| v.as_i64()) {
             map.insert("seen_at_ms".to_string(), json!(seen_at_ms));
-            let seen_at_utc = record
+            if let Some(seen_at_utc) = record
                 .get("seen_at_utc")
                 .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
                 .map(str::to_string)
-                .unwrap_or_else(|| x0x_api::timestamp::format_utc_rfc3339_i64_ms(seen_at_ms));
-            map.insert("seen_at_utc".to_string(), Value::String(seen_at_utc));
+                .or_else(|| x0x_api::timestamp::try_format_utc_rfc3339_i64_ms(seen_at_ms))
+            {
+                map.insert("seen_at_utc".to_string(), Value::String(seen_at_utc));
+            }
         }
     }
     obj

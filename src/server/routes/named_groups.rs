@@ -29060,20 +29060,24 @@ pub(in crate::server) async fn get_group_public_messages(
             let mut v = serde_json::to_value(m).ok()?;
             if let serde_json::Value::Object(ref mut map) = v {
                 map.insert("msg_id".to_string(), serde_json::Value::String(m.msg_id()));
-                map.insert(
-                    "timestamp_utc".to_string(),
-                    serde_json::Value::String(x0x_api::timestamp::format_utc_rfc3339_ms(
-                        m.timestamp,
-                    )),
-                );
+                if let Some(ts_utc) =
+                    x0x_api::timestamp::try_format_sender_utc_rfc3339_ms(m.timestamp)
+                {
+                    map.insert(
+                        "timestamp_utc".to_string(),
+                        serde_json::Value::String(ts_utc),
+                    );
+                }
                 if let Some(&seen_at_ms) = seen_by_sig.get(&m.signature) {
                     map.insert("seen_at_ms".to_string(), serde_json::json!(seen_at_ms));
-                    map.insert(
-                        "seen_at_utc".to_string(),
-                        serde_json::Value::String(x0x_api::timestamp::format_utc_rfc3339_i64_ms(
-                            seen_at_ms,
-                        )),
-                    );
+                    if let Some(seen_utc) =
+                        x0x_api::timestamp::try_format_utc_rfc3339_i64_ms(seen_at_ms)
+                    {
+                        map.insert(
+                            "seen_at_utc".to_string(),
+                            serde_json::Value::String(seen_utc),
+                        );
+                    }
                 }
             }
             Some(v)
@@ -47418,7 +47422,7 @@ fn emit_secure_message(state: &AppState, notice: &SecureMessageNotice, stored: b
         "msg_id": hex::encode(notice.msg_id),
         "sender": notice.sender,
         "sent_at_ms": notice.sent_at_ms,
-        "sent_at_utc": x0x_api::timestamp::format_utc_rfc3339_ms(notice.sent_at_ms),
+        "sent_at_utc": x0x_api::timestamp::try_format_sender_utc_rfc3339_ms(notice.sent_at_ms),
         "secret_epoch": notice.secret_epoch,
         "direction": notice.direction,
         "stored": stored,

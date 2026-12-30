@@ -110,6 +110,15 @@ pub(in crate::server) struct GrantDataChangedEvent {
 
 impl serde::Serialize for GrantDataChangedEvent {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            grant_id,
+            agent_id,
+            group_id,
+            store_id,
+            revision,
+            received_at,
+        } = self;
+
         #[derive(serde::Serialize)]
         struct View<'a> {
             grant_id: &'a str,
@@ -118,16 +127,17 @@ impl serde::Serialize for GrantDataChangedEvent {
             store_id: &'a str,
             revision: u64,
             received_at: u64,
-            received_at_utc: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            received_at_utc: Option<String>,
         }
         View {
-            grant_id: &self.grant_id,
-            agent_id: &self.agent_id,
-            group_id: &self.group_id,
-            store_id: &self.store_id,
-            revision: self.revision,
-            received_at: self.received_at,
-            received_at_utc: x0x_api::timestamp::format_utc_rfc3339_ms(self.received_at),
+            grant_id,
+            agent_id,
+            group_id,
+            store_id,
+            revision: *revision,
+            received_at: *received_at,
+            received_at_utc: x0x_api::timestamp::try_format_utc_rfc3339_ms(*received_at),
         }
         .serialize(serializer)
     }
