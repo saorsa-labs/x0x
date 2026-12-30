@@ -535,7 +535,15 @@ fn dispatch_task_action(rc: &RiderClient, id: Value, params: &Value, cancel: boo
     };
     let path = rc.data_dir().join(mcp_tasks::TASK_STORE_FILENAME);
     match std::fs::symlink_metadata(&path) {
-        Ok(_) => {}
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return err_response(
+                    id,
+                    -32603,
+                    "refusing to use symlink or non-regular task store",
+                );
+            }
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return err_response(
                 id,

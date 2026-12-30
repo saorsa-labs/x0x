@@ -129,6 +129,46 @@ fn trim_single_trailing_newline(raw: &str) -> String {
     s.strip_suffix('\r').unwrap_or(s).to_string()
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn classify_linux_lookup_failure(
+    exit_code: Option<i32>,
+    stdout_empty: bool,
+    stderr: &str,
+) -> Result<Option<String>, String> {
+    let trimmed = stderr.trim();
+    match exit_code {
+        Some(1) if trimmed.is_empty() && stdout_empty => Ok(None),
+        Some(code) => {
+            if trimmed.is_empty() {
+                Err(format!("Linux keyring lookup failed (exit {code})"))
+            } else {
+                Err(format!(
+                    "Linux keyring lookup failed (exit {code}): {trimmed}"
+                ))
+            }
+        }
+        None => Err("Linux keyring lookup failed (terminated by signal)".to_string()),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn classify_linux_clear_result(exit_code: Option<i32>, stderr: &str) -> Result<bool, String> {
+    match exit_code {
+        Some(0) => Ok(true),
+        Some(code) => {
+            let trimmed = stderr.trim();
+            if trimmed.is_empty() {
+                Err(format!("Linux keyring delete failed (exit {code})"))
+            } else {
+                Err(format!(
+                    "Linux keyring delete failed (exit {code}): {trimmed}"
+                ))
+            }
+        }
+        None => Err("Linux keyring delete failed (terminated by signal)".to_string()),
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod platform {
     use std::io::Write;
@@ -274,10 +314,11 @@ mod platform {
             .map_err(|e| format!("failed to launch Linux `{SECRET_TOOL_BIN}` binary: {e}"))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            if stderr.trim().is_empty() && output.stdout.is_empty() {
-                return Ok(None);
-            }
-            return Err(format!("Linux keyring lookup failed: {}", stderr.trim()));
+            return super::classify_linux_lookup_failure(
+                output.status.code(),
+                output.stdout.is_empty(),
+                &stderr,
+            );
         }
         let stdout = String::from_utf8(output.stdout)
             .map_err(|e| format!("Linux keyring returned non-UTF-8 output: {e}"))?;
@@ -303,14 +344,8 @@ mod platform {
                 ))
             }
         };
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if stderr.trim().is_empty() {
-                return Ok(true);
-            }
-            return Err(format!("Linux keyring delete failed: {}", stderr.trim()));
-        }
-        Ok(true)
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        super::classify_linux_clear_result(output.status.code(), &stderr)
     }
 }
 
@@ -431,5 +466,22 @@ mod tests {
         assert_eq!(trim_single_trailing_newline("abc\r\n"), "abc");
         assert_eq!(trim_single_trailing_newline("abc\n\n"), "abc\n");
         assert_eq!(trim_single_trailing_newline("abc"), "abc");
+    }
+
+    #[test]
+    fn linux_clear_only_treats_exit_zero_as_success() {
+        assert_eq!(classify_linux_clear_result(Some(0), ""), Ok(true));
+        assert!(classify_linux_clear_result(Some(1), "").is_err());
+        assert!(classify_linux_clear_result(Some(1), "locked").is_err());
+        assert!(classify_linux_clear_result(None, "").is_err());
+    }
+
+    #[test]
+    fn linux_lookup_failure_rejects_signal_and_non_one_exit() {
+        assert_eq!(classify_linux_lookup_failure(Some(1), true, ""), Ok(None));
+        assert!(classify_linux_lookup_failure(Some(1), false, "").is_err());
+        assert!(classify_linux_lookup_failure(Some(1), true, "dbus error").is_err());
+        assert!(classify_linux_lookup_failure(Some(2), true, "").is_err());
+        assert!(classify_linux_lookup_failure(None, true, "").is_err());
     }
 }

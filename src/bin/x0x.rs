@@ -7073,6 +7073,14 @@ const TREE_SECTIONS: &[TreeSection] = &[
             },
             TreeNode {
                 surface: CommandSurface::Parked,
+                lines: &[
+                    "service add <url>  Register a remote MCP service (RFC 9728 probe)",
+                    "service list       List configured remote MCP services",
+                    "service remove     Remove a remote MCP service and its keychain entry",
+                ],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
                 lines: &["show <view>        Show a GUI view (ADR 0083; local)"],
             },
             TreeNode {

@@ -130,8 +130,41 @@ pub(crate) struct TaskStore {
     conn: Connection,
 }
 
+fn reject_symlink_or_non_file(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing to use symlink path: {}", path.display()),
+                ));
+            }
+            if !meta.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing to use non-regular file path: {}", path.display()),
+                ));
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+fn reject_sqlite_sidecar_symlinks(path: &Path) -> std::io::Result<()> {
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        let _ = reject_symlink_or_non_file(Path::new(&sidecar))?;
+    }
+    Ok(())
+}
+
 fn prepare_sqlite_secret_file(path: &Path) -> std::io::Result<()> {
-    if std::fs::symlink_metadata(path).is_ok() {
+    let exists = reject_symlink_or_non_file(path)?;
+    reject_sqlite_sidecar_symlinks(path)?;
+    if exists {
         return Ok(());
     }
     if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -157,7 +190,10 @@ fn prepare_sqlite_secret_file(path: &Path) -> std::io::Result<()> {
             }
             Ok(())
         }
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = reject_symlink_or_non_file(path)?;
+            reject_sqlite_sidecar_symlinks(path)
+        }
         Err(err) => Err(err),
     }
 }
@@ -168,8 +204,20 @@ fn tighten_secret_file(path: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         match std::fs::symlink_metadata(path) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_file() {
-                    return Ok(());
+                if meta.file_type().is_symlink() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("refusing to tighten symlink path: {}", path.display()),
+                    ));
+                }
+                if !meta.is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to tighten non-regular file path: {}",
+                            path.display()
+                        ),
+                    ));
                 }
                 if meta.permissions().mode() & 0o077 == 0 {
                     return Ok(());
@@ -187,13 +235,14 @@ fn tighten_secret_file(path: &Path) -> std::io::Result<()> {
     }
 }
 
-fn tighten_sqlite_sidecars(path: &Path) {
-    let _ = tighten_secret_file(path);
+fn tighten_sqlite_sidecars(path: &Path) -> std::io::Result<()> {
+    tighten_secret_file(path)?;
     for suffix in ["-wal", "-shm"] {
         let mut sidecar = path.as_os_str().to_owned();
         sidecar.push(suffix);
-        let _ = tighten_secret_file(Path::new(&sidecar));
+        tighten_secret_file(Path::new(&sidecar))?;
     }
+    Ok(())
 }
 
 impl TaskStore {
@@ -201,8 +250,10 @@ impl TaskStore {
         prepare_sqlite_secret_file(path)?;
         let conn = Connection::open(path)?;
         let init_result = Self::init(conn);
-        tighten_sqlite_sidecars(path);
-        init_result
+        let tighten_result = tighten_sqlite_sidecars(path);
+        let store = init_result?;
+        tighten_result?;
+        Ok(store)
     }
 
     #[cfg(test)]
@@ -920,5 +971,30 @@ mod tests {
             &hash,
             1_001
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_refuses_symlinks_on_db_and_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.sqlite");
+        let db_link = dir.path().join("mcp-tasks.sqlite");
+        std::os::unix::fs::symlink(&target, &db_link).unwrap();
+        let err = TaskStore::open(&db_link).err().expect("symlink must fail");
+        assert!(
+            matches!(err, TaskStoreError::Io(ref e) if e.kind() == std::io::ErrorKind::InvalidInput)
+        );
+        assert!(!target.exists());
+
+        let db_path = dir.path().join("real.sqlite");
+        let wal_target = dir.path().join("wal-target");
+        let wal_link = dir.path().join("real.sqlite-wal");
+        std::os::unix::fs::symlink(&wal_target, &wal_link).unwrap();
+        let err = TaskStore::open(&db_path)
+            .err()
+            .expect("wal symlink must fail");
+        assert!(
+            matches!(err, TaskStoreError::Io(ref e) if e.kind() == std::io::ErrorKind::InvalidInput)
+        );
     }
 }

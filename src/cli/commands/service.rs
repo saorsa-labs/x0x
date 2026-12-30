@@ -476,6 +476,13 @@ mod tests {
         assert!(is_ssrf_blocked_ip("100.64.0.1".parse().unwrap()));
         assert!(is_ssrf_blocked_ip("fc00::1".parse().unwrap()));
         assert!(is_ssrf_blocked_ip("fe80::1".parse().unwrap()));
+        assert!(is_ssrf_blocked_ip("64:ff9b:1::1".parse().unwrap()));
+        assert!(is_ssrf_blocked_ip("2001::1".parse().unwrap()));
+        assert!(is_ssrf_blocked_ip("fec0::1".parse().unwrap()));
+        assert!(is_ssrf_blocked_ip("2001:2::1".parse().unwrap()));
+        assert!(is_ssrf_blocked_ip("100::1".parse().unwrap()));
+        assert!(!is_ssrf_blocked_ip("2001:1::1".parse().unwrap()));
+        assert!(!is_ssrf_blocked_ip("64:ff9b::5db8:d822".parse().unwrap()));
     }
 
     #[test]
