@@ -3434,6 +3434,8 @@ impl PubSubManager {
             epidemic_forward_msgs: metering.epidemic_forward_msgs,
             own_publish_bytes: metering.own_publish_bytes,
             own_publish_msgs: metering.own_publish_msgs,
+            repair_bytes: metering.repair_bytes,
+            repair_msgs: metering.repair_msgs,
             relay_bytes_semantics: RELAY_BYTES_SEMANTICS,
             auto_promote_public: self.auto_promote_public.load(Ordering::Relaxed),
             auto_promoted: self.auto_promoted.load(Ordering::Relaxed),
@@ -3549,14 +3551,15 @@ impl PubSubManager {
     }
 
     fn relay_metering(&self) -> super::participation::RelayMetering {
-        let stages = serde_json::to_value(self.plumtree.stage_stats()).unwrap_or_default();
+        let stages = self.plumtree.stage_stats();
         classify_outbound_relay_json(
-            stages
-                .get("outbound_by_topic")
-                .unwrap_or(&serde_json::Value::Null),
+            &serde_json::to_value(&stages.outbound_by_topic).unwrap_or_default(),
             &self.subscribed_topic_keys(),
             &self.local_publish_topics.keys(),
         )
+        .split_by_origin(super::participation::NodeOutboundMeters::from_stages(
+            &stages,
+        ))
     }
 
     /// Snapshot of drop-detection counters for the gossip pipeline.
@@ -7446,6 +7449,131 @@ mod tests {
         assert_eq!(snap.relay_bytes, 0);
         assert_eq!(snap.relay_msgs, 0);
         assert_eq!(snap.epidemic_forward_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn own_publish_on_subscribed_topic_is_not_metered_as_epidemic_forward() {
+        let manager = slice1_manager(2, false).await;
+        let name = "x0x/test/own-publish-subscribed";
+        let _sub = manager.subscribe(name.into()).await;
+        manager
+            .publish(name.into(), Bytes::from_static(b"own-publish-subscribed"))
+            .await
+            .unwrap();
+
+        let snap = manager.participation_snapshot();
+        let eager = manager.stage_stats().outbound_by_kind["eager"].clone();
+        assert!(eager.bytes > 0, "the publish must reach the wire meter");
+        assert_eq!(snap.own_publish_bytes, eager.bytes);
+        assert_eq!(snap.own_publish_msgs, eager.msgs);
+        assert_eq!(snap.epidemic_forward_bytes, 0);
+        assert_eq!(snap.epidemic_forward_msgs, 0);
+        assert_eq!(snap.relay_bytes, 0);
+    }
+
+    /// An anti-entropy push is repair, even when the message is this node's
+    /// own. saorsa-gossip books its bytes as a local publish, so a node that
+    /// has sent no publish and no forward must still agree on both units.
+    #[tokio::test]
+    async fn anti_entropy_push_of_an_own_message_is_metered_as_repair() {
+        #[derive(serde::Serialize)]
+        enum AntiEntropyPayload {
+            Digest { msg_ids: Vec<[u8; 32]> },
+        }
+
+        let manager = slice1_manager(2, false).await;
+        manager
+            .transport
+            .recorder
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .peers
+            .clear();
+        let name = "x0x/test/anti-entropy-own";
+        let _sub = manager.subscribe(name.into()).await;
+        manager
+            .publish(name.into(), Bytes::from_static(b"nobody-is-connected"))
+            .await
+            .unwrap();
+        assert_eq!(eager_outbound_attempt_msgs(&manager), 0);
+
+        let digest = slice1_signed_frame(
+            MessageKind::AntiEntropy,
+            TopicId::from_entity(name.as_bytes()),
+            postcard::to_stdvec(&AntiEntropyPayload::Digest { msg_ids: vec![] })
+                .unwrap()
+                .into(),
+            [0; 32],
+        );
+        manager
+            .handle_incoming(PeerId::new([7; 32]), None, digest)
+            .await;
+
+        let stages = manager.stage_stats();
+        assert_eq!(stages.eager_send_causes.anti_entropy_push, 1);
+        assert!(stages.outbound_publish_origin.local_bytes > 0);
+        let eager = &stages.outbound_by_kind["eager"];
+        let snap = manager.participation_snapshot();
+        assert_eq!((snap.own_publish_msgs, snap.own_publish_bytes), (0, 0));
+        assert_eq!(
+            (snap.epidemic_forward_msgs, snap.epidemic_forward_bytes),
+            (0, 0)
+        );
+        assert!(snap.repair_msgs >= eager.msgs);
+        assert!(snap.repair_bytes >= eager.bytes);
+    }
+
+    #[tokio::test]
+    async fn forwards_and_iwant_replies_agree_in_messages_and_bytes() {
+        let manager = slice1_manager(2, false).await;
+        let name = "x0x/test/forward-and-serve";
+        let topic = TopicId::from_entity(name.as_bytes());
+        let _sub = manager.subscribe(name.into()).await;
+        let id = [0x51; 32];
+        manager
+            .handle_incoming(
+                PeerId::new([8; 32]),
+                None,
+                slice1_signed_frame(
+                    MessageKind::Eager,
+                    topic,
+                    remote_signed_inner(name, Bytes::from_static(b"remote")),
+                    id,
+                ),
+            )
+            .await;
+        let forwarded = manager.stage_stats().outbound_by_kind["eager"].clone();
+        assert!(forwarded.msgs > 0, "the message must be forwarded");
+        let snap = manager.participation_snapshot();
+        assert_eq!(
+            (snap.epidemic_forward_msgs, snap.epidemic_forward_bytes),
+            (forwarded.msgs, forwarded.bytes)
+        );
+
+        let request = slice1_signed_frame(
+            MessageKind::IWant,
+            topic,
+            postcard::to_stdvec(&vec![id]).unwrap().into(),
+            [0; 32],
+        );
+        manager
+            .handle_incoming(PeerId::new([7; 32]), None, request)
+            .await;
+        let stages = manager.stage_stats();
+        assert_eq!(stages.eager_send_causes.iwant_reply, 1);
+        let served = stages.outbound_by_kind["eager"].bytes - forwarded.bytes;
+        assert!(served > 0);
+        let after = manager.participation_snapshot();
+        assert_eq!(
+            (after.epidemic_forward_msgs, after.epidemic_forward_bytes),
+            (forwarded.msgs, forwarded.bytes),
+            "a reply to an IWANT is not a forward"
+        );
+        assert_eq!((after.own_publish_msgs, after.own_publish_bytes), (0, 0));
+        assert!(after.repair_msgs > snap.repair_msgs);
+        assert!(after.repair_bytes >= snap.repair_bytes + served);
     }
 
     #[tokio::test]
