@@ -234,7 +234,9 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:12700/diagnostics/gossip
 ```
 
 Shape: `{ class: { kind: { "frames": n, "bytes": n } } }`. Untouched
-class/kind pairs are omitted, so a fresh daemon renders `{}`.
+class/kind pairs are omitted, so a fresh daemon renders `{}`. The object is
+[paged](api-reference.md#paging-of-get-diagnosticsgossip) by class. There are
+five classes, so the default page holds all of them.
 
 Stable class keys:
 

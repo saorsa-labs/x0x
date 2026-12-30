@@ -47,6 +47,9 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from x0x_network import refuse_removed_host_ips
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+import gossip_diagnostics_pages as pages  # noqa: E402
+
 LOG = logging.getLogger("launch_readiness")
 
 NODES_DEFAULT: List[str] = [
@@ -150,8 +153,8 @@ def redact_auth_tokens(text: str) -> str:
 
 
 def fetch_diagnostics(node: str, ip: str, token: str, timeout: int = 12) -> Dict[str, Any]:
-    """Fetch /diagnostics/gossip via SSH (avoids opening per-node tunnels)."""
-    return fetch_remote_json(node, ip, token, "/diagnostics/gossip", timeout)
+    """Fetch all pages of /diagnostics/gossip via SSH (avoids opening per-node tunnels)."""
+    return pages.fetch_all(lambda path: fetch_remote_json(node, ip, token, path, timeout))
 
 
 def fetch_ack_diagnostics(node: str, ip: str, token: str, timeout: int = 12) -> Dict[str, Any]:
@@ -167,13 +170,17 @@ def fetch_connectivity_diagnostics(
 
 
 def fetch_diagnostics_local(base_url: str, token: str, timeout: int = 12) -> Dict[str, Any]:
-    """Fetch /diagnostics/gossip from a local URL (no SSH)."""
-    req = urllib.request.Request(
-        f"{base_url.rstrip('/')}/diagnostics/gossip",
-        headers={"Authorization": f"Bearer {token}"},
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read() or b"{}")
+    """Fetch all pages of /diagnostics/gossip from a local URL (no SSH)."""
+
+    def fetch(path: str) -> Dict[str, Any]:
+        req = urllib.request.Request(
+            f"{base_url.rstrip('/')}{path}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read() or b"{}")
+
+    return pages.fetch_all(fetch)
 
 
 def fetch_connectivity_diagnostics_local(
@@ -376,7 +383,6 @@ def extract_counters(diag: Dict[str, Any]) -> Dict[str, Any]:
     ps = diag.get("pubsub_stages", {})
     ps = ps if isinstance(ps, dict) else {}
     kinds = ps.get("message_kinds", {}) or {}
-    sp = ps.get("suppressed_peers", []) or []
     scores = ps.get("peer_scores", []) or []
     topic_caches = ps.get("topic_caches", []) or []
     topic_suppression = suppressed_topic_counts(ps)
@@ -398,10 +404,10 @@ def extract_counters(diag: Dict[str, Any]) -> Dict[str, Any]:
         "message_kind_eager": int(kinds.get("eager", 0)),
         "message_kind_ihave": int(kinds.get("ihave", 0)),
         "message_kind_iwant": int(kinds.get("iwant", 0)),
-        "suppressed_peers_size": len(sp),
+        "suppressed_peers_size": pages.collection_total(diag, "pubsub_stages.suppressed_peers") or 0,
         "outbound_budget_exhausted": int(ps.get("outbound_budget_exhausted", 0)),
         "pubsub_workers": int(diag.get("dispatcher", {}).get("pubsub_workers", 0)),
-        "peer_scores_total": len(scores),
+        "peer_scores_total": pages.collection_total(diag, "pubsub_stages.peer_scores") or 0,
         "peer_scores_eager_eligible": sum(1 for r in scores if r.get("eager_eligible")),
         "peer_scores_lazy": sum(1 for r in scores if r.get("role") == "lazy"),
         "peer_scores_excluded": sum(1 for r in scores if r.get("role") == "excluded"),

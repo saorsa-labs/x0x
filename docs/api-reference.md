@@ -6532,9 +6532,9 @@ All diagnostics endpoints require the normal local daemon bearer token and retur
 
 | Method | Endpoint | CLI | Purpose |
 |---|---|---|---|
-| GET | `/diagnostics/connectivity` | `x0x diagnostics connectivity` | ant-quic NodeStatus snapshot (UPnP/PCP/NAT-PMP port mapping, NAT, relay, mDNS, per-peer transport, and additive `migration` counters for `AQPM` v1 + `0x50C6` relay-to-direct migration) |
+| GET | `/diagnostics/connectivity` | `x0x diagnostics connectivity` | ant-quic NodeStatus snapshot (UPnP/PCP/NAT-PMP port mapping, NAT, relay, mDNS, per-peer transport with a [60 s loss window](#packet-loss-window), and additive `migration` counters for `AQPM` v1 + `0x50C6` relay-to-direct migration) |
 | GET | `/diagnostics/ack` | `x0x diagnostics ack` | ACK-v2 per-stage latency buckets and outcome counters |
-| GET | `/diagnostics/gossip` | `x0x diagnostics gossip` | PubSub drop-detection counters (publish/deliver deltas) plus Leaf/Full participation (`participation.mode`, `passthrough_refresh_runs`, C0 `relay_bytes` = non-subscribed forward excluding own publishes, `own_publish_bytes` / `own_publish_msgs` = own publishes on unsubscribed topics, `unsubscribed_refused_frames`), plus [experimental named egress meters](504-slice1-experimental.md) (`subscribed_topics`, `outbound_by_topic_named`, `egress_budget` — including live `leaf_egress_soft_bytes_per_sec` / `leaf_egress_hard_bytes_per_sec` / `leaf_egress_burst_bytes`, `auto_promoted_budget` (bool, true when auto-promotion installed the `256/512 KiB/s` `shed_normal` budget), effective `egress_budget.byte_policy`, the #1964 `egress_budget.sustained_hard_exceeded` warning object (null unless the hard budget stayed exceeded for `sustained_threshold_secs`), requested `byte_policy_requested`, and sg's `egress_budget.leaf_egress` snapshot with `shed_suppressed`), plus the first-class Leaf-egress summary (#945, ADR-0078 precondition) `leaf_egress` — `byte_policy` (the effective, sg-accepted policy), `applies_to_leaf`, `soft_exceeded` / `hard_exceeded` (EgressMeter exceed-sample counters), `subscribed_outbound_bytes_per_sec_60s`, `epidemic_forward_bytes` / `epidemic_forward_msgs` (the subscribed-topic epidemic-forward totals from `participation`), and `leaf_egress_snapshot` (the sg snapshot verbatim) — plus inbound attribution (`inbound_by_topic`, keys documented in [diagnostics.md](diagnostics.md#inbound-by-topic-counters-674)), plus `inbound_hop_local_control.{frames,bytes}` (SG hop-local control frames that `inbound_by_topic` skips) and `wave2` (saorsa-gossip Wave 2 counters, including `unsigned_control_batches_sent` / `_received`, `unsigned_control_bytes_sent` / `_received` and `v3_egress_skipped_legacy`; see [diagnostics.md](diagnostics.md#wave-2-counters-2487)), plus #2468 `wave2_negotiation` (`confirmed_wave2_sessions`, `connected_peers`, `confirmed_share`, `per_peer_available`) and `caps_churn` (`inbound` caps class, `outbound` per caps topic), plus [#1170 per-kind efficiency counters](diagnostics.md#per-kind-efficiency-counters-1170--track-e-m1) (`per_kind.current` and `per_kind.last_completed`, each with `since_ts`, `window_secs`, `kinds.<kind>.{bus_dispatched,bus_dropped,delivered,published}`, and `health.bus_pressure_kinds`; `last_completed` is null until the first rotation), plus [#288 soak instrumentation](diagnostics.md#soak-instrumentation-288): `uptime_secs`, `inner_envelope_verify.{count,failed,total_ns}`, `dispatcher.<lane>.over_100ms_count`, plus ADR 0115 `identity_authority` — `identity_announce_unauthenticated`, `activation_bundle_owner_unauthenticated`, `revocation_future_dropped`, `revocation_stranger_self_held` (#1863: held self-revocations of strangers, not published again) and `quarantine.{enabled,started_at,pending_records,pending_bundles,lapsed}`, plus #1964 `storm_control.machine_announce_v3.{forwarded,forwarded_content_change,deliver_only_rate_limited,deliver_only_not_newer,deliver_only_stale,dropped_forged,forwarded_undecodable,table_full}` (process-wide relay verdicts on `x0x.machine.announce.v3`), plus `participation.auto_promote_public` (bool, config), `participation.auto_promoted` (bool, true when currently auto-promoted), `participation.auto_promote_blocked_reason` (nullable string, `null` when not blocked; e.g. `"site_peer_lower_machine_id"` when a co-located site peer has a lower eligible `MachineId`, or a failure reason when the promoted `shed_normal` egress budget or community relay could not be installed), `participation.site_promoter_elected` (bool, true when elected as the sole auto-promoter for the local site), plus `leaf_protocol` — `capability_advertised` (bool), `active_leaf_subscribers` (usize), `attached_filter_relays` (usize), `suppressing_global_relay` (bool), `push_forwarded`, `push_send_failed`, `push_skipped_no_direct` (raw-QUIC-only pushes skipped because the Leaf had no live direct connection, #2487), `push_dropped_full`, `push_received`, `push_deduped`, `lightpush_admitted`, `lightpush_rejected`, plus [`bandwidth`](diagnostics.md#bandwidth-counters) (scheduled traffic by class, trigger and signer role) |
+| GET | `/diagnostics/gossip` | `x0x diagnostics gossip` | PubSub drop-detection counters (publish/deliver deltas), with the per-topic and per-peer collections [paged](#paging-of-get-diagnosticsgossip), plus Leaf/Full participation (`participation.mode`, `passthrough_refresh_runs`, C0 `relay_bytes` = non-subscribed forward excluding own publishes, `epidemic_forward_bytes` / `_msgs` = EAGER forwards of other nodes' messages, `own_publish_bytes` / `_msgs` = EAGER sends of this node's own messages on any topic, `repair_bytes` / `_msgs` = IHAVE, IWANT, anti-entropy, GRAFT, PRUNE and EAGER repair replies, `unsubscribed_refused_frames`; see [the C0 gate](380-c0-soak-gate.md) for the accuracy of the split), plus [experimental named egress meters](504-slice1-experimental.md) (`subscribed_topics`, `outbound_by_topic_named`, `egress_budget` — including live `leaf_egress_soft_bytes_per_sec` / `leaf_egress_hard_bytes_per_sec` / `leaf_egress_burst_bytes`, `auto_promoted_budget` (bool, true when auto-promotion installed the `256/512 KiB/s` `shed_normal` budget), effective `egress_budget.byte_policy`, the #1964 `egress_budget.sustained_hard_exceeded` warning object (null unless the hard budget stayed exceeded for `sustained_threshold_secs`), requested `byte_policy_requested`, and sg's `egress_budget.leaf_egress` snapshot with `shed_suppressed`), plus the first-class Leaf-egress summary (#945, ADR-0078 precondition) `leaf_egress` — `byte_policy` (the effective, sg-accepted policy), `applies_to_leaf`, `soft_exceeded` / `hard_exceeded` (EgressMeter exceed-sample counters), `subscribed_outbound_bytes_per_sec_60s`, `epidemic_forward_bytes` / `epidemic_forward_msgs` (the forward totals from `participation`), and `leaf_egress_snapshot` (the sg snapshot, with `by_topic_and_purpose` paged) — plus inbound attribution (`inbound_by_topic`, keys documented in [diagnostics.md](diagnostics.md#inbound-by-topic-counters-674)), plus `inbound_hop_local_control.{frames,bytes}` (SG hop-local control frames that `inbound_by_topic` skips) and `wave2` (saorsa-gossip Wave 2 counters, including `unsigned_control_batches_sent` / `_received`, `unsigned_control_bytes_sent` / `_received` and `v3_egress_skipped_legacy`; see [diagnostics.md](diagnostics.md#wave-2-counters-2487)), plus #2468 `wave2_negotiation` (`confirmed_wave2_sessions`, `connected_peers`, `confirmed_share`, `per_peer_available`) and `caps_churn` (`inbound` caps class, `outbound` per caps topic), plus [#1170 per-kind efficiency counters](diagnostics.md#per-kind-efficiency-counters-1170--track-e-m1) (`per_kind.current` and `per_kind.last_completed`, each with `since_ts`, `window_secs`, `kinds.<kind>.{bus_dispatched,bus_dropped,delivered,published}`, and `health.bus_pressure_kinds`; `last_completed` is null until the first rotation), plus [#288 soak instrumentation](diagnostics.md#soak-instrumentation-288): `uptime_secs`, `inner_envelope_verify.{count,failed,total_ns}`, `dispatcher.<lane>.over_100ms_count`, plus ADR 0115 `identity_authority` — `identity_announce_unauthenticated`, `activation_bundle_owner_unauthenticated`, `revocation_future_dropped`, `revocation_stranger_self_held` (#1863: held self-revocations of strangers, not published again) and `quarantine.{enabled,started_at,pending_records,pending_bundles,lapsed}`, plus #1964 `storm_control.machine_announce_v3.{forwarded,forwarded_content_change,deliver_only_rate_limited,deliver_only_not_newer,deliver_only_stale,dropped_forged,forwarded_undecodable,table_full}` (process-wide relay verdicts on `x0x.machine.announce.v3`), plus `participation.auto_promote_public` (bool, config), `participation.auto_promoted` (bool, true when currently auto-promoted), `participation.auto_promote_blocked_reason` (nullable string, `null` when not blocked; e.g. `"site_peer_lower_machine_id"` when a co-located site peer has a lower eligible `MachineId`, or a failure reason when the promoted `shed_normal` egress budget or community relay could not be installed), `participation.site_promoter_elected` (bool, true when elected as the sole auto-promoter for the local site), plus `leaf_protocol` — `capability_advertised` (bool), `active_leaf_subscribers` (usize), `attached_filter_relays` (usize), `suppressing_global_relay` (bool), `push_forwarded`, `push_send_failed`, `push_skipped_no_direct` (raw-QUIC-only pushes skipped because the Leaf had no live direct connection, #2487), `push_dropped_full`, `push_received`, `push_deduped`, `lightpush_admitted`, `lightpush_rejected`, plus [`bandwidth`](diagnostics.md#bandwidth-counters) (scheduled traffic by class, trigger and signer role) |
 | GET | `/diagnostics/transport` | `x0x diagnostics transport` | Transport connection accounting (zombie-connection hunt, #368) |
 | GET | `/diagnostics/dm` | `x0x diagnostics dm [--agent <id>]` | Bounded local per-peer digest observations plus direct-message send/receive counters, per-peer health, bounded per-recipient strict durable-send records (`durable_sends`, up to 32 recipients, each with `recipient`, `outcome`, stage timers, `budget_stage`, and, when known, `request_id` and the `/direct/send` `logical_id`), per-peer `gossip_ack_ms_recent` (total ACK wait per send of the last 16 successful durable gossip-inbox sends, telemetry only) and `gossip_ack_ms_p95` (#2378), the latest strict durable-send record of any kind including refusals (`last_durable_send`, with `recipient`, `outcome`, and stage timers), recipient ACK-publish diagnostics (`last_ack_publish_ms`, `stats.ack_publish_route_failed`), capability-advert freshness pre-check counter (`caps_advert_prefiltered_stale`, #674) |
 | GET | `/diagnostics/groups` | `x0x diagnostics groups` | Per-group ingest counters, listener state, and drop buckets |
@@ -6546,6 +6546,75 @@ All diagnostics endpoints require the normal local daemon bearer token and retur
 | GET | `/diagnostics/history` | `x0x diagnostics history` | Durable-history writer/reaper counters (ADR-0023), including the ADR-0068 D1 quarantine-pin pair |
 | GET | `/diagnostics/sidecar-quarantine` | `x0x diagnostics sidecar-quarantine` | Read-only list of the ADR 0108 §5a quarantined sidecar copies, with their sizes (D148); see [below](#get-diagnosticssidecar-quarantine) |
 | GET | `/diagnostics/webhooks` | `x0x diagnostics webhooks` | Opt-in outbound webhook push status (`[[notify.webhook]]`), secret SHA-256 prefixes (never secrets), queue depth, and delivery counters (durable owner token only; riders and session tokens `403`). `events` accepts `"dm"`, `"mention"`, `"group:<group_id>"`, `"topic:<topic>"`, `"grant.data_changed"` (or `"grant"`), and `"direct_send"` (`"direct_send"` pushes fast-lane `kind: "direct_send.delivered" \| "direct_send.failed" \| "direct_send.cancelled" \| "direct_send.expired"` items with `from` set to the recipient `agent_id`, `request_id` set to the 32-hex request id, `flags: ["late"]` on late deliveries, no payload bytes, and `kind: "direct_send.resync"` with `flags: ["resync"]` if the broadcast stream lags). It also accepts `system` (every `system.*` event, so also `system.health_verdict`, `system.upgrade_state` and `system.network_resume`, not only `system.revocation_status`, plus `status`), `identity` (`identity.*`), `presence` (`presence.*`), `owner` (`owner.*`), `harness` (`harness.*` and `harness_unread_manual_wake`), `group.discovered`, `group_lifecycle` (`group.join_request`, `group.join_request.*` and the six [group lifecycle events](#group-lifecycle-events)), `call` (`call.*`), `file` (`file:*` except `file:progress`), `kv` (`kv:*`), `task` (`task:*`), `a2a` (`a2a.push` and `a2a.stream_end`, not the chunks) and `direct_request` (`direct.request` and `direct.request.*`). For these events `text` holds the event JSON, unless `body_mode` is `metadata`. When the daemon loses events before it can queue them, the sink gets an item with `flags: ["resync"]` and `kind` `broadcast.resync`, `direct_request.resync` or `dm.resync`: re-read the state you follow. Outbound `kind: "dm"` items carry optional `request_id` (32 hex) and `msg_id` (64 hex) when available |
+
+### Paging of `GET /diagnostics/gossip`
+
+| Query | Default | Range | Meaning |
+|---|---|---|---|
+| `limit` | 20 | 1 to 500; other values are clamped | Most rows returned per collection |
+| `offset` | 0 | 0 and up | Rows skipped in each collection |
+
+A `limit` or `offset` that is not a non-negative integer returns `400`.
+
+The same window applies to each of these collections:
+
+- `subscribed_topics`, `outbound_by_topic_named`, `inbound_by_topic`
+- `egress_budget.leaf_egress.by_topic_and_purpose`, and its copy in
+  `leaf_egress.leaf_egress_snapshot`
+- `relay_fanout.lazy_msgs_by_topic`, `recv_pump.per_peer`
+- in `pubsub_stages`: `outbound_by_topic`, `ingress_by_topic`,
+  `validator.by_topic`, `zero_fanout_publishes_by_topic`, `topic_caches`,
+  `peer_scores`, `peer_scores_v2`, `peer_scores_by_topic`, `suppressed_peers`,
+  `suppressed_peers_by_topic` and `admission_state_by_peer`
+
+Traffic and cache collections list the heaviest rows first. `peer_scores_v2`
+lists the worst score first. The other collections are in key order.
+`peer_scores_by_topic` and `suppressed_peers_by_topic` count one row per
+(topic, peer) pair. All other counters are totals and are never cut.
+
+`pubsub_stages_paging` reports what the page holds:
+
+```json
+{
+  "offset": 0,
+  "limit": 20,
+  "total": 1855,
+  "truncated": true,
+  "collections": {
+    "pubsub_stages.outbound_by_topic": { "total": 325, "returned": 20 }
+  }
+}
+```
+
+- `total` at the top is the size of the largest collection.
+- `truncated` is true when a collection has rows outside this page. It is also
+  true on the last page, so do not use it as a loop condition. To read all rows,
+  add `limit` to `offset` until `offset >= total`.
+- Use `collections.<path>.total` to count rows. Do not count the rows returned.
+- Each request takes a new snapshot. A row can move between pages, so remove
+  duplicates and compare the row count with `total`.
+
+`x0x diagnostics gossip` returns the default page. It has no paging flags. Use
+the HTTP endpoint to read more rows. In this repository,
+`scripts/gossip_diagnostics_pages.py` reads all pages.
+
+### Packet-loss window
+
+Each `per_peer_transport` row of `GET /diagnostics/connectivity` has:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `windowed_packet_loss_rate` | number or `null` | Lost divided by sent in the window, from 0.0 to 1.0. `null` when fewer than 200 packets were sent |
+| `window_sent_packets` | integer | Packets sent in the window |
+| `window_lost_packets` | integer | Packets lost in the window |
+| `window_secs` | integer | Longest window, always 60 |
+
+x0xd samples each connected peer every 5 s. The first request to this endpoint
+starts the sampling, so its response has no window. The window is shorter than
+60 s until a minute of samples exists, and it can end up to 5 s before the
+request. It restarts when the connection is replaced. A QUIC path migration
+keeps the connection, so the window spans it. `packet_loss_rate` is still the
+rate for the life of the connection.
 
 The inner-envelope verification fields are independent lock-free samples.
 Derived failure ratios and mean durations are approximate, especially over
