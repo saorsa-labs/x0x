@@ -94,6 +94,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use revocation_eviction::owner_recovery::LaterAdminKey;
 use serde::{Deserialize, Serialize};
+use std::borrow::{Borrow, Cow};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -5019,25 +5020,26 @@ async fn publish_group_card_to_discovery_inner(
             crate::bandwidth_stats::stats().note_card(role);
             return None;
         }
-        let mut candidate = info.clone();
         // Reseal bumps the commit chain; non-reseal republishes the
         // currently-sealed state (idempotent refresh).
-        let commit = if reseal {
+        let (commit, resealed) = if reseal {
+            let mut candidate = info.clone();
             if candidate.withdrawn {
                 tracing::warn!(group_id, "refusing to reseal withdrawn group");
                 return None;
             }
             match seal_commit_owner_certified(state, &mut candidate, signing_kp, now_ms).await {
-                Ok(c) => Some(c),
+                Ok(c) => (Some(c), Some(candidate)),
                 Err(e) => {
                     tracing::warn!(group_id, "seal_commit failed: {e}");
                     return None;
                 }
             }
         } else {
-            None
+            (None, None)
         };
-        let card = match candidate.to_signed_group_card_at(signing_kp, now_ms) {
+        let card_source = resealed.as_ref().unwrap_or(info);
+        let card = match card_source.to_signed_group_card_at(signing_kp, now_ms) {
             Ok(Some(card)) => card,
             Ok(None) => return None,
             Err(e) => {
@@ -5045,7 +5047,7 @@ async fn publish_group_card_to_discovery_inner(
                 return None;
             }
         };
-        (card, commit, reseal.then_some(candidate), role)
+        (card, commit, resealed, role)
     };
 
     if let Some(updated_info) = updated_info {
@@ -9886,9 +9888,12 @@ where
         return Ok(AtomicWriteOutcome::NotReplaced);
     }
     enforce_containment_invariant(&mut candidate, &before);
-    let (legacy_json, home_suite_json) =
-        encode_named_groups_store_excluding_pending_stubs(state, &candidate, rebind_group_id)
-            .await?;
+    let (legacy_json, home_suite_json) = encode_named_groups_store_excluding_pending_stubs(
+        state,
+        roster_view(&candidate),
+        rebind_group_id,
+    )
+    .await?;
     // ADR 0109 §4 (#1570): the encode holds back a placeheld group whose
     // authoritative record was not durable. Its legacy entry keeps its last
     // committed form, which still holds the marker, so the clear is not on
@@ -9904,8 +9909,10 @@ where
         .collect();
     touched.sort_unstable();
     touched.dedup();
-    let prejournaled = if let Some(group_id) = rebind_group_id {
-        match prepare_rebind_journal_for_groups(state, group_id, &candidate).await {
+    let prejournaled = if let Some((group_id, record)) =
+        rebind_group_id.and_then(|id| candidate.get_key_value(id))
+    {
+        match prepare_rebind_journal_for_record(state, group_id, record, Some(&candidate)).await {
             RebindOutcome::Failed(error) => {
                 return Err(std::io::Error::other(format!(
                     "TreeKEM rebind preparation failed: {error}"
@@ -10095,8 +10102,9 @@ where
         // enforcing INV here costs nothing and removes every per-site alias
         // loop.
         enforce_containment_invariant(&mut groups, &before);
-        let after = groups.clone();
-        (before, after)
+        let scope = changed_stable_ids(&before, &groups);
+        let after = clone_alias_scope(&groups, &scope);
+        (narrow_to_alias_scope(before, &scope), after)
     };
 
     // ADR 0109 §4 (#1570 rc4): encode, then the one commit check, then
@@ -10105,7 +10113,7 @@ where
     // (snapshot deletion, withdrawal publication).
     let encoded = {
         let groups = state.named_groups.read().await;
-        encode_named_groups_store_excluding_pending_stubs(state, &groups, None).await
+        encode_named_groups_store_excluding_pending_stubs(state, roster_view(&groups), None).await
     };
     let outcome = match encoded {
         Ok(_) if group_recovery::change_held_back(state, &before, &after) => {
@@ -10372,6 +10380,110 @@ pub(in crate::server) mod epoch_recheck_barrier {
                 hook(groups);
             }
         }
+    }
+}
+
+/// The stable ids of every record that differs between `before` and `after`,
+/// from both sides, so a key rebound to another group names both groups.
+fn changed_stable_ids(
+    before: &HashMap<String, x0x::groups::GroupInfo>,
+    after: &HashMap<String, x0x::groups::GroupInfo>,
+) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    for (key, prior) in before {
+        let now = after.get(key);
+        if now != Some(prior) {
+            ids.insert(prior.stable_group_id().to_string());
+            ids.extend(now.map(|record| record.stable_group_id().to_string()));
+        }
+    }
+    for (key, record) in after {
+        if !before.contains_key(key) {
+            ids.insert(record.stable_group_id().to_string());
+        }
+    }
+    ids
+}
+
+/// The records of `groups` under every alias of the stable ids in `scope`.
+///
+/// The scope is by stable id, not by key:
+/// [`lifecycle_events::emit_durable_group_transitions`] picks one record per
+/// stable id from all its aliases, so a map without an unchanged alias could
+/// emit a transition that the whole map does not.
+fn clone_alias_scope(
+    groups: &HashMap<String, x0x::groups::GroupInfo>,
+    scope: &HashSet<String>,
+) -> HashMap<String, x0x::groups::GroupInfo> {
+    groups
+        .iter()
+        .filter(|(_, record)| scope.contains(record.stable_group_id()))
+        .map(|(key, record)| (key.clone(), record.clone()))
+        .collect()
+}
+
+/// [`clone_alias_scope`] of a map the caller owns: moves the records in scope
+/// and frees the others. A new map, because `retain` keeps the whole table.
+fn narrow_to_alias_scope(
+    groups: HashMap<String, x0x::groups::GroupInfo>,
+    scope: &HashSet<String>,
+) -> HashMap<String, x0x::groups::GroupInfo> {
+    groups
+        .into_iter()
+        .filter(|(_, record)| scope.contains(record.stable_group_id()))
+        .collect()
+}
+
+/// A write of one known key, with `before` and `after` limited to the aliases
+/// of the stable ids it can change: the new record's and the replaced one's.
+struct ScopedRecordWrite {
+    key: String,
+    scope: HashSet<String>,
+    before: HashMap<String, x0x::groups::GroupInfo>,
+}
+
+impl ScopedRecordWrite {
+    /// Call under the write guard, before the write of `next` under `key`.
+    fn begin(
+        groups: &HashMap<String, x0x::groups::GroupInfo>,
+        key: &str,
+        next: &x0x::groups::GroupInfo,
+    ) -> Self {
+        let scope: HashSet<String> = groups
+            .get(key)
+            .into_iter()
+            .chain(std::iter::once(next))
+            .map(|record| record.stable_group_id().to_string())
+            .collect();
+        let before = clone_alias_scope(groups, &scope);
+        Self {
+            key: key.to_string(),
+            scope,
+            before,
+        }
+    }
+
+    /// Converge containment across the written record's aliases.
+    fn converge(&self, roster: &mut HashMap<String, x0x::groups::GroupInfo>) {
+        let prior = self
+            .before
+            .get(&self.key)
+            .map(|record| (record.stable_group_id().to_string(), containment_of(record)));
+        enforce_containment_invariant_for_store(roster, &self.key, prior);
+    }
+
+    /// Call under the same write guard, after the write: converge, then
+    /// return the scoped `(before, after)`.
+    fn finish(
+        self,
+        groups: &mut HashMap<String, x0x::groups::GroupInfo>,
+    ) -> (
+        HashMap<String, x0x::groups::GroupInfo>,
+        HashMap<String, x0x::groups::GroupInfo>,
+    ) {
+        self.converge(groups);
+        let after = clone_alias_scope(groups, &self.scope);
+        (self.before, after)
     }
 }
 
@@ -10811,7 +10923,7 @@ async fn persist_named_group_info_inner(
     }
     let (before, after) = {
         let mut groups = state.named_groups.write().await;
-        let before = groups.clone();
+        let write = ScopedRecordWrite::begin(&groups, group_id, &info);
         if !store_named_group_info_locked(&mut groups, group_id, info) {
             return Ok(AtomicWriteOutcome::NotReplaced);
         }
@@ -10825,15 +10937,13 @@ async fn persist_named_group_info_inner(
         }
         // #732 r8: the SECOND containment chokepoint. This transaction does
         // NOT pass through `persist_named_groups_mutation_unlocked`, so the
-        // invariant is enforced HERE, against the same pre-mutation snapshot
+        // invariant is enforced HERE, against the same pre-mutation records
         // the pre-durable rollback below restores. Quarantine-clear record
         // replacements (adoption, mandate-carrying apply and all-clean seal)
         // use the gated candidate transaction above; the eviction-arm seal
         // clear uses the gated mutation wrapper. Each enforces the same alias
         // invariant before serializing its candidate.
-        enforce_containment_invariant(&mut groups, &before);
-        let after = groups.clone();
-        (before, after)
+        write.finish(&mut groups)
     };
     // Journal-first (TreeKEM-plane groups only; NotApplicable otherwise).
     let prejournaled = prepare_rebind_journal_locked(state, group_id).await;
@@ -10976,7 +11086,7 @@ const REBIND_MUTEX_RETRY_DELAY: std::time::Duration = std::time::Duration::from_
 /// `NotApplicable` = group not on the TreeKEM plane / no snapshot and no
 /// live group; `Failed` = nothing durable changed (caller rolls back).
 async fn prepare_rebind_journal_locked(state: &AppState, group_id: &str) -> RebindOutcome {
-    let groups = {
+    let record = {
         let groups = state.named_groups.read().await;
         let Some(info) = groups.get(group_id) else {
             return RebindOutcome::NotApplicable;
@@ -10984,20 +11094,24 @@ async fn prepare_rebind_journal_locked(state: &AppState, group_id: &str) -> Rebi
         if info.withdrawn || info.secure_plane != x0x::mls::SecureGroupPlane::TreeKem {
             return RebindOutcome::NotApplicable;
         }
-        groups.clone()
+        info.clone()
     };
-    prepare_rebind_journal_for_groups(state, group_id, &groups).await
+    prepare_rebind_journal_for_record(state, group_id, &record, None).await
 }
 
-async fn prepare_rebind_journal_for_groups(
+/// `record` is the state of `group_id` that both the envelope and the
+/// journalled roster bind. The other groups come from `candidate`, or from
+/// the live map when there is none.
+async fn prepare_rebind_journal_for_record(
     state: &AppState,
     group_id: &str,
-    groups: &HashMap<String, x0x::groups::GroupInfo>,
+    record: &x0x::groups::GroupInfo,
+    candidate: Option<&HashMap<String, x0x::groups::GroupInfo>>,
 ) -> RebindOutcome {
     // Contention is RETRIED briefly (the mutex is also taken by short
     // epoch READS, which promise no follow-up persistence); still
     // contended is a FAILURE — never a silent success.
-    let envelope = match rebind_envelope_for(state, group_id, groups.get(group_id)).await {
+    let envelope = match rebind_envelope_for(state, group_id, Some(record)).await {
         Ok(Some(envelope)) => envelope,
         Ok(None) => return RebindOutcome::NotApplicable,
         Err(e) => return RebindOutcome::Failed(e),
@@ -11011,10 +11125,21 @@ async fn prepare_rebind_journal_for_groups(
         // #451 seam: the two-file split encode, stub-excluded — THIS
         // group's post-mutation entry is the confirmed state being
         // persisted, so it survives the filter.
+        let encoded = {
+            let live;
+            let groups = match candidate {
+                Some(candidate) => candidate,
+                None => {
+                    live = state.named_groups.read().await;
+                    &*live
+                }
+            };
+            let mut view = roster_view(groups);
+            view.insert(group_id, record);
+            encode_named_groups_store_excluding_pending_stubs(state, view, Some(group_id)).await
+        };
         let (legacy_json, home_suite_json) =
-            encode_named_groups_store_excluding_pending_stubs(state, groups, Some(group_id))
-                .await
-                .map_err(|e| anyhow::anyhow!("named groups encode for journal: {e}"))?;
+            encoded.map_err(|e| anyhow::anyhow!("named groups encode for journal: {e}"))?;
         // ADR 0109 §4 (#1570, Codex P1): the encode above sets the
         // held-back state, so this check must follow it. A held-back
         // placeheld group keeps its last durable record in the legacy
@@ -11024,9 +11149,7 @@ async fn prepare_rebind_journal_for_groups(
         // When the worker later saves the record durably, the snapshot is
         // older than the roster with the same security binding, which the
         // restart re-binds (#457).
-        if groups.get(group_id).is_some_and(|record| {
-            group_recovery::is_held_back(state, record.stable_group_id())
-        }) {
+        if group_recovery::is_held_back(state, record.stable_group_id()) {
             return Ok(RebindOutcome::NotApplicable);
         }
         // The LEGACY journal carries the legacy half (its postcard shape
@@ -11043,20 +11166,11 @@ async fn prepare_rebind_journal_for_groups(
         // order additionally guarantees the commit point is the LAST thing
         // written, so a legacy journal on disk always has its sidecar
         // journal already durable.
-        let tx = {
-            groups
-                .get(group_id)
-                .map(|record| HomeSuiteJournalTx {
-                    group_id_hex: group_id.to_string(),
-                    state_revision: record.state_revision,
-                    state_hash: record.state_hash.clone(),
-                    home_suite: record.policy.admission.owner_certified_user_id().is_some(),
-                })
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "rebind journal: group {group_id} vanished before the .hsjournal write"
-                    )
-                })?
+        let tx = HomeSuiteJournalTx {
+            group_id_hex: group_id.to_string(),
+            state_revision: record.state_revision,
+            state_hash: record.state_hash.clone(),
+            home_suite: record.policy.admission.owner_certified_user_id().is_some(),
         };
         write_home_suite_sidecar_journal(&state.treekem_dir, &tx, &home_suite_json)
             .await
@@ -35102,7 +35216,7 @@ async fn repair_withdrawn_named_groups_json_and_wipe_key_material_locked(
         // #1645: a failed re-seat swap of `group_id` does not refuse this
         // write. It removes the group's tree and journals, so no pair is
         // left to mix.
-        encode_named_groups_store_allowing(state, &groups, Some(group_id))
+        encode_named_groups_store_allowing(state, &roster_view(&groups), Some(group_id))
             .await
             .map_err(|e| anyhow::anyhow!("withdrawn named groups repair encode: {e}"))?
     };
@@ -48507,20 +48621,6 @@ async fn persist_treekem_and_named_groups_atomic_locked(
                 )));
             }
         }
-        let mut next_groups = groups.clone();
-        next_groups.insert(group_id_hex.to_string(), info.clone());
-        // #458 r3: never durably capture OTHER groups' unconfirmed join
-        // stubs in this whole-map write. THIS group's entry is the
-        // confirmed info being persisted, so it survives the filter.
-        {
-            let pending = state
-                .pending_join_stubs
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !pending.is_empty() {
-                next_groups.retain(|key, _| key == group_id_hex || !pending.contains(key));
-            }
-        }
         // #732 r8 (boundary review, Sol P1): the FOURTH containment
         // chokepoint. This whole-map writer bypasses the persist helpers, so
         // the durable candidate itself is converged HERE — the inserted slot
@@ -48532,15 +48632,23 @@ async fn persist_treekem_and_named_groups_atomic_locked(
         // convergence on the live map rather than swapping this candidate in
         // whole, because some map writers do not take the persistence lock;
         // containment cannot have moved under it, so the results agree.
-        enforce_containment_invariant(&mut next_groups, &groups);
+        let write = ScopedRecordWrite::begin(&groups, group_id_hex, &info);
+        // #458 r3: never durably capture OTHER groups' unconfirmed join
+        // stubs in this whole-map write. THIS group's entry is the
+        // confirmed info being persisted, so it survives the filter.
+        let mut view = without_pending_join_stubs(state, roster_view(&groups), Some(group_id_hex));
+        let mut next_scope: HashMap<String, x0x::groups::GroupInfo> = view
+            .iter()
+            .filter(|(_, record)| write.scope.contains(record.stable_group_id()))
+            .map(|(key, record)| ((*key).to_string(), (*record).clone()))
+            .collect();
+        next_scope.insert(group_id_hex.to_string(), info.clone());
+        write.converge(&mut next_scope);
+        view.extend(roster_view(&next_scope));
         // #451 (merged main): the two-file split encoder.
-        encode_named_groups_store_allowing(
-            state,
-            &next_groups,
-            keep_journals.then_some(group_id_hex),
-        )
-        .await
-        .map_err(|e| before_commit(anyhow::anyhow!("named groups encode: {e}")))?
+        encode_named_groups_store_allowing(state, &view, keep_journals.then_some(group_id_hex))
+            .await
+            .map_err(|e| before_commit(anyhow::anyhow!("named groups encode: {e}")))?
     };
     // ADR 0109 §4 (#1570, ZCode on d1be57f1): the encode held this group
     // back, so its legacy entry keeps the last committed form. A snapshot
@@ -48738,9 +48846,9 @@ async fn persist_treekem_and_named_groups_atomic_locked(
             // the encoded bytes.
             {
                 let mut groups = state.named_groups.write().await;
-                let before = groups.clone();
+                let write = ScopedRecordWrite::begin(&groups, group_id_hex, &info);
                 groups.insert(group_id_hex.to_string(), info);
-                enforce_containment_invariant(&mut groups, &before);
+                write.converge(&mut groups);
             }
             state
                 .named_groups_requires_durability_confirmation
@@ -48761,10 +48869,9 @@ async fn persist_treekem_and_named_groups_atomic_locked(
     // ReplacedNotDurable arm).
     let (before_groups, after_groups) = {
         let mut groups = state.named_groups.write().await;
-        let before = groups.clone();
+        let write = ScopedRecordWrite::begin(&groups, group_id_hex, &info);
         groups.insert(group_id_hex.to_string(), info);
-        enforce_containment_invariant(&mut groups, &before);
-        (before, groups.clone())
+        write.finish(&mut groups)
     };
     if let Err(e) = tokio::fs::remove_file(&journal_path).await {
         if e.kind() != std::io::ErrorKind::NotFound {
@@ -48830,10 +48937,9 @@ async fn persist_named_half_without_snapshot_locked(
     // #732 r8: the install converges, as the atomic persist's does.
     let (before_groups, after_groups) = {
         let mut groups = state.named_groups.write().await;
-        let before = groups.clone();
+        let write = ScopedRecordWrite::begin(&groups, group_id_hex, &info);
         groups.insert(group_id_hex.to_string(), info);
-        enforce_containment_invariant(&mut groups, &before);
-        (before, groups.clone())
+        write.finish(&mut groups)
     };
     if !durable {
         return Err(anyhow::Error::new(EpochInstalledPersistError)
@@ -51017,13 +51123,13 @@ fn enforce_containment_invariant(
     }
 }
 
-/// #732 r8 — the scoped entry point for the one write path that replaces a
-/// KNOWN key and does not pass through either full-snapshot chokepoint:
-/// [`store_named_group_info`]. The caller supplies the replaced key and the
-/// containment that key held before the write (with the prior record's
-/// stable id), which is the same information the full `before` map provides
-/// for exactly one slot — so the two INV rules apply unchanged without
-/// cloning the whole roster on a non-persisting store.
+/// #732 r8 — the scoped entry point for the writes that replace one KNOWN
+/// key: [`store_named_group_info`] and [`ScopedRecordWrite`]. The caller
+/// supplies the replaced key and the containment that key held before the
+/// write (with the prior record's stable id), which is the same information
+/// the full `before` map provides for exactly one slot — so the two INV
+/// rules apply unchanged without cloning the whole roster for a one-record
+/// write.
 ///
 /// The receiver is named `roster` for the same reason as
 /// [`enforce_containment_invariant`]: this IS the both-spellings rule.
@@ -54468,22 +54574,38 @@ fn legacy_safe_placeholder(info: &x0x::groups::GroupInfo) -> x0x::groups::GroupI
     placeholder
 }
 
+/// The roster by reference: a save encodes it without a copy of each record.
+pub(super) type RosterView<'a> = HashMap<&'a str, &'a x0x::groups::GroupInfo>;
+
+pub(super) fn roster_view(groups: &HashMap<String, x0x::groups::GroupInfo>) -> RosterView<'_> {
+    groups
+        .iter()
+        .map(|(key, record)| (key.as_str(), record))
+        .collect()
+}
+
 /// Split the live roster into (legacy-safe `named_groups.json` view,
 /// Home-Suite sidecar view). Entries whose serialization an old binary can
 /// decode stay in the legacy view verbatim; Home-Suite entries move to the
 /// sidecar view and leave a placeholder behind.
 #[must_use]
-fn split_named_groups_for_store(
-    groups: &HashMap<String, x0x::groups::GroupInfo>,
+fn split_named_groups_for_store<K, V>(
+    groups: &HashMap<K, V>,
 ) -> (
-    HashMap<String, x0x::groups::GroupInfo>,
-    HashMap<String, x0x::groups::GroupInfo>,
-) {
+    HashMap<&str, Cow<'_, x0x::groups::GroupInfo>>,
+    RosterView<'_>,
+)
+where
+    K: AsRef<str>,
+    V: Borrow<x0x::groups::GroupInfo>,
+{
     let mut legacy = HashMap::with_capacity(groups.len());
     let mut home_suite = HashMap::new();
     for (id, info) in groups {
+        let id = id.as_ref();
+        let info: &x0x::groups::GroupInfo = info.borrow();
         if is_home_suite_group_entry(info) {
-            home_suite.insert(id.clone(), info.clone());
+            home_suite.insert(id, info);
             let mut placeholder = legacy_safe_placeholder(info);
             // #1569, ADR 0109 §4: an S3 placeholder keeps its all-Removed
             // roster in both files (an exception to the empty roster of
@@ -54492,9 +54614,9 @@ fn split_named_groups_for_store(
             if x0x::groups::recovery::is_s3_placeholder(info) {
                 placeholder.members_v2 = info.members_v2.clone();
             }
-            legacy.insert(id.clone(), placeholder);
+            legacy.insert(id, Cow::Owned(placeholder));
         } else {
-            legacy.insert(id.clone(), info.clone());
+            legacy.insert(id, Cow::Borrowed(info));
         }
     }
     (legacy, home_suite)
@@ -54502,9 +54624,11 @@ fn split_named_groups_for_store(
 
 /// Encode both durable views of the roster (issue #451): the legacy-safe
 /// `named_groups.json` body and the Home-Suite sidecar body.
-fn encode_named_groups_store(
-    groups: &HashMap<String, x0x::groups::GroupInfo>,
-) -> std::io::Result<(String, String)> {
+fn encode_named_groups_store<K, V>(groups: &HashMap<K, V>) -> std::io::Result<(String, String)>
+where
+    K: AsRef<str>,
+    V: Borrow<x0x::groups::GroupInfo>,
+{
     let (legacy, home_suite) = split_named_groups_for_store(groups);
     let legacy_json = serde_json::to_string(&legacy)
         .map_err(|e| std::io::Error::other(format!("failed to serialize named groups: {e}")))?;
@@ -54605,30 +54729,24 @@ pub(in crate::server) async fn save_named_groups_checked(
 /// state being persisted) survives the filter via `always_include`.
 async fn encode_named_groups_store_excluding_pending_stubs(
     state: &AppState,
-    groups: &HashMap<String, x0x::groups::GroupInfo>,
+    groups: RosterView<'_>,
     always_include: Option<&str>,
 ) -> std::io::Result<(String, String)> {
-    let has_pending = !state
-        .pending_join_stubs
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .is_empty();
-    let durable_view =
-        has_pending.then(|| without_pending_join_stubs(state, groups.clone(), always_include));
-    encode_named_groups_store_for_state(state, durable_view.as_ref().unwrap_or(groups)).await
+    let durable_view = without_pending_join_stubs(state, groups, always_include);
+    encode_named_groups_store_for_state(state, &durable_view).await
 }
 
 /// `groups` without unconfirmed join stubs, except `always_include`.
-fn without_pending_join_stubs(
+fn without_pending_join_stubs<'a>(
     state: &AppState,
-    mut groups: HashMap<String, x0x::groups::GroupInfo>,
+    mut groups: RosterView<'a>,
     always_include: Option<&str>,
-) -> HashMap<String, x0x::groups::GroupInfo> {
+) -> RosterView<'a> {
     let pending = state
         .pending_join_stubs
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    groups.retain(|key, _| Some(key.as_str()) == always_include || !pending.contains(key.as_str()));
+    groups.retain(|key, _| Some(*key) == always_include || !pending.contains(*key));
     groups
 }
 
@@ -54637,7 +54755,7 @@ fn without_pending_join_stubs(
 /// placeholder in both legacy views), then the #451 split encode.
 async fn encode_named_groups_store_for_state(
     state: &AppState,
-    groups: &HashMap<String, x0x::groups::GroupInfo>,
+    groups: &RosterView<'_>,
 ) -> std::io::Result<(String, String)> {
     encode_named_groups_store_allowing(state, groups, None).await
 }
@@ -54651,7 +54769,7 @@ async fn encode_named_groups_store_for_state(
 /// retry.
 async fn encode_named_groups_store_allowing(
     state: &AppState,
-    groups: &HashMap<String, x0x::groups::GroupInfo>,
+    groups: &RosterView<'_>,
     allow: Option<&str>,
 ) -> std::io::Result<(String, String)> {
     group_recovery::refuse_roster_write_during_failed_swap(state, allow).await?;
@@ -54659,10 +54777,11 @@ async fn encode_named_groups_store_allowing(
     // changed the staging slot, which never reaches disk. The disk view is
     // the live map, without unconfirmed join stubs; the open journal's
     // overlay keeps the original of the group under re-seat.
+    let live;
     let live_view;
     let groups = if crate::server::reseat_scope::in_any_reseat_scope() {
-        let live = state.named_groups.live_read().await.clone();
-        live_view = without_pending_join_stubs(state, live, None);
+        live = state.named_groups.live_read().await.clone();
+        live_view = without_pending_join_stubs(state, roster_view(&live), None);
         &live_view
     } else {
         groups
@@ -54680,7 +54799,7 @@ pub(in crate::server) async fn save_named_groups_checked_unlocked(
 ) -> std::io::Result<AtomicWriteOutcome> {
     let (legacy_json, home_suite_json) = {
         let groups = state.named_groups.read().await;
-        encode_named_groups_store_excluding_pending_stubs(state, &groups, None).await?
+        encode_named_groups_store_excluding_pending_stubs(state, roster_view(&groups), None).await?
     };
     save_named_groups_store_checked(state, &legacy_json, &home_suite_json).await
 }
@@ -63188,7 +63307,7 @@ pub(in crate::server) mod tests {
                 .await
                 .insert(staged_key.clone(), staged.clone());
             let groups = state.named_groups.read().await;
-            encode_named_groups_store_allowing(&state, &groups, None).await
+            encode_named_groups_store_allowing(&state, &roster_view(&groups), None).await
         })
         .await?;
         assert_eq!(encoded, expected, "the live map, without the stub");
@@ -63200,7 +63319,7 @@ pub(in crate::server) mod tests {
             .is_none());
         let given = HashMap::from([(staged_key.clone(), staged)]);
         assert_eq!(
-            encode_named_groups_store_allowing(&state, &given, None).await?,
+            encode_named_groups_store_allowing(&state, &roster_view(&given), None).await?,
             encode_named_groups_store(&given)?,
             "outside a scope: the given map"
         );
@@ -63562,6 +63681,7 @@ pub(in crate::server) mod tests {
     #[path = "issue1224_unsigned_group_card.rs"]
     mod unsigned_group_card_1224;
     mod wp_c;
+    mod xx312_scoped_diff;
 
     /// #1616: the transport machine of a simulated DM whose sender device
     /// is clean. The catch-up handlers thread the authenticated sender
