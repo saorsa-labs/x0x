@@ -75,6 +75,7 @@ struct Node {
     received: Subscription,
     arrived_frames: Arc<AtomicU64>,
     arrived_bytes: Arc<AtomicU64>,
+    arrived_notify: Arc<tokio::sync::Notify>,
 }
 
 async fn node(policy: Policy, clock: &Clock) -> Node {
@@ -102,14 +103,21 @@ async fn node(policy: Policy, clock: &Clock) -> Node {
     .expect("runtime");
     let arrived_frames = Arc::new(AtomicU64::new(0));
     let arrived_bytes = Arc::new(AtomicU64::new(0));
+    let arrived_notify = Arc::new(tokio::sync::Notify::new());
     let inner = policy_validator(policy, clock);
-    let (frames, bytes) = (Arc::clone(&arrived_frames), Arc::clone(&arrived_bytes));
+    let (frames, bytes, notify) = (
+        Arc::clone(&arrived_frames),
+        Arc::clone(&arrived_bytes),
+        Arc::clone(&arrived_notify),
+    );
     runtime.pubsub().relay_fanout.register_base(
         TopicId::from_entity(TOPIC.as_bytes()),
         Arc::new(move |topic, payload| {
             frames.fetch_add(1, Ordering::SeqCst);
             bytes.fetch_add(payload.len() as u64, Ordering::SeqCst);
-            inner(topic, payload)
+            let action = inner(topic, payload);
+            notify.notify_waiters();
+            action
         }),
     );
     runtime.start().await.expect("start");
@@ -120,6 +128,7 @@ async fn node(policy: Policy, clock: &Clock) -> Node {
         received,
         arrived_frames,
         arrived_bytes,
+        arrived_notify,
     }
 }
 
@@ -129,6 +138,20 @@ impl Node {
             self.arrived_frames.load(Ordering::SeqCst),
             self.arrived_bytes.load(Ordering::SeqCst),
         )
+    }
+
+    async fn wait_for_arrival_above(&self, previous: u64, what: &str) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let notified = self.arrived_notify.notified();
+                if self.arrived_frames.load(Ordering::SeqCst) > previous {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}: frame did not arrive at relay"));
     }
 
     fn sent(&self) -> OutboundCount {
@@ -164,7 +187,7 @@ struct OutboundCount {
 
 #[derive(Debug)]
 struct StormCost {
-    /// Snapshot frames and bytes that arrived two and two hops away.
+    /// Snapshot frames and bytes that arrived two hops away.
     far_frames: u64,
     far_bytes: u64,
     /// EAGER wire frames and bytes sent by the relay.
@@ -216,8 +239,9 @@ async fn reconnect_storm(policy: Policy) -> StormCost {
 
     let far_before = line[2].arrived();
     let sent_before: Vec<_> = line.iter().map(Node::sent).collect();
-    for _ in 0..RECONNECTS {
+    for step in 0..RECONNECTS {
         clock.fetch_add(301, Ordering::SeqCst);
+        let hop1_before = line[1].arrived().0;
         line[0]
             .runtime
             .pubsub()
@@ -229,8 +253,11 @@ async fn reconnect_storm(policy: Policy) -> StormCost {
             )
             .await
             .expect("reconnect snapshot");
-        // The guards read the shared clock when the frame arrives.
-        settle(Duration::from_millis(500)).await;
+        // Wait for the relay validator to observe this frame before advancing
+        // the shared clock.
+        line[1]
+            .wait_for_arrival_above(hop1_before, &format!("{policy:?}: reconnect {step}"))
+            .await;
     }
     settle(ACROSS_ANTI_ENTROPY).await;
 
@@ -298,4 +325,121 @@ async fn reconnect_snapshots_stay_at_one_hop_across_anti_entropy() {
     assert!(before.far_bytes > 0 && before.relay_bytes > 0, "{before:?}");
     assert_eq!((current.far_frames, current.far_bytes), (0, 0));
     assert_eq!((current.relay_frames, current.relay_bytes), (0, 0));
+}
+
+#[tokio::test]
+async fn pubsub_manager_resync_probe_delivers_repeats_only_while_carrier_closed() {
+    let network = Arc::new(
+        NetworkNode::new(
+            crate::network::NetworkConfig {
+                bind_addr: Some("127.0.0.1:0".parse().expect("loopback")),
+                bootstrap_nodes: Vec::new(),
+                mdns_enabled: false,
+                port_mapping_enabled: false,
+                ..crate::network::NetworkConfig::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("loopback node"),
+    );
+    let runtime = crate::gossip::GossipRuntime::new(
+        GossipConfig::default(),
+        Arc::clone(&network),
+        test_support::signing_context(),
+    )
+    .await
+    .expect("runtime");
+
+    let carrier = crate::revocation::REVOCATION_CARRIER_V1;
+    let revoked = Arc::new(tokio::sync::RwLock::new(
+        crate::revocation::RevocationSet::quarantined_carrier(carrier),
+    ));
+    let bindings = Arc::new(tokio::sync::RwLock::new(
+        crate::dm_inbox::AuthenticatedMachineBindingCache::default(),
+    ));
+    let moves = Arc::new(tokio::sync::RwLock::new(
+        crate::key_move::MoveState::default(),
+    ));
+    runtime
+        .pubsub()
+        .set_group_identity_context(bindings, Arc::clone(&revoked), moves);
+    let _sub = runtime.pubsub().subscribe(TOPIC.to_string()).await;
+
+    let topic_id = TopicId::from_entity(TOPIC.as_bytes());
+    let sender = test_support::signing_context();
+    let agent = crate::identity::AgentKeypair::generate().expect("agent");
+    let genuine = crate::revocation::RevocationRecord::sign(
+        crate::revocation::RevokedSubject::Agent(agent.agent_id()),
+        agent.public_key(),
+        agent.secret_key(),
+        1_000,
+        None,
+    )
+    .expect("record");
+    let forged_agent = crate::identity::AgentKeypair::generate().expect("forged agent");
+    let mut forged = crate::revocation::RevocationRecord::sign(
+        crate::revocation::RevokedSubject::Agent(forged_agent.agent_id()),
+        forged_agent.public_key(),
+        forged_agent.secret_key(),
+        1_000,
+        None,
+    )
+    .expect("forged record");
+    forged.signature[0] ^= 0xFF;
+
+    let genuine_wire = test_support::signed_inner_v2(
+        &sender,
+        TOPIC,
+        &Bytes::from(crate::revocation::encode_revocation_batch(&[genuine]).expect("batch")),
+    );
+    let forged_wire = test_support::signed_inner_v2(
+        &sender,
+        TOPIC,
+        &Bytes::from(crate::revocation::encode_revocation_batch(&[forged]).expect("batch")),
+    );
+
+    let fanout = &runtime.pubsub().relay_fanout;
+    assert_eq!(
+        fanout.verdict_for_test(&topic_id, &genuine_wire),
+        ValidationAction::ForwardAndDeliver
+    );
+    // Quarantined carrier (carrier_resync_pending): repeat delivers locally.
+    assert_eq!(
+        fanout.verdict_for_test(&topic_id, &genuine_wire),
+        ValidationAction::DeliverOnly
+    );
+    // Replayed forged batch stays Drop even while the carrier is closed.
+    assert_eq!(
+        fanout.verdict_for_test(&topic_id, &forged_wire),
+        ValidationAction::Drop
+    );
+    assert_eq!(
+        fanout.verdict_for_test(&topic_id, &forged_wire),
+        ValidationAction::Drop
+    );
+
+    // Clear resync_pending and hold only rebuild/reconcile_carriers: carrier
+    // is still closed, so repeats still deliver locally.
+    {
+        let mut set = revoked.write().await;
+        *set = crate::revocation::RevocationSet::new();
+        set.hold_carrier_until_reconciled(carrier);
+        assert!(!set.carrier_resync_pending(carrier));
+        assert!(set.carrier_closed(carrier));
+    }
+    assert_eq!(
+        fanout.verdict_for_test(&topic_id, &genuine_wire),
+        ValidationAction::DeliverOnly
+    );
+
+    // Once the carrier opens, repeats drop.
+    revoked.write().await.release_reconciled_carrier(carrier);
+    assert_eq!(
+        fanout.verdict_for_test(&topic_id, &genuine_wire),
+        ValidationAction::Drop
+    );
+
+    let _ = runtime.shutdown().await;
 }

@@ -345,27 +345,43 @@ good. It decodes the batch and decides:
 
 | Payload | Relay action |
 |---|---|
-| The same content that it forwarded in the last 5 minutes, from any sender | Drop. The empty-set statement has the same bytes from every sender, so it counts for each sender. |
-| The same content from the same sender that it forwarded in the last hour | Drop. |
+| The same signed content that it forwarded in the last 5 minutes, from any sender | Drop. The empty-set statement has the same bytes from every sender, so it counts for each sender. |
+| The same signed content from the same sender that it forwarded in the last hour (or a multi-batch round past its 5-minute grace window) | Drop. |
 | A batch with a record that the relay has not seen, with a valid signature | Forward, at most 16 batches for each sender in 60 s. |
 | A batch of known records, or an empty-set statement | Forward, at most 64 batches for each sender in one hour. |
-| Over one of these limits, or records that no receiver can apply | Deliver locally, do not forward. |
-| Unseen records, and no checked signature is valid | Drop. |
-| No signed envelope | At most 16 in 60 s for all such senders together, then drop. No receiver delivers such a payload. |
+| An undecodable or unknown-variant payload (forward compatibility) | Forward, at most 1 per sender in 60 s. |
+| Over one of these signed limits | Deliver locally, do not forward. |
+| Oversized, empty non-statement, wrong-carrier, or forged batches (no checked unseen signature valid) | Drop, even on a closed carrier, without touching resend tracking. |
+| Clock-skew (`far_future`) or GC-expired records on the right carrier | Drop on open relays; deliver locally while the carrier is closed. |
+| No signed envelope | At most 16 in 60 s for all such senders together, then drop. Isolated from signed replay and record tables. |
 
 A repeat is dropped, not delivered locally, because PlumTree keeps a
 delivered message in its cache and anti-entropy and IWANT serve that cache to
-the next node. A daemon that waits for a resync of the carrier is the
-exception: it delivers repeats locally.
+the next node. A daemon whose carrier is closed (waiting for a resync or
+store rebuild) is the exception: it delivers genuine repeats locally, while
+continuing to drop forged, inert, and wrong-carrier batches.
+
+Parts of a multi-batch marked round (`batches > 1`) share one per-author
+hourly crossing window with a 5-minute grace period (below the 10-minute
+open-round timeout). Once the first part of a round crosses, the remaining
+parts of that publish cross within the grace period; after that, the whole
+round waits out the rest of the hour together so partial forwards cannot
+stagger parts permanently out of phase.
 
 The hour is well below the 2 h heartbeat, so a reconnect in the first hour
 after a heartbeat does not hold back the next one. A reconnect that is
 forwarded in the last hour before a heartbeat does. Thus the longest time
-between two crossings of an unchanged snapshot from one sender is 3 hours,
-not 2. One limit stays from before #1867: when many daemons hold the same
+between two crossings of an unchanged snapshot from one sender is 3 hours
+per relay, not 2 (and a healthy daemon missing the subject certificate for a
+user-issued revocation sees the same hourly retry spacing from one sender).
+One limit stays from before #1867: when many daemons hold the same
 non-empty set, a relay passes only the first copy in 5 minutes, so the copy
 of the waiter's authority can be dropped, and the waiter then waits for a
 later publish. The dropped copy does not start the hour of that authority.
+Active hourly resend tracking lives in its own table written only on signed
+forwards, so unsigned, inert, forged, or held traffic cannot evict it.
+Rounds larger than 64 batches exceed the hourly per-author resend budget and
+cannot cross a relay complete within one hour.
 
 The guard drops an envelope whose inner signature is wrong, or whose signed
 topic is not the topic it arrived on, and that envelope changes no table.

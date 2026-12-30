@@ -23,6 +23,11 @@ use std::time::Duration;
 /// gap between two crossings is at most the heartbeat interval plus this.
 const RESEND_WINDOW: Duration = Duration::from_secs(3_600);
 
+/// Grace period after the first part of a multi-batch round crosses so the
+/// remaining parts of that publish cross together, well below
+/// `OPEN_ROUND_TIMEOUT` (600 s).
+const ROUND_GRACE_WINDOW: Duration = INNER_REPLAY_WINDOW;
+
 /// Batches of known records forwarded per author in one [`RESEND_WINDOW`].
 const MAX_RESENT_BATCHES_PER_AUTHOR: u32 = 64;
 
@@ -44,8 +49,13 @@ const MAX_INVALID_SIGNATURES_PER_BATCH: usize = 4;
 const MAX_TRACKED_RECORDS: usize = 65_536;
 const MAX_TRACKED_CONTENTS: usize = 16_384;
 const MAX_TRACKED_AUTHORS: usize = 8_192;
+const MAX_TRACKED_HELD: usize = 4_096;
+const MAX_TRACKED_FORGED: usize = 4_096;
+const MAX_TRACKED_UNSIGNED: usize = 1_024;
 
 const AUTHOR_CONTENT_KEY_TAG: &[u8] = b"x0x-storm-revocation-author-content-v1";
+const AUTHOR_ROUND_KEY_TAG: &[u8] = b"x0x-storm-revocation-author-round-v1";
+const UNSIGNED_CONTENT_KEY_TAG: &[u8] = b"x0x-storm-revocation-unsigned-content-v1";
 
 /// Whether this daemon waits for a resync of a revocation carrier.
 pub(crate) type ResyncProbe = Arc<dyn Fn(u8) -> bool + Send + Sync>;
@@ -133,11 +143,18 @@ struct AuthorBudget {
     last_forward: Option<u64>,
 }
 
-/// The last time one author's exact content was let through to this node.
+/// Active hourly crossing window for one author's multi-batch round.
 #[derive(Debug, Clone, Copy)]
-struct Passed {
+struct RoundWindow {
+    started_at: u64,
+    seq: u64,
+}
+
+/// The last time one author's exact content was forwarded by this relay.
+#[derive(Debug, Clone, Copy)]
+struct ForwardedPart {
     at: u64,
-    forwarded: bool,
+    round_seq: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -153,6 +170,8 @@ struct RecordFacts {
     hash: [u8; 32],
     pair: Option<[u8; 32]>,
     rank: RecordRank,
+    /// The record's subject belongs to this carrier topic.
+    same_carrier: bool,
     /// A receiver on this carrier could apply the record now.
     applicable: bool,
 }
@@ -171,21 +190,30 @@ enum Body {
 
 struct RevocationWire {
     author: Option<[u8; 32]>,
-    /// Replay key of the content from any author.
+    /// Replay key of the content from any signed author, or a domain-separated
+    /// key for unsigned payloads.
     content: [u8; 32],
     /// Replay key of the content from this author.
     author_content: [u8; 32],
+    /// Per-author key of a multi-batch round (`batches > 1`), when signed.
+    author_round: Option<[u8; 32]>,
     body: Body,
 }
 
 enum Outcome {
     Forward,
-    /// Over a limit, or of no use to other nodes.
+    /// Signed author over a budget: deliver locally, do not forward.
     Hold,
+    /// Signed right-carrier batch with only clock-skew or GC-expired records:
+    /// deliver locally only while this daemon waits for a resync.
+    HoldIfWaiting,
     /// This node already handled the content.
     Repeat,
-    /// Every checked record has a bad signature.
+    /// Every checked unseen record has a bad signature.
     Forged,
+    /// Inert, wrong-carrier, or over-limit unsigned payload: drop without
+    /// changing forwarding tables.
+    Drop,
 }
 
 enum Plan {
@@ -199,9 +227,14 @@ struct RevocationGuard {
     known_records: FifoMap<[u8; 32], ()>,
     known_pairs: FifoMap<[u8; 32], RecordRank>,
     forwarded_contents: FifoMap<[u8; 32], u64>,
-    author_contents: FifoMap<[u8; 32], Passed>,
+    author_forwarded: FifoMap<[u8; 32], ForwardedPart>,
+    author_rounds: FifoMap<[u8; 32], RoundWindow>,
+    author_held: FifoMap<[u8; 32], u64>,
+    forged_contents: FifoMap<[u8; 32], u64>,
+    unsigned_contents: FifoMap<[u8; 32], u64>,
     authors: FifoMap<[u8; 32], AuthorBudget>,
     unsigned: Allowance,
+    next_round_seq: u64,
 }
 
 impl Default for RevocationGuard {
@@ -210,29 +243,71 @@ impl Default for RevocationGuard {
             known_records: FifoMap::new(MAX_TRACKED_RECORDS),
             known_pairs: FifoMap::new(MAX_TRACKED_RECORDS),
             forwarded_contents: FifoMap::new(MAX_TRACKED_CONTENTS),
-            author_contents: FifoMap::new(MAX_TRACKED_CONTENTS),
+            author_forwarded: FifoMap::new(MAX_TRACKED_CONTENTS),
+            author_rounds: FifoMap::new(MAX_TRACKED_CONTENTS),
+            author_held: FifoMap::new(MAX_TRACKED_HELD),
+            forged_contents: FifoMap::new(MAX_TRACKED_FORGED),
+            unsigned_contents: FifoMap::new(MAX_TRACKED_UNSIGNED),
             authors: FifoMap::new(MAX_TRACKED_AUTHORS),
             unsigned: Allowance::default(),
+            next_round_seq: 0,
         }
     }
 }
 
 impl RevocationGuard {
-    fn is_repeat(&self, wire: &RevocationWire, now_unix: u64) -> bool {
-        self.forwarded_contents
+    fn is_forged(&self, wire: &RevocationWire, now_unix: u64) -> bool {
+        self.forged_contents
             .get(&wire.content)
             .is_some_and(|at| within(*at, now_unix, INNER_REPLAY_WINDOW))
-            || self
-                .author_contents
-                .get(&wire.author_content)
-                .is_some_and(|passed| {
-                    let window = if passed.forwarded {
-                        RESEND_WINDOW
-                    } else {
-                        INNER_REPLAY_WINDOW
-                    };
-                    within(passed.at, now_unix, window)
-                })
+    }
+
+    fn is_repeat(&self, wire: &RevocationWire, now_unix: u64) -> bool {
+        if wire.author.is_none() {
+            return self
+                .unsigned_contents
+                .get(&wire.content)
+                .is_some_and(|at| within(*at, now_unix, INNER_REPLAY_WINDOW));
+        }
+        if self
+            .forwarded_contents
+            .get(&wire.content)
+            .is_some_and(|at| within(*at, now_unix, INNER_REPLAY_WINDOW))
+        {
+            return true;
+        }
+        if self
+            .author_held
+            .get(&wire.author_content)
+            .is_some_and(|at| within(*at, now_unix, INNER_REPLAY_WINDOW))
+        {
+            return true;
+        }
+        let part = self.author_forwarded.get(&wire.author_content).copied();
+        if let Some(round_key) = wire.author_round {
+            if let Some(round) = self.author_rounds.get(&round_key).copied() {
+                if !within(round.started_at, now_unix, RESEND_WINDOW) {
+                    return false;
+                }
+                if within(round.started_at, now_unix, ROUND_GRACE_WINDOW) {
+                    return part.is_some_and(|p| p.round_seq == Some(round.seq));
+                }
+                return part.is_some_and(|p| {
+                    p.round_seq == Some(round.seq) || within(p.at, now_unix, RESEND_WINDOW)
+                });
+            }
+        }
+        part.is_some_and(|p| within(p.at, now_unix, RESEND_WINDOW))
+    }
+
+    fn round_in_cooldown(&self, wire: &RevocationWire, now_unix: u64) -> bool {
+        let Some(round_key) = wire.author_round else {
+            return false;
+        };
+        self.author_rounds.get(&round_key).is_some_and(|round| {
+            within(round.started_at, now_unix, RESEND_WINDOW)
+                && !within(round.started_at, now_unix, ROUND_GRACE_WINDOW)
+        })
     }
 
     fn take(&mut self, author: Option<[u8; 32]>, lane: Lane, now_unix: u64) -> bool {
@@ -284,32 +359,70 @@ impl RevocationGuard {
     }
 
     fn settle(&mut self, wire: &RevocationWire, outcome: Outcome, now_unix: u64) -> Outcome {
-        let forwarded = matches!(outcome, Outcome::Forward);
-        if forwarded {
-            self.forwarded_contents.insert(wire.content, now_unix);
-            if let Some(author) = wire.author {
-                self.authors.get_or_default(author).last_forward = Some(now_unix);
+        match outcome {
+            Outcome::Forward => {
+                if let Some(author) = wire.author {
+                    self.forwarded_contents.insert(wire.content, now_unix);
+                    self.authors.get_or_default(author).last_forward = Some(now_unix);
+                    let round_seq = wire.author_round.map(|round_key| {
+                        if let Some(existing) = self.author_rounds.get(&round_key).copied() {
+                            if within(existing.started_at, now_unix, RESEND_WINDOW) {
+                                return existing.seq;
+                            }
+                        }
+                        self.next_round_seq = self.next_round_seq.wrapping_add(1);
+                        let seq = self.next_round_seq;
+                        self.author_rounds.insert(
+                            round_key,
+                            RoundWindow {
+                                started_at: now_unix,
+                                seq,
+                            },
+                        );
+                        seq
+                    });
+                    self.author_forwarded.insert(
+                        wire.author_content,
+                        ForwardedPart {
+                            at: now_unix,
+                            round_seq,
+                        },
+                    );
+                } else {
+                    self.unsigned_contents.insert(wire.content, now_unix);
+                }
             }
+            Outcome::Hold => {
+                if wire.author.is_some() {
+                    self.author_held.insert(wire.author_content, now_unix);
+                }
+            }
+            Outcome::Forged => {
+                self.forged_contents.insert(wire.content, now_unix);
+            }
+            Outcome::HoldIfWaiting | Outcome::Repeat | Outcome::Drop => {}
         }
-        self.author_contents.insert(
-            wire.author_content,
-            Passed {
-                at: now_unix,
-                forwarded,
-            },
-        );
         outcome
     }
 
     fn plan(&mut self, wire: &RevocationWire, now_unix: u64) -> Plan {
+        if matches!(wire.body, Body::Inert) {
+            return Plan::Done(Outcome::Drop);
+        }
+        if self.is_forged(wire, now_unix) {
+            return Plan::Done(Outcome::Forged);
+        }
         if self.is_repeat(wire, now_unix) {
             return Plan::Done(Outcome::Repeat);
         }
         let lane = match &wire.body {
             Body::Opaque => Some(Lane::Opaque),
-            Body::Inert => None,
+            Body::Inert => return Plan::Done(Outcome::Drop),
             Body::EmptySetStatement => Some(Lane::Resend),
             Body::Records { facts, .. } => {
+                if !facts.iter().any(|facts| facts.same_carrier) {
+                    return Plan::Done(Outcome::Drop);
+                }
                 let unseen: Vec<usize> = facts
                     .iter()
                     .enumerate()
@@ -317,10 +430,13 @@ impl RevocationGuard {
                     .map(|(index, _)| index)
                     .collect();
                 if unseen.is_empty() {
-                    facts
-                        .iter()
-                        .any(|facts| self.covers(facts))
-                        .then_some(Lane::Resend)
+                    if !facts.iter().any(|facts| self.covers(facts)) {
+                        return Plan::Done(Outcome::HoldIfWaiting);
+                    }
+                    if self.round_in_cooldown(wire, now_unix) {
+                        return Plan::Done(Outcome::Repeat);
+                    }
+                    Some(Lane::Resend)
                 } else if self.take(wire.author, Lane::Novel, now_unix) {
                     return Plan::Verify(unseen);
                 } else {
@@ -330,8 +446,10 @@ impl RevocationGuard {
         };
         let outcome = if lane.is_some_and(|lane| self.take(wire.author, lane, now_unix)) {
             Outcome::Forward
-        } else {
+        } else if wire.author.is_some() {
             Outcome::Hold
+        } else {
+            Outcome::Drop
         };
         Plan::Done(self.settle(wire, outcome, now_unix))
     }
@@ -343,17 +461,20 @@ impl RevocationGuard {
         verified: &[usize],
         now_unix: u64,
     ) -> Outcome {
-        for facts in verified.iter().filter_map(|index| facts.get(*index)) {
-            self.remember(facts);
+        if wire.author.is_some() {
+            for facts in verified.iter().filter_map(|index| facts.get(*index)) {
+                self.remember(facts);
+            }
         }
-        // Another thread can have forwarded the content during the checks.
+        // Another thread can have forwarded or rejected the content during checks.
+        if self.is_forged(wire, now_unix) {
+            return Outcome::Forged;
+        }
         if self.is_repeat(wire, now_unix) {
             return Outcome::Repeat;
         }
         let outcome = if !verified.is_empty() {
             Outcome::Forward
-        } else if facts.iter().any(|facts| self.covers(facts)) {
-            Outcome::Hold
         } else {
             Outcome::Forged
         };
@@ -370,62 +491,91 @@ fn read_wire(topic: &str, payload: &[u8], now_unix: u64) -> Option<RevocationWir
         AnnounceEnvelope::Bare => (None, payload),
         AnnounceEnvelope::Signed(msg) => (msg.sender.map(|agent| agent.0), msg.payload.as_ref()),
     };
-    let body = read_body(topic, inner, now_unix);
-    let statement = matches!(body, Body::EmptySetStatement).then_some(inner);
-    let content = broadcast_replay_key(author, inner, statement);
-    let author_content = author.map_or(content, |author| {
+    let (body, round_set) = read_body(topic, inner, now_unix);
+    let (content, author_content) = match author {
+        Some(author) => {
+            let statement = matches!(body, Body::EmptySetStatement).then_some(inner);
+            let content = broadcast_replay_key(Some(author), inner, statement);
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(AUTHOR_CONTENT_KEY_TAG);
+            hasher.update(&author);
+            hasher.update(&content);
+            (content, *hasher.finalize().as_bytes())
+        }
+        None => {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(UNSIGNED_CONTENT_KEY_TAG);
+            hasher.update(inner);
+            let unsigned = *hasher.finalize().as_bytes();
+            (unsigned, unsigned)
+        }
+    };
+    let author_round = author.zip(round_set).map(|(author, set)| {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(AUTHOR_CONTENT_KEY_TAG);
+        hasher.update(AUTHOR_ROUND_KEY_TAG);
         hasher.update(&author);
-        hasher.update(&content);
+        hasher.update(&set);
         *hasher.finalize().as_bytes()
     });
     Some(RevocationWire {
         author,
         content,
         author_content,
+        author_round,
         body,
     })
 }
 
-fn read_body(topic: &str, inner: &[u8], now_unix: u64) -> Body {
+fn read_body(topic: &str, inner: &[u8], now_unix: u64) -> (Body, Option<[u8; 32]>) {
     if inner.len() > crate::revocation::MAX_REVOCATION_PAYLOAD_BYTES {
-        return Body::Inert;
+        return (Body::Inert, None);
     }
     let Ok(batch) = crate::revocation::decode_revocation_batch_for_relay(inner) else {
-        return Body::Opaque;
+        return (Body::Opaque, None);
     };
     if batch.has_unknown_variant {
-        return Body::Opaque;
+        return (Body::Opaque, None);
     }
     if batch.records.is_empty() {
         let statement = BatchRound::Part(crate::revocation::empty_set_statement_marker());
-        return if batch.round == statement {
+        let body = if batch.round == statement {
             Body::EmptySetStatement
         } else {
             Body::Inert
         };
+        return (body, None);
     }
+    let round_set = match batch.round {
+        BatchRound::Part(marker) if marker.batches > 1 => Some(marker.set),
+        _ => None,
+    };
     let carrier = crate::revocation::carrier_for_topic(topic);
     let facts = batch
         .records
         .iter()
-        .map(|record| RecordFacts {
-            hash: record.record_hash(),
-            pair: record.pair_key(),
-            rank: record.rank_at(now_unix),
-            applicable: crate::revocation::subject_carrier(&record.subject) == carrier
-                && record.revoked_at_is_credible(now_unix)
-                && !matches!(
-                    &record.subject,
-                    RevokedSubject::ShareGrant(grant) if grant.gc_eligible_at(now_unix)
-                ),
+        .map(|record| {
+            let same_carrier = crate::revocation::subject_carrier(&record.subject) == carrier;
+            RecordFacts {
+                hash: record.record_hash(),
+                pair: record.pair_key(),
+                rank: record.rank_at(now_unix),
+                same_carrier,
+                applicable: same_carrier
+                    && record.revoked_at_is_credible(now_unix)
+                    && !matches!(
+                        &record.subject,
+                        RevokedSubject::ShareGrant(grant) if grant.gc_eligible_at(now_unix)
+                    ),
+            }
         })
         .collect();
-    Body::Records {
-        records: batch.records,
-        facts,
-    }
+    (
+        Body::Records {
+            records: batch.records,
+            facts,
+        },
+        round_set,
+    )
 }
 
 /// The indices of `unseen` whose signature is valid, within the limits.
@@ -463,13 +613,18 @@ fn check_signatures(
 ///
 /// - New content with a validly signed unseen record: `Forward`.
 /// - New content with only known records, or an empty-set statement (#1867):
-///   `Forward`, once per author and [`RESEND_WINDOW`].
+///   `Forward`, once per author and [`RESEND_WINDOW`]. Parts of a multi-batch
+///   round share one per-author round window with a [`ROUND_GRACE_WINDOW`]
+///   grace period so they stay in phase across a waiter's open-round timeout.
 /// - Content that this node already let through: `Drop`. `DeliverOnly` would
 ///   leave it in the PlumTree cache, and anti-entropy and IWANT serve that
-///   cache to the next hop. Only a daemon that waits for a resync still gets
-///   the copy, because it can need a second one from its authority.
-/// - Over a budget: `DeliverOnly`. No signed envelope: `Drop`, because no
-///   receiver delivers it (#1114).
+///   cache to the next hop. Only a daemon whose carrier is closed still gets
+///   a repeat locally, because it can need a second copy from its authority.
+/// - Inert (oversized or empty non-statement), wrong-carrier, and forged
+///   batches: `Drop`, even while waiting for a resync, without touching
+///   active resend tracking.
+/// - Over a signed budget: `DeliverOnly`. No signed envelope: `Drop` past
+///   [`MAX_UNSIGNED_PER_WINDOW`], because no receiver delivers it (#1114).
 ///
 /// Decoding and signature checks run without the lock.
 fn classify(
@@ -502,8 +657,14 @@ fn classify(
     match outcome {
         Outcome::Forward => Verdict::Forward,
         Outcome::Hold if wire.author.is_some() => Verdict::DeliverOnly,
-        Outcome::Repeat if wire.author.is_some() && waits_for_resync() => Verdict::DeliverOnly,
-        Outcome::Hold | Outcome::Repeat | Outcome::Forged => Verdict::Drop,
+        Outcome::HoldIfWaiting | Outcome::Repeat => {
+            if wire.author.is_some() && waits_for_resync() {
+                Verdict::DeliverOnly
+            } else {
+                Verdict::Drop
+            }
+        }
+        Outcome::Hold | Outcome::Forged | Outcome::Drop => Verdict::Drop,
     }
 }
 
@@ -884,6 +1045,7 @@ mod tests {
             hash: record.record_hash(),
             pair: record.pair_key(),
             rank: record.rank_at(NOW),
+            same_carrier: true,
             applicable: true,
         };
         let guard = relay.guard.lock().unwrap();
@@ -896,18 +1058,32 @@ mod tests {
         let sender = signing_context();
         let far_future = NOW + crate::revocation::REVOCATION_MAX_FUTURE_SKEW_SECS + 100;
         let expired = NOW - crate::revocation::SHARE_GRANT_REVOCATION_GC_SLACK_SECS - 1;
+        // Wrong-carrier records always drop, even while waiting for a resync.
+        let wrong_carrier =
+            wrap_revocation_batch(&sender, REVOCATION_TOPIC, &[sign_binding_revocation(NOW)]);
+        let mut relay = Relay::new(REVOCATION_TOPIC);
+        assert_eq!(relay.classify(&wrong_carrier, NOW), Verdict::Drop);
+        relay.waits_for_resync = true;
+        assert_eq!(relay.classify(&wrong_carrier, NOW + 1), Verdict::Drop);
+        // Clock-skew and GC-expired records on the right carrier drop on a
+        // normal relay (keeping them out of the PlumTree cache) and still
+        // deliver locally on a waiting daemon.
         for (topic, record) in [
-            (REVOCATION_TOPIC, sign_binding_revocation(NOW)),
             (REVOCATION_TOPIC, sign_agent_self_revocation(far_future)),
             (
                 REVOCATION_V3_TOPIC,
                 sign_share_grant_revocation(NOW - 10_000, expired),
             ),
         ] {
-            let relay = Relay::new(topic);
+            let mut relay = Relay::new(topic);
             let wire = wrap_revocation_batch(&sender, topic, &[record]);
-            assert_eq!(relay.classify(&wire, NOW), Verdict::DeliverOnly, "{topic}");
-            assert_eq!(relay.classify(&wire, NOW + 1), Verdict::Drop, "{topic}");
+            assert_eq!(relay.classify(&wire, NOW), Verdict::Drop, "{topic}");
+            relay.waits_for_resync = true;
+            assert_eq!(
+                relay.classify(&wire, NOW + 1),
+                Verdict::DeliverOnly,
+                "{topic}: waiter"
+            );
         }
     }
 
@@ -924,8 +1100,11 @@ mod tests {
         assert_eq!(relay.classify(&copied, NOW), Verdict::Drop);
         {
             let guard = relay.guard.lock().unwrap();
-            assert!(guard.author_contents.map.is_empty());
+            assert!(guard.author_forwarded.map.is_empty());
+            assert!(guard.author_rounds.map.is_empty());
+            assert!(guard.author_held.map.is_empty());
             assert!(guard.forwarded_contents.map.is_empty());
+            assert!(guard.forged_contents.map.is_empty());
             assert!(guard.authors.map.is_empty());
         }
         assert_eq!(relay.classify(&genuine, NOW), Verdict::Forward);
@@ -942,11 +1121,18 @@ mod tests {
             .count();
         assert_eq!(forwards, MAX_UNSIGNED_PER_WINDOW as usize);
         assert_eq!(relay.classify(b"\xF7 future format", NOW), Verdict::Drop);
-        assert_eq!(
-            relay.guard.lock().unwrap().known_records.map.len(),
-            MAX_UNSIGNED_PER_WINDOW as usize,
-            "a raw flood cannot turn over the record table"
-        );
+        {
+            let guard = relay.guard.lock().unwrap();
+            assert_eq!(
+                guard.known_records.map.len(),
+                0,
+                "raw unsigned payloads must not pollute the record table"
+            );
+            assert!(
+                guard.author_forwarded.map.is_empty(),
+                "raw unsigned payloads must not write to signed resend tracking"
+            );
+        }
         let signed = wrap_revocation_batch(
             &signing_context(),
             REVOCATION_TOPIC,
@@ -954,6 +1140,263 @@ mod tests {
         );
         assert_eq!(relay.classify(&signed, NOW), Verdict::Forward);
         assert_eq!(relay.classify(&raw(), NOW + 60), Verdict::Forward);
+    }
+
+    #[test]
+    fn unsigned_copy_does_not_suppress_genuine_signed_batch() {
+        let relay = Relay::new(REVOCATION_TOPIC);
+        let records = [sign_agent_self_revocation(NOW)];
+        let bare = crate::revocation::encode_revocation_batch(&records).unwrap();
+        let author = signing_context();
+        let signed = wrap_revocation_batch(&author, REVOCATION_TOPIC, &records);
+
+        assert_eq!(relay.classify(&bare, NOW), Verdict::Forward);
+        assert_eq!(relay.classify(&bare, NOW + 1), Verdict::Drop);
+        assert_eq!(
+            relay.classify(&signed, NOW + 2),
+            Verdict::Forward,
+            "an unsigned copy must not suppress the genuine signed batch"
+        );
+    }
+
+    #[test]
+    fn unforwarded_and_unsigned_floods_cannot_evict_resend_entries() {
+        let honest = signing_context();
+        let attacker = signing_context();
+        let relay = Relay::new(REVOCATION_TOPIC);
+        let honest_wire = wrap_revocation_batch(
+            &honest,
+            REVOCATION_TOPIC,
+            &[sign_agent_self_revocation(NOW)],
+        );
+        assert_eq!(relay.classify(&honest_wire, NOW), Verdict::Forward);
+
+        // Flood with more than MAX_TRACKED_CONTENTS distinct unsigned payloads
+        // past the unsigned allowance (all dropped).
+        let unsigned_flood = MAX_TRACKED_CONTENTS + 64;
+        let mut unsigned_dropped = 0usize;
+        for i in 0..unsigned_flood {
+            let mut raw = b"\xF7flood-".to_vec();
+            raw.extend_from_slice(&(i as u64).to_le_bytes());
+            if relay.classify(&raw, NOW + 1) == Verdict::Drop {
+                unsigned_dropped += 1;
+            }
+        }
+        assert!(unsigned_dropped >= MAX_TRACKED_CONTENTS);
+
+        // Also flood with signed inert payloads (empty non-statement and
+        // oversized), forged payloads, and over-budget held payloads.
+        let empty_batch = Bytes::from(crate::revocation::encode_revocation_batch(&[]).unwrap());
+        let empty_wire = signed_inner_v2(&attacker, REVOCATION_TOPIC, &empty_batch);
+        assert_eq!(relay.classify(&empty_wire, NOW + 2), Verdict::Drop);
+
+        let oversized = Bytes::from(vec![
+            0xAA;
+            crate::revocation::MAX_REVOCATION_PAYLOAD_BYTES + 1
+        ]);
+        let oversized_wire = signed_inner_v2(&attacker, REVOCATION_TOPIC, &oversized);
+        assert_eq!(relay.classify(&oversized_wire, NOW + 2), Verdict::Drop);
+
+        // Over-budget opaque payloads from attacker enter `author_held` only.
+        let first_opaque =
+            signed_inner_v2(&attacker, REVOCATION_TOPIC, &Bytes::from_static(b"op0"));
+        assert_eq!(relay.classify(&first_opaque, NOW + 2), Verdict::Forward);
+        for i in 1..=64u64 {
+            let mut body = b"held-".to_vec();
+            body.extend_from_slice(&i.to_le_bytes());
+            let held_wire = signed_inner_v2(&attacker, REVOCATION_TOPIC, &Bytes::from(body));
+            assert_eq!(relay.classify(&held_wire, NOW + 2), Verdict::DeliverOnly);
+        }
+
+        // Honest author's 1 h resend entry is intact: reconnects every 300 s
+        // stay dropped across the full hour, then the 3,600 s crossing passes.
+        let leaked_forwards = (1..12u64)
+            .filter(|step| relay.classify(&honest_wire, NOW + step * 301) == Verdict::Forward)
+            .count();
+        assert_eq!(
+            leaked_forwards, 0,
+            "unforwarded/unsigned flood must not evict honest 1 h resend tracking"
+        );
+        assert_eq!(
+            relay.classify(&honest_wire, NOW + RESEND_WINDOW.as_secs()),
+            Verdict::Forward
+        );
+        let guard = relay.guard.lock().unwrap();
+        assert_eq!(
+            guard.author_forwarded.map.len(),
+            2,
+            "only honest_wire and attacker's single forwarded opaque payload"
+        );
+    }
+
+    #[test]
+    fn replayed_forged_batch_drops_even_while_waiting_for_resync() {
+        let sender = signing_context();
+        let known = sign_agent_self_revocation(NOW - 10);
+        let genuine = sign_agent_self_revocation(NOW);
+        let mut forged = genuine.clone();
+        forged.signature[0] ^= 0xFF;
+
+        let mut relay = Relay::new(REVOCATION_TOPIC);
+        relay.waits_for_resync = true;
+
+        // Seed `known` so we also test a mixed batch (known + forged unseen).
+        let known_wire =
+            wrap_revocation_batch(&sender, REVOCATION_TOPIC, std::slice::from_ref(&known));
+        assert_eq!(relay.classify(&known_wire, NOW), Verdict::Forward);
+
+        let forged_only =
+            wrap_revocation_batch(&sender, REVOCATION_TOPIC, std::slice::from_ref(&forged));
+        assert_eq!(relay.classify(&forged_only, NOW + 1), Verdict::Drop);
+        assert_eq!(
+            relay.classify(&forged_only, NOW + 2),
+            Verdict::Drop,
+            "replayed forged batch must not be promoted to DeliverOnly on a waiter"
+        );
+
+        let mixed_forged = wrap_revocation_batch(&sender, REVOCATION_TOPIC, &[known, forged]);
+        assert_eq!(relay.classify(&mixed_forged, NOW + 3), Verdict::Drop);
+        assert_eq!(
+            relay.classify(&mixed_forged, NOW + 4),
+            Verdict::Drop,
+            "mixed known+forged batch must drop on first arrival and replay"
+        );
+
+        let genuine_wire = wrap_revocation_batch(&sender, REVOCATION_TOPIC, &[genuine]);
+        assert_eq!(
+            relay.classify(&genuine_wire, NOW + 5),
+            Verdict::Forward,
+            "genuine batch with same record_hash still forwards"
+        );
+    }
+
+    #[test]
+    fn inert_batches_drop_even_while_waiting_and_change_no_tables() {
+        let sender = signing_context();
+        let empty = Bytes::from(crate::revocation::encode_revocation_batch(&[]).unwrap());
+        let oversized = Bytes::from(vec![
+            0x55;
+            crate::revocation::MAX_REVOCATION_PAYLOAD_BYTES + 1
+        ]);
+        let wrong_carrier = Bytes::from(
+            crate::revocation::encode_revocation_batch(&[sign_binding_revocation(NOW)]).unwrap(),
+        );
+
+        let mut relay = Relay::new(REVOCATION_TOPIC);
+        for waits in [false, true] {
+            relay.waits_for_resync = waits;
+            for inner in [&empty, &oversized, &wrong_carrier] {
+                let wire = signed_inner_v2(&sender, REVOCATION_TOPIC, inner);
+                assert_eq!(relay.classify(&wire, NOW), Verdict::Drop, "waits={waits}");
+            }
+        }
+        let guard = relay.guard.lock().unwrap();
+        assert!(guard.author_forwarded.map.is_empty());
+        assert!(guard.author_held.map.is_empty());
+        assert!(guard.forwarded_contents.map.is_empty());
+        assert!(guard.forged_contents.map.is_empty());
+    }
+
+    #[tokio::test]
+    async fn partially_forwarded_multi_batch_round_realigns_and_opens_waiter() {
+        let (authority, other) = (signing_context(), signing_context());
+        let records: Vec<_> = (0..4)
+            .map(|i| sign_agent_self_revocation(NOW - 20_000 + i))
+            .collect();
+        // Small target forces a real 2-part marked round with matching marker.set.
+        let batches =
+            crate::revocation::encode_revocation_batches_with_target(&records, 12 * 1024).unwrap();
+        assert!(
+            batches.len() >= 2,
+            "expected multi-batch round, got {}",
+            batches.len()
+        );
+        let parts: Vec<Bytes> = batches
+            .iter()
+            .map(|raw| signed_inner_v2(&authority, REVOCATION_TOPIC, &Bytes::from(raw.clone())))
+            .collect();
+        let other_parts: Vec<Bytes> = batches
+            .iter()
+            .map(|raw| signed_inner_v2(&other, REVOCATION_TOPIC, &Bytes::from(raw.clone())))
+            .collect();
+
+        let relay = Relay::new(REVOCATION_TOPIC);
+        // Relay already knows every record from another peer long before NOW.
+        for part in &other_parts {
+            assert_eq!(relay.classify(part, NOW - 10_000), Verdict::Forward);
+        }
+
+        // Fable's phase-lock trace: authority republishes every 20 min (1,200 s),
+        // and at t0 only the last part reaches the relay.
+        assert_eq!(relay.classify(parts.last().unwrap(), NOW), Verdict::Forward);
+
+        // At +1200 s and +2400 s, the round is in cooldown, so every part drops
+        // instead of forwarding part 0 alone and permanently staggering parts.
+        for step in [1_200u64, 2_400] {
+            for (idx, part) in parts.iter().enumerate() {
+                assert_eq!(
+                    relay.classify(part, NOW + step),
+                    Verdict::Drop,
+                    "+{step}s part {idx}"
+                );
+            }
+        }
+
+        // At +3600 s, the round window expires and EVERY part crosses together,
+        // even when arriving a few seconds apart (and even out of order on the
+        // next window).
+        let mut forwarded_at_hour = Vec::new();
+        for (idx, part) in parts.iter().enumerate() {
+            assert_eq!(
+                relay.classify(part, NOW + 3_600 + idx as u64),
+                Verdict::Forward,
+                "+3600s part {idx}"
+            );
+            forwarded_at_hour.push(part);
+        }
+        // Re-sending any part inside the grace window still drops.
+        assert_eq!(relay.classify(&parts[0], NOW + 3_610), Verdict::Drop);
+
+        // Feed the realigned crossing into a quarantined waiter trusting only
+        // `authority`: it completes the round and opens.
+        let carrier = crate::revocation::REVOCATION_CARRIER_V1;
+        let mut set = crate::revocation::RevocationSet::quarantined_carrier(carrier);
+        let trusted = authority.agent_id;
+        set.set_snapshot_authority(crate::revocation::SnapshotAuthority::new(
+            move |sender, _revoked| *sender == trusted,
+        ));
+        let set = Arc::new(tokio::sync::RwLock::new(set));
+        for part in forwarded_at_hour {
+            let msg = crate::gossip::pubsub::decode_v2(part).unwrap();
+            crate::revocation::arm_incoming_revocation_snapshot(
+                &set,
+                REVOCATION_TOPIC,
+                &msg.payload,
+                msg.sender.as_ref(),
+                None,
+            )
+            .await;
+            let (decoded, _) =
+                crate::revocation::decode_revocation_batch_with_round(&msg.payload).unwrap();
+            for record in decoded {
+                set.write().await.verify_and_insert(record, None).unwrap();
+            }
+        }
+        assert!(
+            !set.read().await.carrier_resync_pending(carrier),
+            "waiter must open once all parts cross together"
+        );
+
+        // Next crossing (+7200 s) with parts arriving in reverse order: even
+        // though the last part was forwarded at NOW + 3600 + (len-1), every
+        // part still crosses together in the new round window.
+        for (idx, part) in parts.iter().enumerate().rev() {
+            assert_eq!(
+                relay.classify(part, NOW + 7_200),
+                Verdict::Forward,
+                "+7200s reverse part {idx}"
+            );
+        }
     }
 
     #[test]
@@ -987,11 +1430,11 @@ mod tests {
             assert!(guard.take(Some(key(n)), Lane::Novel, NOW));
         }
         for n in 0..MAX_TRACKED_CONTENTS {
-            guard.author_contents.insert(
+            guard.author_forwarded.insert(
                 key(n),
-                Passed {
+                ForwardedPart {
                     at: NOW,
-                    forwarded: true,
+                    round_seq: None,
                 },
             );
         }
@@ -1012,14 +1455,14 @@ mod tests {
         assert_eq!(allowed, MAX_NOVEL_BATCHES_PER_AUTHOR as usize);
         assert_eq!(guard.authors.map.len(), MAX_TRACKED_AUTHORS);
         assert_eq!(guard.authors.order.len(), MAX_TRACKED_AUTHORS);
-        assert_eq!(guard.author_contents.map.len(), MAX_TRACKED_CONTENTS);
-        assert_eq!(guard.author_contents.order.len(), MAX_TRACKED_CONTENTS);
+        assert_eq!(guard.author_forwarded.map.len(), MAX_TRACKED_CONTENTS);
+        assert_eq!(guard.author_forwarded.order.len(), MAX_TRACKED_CONTENTS);
     }
 
     #[test]
     fn signature_checks_per_batch_are_bounded() {
         let checked = |records: &[RevocationRecord]| {
-            let Body::Records { records, facts } = read_body(
+            let (Body::Records { records, facts }, _) = read_body(
                 REVOCATION_TOPIC,
                 &crate::revocation::encode_revocation_batch(records).unwrap(),
                 NOW,

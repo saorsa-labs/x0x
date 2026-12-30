@@ -2971,7 +2971,7 @@ impl PubSubManager {
                     context
                         .revoked
                         .try_read()
-                        .map_or(true, |set| set.carrier_resync_pending(carrier))
+                        .map_or(true, |set| set.carrier_closed(carrier))
                 })
             })
         };

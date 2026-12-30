@@ -433,6 +433,15 @@ impl RevocationRecord {
         let Ok(issuer_pubkey) = MlDsaPublicKey::from_bytes(&self.issuer_public_key) else {
             return false;
         };
+        let issuer_id = derive_peer_id_from_public_key(&issuer_pubkey).0;
+        let issuer_allowed = match &self.subject {
+            RevokedSubject::Machine(machine_id) => issuer_id == machine_id.0,
+            RevokedSubject::ShareGrant(grant) => issuer_id == grant.owner.0,
+            RevokedSubject::Agent(_) | RevokedSubject::AgentMachineBinding(_) => true,
+        };
+        if !issuer_allowed {
+            return false;
+        }
         let Ok(signature) = MlDsaSignature::from_bytes(&self.signature) else {
             return false;
         };
@@ -442,15 +451,7 @@ impl RevocationRecord {
             self.revoked_at,
             &self.reason,
         );
-        if verify_with_ml_dsa(&issuer_pubkey, &message, &signature).is_err() {
-            return false;
-        }
-        let issuer_id = derive_peer_id_from_public_key(&issuer_pubkey).0;
-        match &self.subject {
-            RevokedSubject::Machine(machine_id) => issuer_id == machine_id.0,
-            RevokedSubject::ShareGrant(grant) => issuer_id == grant.owner.0,
-            RevokedSubject::Agent(_) | RevokedSubject::AgentMachineBinding(_) => true,
-        }
+        verify_with_ml_dsa(&issuer_pubkey, &message, &signature).is_ok()
     }
 
     /// ADR 0115 D214: the user whose key issued this record, read as a
@@ -1279,7 +1280,7 @@ pub(crate) fn encode_revocation_batches(
 }
 
 /// [`encode_revocation_batches`] with the batch size as a parameter.
-fn encode_revocation_batches_with_target(
+pub(crate) fn encode_revocation_batches_with_target(
     records: &[RevocationRecord],
     target_bytes: usize,
 ) -> Result<Vec<Vec<u8>>, bincode::Error> {
