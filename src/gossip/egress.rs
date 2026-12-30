@@ -51,6 +51,8 @@ pub(super) struct PubSubTransport {
     session_override: Mutex<Option<AuthenticatedSession>>,
     #[cfg(test)]
     pub remote_send_pause: Mutex<RemoteSendPause>,
+    #[cfg(test)]
+    pub stalled_peers: Mutex<HashSet<PeerId>>,
 }
 
 #[cfg(test)]
@@ -81,6 +83,8 @@ impl PubSubTransport {
             session_override: Mutex::new(None),
             #[cfg(test)]
             remote_send_pause: Mutex::new(None),
+            #[cfg(test)]
+            stalled_peers: Mutex::new(HashSet::new()),
         }
     }
 
@@ -204,6 +208,15 @@ impl GossipTransport for PubSubTransport {
                 .fetch_add(data.len() as u64, Ordering::Relaxed);
         }
         #[cfg(test)]
+        if self
+            .stalled_peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&peer)
+        {
+            std::future::pending::<()>().await;
+        }
+        #[cfg(test)]
         if let Some(recorder) = self.recorder.lock().expect("recorder").as_mut() {
             recorder.sends.push((peer, data));
             return Ok(());
@@ -231,6 +244,15 @@ impl GossipTransport for PubSubTransport {
         stream: GossipStreamType,
         admit: saorsa_gossip_transport::SessionAdmission,
     ) -> anyhow::Result<()> {
+        #[cfg(test)]
+        if self
+            .stalled_peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&peer)
+        {
+            std::future::pending::<()>().await;
+        }
         #[cfg(test)]
         if let Some(recorder) = self.recorder.lock().expect("recorder").as_mut() {
             let bytes = admit(self.network.authenticated_session(peer).unwrap_or(
