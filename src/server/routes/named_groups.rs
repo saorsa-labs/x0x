@@ -20704,8 +20704,8 @@ fn gss_removal_waits_for_share(
     secret_epoch.is_some_and(|epoch| {
         !treekem_removal
             && info.secure_plane != x0x::mls::SecureGroupPlane::TreeKem
-            && !target_hex.eq_ignore_ascii_case(local_hex)
-            && !actor_hex.eq_ignore_ascii_case(local_hex)
+            && target_hex != local_hex
+            && actor_hex != local_hex
             && info.secret_epoch < epoch
             && !legacy_gss_removal_receiver(state)
     })
@@ -23008,8 +23008,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                     // would feed the downstream removed-seat logic a
                     // seat main never has.
                     if next.join_seat_key_marker_only(&agent_id) {
-                        next.members_v2
-                            .retain(|key, _| !key.eq_ignore_ascii_case(&agent_id));
+                        next.members_v2.remove(&agent_id);
                     }
                     next.remove_member(&agent_id, Some(actor.clone()));
                     if let Some((_, epoch)) = treekem_payload.as_ref() {
@@ -23083,7 +23082,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             let keep_predecessor = roster_only_removal
                 && self_leave_auth
                 && info.secure_plane == x0x::mls::SecureGroupPlane::TreeKem
-                && !agent_id.eq_ignore_ascii_case(&local_agent_hex);
+                && agent_id != local_agent_hex;
             if keep_predecessor {
                 if let Err(error) = remember_durable_self_leave_predecessor(
                     state,
@@ -23102,7 +23101,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 }
             }
             let cache_aliases = treekem_cache_group_aliases(state, &resolved_group_key).await;
-            let removed_self = agent_id.eq_ignore_ascii_case(&local_agent_hex);
+            let removed_self = agent_id == local_agent_hex;
             if treekem_payload.is_none() {
                 let mut mls_groups = state.mls_groups.write().await;
                 if let Some(group) = mls_groups.get_mut(&resolved_group_key) {
@@ -23779,8 +23778,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                         apply_roster_only_ban_row(next, &agent_id, &actor);
                     } else {
                         if next.join_seat_key_marker_only(&agent_id) {
-                            next.members_v2
-                                .retain(|key, _| !key.eq_ignore_ascii_case(&agent_id));
+                            next.members_v2.remove(&agent_id);
                         }
                         next.ban_member(&agent_id, Some(actor.clone()));
                     }
@@ -23853,7 +23851,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 }
             }
             let cache_aliases = treekem_cache_group_aliases(state, &resolved_group_key).await;
-            let banned_self = agent_id.eq_ignore_ascii_case(&local_agent_hex);
+            let banned_self = agent_id == local_agent_hex;
             if banned_self {
                 // #1645 (round 5 audit): as for `member_removed_self`, refuse
                 // before the teardown while a re-seat swap has failed.
@@ -27713,10 +27711,7 @@ fn local_join_membership_state_with_keys(
     {
         return "pending_authority_commit";
     }
-    match info
-        .resolve_member_key(local_agent_hex)
-        .and_then(|key| info.members_v2.get(key))
-    {
+    match info.members_v2.get(local_agent_hex) {
         Some(member) if member.is_active() => active_seat,
         // #1578 rc8: the join's own-key marker row holds no admission
         // state, so it reads as `not_member` (see
@@ -34370,13 +34365,25 @@ async fn add_treekem_named_group_member(
     )
 }
 
+fn resolve_http_target_agent_key(
+    info: &x0x::groups::GroupInfo,
+    raw_agent_id: &str,
+    parsed: &x0x::identity::AgentId,
+) -> String {
+    if info.members_v2.contains_key(raw_agent_id) {
+        raw_agent_id.to_string()
+    } else {
+        hex::encode(parsed.as_bytes())
+    }
+}
+
 /// DELETE /groups/:id/members/:agent_id — remove a member from the named-group roster.
 pub(in crate::server) async fn remove_named_group_member(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(actor): axum::extract::Extension<
         crate::server::rider_auth::ActorContext,
     >,
-    Path((id, agent_id_hex)): Path<(String, String)>,
+    Path((id, raw_agent_id_hex)): Path<(String, String)>,
 ) -> impl IntoResponse {
     if let Some(resp) = home_mutation_requires_durable(&state, &actor, &id).await {
         return resp;
@@ -34385,7 +34392,7 @@ pub(in crate::server) async fn remove_named_group_member(
     if let Some(resp) = revocation_eviction::s4_no_eligible_admin_refusal(&state, &id).await {
         return resp;
     }
-    let agent_id = match parse_agent_id_hex(&agent_id_hex) {
+    let agent_id = match parse_agent_id_hex(&raw_agent_id_hex) {
         Ok(id) => id,
         Err(e) => {
             return (
@@ -34394,10 +34401,10 @@ pub(in crate::server) async fn remove_named_group_member(
             );
         }
     };
-    let agent_id_hex = hex::encode(agent_id.as_bytes());
+    let canonical_agent_id_hex = hex::encode(agent_id.as_bytes());
     // #946 C3: a removed member's refusal window ends (clearing early only
     // keeps a later rejoin retryable longer).
-    clear_cert_evidence_stamps_for(&state, &id, Some(&agent_id_hex)).await;
+    clear_cert_evidence_stamps_for(&state, &id, Some(&canonical_agent_id_hex)).await;
     let local_agent_hex = hex::encode(state.agent.agent_id().as_bytes());
     // F1 §1: self-removal is a leave, not a remove. Reject before the
     // membership lock — `leave_group` re-acquires the same per-group lock and
@@ -34406,7 +34413,7 @@ pub(in crate::server) async fn remove_named_group_member(
     // also short-circuits the live TreeKEM self-target divergence
     // (`remove_treekem` sets `treekem_epoch: Some(..)` unconditionally and
     // receivers drop the event under `self_leave_auth`).
-    if agent_id_hex == local_agent_hex {
+    if agent_id == state.agent.agent_id() {
         return api_error(
             StatusCode::BAD_REQUEST,
             "self-removal is a leave; use DELETE /groups/:id",
@@ -34417,7 +34424,7 @@ pub(in crate::server) async fn remove_named_group_member(
     if let Some(resp) = revocation_eviction::s4_manual_request_gate(
         &state,
         &id,
-        &agent_id_hex,
+        &canonical_agent_id_hex,
         revocation_eviction::ManualRequestKind::Remove,
     )
     .await
@@ -34429,6 +34436,13 @@ pub(in crate::server) async fn remove_named_group_member(
     // TreeKEM helper below, which must NOT re-acquire it (single-level lock).
     let membership_lock = group_membership_lock(&state, &id).await;
     let _membership_guard = membership_lock.lock().await;
+    let agent_id_hex = {
+        let groups = state.named_groups.read().await;
+        groups
+            .get(&id)
+            .map(|info| resolve_http_target_agent_key(info, &raw_agent_id_hex, &agent_id))
+            .unwrap_or(canonical_agent_id_hex)
+    };
     // ADR 0110 §1a/D135 (#1508 review): re-check the S4 worker's removal
     // under the lock, on every plane, before any mutation.
     if let Some(resp) =
@@ -42154,15 +42168,15 @@ pub(in crate::server) async fn update_member_role(
     axum::extract::Extension(actor): axum::extract::Extension<
         crate::server::rider_auth::ActorContext,
     >,
-    Path((id, agent_id_hex)): Path<(String, String)>,
+    Path((id, raw_agent_id_hex)): Path<(String, String)>,
     Json(req): Json<UpdateMemberRoleRequest>,
 ) -> impl IntoResponse {
     if let Some(resp) = home_mutation_requires_durable(&state, &actor, &id).await {
         return resp;
     }
-    let agent_id_hex = match parse_agent_id_hex(&agent_id_hex) {
-        Ok(agent_id) => hex::encode(agent_id.as_bytes()),
-        Err(_) => agent_id_hex,
+    let agent_id = match parse_agent_id_hex(&raw_agent_id_hex) {
+        Ok(id) => id,
+        Err(e) => return bad_request(e),
     };
     let caller_hex = hex::encode(state.agent.agent_id().as_bytes());
     let signing_kp = state.agent.identity().agent_keypair();
@@ -42181,14 +42195,15 @@ pub(in crate::server) async fn update_member_role(
             Json(serde_json::json!({ "ok": false, "error": "group not found" })),
         );
     };
+    let agent_id_hex = resolve_http_target_agent_key(info, &raw_agent_id_hex, &agent_id);
 
     // P0-7: target must exist in members_v2 (active, banned, or removed — NOT absent).
     // #1578 rc11 (audit): the join's key-only marker row is not a seat —
     // the target reads as absent (404), exactly main's roster.
     let target_entry = info
-        .resolve_member_key(&agent_id_hex)
-        .filter(|key| !join_seat_key_marker_only(info, key))
-        .and_then(|key| info.members_v2.get(key))
+        .members_v2
+        .get(&agent_id_hex)
+        .filter(|_| !join_seat_key_marker_only(info, &agent_id_hex))
         .cloned();
     let Some(target_entry) = target_entry else {
         return (
@@ -42312,25 +42327,26 @@ pub(in crate::server) async fn ban_group_member(
     axum::extract::Extension(actor): axum::extract::Extension<
         crate::server::rider_auth::ActorContext,
     >,
-    Path((id, agent_id_hex)): Path<(String, String)>,
+    Path((id, raw_agent_id_hex)): Path<(String, String)>,
 ) -> impl IntoResponse {
     if let Some(resp) = home_mutation_requires_durable(&state, &actor, &id).await {
         return resp;
     }
-    let agent_id_hex = match parse_agent_id_hex(&agent_id_hex) {
-        Ok(agent_id) => hex::encode(agent_id.as_bytes()),
-        Err(_) => agent_id_hex,
-    };
     // ADR 0110 §4 (D75, D126): see `s4_no_eligible_admin_refusal`.
     if let Some(resp) = revocation_eviction::s4_no_eligible_admin_refusal(&state, &id).await {
         return resp;
     }
+    let agent_id = match parse_agent_id_hex(&raw_agent_id_hex) {
+        Ok(id) => id,
+        Err(e) => return bad_request(e),
+    };
+    let canonical_agent_id_hex = hex::encode(agent_id.as_bytes());
     // ADR 0110 §2: a non-designated admin queues a ban of an S4 target
     // before its fallback time (`waiting_for_designated_admin`).
     if let Some(resp) = revocation_eviction::s4_manual_request_gate(
         &state,
         &id,
-        &agent_id_hex,
+        &canonical_agent_id_hex,
         revocation_eviction::ManualRequestKind::Ban,
     )
     .await
@@ -42338,7 +42354,7 @@ pub(in crate::server) async fn ban_group_member(
         return resp;
     }
     // #946 C3: a banned member's refusal window ends.
-    clear_cert_evidence_stamps_for(&state, &id, Some(&agent_id_hex)).await;
+    clear_cert_evidence_stamps_for(&state, &id, Some(&canonical_agent_id_hex)).await;
     let caller_hex = hex::encode(state.agent.agent_id().as_bytes());
     let signing_kp = state.agent.identity().agent_keypair();
     let now_ms = now_millis_u64();
@@ -42347,6 +42363,13 @@ pub(in crate::server) async fn ban_group_member(
     // TreeKEM helper below, which must NOT re-acquire it (single-level lock).
     let membership_lock = group_membership_lock(&state, &id).await;
     let _membership_guard = membership_lock.lock().await;
+    let agent_id_hex = {
+        let groups = state.named_groups.read().await;
+        groups
+            .get(&id)
+            .map(|info| resolve_http_target_agent_key(info, &raw_agent_id_hex, &agent_id))
+            .unwrap_or(canonical_agent_id_hex)
+    };
     // ADR 0110 §1a/D135 (#1508 review): re-check the S4 worker's ban under
     // the lock, on every plane, before any mutation.
     if let Some(resp) =
@@ -43207,13 +43230,8 @@ pub(in crate::server) async fn treekem_ban_is_roster_only(
     agent_id_hex: &str,
     key_package_b64: Option<&str>,
 ) -> bool {
-    let matching_rows: Vec<&x0x::groups::GroupMember> = info
-        .members_v2
-        .iter()
-        .filter(|(key, _)| key.eq_ignore_ascii_case(agent_id_hex))
-        .map(|(_, member)| member)
-        .collect();
-    let seated = matching_rows.iter().any(|member| {
+    let row = info.members_v2.get(agent_id_hex);
+    let seated = row.is_some_and(|member| {
         matches!(
             member.state,
             x0x::groups::GroupMemberState::Active | x0x::groups::GroupMemberState::Pending
@@ -43225,14 +43243,10 @@ pub(in crate::server) async fn treekem_ban_is_roster_only(
     let Some(kp_b64) = key_package_b64 else {
         return false;
     };
-    let kp_hash = blake3::hash(kp_b64.as_bytes()).to_hex();
-    if matching_rows.iter().any(|member| {
-        member
-            .treekem_key_package_hash
-            .as_deref()
-            .is_some_and(|expected| kp_hash.as_str() != expected)
-    }) {
-        return false;
+    if let Some(expected) = row.and_then(|member| member.treekem_key_package_hash.as_deref()) {
+        if blake3::hash(kp_b64.as_bytes()).to_hex().as_str() != expected {
+            return false;
+        }
     }
     let (Ok(target), Ok(kp)) = (parse_agent_id_hex(agent_id_hex), BASE64.decode(kp_b64)) else {
         return false;
@@ -43256,8 +43270,7 @@ pub(in crate::server) fn apply_roster_only_ban_row(
     agent_id_hex: &str,
     actor_hex: &str,
 ) {
-    info.members_v2
-        .retain(|key, _| !key.eq_ignore_ascii_case(agent_id_hex));
+    info.members_v2.remove(agent_id_hex);
     info.ban_member(agent_id_hex, Some(actor_hex.to_string()));
 }
 
@@ -43390,14 +43403,14 @@ pub(in crate::server) async fn unban_group_member(
     axum::extract::Extension(actor): axum::extract::Extension<
         crate::server::rider_auth::ActorContext,
     >,
-    Path((id, agent_id_hex)): Path<(String, String)>,
+    Path((id, raw_agent_id_hex)): Path<(String, String)>,
 ) -> impl IntoResponse {
     if let Some(resp) = home_mutation_requires_durable(&state, &actor, &id).await {
         return resp;
     }
-    let agent_id_hex = match parse_agent_id_hex(&agent_id_hex) {
-        Ok(agent_id) => hex::encode(agent_id.as_bytes()),
-        Err(_) => agent_id_hex,
+    let agent_id = match parse_agent_id_hex(&raw_agent_id_hex) {
+        Ok(id) => id,
+        Err(e) => return bad_request(e),
     };
     let caller_hex = hex::encode(state.agent.agent_id().as_bytes());
     let signing_kp = state.agent.identity().agent_keypair();
@@ -43411,25 +43424,16 @@ pub(in crate::server) async fn unban_group_member(
         Ok(info) => info,
         Err(resp) => return resp,
     };
+    let agent_id_hex = resolve_http_target_agent_key(info, &raw_agent_id_hex, &agent_id);
     if !info.is_banned(&agent_id_hex) {
         return bad_request("member is not banned");
     }
     let mut next = info.clone();
     if next.secure_plane == x0x::mls::SecureGroupPlane::TreeKem {
-        let matching_keys: Vec<String> = next
-            .members_v2
-            .keys()
-            .filter(|key| key.eq_ignore_ascii_case(&agent_id_hex))
-            .cloned()
-            .collect();
-        for key in matching_keys {
-            if let Some(member) = next.members_v2.get_mut(&key) {
-                if member.state == x0x::groups::GroupMemberState::Banned {
-                    member.state = x0x::groups::GroupMemberState::Removed;
-                    member.updated_at = now_ms;
-                    member.removed_by = None;
-                }
-            }
+        if let Some(member) = next.members_v2.get_mut(&agent_id_hex) {
+            member.state = x0x::groups::GroupMemberState::Removed;
+            member.updated_at = now_ms;
+            member.removed_by = None;
         }
     } else {
         next.unban_member(&agent_id_hex);
@@ -51954,9 +51958,38 @@ pub(in crate::server) async fn load_named_groups_merged(
         if let Some(data_dir) = named_groups_path.parent() {
             group_recovery::splice_authoritative_records(data_dir, &mut merged).await;
         }
+        warn_non_canonical_member_keys(&merged);
         Ok(merged)
     })
     .await
+}
+
+fn warn_non_canonical_member_keys(groups: &HashMap<String, x0x::groups::GroupInfo>) {
+    for (group_key, info) in groups {
+        let mut non_canonical_keys = 0usize;
+        let mut mismatched_agent_ids = 0usize;
+        let mut lowered_counts: HashMap<String, usize> = HashMap::new();
+        for (key, member) in &info.members_v2 {
+            let lowered = key.to_ascii_lowercase();
+            if *key != lowered {
+                non_canonical_keys += 1;
+            }
+            if key != &member.agent_id {
+                mismatched_agent_ids += 1;
+            }
+            *lowered_counts.entry(lowered).or_insert(0) += 1;
+        }
+        let duplicate_case_variants = lowered_counts.values().filter(|&&n| n > 1).count();
+        if non_canonical_keys > 0 || mismatched_agent_ids > 0 || duplicate_case_variants > 0 {
+            tracing::warn!(
+                group_id = %group_key,
+                non_canonical_keys,
+                mismatched_agent_ids,
+                duplicate_case_variants,
+                "loaded named-group snapshot with non-canonical or mismatched members_v2 keys; leaving roster unchanged"
+            );
+        }
+    }
 }
 
 /// #1650 (ADR 0110 §5): load the retained displaced rebind certificates
@@ -63510,6 +63543,7 @@ pub(in crate::server) mod tests {
     mod owner_mandate;
     mod owner_offline_delegation;
     pub(in crate::server) mod pr291_restart_marker_matrix;
+    mod pr2954_route_canonicalization;
     mod public_input_key_admission;
     #[path = "issue1105_public_revision_catchup.rs"]
     mod public_revision_catchup_1105;

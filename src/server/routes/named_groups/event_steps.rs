@@ -55,8 +55,8 @@ pub(in crate::server) fn role_update<'a>(
     }
     // #1578 rc11: the join's key-only marker row is not a seat.
     let target = cursor
-        .resolve_member_key(agent_id)
-        .and_then(|key| cursor.members_v2.get(key))
+        .members_v2
+        .get(agent_id)
         .filter(|_| !cursor.join_seat_key_marker_only(agent_id))
         .ok_or(StepRefusal::NotSeated)?;
     // ADR-0016: signed gossip apply rejects only Owner (admin-equivalent).
@@ -134,12 +134,10 @@ pub(in crate::server) fn unban<'a>(
             // #1578 rc11 (audit): the join's key-only marker row is not
             // a seat — main holds no row to flip.
             if !next.join_seat_key_marker_only(agent_id) {
-                for (key, member) in next.members_v2.iter_mut() {
-                    if key.eq_ignore_ascii_case(agent_id) && member.is_banned() {
-                        member.state = x0x::groups::GroupMemberState::Removed;
-                        member.updated_at = committed_at;
-                        member.removed_by = None;
-                    }
+                if let Some(member) = next.members_v2.get_mut(agent_id) {
+                    member.state = x0x::groups::GroupMemberState::Removed;
+                    member.updated_at = committed_at;
+                    member.removed_by = None;
                 }
             }
         } else {
