@@ -29,7 +29,11 @@ mod lifecycle_fallback;
 pub mod machines;
 pub mod mcp;
 pub(crate) mod mcp_events;
+#[allow(dead_code)]
+pub(crate) mod mcp_keychain;
 mod mcp_protocol;
+#[allow(dead_code)]
+pub(crate) mod mcp_tasks;
 pub mod messaging;
 pub mod names;
 pub mod network;
@@ -40,6 +44,7 @@ pub mod presence;
 pub mod purge;
 pub mod recovery_io;
 pub mod report;
+pub mod service;
 pub mod setup;
 pub mod show;
 pub mod store;
