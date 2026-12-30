@@ -47,6 +47,23 @@ const ADAPTIVE_TIMEOUT_FLOOR_SECS: f64 = 180.0;
 /// regardless of how infrequent or jittery its beacons are.
 const ADAPTIVE_TIMEOUT_CEILING_SECS: f64 = 600.0;
 
+/// Maximum number of peers retained in `PresenceWrapper::peer_stats`.
+///
+/// Bounds memory under peer churn or beacon bursts. When the cap is exceeded,
+/// absent grace-window peers are evicted first (emitting `AgentOffline`
+/// immediately) before online peers; evicted peers lose adaptive grace-window
+/// tracking and FOAF candidate entries until they next reconnect.
+const MAX_PEER_STATS_ENTRIES: usize = 4096;
+
+/// Minimum backing capacity retained before shrinking internal presence maps/sets.
+const SHRINK_CAPACITY_FLOOR: usize = 64;
+
+/// Number of presence events emitted before yielding to the Tokio scheduler.
+///
+/// Kept well below the 256-slot broadcast channel capacity so active subscribers
+/// can drain events during mass timeouts or cap evictions without lagging.
+const EVENT_BURST_YIELD_INTERVAL: usize = 64;
+
 /// The global presence topic used for FOAF queries.
 ///
 /// All x0x agents publish beacons to this topic so that FOAF random-walk
@@ -251,6 +268,9 @@ pub struct PeerBeaconStats {
     /// Wall-clock timestamps (unix seconds) of the last N beacon arrivals.
     /// The VecDeque is capped at `INTER_ARRIVAL_WINDOW` entries.
     last_seen: VecDeque<u64>,
+    /// Wall-clock timestamp (unix seconds) when the peer was last observed
+    /// present in a poll, refreshed while online without adding beacon samples.
+    last_present: Option<u64>,
 }
 
 impl PeerBeaconStats {
@@ -259,6 +279,7 @@ impl PeerBeaconStats {
     pub fn new() -> Self {
         Self {
             last_seen: VecDeque::with_capacity(INTER_ARRIVAL_WINDOW + 1),
+            last_present: None,
         }
     }
 
@@ -277,6 +298,19 @@ impl PeerBeaconStats {
         while self.last_seen.len() > INTER_ARRIVAL_WINDOW {
             self.last_seen.pop_front();
         }
+        self.last_present = Some(now_secs);
+    }
+
+    fn mark_present(&mut self, now_secs: u64) {
+        self.last_present = Some(now_secs);
+    }
+
+    fn last_observed(&self) -> Option<u64> {
+        self.last_present
+    }
+
+    fn sample_count(&self) -> usize {
+        self.last_seen.len()
     }
 
     /// Return `(mean, stddev)` of beacon inter-arrival intervals in seconds.
@@ -559,19 +593,31 @@ impl PresenceWrapper {
     /// Start the presence event-emission loop.
     ///
     /// Spawns a background task that polls [`PresenceManager::get_online_peers`]
-    /// on the global presence topic every `config.event_poll_interval_secs` seconds,
-    /// diffs against the previous snapshot, and broadcasts:
-    /// - [`PresenceEvent::AgentOnline`] for newly-seen peers.
-    /// - [`PresenceEvent::AgentOffline`] for peers that disappeared.
+    /// on the global presence topic every `config.event_poll_interval_secs` seconds
+    /// and reconciles the snapshot against the tracked present and grace-window
+    /// peer sets:
+    /// - Emits [`PresenceEvent::AgentOnline`] for newly-seen peers and for peers
+    ///   returning within their adaptive grace window, recording a beacon arrival
+    ///   sample in `peer_stats` and feeding address hints into the bootstrap cache
+    ///   (if configured) via `network::merge_peer_addresses_in_cache` (with
+    ///   self-exclusion).
+    /// - Keeps continuously online peers in the present set and refreshes their
+    ///   last-present timestamp without adding poll-interval samples.
+    /// - Retains absent peers in a grace window until their adaptive offline
+    ///   timeout (or `config.adaptive_timeout_fallback_secs` with fewer than two
+    ///   samples) elapses since they were last observed present.
+    /// - Emits [`PresenceEvent::AgentOffline`] and evicts `peer_stats` once a
+    ///   peer's grace window expires, or immediately when absent grace-window
+    ///   peers are evicted to enforce the `peer_stats` cap
+    ///   (`MAX_PEER_STATS_ENTRIES`).
     ///
-    /// Additionally, for each newly-seen peer:
-    /// - Inter-arrival statistics are updated in the internal `peer_stats` map.
-    /// - Address hints are fed into the bootstrap cache (if configured) via
-    ///   `network::merge_peer_addresses_in_cache` (with self-exclusion).
-    ///
-    /// PeerIds are resolved to [`AgentId`]s using the identity discovery cache.
-    /// Peers that cannot be resolved are emitted using an `AgentId` derived from
-    /// their raw bytes (see [`presence_record_to_discovered_agent`]).
+    /// PeerIds are resolved to [`AgentId`]s using the identity discovery cache
+    /// and remembered while the peer remains tracked so delayed `AgentOffline`
+    /// events retain the resolved `AgentId` even if the cache entry expires
+    /// during the grace window, unless the cached `AgentId` has since moved to
+    /// a different machine. Peers that have never resolved fall back to an
+    /// `AgentId` derived from their raw bytes (see
+    /// [`presence_record_to_discovered_agent`]).
     ///
     /// If the event loop is already running this is a no-op.
     pub async fn start_event_loop(&self, cache: Arc<RwLock<HashMap<AgentId, DiscoveredAgent>>>) {
@@ -591,7 +637,7 @@ impl PresenceWrapper {
         let network = Arc::clone(&self.network);
 
         let handle = tokio::spawn(async move {
-            let mut previous: HashSet<PeerId> = HashSet::new();
+            let mut poll_state = PresencePollState::default();
 
             loop {
                 tokio::time::sleep(poll_interval).await;
@@ -604,106 +650,27 @@ impl PresenceWrapper {
                 let current_peers = manager.get_online_peers(topic).await;
                 let current: HashSet<PeerId> = current_peers.iter().copied().collect();
 
-                // Snapshot identity-discovery cache once per poll cycle.
-                let cache_snapshot = cache.read().await;
+                let delta = {
+                    let mut stats_guard = peer_stats.write().await;
+                    reconcile_presence_poll(
+                        &mut poll_state,
+                        current,
+                        &mut stats_guard,
+                        now_secs,
+                        adaptive_fallback,
+                        MAX_PEER_STATS_ENTRIES,
+                    )
+                };
 
-                // Emit AgentOnline for new peers and update per-peer stats.
-                for &peer in current.difference(&previous) {
-                    // Update inter-arrival statistics.
-                    {
-                        let mut stats_guard = peer_stats.write().await;
-                        stats_guard.entry(peer).or_default().record(now_secs);
-                    }
-
-                    let agent_id = peer_to_agent_id(peer, &cache_snapshot)
-                        .unwrap_or_else(|| AgentId(*peer.as_bytes()));
-
-                    let socket_addrs: Vec<std::net::SocketAddr> = cache_snapshot
-                        .get(&agent_id)
-                        .map(|e| e.addresses.clone())
-                        .unwrap_or_default();
-
-                    // Enrich bootstrap cache with addresses from this beacon.
-                    if let Some(ref bc) = bootstrap_cache {
-                        if !socket_addrs.is_empty() {
-                            let ant_peer_id = ant_quic::PeerId(*peer.as_bytes());
-                            let own_peer_id = network.peer_id();
-                            if ant_peer_id != own_peer_id {
-                                crate::network::merge_peer_addresses_in_cache(
-                                    bc,
-                                    ant_peer_id,
-                                    socket_addrs.clone(),
-                                    ant_quic::PeerSource::Merge,
-                                )
-                                .await;
-                            }
-                        }
-                    }
-
-                    let addresses: Vec<String> =
-                        socket_addrs.iter().map(|a| a.to_string()).collect();
-
-                    // Check if we have an active QUIC connection to this peer.
-                    let ant_peer_id_for_check = ant_quic::PeerId(*peer.as_bytes());
-                    let connected_peers = network.connected_peers().await;
-                    let reachable = Some(connected_peers.contains(&ant_peer_id_for_check));
-
-                    if event_tx
-                        .send(PresenceEvent::AgentOnline {
-                            agent_id,
-                            addresses,
-                            reachable,
-                        })
-                        .is_err()
-                    {
-                        tracing::debug!(
-                            ?agent_id,
-                            "AgentOnline event dropped: no active subscribers"
-                        );
-                    }
-                }
-
-                // Emit AgentOffline for departed peers.
-                // Use adaptive timeout to decide whether a peer is truly offline.
-                for &peer in previous.difference(&current) {
-                    // Read timeout and last_seen under a single lock acquisition
-                    // to ensure they are consistent with each other.
-                    let (timeout, last_seen_ts) = {
-                        let stats_guard = peer_stats.read().await;
-                        let s = stats_guard.get(&peer);
-                        let timeout = s
-                            .map(|s| s.adaptive_timeout_secs(adaptive_fallback))
-                            .unwrap_or(adaptive_fallback);
-                        let last_seen_ts = s.and_then(|s| s.last_seen()).unwrap_or(0);
-                        (timeout, last_seen_ts)
-                    };
-
-                    let absent_secs = now_secs.saturating_sub(last_seen_ts);
-                    if absent_secs < timeout {
-                        // Peer disappeared from the poll window but has not yet
-                        // exceeded its adaptive timeout — keep it in `previous`
-                        // to avoid a spurious offline event.
-                        continue;
-                    }
-
-                    // Evict the stats entry to prevent unbounded HashMap growth.
-                    peer_stats.write().await.remove(&peer);
-
-                    let agent_id = peer_to_agent_id(peer, &cache_snapshot)
-                        .unwrap_or_else(|| AgentId(*peer.as_bytes()));
-                    if event_tx
-                        .send(PresenceEvent::AgentOffline { agent_id })
-                        .is_err()
-                    {
-                        tracing::debug!(
-                            ?agent_id,
-                            "AgentOffline event dropped: no active subscribers"
-                        );
-                    }
-                }
-
-                drop(cache_snapshot);
-                previous = current;
+                emit_presence_poll_delta(
+                    &mut poll_state,
+                    delta,
+                    &cache,
+                    bootstrap_cache.as_deref(),
+                    &network,
+                    &event_tx,
+                )
+                .await;
             }
         });
 
@@ -733,6 +700,280 @@ impl PresenceWrapper {
             tracing::debug!("PresenceManager stop_beacons during shutdown: {e}");
         }
     }
+}
+
+#[derive(Default)]
+struct PresencePollState {
+    present: HashSet<PeerId>,
+    grace: HashSet<PeerId>,
+    resolved_agents: HashMap<PeerId, AgentId>,
+}
+
+struct PresencePollDelta {
+    online: Vec<PeerId>,
+    offline: Vec<PeerId>,
+}
+
+fn shrink_hash_map<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
+    if map.capacity() <= SHRINK_CAPACITY_FLOOR {
+        return;
+    }
+    if map.is_empty() {
+        map.shrink_to_fit();
+    } else if map.len() <= map.capacity() / 4 {
+        map.shrink_to(map.len().saturating_mul(2).max(SHRINK_CAPACITY_FLOOR));
+    }
+}
+
+fn shrink_hash_set<T: Eq + std::hash::Hash>(set: &mut HashSet<T>) {
+    if set.capacity() <= SHRINK_CAPACITY_FLOOR {
+        return;
+    }
+    if set.is_empty() {
+        set.shrink_to_fit();
+    } else if set.len() <= set.capacity() / 4 {
+        set.shrink_to(set.len().saturating_mul(2).max(SHRINK_CAPACITY_FLOOR));
+    }
+}
+
+async fn emit_presence_poll_delta(
+    state: &mut PresencePollState,
+    delta: PresencePollDelta,
+    cache: &RwLock<HashMap<AgentId, DiscoveredAgent>>,
+    bootstrap_cache: Option<&ant_quic::BootstrapCache>,
+    network: &NetworkNode,
+    event_tx: &broadcast::Sender<PresenceEvent>,
+) {
+    let has_tracked_peers = !state.present.is_empty() || !state.grace.is_empty();
+    let has_delta = !delta.online.is_empty() || !delta.offline.is_empty();
+    if !has_tracked_peers && !has_delta {
+        return;
+    }
+
+    let (online_entries, offline_agents) = {
+        let cache_snapshot = cache.read().await;
+        let mut cache_by_peer: HashMap<PeerId, (AgentId, u64)> = HashMap::new();
+        if !cache_snapshot.is_empty() {
+            state.resolved_agents.retain(|peer, agent_id| {
+                cache_snapshot
+                    .get(agent_id)
+                    .is_none_or(|entry| entry.machine_id == MachineId(*peer.as_bytes()))
+            });
+            let online_set: HashSet<PeerId> = if delta.online.is_empty() {
+                HashSet::new()
+            } else {
+                delta.online.iter().copied().collect()
+            };
+            let offline_set: HashSet<PeerId> = if delta.offline.is_empty() {
+                HashSet::new()
+            } else {
+                delta.offline.iter().copied().collect()
+            };
+            for entry in cache_snapshot.values() {
+                let peer = PeerId::new(entry.machine_id.0);
+                if state.present.contains(&peer)
+                    || state.grace.contains(&peer)
+                    || online_set.contains(&peer)
+                    || offline_set.contains(&peer)
+                {
+                    cache_by_peer
+                        .entry(peer)
+                        .and_modify(|(best_id, best_last_seen)| {
+                            if (entry.last_seen, entry.agent_id.0) > (*best_last_seen, best_id.0) {
+                                *best_id = entry.agent_id;
+                                *best_last_seen = entry.last_seen;
+                            }
+                        })
+                        .or_insert((entry.agent_id, entry.last_seen));
+                }
+            }
+            for (&peer, &(agent_id, _)) in &cache_by_peer {
+                if state.present.contains(&peer) || state.grace.contains(&peer) {
+                    state.resolved_agents.insert(peer, agent_id);
+                }
+            }
+        }
+
+        let online_entries: Vec<(PeerId, AgentId, Vec<std::net::SocketAddr>)> = delta
+            .online
+            .into_iter()
+            .map(|peer| {
+                let agent_id = cache_by_peer
+                    .get(&peer)
+                    .map(|&(id, _)| id)
+                    .or_else(|| state.resolved_agents.get(&peer).copied())
+                    .unwrap_or_else(|| AgentId(*peer.as_bytes()));
+                let socket_addrs = cache_snapshot
+                    .get(&agent_id)
+                    .filter(|e| e.machine_id == MachineId(*peer.as_bytes()))
+                    .map(|e| e.addresses.clone())
+                    .unwrap_or_default();
+                (peer, agent_id, socket_addrs)
+            })
+            .collect();
+        let offline_agents: Vec<AgentId> = delta
+            .offline
+            .into_iter()
+            .map(|peer| {
+                let remembered = state.resolved_agents.remove(&peer);
+                cache_by_peer
+                    .get(&peer)
+                    .map(|&(id, _)| id)
+                    .or(remembered)
+                    .unwrap_or_else(|| AgentId(*peer.as_bytes()))
+            })
+            .collect();
+        (online_entries, offline_agents)
+    };
+
+    state
+        .resolved_agents
+        .retain(|peer, _| state.present.contains(peer) || state.grace.contains(peer));
+    shrink_hash_map(&mut state.resolved_agents);
+
+    if online_entries.is_empty() && offline_agents.is_empty() {
+        return;
+    }
+
+    let connected_peers: HashSet<ant_quic::PeerId> = if online_entries.is_empty() {
+        HashSet::new()
+    } else {
+        network.connected_peers().await.into_iter().collect()
+    };
+    let own_peer_id = network.peer_id();
+    let mut emitted = 0usize;
+
+    for (peer, agent_id, socket_addrs) in online_entries {
+        if emitted > 0 && emitted.is_multiple_of(EVENT_BURST_YIELD_INTERVAL) {
+            tokio::task::yield_now().await;
+        }
+        if let Some(bc) = bootstrap_cache {
+            if !socket_addrs.is_empty() {
+                let ant_peer_id = ant_quic::PeerId(*peer.as_bytes());
+                if ant_peer_id != own_peer_id {
+                    crate::network::merge_peer_addresses_in_cache(
+                        bc,
+                        ant_peer_id,
+                        socket_addrs.clone(),
+                        ant_quic::PeerSource::Merge,
+                    )
+                    .await;
+                }
+            }
+        }
+
+        let addresses: Vec<String> = socket_addrs.iter().map(|a| a.to_string()).collect();
+        let ant_peer_id_for_check = ant_quic::PeerId(*peer.as_bytes());
+        let reachable = Some(connected_peers.contains(&ant_peer_id_for_check));
+
+        if event_tx
+            .send(PresenceEvent::AgentOnline {
+                agent_id,
+                addresses,
+                reachable,
+            })
+            .is_err()
+        {
+            tracing::debug!(
+                ?agent_id,
+                "AgentOnline event dropped: no active subscribers"
+            );
+        }
+        emitted += 1;
+    }
+
+    for agent_id in offline_agents {
+        if emitted > 0 && emitted.is_multiple_of(EVENT_BURST_YIELD_INTERVAL) {
+            tokio::task::yield_now().await;
+        }
+        if event_tx
+            .send(PresenceEvent::AgentOffline { agent_id })
+            .is_err()
+        {
+            tracing::debug!(
+                ?agent_id,
+                "AgentOffline event dropped: no active subscribers"
+            );
+        }
+        emitted += 1;
+    }
+}
+
+fn reconcile_presence_poll(
+    state: &mut PresencePollState,
+    current: HashSet<PeerId>,
+    peer_stats: &mut HashMap<PeerId, PeerBeaconStats>,
+    now_secs: u64,
+    adaptive_fallback: u64,
+    max_peer_stats: usize,
+) -> PresencePollDelta {
+    let mut online = Vec::new();
+    for &peer in &current {
+        if state.present.contains(&peer) {
+            if let Some(stats) = peer_stats.get_mut(&peer) {
+                stats.mark_present(now_secs);
+            }
+        } else {
+            peer_stats.entry(peer).or_default().record(now_secs);
+            online.push(peer);
+        }
+    }
+
+    let mut next_grace = HashSet::new();
+    let mut offline = Vec::new();
+    for &peer in state.present.iter().chain(state.grace.iter()) {
+        if current.contains(&peer) {
+            continue;
+        }
+        let keep = peer_stats.get(&peer).is_some_and(|stats| {
+            let timeout = stats.adaptive_timeout_secs(adaptive_fallback);
+            let last_observed = stats.last_observed().unwrap_or(0);
+            now_secs.saturating_sub(last_observed) < timeout
+        });
+        if keep {
+            next_grace.insert(peer);
+        } else {
+            peer_stats.remove(&peer);
+            offline.push(peer);
+        }
+    }
+
+    peer_stats.retain(|peer, _| current.contains(peer) || next_grace.contains(peer));
+    if peer_stats.len() > max_peer_stats {
+        let excess = peer_stats.len() - max_peer_stats;
+        let mut order: Vec<(bool, u64, usize, PeerId)> = peer_stats
+            .iter()
+            .map(|(&peer, stats)| {
+                (
+                    current.contains(&peer),
+                    stats.last_observed().unwrap_or(0),
+                    stats.sample_count(),
+                    peer,
+                )
+            })
+            .collect();
+        order.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.as_bytes().cmp(b.3.as_bytes()))
+        });
+        for (_, _, _, peer) in order.into_iter().take(excess) {
+            peer_stats.remove(&peer);
+            if next_grace.remove(&peer) {
+                offline.push(peer);
+            }
+        }
+    }
+
+    state.present = current;
+    state.grace = next_grace;
+
+    shrink_hash_map(peer_stats);
+    shrink_hash_set(&mut state.present);
+    shrink_hash_set(&mut state.grace);
+
+    PresencePollDelta { online, offline }
 }
 
 #[cfg(test)]
@@ -1302,6 +1543,1032 @@ mod tests {
             s_vs >= s_c,
             "Very stable ({s_vs}) must beat chaotic ({s_c})"
         );
+    }
+
+    fn peer_id_from_u32(n: u32) -> PeerId {
+        let mut bytes = [0u8; 32];
+        bytes[..4].copy_from_slice(&n.to_be_bytes());
+        PeerId::new(bytes)
+    }
+
+    #[test]
+    fn test_peer_stats_evicted_after_adaptive_timeout_grace_window() {
+        let peer = peer_id_from_u32(1);
+        let mut state = PresencePollState::default();
+        let mut peer_stats = HashMap::new();
+
+        let delta = reconcile_presence_poll(
+            &mut state,
+            HashSet::from([peer]),
+            &mut peer_stats,
+            1_000,
+            300,
+            MAX_PEER_STATS_ENTRIES,
+        );
+        assert_eq!(delta.online, vec![peer]);
+        assert!(delta.offline.is_empty());
+        assert!(peer_stats.contains_key(&peer));
+
+        let delta = reconcile_presence_poll(
+            &mut state,
+            HashSet::new(),
+            &mut peer_stats,
+            1_200,
+            300,
+            MAX_PEER_STATS_ENTRIES,
+        );
+        assert!(delta.online.is_empty());
+        assert!(delta.offline.is_empty());
+        assert!(
+            state.grace.contains(&peer),
+            "peer inside adaptive-timeout grace window must remain tracked"
+        );
+        assert!(state.present.is_empty());
+        assert!(peer_stats.contains_key(&peer));
+
+        let delta = reconcile_presence_poll(
+            &mut state,
+            HashSet::new(),
+            &mut peer_stats,
+            1_300,
+            300,
+            MAX_PEER_STATS_ENTRIES,
+        );
+        assert!(delta.online.is_empty());
+        assert_eq!(delta.offline, vec![peer]);
+        assert!(state.present.is_empty());
+        assert!(state.grace.is_empty());
+        assert!(
+            peer_stats.is_empty(),
+            "peer_stats must evict the peer once its adaptive timeout elapses"
+        );
+    }
+
+    #[test]
+    fn test_peer_reappearing_within_grace_window_emits_online_and_refreshes_stats() {
+        let peer = peer_id_from_u32(2);
+        let mut state = PresencePollState::default();
+        let mut peer_stats = HashMap::new();
+
+        let delta = reconcile_presence_poll(
+            &mut state,
+            HashSet::from([peer]),
+            &mut peer_stats,
+            1_000,
+            300,
+            MAX_PEER_STATS_ENTRIES,
+        );
+        assert_eq!(delta.online, vec![peer]);
+
+        let delta = reconcile_presence_poll(
+            &mut state,
+            HashSet::new(),
+            &mut peer_stats,
+            1_200,
+            300,
+            MAX_PEER_STATS_ENTRIES,
+        );
+        assert!(delta.offline.is_empty());
+        assert!(state.grace.contains(&peer));
+
+        let delta = reconcile_presence_poll(
+            &mut state,
+            HashSet::from([peer]),
+            &mut peer_stats,
+            1_250,
+            300,
+            MAX_PEER_STATS_ENTRIES,
+        );
+        assert_eq!(
+            delta.online,
+            vec![peer],
+            "peer returning within grace window must still emit AgentOnline to wake retry consumers"
+        );
+        assert!(delta.offline.is_empty());
+        assert!(state.present.contains(&peer));
+        assert!(state.grace.is_empty());
+        assert_eq!(peer_stats[&peer].last_seen(), Some(1_250));
+        assert_eq!(peer_stats[&peer].adaptive_timeout_secs(300), 250);
+
+        let delta = reconcile_presence_poll(
+            &mut state,
+            HashSet::new(),
+            &mut peer_stats,
+            1_350,
+            300,
+            MAX_PEER_STATS_ENTRIES,
+        );
+        assert!(
+            delta.offline.is_empty(),
+            "returning at t=1250 must refresh grace window so t=1350 is not offline"
+        );
+        assert!(state.grace.contains(&peer));
+        assert!(peer_stats.contains_key(&peer));
+
+        let delta = reconcile_presence_poll(
+            &mut state,
+            HashSet::new(),
+            &mut peer_stats,
+            1_499,
+            300,
+            MAX_PEER_STATS_ENTRIES,
+        );
+        assert!(delta.offline.is_empty());
+        assert!(state.grace.contains(&peer));
+
+        let delta = reconcile_presence_poll(
+            &mut state,
+            HashSet::new(),
+            &mut peer_stats,
+            1_500,
+            300,
+            MAX_PEER_STATS_ENTRIES,
+        );
+        assert_eq!(delta.offline, vec![peer]);
+        assert!(state.present.is_empty());
+        assert!(state.grace.is_empty());
+        assert!(peer_stats.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_grace_window_return_emits_agent_online_event() {
+        let config = crate::network::NetworkConfig {
+            bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+            bootstrap_nodes: Vec::new(),
+            mdns_enabled: false,
+            ..crate::network::NetworkConfig::default()
+        };
+        let network = crate::network::NetworkNode::new(config, None, None)
+            .await
+            .unwrap();
+        let signing = saorsa_gossip_identity::MlDsaKeyPair::generate().unwrap();
+        let wrapper = PresenceWrapper::new(
+            signing.peer_id(),
+            (signing.public_key().to_vec(), signing.secret_key().to_vec()),
+            Arc::new(network),
+            PresenceConfig::default(),
+            None,
+        )
+        .unwrap();
+
+        let peer = peer_id_from_u32(77);
+        let agent_id = AgentId([77u8; 32]);
+        let mut cache_map = HashMap::new();
+        cache_map.insert(
+            agent_id,
+            make_discovered_agent(agent_id, MachineId(*peer.as_bytes())),
+        );
+        let cache = RwLock::new(cache_map);
+
+        let mut rx = wrapper.subscribe_events();
+        let mut state = PresencePollState::default();
+
+        async fn run_poll(
+            state: &mut PresencePollState,
+            current: HashSet<PeerId>,
+            now_secs: u64,
+            wrapper: &PresenceWrapper,
+            cache: &RwLock<HashMap<AgentId, DiscoveredAgent>>,
+        ) {
+            let delta = {
+                let mut stats = wrapper.peer_stats.write().await;
+                reconcile_presence_poll(
+                    state,
+                    current,
+                    &mut stats,
+                    now_secs,
+                    wrapper.config.adaptive_timeout_fallback_secs,
+                    MAX_PEER_STATS_ENTRIES,
+                )
+            };
+            emit_presence_poll_delta(
+                state,
+                delta,
+                cache,
+                wrapper.bootstrap_cache.as_deref(),
+                &wrapper.network,
+                &wrapper.event_tx,
+            )
+            .await;
+        }
+
+        run_poll(&mut state, HashSet::from([peer]), 1_000, &wrapper, &cache).await;
+        match rx.try_recv() {
+            Ok(PresenceEvent::AgentOnline {
+                agent_id: got,
+                addresses,
+                reachable,
+            }) => {
+                assert_eq!(got, agent_id);
+                assert_eq!(addresses, vec!["127.0.0.1:5000".to_string()]);
+                assert_eq!(reachable, Some(false));
+            }
+            other => panic!("expected initial AgentOnline event, got {other:?}"),
+        }
+
+        run_poll(&mut state, HashSet::from([peer]), 1_200, &wrapper, &cache).await;
+        assert!(
+            matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Empty)),
+            "continuously present peer must not re-emit AgentOnline"
+        );
+
+        run_poll(&mut state, HashSet::new(), 1_350, &wrapper, &cache).await;
+        assert!(
+            matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Empty)),
+            "peer inside grace window must not emit AgentOffline yet"
+        );
+        assert!(state.grace.contains(&peer));
+
+        run_poll(&mut state, HashSet::from([peer]), 1_450, &wrapper, &cache).await;
+        match rx.try_recv() {
+            Ok(PresenceEvent::AgentOnline {
+                agent_id: got,
+                addresses,
+                reachable,
+            }) => {
+                assert_eq!(got, agent_id);
+                assert_eq!(addresses, vec!["127.0.0.1:5000".to_string()]);
+                assert_eq!(reachable, Some(false));
+            }
+            other => panic!("expected AgentOnline wake on grace-window return, got {other:?}"),
+        }
+        assert!(state.present.contains(&peer));
+        assert!(state.grace.is_empty());
+
+        let adaptive_timeout = {
+            let stats = wrapper.peer_stats.read().await;
+            let entry = stats.get(&peer).expect("stats must be retained");
+            assert_eq!(entry.last_seen(), Some(1_450));
+            assert!(
+                entry.inter_arrival_stats().is_some(),
+                "grace return must record a second sample for adaptive timeouts"
+            );
+            entry.adaptive_timeout_secs(wrapper.config.adaptive_timeout_fallback_secs)
+        };
+
+        run_poll(
+            &mut state,
+            HashSet::new(),
+            1_450 + adaptive_timeout,
+            &wrapper,
+            &cache,
+        )
+        .await;
+        match rx.try_recv() {
+            Ok(PresenceEvent::AgentOffline { agent_id: got }) => assert_eq!(got, agent_id),
+            other => panic!("expected AgentOffline after adaptive timeout, got {other:?}"),
+        }
+        assert!(wrapper.peer_stats.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_offline_burst_yields_so_active_subscriber_does_not_lag() {
+        let config = crate::network::NetworkConfig {
+            bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+            bootstrap_nodes: Vec::new(),
+            mdns_enabled: false,
+            ..crate::network::NetworkConfig::default()
+        };
+        let network = crate::network::NetworkNode::new(config, None, None)
+            .await
+            .unwrap();
+        let signing = saorsa_gossip_identity::MlDsaKeyPair::generate().unwrap();
+        let wrapper = PresenceWrapper::new(
+            signing.peer_id(),
+            (signing.public_key().to_vec(), signing.secret_key().to_vec()),
+            Arc::new(network),
+            PresenceConfig::default(),
+            None,
+        )
+        .unwrap();
+
+        let burst_len = 320usize;
+        let offline: Vec<PeerId> = (0..burst_len as u32).map(peer_id_from_u32).collect();
+        let cache = RwLock::new(HashMap::new());
+        let mut rx = wrapper.subscribe_events();
+
+        let collector = tokio::spawn(async move {
+            let mut received = 0usize;
+            while received < burst_len {
+                match rx.recv().await {
+                    Ok(PresenceEvent::AgentOffline { .. }) => received += 1,
+                    Ok(PresenceEvent::AgentOnline { .. }) => {
+                        panic!("unexpected AgentOnline in offline burst");
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        panic!("active subscriber lagged by {skipped} events during offline burst");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            received
+        });
+
+        let mut state = PresencePollState::default();
+        emit_presence_poll_delta(
+            &mut state,
+            PresencePollDelta {
+                online: Vec::new(),
+                offline,
+            },
+            &cache,
+            None,
+            &wrapper.network,
+            &wrapper.event_tx,
+        )
+        .await;
+
+        let received = collector.await.unwrap();
+        assert_eq!(received, burst_len);
+    }
+
+    async fn make_test_presence_wrapper_with_cache(
+        bootstrap_cache: Option<Arc<ant_quic::BootstrapCache>>,
+    ) -> PresenceWrapper {
+        let config = crate::network::NetworkConfig {
+            bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+            bootstrap_nodes: Vec::new(),
+            mdns_enabled: false,
+            ..crate::network::NetworkConfig::default()
+        };
+        let network = crate::network::NetworkNode::new(config, None, None)
+            .await
+            .unwrap();
+        let signing = saorsa_gossip_identity::MlDsaKeyPair::generate().unwrap();
+        PresenceWrapper::new(
+            signing.peer_id(),
+            (signing.public_key().to_vec(), signing.secret_key().to_vec()),
+            Arc::new(network),
+            PresenceConfig::default(),
+            bootstrap_cache,
+        )
+        .unwrap()
+    }
+
+    async fn make_test_presence_wrapper() -> PresenceWrapper {
+        make_test_presence_wrapper_with_cache(None).await
+    }
+
+    async fn run_presence_poll(
+        state: &mut PresencePollState,
+        current: HashSet<PeerId>,
+        now_secs: u64,
+        wrapper: &PresenceWrapper,
+        cache: &RwLock<HashMap<AgentId, DiscoveredAgent>>,
+    ) {
+        let delta = {
+            let mut stats = wrapper.peer_stats.write().await;
+            reconcile_presence_poll(
+                state,
+                current,
+                &mut stats,
+                now_secs,
+                wrapper.config.adaptive_timeout_fallback_secs,
+                MAX_PEER_STATS_ENTRIES,
+            )
+        };
+        emit_presence_poll_delta(
+            state,
+            delta,
+            cache,
+            wrapper.bootstrap_cache.as_deref(),
+            &wrapper.network,
+            &wrapper.event_tx,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_delayed_offline_retains_resolved_agent_id_after_cache_eviction() {
+        let wrapper = make_test_presence_wrapper().await;
+        let peer = peer_id_from_u32(88);
+        let fallback_id = AgentId(*peer.as_bytes());
+        let agent_id = AgentId([0xAA; 32]);
+        assert_ne!(agent_id, fallback_id);
+
+        let mut cache_map = HashMap::new();
+        cache_map.insert(
+            agent_id,
+            make_discovered_agent(agent_id, MachineId(*peer.as_bytes())),
+        );
+        let cache = RwLock::new(cache_map);
+
+        let mut rx = wrapper.subscribe_events();
+        let mut state = PresencePollState::default();
+
+        run_presence_poll(&mut state, HashSet::from([peer]), 1_000, &wrapper, &cache).await;
+        match rx.try_recv() {
+            Ok(PresenceEvent::AgentOnline { agent_id: got, .. }) => assert_eq!(got, agent_id),
+            other => panic!("expected initial AgentOnline with resolved AgentId, got {other:?}"),
+        }
+        assert_eq!(state.resolved_agents.get(&peer), Some(&agent_id));
+
+        run_presence_poll(&mut state, HashSet::new(), 1_100, &wrapper, &cache).await;
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        assert!(state.grace.contains(&peer));
+
+        cache.write().await.remove(&agent_id);
+        {
+            let snapshot = cache.read().await;
+            assert!(peer_to_agent_id(peer, &snapshot).is_none());
+        }
+
+        run_presence_poll(&mut state, HashSet::new(), 1_200, &wrapper, &cache).await;
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        assert_eq!(state.resolved_agents.get(&peer), Some(&agent_id));
+
+        run_presence_poll(&mut state, HashSet::new(), 1_300, &wrapper, &cache).await;
+        match rx.try_recv() {
+            Ok(PresenceEvent::AgentOffline { agent_id: got }) => {
+                assert_eq!(
+                    got, agent_id,
+                    "delayed AgentOffline must use remembered AgentId rather than peer-bytes fallback"
+                );
+            }
+            other => panic!("expected delayed AgentOffline event, got {other:?}"),
+        }
+        assert!(state.resolved_agents.is_empty());
+        assert!(wrapper.peer_stats.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_remembered_agent_id_refreshes_on_late_resolution_and_change() {
+        let wrapper = make_test_presence_wrapper().await;
+        let peer = peer_id_from_u32(89);
+        let fallback_id = AgentId(*peer.as_bytes());
+        let agent_v1 = AgentId([0xB1; 32]);
+        let agent_v2 = AgentId([0xB2; 32]);
+
+        let cache = RwLock::new(HashMap::new());
+        let mut rx = wrapper.subscribe_events();
+        let mut state = PresencePollState::default();
+
+        run_presence_poll(&mut state, HashSet::from([peer]), 1_000, &wrapper, &cache).await;
+        match rx.try_recv() {
+            Ok(PresenceEvent::AgentOnline { agent_id: got, .. }) => assert_eq!(got, fallback_id),
+            other => panic!("expected fallback AgentOnline before discovery, got {other:?}"),
+        }
+        assert!(!state.resolved_agents.contains_key(&peer));
+
+        cache.write().await.insert(
+            agent_v1,
+            make_discovered_agent(agent_v1, MachineId(*peer.as_bytes())),
+        );
+        run_presence_poll(&mut state, HashSet::from([peer]), 1_050, &wrapper, &cache).await;
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        assert_eq!(state.resolved_agents.get(&peer), Some(&agent_v1));
+
+        let mut v2_entry = make_discovered_agent(agent_v2, MachineId(*peer.as_bytes()));
+        v2_entry.last_seen = 1_100;
+        cache.write().await.insert(agent_v2, v2_entry);
+        run_presence_poll(&mut state, HashSet::from([peer]), 1_100, &wrapper, &cache).await;
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        assert_eq!(state.resolved_agents.get(&peer), Some(&agent_v2));
+
+        run_presence_poll(&mut state, HashSet::new(), 1_200, &wrapper, &cache).await;
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        cache.write().await.clear();
+
+        run_presence_poll(&mut state, HashSet::new(), 1_400, &wrapper, &cache).await;
+        match rx.try_recv() {
+            Ok(PresenceEvent::AgentOffline { agent_id: got }) => {
+                assert_eq!(
+                    got, agent_v2,
+                    "delayed AgentOffline must carry the latest resolved AgentId"
+                );
+            }
+            other => panic!("expected delayed AgentOffline with refreshed AgentId, got {other:?}"),
+        }
+        assert!(state.resolved_agents.is_empty());
+        assert!(wrapper.peer_stats.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_agent_moved_to_another_machine_does_not_emit_false_offline() {
+        let wrapper = make_test_presence_wrapper().await;
+        let m1 = peer_id_from_u32(90);
+        let m2 = peer_id_from_u32(91);
+        let m1_fallback = AgentId(*m1.as_bytes());
+        let agent_a = AgentId([0xC1; 32]);
+        assert_ne!(agent_a, m1_fallback);
+
+        let mut cache_map = HashMap::new();
+        cache_map.insert(
+            agent_a,
+            make_discovered_agent(agent_a, MachineId(*m1.as_bytes())),
+        );
+        let cache = RwLock::new(cache_map);
+
+        let mut rx = wrapper.subscribe_events();
+        let mut state = PresencePollState::default();
+
+        run_presence_poll(&mut state, HashSet::from([m1]), 1_000, &wrapper, &cache).await;
+        match rx.try_recv() {
+            Ok(PresenceEvent::AgentOnline { agent_id: got, .. }) => assert_eq!(got, agent_a),
+            other => panic!("expected initial AgentOnline for M1, got {other:?}"),
+        }
+        assert_eq!(state.resolved_agents.get(&m1), Some(&agent_a));
+
+        run_presence_poll(&mut state, HashSet::new(), 1_100, &wrapper, &cache).await;
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        assert!(state.grace.contains(&m1));
+
+        {
+            let mut guard = cache.write().await;
+            let entry = guard.get_mut(&agent_a).unwrap();
+            entry.machine_id = MachineId(*m2.as_bytes());
+            entry.last_seen = 1_150;
+        }
+
+        run_presence_poll(&mut state, HashSet::from([m2]), 1_150, &wrapper, &cache).await;
+        match rx.try_recv() {
+            Ok(PresenceEvent::AgentOnline { agent_id: got, .. }) => assert_eq!(got, agent_a),
+            other => panic!("expected AgentOnline for M2 after move, got {other:?}"),
+        }
+        assert!(!state.resolved_agents.contains_key(&m1));
+        assert_eq!(state.resolved_agents.get(&m2), Some(&agent_a));
+
+        run_presence_poll(&mut state, HashSet::from([m2]), 1_300, &wrapper, &cache).await;
+        match rx.try_recv() {
+            Ok(PresenceEvent::AgentOffline { agent_id: got }) => {
+                assert_ne!(
+                    got, agent_a,
+                    "expired old machine must not emit AgentOffline for an agent now on another machine"
+                );
+                assert_eq!(got, m1_fallback);
+            }
+            other => panic!("expected fallback AgentOffline for expired M1, got {other:?}"),
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        assert!(state.present.contains(&m2));
+        assert_eq!(state.resolved_agents.get(&m2), Some(&agent_a));
+
+        let m3 = peer_id_from_u32(92);
+        let m4 = peer_id_from_u32(93);
+        let m3_fallback = AgentId(*m3.as_bytes());
+        let agent_b = AgentId([0xC2; 32]);
+        assert_ne!(agent_b, m3_fallback);
+
+        cache.write().await.insert(
+            agent_b,
+            make_discovered_agent(agent_b, MachineId(*m3.as_bytes())),
+        );
+        run_presence_poll(&mut state, HashSet::from([m2, m3]), 2_000, &wrapper, &cache).await;
+        match rx.try_recv() {
+            Ok(PresenceEvent::AgentOnline { agent_id: got, .. }) => assert_eq!(got, agent_b),
+            other => panic!("expected AgentOnline for M3, got {other:?}"),
+        }
+        assert_eq!(state.resolved_agents.get(&m3), Some(&agent_b));
+
+        {
+            let mut guard = cache.write().await;
+            let entry = guard.get_mut(&agent_b).unwrap();
+            entry.machine_id = MachineId(*m4.as_bytes());
+            entry.last_seen = 2_050;
+        }
+        run_presence_poll(
+            &mut state,
+            HashSet::from([m2, m3, m4]),
+            2_050,
+            &wrapper,
+            &cache,
+        )
+        .await;
+        match rx.try_recv() {
+            Ok(PresenceEvent::AgentOnline { agent_id: got, .. }) => assert_eq!(got, agent_b),
+            other => panic!("expected AgentOnline for M4 while M3 is present, got {other:?}"),
+        }
+        assert!(!state.resolved_agents.contains_key(&m3));
+        assert_eq!(state.resolved_agents.get(&m4), Some(&agent_b));
+
+        run_presence_poll(&mut state, HashSet::from([m2, m4]), 2_350, &wrapper, &cache).await;
+        match rx.try_recv() {
+            Ok(PresenceEvent::AgentOffline { agent_id: got }) => {
+                assert_ne!(
+                    got, agent_b,
+                    "expired M3 must not emit AgentOffline for agent_b now on M4"
+                );
+                assert_eq!(got, m3_fallback);
+            }
+            other => panic!("expected fallback AgentOffline for expired M3, got {other:?}"),
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_old_machine_returning_after_agent_move_does_not_emit_agent_or_merge_new_addresses(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let bc_cfg = ant_quic::BootstrapCacheConfig::builder()
+            .cache_dir(dir.path().join("peers"))
+            .min_peers_to_save(0)
+            .persist(false)
+            .build();
+        let bootstrap_cache = Arc::new(ant_quic::BootstrapCache::open(bc_cfg).await.unwrap());
+        let wrapper =
+            make_test_presence_wrapper_with_cache(Some(Arc::clone(&bootstrap_cache))).await;
+
+        let m1 = peer_id_from_u32(94);
+        let m2 = peer_id_from_u32(95);
+        let m1_fallback = AgentId(*m1.as_bytes());
+        let agent_a = AgentId([0xD1; 32]);
+        assert_ne!(agent_a, m1_fallback);
+
+        let m1_addr: std::net::SocketAddr = "198.51.100.1:5000".parse().unwrap();
+        let m2_addr: std::net::SocketAddr = "198.51.100.2:5002".parse().unwrap();
+
+        let mut initial_entry = make_discovered_agent(agent_a, MachineId(*m1.as_bytes()));
+        initial_entry.addresses = vec![m1_addr];
+        let cache = RwLock::new(HashMap::from([(agent_a, initial_entry)]));
+
+        let mut rx = wrapper.subscribe_events();
+        let mut state = PresencePollState::default();
+
+        run_presence_poll(&mut state, HashSet::from([m1]), 1_000, &wrapper, &cache).await;
+        match rx.try_recv() {
+            Ok(PresenceEvent::AgentOnline {
+                agent_id: got,
+                addresses,
+                ..
+            }) => {
+                assert_eq!(got, agent_a);
+                assert_eq!(addresses, vec![m1_addr.to_string()]);
+            }
+            other => panic!("expected initial AgentOnline for M1, got {other:?}"),
+        }
+        let m1_ant_id = ant_quic::PeerId(*m1.as_bytes());
+        let cached_m1 = bootstrap_cache
+            .get_peer(&m1_ant_id)
+            .await
+            .expect("initial M1 addresses must be merged into bootstrap cache");
+        assert_eq!(cached_m1.addresses, vec![m1_addr]);
+
+        run_presence_poll(&mut state, HashSet::new(), 1_100, &wrapper, &cache).await;
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        assert!(state.grace.contains(&m1));
+
+        {
+            let mut guard = cache.write().await;
+            let entry = guard.get_mut(&agent_a).unwrap();
+            entry.machine_id = MachineId(*m2.as_bytes());
+            entry.addresses = vec![m2_addr];
+            entry.last_seen = 1_150;
+        }
+
+        run_presence_poll(&mut state, HashSet::from([m1]), 1_150, &wrapper, &cache).await;
+        match rx.try_recv() {
+            Ok(PresenceEvent::AgentOnline {
+                agent_id: got,
+                addresses,
+                ..
+            }) => {
+                assert_ne!(
+                    got, agent_a,
+                    "returning old machine must not emit AgentOnline for an agent now on another machine"
+                );
+                assert_eq!(got, m1_fallback);
+                assert!(
+                    addresses.is_empty(),
+                    "returning old machine must not emit the new machine's addresses"
+                );
+            }
+            other => panic!("expected fallback AgentOnline for returning M1, got {other:?}"),
+        }
+        assert!(!state.resolved_agents.contains_key(&m1));
+
+        let cached_m1_after = bootstrap_cache
+            .get_peer(&m1_ant_id)
+            .await
+            .expect("M1 entry should still exist from initial observation");
+        assert!(
+            !cached_m1_after.addresses.contains(&m2_addr),
+            "M2's addresses must not be merged into bootstrap cache under M1's peer ID"
+        );
+        assert_eq!(cached_m1_after.addresses, vec![m1_addr]);
+    }
+
+    #[test]
+    fn test_reconcile_accumulates_adaptive_timeout_and_foaf_scores_across_returns() {
+        let steady = peer_id_from_u32(10);
+        let jittery = peer_id_from_u32(11);
+        let mut state = PresencePollState::default();
+        let mut peer_stats = HashMap::new();
+
+        let delta = reconcile_presence_poll(
+            &mut state,
+            HashSet::from([steady, jittery]),
+            &mut peer_stats,
+            1_000,
+            300,
+            MAX_PEER_STATS_ENTRIES,
+        );
+        assert_eq!(delta.online.len(), 2);
+        assert!(delta.offline.is_empty());
+
+        let mut steady_online_events = 1usize;
+        let mut jittery_online_events = 1usize;
+
+        for step in [
+            (1_010, HashSet::from([steady])),
+            (1_020, HashSet::from([steady, jittery])),
+            (1_030, HashSet::from([jittery])),
+            (1_060, HashSet::from([steady, jittery])),
+            (1_090, HashSet::from([jittery])),
+            (1_100, HashSet::new()),
+            (1_120, HashSet::from([steady])),
+            (1_150, HashSet::new()),
+            (1_180, HashSet::from([steady, jittery])),
+            (1_190, HashSet::from([steady])),
+            (1_200, HashSet::from([steady, jittery])),
+            (1_210, HashSet::from([jittery])),
+            (1_240, HashSet::from([steady, jittery])),
+            (1_350, HashSet::from([steady])),
+            (1_460, HashSet::from([steady, jittery])),
+        ] {
+            let delta = reconcile_presence_poll(
+                &mut state,
+                step.1,
+                &mut peer_stats,
+                step.0,
+                300,
+                MAX_PEER_STATS_ENTRIES,
+            );
+            steady_online_events += delta.online.iter().filter(|&&p| p == steady).count();
+            jittery_online_events += delta.online.iter().filter(|&&p| p == jittery).count();
+            assert!(
+                delta.offline.is_empty(),
+                "neither peer should go offline during grace-window returns at t={}",
+                step.0
+            );
+        }
+
+        assert_eq!(steady_online_events, 5);
+        assert_eq!(jittery_online_events, 5);
+
+        let (steady_mean, steady_stddev) = peer_stats[&steady]
+            .inter_arrival_stats()
+            .expect("steady peer must accumulate inter-arrival stats across returns");
+        assert!((steady_mean - 60.0).abs() < 0.001);
+        assert!(steady_stddev < 0.001);
+        assert_eq!(peer_stats[&steady].adaptive_timeout_secs(300), 180);
+
+        let (jittery_mean, jittery_stddev) = peer_stats[&jittery]
+            .inter_arrival_stats()
+            .expect("jittery peer must accumulate inter-arrival stats across returns");
+        assert!((jittery_mean - 115.0).abs() < 0.001);
+        assert!(jittery_stddev > 100.0);
+        let jittery_timeout = peer_stats[&jittery].adaptive_timeout_secs(300);
+        assert!(
+            jittery_timeout > 300,
+            "jittery peer timeout ({jittery_timeout}) must exceed 300 s fallback"
+        );
+
+        let steady_score = foaf_peer_score(&peer_stats[&steady]);
+        let jittery_score = foaf_peer_score(&peer_stats[&jittery]);
+        assert!(steady_score > 0.99);
+        assert!(jittery_score < 0.05);
+        assert!(steady_score > jittery_score);
+
+        let delta = reconcile_presence_poll(
+            &mut state,
+            HashSet::new(),
+            &mut peer_stats,
+            1_460 + 180 - 1,
+            300,
+            MAX_PEER_STATS_ENTRIES,
+        );
+        assert!(delta.offline.is_empty());
+
+        let delta = reconcile_presence_poll(
+            &mut state,
+            HashSet::new(),
+            &mut peer_stats,
+            1_460 + 180,
+            300,
+            MAX_PEER_STATS_ENTRIES,
+        );
+        assert_eq!(delta.offline, vec![steady]);
+        assert!(!peer_stats.contains_key(&steady));
+        assert!(peer_stats.contains_key(&jittery));
+
+        let delta = reconcile_presence_poll(
+            &mut state,
+            HashSet::new(),
+            &mut peer_stats,
+            1_460 + jittery_timeout - 1,
+            300,
+            MAX_PEER_STATS_ENTRIES,
+        );
+        assert!(delta.offline.is_empty());
+        assert!(peer_stats.contains_key(&jittery));
+
+        let delta = reconcile_presence_poll(
+            &mut state,
+            HashSet::new(),
+            &mut peer_stats,
+            1_460 + jittery_timeout,
+            300,
+            MAX_PEER_STATS_ENTRIES,
+        );
+        assert_eq!(delta.offline, vec![jittery]);
+        assert!(peer_stats.is_empty());
+        assert!(state.present.is_empty());
+        assert!(state.grace.is_empty());
+    }
+
+    #[test]
+    fn test_continuously_online_peer_retains_grace_without_poll_interval_samples() {
+        let peer = peer_id_from_u32(12);
+        let mut state = PresencePollState::default();
+        let mut peer_stats = HashMap::new();
+
+        let delta = reconcile_presence_poll(
+            &mut state,
+            HashSet::from([peer]),
+            &mut peer_stats,
+            1_000,
+            300,
+            MAX_PEER_STATS_ENTRIES,
+        );
+        assert_eq!(delta.online, vec![peer]);
+
+        for t in [1_010, 1_500, 2_000] {
+            let delta = reconcile_presence_poll(
+                &mut state,
+                HashSet::from([peer]),
+                &mut peer_stats,
+                t,
+                300,
+                MAX_PEER_STATS_ENTRIES,
+            );
+            assert!(delta.online.is_empty());
+            assert!(delta.offline.is_empty());
+        }
+
+        assert!(
+            peer_stats[&peer].inter_arrival_stats().is_none(),
+            "steady polls while online must not inject poll-interval samples"
+        );
+        assert_eq!(peer_stats[&peer].last_seen(), Some(1_000));
+
+        let delta = reconcile_presence_poll(
+            &mut state,
+            HashSet::new(),
+            &mut peer_stats,
+            2_100,
+            300,
+            MAX_PEER_STATS_ENTRIES,
+        );
+        assert!(
+            delta.offline.is_empty(),
+            "peer continuously online until t=2000 must still get its grace window at t=2100"
+        );
+        assert!(state.grace.contains(&peer));
+
+        let delta = reconcile_presence_poll(
+            &mut state,
+            HashSet::new(),
+            &mut peer_stats,
+            2_300,
+            300,
+            MAX_PEER_STATS_ENTRIES,
+        );
+        assert_eq!(delta.offline, vec![peer]);
+        assert!(peer_stats.is_empty());
+        assert!(state.grace.is_empty());
+    }
+
+    #[test]
+    fn test_peer_stats_bounded_under_churn_and_drains_after_timeout() {
+        let cap = 32;
+        let mut state = PresencePollState::default();
+        let mut peer_stats = HashMap::new();
+
+        let wave1: HashSet<PeerId> = (0..40).map(peer_id_from_u32).collect();
+        let delta =
+            reconcile_presence_poll(&mut state, wave1.clone(), &mut peer_stats, 1_000, 300, cap);
+        assert_eq!(delta.online.len(), 40);
+        assert!(delta.offline.is_empty());
+        assert_eq!(peer_stats.len(), cap);
+
+        let wave2: HashSet<PeerId> = (100..140).map(peer_id_from_u32).collect();
+        let delta =
+            reconcile_presence_poll(&mut state, wave2.clone(), &mut peer_stats, 1_050, 300, cap);
+        assert_eq!(delta.online.len(), 40);
+        assert_eq!(
+            delta.offline.iter().copied().collect::<HashSet<_>>(),
+            wave1,
+            "all absent wave1 peers must emit offline once cap evicts their grace entries"
+        );
+        assert_eq!(peer_stats.len(), cap);
+        assert!(
+            peer_stats.keys().all(|peer| wave2.contains(peer)),
+            "absent grace-window peers must be evicted before online peers"
+        );
+        assert!(state.grace.is_empty());
+
+        let delta =
+            reconcile_presence_poll(&mut state, HashSet::new(), &mut peer_stats, 1_060, 300, cap);
+        assert_eq!(peer_stats.len(), cap);
+        assert_eq!(state.grace.len(), cap);
+        assert_eq!(
+            delta.offline.len(),
+            wave2.len() - cap,
+            "online wave2 peers evicted from peer_stats must emit offline immediately when absent"
+        );
+        assert!(delta.offline.iter().all(|peer| wave2.contains(peer)));
+
+        let delta_final =
+            reconcile_presence_poll(&mut state, HashSet::new(), &mut peer_stats, 1_400, 300, cap);
+        assert_eq!(delta_final.offline.len(), cap);
+        let all_wave2_offline: HashSet<PeerId> = delta
+            .offline
+            .into_iter()
+            .chain(delta_final.offline)
+            .collect();
+        assert_eq!(all_wave2_offline, wave2);
+        assert!(peer_stats.is_empty());
+        assert!(state.present.is_empty());
+        assert!(state.grace.is_empty());
+    }
+
+    #[test]
+    fn test_peer_stats_shrinks_capacity_after_burst_drains() {
+        let mut state = PresencePollState::default();
+        let mut peer_stats = HashMap::new();
+
+        let burst: HashSet<PeerId> = (0..500).map(peer_id_from_u32).collect();
+        let _ = reconcile_presence_poll(
+            &mut state,
+            burst,
+            &mut peer_stats,
+            1_000,
+            300,
+            MAX_PEER_STATS_ENTRIES,
+        );
+        assert_eq!(peer_stats.len(), 500);
+        let peak_capacity = peer_stats.capacity();
+        assert!(peak_capacity >= 500);
+
+        let survivors: HashSet<PeerId> = (0..10).map(peer_id_from_u32).collect();
+        let delta = reconcile_presence_poll(
+            &mut state,
+            survivors,
+            &mut peer_stats,
+            1_400,
+            300,
+            MAX_PEER_STATS_ENTRIES,
+        );
+        assert_eq!(delta.offline.len(), 490);
+        assert_eq!(peer_stats.len(), 10);
+        assert!(
+            peer_stats.capacity() < peak_capacity / 2,
+            "partial drain should shrink non-empty peer_stats capacity from {peak_capacity}, got {}",
+            peer_stats.capacity()
+        );
+
+        let delta = reconcile_presence_poll(
+            &mut state,
+            HashSet::new(),
+            &mut peer_stats,
+            1_800,
+            300,
+            MAX_PEER_STATS_ENTRIES,
+        );
+        assert_eq!(delta.offline.len(), 10);
+        assert!(peer_stats.is_empty());
+        assert!(state.present.is_empty());
+        assert!(state.grace.is_empty());
+        assert!(peer_stats.capacity() <= SHRINK_CAPACITY_FLOOR);
+        assert!(state.present.capacity() <= SHRINK_CAPACITY_FLOOR);
+        assert!(state.grace.capacity() <= SHRINK_CAPACITY_FLOOR);
     }
 
     // ── Phase 1.5: proptest property tests ────────────────────────────────────
