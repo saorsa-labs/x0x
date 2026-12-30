@@ -5,12 +5,13 @@
 //! wants the peer now (a send, an explicit connect) always go out, and their
 //! results feed the same record.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::panic::Location;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use ant_quic::PeerId;
 use serde::{Deserialize, Serialize};
 
 pub(crate) const DEAD_PEER_BASE_BACKOFF: Duration = Duration::from_secs(60);
@@ -252,6 +253,35 @@ async fn load(path: &Path, now_ms: u64) -> HashMap<[u8; 32], DeadPeer> {
         })
         .take(MAX_PEERS)
         .collect()
+}
+
+/// Peers that have opened a connection. An entry can outlive its connection
+/// for a moment, so ask the transport whether it is still live.
+#[derive(Debug, Default)]
+pub(crate) struct LinkedPeers {
+    peers: Mutex<HashSet<PeerId>>,
+}
+
+impl LinkedPeers {
+    fn lock(&self) -> MutexGuard<'_, HashSet<PeerId>> {
+        self.peers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn insert(&self, peer: PeerId) {
+        self.lock().insert(peer);
+    }
+
+    pub(crate) fn remove(&self, peer: &PeerId) {
+        self.lock().remove(peer);
+    }
+
+    pub(crate) fn retain(&self, is_live: impl FnMut(&PeerId) -> bool) {
+        self.lock().retain(is_live);
+    }
+
+    pub(crate) fn any(&self, is_live: impl FnMut(&PeerId) -> bool) -> bool {
+        self.lock().iter().any(is_live)
+    }
 }
 
 /// Who asked for a dial: the seam it came through and the calling source line.
