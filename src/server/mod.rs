@@ -73,6 +73,8 @@ mod ws;
 #[cfg(test)]
 mod contract_sweep;
 #[cfg(test)]
+mod direct_pull_queue_tests;
+#[cfg(test)]
 mod issue1102;
 #[cfg(test)]
 mod issue1229_delivery;
@@ -1578,6 +1580,7 @@ async fn serve_with_options_inner(
         }
         Err(err) => return Err(anyhow::Error::new(err).context("failed to create agent")),
     };
+    agent.close_direct_pull_queue();
 
     tracing::info!("Agent ID: {}", agent.agent_id());
     tracing::info!("Machine ID: {}", agent.machine_id());

@@ -15,7 +15,7 @@
 //!   the TreeKEM group back on error, a failure report means the old state.
 //!
 //! The sites (`src/server/routes/named_groups.rs`):
-//! 1. the rebind legacy journal (`prepare_rebind_journal_for_groups`);
+//! 1. the rebind legacy journal (`prepare_rebind_journal_for_record`);
 //! 2. `persist_treekem_snapshot_bytes`, in the rebind apply, the seal
 //!    transaction and the startup replay;
 //! 3. the seal legacy journal
@@ -371,7 +371,7 @@ async fn assert_seal_restart_agrees(
 }
 
 // ---------------------------------------------------------------------------
-// Site 1: the rebind legacy journal (`prepare_rebind_journal_for_groups`).
+// Site 1: the rebind legacy journal (`prepare_rebind_journal_for_record`).
 // ---------------------------------------------------------------------------
 
 /// The journal is the commit point. Once it is renamed into place, a

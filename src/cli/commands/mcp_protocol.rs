@@ -130,7 +130,9 @@ pub(super) fn capabilities(version: ProtocolVersion) -> Value {
             "tools": {},
             "resources": { "subscribe": true },
             "logging": {},
-            "extensions": { mcp_events::EXTENSION_ID: mcp_events::extension_settings() },
+            "extensions": {
+                mcp_events::EXTENSION_ID: mcp_events::extension_settings(),
+            },
         })
     } else {
         json!({
