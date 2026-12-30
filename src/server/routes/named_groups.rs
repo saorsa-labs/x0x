@@ -34365,13 +34365,25 @@ async fn add_treekem_named_group_member(
     )
 }
 
+fn resolve_http_target_agent_key(
+    info: &x0x::groups::GroupInfo,
+    raw_agent_id: &str,
+    parsed: &x0x::identity::AgentId,
+) -> String {
+    if info.members_v2.contains_key(raw_agent_id) {
+        raw_agent_id.to_string()
+    } else {
+        hex::encode(parsed.as_bytes())
+    }
+}
+
 /// DELETE /groups/:id/members/:agent_id — remove a member from the named-group roster.
 pub(in crate::server) async fn remove_named_group_member(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(actor): axum::extract::Extension<
         crate::server::rider_auth::ActorContext,
     >,
-    Path((id, agent_id_hex)): Path<(String, String)>,
+    Path((id, raw_agent_id_hex)): Path<(String, String)>,
 ) -> impl IntoResponse {
     if let Some(resp) = home_mutation_requires_durable(&state, &actor, &id).await {
         return resp;
@@ -34380,10 +34392,7 @@ pub(in crate::server) async fn remove_named_group_member(
     if let Some(resp) = revocation_eviction::s4_no_eligible_admin_refusal(&state, &id).await {
         return resp;
     }
-    // #946 C3: a removed member's refusal window ends (clearing early only
-    // keeps a later rejoin retryable longer).
-    clear_cert_evidence_stamps_for(&state, &id, Some(&agent_id_hex)).await;
-    let agent_id = match parse_agent_id_hex(&agent_id_hex) {
+    let agent_id = match parse_agent_id_hex(&raw_agent_id_hex) {
         Ok(id) => id,
         Err(e) => {
             return (
@@ -34392,6 +34401,10 @@ pub(in crate::server) async fn remove_named_group_member(
             );
         }
     };
+    let canonical_agent_id_hex = hex::encode(agent_id.as_bytes());
+    // #946 C3: a removed member's refusal window ends (clearing early only
+    // keeps a later rejoin retryable longer).
+    clear_cert_evidence_stamps_for(&state, &id, Some(&canonical_agent_id_hex)).await;
     let local_agent_hex = hex::encode(state.agent.agent_id().as_bytes());
     // F1 §1: self-removal is a leave, not a remove. Reject before the
     // membership lock — `leave_group` re-acquires the same per-group lock and
@@ -34400,7 +34413,7 @@ pub(in crate::server) async fn remove_named_group_member(
     // also short-circuits the live TreeKEM self-target divergence
     // (`remove_treekem` sets `treekem_epoch: Some(..)` unconditionally and
     // receivers drop the event under `self_leave_auth`).
-    if agent_id_hex == local_agent_hex {
+    if agent_id == state.agent.agent_id() {
         return api_error(
             StatusCode::BAD_REQUEST,
             "self-removal is a leave; use DELETE /groups/:id",
@@ -34411,7 +34424,7 @@ pub(in crate::server) async fn remove_named_group_member(
     if let Some(resp) = revocation_eviction::s4_manual_request_gate(
         &state,
         &id,
-        &agent_id_hex,
+        &canonical_agent_id_hex,
         revocation_eviction::ManualRequestKind::Remove,
     )
     .await
@@ -34423,6 +34436,13 @@ pub(in crate::server) async fn remove_named_group_member(
     // TreeKEM helper below, which must NOT re-acquire it (single-level lock).
     let membership_lock = group_membership_lock(&state, &id).await;
     let _membership_guard = membership_lock.lock().await;
+    let agent_id_hex = {
+        let groups = state.named_groups.read().await;
+        groups
+            .get(&id)
+            .map(|info| resolve_http_target_agent_key(info, &raw_agent_id_hex, &agent_id))
+            .unwrap_or(canonical_agent_id_hex)
+    };
     // ADR 0110 §1a/D135 (#1508 review): re-check the S4 worker's removal
     // under the lock, on every plane, before any mutation.
     if let Some(resp) =
@@ -42148,12 +42168,16 @@ pub(in crate::server) async fn update_member_role(
     axum::extract::Extension(actor): axum::extract::Extension<
         crate::server::rider_auth::ActorContext,
     >,
-    Path((id, agent_id_hex)): Path<(String, String)>,
+    Path((id, raw_agent_id_hex)): Path<(String, String)>,
     Json(req): Json<UpdateMemberRoleRequest>,
 ) -> impl IntoResponse {
     if let Some(resp) = home_mutation_requires_durable(&state, &actor, &id).await {
         return resp;
     }
+    let agent_id = match parse_agent_id_hex(&raw_agent_id_hex) {
+        Ok(id) => id,
+        Err(e) => return bad_request(e),
+    };
     let caller_hex = hex::encode(state.agent.agent_id().as_bytes());
     let signing_kp = state.agent.identity().agent_keypair();
     let now_ms = now_millis_u64();
@@ -42171,6 +42195,7 @@ pub(in crate::server) async fn update_member_role(
             Json(serde_json::json!({ "ok": false, "error": "group not found" })),
         );
     };
+    let agent_id_hex = resolve_http_target_agent_key(info, &raw_agent_id_hex, &agent_id);
 
     // P0-7: target must exist in members_v2 (active, banned, or removed — NOT absent).
     // #1578 rc11 (audit): the join's key-only marker row is not a seat —
@@ -42302,7 +42327,7 @@ pub(in crate::server) async fn ban_group_member(
     axum::extract::Extension(actor): axum::extract::Extension<
         crate::server::rider_auth::ActorContext,
     >,
-    Path((id, agent_id_hex)): Path<(String, String)>,
+    Path((id, raw_agent_id_hex)): Path<(String, String)>,
 ) -> impl IntoResponse {
     if let Some(resp) = home_mutation_requires_durable(&state, &actor, &id).await {
         return resp;
@@ -42311,12 +42336,17 @@ pub(in crate::server) async fn ban_group_member(
     if let Some(resp) = revocation_eviction::s4_no_eligible_admin_refusal(&state, &id).await {
         return resp;
     }
+    let agent_id = match parse_agent_id_hex(&raw_agent_id_hex) {
+        Ok(id) => id,
+        Err(e) => return bad_request(e),
+    };
+    let canonical_agent_id_hex = hex::encode(agent_id.as_bytes());
     // ADR 0110 §2: a non-designated admin queues a ban of an S4 target
     // before its fallback time (`waiting_for_designated_admin`).
     if let Some(resp) = revocation_eviction::s4_manual_request_gate(
         &state,
         &id,
-        &agent_id_hex,
+        &canonical_agent_id_hex,
         revocation_eviction::ManualRequestKind::Ban,
     )
     .await
@@ -42324,7 +42354,7 @@ pub(in crate::server) async fn ban_group_member(
         return resp;
     }
     // #946 C3: a banned member's refusal window ends.
-    clear_cert_evidence_stamps_for(&state, &id, Some(&agent_id_hex)).await;
+    clear_cert_evidence_stamps_for(&state, &id, Some(&canonical_agent_id_hex)).await;
     let caller_hex = hex::encode(state.agent.agent_id().as_bytes());
     let signing_kp = state.agent.identity().agent_keypair();
     let now_ms = now_millis_u64();
@@ -42333,6 +42363,13 @@ pub(in crate::server) async fn ban_group_member(
     // TreeKEM helper below, which must NOT re-acquire it (single-level lock).
     let membership_lock = group_membership_lock(&state, &id).await;
     let _membership_guard = membership_lock.lock().await;
+    let agent_id_hex = {
+        let groups = state.named_groups.read().await;
+        groups
+            .get(&id)
+            .map(|info| resolve_http_target_agent_key(info, &raw_agent_id_hex, &agent_id))
+            .unwrap_or(canonical_agent_id_hex)
+    };
     // ADR 0110 §1a/D135 (#1508 review): re-check the S4 worker's ban under
     // the lock, on every plane, before any mutation.
     if let Some(resp) =
@@ -43366,11 +43403,15 @@ pub(in crate::server) async fn unban_group_member(
     axum::extract::Extension(actor): axum::extract::Extension<
         crate::server::rider_auth::ActorContext,
     >,
-    Path((id, agent_id_hex)): Path<(String, String)>,
+    Path((id, raw_agent_id_hex)): Path<(String, String)>,
 ) -> impl IntoResponse {
     if let Some(resp) = home_mutation_requires_durable(&state, &actor, &id).await {
         return resp;
     }
+    let agent_id = match parse_agent_id_hex(&raw_agent_id_hex) {
+        Ok(id) => id,
+        Err(e) => return bad_request(e),
+    };
     let caller_hex = hex::encode(state.agent.agent_id().as_bytes());
     let signing_kp = state.agent.identity().agent_keypair();
     let now_ms = now_millis_u64();
@@ -43383,6 +43424,7 @@ pub(in crate::server) async fn unban_group_member(
         Ok(info) => info,
         Err(resp) => return resp,
     };
+    let agent_id_hex = resolve_http_target_agent_key(info, &raw_agent_id_hex, &agent_id);
     if !info.is_banned(&agent_id_hex) {
         return bad_request("member is not banned");
     }
@@ -51916,9 +51958,38 @@ pub(in crate::server) async fn load_named_groups_merged(
         if let Some(data_dir) = named_groups_path.parent() {
             group_recovery::splice_authoritative_records(data_dir, &mut merged).await;
         }
+        warn_non_canonical_member_keys(&merged);
         Ok(merged)
     })
     .await
+}
+
+fn warn_non_canonical_member_keys(groups: &HashMap<String, x0x::groups::GroupInfo>) {
+    for (group_key, info) in groups {
+        let mut non_canonical_keys = 0usize;
+        let mut mismatched_agent_ids = 0usize;
+        let mut lowered_counts: HashMap<String, usize> = HashMap::new();
+        for (key, member) in &info.members_v2 {
+            let lowered = key.to_ascii_lowercase();
+            if *key != lowered {
+                non_canonical_keys += 1;
+            }
+            if key != &member.agent_id {
+                mismatched_agent_ids += 1;
+            }
+            *lowered_counts.entry(lowered).or_insert(0) += 1;
+        }
+        let duplicate_case_variants = lowered_counts.values().filter(|&&n| n > 1).count();
+        if non_canonical_keys > 0 || mismatched_agent_ids > 0 || duplicate_case_variants > 0 {
+            tracing::warn!(
+                group_id = %group_key,
+                non_canonical_keys,
+                mismatched_agent_ids,
+                duplicate_case_variants,
+                "loaded named-group snapshot with non-canonical or mismatched members_v2 keys; leaving roster unchanged"
+            );
+        }
+    }
 }
 
 /// #1650 (ADR 0110 §5): load the retained displaced rebind certificates
@@ -63472,6 +63543,7 @@ pub(in crate::server) mod tests {
     mod owner_mandate;
     mod owner_offline_delegation;
     pub(in crate::server) mod pr291_restart_marker_matrix;
+    mod pr2954_route_canonicalization;
     mod public_input_key_admission;
     #[path = "issue1105_public_revision_catchup.rs"]
     mod public_revision_catchup_1105;
