@@ -209,7 +209,7 @@ exceeds the warmup.
 Byte rates from few samples are noisy; `sampling.floods_simulated` shows the count.
 The peak load of the busiest node is an upper estimate in a sampled run, because one
 sample stands for many floods that take the same path. At N = 10,000, Step 4 peaks near 1.0
-with the default budget and at 0.83 with `--budget 1e9`; the means agree. Repeat a
+with the default budget and at 0.89 with `--budget 1e9`; the means agree. Repeat a
 peak close to 1.0 with a larger budget before acting on it. In an overloaded run, lost
 floods also cut the traffic, so its ratios to other steps mean little.
 
