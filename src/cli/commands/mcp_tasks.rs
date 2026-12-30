@@ -130,13 +130,79 @@ pub(crate) struct TaskStore {
     conn: Connection,
 }
 
+fn prepare_sqlite_secret_file(path: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Ok(());
+    }
+    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        x0x_identity::secret_file::ensure_secret_dir(dir)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(path) {
+        Ok(file) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Err(err) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+                    drop(file);
+                    let _ = std::fs::remove_file(path);
+                    return Err(err);
+                }
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn tighten_secret_file(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Ok(());
+                }
+                if meta.permissions().mode() & 0o077 == 0 {
+                    return Ok(());
+                }
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+fn tighten_sqlite_sidecars(path: &Path) {
+    let _ = tighten_secret_file(path);
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        let _ = tighten_secret_file(Path::new(&sidecar));
+    }
+}
+
 impl TaskStore {
     pub(crate) fn open(path: &Path) -> Result<Self, TaskStoreError> {
-        crate::secret_file::prepare_sqlite_secret_file(path)?;
+        prepare_sqlite_secret_file(path)?;
         let conn = Connection::open(path)?;
-        let store = Self::init(conn)?;
-        crate::secret_file::tighten_sqlite_sidecars(path);
-        Ok(store)
+        let init_result = Self::init(conn);
+        tighten_sqlite_sidecars(path);
+        init_result
     }
 
     #[cfg(test)]

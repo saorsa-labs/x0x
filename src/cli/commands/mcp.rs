@@ -191,6 +191,7 @@ struct McpSessionState {
     /// cleared by `resources/unsubscribe` and re-enabled by `resources/subscribe`.
     inbox_subscribed: bool,
     min_log_level: LogLevel,
+    tasks_enabled: bool,
 }
 
 impl McpSessionState {
@@ -200,6 +201,7 @@ impl McpSessionState {
             client_initialized: false,
             inbox_subscribed: true,
             min_log_level: LogLevel::Info,
+            tasks_enabled: false,
         }
     }
 }
@@ -311,11 +313,11 @@ fn classify_request(req: &Value, session: &mut McpSessionState) -> RpcAction {
             name: req["params"]["name"].as_str().unwrap_or("").to_string(),
             args: req["params"].get("arguments").cloned().unwrap_or(json!({})),
         },
-        "tasks/get" => RpcAction::TaskGet {
+        "tasks/get" if session.tasks_enabled => RpcAction::TaskGet {
             id,
             params: req.get("params").cloned().unwrap_or_else(|| json!({})),
         },
-        "tasks/cancel" => RpcAction::TaskCancel {
+        "tasks/cancel" if session.tasks_enabled => RpcAction::TaskCancel {
             id,
             params: req.get("params").cloned().unwrap_or_else(|| json!({})),
         },
@@ -527,7 +529,22 @@ fn handle_tasks_cancel(
 }
 
 fn dispatch_task_action(rc: &RiderClient, id: Value, params: &Value, cancel: bool) -> Value {
+    let task_id = match extract_task_id(&id, params) {
+        Ok(v) => v,
+        Err(reply) => return reply,
+    };
     let path = rc.data_dir().join(mcp_tasks::TASK_STORE_FILENAME);
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return err_response(
+                id,
+                TASK_NOT_FOUND_CODE,
+                &format!("unknown task id: {task_id}"),
+            );
+        }
+        Err(err) => return err_response(id, -32603, &err.to_string()),
+    }
     let store = match TaskStore::open(&path) {
         Ok(store) => store,
         Err(e) => return err_response(id, -32603, &e.to_string()),
@@ -3890,9 +3907,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handle_rpc_routes_tasks_get_and_cancel_against_data_dir_store() {
+    async fn handle_rpc_denies_tasks_by_default_and_does_not_create_store() {
         let dir = tempfile::tempdir().unwrap();
         let mut rc = offline_rider_client(dir.path());
+        let store_path = rc.data_dir().join(mcp_tasks::TASK_STORE_FILENAME);
+
+        let get_res = handle_rpc(
+            &mut rc,
+            &rpc_request(1, "tasks/get", json!({ "taskId": "missing" })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(get_res["error"]["code"], -32601);
+        assert!(!store_path.exists());
+
+        let cancel_res = handle_rpc(
+            &mut rc,
+            &rpc_request(2, "tasks/cancel", json!({ "taskId": "missing" })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cancel_res["error"]["code"], -32601);
+        assert!(!store_path.exists());
+
+        let bad_params = dispatch_task_action(&rc, json!(3), &json!({}), false);
+        assert_eq!(bad_params["error"]["code"], -32602);
+        assert!(!store_path.exists());
+
+        let missing_store =
+            dispatch_task_action(&rc, json!(4), &json!({ "taskId": "missing" }), false);
+        assert_eq!(missing_store["error"]["code"], TASK_NOT_FOUND_CODE);
+        assert!(!store_path.exists());
+    }
+
+    #[test]
+    fn dispatch_task_action_routes_tasks_get_and_cancel_against_existing_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let rc = offline_rider_client(dir.path());
         let store = TaskStore::open(&rc.data_dir().join(mcp_tasks::TASK_STORE_FILENAME)).unwrap();
         let mut owned = test_task_record(
             "rpc-owned",
@@ -3909,12 +3960,7 @@ mod tests {
             ))
             .unwrap();
 
-        let get_ok = handle_rpc(
-            &mut rc,
-            &rpc_request(10, "tasks/get", json!({ "taskId": "rpc-owned" })),
-        )
-        .await
-        .unwrap();
+        let get_ok = dispatch_task_action(&rc, json!(10), &json!({ "taskId": "rpc-owned" }), false);
         assert_eq!(get_ok["result"]["status"], "working");
         assert_eq!(get_ok["result"]["pollIntervalMs"], 2_000);
         assert_eq!(get_ok["result"]["ttlMs"], 60_000);
@@ -3924,32 +3970,20 @@ mod tests {
             "1970-01-01T00:00:01.000Z"
         );
 
-        let get_denied = handle_rpc(
-            &mut rc,
-            &rpc_request(11, "tasks/get", json!({ "taskId": "rpc-other" })),
-        )
-        .await
-        .unwrap();
+        let get_denied =
+            dispatch_task_action(&rc, json!(11), &json!({ "taskId": "rpc-other" }), false);
         assert_eq!(get_denied["error"]["code"], TASK_NOT_FOUND_CODE);
 
-        let cancel_ok = handle_rpc(
-            &mut rc,
-            &rpc_request(12, "tasks/cancel", json!({ "taskId": "rpc-owned" })),
-        )
-        .await
-        .unwrap();
+        let cancel_ok =
+            dispatch_task_action(&rc, json!(12), &json!({ "taskId": "rpc-owned" }), true);
         assert_eq!(cancel_ok["result"], json!({}));
         assert_eq!(
             store.get("rpc-owned").unwrap().unwrap().state,
             mcp_tasks::TaskState::Cancelled
         );
 
-        let cancel_denied = handle_rpc(
-            &mut rc,
-            &rpc_request(13, "tasks/cancel", json!({ "taskId": "rpc-other" })),
-        )
-        .await
-        .unwrap();
+        let cancel_denied =
+            dispatch_task_action(&rc, json!(13), &json!({ "taskId": "rpc-other" }), true);
         assert_eq!(cancel_denied["error"]["code"], TASK_NOT_FOUND_CODE);
     }
 }

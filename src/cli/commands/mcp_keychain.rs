@@ -26,6 +26,14 @@ impl OsKeychainStore {
             service: service.into(),
         }
     }
+
+    /// Delete the entry for `service_url` when a platform keychain backend is
+    /// available. Returns `Ok(false)` when no backend is installed/supported so
+    /// callers can still remove non-secret registry entries.
+    pub(crate) fn delete_if_backend_available(&self, service_url: &str) -> Result<bool, String> {
+        let account = account_key(service_url)?;
+        platform::delete_if_available(&self.service, &account)
+    }
 }
 
 impl SecretStore for OsKeychainStore {
@@ -182,19 +190,32 @@ mod platform {
     }
 
     pub(super) fn delete(service: &str, account: &str) -> Result<(), String> {
+        let _ = delete_if_available(service, account)?;
+        Ok(())
+    }
+
+    pub(super) fn delete_if_available(service: &str, account: &str) -> Result<bool, String> {
         validate_no_control_chars("service", service)?;
-        let output = Command::new(SECURITY_BIN)
+        let output = match Command::new(SECURITY_BIN)
             .args(["delete-generic-password", "-s", service, "-a", account])
             .output()
-            .map_err(|e| format!("failed to launch macOS `{SECURITY_BIN}` binary: {e}"))?;
+        {
+            Ok(out) => out,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                return Err(format!(
+                    "failed to launch macOS `{SECURITY_BIN}` binary: {e}"
+                ))
+            }
+        };
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             if is_macos_not_found(output.status.code(), &stderr) {
-                return Ok(());
+                return Ok(true);
             }
             return Err(format!("macOS keychain delete failed: {}", stderr.trim()));
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -264,19 +285,32 @@ mod platform {
     }
 
     pub(super) fn delete(service: &str, account: &str) -> Result<(), String> {
+        let _ = delete_if_available(service, account)?;
+        Ok(())
+    }
+
+    pub(super) fn delete_if_available(service: &str, account: &str) -> Result<bool, String> {
         validate_no_control_chars("service", service)?;
-        let output = Command::new(SECRET_TOOL_BIN)
+        let output = match Command::new(SECRET_TOOL_BIN)
             .args(["clear", "service", service, "account", account])
             .output()
-            .map_err(|e| format!("failed to launch Linux `{SECRET_TOOL_BIN}` binary: {e}"))?;
+        {
+            Ok(out) => out,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                return Err(format!(
+                    "failed to launch Linux `{SECRET_TOOL_BIN}` binary: {e}"
+                ))
+            }
+        };
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             if stderr.trim().is_empty() {
-                return Ok(());
+                return Ok(true);
             }
             return Err(format!("Linux keyring delete failed: {}", stderr.trim()));
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -301,6 +335,10 @@ mod platform {
             "OS keychain storage is unsupported on this platform; refusing plaintext fallback"
                 .to_string(),
         )
+    }
+
+    pub(super) fn delete_if_available(_service: &str, _account: &str) -> Result<bool, String> {
+        Ok(false)
     }
 }
 

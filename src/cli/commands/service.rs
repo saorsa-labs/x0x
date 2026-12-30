@@ -2,18 +2,21 @@
 //!
 //! Stores only non-secret configured HTTPS service URLs in a `0600` JSON
 //! registry. OAuth credentials live exclusively in the OS keychain via
-//! [`OsKeychainStore`], never in environment variables or plaintext files.
+//! `OsKeychainStore`, never in environment variables or plaintext files.
 
 use std::io::ErrorKind;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::cli::commands::mcp_keychain::OsKeychainStore;
-use crate::cli::commands::mcp_tasks::{self, SecretStore};
+use crate::cli::commands::mcp_tasks;
 use crate::cli::{print_value, OutputFormat};
 
 pub const SERVICE_REGISTRY_FILENAME: &str = "mcp-services.json";
@@ -59,6 +62,128 @@ fn save_registry(path: &Path, registry: &ServiceRegistry) -> Result<()> {
         .with_context(|| format!("failed to write service registry {}", path.display()))
 }
 
+fn canonical_resource_eq(got: &str, expected: &str) -> bool {
+    if got == expected {
+        return true;
+    }
+    let (Ok(g), Ok(e)) = (reqwest::Url::parse(got), reqwest::Url::parse(expected)) else {
+        return false;
+    };
+    g.scheme() == "https"
+        && e.scheme() == "https"
+        && g.username().is_empty()
+        && g.password().is_none()
+        && g.query().is_none()
+        && g.fragment().is_none()
+        && g.path() == "/"
+        && e.path() == "/"
+        && g.as_str() == e.as_str()
+}
+
+fn is_ipv4_ssrf_blocked(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _d] = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_unspecified()
+        || a == 0
+        || (a == 100 && (b & 0xc0) == 64)
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 192 && b == 0 && c == 2)
+        || (a == 192 && b == 88 && c == 99)
+        || (a == 198 && (b == 18 || b == 19))
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113)
+        || a >= 240
+}
+
+fn is_ipv6_ssrf_blocked(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_ipv4_ssrf_blocked(v4);
+    }
+    let segs = ip.segments();
+    if matches!(
+        segs[..6],
+        [0x0064, 0xff9b, 0, 0, 0, 0] | [0, 0, 0, 0, 0xffff, 0]
+    ) {
+        let v4 = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xff) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xff) as u8,
+        );
+        return is_ipv4_ssrf_blocked(v4);
+    }
+    if segs[0..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1) {
+        let v4 = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xff) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xff) as u8,
+        );
+        return is_ipv4_ssrf_blocked(v4);
+    }
+    if segs[0] == 0x2002 {
+        let v4 = Ipv4Addr::new(
+            (segs[1] >> 8) as u8,
+            (segs[1] & 0xff) as u8,
+            (segs[2] >> 8) as u8,
+            (segs[2] & 0xff) as u8,
+        );
+        return is_ipv4_ssrf_blocked(v4);
+    }
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (segs[0] & 0xfe00) == 0xfc00
+        || (segs[0] & 0xffc0) == 0xfe80
+        || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+}
+
+fn is_ssrf_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_ipv4_ssrf_blocked(v4),
+        IpAddr::V6(v6) => is_ipv6_ssrf_blocked(v6),
+    }
+}
+
+struct ProbeDnsResolver;
+
+impl Resolve for ProbeDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            if resolved.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    ErrorKind::NotFound,
+                    format!("metadata host `{host}` resolved to no addresses"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            for addr in &resolved {
+                if is_ssrf_blocked_ip(addr.ip()) {
+                    return Err(Box::new(std::io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing RFC 9728 metadata probe to blocked IP address {}",
+                            addr.ip()
+                        ),
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            let addrs: Addrs = Box::new(resolved.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
 fn validate_metadata_document(metadata: &Value, expected_resource: &str) -> Result<()> {
     if !metadata.is_object() {
         anyhow::bail!("RFC 9728 metadata must be a JSON object");
@@ -67,7 +192,7 @@ fn validate_metadata_document(metadata: &Value, expected_resource: &str) -> Resu
         .get("resource")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow::anyhow!("RFC 9728 metadata is missing required `resource` field"))?;
-    if resource != expected_resource {
+    if !canonical_resource_eq(resource, expected_resource) {
         anyhow::bail!(
             "RFC 9728 metadata `resource` mismatch: expected {expected_resource}, got {resource}"
         );
@@ -87,8 +212,28 @@ fn validate_metadata_document(metadata: &Value, expected_resource: &str) -> Resu
     Ok(())
 }
 
+fn ensure_probe_host_not_blocked_ip(metadata_url: &str) -> Result<()> {
+    let parsed =
+        reqwest::Url::parse(metadata_url).context("invalid RFC 9728 metadata probe URL")?;
+    if let Some(host_str) = parsed.host_str() {
+        let stripped = host_str
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host_str);
+        if let Ok(ip) = stripped.parse::<IpAddr>() {
+            if is_ssrf_blocked_ip(ip) {
+                anyhow::bail!("refusing RFC 9728 metadata probe to blocked IP address {ip}");
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn probe_metadata(metadata_url: &str, expected_resource: &str) -> Result<Value> {
+    ensure_probe_host_not_blocked_ip(metadata_url)?;
     let client = reqwest::Client::builder()
+        .no_proxy()
+        .dns_resolver(Arc::new(ProbeDnsResolver))
         .timeout(PROBE_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -194,8 +339,8 @@ pub fn list(data_dir: &Path, format: OutputFormat) -> Result<()> {
 /// Remove `url` by deleting its OS keychain entry first, then removing it from the registry JSON.
 pub fn remove(data_dir: &Path, url: &str, format: OutputFormat) -> Result<()> {
     let normalized_url = mcp_tasks::normalize_service_url(url).map_err(|e| anyhow::anyhow!(e))?;
-    OsKeychainStore::default()
-        .delete(&normalized_url)
+    let keychain_deleted = OsKeychainStore::default()
+        .delete_if_backend_available(&normalized_url)
         .map_err(|e| {
             anyhow::anyhow!("failed to delete OS keychain entry for {normalized_url}: {e}")
         })?;
@@ -219,7 +364,7 @@ pub fn remove(data_dir: &Path, url: &str, format: OutputFormat) -> Result<()> {
                 &json!({
                     "url": normalized_url,
                     "removed_from_registry": removed,
-                    "keychain_deleted": true,
+                    "keychain_deleted": keychain_deleted,
                 }),
             );
         }
@@ -228,6 +373,9 @@ pub fn remove(data_dir: &Path, url: &str, format: OutputFormat) -> Result<()> {
                 println!("Removed remote MCP service: {normalized_url}");
             } else {
                 println!("Remote MCP service was not in registry: {normalized_url}");
+            }
+            if !keychain_deleted {
+                println!("Note: no OS keychain backend available on this host.");
             }
         }
     }
@@ -293,6 +441,39 @@ mod tests {
     }
 
     #[test]
+    fn validate_metadata_document_accepts_root_url_without_trailing_slash() {
+        assert!(validate_metadata_document(
+            &json!({ "resource": "https://mcp.example.com" }),
+            "https://mcp.example.com/"
+        )
+        .is_ok());
+        assert!(validate_metadata_document(
+            &json!({ "resource": "https://mcp.example.com/" }),
+            "https://mcp.example.com/"
+        )
+        .is_ok());
+        assert!(validate_metadata_document(
+            &json!({ "resource": "https://mcp.example.com/v1" }),
+            "https://mcp.example.com/v1/"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn probe_ssrf_guard_blocks_private_and_loopback_ips() {
+        assert!(ensure_probe_host_not_blocked_ip("https://127.0.0.1/").is_err());
+        assert!(ensure_probe_host_not_blocked_ip("https://[::1]/").is_err());
+        assert!(ensure_probe_host_not_blocked_ip("https://169.254.169.254/").is_err());
+        assert!(ensure_probe_host_not_blocked_ip("https://10.0.0.1/").is_err());
+        assert!(ensure_probe_host_not_blocked_ip("https://192.168.1.1/").is_err());
+        assert!(ensure_probe_host_not_blocked_ip("https://93.184.216.34/").is_ok());
+        assert!(ensure_probe_host_not_blocked_ip("https://mcp.example.com/").is_ok());
+        assert!(is_ssrf_blocked_ip("100.64.0.1".parse().unwrap()));
+        assert!(is_ssrf_blocked_ip("fc00::1".parse().unwrap()));
+        assert!(is_ssrf_blocked_ip("fe80::1".parse().unwrap()));
+    }
+
+    #[test]
     fn registry_round_trip_deduplicates_and_enforces_0600() {
         let dir = tempfile::tempdir().unwrap();
         let path = registry_path(dir.path());
@@ -303,7 +484,7 @@ mod tests {
             &mut reg,
             ServiceEntry {
                 url: "https://mcp.example.com/v1/".to_string(),
-                metadata_url: "https://mcp.example.com/.well-known/oauth-protected-resource/v1"
+                metadata_url: "https://mcp.example.com/.well-known/oauth-protected-resource/v1/"
                     .to_string(),
             },
         );
@@ -311,7 +492,7 @@ mod tests {
             &mut reg,
             ServiceEntry {
                 url: "https://mcp.example.com/v1/".to_string(),
-                metadata_url: "https://mcp.example.com/.well-known/oauth-protected-resource/v1"
+                metadata_url: "https://mcp.example.com/.well-known/oauth-protected-resource/v1/"
                     .to_string(),
             },
         );
