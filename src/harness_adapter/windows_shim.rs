@@ -186,8 +186,27 @@ fn read_bounded_utf8(path: &Path) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
+fn has_disallowed_control_or_bare_cr(content: &str) -> bool {
+    // cmd.exe splits batch lines on Ctrl-Z (0x1A) and strips bare CR (0x0D)
+    // before tokenization, unlike Rust's str::lines() and is_ascii_whitespace().
+    if content
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+    {
+        return true;
+    }
+    let bytes = content.as_bytes();
+    bytes
+        .iter()
+        .enumerate()
+        .any(|(i, &b)| b == b'\r' && bytes.get(i + 1) != Some(&b'\n'))
+}
+
 fn parse_batch_shim(content: &str, shim_dir: &Path) -> Option<ParsedShim> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    if has_disallowed_control_or_bare_cr(content) {
+        return None;
+    }
     let mut saw_dp0_set = false;
     let mut saw_prog_is_node = false;
     let mut env_set: Vec<(OsString, OsString)> = Vec::new();
@@ -201,7 +220,7 @@ fn parse_batch_shim(content: &str, shim_dir: &Path) -> Option<ParsedShim> {
             continue;
         }
         if line.starts_with("::") || is_batch_rem(line) || line.starts_with(':') {
-            if line.contains(')') || (is_batch_rem(line) && line.ends_with('^')) {
+            if line.contains(')') || line.ends_with('^') {
                 return None;
             }
             continue;
@@ -1097,5 +1116,96 @@ mod tests {
             parsed.command.program,
             ShimProgram::ExplicitExe(quoted_paren_node)
         );
+    }
+
+    #[test]
+    fn rejects_control_chars_bare_cr_and_comment_label_carets() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim_dir = dir.path().join("bin");
+        let node_dir = dir.path().join("nodejs");
+        let path_node = node_dir.join("node.exe");
+        let script = shim_dir.join("cli.js");
+        let tool_exe = shim_dir.join("tool.exe");
+        touch(&path_node);
+        touch(&script);
+        touch(&tool_exe);
+        let path_env = std::env::join_paths([&node_dir]).unwrap();
+
+        for (name, body) in [
+            (
+                "rem_ctrl_z",
+                "@echo off\r\nREM x\x1aevil.exe\r\nnode \"%~dp0\\cli.js\" %*\r\n",
+            ),
+            (
+                "goto_ctrl_z",
+                "@echo off\r\nGOTO start\x1aevil.exe\r\n:start\r\nnode \"%~dp0\\cli.js\" %*\r\n",
+            ),
+            (
+                "quoted_exec_ctrl_z",
+                "@echo off\r\n\"%~dp0\\tool.exe\" \"x\x1aevil.exe\" %*\r\n",
+            ),
+            (
+                "nul_control",
+                "@echo off\r\nREM x\0y\r\nnode \"%~dp0\\cli.js\" %*\r\n",
+            ),
+            (
+                "form_feed_control",
+                "@echo off\r\nREM\x0cevil.exe\r\nnode \"%~dp0\\cli.js\" %*\r\n",
+            ),
+            (
+                "del_control",
+                "@echo off\r\nREM x\x7fy\r\nnode \"%~dp0\\cli.js\" %*\r\n",
+            ),
+            (
+                "bare_cr_in_rem",
+                "@echo off\r\nREM\revil.exe\r\nnode \"%~dp0\\cli.js\" %*\r\n",
+            ),
+            (
+                "bare_cr_in_quoted_arg",
+                "@echo off\r\n\"%~dp0\\tool.exe\" \"a\rb\" %*\r\n",
+            ),
+            (
+                "trailing_bare_cr",
+                "@echo off\r\nnode \"%~dp0\\cli.js\" %*\r",
+            ),
+            (
+                "double_colon_trailing_caret",
+                "@echo off\r\n:: x ^\r\nnode \"%~dp0\\cli.js\" %*\r\n",
+            ),
+            (
+                "label_trailing_caret",
+                "@echo off\r\n:lbl ^\r\nnode \"%~dp0\\cli.js\" %*\r\n",
+            ),
+            (
+                "at_double_colon_trailing_caret",
+                "@echo off\r\n@:: x ^\r\nnode \"%~dp0\\cli.js\" %*\r\n",
+            ),
+            (
+                "at_label_trailing_caret",
+                "@echo off\r\n@:lbl ^\r\nnode \"%~dp0\\cli.js\" %*\r\n",
+            ),
+        ] {
+            assert!(
+                parse_batch_shim(body, &shim_dir).is_none(),
+                "expected {name} to be rejected"
+            );
+            let shim_path = shim_dir.join(format!("{name}.cmd"));
+            std::fs::write(&shim_path, body).unwrap();
+            assert!(
+                resolve_windows_batch_shim(&shim_path, Some(&path_env), true).is_none(),
+                "expected {name} file resolution to fall back"
+            );
+        }
+
+        let valid_lf_tab_shim = shim_dir.join("valid_lf_tab.cmd");
+        std::fs::write(
+            &valid_lf_tab_shim,
+            "@echo off\n:: ordinary comment\n:start\n\tnode \"%~dp0\\cli.js\" %*\n",
+        )
+        .unwrap();
+        let resolved =
+            resolve_windows_batch_shim(&valid_lf_tab_shim, Some(&path_env), false).unwrap();
+        assert_eq!(resolved.program, path_node);
+        assert_eq!(resolved.prefix_args, vec![script.into_os_string()]);
     }
 }
