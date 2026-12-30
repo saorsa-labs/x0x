@@ -8,21 +8,21 @@ Task lists, KV stores, files, remote exec, WebSocket, and local history. The KV 
 x0x tasks create "Sprint Backlog" hsd1-tasks       # POST /task-lists {"name","topic"} -> {id}
 x0x tasks add hsd1-tasks "Write integration tests" # POST /task-lists/<id>/tasks {"title","description"} -> {task_id}
 x0x tasks claim hsd1-tasks <task_id>               # PATCH .../tasks/<tid> {"action":"claim"} | complete
+x0x tasks delete hsd1-tasks                        # DELETE /task-lists/<id> (local leave/remove)
 x0x store create shared-config team-config         # POST /stores {"name","topic"} -> {id}
+x0x store delete team-config                       # DELETE /stores/<id> (local leave/remove)
 curl -X PUT "http://$API/stores/team-config/greeting" -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" -d '{"value":"'$(echo -n hello | base64 | tr -d '\n')'","content_type":"text/plain"}'
-# Join a store another agent created — anchor with the owner's agent_id learned OUT-OF-BAND:
+# Join another agent's store (owner agent_id learned out-of-band):
 curl -X POST "http://$API/stores/team-config/join" -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" -d '{"expected_owner":"<owner agent_id>"}'
 ```
 
 **Group-scoped encrypted stores** use a separate route from ordinary `/stores`;
-ordinary stores remain signed/plaintext according to their creation policy. The
-caller must use the normal durable or session bearer and be an active member of
-the named group; scoped rider tokens are denied by the ADR-0039 route fence. The
-store is encrypted when the group is `MlsEncrypted`, on either the GSS plane
-(ADR-0010) or the TreeKEM plane; a `SignedPublic` group gets a signed, plaintext
-group store instead:
+ordinary stores keep their creation policy. The caller uses the durable or
+session bearer and must be an active member; rider tokens are denied by the
+ADR-0039 route fence. The store is encrypted for `MlsEncrypted` groups (GSS or
+TreeKEM), or signed plaintext for `SignedPublic` groups:
 
 ```bash
 curl -X POST "http://$API/groups/<group_id>/stores" \

@@ -485,6 +485,13 @@ impl DataWatchRegistry {
         removed
     }
 
+    fn remove_topic(&mut self, topic: &str) -> bool {
+        let removed_store = self.stores.remove(topic).is_some();
+        let before_retries = self.retries.len();
+        self.retries.retain(|(t, _), _| t != topic);
+        removed_store || self.retries.len() != before_retries
+    }
+
     /// The watcher `watch` was taken from, unless it registered again since.
     fn current(&mut self, watch: &WatchRef) -> Option<&mut Watcher> {
         self.stores
@@ -661,6 +668,13 @@ async fn persist(state: &AppState) -> bool {
 /// is saved, so after `Some(false)` it gets none and holds no place. `None` when it
 /// did not ask. A request without `watch` ends the sender's watch: it comes
 /// from a daemon that cannot read notices.
+pub(super) async fn remove_topic(state: &AppState, topic: &str) {
+    let removed = registry(state).remove_topic(topic);
+    if removed {
+        persist(state).await;
+    }
+}
+
 pub(super) async fn apply_watch_request(
     state: &AppState,
     group: &str,

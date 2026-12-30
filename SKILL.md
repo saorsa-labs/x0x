@@ -331,6 +331,7 @@ curl -X PUT "http://$API/stores/demo-store/note" -H "Authorization: Bearer $TOKE
   -H "Content-Type: application/json" \
   -d '{"value":"'$(echo -n "hello" | base64 | tr -d '\n')'","content_type":"text/plain"}'
 curl "http://$API/stores/demo-store/note" -H "Authorization: Bearer $TOKEN"
+x0x store delete demo-store                # DELETE /stores/demo-store
 ```
 
 ## 5. Multi-Device Owner

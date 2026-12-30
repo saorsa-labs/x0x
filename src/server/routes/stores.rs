@@ -912,6 +912,66 @@ pub(in crate::server) struct DeleteValueQuery {
     absent: Option<String>,
 }
 
+/// DELETE /stores/:id
+///
+/// Leave and remove a local KV store: durably drop its subscription manifest
+/// entry, remove in-memory state, stop and drain its sync loops, unsubscribe
+/// its gossip topics when unused, remove its persisted snapshot file, and
+/// emit a `kv:deleted` SSE event.
+pub(in crate::server) async fn delete_kv_store(
+    actor: Option<Extension<ActorContext>>,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    if matches!(actor, Some(Extension(ActorContext::Rider { .. }))) {
+        return forbidden("rider tokens cannot delete stores");
+    }
+    let reservation =
+        crdt_subscriptions::handle_reservation(&state, crdt_subscriptions::KIND_KV_STORE, &id)
+            .await;
+    let _guard = reservation.lock().await;
+    let handle = {
+        let stores = state.kv_stores.read().await;
+        let Some(handle) = stores.get(&id) else {
+            return not_found("store not found");
+        };
+        handle.clone()
+    };
+    let store_id = handle.store_id().await;
+    if let Err(e) = crdt_subscriptions::remove(&state, crdt_subscriptions::KIND_KV_STORE, &id).await
+    {
+        tracing::error!("failed to remove kv store registration {id}: {e}");
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to persist subscription removal: {e}"),
+        );
+    }
+    state.kv_stores.write().await.remove(&id);
+    handle.retire_and_unsubscribe().await;
+
+    let snapshot_path = x0x::kv_snapshot_path(&state.kv_store_state_dir, &store_id);
+    match tokio::fs::remove_file(&snapshot_path).await {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            tracing::warn!(
+                store_id = %id,
+                path = %snapshot_path.display(),
+                "failed to remove kv store snapshot after delete: {e}"
+            );
+        }
+    }
+    super::super::data_watch::remove_topic(&state, &id).await;
+    let _ = state.broadcast_tx.send(SseEvent {
+        event_type: "kv:deleted".to_string(),
+        data: serde_json::json!({ "store_id": id }),
+    });
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "id": id })),
+    )
+}
+
 /// DELETE /stores/:id/:key
 pub(in crate::server) async fn delete_kv_value(
     actor: Option<Extension<ActorContext>>,
@@ -9032,6 +9092,190 @@ mod tests {
         hook().await;
         ctx.seal_authorized(&signing, x0x::kv::KvMutationKind::Delta, &store_id, b"v")
             .expect("the installed share ends the hold");
+    }
+
+    #[tokio::test]
+    async fn delete_kv_store_removes_state_files_and_unsubscribes() {
+        use axum::response::IntoResponse;
+
+        let (state, _dir) = encrypted_store_test_state().await;
+        let topic = "m6-delete-proof-store";
+        let state_sync_topic = format!("{topic}/state-sync");
+        let main_tid = saorsa_gossip_types::TopicId::from_entity(topic.as_bytes());
+        let side_tid = saorsa_gossip_types::TopicId::from_entity(state_sync_topic.as_bytes());
+        let pubsub = state.agent.pubsub_for_test().expect("pubsub");
+
+        let resp = create_kv_store(
+            State(Arc::clone(&state)),
+            Json(CreateStoreRequest {
+                name: "m6-store".to_string(),
+                topic: topic.to_string(),
+                policy: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        let (put_status, _) = put_kv_value(
+            None,
+            State(Arc::clone(&state)),
+            Path((topic.to_string(), "k1".to_string())),
+            Json(PutValueRequest {
+                value: BASE64.encode(b"hello"),
+                content_type: Some("text/plain".to_string()),
+            }),
+        )
+        .await;
+        assert!(
+            put_status == StatusCode::OK || put_status == StatusCode::ACCEPTED,
+            "put should succeed, got {put_status}"
+        );
+
+        let store_id = state
+            .kv_stores
+            .read()
+            .await
+            .get(topic)
+            .expect("live store handle")
+            .store_id()
+            .await;
+        let snapshot_path = x0x::kv_snapshot_path(&state.kv_store_state_dir, &store_id);
+        assert!(
+            snapshot_path.exists(),
+            "snapshot file must exist before delete"
+        );
+        assert!(pubsub.is_topic_subscribed(topic).await);
+        assert!(pubsub.is_topic_subscribed(&state_sync_topic).await);
+        let topics_before = pubsub.plumtree_topic_ids().await;
+        assert!(topics_before.contains(&main_tid));
+        assert!(topics_before.contains(&side_tid));
+
+        // Rider tokens cannot delete stores.
+        let rider = ActorContext::Rider {
+            sub_agent_id: "aa".repeat(32),
+            token_id: 1,
+            token_hash: "bb".repeat(32),
+            groups: vec![],
+            scopes: vec!["scratch:read_write".to_string()],
+            stores: vec![],
+        };
+        let (rider_status, _) = delete_kv_store(
+            Some(Extension(rider)),
+            State(Arc::clone(&state)),
+            Path(topic.to_string()),
+        )
+        .await;
+        assert_eq!(rider_status, StatusCode::FORBIDDEN);
+        assert!(state.kv_stores.read().await.contains_key(topic));
+
+        let mut sse_rx = state.broadcast_tx.subscribe();
+        let (del_status, Json(del_body)) = delete_kv_store(
+            Some(Extension(ActorContext::Owner { durable: true })),
+            State(Arc::clone(&state)),
+            Path(topic.to_string()),
+        )
+        .await;
+        assert_eq!(del_status, StatusCode::OK);
+        assert_eq!(del_body["ok"], true);
+        assert_eq!(del_body["id"], topic);
+
+        // Subsequent reads return 404 and GET /stores omits it.
+        let (keys_status, _) =
+            list_kv_keys(None, State(Arc::clone(&state)), Path(topic.to_string())).await;
+        assert_eq!(keys_status, StatusCode::NOT_FOUND);
+        let (get_status, _) = get_kv_value(
+            None,
+            State(Arc::clone(&state)),
+            Path((topic.to_string(), "k1".to_string())),
+        )
+        .await;
+        assert_eq!(get_status, StatusCode::NOT_FOUND);
+
+        let list_resp = list_kv_stores(State(Arc::clone(&state)))
+            .await
+            .into_response();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_bytes = axum::body::to_bytes(list_resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let list_json: serde_json::Value = serde_json::from_slice(&list_bytes).expect("json");
+        assert!(
+            list_json["stores"]
+                .as_array()
+                .expect("stores array")
+                .iter()
+                .all(|s| s["id"] != topic),
+            "deleted store must be absent from GET /stores"
+        );
+
+        // Gossip topics unsubscribed from both ref-count table and PlumTree.
+        assert!(!pubsub.is_topic_subscribed(topic).await);
+        assert!(!pubsub.is_topic_subscribed(&state_sync_topic).await);
+        let topics_after = pubsub.plumtree_topic_ids().await;
+        assert!(!topics_after.contains(&main_tid));
+        assert!(!topics_after.contains(&side_tid));
+
+        // Persisted snapshot and subscription manifest entry removed.
+        assert!(!snapshot_path.exists(), "snapshot file must be removed");
+        let manifest = crdt_subscriptions::read_manifest(&state.crdt_subscriptions_path).await;
+        assert!(
+            !manifest
+                .entries
+                .iter()
+                .any(|e| e.kind == crdt_subscriptions::KIND_KV_STORE && e.id == topic),
+            "subscription manifest entry must be removed"
+        );
+
+        // SSE push event emitted.
+        let mut saw_deleted_event = false;
+        while let Ok(ev) = sse_rx.try_recv() {
+            if ev.event_type == "kv:deleted" && ev.data["store_id"] == topic {
+                saw_deleted_event = true;
+                break;
+            }
+        }
+        assert!(saw_deleted_event, "expected kv:deleted SSE event");
+
+        // Deleting again or deleting a non-existent store returns 404.
+        let (again_status, _) =
+            delete_kv_store(None, State(Arc::clone(&state)), Path(topic.to_string())).await;
+        assert_eq!(again_status, StatusCode::NOT_FOUND);
+        let (missing_status, _) = delete_kv_store(
+            None,
+            State(Arc::clone(&state)),
+            Path("does-not-exist".to_string()),
+        )
+        .await;
+        assert_eq!(missing_status, StatusCode::NOT_FOUND);
+
+        // Recreating the same topic starts clean (no stale keys from deleted snapshot).
+        let recreate_resp = create_kv_store(
+            State(Arc::clone(&state)),
+            Json(CreateStoreRequest {
+                name: "m6-store-fresh".to_string(),
+                topic: topic.to_string(),
+                policy: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(recreate_resp.status(), StatusCode::CREATED);
+        let (fresh_keys_status, Json(fresh_keys)) =
+            list_kv_keys(None, State(Arc::clone(&state)), Path(topic.to_string())).await;
+        assert_eq!(fresh_keys_status, StatusCode::OK);
+        assert!(fresh_keys["keys"].as_array().expect("keys").is_empty());
+
+        // An independent subscriber sharing the topic string stays subscribed.
+        let _extra_sub = pubsub.subscribe(topic.to_string()).await;
+        let (del2_status, _) =
+            delete_kv_store(None, State(Arc::clone(&state)), Path(topic.to_string())).await;
+        assert_eq!(del2_status, StatusCode::OK);
+        assert!(
+            pubsub.is_topic_subscribed(topic).await,
+            "unrelated subscriber on the same topic must stay subscribed"
+        );
+        assert!(!pubsub.is_topic_subscribed(&state_sync_topic).await);
     }
 }
 

@@ -938,6 +938,7 @@ TASK_TITLE=$(echo "$R" | python3 -c "import sys,json;d=json.load(sys.stdin);prin
 # comes from the bearer token, and agent_id 422s (#383).
 R=$(pat /task-lists/$TL_ID/tasks/$TASK_ID '{"action":"claim"}'); chk "$R" "ok" "PATCH /task-lists/:id/tasks/:tid (claim)"
 R=$(pat /task-lists/$TL_ID/tasks/$TASK_ID '{"action":"complete"}'); chk "$R" "ok" "PATCH /task-lists/:id/tasks/:tid (complete)"
+R=$(del /task-lists/$TL_ID); chk "$R" "ok" "DELETE /task-lists/:id"
 
 # ══════════════════════════════════════════════════════════════════════════
 sec "━━ [11] KV STORE CRDT (7 endpoints / 9 checks) ━━"
@@ -956,6 +957,7 @@ R=$(del /stores/$KV_ID/proof-key); chk "$R" "ok" "DELETE /stores/:id/:key"
 # #340: joining requires the expected_owner anchor; the joiner is BOB and
 # the authoritative owner is ALICE.
 R=$(bpst /stores/$KV_ID/join "{\"expected_owner\":\"$AID\"}"); chk "$R" "ok" "POST /stores/:id/join (expected_owner)"
+R=$(del /stores/$KV_ID); chk "$R" "ok" "DELETE /stores/:id"
 
 # ══════════════════════════════════════════════════════════════════════════
 sec "━━ [12] FILE TRANSFERS — Full Lifecycle (real bytes + accept/reject) ━━"

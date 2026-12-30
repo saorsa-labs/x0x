@@ -112,13 +112,6 @@ impl CrdtSubscriptionManifest {
 
     /// Remove the entry with the given `(kind, id)`. Returns `true` if an
     /// entry was removed.
-    ///
-    /// No task-list/store delete or leave REST endpoint exists today (the
-    /// endpoint registry in `src/api/mod.rs` only has `DELETE
-    /// /stores/:id/:key`, which removes a key, not the store), so production
-    /// code has no caller yet — this is the removal half of the manifest API,
-    /// ready for when such endpoints land.
-    #[allow(dead_code)]
     pub(super) fn remove(&mut self, kind: &str, id: &str) -> bool {
         let before = self.entries.len();
         self.entries.retain(|e| !(e.kind == kind && e.id == id));
@@ -470,6 +463,41 @@ pub(super) async fn record(state: &AppState, entry: CrdtSubscriptionEntry) -> st
         entry,
     )
     .await
+}
+
+/// Durably remove a persisted `(kind, id)` subscription entry using the same
+/// stage-then-commit transaction as [`record`]. Returns `true` if an entry
+/// was present and removed.
+pub(super) async fn remove(state: &AppState, kind: &str, id: &str) -> std::io::Result<bool> {
+    persist_removed(
+        &state.crdt_subscriptions,
+        &state.crdt_subscriptions_persistence_lock,
+        &state.crdt_subscriptions_path,
+        kind,
+        id,
+    )
+    .await
+}
+
+async fn persist_removed(
+    manifest: &RwLock<CrdtSubscriptionManifest>,
+    persistence_lock: &Mutex<()>,
+    path: &Path,
+    kind: &str,
+    id: &str,
+) -> std::io::Result<bool> {
+    let _guard = persistence_lock.lock().await;
+    let staged = {
+        let current = manifest.read().await;
+        let mut candidate = current.clone();
+        if !candidate.remove(kind, id) {
+            return Ok(false);
+        }
+        candidate
+    };
+    write_manifest(path, &staged).await?;
+    *manifest.write().await = staged;
+    Ok(true)
 }
 
 /// Snapshot-and-write core of [`record`], factored out so the durable

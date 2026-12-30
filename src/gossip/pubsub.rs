@@ -1397,8 +1397,11 @@ pub struct Subscription {
     group_topic_by_id: Arc<RwLock<HashMap<TopicId, GroupTopicBinding>>>,
     plumtree: Arc<PlumtreePubSub<PubSubTransport>>,
     group_preference_apply_locks: Arc<GroupTopicApplyLocks>,
+    topic_deliveries: Arc<TopicDeliveryMap>,
+    local_topics: Arc<RwLock<HashMap<String, Vec<mpsc::Sender<PubSubNotification>>>>>,
     topic_delivery: Option<Arc<TopicDelivery>>,
     sender_id: u64,
+    released: bool,
     #[cfg(test)]
     drop_completed: Arc<AtomicU64>,
 }
@@ -1435,6 +1438,88 @@ impl GroupTopicApplyLocks {
 }
 
 impl Subscription {
+    /// Detach this subscription and immediately free PlumTree state if no
+    /// other local subscriber remains on the topic.
+    pub(crate) async fn close_and_unsubscribe(mut self) {
+        self.released = true;
+        if let Some(slot) = self.topic_delivery.take() {
+            slot.detach_sender(self.sender_id);
+        }
+        let _name_guard = self
+            .group_preference_apply_locks
+            .name_shard(&self.topic)
+            .lock()
+            .await;
+        let _apply_guard = if let Some(topic_id) = self.topic_id {
+            Some(
+                self.group_preference_apply_locks
+                    .shard(topic_id)
+                    .lock()
+                    .await,
+            )
+        } else {
+            None
+        };
+        let mut counts = self.topic_ref_counts.write().await;
+        let mut clear_preference = None;
+        let mut removed_last = false;
+        if let Some(state) = counts.get_mut(&self.topic) {
+            if state.generation == self.generation {
+                if state.count > 1 {
+                    state.count -= 1;
+                } else {
+                    removed_last = true;
+                    counts.remove(&self.topic);
+                    self.topic_id_by_name
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&self.topic);
+                    if let Some(topic_id) = self.topic_id {
+                        self.publisher_topics
+                            .note_unsubscribed(topic_id, Instant::now());
+                        self.subscribed_topic_ids
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&topic_id);
+                        if self
+                            .group_topic_by_id
+                            .write()
+                            .await
+                            .remove(&topic_id)
+                            .is_some()
+                        {
+                            clear_preference = Some(topic_id);
+                        }
+                    }
+                }
+            }
+        }
+        drop(counts);
+        if removed_last {
+            if is_local_topic(&self.topic) {
+                self.local_topics.write().await.remove(&self.topic);
+            }
+            if let Some(topic_id) = self.topic_id {
+                force_close_topic_delivery(&self.topic_deliveries, topic_id);
+            }
+            if let Some(topic_id) = clear_preference {
+                self.plumtree
+                    .set_topic_preferred_eager_set(topic_id, &[])
+                    .await;
+            }
+            if let Some(topic_id) = self.topic_id {
+                if let Err(e) = self.plumtree.unsubscribe(topic_id).await {
+                    tracing::debug!(
+                        "PlumTree unsubscribe failed for topic '{}': {e}",
+                        self.topic
+                    );
+                }
+            }
+        }
+        #[cfg(test)]
+        self.drop_completed.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Get the topic for this subscription.
     #[must_use]
     pub fn topic(&self) -> &str {
@@ -1474,6 +1559,9 @@ async fn recv_from_either<T>(
 
 impl Drop for Subscription {
     fn drop(&mut self) {
+        if self.released {
+            return;
+        }
         if let Some(slot) = self.topic_delivery.take() {
             slot.detach_sender(self.sender_id);
         }
@@ -3779,8 +3867,11 @@ impl PubSubManager {
                 group_topic_by_id: Arc::clone(&self.group_topic_by_id),
                 plumtree: Arc::clone(&self.plumtree),
                 group_preference_apply_locks: Arc::clone(&self.group_preference_apply_locks),
+                topic_deliveries: Arc::clone(&self.topic_deliveries),
+                local_topics: Arc::clone(&self.local_topics),
                 topic_delivery: None,
                 sender_id: 0,
+                released: false,
                 #[cfg(test)]
                 drop_completed: Arc::clone(&self.drop_completed),
             };
@@ -3872,8 +3963,11 @@ impl PubSubManager {
                 group_topic_by_id: Arc::clone(&self.group_topic_by_id),
                 plumtree: Arc::clone(&self.plumtree),
                 group_preference_apply_locks: Arc::clone(&self.group_preference_apply_locks),
+                topic_deliveries: Arc::clone(&self.topic_deliveries),
+                local_topics: Arc::clone(&self.local_topics),
                 topic_delivery: None,
                 sender_id: 0,
+                released: false,
                 #[cfg(test)]
                 drop_completed: Arc::clone(&self.drop_completed),
             };
@@ -3923,8 +4017,11 @@ impl PubSubManager {
                 group_topic_by_id: Arc::clone(&self.group_topic_by_id),
                 plumtree: Arc::clone(&self.plumtree),
                 group_preference_apply_locks: Arc::clone(&self.group_preference_apply_locks),
+                topic_deliveries: Arc::clone(&self.topic_deliveries),
+                local_topics: Arc::clone(&self.local_topics),
                 topic_delivery: None,
                 sender_id: 0,
+                released: false,
                 #[cfg(test)]
                 drop_completed: Arc::clone(&self.drop_completed),
             };
@@ -4005,8 +4102,11 @@ impl PubSubManager {
             group_topic_by_id: Arc::clone(&self.group_topic_by_id),
             plumtree: Arc::clone(&self.plumtree),
             group_preference_apply_locks: Arc::clone(&self.group_preference_apply_locks),
+            topic_deliveries: Arc::clone(&self.topic_deliveries),
+            local_topics: Arc::clone(&self.local_topics),
             topic_delivery: Some(Arc::clone(&claimed.slot)),
             sender_id: claimed.sender_id,
+            released: false,
             #[cfg(test)]
             drop_completed: Arc::clone(&self.drop_completed),
         }
@@ -4729,6 +4829,52 @@ impl PubSubManager {
             .remove(&topic_id);
         // Close local senders while this topic lock is still held, so a
         // resubscribe cannot join a receiver that PlumTree is about to drop.
+        force_close_topic_delivery(&self.topic_deliveries, topic_id);
+        self.clear_group_topic_preference_locked(topic_id).await;
+        if let Err(e) = self.plumtree.unsubscribe(topic_id).await {
+            tracing::debug!("PlumTree unsubscribe failed for topic '{topic}': {e}");
+        }
+    }
+
+    /// Unsubscribe `topic` from PlumTree only when no local subscriber remains.
+    pub(crate) async fn unsubscribe_if_unused(&self, topic: &str) {
+        let _name_guard = self
+            .group_preference_apply_locks
+            .name_shard(topic)
+            .lock()
+            .await;
+        if self.topic_ref_counts.read().await.contains_key(topic) {
+            return;
+        }
+        if is_local_topic(topic) {
+            self.local_topics.write().await.remove(topic);
+            return;
+        }
+        let stored_id = self
+            .topic_id_by_name
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(topic)
+            .copied();
+        let topic_id = stored_id.unwrap_or_else(|| TopicId::from_entity(topic.as_bytes()));
+        let _topic_guard = self
+            .group_preference_apply_locks
+            .shard(topic_id)
+            .lock()
+            .await;
+        if self.topic_ref_counts.read().await.contains_key(topic) {
+            return;
+        }
+        self.topic_id_by_name
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(topic);
+        self.publisher_topics
+            .note_unsubscribed(topic_id, Instant::now());
+        self.subscribed_topic_ids
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&topic_id);
         force_close_topic_delivery(&self.topic_deliveries, topic_id);
         self.clear_group_topic_preference_locked(topic_id).await;
         if let Err(e) = self.plumtree.unsubscribe(topic_id).await {

@@ -1494,6 +1494,66 @@ pub(in crate::server) async fn rider_can_receive_task_changed(
     ensure_task_list_access(state, list_id).await.is_ok()
 }
 
+/// DELETE /task-lists/:id
+///
+/// Leave and remove a local task list: durably drop its subscription manifest
+/// entry, remove in-memory state, stop and drain its sync loops, unsubscribe
+/// its gossip topics when unused, remove its persisted snapshot and ownership
+/// sidecar files, and emit a `task:deleted` SSE event.
+pub(in crate::server) async fn delete_task_list(
+    actor: Option<axum::extract::Extension<crate::server::rider_auth::ActorContext>>,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    if matches!(
+        actor,
+        Some(axum::extract::Extension(
+            crate::server::rider_auth::ActorContext::Rider { .. }
+        ))
+    ) {
+        return forbidden("rider tokens cannot delete task lists");
+    }
+    let reservation =
+        crdt_subscriptions::handle_reservation(&state, crdt_subscriptions::KIND_TASK_LIST, &id)
+            .await;
+    let _guard = reservation.lock().await;
+    let handle = {
+        let lists = state.task_lists.read().await;
+        let Some(handle) = lists.get(&id) else {
+            return not_found("task list not found");
+        };
+        handle.clone()
+    };
+    if let Err(e) =
+        crdt_subscriptions::remove(&state, crdt_subscriptions::KIND_TASK_LIST, &id).await
+    {
+        tracing::error!("failed to remove task list registration {id}: {e}");
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to persist subscription removal: {e}"),
+        );
+    }
+    state.task_lists.write().await.remove(&id);
+    handle.cancel_sync_drain_and_unsubscribe().await;
+
+    let list_id = x0x::crdt::TaskListId::from_topic(&id);
+    let storage = x0x::crdt::TaskListStorage::new(state.task_list_state_dir.clone());
+    if let Err(e) = storage.delete_task_list_if_present(&list_id).await {
+        tracing::warn!(
+            list_id = %id,
+            "failed to remove task list snapshot after delete: {e}"
+        );
+    }
+    let _ = state.broadcast_tx.send(super::super::sse::SseEvent {
+        event_type: "task:deleted".to_string(),
+        data: serde_json::json!({ "list_id": id }),
+    });
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "id": id })),
+    )
+}
+
 /// GET /task-lists/:id/tasks
 pub(in crate::server) async fn list_tasks(
     State(state): State<Arc<AppState>>,
@@ -3385,6 +3445,196 @@ mod tests {
                 protector.confirm_publication(&body).await,
                 Ok(x0x::crdt::TaskPublication::Stale)
             ));
+        }
+
+        #[tokio::test]
+        async fn delete_task_list_removes_state_files_and_unsubscribes() {
+            use axum::response::IntoResponse;
+
+            let (state, _dir) = test_state().await;
+            let topic = "m6-delete-proof-tasks";
+            let state_sync_topic = format!("{topic}/state-sync");
+            let ownership_topic = format!("{topic}/ownership");
+            let main_tid = saorsa_gossip_types::TopicId::from_entity(topic.as_bytes());
+            let side_tid = saorsa_gossip_types::TopicId::from_entity(state_sync_topic.as_bytes());
+            let own_tid = saorsa_gossip_types::TopicId::from_entity(ownership_topic.as_bytes());
+            let pubsub = state.agent.pubsub_for_test().expect("pubsub");
+            let owner = crate::server::rider_auth::ActorContext::Owner { durable: true };
+
+            let create_resp = create_task_list(
+                State(Arc::clone(&state)),
+                axum::extract::Extension(owner.clone()),
+                Json(CreateTaskListRequest {
+                    name: "m6-tasks".to_string(),
+                    topic: topic.to_string(),
+                }),
+            )
+            .await
+            .into_response();
+            assert_eq!(create_resp.status(), StatusCode::CREATED);
+
+            let add_resp = add_task(
+                State(Arc::clone(&state)),
+                Path(topic.to_string()),
+                axum::extract::Extension(owner.clone()),
+                Json(AddTaskRequest {
+                    title: "Clean up".to_string(),
+                    description: Some("M6".to_string()),
+                }),
+            )
+            .await
+            .into_response();
+            assert_eq!(add_resp.status(), StatusCode::CREATED);
+
+            let list_id = x0x::crdt::TaskListId::from_topic(topic);
+            let snapshot_path = state.task_list_state_dir.join(format!("{list_id}.bin"));
+            let sidecar_path = state.task_list_state_dir.join(format!(
+                "{}.ownership.json",
+                hex::encode(list_id.as_bytes())
+            ));
+            tokio::fs::write(&sidecar_path, b"{\"version\":3,\"transfers\":{}}")
+                .await
+                .expect("write sidecar");
+            assert!(
+                snapshot_path.exists(),
+                "snapshot file must exist before delete"
+            );
+            assert!(
+                sidecar_path.exists(),
+                "sidecar file must exist before delete"
+            );
+            assert!(pubsub.is_topic_subscribed(topic).await);
+            assert!(pubsub.is_topic_subscribed(&state_sync_topic).await);
+            assert!(pubsub.is_topic_subscribed(&ownership_topic).await);
+            let topics_before = pubsub.plumtree_topic_ids().await;
+            assert!(topics_before.contains(&main_tid));
+            assert!(topics_before.contains(&side_tid));
+            assert!(topics_before.contains(&own_tid));
+
+            // Rider tokens cannot delete task lists.
+            let rider = crate::server::rider_auth::ActorContext::Rider {
+                sub_agent_id: "aa".repeat(32),
+                token_id: 1,
+                token_hash: "bb".repeat(32),
+                groups: vec![],
+                scopes: vec!["tasks:write".to_string()],
+                stores: vec![],
+            };
+            let (rider_status, _) = delete_task_list(
+                Some(axum::extract::Extension(rider)),
+                State(Arc::clone(&state)),
+                Path(topic.to_string()),
+            )
+            .await;
+            assert_eq!(rider_status, StatusCode::FORBIDDEN);
+            assert!(state.task_lists.read().await.contains_key(topic));
+
+            let mut sse_rx = state.broadcast_tx.subscribe();
+            let (del_status, Json(del_body)) = delete_task_list(
+                Some(axum::extract::Extension(owner.clone())),
+                State(Arc::clone(&state)),
+                Path(topic.to_string()),
+            )
+            .await;
+            assert_eq!(del_status, StatusCode::OK);
+            assert_eq!(del_body["ok"], true);
+            assert_eq!(del_body["id"], topic);
+
+            // Subsequent GET returns 404 and GET /task-lists omits it.
+            let show_resp = list_tasks(
+                State(Arc::clone(&state)),
+                Path(topic.to_string()),
+                axum::extract::Extension(owner.clone()),
+            )
+            .await
+            .into_response();
+            assert_eq!(show_resp.status(), StatusCode::NOT_FOUND);
+
+            let list_resp = list_task_lists(State(Arc::clone(&state)))
+                .await
+                .into_response();
+            assert_eq!(list_resp.status(), StatusCode::OK);
+            let list_bytes = axum::body::to_bytes(list_resp.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            let list_json: serde_json::Value = serde_json::from_slice(&list_bytes).expect("json");
+            assert!(
+                list_json["task_lists"]
+                    .as_array()
+                    .expect("task_lists array")
+                    .iter()
+                    .all(|t| t["id"] != topic),
+                "deleted task list must be absent from GET /task-lists"
+            );
+
+            // Gossip topics unsubscribed from both ref-count table and PlumTree.
+            assert!(!pubsub.is_topic_subscribed(topic).await);
+            assert!(!pubsub.is_topic_subscribed(&state_sync_topic).await);
+            assert!(!pubsub.is_topic_subscribed(&ownership_topic).await);
+            let topics_after = pubsub.plumtree_topic_ids().await;
+            assert!(!topics_after.contains(&main_tid));
+            assert!(!topics_after.contains(&side_tid));
+            assert!(!topics_after.contains(&own_tid));
+
+            // Persisted files and subscription manifest entry removed.
+            assert!(!snapshot_path.exists(), "snapshot file must be removed");
+            assert!(!sidecar_path.exists(), "ownership sidecar must be removed");
+            let manifest = crdt_subscriptions::read_manifest(&state.crdt_subscriptions_path).await;
+            assert!(
+                !manifest
+                    .entries
+                    .iter()
+                    .any(|e| e.kind == crdt_subscriptions::KIND_TASK_LIST && e.id == topic),
+                "subscription manifest entry must be removed"
+            );
+
+            // SSE push event emitted.
+            let mut saw_deleted_event = false;
+            while let Ok(ev) = sse_rx.try_recv() {
+                if ev.event_type == "task:deleted" && ev.data["list_id"] == topic {
+                    saw_deleted_event = true;
+                    break;
+                }
+            }
+            assert!(saw_deleted_event, "expected task:deleted SSE event");
+
+            // Deleting again or deleting a non-existent task list returns 404.
+            let (again_status, _) =
+                delete_task_list(None, State(Arc::clone(&state)), Path(topic.to_string())).await;
+            assert_eq!(again_status, StatusCode::NOT_FOUND);
+            let (missing_status, _) = delete_task_list(
+                None,
+                State(Arc::clone(&state)),
+                Path("does-not-exist".to_string()),
+            )
+            .await;
+            assert_eq!(missing_status, StatusCode::NOT_FOUND);
+
+            // Recreating the same topic starts clean (no stale tasks from deleted snapshot).
+            let recreate_resp = create_task_list(
+                State(Arc::clone(&state)),
+                axum::extract::Extension(owner.clone()),
+                Json(CreateTaskListRequest {
+                    name: "m6-tasks-fresh".to_string(),
+                    topic: topic.to_string(),
+                }),
+            )
+            .await
+            .into_response();
+            assert_eq!(recreate_resp.status(), StatusCode::CREATED);
+            let fresh_resp = list_tasks(
+                State(Arc::clone(&state)),
+                Path(topic.to_string()),
+                axum::extract::Extension(owner),
+            )
+            .await
+            .into_response();
+            assert_eq!(fresh_resp.status(), StatusCode::OK);
+            let fresh_bytes = axum::body::to_bytes(fresh_resp.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            let fresh_json: serde_json::Value = serde_json::from_slice(&fresh_bytes).expect("json");
+            assert!(fresh_json["tasks"].as_array().expect("tasks").is_empty());
         }
     }
 }
