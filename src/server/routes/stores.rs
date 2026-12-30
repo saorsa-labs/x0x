@@ -968,6 +968,107 @@ pub(in crate::server) struct DeleteValueQuery {
     absent: Option<String>,
 }
 
+fn kv_store_id_from_manifest_entry(
+    state: &AppState,
+    entry: &crdt_subscriptions::CrdtSubscriptionEntry,
+) -> Option<x0x::kv::KvStoreId> {
+    if let Some(stable_group_id) = entry.extra.get("stable_group_id").and_then(|v| v.as_str()) {
+        return Some(x0x::kv::encrypted::group_store_identity(stable_group_id, &entry.name).0);
+    }
+    if entry.extra.get("policy").and_then(|v| v.as_str()) == Some("self_keyed") {
+        return Some(x0x::kv::KvStoreId::for_self_keyed_topic(&entry.topic));
+    }
+    match entry.role.as_str() {
+        crdt_subscriptions::ROLE_CREATED => Some(x0x::kv::KvStoreId::for_topic_owner(
+            &entry.topic,
+            &state.agent.agent_id(),
+        )),
+        crdt_subscriptions::ROLE_JOINED => entry
+            .extra
+            .get("expected_owner")
+            .and_then(|v| v.as_str())
+            .and_then(|s| parse_agent_id_hex(s).ok())
+            .map(|owner| x0x::kv::KvStoreId::for_topic_owner(&entry.topic, &owner)),
+        _ => None,
+    }
+}
+
+/// DELETE /stores/:id
+///
+/// Leave and remove a local KV store: stop and drain its sync loops,
+/// permanently revoke its snapshot persistence, unsubscribe its gossip topics
+/// when unused, remove its persisted snapshot file, durably drop its
+/// subscription manifest entry, remove in-memory state, and emit a
+/// `kv:deleted` SSE event.
+pub(in crate::server) async fn delete_kv_store(
+    actor: Option<Extension<ActorContext>>,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    if matches!(actor, Some(Extension(ActorContext::Rider { .. }))) {
+        return forbidden("rider tokens cannot delete stores");
+    }
+    let reservation =
+        crdt_subscriptions::handle_reservation(&state, crdt_subscriptions::KIND_KV_STORE, &id)
+            .await;
+    let _guard = reservation.lock().await;
+    let live_handle = state.kv_stores.read().await.get(&id).cloned();
+    let manifest_entry =
+        crdt_subscriptions::find(&state, crdt_subscriptions::KIND_KV_STORE, &id).await;
+    if live_handle.is_none() && manifest_entry.is_none() {
+        return not_found("store not found");
+    }
+
+    let store_id = match live_handle.as_ref() {
+        Some(handle) => Some(handle.store_id().await),
+        None => manifest_entry
+            .as_ref()
+            .and_then(|entry| kv_store_id_from_manifest_entry(&state, entry)),
+    };
+
+    if let Some(handle) = live_handle.as_ref() {
+        handle.retire_and_unsubscribe().await;
+    }
+
+    if let Some(store_id) = store_id {
+        let snapshot_path = x0x::kv_snapshot_path(&state.kv_store_state_dir, &store_id);
+        match tokio::fs::remove_file(&snapshot_path).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::error!(
+                    store_id = %id,
+                    path = %snapshot_path.display(),
+                    "failed to remove kv store snapshot during delete: {e}"
+                );
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to remove kv store snapshot: {e}"),
+                );
+            }
+        }
+    }
+
+    if let Err(e) = crdt_subscriptions::remove(&state, crdt_subscriptions::KIND_KV_STORE, &id).await
+    {
+        tracing::error!("failed to remove kv store registration {id}: {e}");
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to persist subscription removal: {e}"),
+        );
+    }
+    state.kv_stores.write().await.remove(&id);
+    super::super::data_watch::remove_topic(&state, &id).await;
+    let _ = state.broadcast_tx.send(SseEvent {
+        event_type: "kv:deleted".to_string(),
+        data: serde_json::json!({ "store_id": id }),
+    });
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "id": id })),
+    )
+}
+
 /// DELETE /stores/:id/:key
 pub(in crate::server) async fn delete_kv_value(
     actor: Option<Extension<ActorContext>>,
@@ -2607,7 +2708,9 @@ pub(in crate::server) async fn create_group_kv_store(
             return forbidden("rider token is missing scope scratch:read_write");
         }
     }
-    let snapshot_lease = claim_bound_store_open(&state, &binding).await;
+    // Lock order: store reservation -> snapshot lease -> group membership
+    // (matches `rehydrate_one` -> `restore_bound_gss_store`, `import_legacy_page_store`,
+    // and `delete_kv_store`).
     let reservation = crdt_subscriptions::handle_reservation(
         &state,
         crdt_subscriptions::KIND_KV_STORE,
@@ -2615,6 +2718,7 @@ pub(in crate::server) async fn create_group_kv_store(
     )
     .await;
     let _reservation_guard = reservation.lock().await;
+    let snapshot_lease = claim_bound_store_open(&state, &binding).await;
     // Use the same alias-canonicalizing mutex as all group membership writers.
     let membership = super::named_groups::group_membership_lock(&state, &binding.group_key).await;
     let _membership_guard = membership.lock().await;
@@ -3670,6 +3774,17 @@ pub(in crate::server) async fn import_legacy_page_store(
     )
     .await;
     let _reservation_guard = reservation.lock().await;
+    // Lock order: store reservation -> snapshot lease -> group membership
+    // (matches `rehydrate_one` -> `restore_bound_gss_store`, `create_group_kv_store`,
+    // and `delete_kv_store`).
+    let (_, destination_topic) = x0x::kv::encrypted::group_store_identity(&id, app);
+    let store_reservation = crdt_subscriptions::handle_reservation(
+        &state,
+        crdt_subscriptions::KIND_KV_STORE,
+        &destination_topic,
+    )
+    .await;
+    let store_reservation_guard = store_reservation.lock().await;
     let snapshot_lease = state
         .agent
         .claim_group_kv_store_open(app, &id, &state.kv_store_state_dir)
@@ -3961,6 +4076,7 @@ pub(in crate::server) async fn import_legacy_page_store(
         (receipt, applied.conflicts)
     };
     drop(membership_guard);
+    drop(store_reservation_guard);
     if let Err(error) = handle.publish_retained_group_history().await {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -9481,6 +9597,837 @@ mod tests {
         assert_eq!(json["ok"], true);
         assert_eq!(json["synced"], false);
         assert_eq!(json["timed_out"], true);
+    }
+
+    #[tokio::test]
+    async fn delete_kv_store_removes_state_files_and_unsubscribes() {
+        use axum::response::IntoResponse;
+
+        let (state, _dir) = encrypted_store_test_state().await;
+        let topic = "m6-delete-proof-store";
+        let state_sync_topic = format!("{topic}/state-sync");
+        let main_tid = saorsa_gossip_types::TopicId::from_entity(topic.as_bytes());
+        let side_tid = saorsa_gossip_types::TopicId::from_entity(state_sync_topic.as_bytes());
+        let pubsub = state.agent.pubsub_for_test().expect("pubsub");
+
+        let resp = create_kv_store(
+            State(Arc::clone(&state)),
+            Json(CreateStoreRequest {
+                name: "m6-store".to_string(),
+                topic: topic.to_string(),
+                policy: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        let (put_status, _) = put_kv_value(
+            None,
+            State(Arc::clone(&state)),
+            Path((topic.to_string(), "k1".to_string())),
+            Json(PutValueRequest {
+                value: BASE64.encode(b"hello"),
+                content_type: Some("text/plain".to_string()),
+            }),
+        )
+        .await;
+        assert!(
+            put_status == StatusCode::OK || put_status == StatusCode::ACCEPTED,
+            "put should succeed, got {put_status}"
+        );
+
+        let store_id = state
+            .kv_stores
+            .read()
+            .await
+            .get(topic)
+            .expect("live store handle")
+            .store_id()
+            .await;
+        let snapshot_path = x0x::kv_snapshot_path(&state.kv_store_state_dir, &store_id);
+        assert!(
+            snapshot_path.exists(),
+            "snapshot file must exist before delete"
+        );
+        assert!(pubsub.is_topic_subscribed(topic).await);
+        assert!(pubsub.is_topic_subscribed(&state_sync_topic).await);
+        let topics_before = pubsub.plumtree_topic_ids().await;
+        assert!(topics_before.contains(&main_tid));
+        assert!(topics_before.contains(&side_tid));
+
+        let rider = ActorContext::Rider {
+            sub_agent_id: "aa".repeat(32),
+            token_id: 1,
+            token_hash: "bb".repeat(32),
+            groups: vec![],
+            scopes: vec!["scratch:read_write".to_string()],
+            stores: vec![],
+        };
+        let (rider_status, _) = delete_kv_store(
+            Some(Extension(rider)),
+            State(Arc::clone(&state)),
+            Path(topic.to_string()),
+        )
+        .await;
+        assert_eq!(rider_status, StatusCode::FORBIDDEN);
+        assert!(state.kv_stores.read().await.contains_key(topic));
+
+        let mut sse_rx = state.broadcast_tx.subscribe();
+        let (del_status, Json(del_body)) = delete_kv_store(
+            Some(Extension(ActorContext::Owner { durable: true })),
+            State(Arc::clone(&state)),
+            Path(topic.to_string()),
+        )
+        .await;
+        assert_eq!(del_status, StatusCode::OK);
+        assert_eq!(del_body["ok"], true);
+        assert_eq!(del_body["id"], topic);
+
+        let (keys_status, _) =
+            list_kv_keys(None, State(Arc::clone(&state)), Path(topic.to_string())).await;
+        assert_eq!(keys_status, StatusCode::NOT_FOUND);
+        let (get_status, _) = get_kv_value(
+            None,
+            State(Arc::clone(&state)),
+            Path((topic.to_string(), "k1".to_string())),
+        )
+        .await;
+        assert_eq!(get_status, StatusCode::NOT_FOUND);
+
+        let list_resp = list_kv_stores(State(Arc::clone(&state)))
+            .await
+            .into_response();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_bytes = axum::body::to_bytes(list_resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let list_json: serde_json::Value = serde_json::from_slice(&list_bytes).expect("json");
+        assert!(
+            list_json["stores"]
+                .as_array()
+                .expect("stores array")
+                .iter()
+                .all(|s| s["id"] != topic),
+            "deleted store must be absent from GET /stores"
+        );
+
+        assert!(!pubsub.is_topic_subscribed(topic).await);
+        assert!(!pubsub.is_topic_subscribed(&state_sync_topic).await);
+        let topics_after = pubsub.plumtree_topic_ids().await;
+        assert!(!topics_after.contains(&main_tid));
+        assert!(!topics_after.contains(&side_tid));
+
+        assert!(!snapshot_path.exists(), "snapshot file must be removed");
+        let manifest = crdt_subscriptions::read_manifest(&state.crdt_subscriptions_path).await;
+        assert!(
+            !manifest
+                .entries
+                .iter()
+                .any(|e| e.kind == crdt_subscriptions::KIND_KV_STORE && e.id == topic),
+            "subscription manifest entry must be removed"
+        );
+
+        let mut saw_deleted_event = false;
+        while let Ok(ev) = sse_rx.try_recv() {
+            if ev.event_type == "kv:deleted" && ev.data["store_id"] == topic {
+                saw_deleted_event = true;
+                break;
+            }
+        }
+        assert!(saw_deleted_event, "expected kv:deleted SSE event");
+
+        let (again_status, _) =
+            delete_kv_store(None, State(Arc::clone(&state)), Path(topic.to_string())).await;
+        assert_eq!(again_status, StatusCode::NOT_FOUND);
+        let (missing_status, _) = delete_kv_store(
+            None,
+            State(Arc::clone(&state)),
+            Path("does-not-exist".to_string()),
+        )
+        .await;
+        assert_eq!(missing_status, StatusCode::NOT_FOUND);
+
+        let recreate_resp = create_kv_store(
+            State(Arc::clone(&state)),
+            Json(CreateStoreRequest {
+                name: "m6-store-fresh".to_string(),
+                topic: topic.to_string(),
+                policy: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(recreate_resp.status(), StatusCode::CREATED);
+        let (fresh_keys_status, Json(fresh_keys)) =
+            list_kv_keys(None, State(Arc::clone(&state)), Path(topic.to_string())).await;
+        assert_eq!(fresh_keys_status, StatusCode::OK);
+        assert!(fresh_keys["keys"].as_array().expect("keys").is_empty());
+
+        let _extra_sub = pubsub.subscribe(topic.to_string()).await;
+        let (del2_status, _) =
+            delete_kv_store(None, State(Arc::clone(&state)), Path(topic.to_string())).await;
+        assert_eq!(del2_status, StatusCode::OK);
+        assert!(
+            pubsub.is_topic_subscribed(topic).await,
+            "unrelated subscriber on the same topic must stay subscribed"
+        );
+        assert!(!pubsub.is_topic_subscribed(&state_sync_topic).await);
+    }
+
+    #[tokio::test]
+    async fn delete_kv_store_revokes_in_flight_cloned_handle_persistence() {
+        use axum::response::IntoResponse;
+
+        let (state, _dir) = encrypted_store_test_state().await;
+        let topic = "m6-delete-in-flight-store";
+
+        let resp = create_kv_store(
+            State(Arc::clone(&state)),
+            Json(CreateStoreRequest {
+                name: "m6-in-flight".to_string(),
+                topic: topic.to_string(),
+                policy: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        let cloned_handle = state
+            .kv_stores
+            .read()
+            .await
+            .get(topic)
+            .expect("live store handle")
+            .clone();
+        let store_id = cloned_handle.store_id().await;
+        let snapshot_path = x0x::kv_snapshot_path(&state.kv_store_state_dir, &store_id);
+        let pre_put = cloned_handle
+            .put_with_outcome(
+                "k1".to_string(),
+                b"before".to_vec(),
+                "text/plain".to_string(),
+            )
+            .await
+            .expect("pre-delete put");
+        assert!(snapshot_path.exists());
+
+        let (del_status, _) =
+            delete_kv_store(None, State(Arc::clone(&state)), Path(topic.to_string())).await;
+        assert_eq!(del_status, StatusCode::OK);
+        assert!(!snapshot_path.exists());
+
+        let late_put = cloned_handle
+            .put_with_outcome(
+                "late-key".to_string(),
+                b"late".to_vec(),
+                "text/plain".to_string(),
+            )
+            .await;
+        assert!(
+            late_put.is_err(),
+            "late write through cloned handle must fail"
+        );
+        assert!(
+            !snapshot_path.exists(),
+            "late local write must not recreate deleted snapshot"
+        );
+
+        let _ = cloned_handle
+            .apply_remote_delta(
+                cloned_handle.peer_id(),
+                &pre_put.delta,
+                Some(state.agent.agent_id()),
+            )
+            .await;
+        assert!(
+            !snapshot_path.exists(),
+            "late remote delta must not recreate deleted snapshot"
+        );
+
+        let recreate_resp = create_kv_store(
+            State(Arc::clone(&state)),
+            Json(CreateStoreRequest {
+                name: "m6-in-flight-recreated".to_string(),
+                topic: topic.to_string(),
+                policy: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(recreate_resp.status(), StatusCode::CREATED);
+        let (keys_status, Json(keys_body)) =
+            list_kv_keys(None, State(Arc::clone(&state)), Path(topic.to_string())).await;
+        assert_eq!(keys_status, StatusCode::OK);
+        assert!(keys_body["keys"].as_array().expect("keys").is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_kv_store_returns_error_on_snapshot_removal_failure_and_is_retryable() {
+        use axum::response::IntoResponse;
+
+        let (state, _dir) = encrypted_store_test_state().await;
+        let topic = "m6-delete-retry-store";
+
+        let resp = create_kv_store(
+            State(Arc::clone(&state)),
+            Json(CreateStoreRequest {
+                name: "m6-retry".to_string(),
+                topic: topic.to_string(),
+                policy: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        let store_id = state
+            .kv_stores
+            .read()
+            .await
+            .get(topic)
+            .expect("live store handle")
+            .store_id()
+            .await;
+        let snapshot_path = x0x::kv_snapshot_path(&state.kv_store_state_dir, &store_id);
+        let _ = tokio::fs::remove_file(&snapshot_path).await;
+        tokio::fs::create_dir_all(snapshot_path.join("blocker"))
+            .await
+            .expect("dir blocker");
+
+        let mut sse_rx = state.broadcast_tx.subscribe();
+        let (fail_status, _) =
+            delete_kv_store(None, State(Arc::clone(&state)), Path(topic.to_string())).await;
+        assert_eq!(fail_status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(state.kv_stores.read().await.contains_key(topic));
+        let manifest_after_fail =
+            crdt_subscriptions::read_manifest(&state.crdt_subscriptions_path).await;
+        assert!(manifest_after_fail
+            .entries
+            .iter()
+            .any(|e| e.kind == crdt_subscriptions::KIND_KV_STORE && e.id == topic));
+        while let Ok(ev) = sse_rx.try_recv() {
+            assert_ne!(ev.event_type, "kv:deleted");
+        }
+
+        tokio::fs::remove_dir_all(&snapshot_path)
+            .await
+            .expect("clear dir blocker");
+        tokio::fs::write(&snapshot_path, b"stale")
+            .await
+            .expect("restore regular file");
+
+        let (retry_status, _) =
+            delete_kv_store(None, State(Arc::clone(&state)), Path(topic.to_string())).await;
+        assert_eq!(retry_status, StatusCode::OK);
+        assert!(!snapshot_path.exists());
+        assert!(!state.kv_stores.read().await.contains_key(topic));
+        let manifest_after_retry =
+            crdt_subscriptions::read_manifest(&state.crdt_subscriptions_path).await;
+        assert!(!manifest_after_retry
+            .entries
+            .iter()
+            .any(|e| e.kind == crdt_subscriptions::KIND_KV_STORE && e.id == topic));
+        let mut saw_deleted_event = false;
+        while let Ok(ev) = sse_rx.try_recv() {
+            if ev.event_type == "kv:deleted" && ev.data["store_id"] == topic {
+                saw_deleted_event = true;
+                break;
+            }
+        }
+        assert!(saw_deleted_event, "expected kv:deleted SSE event on retry");
+    }
+
+    #[tokio::test]
+    async fn delete_kv_store_cleans_up_failed_to_load_manifest_entry() {
+        let (state, _dir) = encrypted_store_test_state().await;
+        let topic = "m6-delete-corrupt-store";
+        let store_id = x0x::kv::KvStoreId::for_topic_owner(topic, &state.agent.agent_id());
+        let snapshot_path = x0x::kv_snapshot_path(&state.kv_store_state_dir, &store_id);
+        tokio::fs::create_dir_all(&state.kv_store_state_dir)
+            .await
+            .expect("state dir");
+        tokio::fs::write(&snapshot_path, b"corrupt-snapshot")
+            .await
+            .expect("write corrupt snapshot");
+        crdt_subscriptions::record(
+            &state,
+            crdt_subscriptions::CrdtSubscriptionEntry {
+                kind: crdt_subscriptions::KIND_KV_STORE.to_string(),
+                id: topic.to_string(),
+                name: "corrupt".to_string(),
+                topic: topic.to_string(),
+                role: crdt_subscriptions::ROLE_CREATED.to_string(),
+                extra: serde_json::Map::new(),
+            },
+        )
+        .await
+        .expect("record manifest");
+        assert!(!state.kv_stores.read().await.contains_key(topic));
+
+        let (del_status, _) =
+            delete_kv_store(None, State(Arc::clone(&state)), Path(topic.to_string())).await;
+        assert_eq!(del_status, StatusCode::OK);
+        assert!(!snapshot_path.exists());
+        let manifest = crdt_subscriptions::read_manifest(&state.crdt_subscriptions_path).await;
+        assert!(!manifest
+            .entries
+            .iter()
+            .any(|e| e.kind == crdt_subscriptions::KIND_KV_STORE && e.id == topic));
+
+        let (again_status, _) =
+            delete_kv_store(None, State(Arc::clone(&state)), Path(topic.to_string())).await;
+        assert_eq!(again_status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn delete_group_kv_store_removes_state_files_and_unsubscribes() {
+        let (state, _dir) = encrypted_store_test_state().await;
+        let treekem_key = "56".repeat(16);
+        seed_treekem_group(&state, &treekem_key).await;
+
+        let (code, Json(created)) = create_group_kv_store(
+            State(Arc::clone(&state)),
+            Path(treekem_key.clone()),
+            Extension(ActorContext::Owner { durable: true }),
+            Json(CreateGroupStoreRequest {
+                name: "notes".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CREATED, "{created:?}");
+        let topic = created["id"].as_str().expect("group store id").to_string();
+        let state_sync_topic = format!("{topic}/state-sync");
+        let pubsub = state.agent.pubsub_for_test().expect("pubsub");
+
+        let (put_status, _) = put_kv_value(
+            None,
+            State(Arc::clone(&state)),
+            Path((topic.clone(), "k1".to_string())),
+            Json(PutValueRequest {
+                value: BASE64.encode(b"secret"),
+                content_type: Some("text/plain".to_string()),
+            }),
+        )
+        .await;
+        assert!(put_status == StatusCode::OK || put_status == StatusCode::ACCEPTED);
+
+        let store_id = state
+            .kv_stores
+            .read()
+            .await
+            .get(&topic)
+            .expect("live group store")
+            .store_id()
+            .await;
+        let snapshot_path = x0x::kv_snapshot_path(&state.kv_store_state_dir, &store_id);
+        assert!(snapshot_path.exists());
+        assert!(pubsub.is_topic_subscribed(&topic).await);
+        assert!(pubsub.is_topic_subscribed(&state_sync_topic).await);
+
+        let (del_status, _) =
+            delete_kv_store(None, State(Arc::clone(&state)), Path(topic.clone())).await;
+        assert_eq!(del_status, StatusCode::OK);
+        assert!(!snapshot_path.exists());
+        assert!(!pubsub.is_topic_subscribed(&topic).await);
+        assert!(!pubsub.is_topic_subscribed(&state_sync_topic).await);
+        let manifest = crdt_subscriptions::read_manifest(&state.crdt_subscriptions_path).await;
+        assert!(!manifest
+            .entries
+            .iter()
+            .any(|e| e.kind == crdt_subscriptions::KIND_KV_STORE && e.id == topic));
+        let (keys_status, _) = list_kv_keys(None, State(Arc::clone(&state)), Path(topic)).await;
+        assert_eq!(keys_status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn import_legacy_page_store_serializes_with_kv_store_reservation() {
+        let (state, _dir) = encrypted_store_test_state().await;
+        let group_id = "92".repeat(16);
+        seed_public_migration_group(&state, &group_id).await;
+        let (source_id, _source_handle) = seed_legacy_page_source(&state, &group_id, "wiki").await;
+
+        let (_, listing) = list_legacy_page_imports(
+            State(Arc::clone(&state)),
+            Path((group_id.clone(), "wiki".to_string())),
+            Extension(owner_actor()),
+        )
+        .await;
+        let digest = listing.0["candidates"][0]["source_digest"]
+            .as_str()
+            .expect("source digest")
+            .to_string();
+
+        let (dest_store_id, dest_topic) =
+            x0x::kv::encrypted::group_store_identity(&group_id, "wiki");
+        let dest_snapshot = x0x::kv_snapshot_path(&state.kv_store_state_dir, &dest_store_id);
+        assert!(!dest_snapshot.exists());
+
+        let store_lock = crdt_subscriptions::handle_reservation(
+            &state,
+            crdt_subscriptions::KIND_KV_STORE,
+            &dest_topic,
+        )
+        .await;
+        let held = store_lock.lock().await;
+
+        let mut import_task = tokio::spawn({
+            let state = Arc::clone(&state);
+            let group_id = group_id.clone();
+            async move {
+                import_legacy_page_store(
+                    State(state),
+                    Path((group_id, "wiki".to_string(), source_id)),
+                    Extension(owner_actor()),
+                    Json(ImportLegacyStoreRequest {
+                        source_digest: digest,
+                        idempotency_key: "serialize-with-delete".to_string(),
+                    }),
+                )
+                .await
+            }
+        });
+
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(250), &mut import_task)
+                .await
+                .is_err(),
+            "legacy import must wait while KIND_KV_STORE reservation is held"
+        );
+        assert!(
+            !dest_snapshot.exists(),
+            "legacy import must not create destination snapshot before acquiring KIND_KV_STORE reservation"
+        );
+        assert!(!state.kv_stores.read().await.contains_key(&dest_topic));
+
+        drop(held);
+        let (code, body) = tokio::time::timeout(std::time::Duration::from_secs(5), import_task)
+            .await
+            .expect("legacy import must complete after reservation is released")
+            .expect("import task");
+        assert!(
+            code == StatusCode::OK || code == StatusCode::SERVICE_UNAVAILABLE,
+            "unexpected status after releasing reservation: {code} {body:?}"
+        );
+        assert!(dest_snapshot.exists());
+        assert!(state.kv_stores.read().await.contains_key(&dest_topic));
+    }
+
+    #[tokio::test]
+    async fn group_store_restore_does_not_deadlock_with_create() {
+        let (state, _dir) = encrypted_store_test_state().await;
+        let create_group = "93".repeat(16);
+        seed_public_migration_group(&state, &create_group).await;
+        let (code, body) = create_group_kv_store(
+            State(Arc::clone(&state)),
+            Path(create_group.clone()),
+            Extension(owner_actor()),
+            Json(CreateGroupStoreRequest {
+                name: "wiki".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CREATED, "{body:?}");
+        let (_, create_topic) = x0x::kv::encrypted::group_store_identity(&create_group, "wiki");
+        let create_entry =
+            crdt_subscriptions::find(&state, crdt_subscriptions::KIND_KV_STORE, &create_topic)
+                .await
+                .expect("create manifest entry");
+        let initial_handle = state
+            .kv_stores
+            .write()
+            .await
+            .remove(&create_topic)
+            .expect("initial create handle");
+        initial_handle.retire_and_drain().await;
+
+        let create_lock = crdt_subscriptions::handle_reservation(
+            &state,
+            crdt_subscriptions::KIND_KV_STORE,
+            &create_topic,
+        )
+        .await;
+        let create_guard = create_lock.lock().await;
+        let create_task = tokio::spawn({
+            let state = Arc::clone(&state);
+            let group_id = create_group.clone();
+            async move {
+                create_group_kv_store(
+                    State(state),
+                    Path(group_id),
+                    Extension(owner_actor()),
+                    Json(CreateGroupStoreRequest {
+                        name: "wiki".to_string(),
+                    }),
+                )
+                .await
+            }
+        });
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        let restore_vs_create = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            restore_bound_gss_store(&state, &create_entry),
+        )
+        .await;
+        drop(create_guard);
+        let restored_create = restore_vs_create
+            .expect("restore_bound_gss_store deadlocked against create_group_kv_store")
+            .expect("restore_bound_gss_store failed");
+        assert!(restored_create);
+        let (code, body) = tokio::time::timeout(std::time::Duration::from_secs(5), create_task)
+            .await
+            .expect("create_group_kv_store timed out after restore")
+            .expect("create task");
+        assert_eq!(code, StatusCode::OK, "{body:?}");
+    }
+
+    #[tokio::test]
+    async fn group_store_restore_does_not_deadlock_with_legacy_import() {
+        let (state, _dir) = encrypted_store_test_state().await;
+        let import_group = "94".repeat(16);
+        seed_public_migration_group(&state, &import_group).await;
+        let (source_id, _source_handle) =
+            seed_legacy_page_source(&state, &import_group, "wiki").await;
+        let (_, listing) = list_legacy_page_imports(
+            State(Arc::clone(&state)),
+            Path((import_group.clone(), "wiki".to_string())),
+            Extension(owner_actor()),
+        )
+        .await;
+        let digest = listing.0["candidates"][0]["source_digest"]
+            .as_str()
+            .expect("source digest")
+            .to_string();
+
+        let (code, body) = create_group_kv_store(
+            State(Arc::clone(&state)),
+            Path(import_group.clone()),
+            Extension(owner_actor()),
+            Json(CreateGroupStoreRequest {
+                name: "wiki".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CREATED, "{body:?}");
+        let (_, import_topic) = x0x::kv::encrypted::group_store_identity(&import_group, "wiki");
+        let import_entry =
+            crdt_subscriptions::find(&state, crdt_subscriptions::KIND_KV_STORE, &import_topic)
+                .await
+                .expect("import manifest entry");
+        let initial_import_handle = state
+            .kv_stores
+            .write()
+            .await
+            .remove(&import_topic)
+            .expect("initial import handle");
+        initial_import_handle.retire_and_drain().await;
+
+        let import_lock = crdt_subscriptions::handle_reservation(
+            &state,
+            crdt_subscriptions::KIND_KV_STORE,
+            &import_topic,
+        )
+        .await;
+        let import_guard = import_lock.lock().await;
+        let import_task = tokio::spawn({
+            let state = Arc::clone(&state);
+            let group_id = import_group.clone();
+            async move {
+                import_legacy_page_store(
+                    State(state),
+                    Path((group_id, "wiki".to_string(), source_id)),
+                    Extension(owner_actor()),
+                    Json(ImportLegacyStoreRequest {
+                        source_digest: digest,
+                        idempotency_key: "restore-vs-import".to_string(),
+                    }),
+                )
+                .await
+            }
+        });
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        let restore_vs_import = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            restore_bound_gss_store(&state, &import_entry),
+        )
+        .await;
+        drop(import_guard);
+        let restored_import = restore_vs_import
+            .expect("restore_bound_gss_store deadlocked against import_legacy_page_store")
+            .expect("restore_bound_gss_store failed");
+        assert!(restored_import);
+        let (code, body) = tokio::time::timeout(std::time::Duration::from_secs(5), import_task)
+            .await
+            .expect("import_legacy_page_store timed out after restore")
+            .expect("import task");
+        assert!(
+            code == StatusCode::OK || code == StatusCode::SERVICE_UNAVAILABLE,
+            "unexpected import status after restore: {code} {body:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_kv_store_does_not_trample_group_create_lease() {
+        let (state, _dir) = encrypted_store_test_state().await;
+        let create_group = "95".repeat(16);
+        seed_public_migration_group(&state, &create_group).await;
+        let (code, body) = create_group_kv_store(
+            State(Arc::clone(&state)),
+            Path(create_group.clone()),
+            Extension(owner_actor()),
+            Json(CreateGroupStoreRequest {
+                name: "wiki".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CREATED, "{body:?}");
+        let (create_store_id, create_topic) =
+            x0x::kv::encrypted::group_store_identity(&create_group, "wiki");
+        let create_snapshot = x0x::kv_snapshot_path(&state.kv_store_state_dir, &create_store_id);
+
+        let create_lock = crdt_subscriptions::handle_reservation(
+            &state,
+            crdt_subscriptions::KIND_KV_STORE,
+            &create_topic,
+        )
+        .await;
+        let held = create_lock.lock().await;
+        let delete_task = tokio::spawn({
+            let state = Arc::clone(&state);
+            let topic = create_topic.clone();
+            async move { delete_kv_store(None, State(state), Path(topic)).await }
+        });
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        let create_task = tokio::spawn({
+            let state = Arc::clone(&state);
+            let group_id = create_group.clone();
+            async move {
+                create_group_kv_store(
+                    State(state),
+                    Path(group_id),
+                    Extension(owner_actor()),
+                    Json(CreateGroupStoreRequest {
+                        name: "wiki".to_string(),
+                    }),
+                )
+                .await
+            }
+        });
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        drop(held);
+
+        let (del_code, del_body) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), delete_task)
+                .await
+                .expect("delete_kv_store timed out")
+                .expect("delete task");
+        assert_eq!(del_code, StatusCode::OK, "{del_body:?}");
+        let (create_code, create_body) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), create_task)
+                .await
+                .expect("create_group_kv_store timed out")
+                .expect("create task");
+        assert_eq!(
+            create_code, StatusCode::CREATED,
+            "create_group_kv_store must reopen cleanly after delete without trampled-lease 500: {create_body:?}"
+        );
+        assert!(create_snapshot.exists());
+        assert!(state.kv_stores.read().await.contains_key(&create_topic));
+    }
+
+    #[tokio::test]
+    async fn delete_kv_store_does_not_trample_legacy_import_lease() {
+        let (state, _dir) = encrypted_store_test_state().await;
+        let import_group = "96".repeat(16);
+        seed_public_migration_group(&state, &import_group).await;
+        let (source_id, _source_handle) =
+            seed_legacy_page_source(&state, &import_group, "wiki").await;
+        let (_, listing) = list_legacy_page_imports(
+            State(Arc::clone(&state)),
+            Path((import_group.clone(), "wiki".to_string())),
+            Extension(owner_actor()),
+        )
+        .await;
+        let digest = listing.0["candidates"][0]["source_digest"]
+            .as_str()
+            .expect("source digest")
+            .to_string();
+        let (code, body) = create_group_kv_store(
+            State(Arc::clone(&state)),
+            Path(import_group.clone()),
+            Extension(owner_actor()),
+            Json(CreateGroupStoreRequest {
+                name: "wiki".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CREATED, "{body:?}");
+        let (import_store_id, import_topic) =
+            x0x::kv::encrypted::group_store_identity(&import_group, "wiki");
+        let import_snapshot = x0x::kv_snapshot_path(&state.kv_store_state_dir, &import_store_id);
+
+        let import_lock = crdt_subscriptions::handle_reservation(
+            &state,
+            crdt_subscriptions::KIND_KV_STORE,
+            &import_topic,
+        )
+        .await;
+        let held = import_lock.lock().await;
+        let delete_task = tokio::spawn({
+            let state = Arc::clone(&state);
+            let topic = import_topic.clone();
+            async move { delete_kv_store(None, State(state), Path(topic)).await }
+        });
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        let import_task = tokio::spawn({
+            let state = Arc::clone(&state);
+            let group_id = import_group.clone();
+            async move {
+                import_legacy_page_store(
+                    State(state),
+                    Path((group_id, "wiki".to_string(), source_id)),
+                    Extension(owner_actor()),
+                    Json(ImportLegacyStoreRequest {
+                        source_digest: digest,
+                        idempotency_key: "delete-then-import".to_string(),
+                    }),
+                )
+                .await
+            }
+        });
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        drop(held);
+
+        let (del_code, del_body) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), delete_task)
+                .await
+                .expect("delete_kv_store timed out")
+                .expect("delete task");
+        assert_eq!(del_code, StatusCode::OK, "{del_body:?}");
+        let (import_code, import_body) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), import_task)
+                .await
+                .expect("import_legacy_page_store timed out")
+                .expect("import task");
+        assert!(
+            import_code == StatusCode::OK || import_code == StatusCode::SERVICE_UNAVAILABLE,
+            "import_legacy_page_store must reopen cleanly after delete without trampled-lease 500: {import_code} {import_body:?}"
+        );
+        assert!(import_snapshot.exists());
+        assert!(state.kv_stores.read().await.contains_key(&import_topic));
     }
 }
 

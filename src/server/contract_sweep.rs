@@ -1,7 +1,7 @@
 #![cfg(test)]
 //! In-process API contract sweep with an independent per-route auth table.
 //!
-//! Covers all 272 routes in `x0x_api::api::ENDPOINTS` plus the 6 non-registry
+//! Covers all 274 routes in `x0x_api::api::ENDPOINTS` plus the 6 non-registry
 //! routes (`/gui/`, `/.well-known/agent-card.json`, and `/v1/*`) through the
 //! real `build_api_router` via `tower::ServiceExt::oneshot`.
 
@@ -461,10 +461,12 @@ const AUTH_TABLE: &[RouteContract] = &[
     r(ApiMethod::Get, "/task-lists/:id/tasks", OwnerAuth::SessionOrDurable, RiderAuth::TasksRead, QueryTokenRule::Forbidden, ResponseKind::Json, SideEffect::Safe),
     r(ApiMethod::Post, "/task-lists/:id/tasks", OwnerAuth::SessionOrDurable, RiderAuth::Scope(TASKS_WRITE_SCOPE), QueryTokenRule::Forbidden, ResponseKind::Json, SideEffect::Safe),
     r(ApiMethod::Patch, "/task-lists/:id/tasks/:tid", OwnerAuth::SessionOrDurable, RiderAuth::Scope(TASKS_WRITE_SCOPE), QueryTokenRule::Forbidden, ResponseKind::Json, SideEffect::Safe),
+    std_route(ApiMethod::Delete, "/task-lists/:id"),
 
     // ── Key-value stores ────────────────────────────────────────────────
     std_route(ApiMethod::Get, "/stores"),
     std_route(ApiMethod::Post, "/stores"),
+    std_route(ApiMethod::Delete, "/stores/:id"),
     std_route(ApiMethod::Post, "/stores/:id/join"),
     r(ApiMethod::Post, "/groups/:id/stores", OwnerAuth::SessionOrDurable, RiderAuth::ScratchGroupOpen, QueryTokenRule::Forbidden, ResponseKind::Json, SideEffect::Safe),
     std_route(ApiMethod::Get, "/groups/:id/stores/:app/legacy-imports"),
@@ -1098,9 +1100,9 @@ fn auth_table_covers_registry_and_non_registry_routes_and_matches_middleware_pre
         registry_keys.union(&non_registry_keys).cloned().collect();
     assert_eq!(
         table_keys, expected_all,
-        "AUTH_TABLE must match ENDPOINTS (272) + non-registry (6) = 278 routes exactly"
+        "AUTH_TABLE must match ENDPOINTS (274) + non-registry (6) = 280 routes exactly"
     );
-    assert_eq!(AUTH_TABLE.len(), 278);
+    assert_eq!(AUTH_TABLE.len(), 280);
 
     let sessions = auth::SessionStore::new(
         auth::SESSION_TOKEN_TTL,

@@ -34353,6 +34353,12 @@ impl TaskListHandle {
         self.sync.cancel_sync_and_drain().await;
     }
 
+    /// Cancel sync loops, drain any in-flight receive section, and unsubscribe
+    /// this list's gossip topics when no other local subscriber remains.
+    pub async fn cancel_sync_drain_and_unsubscribe(&self) {
+        self.sync.cancel_sync_drain_and_unsubscribe().await;
+    }
+
     /// Generate a fresh per-replica epoch at handle construction.
     ///
     /// Uses a CSPRNG incarnation nonce (64-bit random from `OsRng`) so a
@@ -36606,6 +36612,22 @@ impl KvStoreHandle {
             .and_then(kv::snapshot_fence::StoreOpenLease::begin_retire);
         self.sync.invalidate_secure_context();
         self.sync.cancel_sync_and_drain().await;
+        if let Some(retirement) = retirement {
+            retirement.complete();
+        }
+    }
+
+    /// Retire and drain this store, permanently revoke its snapshot
+    /// persistence, and unsubscribe its gossip topics when no other local
+    /// subscriber remains.
+    pub async fn retire_and_unsubscribe(&self) {
+        let retirement = self
+            .snapshot_lease
+            .as_ref()
+            .and_then(kv::snapshot_fence::StoreOpenLease::begin_retire);
+        self.sync.invalidate_secure_context();
+        self.sync.cancel_sync_drain_and_unsubscribe().await;
+        self.sync.revoke_persistence();
         if let Some(retirement) = retirement {
             retirement.complete();
         }

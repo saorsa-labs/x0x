@@ -3898,6 +3898,11 @@ enum StoreSub {
         #[arg(long, value_parser = ["publish"])]
         absent: Option<String>,
     },
+    /// Delete a local key-value store, unsubscribe its gossip topics, and remove local state.
+    Delete {
+        /// Store ID (topic).
+        store_id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3954,6 +3959,11 @@ enum TasksSub {
         /// Hex delegation digest (ADR-0040; see `tasks claim`).
         #[arg(long)]
         delegation: Option<String>,
+    },
+    /// Delete a local task list, unsubscribe its gossip topics, and remove local state.
+    Delete {
+        /// Task list ID (topic).
+        list_id: String,
     },
 }
 
@@ -6320,6 +6330,9 @@ async fn run(
                 key,
                 absent,
             }) => commands::store::rm(&client, &store_id, &key, absent.as_deref()).await,
+            Some(StoreSub::Delete { store_id }) => {
+                commands::store::delete(&client, &store_id).await
+            }
         },
         Commands::Tasks { sub } => match sub {
             None => commands::tasks::list(&client).await,
@@ -6365,6 +6378,7 @@ async fn run(
                 )
                 .await
             }
+            Some(TasksSub::Delete { list_id }) => commands::tasks::delete(&client, &list_id).await,
         },
         Commands::Upgrade {
             announce: true,
@@ -7102,6 +7116,7 @@ const TREE_SECTIONS: &[TreeSection] = &[
                     "store put          Write a value",
                     "store get          Read a value",
                     "store rm           Delete a key",
+                    "store delete       Delete a local store",
                 ],
             },
             TreeNode {
@@ -7113,6 +7128,7 @@ const TREE_SECTIONS: &[TreeSection] = &[
                     "tasks add          Add a task",
                     "tasks claim        Claim a task",
                     "tasks complete     Mark task as done",
+                    "tasks delete       Delete a local task list",
                 ],
             },
             TreeNode {

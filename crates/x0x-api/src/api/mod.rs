@@ -2307,6 +2307,15 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         retry_safe: false,
     },
     EndpointDef {
+        method: Method::Delete,
+        path: "/task-lists/:id",
+        cli_name: "tasks delete",
+        description: "Delete a local task list, unsubscribe its gossip topics, and remove local state",
+        category: "tasks",
+        request: RequestSpec::None,
+        retry_safe: true,
+    },
+    EndpointDef {
         method: Method::Get,
         path: "/task-lists/:id/tasks",
         cli_name: "tasks show",
@@ -2351,6 +2360,15 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "stores",
         request: RequestSpec::Fields(&[RequestField::body_as("name", true, "NAME"), RequestField::body_as("topic", true, "TOPIC"), RequestField::body("policy", false)]),
         retry_safe: false,
+    },
+    EndpointDef {
+        method: Method::Delete,
+        path: "/stores/:id",
+        cli_name: "store delete",
+        description: "Delete a local key-value store, unsubscribe its gossip topics, and remove local state",
+        category: "stores",
+        request: RequestSpec::None,
+        retry_safe: true,
     },
     EndpointDef {
         method: Method::Post,
