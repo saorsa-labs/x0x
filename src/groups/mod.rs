@@ -2650,12 +2650,16 @@ impl GroupInfo {
     ) {
         let now = now_millis();
         let admission_revision = self.state_revision;
-        let target_key = if self.members_v2.contains_key(&agent_id_hex) {
-            agent_id_hex.clone()
-        } else {
-            self.resolve_member_key(&agent_id_hex)
-                .map(str::to_owned)
-                .unwrap_or_else(|| agent_id_hex.clone())
+        let matching_live_or_banned: Vec<String> = self
+            .members_v2
+            .iter()
+            .filter(|(k, m)| k.eq_ignore_ascii_case(&agent_id_hex) && !m.is_removed())
+            .map(|(k, _)| k.clone())
+            .collect();
+        let target_key = match matching_live_or_banned.as_slice() {
+            [only] => only.clone(),
+            [] => agent_id_hex.clone(),
+            _ => return,
         };
         self.members_v2
             .entry(target_key)
@@ -2844,23 +2848,52 @@ impl GroupInfo {
     }
 
     /// Unban — transition Banned → Active (keeps current role).
+    /// When a live (`Active`/`Pending`) case-variant row already exists,
+    /// redundant `Banned` duplicates are transitioned to `Removed` so unban
+    /// never creates two live rows. When multiple `Banned` variants exist with
+    /// no live row, only the preferred key (lowercase exact match first) is
+    /// activated and the duplicates are transitioned to `Removed`.
     pub fn unban_member(&mut self, agent_id_hex: &str) {
-        let keys: Vec<String> = self
-            .members_v2
-            .keys()
-            .filter(|key| key.eq_ignore_ascii_case(agent_id_hex))
-            .cloned()
-            .collect();
+        let mut has_live = false;
+        let mut banned_keys = Vec::new();
+        for (key, m) in &self.members_v2 {
+            if !key.eq_ignore_ascii_case(agent_id_hex) {
+                continue;
+            }
+            match m.state {
+                GroupMemberState::Banned => banned_keys.push(key.clone()),
+                GroupMemberState::Removed => {}
+                GroupMemberState::Active
+                | GroupMemberState::Pending
+                | GroupMemberState::Unknown => has_live = true,
+            }
+        }
+        if banned_keys.is_empty() {
+            return;
+        }
+        let preferred_lower = agent_id_hex.to_ascii_lowercase();
+        let keep_key = if has_live {
+            None
+        } else {
+            banned_keys
+                .iter()
+                .find(|k| k.as_str() == preferred_lower)
+                .or_else(|| banned_keys.iter().find(|k| k.as_str() == agent_id_hex))
+                .or_else(|| banned_keys.first())
+                .cloned()
+        };
         let revision = self.state_revision;
         let now = now_millis();
-        for key in keys {
+        for key in banned_keys {
             if let Some(m) = self.members_v2.get_mut(&key) {
-                if m.state == GroupMemberState::Banned {
+                if keep_key.as_deref() == Some(key.as_str()) {
                     m.note_readmission(revision);
                     m.state = GroupMemberState::Active;
-                    m.updated_at = now;
-                    m.removed_by = None;
+                } else {
+                    m.state = GroupMemberState::Removed;
                 }
+                m.updated_at = now;
+                m.removed_by = None;
             }
         }
     }
@@ -3652,9 +3685,11 @@ mod tests {
         old_removed.agent_id = upper.clone();
         rejoin.members_v2.insert(upper.clone(), old_removed);
         rejoin.add_member(lower.clone(), GroupRole::Member, None, None);
-        assert_eq!(rejoin.members_v2.len(), 1);
-        assert!(rejoin.members_v2.contains_key(&upper));
+        assert_eq!(rejoin.members_v2.len(), 2);
+        assert!(rejoin.members_v2[&upper].is_removed());
+        assert!(rejoin.members_v2[&lower].is_active());
         assert!(rejoin.has_active_member(&lower));
+        assert_eq!(rejoin.resolve_member_key(&lower), Some(lower.as_str()));
 
         let mut single_upper =
             GroupInfo::new("T".into(), String::new(), agent(0xab), "cc".repeat(16));
@@ -3702,6 +3737,86 @@ mod tests {
         dup.set_member_role(&lower, GroupRole::Owner);
         assert_eq!(dup.members_v2[&lower].role, GroupRole::Member);
         assert_eq!(dup.members_v2[&upper].role, GroupRole::Admin);
+    }
+
+    #[test]
+    fn unban_member_collapses_duplicate_case_variants() {
+        let lower = hex::encode([0xabu8; 32]);
+        let upper = lower.to_ascii_uppercase();
+        assert_ne!(lower, upper);
+
+        // {lower: Active, UPPER: Banned} -> {lower: Active, UPPER: Removed}
+        let mut active_and_banned =
+            GroupInfo::new("T".into(), String::new(), agent(0xab), "aa".repeat(16));
+        let mut banned_upper = active_and_banned.members_v2[&lower].clone();
+        banned_upper.agent_id = upper.clone();
+        banned_upper.state = GroupMemberState::Banned;
+        banned_upper.role = GroupRole::Guest;
+        active_and_banned
+            .members_v2
+            .insert(upper.clone(), banned_upper);
+
+        active_and_banned.unban_member(&lower);
+        assert!(active_and_banned.members_v2[&lower].is_active());
+        assert!(active_and_banned.members_v2[&upper].is_removed());
+        assert!(!active_and_banned.is_banned(&lower));
+        assert!(active_and_banned.has_active_member(&lower));
+        assert_eq!(
+            active_and_banned.resolve_member_key(&lower),
+            Some(lower.as_str())
+        );
+
+        // {lower: Banned, UPPER: Banned} -> {lower: Active, UPPER: Removed}
+        let mut both_banned =
+            GroupInfo::new("T".into(), String::new(), agent(0xab), "bb".repeat(16));
+        both_banned.members_v2.get_mut(&lower).expect("lower").state = GroupMemberState::Banned;
+        let mut banned_upper = both_banned.members_v2[&lower].clone();
+        banned_upper.agent_id = upper.clone();
+        both_banned.members_v2.insert(upper.clone(), banned_upper);
+
+        both_banned.unban_member(&upper);
+        assert!(both_banned.members_v2[&lower].is_active());
+        assert!(both_banned.members_v2[&upper].is_removed());
+        assert!(!both_banned.is_banned(&lower));
+        assert!(both_banned.has_active_member(&lower));
+        assert_eq!(both_banned.resolve_member_key(&upper), Some(lower.as_str()));
+    }
+
+    #[test]
+    fn add_member_with_kem_ignores_exact_removed_when_non_canonical_row_exists() {
+        let lower = hex::encode([0xabu8; 32]);
+        let upper = lower.to_ascii_uppercase();
+        assert_ne!(lower, upper);
+
+        for existing_state in [
+            GroupMemberState::Active,
+            GroupMemberState::Pending,
+            GroupMemberState::Banned,
+        ] {
+            let mut info = GroupInfo::new("T".into(), String::new(), agent(0xab), "aa".repeat(16));
+            info.members_v2.get_mut(&lower).expect("lower").state = GroupMemberState::Removed;
+            let mut upper_row = info.members_v2[&lower].clone();
+            upper_row.agent_id = upper.clone();
+            upper_row.state = existing_state;
+            info.members_v2.insert(upper.clone(), upper_row);
+
+            info.add_member_with_kem(
+                lower.clone(),
+                GroupRole::Member,
+                None,
+                None,
+                Some("kem-key".into()),
+            );
+
+            assert!(info.members_v2[&lower].is_removed());
+            assert!(info.members_v2[&upper].is_active());
+            assert_eq!(
+                info.members_v2[&upper].kem_public_key_b64.as_deref(),
+                Some("kem-key")
+            );
+            assert!(info.has_active_member(&lower));
+            assert_eq!(info.resolve_member_key(&lower), Some(upper.as_str()));
+        }
     }
 
     #[test]
