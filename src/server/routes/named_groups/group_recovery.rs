@@ -4195,9 +4195,7 @@ async fn request_catchup_if_still_armed(
     }
     let still_armed = armed_admin_ata(state, &current)
         .await
-        .is_some_and(|active| {
-            active == *ata && s3::armed_gate_sequence(&active, &current).is_some()
-        });
+        .is_some_and(|active| active == *ata && active.signer_verified_on(&current));
     if still_armed {
         if let Some(raw) = parse_raw(&ata.fields.attested_by) {
             let _ = super::request_treekem_catchup_page(state, group_key, &AgentId(raw)).await;
@@ -16781,6 +16779,135 @@ mod tests {
                 reason: "segment_exhausted".to_string(),
             }),
             "non-final kept-chain segment must enter segment_exhausted rather than provisional_unverified"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn apply_kept_chain_demoted_signer_requests_no_catchup_page() -> anyhow::Result<()> {
+        let (state, _dir) = super::super::tests::secure_endpoint_test_state().await?;
+        let local = local_hex(&state);
+        let owner = x0x::identity::AgentKeypair::generate()?;
+        let owner_hex = hex::encode(owner.agent_id().as_bytes());
+        let signer = x0x::identity::AgentKeypair::generate()?;
+        let signer_hex = hex::encode(signer.agent_id().as_bytes());
+        let mut base = GroupInfo::new(
+            "kept-chain-demoted-signer".to_string(),
+            String::new(),
+            owner.agent_id(),
+            "7809".repeat(16),
+        );
+        base.add_member(
+            signer_hex.clone(),
+            x0x::groups::GroupRole::Admin,
+            Some(owner_hex.clone()),
+            None,
+        );
+        base.seal_commit(&owner, 1_000)?;
+        let key = base.mls_group_id.clone();
+        let stable = base.stable_group_id().to_string();
+        state
+            .named_groups
+            .write()
+            .await
+            .insert(key.clone(), base.clone());
+        assert!(matches!(
+            super::super::save_named_groups_checked(&state).await?,
+            super::super::AtomicWriteOutcome::Durable
+        ));
+
+        let mut ahead = base.clone();
+        ahead.set_member_role(&signer_hex, x0x::groups::GroupRole::Member);
+        ahead.seal_commit(&owner, 2_000)?;
+        ahead.name = "after-demotion".to_string();
+        ahead.seal_commit(&owner, 3_000)?;
+        let links = links_after(&base, &ahead);
+        assert_eq!(links.len(), 2);
+
+        let mut joined = ahead.clone();
+        joined.add_member(
+            local.clone(),
+            x0x::groups::GroupRole::Member,
+            Some(owner_hex.clone()),
+            None,
+        );
+        joined.seal_commit(&owner, 4_000)?;
+        let terminal = joined
+            .commit_log
+            .last()
+            .map(|entry| entry.commit.clone())
+            .ok_or_else(|| anyhow::anyhow!("terminal"))?;
+        let event = super::super::NamedGroupMetadataEvent::MemberAdded {
+            group_id: stable.clone(),
+            revision: terminal.revision,
+            actor: owner_hex.clone(),
+            agent_id: local.clone(),
+            display_name: None,
+            treekem_commit_b64: None,
+            treekem_welcome_b64: None,
+            welcome_ref: None,
+            treekem_epoch: None,
+            treekem_key_package_hash: None,
+            member_joined_recovery: None,
+            member_recovery_history: Vec::new(),
+            certificate_b64: None,
+            owner_mandate: None,
+            reseat_mandate: None,
+            roster_certificates_b64: Vec::new(),
+            commit: Some(terminal.clone()),
+        };
+
+        let served_json: Vec<Vec<u8>> = links
+            .iter()
+            .filter_map(|link| serde_json::to_vec(link).ok())
+            .collect();
+        let terminal_json = serde_json::to_vec(&event)?;
+        assert!(
+            update_sidecar(&state, &stable, |body| {
+                body.served_chain = served_json;
+                body.queued_terminal = Some(terminal_json);
+            })
+            .await
+        );
+
+        let all_links = links_after(&base, &joined);
+        let ata = sign_ata(&signer, &local, &base, &all_links)?;
+        assert!(ata.signer_verified_on(&base));
+        state
+            .named_group_test_recorders
+            .catchup_page_force_ok
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        arm_from_response(&state, &key, &base, ata.clone()).await;
+
+        let current = state
+            .named_groups
+            .read()
+            .await
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("record after mid-segment demotion"))?;
+        assert_eq!(
+            current.state_hash, links[0].commit.state_hash,
+            "the demoting link applies and the subsequent link stops"
+        );
+        assert!(
+            !ata.signer_verified_on(&current),
+            "signer must no longer be verified after the demoting link"
+        );
+        assert_eq!(
+            armed_admin_ata(&state, &current).await,
+            Some(ata),
+            "ATA remains armed on the intermediate head"
+        );
+        assert!(
+            state
+                .named_group_test_recorders
+                .catchup_page_sends
+                .lock()
+                .expect("sends")
+                .is_empty(),
+            "demoted signer must not receive a catch-up page request"
         );
         Ok(())
     }
