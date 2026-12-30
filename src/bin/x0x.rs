@@ -4680,13 +4680,7 @@ async fn run(
             return commands::mcp::run_stdio(name, api, label).await;
         }
         Commands::Service { sub } => {
-            let data_dir = match name {
-                Some(instance) => x0x_identity::storage::default_instance_dir(instance),
-                None => x0x_identity::storage::default_home_dir(),
-            }
-            .ok_or_else(|| {
-                anyhow::anyhow!("could not determine x0x home directory (set X0X_HOME or HOME)")
-            })?;
+            let data_dir = service_data_dir(name)?;
             return match sub {
                 ServiceSub::Add { url } => commands::service::add(&data_dir, url, format).await,
                 ServiceSub::List => commands::service::list(&data_dir, format),
@@ -7431,6 +7425,19 @@ async fn uninstall() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Data directory for the offline `x0x service` commands, which skip the
+/// `--name` validation in `DaemonClient::new`.
+fn service_data_dir(instance: Option<&str>) -> anyhow::Result<std::path::PathBuf> {
+    match instance {
+        Some(name) => {
+            x0x::cli::validate_instance_name(name)?;
+            x0x_identity::storage::default_instance_dir(name)
+        }
+        None => x0x_identity::storage::default_home_dir(),
+    }
+    .ok_or_else(|| anyhow::anyhow!("could not determine x0x home directory (set X0X_HOME or HOME)"))
+}
+
 // ── Purge ──────────────────────────────────────────────────────────────────
 
 async fn purge(instance: Option<&str>) -> anyhow::Result<()> {
@@ -9203,6 +9210,25 @@ mod tests {
     fn resolve_cli_show_parked_rejects_invalid_instance_name() {
         assert!(!resolve_cli_show_parked(Some("../evil")));
         assert!(!resolve_cli_show_parked(Some("a/b")));
+    }
+
+    #[test]
+    fn service_data_dir_rejects_invalid_instance_name() {
+        for name in ["../evil", "a/b", "a/../../tmp/evil", ""] {
+            let err = service_data_dir(Some(name)).expect_err(name);
+            assert!(err.to_string().contains("instance name"), "{name:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn service_data_dir_resolves_valid_instance_name() -> anyhow::Result<()> {
+        let dir = service_data_dir(Some("alice"))?;
+        assert_eq!(dir.file_name(), Some(std::ffi::OsStr::new(".x0x-alice")));
+        assert_eq!(
+            Some(dir),
+            x0x_identity::storage::default_instance_dir("alice")
+        );
+        Ok(())
     }
 
     #[test]

@@ -229,9 +229,13 @@ mod platform {
             .map_err(|e| format!("failed to launch macOS `{SECURITY_BIN}` binary: {e}"))?;
 
         if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(cmd_line.as_bytes())
-                .map_err(|e| format!("failed to write to macOS `{SECURITY_BIN}` stdin: {e}"))?;
+            if let Err(e) = stdin.write_all(cmd_line.as_bytes()) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "failed to write to macOS `{SECURITY_BIN}` stdin: {e}"
+                ));
+            }
         } else {
             return Err(format!("failed to open macOS `{SECURITY_BIN}` stdin"));
         }
@@ -328,9 +332,11 @@ mod platform {
             .map_err(|e| format!("failed to launch Linux `{SECRET_TOOL_BIN}` binary: {e}"))?;
 
         if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(secret_json.as_bytes())
-                .map_err(|e| format!("failed to write to `{SECRET_TOOL_BIN}` stdin: {e}"))?;
+            if let Err(e) = stdin.write_all(secret_json.as_bytes()) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed to write to `{SECRET_TOOL_BIN}` stdin: {e}"));
+            }
         } else {
             return Err(format!("failed to open `{SECRET_TOOL_BIN}` stdin"));
         }
