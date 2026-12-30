@@ -5402,6 +5402,8 @@ dependencies = [
  "futures-util",
  "hex",
  "hyper 0.14.32",
+ "icu_normalizer",
+ "icu_properties",
  "if-addrs 0.13.4",
  "libc",
  "postcard",

@@ -2500,6 +2500,50 @@ are delivered now) and `dm_standing`:
 | `blocked`, `revoked`, `machine_mismatch` | Refused |
 | `evidence_busy` | Not known yet; ask again |
 
+#### Derived display names on `GET /contacts`
+
+`GET /contacts` derives a display name on read for each contact without modifying
+its stored `label`, and returns four additive fields alongside the existing
+fields (including raw `label` and `self_name`):
+
+| Field | Type | Meaning |
+|---|---|---|
+| `display_name` | string | Always present. Sanitised chosen name, or the first 8 hex characters of `agent_id`. |
+| `name_source` | string | Open enum naming the source that supplied `display_name` (see below). Clients should handle unknown values gracefully. |
+| `name_conflict` | boolean | `true` when a claimed name clashes with another non-blocked contact or a local name. |
+| `name_qualifier` | string (optional) | Local owner petname for the contact's verified owner, when known; omitted when absent. |
+
+Precedence order for `name_source` (first non-empty sanitised source wins):
+
+| `name_source` | Meaning |
+|---|---|
+| `user_label` | `Contact.label` recorded as set by the local user (`POST /contacts` or `PATCH /contacts/:agent_id`). |
+| `legacy_label` | `Contact.label` stored without local or card provenance (for example before label provenance was recorded). Shown at user-label rank, reported separately as unconfirmed. |
+| `advertised` | Last verified V3 announce `self_name` from the contact's authority machine, persisted across discovery TTL expiry and restart in `contact-names.json` (contacts only; dropped on revocation or explicit clear). |
+| `own_machine` | Owner-signed `MachineNames` record (`display_name` for the daemon agent on that machine when set, else `machine_name`, formatted as `<machine_name> · <short_id>` when more than one own agent runs on the same machine) for a certified, enrolled, unrevoked own machine. |
+| `card` | `Contact.label` recorded as written from an imported agent card or accepted contact request. |
+| `group` | Raw `GroupMember.display_name` (never the hex fallback) from a non-withdrawn group where both the contact and the local agent are active members, tie broken by lowest group id. |
+| `hex` | First 8 lowercase hex characters of `agent_id`. |
+
+Every `display_name` (including user labels) has ANSI escapes, control
+characters, Unicode format/bidi characters and blank-looking invisible filler
+characters (such as Braille blank, Hangul fillers, Khmer inherent vowels and
+the combining grapheme joiner) stripped, whitespace collapsed, and UTF-8 length
+capped at 128 bytes on a character boundary; if nothing remains, derivation
+falls through to the next source. Stored labels are never rewritten.
+
+`name_conflict` compares claimed names (`advertised`, `card`, `group`,
+`legacy_label`) against each other and against local names (the local profile
+names, enrolled own-machine names, owner petnames and other non-blocked
+contacts' `user_label`s) after NFKC normalisation, format and invisible-filler
+stripping, and case-folding. Lookalike characters from different scripts (cross-script
+homoglyphs) are not fully caught. A `user_label`, `own_machine` name, or local
+name is never marked because of another contact's claim. Contacts sharing a
+verified owner or running on one of the user's own machines do not conflict
+with each other, and blocked contacts never cause conflict marks on others.
+Derived names are display-only and are never accepted as identifiers for
+routing, trust or DM admission.
+
 #### Contact requests
 
 A contact request asks an agent to connect. It carries the sender's signed card

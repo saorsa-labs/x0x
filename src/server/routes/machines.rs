@@ -245,6 +245,8 @@ pub(in crate::server) async fn add_machine(
             .unwrap_or(0),
         pinned: req.pinned,
     };
+    drop(store);
+    state.agent.seed_contact_name(&agent_id).await;
 
     (
         status,
@@ -342,6 +344,9 @@ pub(in crate::server) async fn pin_machine(
             store.add_machine(&agent_id, MachineRecord::new(machine_id, None));
             pinned = store.pin_machine(&agent_id, &machine_id);
         }
+    }
+    if pinned {
+        state.agent.seed_contact_name(&agent_id).await;
     }
 
     (
