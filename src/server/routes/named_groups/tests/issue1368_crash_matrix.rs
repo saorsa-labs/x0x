@@ -7,7 +7,7 @@
 //! - the seal (`persist_treekem_and_named_groups_atomic_locked`):
 //!   `.hsjournal`, legacy journal (the commit point), Home-Suite sidecar,
 //!   TreeKEM snapshot, `named_groups.json`, then the two journal deletes;
-//! - the rebind of a metadata-only change (`prepare_rebind_journal_for_groups`,
+//! - the rebind of a metadata-only change (`prepare_rebind_journal_for_record`,
 //!   `save_named_groups_store_checked`, `apply_rebind_journal_snapshot`):
 //!   `.hsjournal`, legacy journal, sidecar, `named_groups.json`, then the
 //!   sidecar journal apply, the snapshot and the two journal deletes.

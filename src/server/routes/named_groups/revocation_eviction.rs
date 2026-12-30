@@ -3548,6 +3548,7 @@ fn designated_send_outcome(
         | DmError::RecipientKeyInvalid(_)
         | DmError::AckSemanticsUnavailable(_)
         | DmError::IdempotencyConflict(_)
+        | DmError::RecipientRefusedPayload { .. }
         | DmError::Timeout { .. }
         | DmError::PeerLikelyOffline { .. }
         | DmError::PeerDisconnected { .. }

@@ -93,6 +93,13 @@ x0x grant revoke <GRANT_ID>    # withdraw a grant you issued
 
 Get `<GRANT_ID>` (64 hex characters) from `x0x grant list`.
 
+A renewal does not replace the old grant. The new grant names it in
+`supersedes`, and the old grant stays valid until it expires or you revoke it.
+
+If the other daemon refuses a grant for good, the command fails with `409` and
+a code. `recipient_store_full` means that it already holds too many grants that
+are still in force: revoke the ones that the other person no longer needs.
+
 `grant list` and `grant received` show every grant, including expired and
 revoked ones. Read the `status` field of each: `active`, `expired`,
 `revoked` or `not_yet_valid`. Only `active` grants work.

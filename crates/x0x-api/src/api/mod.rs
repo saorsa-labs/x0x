@@ -2755,6 +2755,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::body_json_doc("ttl_secs", false),
             RequestField::body_json_doc("deliver_to", false),
             RequestField::body_json_doc("include_names", false),
+            RequestField::body_json_doc("supersedes", false),
         ]),
         retry_safe: false,
     },
@@ -2771,7 +2772,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         method: Method::Post,
         path: "/grants/:id/renew",
         cli_name: "grant renew",
-        description: "Renew an issued share grant: sign a new grant with the same grantee, agents and caps, valid from now (at most 90 days), and deliver it",
+        description: "Renew an issued share grant: sign a new grant with the same grantee, agents and caps, valid from now (at most 90 days), that names the old one in `supersedes`, and deliver it. The old grant stays valid to its own expiry",
         category: "grants",
         request: RequestSpec::Fields(&[
             RequestField::body("ttl_secs", false),

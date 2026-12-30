@@ -431,12 +431,19 @@ impl CapabilityRegistry {
     /// whether or not a client subscribes.
     pub const TYPING_INDICATORS_V1: u64 = 1 << 32;
 
+    /// XX-312 G3: understands the `x0x-sharegrant-v3\0` typed route (the v1
+    /// grant, the optional ADR 0079 names section, and an owner-signed
+    /// `supersedes` link to the grant it renews). Route-gated. Senders use
+    /// v3 only toward a recipient whose current verified advert sets this
+    /// bit; any other recipient gets the grant as v1 or v2, without the link.
+    pub const SHARE_GRANT_SUPERSEDES_V1: u64 = 1 << 33;
+
     /// The routes supported by every receiver of this release.
     /// Route-gated bits (`grant_revocation_push_v1`,
     /// `join_request_outcome_v1`, `join_request_head_v1`, `data_read_v1`,
     /// `data_write_v1`, `wire_v4_envelope`, `negentropy_sync_v1`,
-    /// `leaf_filter_lightpush_v1`) are NOT here: they are added per
-    /// daemon by [`Self::advertised`] from the typed routes the DM inbox
+    /// `leaf_filter_lightpush_v1`, `share_grant_supersedes_v1`) are NOT here:
+    /// they are added per daemon by [`Self::advertised`] from the typed routes the DM inbox
     /// actually registered, so a library embedder that never wires the route
     /// never advertises the bit.
     pub const fn current() -> Self {
@@ -487,6 +494,8 @@ impl CapabilityRegistry {
             let prefix = prefix.as_ref();
             if prefix == crate::revocation_push::GRANT_REVOCATION_PUSH_PREFIX {
                 registry.bits |= Self::GRANT_REVOCATION_PUSH_V1;
+            } else if prefix == crate::share_grant::supersedes::SHARE_GRANT_V3_DM_PREFIX {
+                registry.bits |= Self::SHARE_GRANT_SUPERSEDES_V1;
             } else if prefix == crate::groups::join_outcome::JOIN_REQUEST_OUTCOME_DM_PREFIX {
                 registry.bits |= Self::JOIN_REQUEST_OUTCOME_V1 | Self::JOIN_REQUEST_HEAD_V1;
             } else if prefix == crate::share_grant::data_read::DATA_READ_REQUEST_DM_PREFIX {
@@ -547,6 +556,8 @@ impl CapabilityRegistry {
             Some((Self::SHARE_GRANT_V1, "share_grant_v1"))
         } else if payload.starts_with(crate::share_grant::names::SHARE_GRANT_V2_DM_PREFIX) {
             Some((Self::SHARE_GRANT_NAMES_V1, "share_grant_names_v1"))
+        } else if payload.starts_with(crate::share_grant::supersedes::SHARE_GRANT_V3_DM_PREFIX) {
+            Some((Self::SHARE_GRANT_SUPERSEDES_V1, "share_grant_supersedes_v1"))
         } else if payload.starts_with(b"X0X-GROUP-PREDECESSOR-RELAY-V1\n") {
             Some((Self::PREDECESSOR_OFFER_V1, "predecessor_offer_v1"))
         } else if payload.starts_with(crate::groups::eviction::EVICTION_HANDOFF_PREFIX) {
@@ -606,6 +617,10 @@ impl CapabilityRegistry {
         }
     }
 
+    /// Bits below this keep the no-advert rule they shipped with; this bit and
+    /// above never send without an advert.
+    pub(crate) const FIRST_FAIL_CLOSED_BIT: u64 = 1 << 30;
+
     /// What a send that needs `bit` does while the recipient has no current
     /// verified advert.
     ///
@@ -613,16 +628,16 @@ impl CapabilityRegistry {
     /// closed unless it is listed here: a peer that predates the bit would
     /// take the typed payload as an ordinary DM.
     pub(crate) const fn without_advert(bit: u64) -> WithoutAdvert {
-        const FIRST_FAIL_CLOSED_BIT: u64 = 1 << 30;
         match bit {
             Self::OWNER_RIDER_DM_V1 | Self::CERT_DISCLOSURE_V1 => WithoutAdvert::Pending,
             Self::WIRE_V4_ENVELOPE | Self::NEGENTROPY_SYNC_V1 | Self::LEAF_FILTER_LIGHTPUSH_V1 => {
                 WithoutAdvert::Unavailable
             }
-            Self::SHARE_GRANT_V1 | Self::SHARE_GRANT_NAMES_V1 | Self::PREDECESSOR_OFFER_V1 => {
-                WithoutAdvert::HeldObligation
-            }
-            _ if bit < FIRST_FAIL_CLOSED_BIT => WithoutAdvert::Send,
+            Self::SHARE_GRANT_V1
+            | Self::SHARE_GRANT_NAMES_V1
+            | Self::SHARE_GRANT_SUPERSEDES_V1
+            | Self::PREDECESSOR_OFFER_V1 => WithoutAdvert::HeldObligation,
+            _ if bit < Self::FIRST_FAIL_CLOSED_BIT => WithoutAdvert::Send,
             _ => WithoutAdvert::Unavailable,
         }
     }
@@ -987,6 +1002,23 @@ pub enum DmAckOutcome {
     /// envelope, so a v1-only peer — which never sends one — can never receive
     /// a variant it cannot decode.
     IdempotencyConflict { reason: String },
+    /// The recipient's typed-payload handler read the payload and refused it
+    /// for good; sending the same bytes again gets the same answer. Not
+    /// [`Self::RejectedByPolicy`]: the sender is accepted, this payload is
+    /// not. `code` is a machine-readable reason owned by the payload's
+    /// protocol (for a share grant,
+    /// [`crate::share_grant::GrantRefusal`]).
+    ///
+    /// Sent only to a sender the recipient accepts
+    /// ([`crate::trust::TrustDecision::Accept`]) and never under
+    /// `silent_reject`. Anyone else gets no ACK.
+    ///
+    /// **Wire compatibility:** appended last (variant 4), so every earlier
+    /// index is unchanged. A peer that does not know it cannot decode this
+    /// one ACK envelope: it counts and drops it and waits out its ACK
+    /// timeout, exactly as when the ACK was withheld. Every message is its
+    /// own envelope, so nothing else is affected.
+    PayloadRefused { code: String },
 }
 
 // ─── Origin-machine attestation (issue #213) ──────────────────────────────
@@ -1417,6 +1449,14 @@ pub enum DmError {
     /// upgrading" when the truth was "your client reused an idempotency key".
     #[error("logical request already bound to different content: {0}")]
     IdempotencyConflict(String),
+
+    /// The recipient accepts this sender but refused this typed payload for
+    /// good ([`DmAckOutcome::PayloadRefused`]). Do not retry the same bytes.
+    #[error("recipient refused the payload: {code}")]
+    RecipientRefusedPayload {
+        /// Machine-readable reason, owned by the payload's protocol.
+        code: String,
+    },
 
     /// No application-layer ACK received within the retry budget. The DM
     /// MAY or may not have been delivered; the sender cannot distinguish.

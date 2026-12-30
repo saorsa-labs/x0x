@@ -342,7 +342,7 @@ async fn pushed_revoke_parks_at_the_outbox_gate_until_the_in_flight_send_ends() 
     let step = outbox.step(due, &receiver.set, |_recipient, _payload, _id| async {
         entered.store(true, Ordering::SeqCst);
         release.notified().await;
-        Ok(())
+        Ok::<(), String>(())
     });
     tokio::pin!(step);
     assert!(step.as_mut().now_or_never().is_none());

@@ -18,11 +18,7 @@ curl -X POST "http://$API/stores/team-config/join" -H "Authorization: Bearer $TO
   -H "Content-Type: application/json" -d '{"expected_owner":"<owner agent_id>"}'
 ```
 
-**Group-scoped encrypted stores** use a separate route from ordinary `/stores`;
-ordinary stores keep their creation policy. The caller uses the durable or
-session bearer and must be an active member; rider tokens are denied by the
-ADR-0039 route fence. The store is encrypted for `MlsEncrypted` groups (GSS or
-TreeKEM), or signed plaintext for `SignedPublic` groups:
+**Group-scoped encrypted stores** use a separate route from ordinary `/stores` (which keep their creation policy). Callers use durable or session bearer and must be active members; rider tokens are denied by the ADR-0039 fence. `MlsEncrypted` groups (GSS or TreeKEM) get encrypted stores; `SignedPublic` groups get signed plaintext:
 
 ```bash
 curl -X POST "http://$API/groups/<group_id>/stores" \
@@ -33,29 +29,13 @@ curl -X POST "http://$API/groups/<group_id>/stores" \
 #         "epoch":1,"checkpoint_available":false,"ownership":{...}}
 ```
 
-Opening the same name is idempotent and returns 200 with the same metadata. Empty
-names or an unsupported group policy/plane return 400; a missing group is 404;
-a non-member is 403; a rider token is also 403 at middleware before this handler
-(the handler retains its group-grant check as defense in depth); a withdrawn group
-is 409. Creating a new handle also returns 409 when the local shared secret is
-missing. Reopening an existing handle can return 200 with `epoch: 0` if the
-secure context is unavailable; metadata success does not prove the store is ready
-for use. Rekey refreshes the secure context and its reported
-`epoch`; leaving, removing, or withdrawing the group invalidates and retires its
-handles, so later store activity fails closed. This route creates a group-bound
-encrypted store; it does not change the behavior or encryption of an existing
-ordinary `/stores` record. See the [encrypted-store API design](https://github.com/saorsa-labs/x0x/blob/main/docs/design/encrypted-kvstore.md#api-shape) and [full API reference](https://github.com/saorsa-labs/x0x/blob/main/docs/api-reference.md).
+Reopening the same name is idempotent (`200`). Errors: `400` empty name or unsupported group policy/plane; `404` missing group; `403` non-member or rider token (middleware + handler defense in depth); `409` withdrawn group or missing local shared secret on create. Reopening can return `200` with `epoch: 0` if secure context is unavailable (metadata success does not prove readiness). Rekey refreshes context/`epoch`; leaving, removing, or withdrawing the group retires handles (later activity fails closed). Existing ordinary `/stores` records are unchanged. See [encrypted-store API design](https://github.com/saorsa-labs/x0x/blob/main/docs/design/encrypted-kvstore.md#api-shape) and [API reference](https://github.com/saorsa-labs/x0x/blob/main/docs/api-reference.md).
 
-Claims are advisory (never exclusive); `fence_token` fences your own local replica across restarts. Task ownership transfer rides ADR-0040 delegation (claiming ≠ ownership).
+Claims are advisory (never exclusive); `fence_token` fences your local replica across restarts. Ownership transfer rides ADR-0040 delegation (claiming ≠ ownership).
 
-A claim/complete against a task absent from THIS replica right now returns a
-retryable `404 {"error":"task_not_found","retryable":true,...}` (with the
-current `fence_token`), not a 500: during convergence a task a read just saw
-can be transiently absent (a stale bootstrap full-serve pruned it before its
-re-delivery merged), or it was deleted elsewhere / never existed. Re-read the
-list and retry, or conclude it is gone.
+Claim/complete on an absent task returns retryable `404 {"error":"task_not_found","retryable":true,...}` (with current `fence_token`), not `500`: during convergence a task can be transiently absent or deleted elsewhere. Re-read and retry, or conclude it is gone.
 
-**Joining a task list from another machine = create a list with the SAME topic.** There is no join verb for task lists: the list id derives from the topic alone (`TaskListId::from_topic`), so another machine runs `x0x tasks create <any-name> <same-topic>` and its replica converges via the state-sync side channel (cold-start bootstrap, then deltas). A plain `x0x subscribe <topic>` does NOT materialize the list — without the create, no replica exists to answer the bootstrap. KV stores are the contrast: they DO have a join verb (`POST /stores/:id/join`, anchored on the owner's agent_id).
+**Joining a task list = create with the SAME topic.** There is no join verb (`TaskListId::from_topic`): another machine runs `x0x tasks create <any-name> <same-topic>` and converges via state-sync. Plain `x0x subscribe <topic>` does NOT materialize a replica. Contrast KV stores, which use `POST /stores/:id/join` anchored on the owner's `agent_id`.
 
 
 #### Group Wiki/Web stores
@@ -207,27 +187,11 @@ x0x history stats                                 # GET /history/stats
 x0x history purge "dm:<agent_hex>"                # DELETE /history?scope= — destructive LOCAL purge
 ```
 
-**Discovery (issue #275).** Start from `x0x history scopes` when you do not
-already hold a scope string. Each row is `scope` (canonical),
-`scope_kind`/`scope_id` (the stored columns), `rows`, and
-`newest_seen_at_ms`, ordered by `(scope_kind, scope_id)`. Page with
-`--after-scope <canonical>` from the previous response's
-`next_after_scope`; `--limit` defaults to 100 and clamps to 500. Only
-scopes with **retained** rows appear, and counts are of retained rows only —
-retention and `history purge` shrink them and can remove a scope entirely.
-This describes local storage, never network completeness.
+**Discovery (#275).** Use `x0x history scopes` when you lack a scope string: returns `scope`, `scope_kind`/`scope_id`, `rows`, `newest_seen_at_ms` ordered by `(scope_kind, scope_id)`. Page via `--after-scope <canonical>` (`next_after_scope`); `--limit` defaults to 100 (max 500). Only scopes with retained rows appear — retention/`history purge` shrink counts and can remove scopes; this reflects local storage, not network completeness.
 
-`history search` has two forms, told apart by argument **count**: two
-positionals keep the legacy per-scope search, one positional searches every
-retained scope. Both paginate on the same rowid keyset as `history list`
-(`--before-id` in, `next_before_id` out). A malformed `--scope`/`SCOPE`
-is still `400`, and an empty query is still `400`.
+`history search` distinguishes forms by arg count: two positionals search one scope, one searches all retained scopes. Both paginate via `--before-id` / `next_before_id`; malformed scope or empty query returns `400`.
 
-**Auth:** `GET /history/search` and `GET /history/scopes` are **owner-only**.
-The ADR-0039 rider allowlist admits `GET /history` and nothing else under
-`/history`, so a rider token gets `403` on both — cross-scope results and
-per-scope counts never reach a rider. Rider `GET /history` is unchanged:
-granted `group:` scopes only, limit clamped to 100.
+**Auth:** `GET /history/search` and `GET /history/scopes` are **owner-only** (riders get `403` under ADR-0039). Rider `GET /history` stays limited to granted `group:` scopes (limit clamped to 100).
 
 Encrypted-group symphony lists use the topic `x0x.group.<group_id>.symphony.<list_id>` and seal deltas with the group key (#895).
 
