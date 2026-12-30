@@ -4320,8 +4320,8 @@ async fn run(
         Commands::Start { config, foreground } => {
             if data_dir_override.is_some() {
                 anyhow::bail!(
-                    "x0x start does not manage a daemon specified with --data-dir; start \
-                     `x0xd --data-dir <PATH>` directly or pass a config file"
+                    "x0x start does not manage a daemon specified with --data-dir; set \
+                     `data_dir` in a TOML config file and run `x0xd --config <FILE>`"
                 );
             }
             return commands::lifecycle::start(name, config.as_deref(), *foreground).await;
@@ -4438,16 +4438,54 @@ async fn run(
                         "--dump-request prints POST /agent/user-id; --phrase, --recover, --rotate-owner and --from-seed-stdin have no request to print"
                     );
                 }
-                let mut tty_secret = commands::recovery_io::TtySecretPrompter;
-                let stdin_seed: Option<zeroize::Zeroizing<String>> = if *from_seed_stdin
-                    && path.is_none()
-                    && !*rotate_owner
-                    && commands::user_id::daemon_running_with_data_dir(data_dir_override, name)
-                {
-                    Some(commands::user_id::read_seed_hex_once(&mut tty_secret)?)
+                let non_empty_data_dir = data_dir_override.filter(|p| !p.as_os_str().is_empty());
+                let override_live =
+                    non_empty_data_dir.is_some_and(commands::user_id::daemon_live_in_data_dir);
+                let default_live = commands::user_id::daemon_live_for_instance(name);
+                let distinct_override = non_empty_data_dir
+                    .is_some_and(|dir| !commands::user_id::same_data_dir_as_instance(dir, name));
+                let selected_live = if non_empty_data_dir.is_some() {
+                    override_live
                 } else {
-                    None
+                    default_live
                 };
+                let any_live = override_live || default_live;
+                let local_only_flow = *phrase || *recover || *rotate_owner;
+                if !dump_request
+                    && path.is_none()
+                    && non_empty_data_dir.is_some()
+                    && any_live
+                    && (!override_live || local_only_flow)
+                {
+                    let name_sel = commands::user_id::format_stop_selector(None, name);
+                    let dir_sel = commands::user_id::format_stop_selector(non_empty_data_dir, name);
+                    if default_live && !override_live {
+                        anyhow::bail!(
+                            "cannot write the shared owner key locally while x0xd is running in \
+                             the default data directory and the --data-dir daemon is stopped; \
+                             stop it first with `x0x{name_sel} stop` or omit --data-dir to create \
+                             via the running daemon"
+                        );
+                    }
+                    if default_live && override_live && distinct_override {
+                        anyhow::bail!(
+                            "cannot write the shared owner key locally while x0xd is running in \
+                             both the default data directory and --data-dir; stop both first with \
+                             `x0x{name_sel} stop` and `x0x{dir_sel} stop`"
+                        );
+                    }
+                    anyhow::bail!(
+                        "cannot write the shared owner key locally while the --data-dir x0xd \
+                         daemon is running; stop it first with `x0x{dir_sel} stop`"
+                    );
+                }
+                let mut tty_secret = commands::recovery_io::TtySecretPrompter;
+                let stdin_seed: Option<zeroize::Zeroizing<String>> =
+                    if *from_seed_stdin && path.is_none() && !*rotate_owner && selected_live {
+                        Some(commands::user_id::read_seed_hex_once(&mut tty_secret)?)
+                    } else {
+                        None
+                    };
                 let online_eligible = path.is_none()
                     && !*phrase
                     && !*recover
@@ -4457,10 +4495,7 @@ async fn run(
                 // path would send, without needing a running daemon; the
                 // optional local output PATH is not a request field, so the
                 // parity harness's dummy positional does not suppress it.
-                if dump_request
-                    || (online_eligible
-                        && commands::user_id::daemon_running_with_data_dir(data_dir_override, name))
-                {
+                if dump_request || (online_eligible && selected_live) {
                     // Neither failure may fall through to the local write.
                     let online = if dump_request {
                         DaemonClient::new_dump(api, format).context("--dump-request failed")?
@@ -4495,7 +4530,8 @@ async fn run(
                                 None => commands::user_id::default_user_key_path()?,
                             };
                             let restart_required =
-                                resp["requires_restart"].as_bool().unwrap_or(false);
+                                resp["requires_restart"].as_bool().unwrap_or(false)
+                                    || (distinct_override && default_live);
                             match format {
                                 OutputFormat::Json => {
                                     let mut obj = resp.clone();
@@ -4533,8 +4569,15 @@ async fn run(
                             }
                             return Ok(());
                         }
-                        // Older daemon without the endpoint: local write.
-                        Ok((404 | 405, _)) => {}
+                        // Older daemon without the endpoint: local write only
+                        // when no `--data-dir` override is active.
+                        Ok((404 | 405, _)) if non_empty_data_dir.is_none() => {}
+                        Ok((404 | 405, _)) => {
+                            anyhow::bail!(
+                                "the --data-dir daemon is running but does not support POST \
+                                 /agent/user-id; not writing the key locally while a daemon runs"
+                            );
+                        }
                         Ok((status, resp)) => {
                             let err = resp["error"].as_str().unwrap_or("unknown error");
                             let detail = resp["detail"].as_str().unwrap_or("");
@@ -4630,8 +4673,7 @@ async fn run(
                 };
                 // x0xd loads the key only at start-up, so say
                 // when a running daemon needs a restart, and ask for a backup.
-                let running =
-                    commands::user_id::daemon_running_with_data_dir(data_dir_override, name);
+                let running = default_live || override_live;
                 let recovered_user_id = if source == x0x_identity::profile::KeySource::RecoverPhrase
                 {
                     let owner_path = x0x_identity::profile::OwnerProfile::path_for_key(&resolved);

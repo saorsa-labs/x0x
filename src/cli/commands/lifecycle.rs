@@ -326,7 +326,7 @@ pub async fn stop_local(
                 }
             }
         }
-        let client = DaemonClient::new_with_data_dir(name, None, data_dir_override, format)?;
+        let client = DaemonClient::new(name, None, format)?;
         return stop(&client).await;
     }
     run_x0xd(args).await

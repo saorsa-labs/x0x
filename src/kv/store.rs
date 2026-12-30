@@ -10611,7 +10611,6 @@ mod tests {
             .added
             .insert(own_key.clone(), (kv_entry(&own_key, b"ok"), (peer(1), 1)));
 
-        // Anonymous writer -> Rejected(AnonymousWriter).
         assert_eq!(
             store
                 .merge_delta_with_outcome(&own_delta, peer(1), None)
@@ -10620,7 +10619,6 @@ mod tests {
         );
         assert_eq!(store.current_version(), 0);
 
-        // Inconsistent entry -> Rejected(InconsistentEntry).
         let mut bad_entry = kv_entry(&own_key, b"ok");
         bad_entry.content_hash = [0xff; 32];
         let mut inconsistent = KvStoreDelta::new(1);
@@ -10635,7 +10633,6 @@ mod tests {
         );
         assert_eq!(store.current_version(), 0);
 
-        // Ambiguous (same key in added and updated) -> Rejected(AmbiguousDelta).
         let mut ambiguous = own_delta.clone();
         ambiguous
             .updated
@@ -10648,7 +10645,6 @@ mod tests {
         );
         assert_eq!(store.current_version(), 0);
 
-        // Foreign-only keys with no name update -> Rejected(UnauthorizedWriter).
         let foreign_key = hex_key(&other, Some("profile"));
         let mut foreign_delta = KvStoreDelta::new(1);
         foreign_delta.added.insert(
@@ -10663,8 +10659,6 @@ mod tests {
         );
         assert_eq!(store.current_version(), 0);
 
-        // Real full_delta() from a holder that holds only foreign keys carries
-        // name_update: name merges, foreign keys drop, and outcome is MetadataOnly.
         let mut foreign_holder = KvStore::new_self_keyed(*store.id(), String::new());
         foreign_holder.update_name("relayed-name".to_string(), peer(2));
         foreign_holder
@@ -10686,7 +10680,6 @@ mod tests {
         assert_eq!(store.name(), "relayed-name");
         assert!(store.get(&foreign_key).is_none());
 
-        // Valid own-prefix delta -> Applied.
         assert_eq!(
             store
                 .merge_delta_with_outcome(&own_delta, peer(1), Some(&writer))

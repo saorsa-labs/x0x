@@ -185,7 +185,6 @@ pub fn split_cli_notice_after_apply(
     split_cli_notice_after_apply_with_data_dir(response, None, name, api)
 }
 
-/// [`split_cli_notice_after_apply`] honoring an explicit `--data-dir` override.
 pub fn split_cli_notice_after_apply_with_data_dir(
     response: &serde_json::Value,
     data_dir_override: Option<&Path>,
@@ -340,7 +339,6 @@ pub async fn run(
     run_with_data_dir(None, check_only, force, instance, api).await
 }
 
-/// [`run`] honoring an explicit `--data-dir` override.
 pub async fn run_with_data_dir(
     data_dir_override: Option<&Path>,
     check_only: bool,
@@ -414,7 +412,6 @@ struct ObservedDaemon {
     split: SplitView,
 }
 
-/// Daemon selected by `--data-dir` / `--name` / `--api`, as `run` observes it.
 async fn observe_selected_daemon(
     data_dir_override: Option<&Path>,
     instance: Option<&str>,

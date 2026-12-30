@@ -9181,7 +9181,6 @@ pub fn setup(target: &str, remove: bool) -> Result<()> {
     setup_with_data_dir(None, target, remove)
 }
 
-/// [`setup`] honoring an explicit `--data-dir` override.
 pub fn setup_with_data_dir(
     data_dir_override: Option<&Path>,
     target: &str,

@@ -90,6 +90,9 @@ fn serve(mut stream: TcpStream, tag: &str, sink: &Mutex<Vec<Seen>>) {
             }
         }
     }
+    if header_end.is_none() || path.is_empty() {
+        return;
+    }
     sink.lock().expect("mock lock").push(Seen {
         path: path.clone(),
         auth,
@@ -305,10 +308,26 @@ fn data_dir_refused_by_supervisor_and_destructive_commands() {
     let scratch = Scratch::new(&default_mock.addr, &custom_mock.addr);
     let custom = scratch.custom_data_dir.to_string_lossy().to_string();
 
+    let start_out = scratch.run(&["--data-dir", &custom, "start"], true);
+    assert!(
+        !start_out.status.success(),
+        "expected failure for start --data-dir, stdout={}",
+        String::from_utf8_lossy(&start_out.stdout)
+    );
+    let start_stderr = String::from_utf8_lossy(&start_out.stderr);
+    assert!(start_stderr.contains("--data-dir"), "{start_stderr}");
+    assert!(
+        start_stderr.contains("x0xd --config") && start_stderr.contains("data_dir"),
+        "start refusal must advise configuring data_dir with x0xd --config: {start_stderr}"
+    );
+    assert!(
+        !start_stderr.contains("x0xd --data-dir"),
+        "start refusal must not suggest nonexistent x0xd --data-dir flag: {start_stderr}"
+    );
+
     let cases: &[&[&str]] = &[
         &["--data-dir", &custom, "stop", "--for-good"],
         &["--data-dir", &custom, "restart"],
-        &["--data-dir", &custom, "start"],
         &["--data-dir", &custom, "autostart"],
         &["--data-dir", &custom, "purge"],
         &["--data-dir", &custom, "uninstall"],
@@ -358,7 +377,6 @@ fn data_dir_targets_custom_daemon_for_stop_doctor_and_user_id_create() {
     let scratch = Scratch::new(&default_mock.addr, &custom_mock.addr);
     let custom = scratch.custom_data_dir.to_string_lossy().to_string();
 
-    // Plain `x0x --data-dir <custom> stop` sends POST /shutdown to custom only.
     let stop_out = scratch.run(&["--data-dir", &custom, "stop"], true);
     assert!(
         stop_out.status.success(),
@@ -373,7 +391,6 @@ fn data_dir_targets_custom_daemon_for_stop_doctor_and_user_id_create() {
         "stop with --data-dir must not contact default daemon"
     );
 
-    // `x0x --data-dir <custom> doctor --json` probes custom only.
     let doctor_out = scratch.run(&["--data-dir", &custom, "--json", "doctor"], true);
     assert!(
         !doctor_out.stdout.is_empty(),
@@ -393,8 +410,6 @@ fn data_dir_targets_custom_daemon_for_stop_doctor_and_user_id_create() {
         "doctor with --data-dir must not contact default daemon"
     );
 
-    // `x0x --data-dir <custom> user-id create` with default daemon down still detects
-    // the running custom daemon via custom/api.port and sends POST /agent/user-id to it.
     let _ = std::fs::remove_file(scratch.data_base.join("x0x").join("api.port"));
     let uid_out = scratch.run(
         &["--data-dir", &custom, "--json", "user-id", "create"],
@@ -411,5 +426,139 @@ fn data_dir_targets_custom_daemon_for_stop_doctor_and_user_id_create() {
     assert!(
         default_mock.requests().is_empty(),
         "user-id create with --data-dir must not contact default daemon"
+    );
+}
+
+#[test]
+fn data_dir_live_default_daemon_blocks_adopt_and_create_when_override_stopped() {
+    let default_mock = Mock::start("default-daemon");
+    let custom_mock = Mock::start("custom-daemon");
+    let scratch = Scratch::new(&default_mock.addr, &custom_mock.addr);
+    let stopped_dir = scratch.home.join("stopped-override");
+    let stopped = stopped_dir.to_string_lossy().to_string();
+    let custom = scratch.custom_data_dir.to_string_lossy().to_string();
+
+    let source_key = scratch.home.join("other-user.key");
+    let source_key_arg = source_key.to_string_lossy().to_string();
+    let gen_source = scratch.run(&["user-id", "create", &source_key_arg], true);
+    assert!(
+        gen_source.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gen_source.stderr)
+    );
+    let source_bytes = std::fs::read(&source_key).expect("read source key");
+
+    let create_out = scratch.run(
+        &["--data-dir", &stopped, "--json", "user-id", "create"],
+        true,
+    );
+    assert!(
+        !create_out.status.success(),
+        "user-id create with live default daemon and stopped --data-dir must fail: stdout={}",
+        String::from_utf8_lossy(&create_out.stdout)
+    );
+    let create_stderr = String::from_utf8_lossy(&create_out.stderr);
+    assert!(create_stderr.contains("x0x stop"), "{create_stderr}");
+    assert!(
+        !scratch.x0x_home.join("user.key").exists(),
+        "must not write user.key locally while default daemon is live"
+    );
+    assert!(
+        default_mock.requests().is_empty(),
+        "must not hit default daemon when --data-dir targets stopped dir"
+    );
+
+    let default_port_file = scratch.data_base.join("x0x").join("api.port");
+    let default_port_contents = std::fs::read_to_string(&default_port_file).expect("read port");
+    std::fs::remove_file(&default_port_file).expect("remove default port");
+    let seed_out = scratch.run(&["user-id", "create"], true);
+    assert!(
+        seed_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&seed_out.stderr)
+    );
+    let original_key = std::fs::read(scratch.x0x_home.join("user.key")).expect("original key");
+    let original_owner =
+        std::fs::read(scratch.x0x_home.join("owner.json")).expect("original owner");
+    assert_ne!(original_key, source_bytes);
+
+    std::fs::write(&default_port_file, &default_port_contents).expect("restore default port");
+    let adopt_stopped_out = scratch.run(
+        &[
+            "--data-dir",
+            &stopped,
+            "user-id",
+            "adopt",
+            &source_key_arg,
+            "--yes",
+        ],
+        true,
+    );
+    assert!(
+        !adopt_stopped_out.status.success(),
+        "adopt with live default daemon and stopped --data-dir must fail: stdout={}",
+        String::from_utf8_lossy(&adopt_stopped_out.stdout)
+    );
+    let adopt_stopped_stderr = String::from_utf8_lossy(&adopt_stopped_out.stderr);
+    assert!(
+        adopt_stopped_stderr.contains("`x0x stop`"),
+        "{adopt_stopped_stderr}"
+    );
+    assert_eq!(
+        std::fs::read(scratch.x0x_home.join("user.key")).expect("key unchanged"),
+        original_key
+    );
+    assert_eq!(
+        std::fs::read(scratch.x0x_home.join("owner.json")).expect("owner unchanged"),
+        original_owner
+    );
+
+    std::fs::remove_file(&default_port_file).expect("stop default port");
+    let adopt_custom_live_out = scratch.run(
+        &[
+            "--data-dir",
+            &custom,
+            "user-id",
+            "adopt",
+            &source_key_arg,
+            "--yes",
+        ],
+        true,
+    );
+    assert!(
+        !adopt_custom_live_out.status.success(),
+        "adopt with live --data-dir daemon must fail: stdout={}",
+        String::from_utf8_lossy(&adopt_custom_live_out.stdout)
+    );
+    let adopt_custom_stderr = String::from_utf8_lossy(&adopt_custom_live_out.stderr);
+    assert!(
+        adopt_custom_stderr.contains("--data-dir") && adopt_custom_stderr.contains("stop"),
+        "recovery hint for live --data-dir daemon must include --data-dir stop: {adopt_custom_stderr}"
+    );
+    assert_eq!(
+        std::fs::read(scratch.x0x_home.join("user.key")).expect("key still unchanged"),
+        original_key
+    );
+
+    std::fs::remove_file(scratch.custom_data_dir.join("api.port")).expect("stop custom port");
+    let adopt_ok = scratch.run(
+        &[
+            "--data-dir",
+            &custom,
+            "user-id",
+            "adopt",
+            &source_key_arg,
+            "--yes",
+        ],
+        true,
+    );
+    assert!(
+        adopt_ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&adopt_ok.stderr)
+    );
+    assert_eq!(
+        std::fs::read(scratch.x0x_home.join("user.key")).expect("adopted key"),
+        source_bytes
     );
 }

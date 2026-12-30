@@ -9346,7 +9346,7 @@ mod tests {
                 Some(Json(JoinStoreRequest {
                     expected_owner: None,
                     policy: Some("self_keyed".to_string()),
-                    wait_ms: Some(150),
+                    wait_ms: Some(400),
                 })),
             )
             .await
@@ -9369,6 +9369,22 @@ mod tests {
             },
         )
         .await;
+
+        let handle = state
+            .kv_stores
+            .read()
+            .await
+            .get(&topic)
+            .cloned()
+            .expect("joined handle");
+        assert!(
+            !handle.wait_for_initial_sync(Duration::ZERO).await,
+            "rejected direct delta must leave initial_sync false"
+        );
+        assert!(
+            !join_task.is_finished(),
+            "join wait must still be pending after rejected delta"
+        );
 
         let json = tokio::time::timeout(Duration::from_secs(5), join_task)
             .await
@@ -9416,7 +9432,7 @@ mod tests {
                 Some(Json(JoinStoreRequest {
                     expected_owner: None,
                     policy: Some("self_keyed".to_string()),
-                    wait_ms: Some(150),
+                    wait_ms: Some(400),
                 })),
             )
             .await
@@ -9440,14 +9456,6 @@ mod tests {
         )
         .await;
 
-        let json = tokio::time::timeout(Duration::from_secs(5), join_task)
-            .await
-            .expect("join task timeout")
-            .expect("join task");
-        assert_eq!(json["ok"], true);
-        assert_eq!(json["synced"], false);
-        assert_eq!(json["timed_out"], true);
-
         let handle = state
             .kv_stores
             .read()
@@ -9457,6 +9465,22 @@ mod tests {
             .expect("joined handle");
         assert_eq!(handle.name().await.expect("name"), "relayed-directory");
         assert!(handle.keys().await.expect("keys").is_empty());
+        assert!(
+            !handle.wait_for_initial_sync(Duration::ZERO).await,
+            "metadata-only direct delta must leave initial_sync false"
+        );
+        assert!(
+            !join_task.is_finished(),
+            "join wait must still be pending after metadata-only delta"
+        );
+
+        let json = tokio::time::timeout(Duration::from_secs(5), join_task)
+            .await
+            .expect("join task timeout")
+            .expect("join task");
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["synced"], false);
+        assert_eq!(json["timed_out"], true);
     }
 }
 
