@@ -35609,7 +35609,7 @@ pub(in crate::server) async fn expire_withdrawn_group_tombstones_at(
     now_ms: u64,
 ) -> usize {
     let canonical_home_id = stored_canonical_home_group_id(state).await;
-    let candidate_aliases: BTreeMap<String, BTreeSet<String>> = {
+    let mut candidate_aliases: BTreeMap<String, BTreeSet<String>> = {
         let groups = state.named_groups.read().await;
         let expired_stables = collect_expired_withdrawn_tombstone_groups(
             &groups,
@@ -35631,6 +35631,24 @@ pub(in crate::server) async fn expire_withdrawn_group_tombstones_at(
     };
     if candidate_aliases.is_empty() {
         return 0;
+    }
+
+    // Lock order (see `OwnerSyncStore::canonical_home_gate`): acquire the
+    // canonical-Home read gate and read the stored pointer before taking any
+    // per-group membership lock, and hold the gate through
+    // `persist_named_groups_mutation` so a concurrent HomePointer commit
+    // cannot name a retiring Home between this read and tombstone removal.
+    let canonical_gate = match state.owner_sync.as_ref() {
+        Some(sync) => Some(sync.store().canonical_home_gate_read().await),
+        None => None,
+    };
+    let canonical_home_id = stored_canonical_home_group_id(state).await;
+    if let Some(canonical) = canonical_home_id.as_deref() {
+        candidate_aliases
+            .retain(|stable, aliases| stable.as_str() != canonical && !aliases.contains(canonical));
+        if candidate_aliases.is_empty() {
+            return 0;
+        }
     }
 
     // Acquire each candidate's membership lock(s) via non-blocking try_lock_owned()
@@ -35686,13 +35704,13 @@ pub(in crate::server) async fn expire_withdrawn_group_tombstones_at(
     }
     if locked_candidates.is_empty() {
         drop(held_guards);
+        drop(canonical_gate);
         if !created_lock_keys.is_empty() {
             prune_idle_group_membership_locks(state, &created_lock_keys).await;
         }
         return 0;
     }
 
-    let canonical_home_id = stored_canonical_home_group_id(state).await;
     let mut removed_entries: Vec<(String, x0x::groups::GroupInfo)> = Vec::new();
     let outcome = persist_named_groups_mutation(state, |groups| {
         removed_entries.clear();
@@ -35720,6 +35738,7 @@ pub(in crate::server) async fn expire_withdrawn_group_tombstones_at(
         !removed_entries.is_empty()
     })
     .await;
+    drop(canonical_gate);
 
     if !matches!(
         outcome,

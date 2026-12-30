@@ -794,3 +794,245 @@ async fn retired_advertised_home_tombstone_survives_expiry_until_replacement_poi
     assert!(state.named_groups.read().await.contains_key(&replacement));
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tombstone_expiry_linearizes_home_pointer_commits_via_canonical_home_gate() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let state = crate::server::routes::home::tests::owned_state(dir.path(), [0x68; 32]).await?;
+    let owner_id = state
+        .agent
+        .identity()
+        .user_keypair()
+        .expect("owned state has user key")
+        .user_id();
+    let sync = state.owner_sync.as_ref().expect("owned state wires sync");
+    crate::server::routes::sync::DaemonView::attach(sync, &state).await;
+
+    crate::server::routes::home::provision_home(&state).await;
+    let (home_id, _) = crate::server::routes::home::find_home(&state, &owner_id)
+        .await
+        .expect("initial Home provisioned");
+
+    let app = m7_router(&state);
+    let (w_status, w_body) = post_json(
+        &app,
+        &state.api_token,
+        &format!("/groups/{home_id}/state/withdraw"),
+        serde_json::json!({}),
+    )
+    .await?;
+    assert_eq!(w_status, StatusCode::OK, "Home withdraw failed: {w_body}");
+
+    let withdrawn_at = state
+        .named_groups
+        .read()
+        .await
+        .get(&home_id)
+        .expect("withdrawn Home tombstone present")
+        .updated_at;
+
+    // Park expiry inside `persist_named_groups_mutation` after it has acquired
+    // `canonical_home_gate_read()`, the candidate membership lock, and
+    // `named_groups_persistence_lock`. Polling `named_groups_persistence_lock`
+    // (which persistence acquires blocking) avoids racing with expiry's
+    // non-blocking `try_lock_owned()` on the membership lock.
+    let gss_guard = state.gss_publication_gate.write().await;
+    let membership_lock = group_membership_lock(&state, &home_id).await;
+
+    let expiry_state = Arc::clone(&state);
+    let expiry_task = tokio::spawn(async move {
+        expire_withdrawn_group_tombstones_at(&expiry_state, withdrawn_at + 49 * HOUR_MS).await
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while state.named_groups_persistence_lock.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("expiry should enter persist_named_groups_mutation and park on gss_publication_gate");
+    assert!(
+        membership_lock.try_lock().is_err(),
+        "expiry must hold the candidate membership lock while persisting"
+    );
+
+    let mint_state = Arc::clone(&state);
+    let mint_home_id = home_id.clone();
+    let mut mint_task = tokio::spawn(async move {
+        let owner_kp = mint_state
+            .agent
+            .identity()
+            .user_keypair()
+            .expect("owned state has user key");
+        let owner_id = owner_kp.user_id();
+        mint_state
+            .owner_sync
+            .as_ref()
+            .expect("owned state wires sync")
+            .store()
+            .mint(
+                crate::owner_sync::SyncKind::HomePointer,
+                crate::owner_sync::HOME_POINTER_KEY,
+                &crate::owner_sync::SyncValue::HomePointer {
+                    group_id: mint_home_id,
+                    policy: crate::server::routes::home::home_policy(&owner_id),
+                    roster: vec![],
+                    primary_agent: hex::encode(mint_state.agent.agent_id().as_bytes()),
+                    provisioned_at_ms: 1,
+                },
+                owner_kp,
+                mint_state.agent.machine_id(),
+            )
+            .await
+    });
+
+    let landed = tokio::time::timeout(std::time::Duration::from_millis(500), &mut mint_task).await;
+    assert!(
+        landed.is_err(),
+        "HomePointer commit must wait on canonical_home_gate while expiry holds it across persist: {landed:?}"
+    );
+    assert!(
+        sync.canonical_home().await.is_none(),
+        "HomePointer register must remain empty while expiry holds canonical_home_gate"
+    );
+
+    drop(gss_guard);
+
+    let expired = tokio::time::timeout(std::time::Duration::from_secs(5), expiry_task)
+        .await
+        .expect("expiry finishes once gss_publication_gate is released")?;
+    assert_eq!(expired, 1);
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), mint_task)
+        .await
+        .expect("HomePointer commit unblocks once expiry drops canonical_home_gate")??;
+    assert!(!state.named_groups.read().await.contains_key(&home_id));
+    assert_eq!(
+        sync.canonical_home()
+            .await
+            .map(|home| home.group_id)
+            .as_deref(),
+        Some(home_id.as_str())
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tombstone_expiry_waits_for_inflight_home_pointer_commit_before_locking_membership(
+) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let state = crate::server::routes::home::tests::owned_state(dir.path(), [0x69; 32]).await?;
+    let owner_id = state
+        .agent
+        .identity()
+        .user_keypair()
+        .expect("owned state has user key")
+        .user_id();
+    let sync = state.owner_sync.as_ref().expect("owned state wires sync");
+    crate::server::routes::sync::DaemonView::attach(sync, &state).await;
+
+    crate::server::routes::home::provision_home(&state).await;
+    let (home_id, _) = crate::server::routes::home::find_home(&state, &owner_id)
+        .await
+        .expect("initial Home provisioned");
+
+    let app = m7_router(&state);
+    let (w_status, w_body) = post_json(
+        &app,
+        &state.api_token,
+        &format!("/groups/{home_id}/state/withdraw"),
+        serde_json::json!({}),
+    )
+    .await?;
+    assert_eq!(w_status, StatusCode::OK, "Home withdraw failed: {w_body}");
+
+    let withdrawn_at = state
+        .named_groups
+        .read()
+        .await
+        .get(&home_id)
+        .expect("withdrawn Home tombstone present")
+        .updated_at;
+    let membership_lock = group_membership_lock(&state, &home_id).await;
+
+    let records_path = dir
+        .path()
+        .join(x0x_api::owner_quarantine::OWNER_SYNC_SUBDIR)
+        .join("records.json");
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    crate::profile::journal_faults::pause_next_rename(&records_path, reached_tx, release_rx);
+
+    let mint_state = Arc::clone(&state);
+    let mint_home_id = home_id.clone();
+    let mint_task = tokio::spawn(async move {
+        let owner_kp = mint_state
+            .agent
+            .identity()
+            .user_keypair()
+            .expect("owned state has user key");
+        let owner_id = owner_kp.user_id();
+        mint_state
+            .owner_sync
+            .as_ref()
+            .expect("owned state wires sync")
+            .store()
+            .mint(
+                crate::owner_sync::SyncKind::HomePointer,
+                crate::owner_sync::HOME_POINTER_KEY,
+                &crate::owner_sync::SyncValue::HomePointer {
+                    group_id: mint_home_id,
+                    policy: crate::server::routes::home::home_policy(&owner_id),
+                    roster: vec![],
+                    primary_agent: hex::encode(mint_state.agent.agent_id().as_bytes()),
+                    provisioned_at_ms: 1,
+                },
+                owner_kp,
+                mint_state.agent.machine_id(),
+            )
+            .await
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), reached_rx)
+        .await
+        .expect("HomePointer commit reaches records rename")
+        .expect("rename pause signaled");
+
+    let expiry_state = Arc::clone(&state);
+    let mut expiry_task = tokio::spawn(async move {
+        expire_withdrawn_group_tombstones_at(&expiry_state, withdrawn_at + 49 * HOUR_MS).await
+    });
+
+    let finished_early =
+        tokio::time::timeout(std::time::Duration::from_millis(150), &mut expiry_task).await;
+    assert!(
+        finished_early.is_err(),
+        "expiry must wait while a HomePointer commit holds canonical_home_gate: {finished_early:?}"
+    );
+    assert!(
+        membership_lock.try_lock().is_ok(),
+        "expiry must not take per-group membership locks while blocked behind canonical_home_gate"
+    );
+
+    let _ = release_tx.send(());
+    tokio::time::timeout(std::time::Duration::from_secs(5), mint_task)
+        .await
+        .expect("HomePointer commit completes")??;
+    let expired = tokio::time::timeout(std::time::Duration::from_secs(5), expiry_task)
+        .await
+        .expect("expiry finishes after HomePointer commit")?;
+    assert_eq!(
+        expired, 0,
+        "expiry must observe the committed HomePointer and keep the retired Home tombstone"
+    );
+    assert!(
+        state
+            .named_groups
+            .read()
+            .await
+            .get(&home_id)
+            .is_some_and(|info| info.withdrawn),
+        "retired Home tombstone must remain in memory"
+    );
+    Ok(())
+}
