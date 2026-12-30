@@ -965,6 +965,152 @@ function makeEl(id=''){
     );
 }
 
+const SPACE_INFO_HARNESS: &str = r#"const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+const html=fs.readFileSync(process.env.X0X_GUI_HTML_PATH,'utf8');
+const script=html.match(/<script>([\s\S]*?)<\/script>/)[1].split('// Apply theme on startup')[0];
+function makeEl(id=''){
+  return {
+    id,innerHTML:'',textContent:'',value:'',style:{},children:[],classList:{add(){},remove(){},toggle(){},contains(){return false}},
+    appendChild(c){this.children.push(c);return c},remove(){},focus(){},
+    querySelector(){return null},querySelectorAll(){return []},addEventListener(){},
+    setAttribute(){},getAttribute(){return null},removeAttribute(){},
+  };
+}
+const els=new Map();
+const getEl=id=>{if(!els.has(id))els.set(id,makeEl(id));return els.get(id)};
+const storage={getItem:()=>null,setItem(){},removeItem(){}};
+const me='aa'.repeat(32);
+const routes={};
+const ctx=vm.createContext({
+  console,URL,URLSearchParams,Intl,TextDecoder,TextEncoder,
+  setTimeout:()=>0,clearTimeout(){},setInterval:()=>0,clearInterval(){},
+  location:{origin:'http://127.0.0.1:12700',href:'http://127.0.0.1:12700/gui',hash:'',search:'',pathname:'/gui'},
+  history:{replaceState(){}},localStorage:storage,sessionStorage:storage,navigator:{},
+  matchMedia:()=>({matches:false,addEventListener(){}}),
+  document:{
+    getElementById:getEl,querySelector:()=>null,querySelectorAll:()=>[],
+    createElement:()=>makeEl(),documentElement:{setAttribute(){}},addEventListener(){},visibilityState:'visible',
+  },
+  confirm:()=>true,prompt:()=>null,WebSocket:function(){},
+  fetch:async url=>{
+    const hit=routes[new URL(url,'http://127.0.0.1:12700').pathname];
+    if(hit===undefined)throw new Error('network down');
+    const [status,body]=await hit;
+    return {ok:status<400,status,statusText:'',json:async()=>body};
+  },
+  btoa:s=>Buffer.from(s,'binary').toString('base64'),atob:s=>Buffer.from(s,'base64').toString('binary'),
+});
+ctx.window=ctx;ctx.globalThis=ctx;
+vm.runInContext(script,ctx);
+const S=vm.runInContext('S',ctx);
+const settle=async()=>{for(let i=0;i<20;i++)await new Promise(r=>setImmediate(r))};
+const panel=()=>getEl('detail-content').innerHTML;
+const admin=()=>getEl('nag-admin-g1').innerHTML;
+const policy=(admission)=>({discoverability:'hidden',admission,confidentiality:'mls_encrypted',read_access:'members_only',write_access:'members_only'});
+const members=[{agent_id:me,role:'admin',state:'active',display_name:'Me'}];
+const details=(admission)=>({ok:true,group_id:'g1',membership_state:'active',name:'Secret Space',creator:me,policy:policy(admission),member_count:1,members});
+S.set('groups',[{group_id:'g1',name:'Secret Space'}]);
+routes['/agent']=[200,{ok:true,agent_id:me}];
+"#;
+
+fn run_space_info_behavior(label: &str, body: &str) {
+    run_gui_node_behavior(
+        label,
+        &format!("{SPACE_INFO_HARNESS}(async()=>{{{body}}})();"),
+    );
+}
+
+#[test]
+fn gui_space_info_names_the_space_in_every_sparse_state() {
+    run_space_info_behavior(
+        "space info sparse state check",
+        r#"
+  for(const [state,text] of [['awaiting_keys','encryption keys yet'],['pending_authority_commit','confirm your membership']]){
+    routes['/groups/g1']=[200,{ok:true,group_id:'g1',membership_state:state}];
+    routes['/groups/g1/join-status']=[200,{ok:true}];
+    ctx.showSpaceInfo('g1');
+    await settle();
+    assert(panel().includes('Secret Space'),state+' panel names the space: '+panel());
+    assert(panel().includes(text),state+' panel explains the state');
+    assert(panel().includes('hideDetail()'),state+' panel can be closed');
+  }
+  console.log('PASS gui_space_info_names_the_space_in_every_sparse_state');
+"#,
+    );
+}
+
+#[test]
+fn gui_space_info_reports_why_details_are_unavailable() {
+    run_space_info_behavior(
+        "space info refusal check",
+        r#"
+  let release;
+  routes['/groups/g1']=new Promise(r=>{release=r});
+  getEl('detail-content').innerHTML='PREVIOUS PANEL';
+  ctx.showSpaceInfo('g1');
+  assert(!panel().includes('PREVIOUS PANEL'),'a slow reply must not leave the previous panel up');
+  assert(panel().includes('Secret Space')&&panel().includes('Loading'),'loading state names the space');
+  release([403,{ok:false,error:'active local group membership <required>'}]);
+  await settle();
+  assert(panel().includes('active local group membership &lt;required&gt;'),'refusal reason shown: '+panel());
+  assert(!panel().includes('Space not found'),'a refusal is not a missing space');
+  assert(panel().includes('Secret Space')&&panel().includes('hideDetail()'),'refusal keeps title and close button');
+
+  routes['/groups/g1']=[404,{ok:false,error:'group not found'}];
+  ctx.showSpaceInfo('g1');
+  await settle();
+  assert(panel().includes('Space not found'));
+
+  delete routes['/groups/g1'];
+  ctx.showSpaceInfo('g1');
+  await settle();
+  assert(panel().includes('network error'),'network failure shown: '+panel());
+  console.log('PASS gui_space_info_reports_why_details_are_unavailable');
+"#,
+    );
+}
+
+#[test]
+fn gui_space_admin_reports_failed_state_and_roster_reads() {
+    run_space_info_behavior(
+        "space admin failure check",
+        r#"
+  routes['/groups/g1']=[200,details('invite_only')];
+  routes['/groups/g1/state']=[500,{ok:false,error:'state boom'}];
+  routes['/groups/g1/members']=[403,{ok:false,error:'roster refused'}];
+  ctx.showSpaceInfo('g1');
+  await settle();
+  assert(admin().includes('state boom'),'state failure shown: '+admin());
+  assert(!admin().includes('Loading state chain'),'a failed read is not still loading');
+  assert(admin().includes('roster refused'),'roster failure shown');
+  assert(!admin().includes('No members yet'),'a failed read is not an empty roster');
+  console.log('PASS gui_space_admin_reports_failed_state_and_roster_reads');
+"#,
+    );
+}
+
+#[test]
+fn gui_space_admin_refresh_shows_the_current_policy() {
+    run_space_info_behavior(
+        "space admin policy refresh check",
+        r#"
+  routes['/groups/g1']=[200,details('invite_only')];
+  routes['/groups/g1/state']=[200,{ok:true,state_revision:1}];
+  routes['/groups/g1/members']=[200,{ok:true,members}];
+  routes['/groups/g1/requests']=[200,{ok:true,requests:[]}];
+  vm.runInContext('currentSpacePolicy='+JSON.stringify(policy('invite_only')),ctx);
+  ctx.showSpaceInfo('g1');
+  await settle();
+  assert(admin().includes('>invite only</span>'));
+  routes['/groups/g1']=[200,details('request_access')];
+  await ctx.nagRenderAdmin('g1');
+  assert(admin().includes('>request access</span>'),'badges follow the daemon policy: '+admin());
+  assert(!admin().includes('>invite only</span>'),'the old policy badge is gone');
+  console.log('PASS gui_space_admin_refresh_shows_the_current_policy');
+"#,
+    );
+}
+
 #[test]
 fn gui_destructive_confirms_and_mint_invite_name_target_space() {
     run_gui_node_behavior(

@@ -10,7 +10,7 @@ mod tests {
     use super::INDEX_HTML;
 
     const PINNED_INDEX_HTML_SHA256: &str =
-        "b6adc1638f7d7eeb8e93f47841399f4d2ec321075f3fe8fbe82b12fb9c2473a7";
+        "153d207fbf72ad5c48b0cea572c67443fc81bf1e11be6717d8d01aae621bfce6";
 
     #[test]
     fn index_html_matches_pinned_sha256() {

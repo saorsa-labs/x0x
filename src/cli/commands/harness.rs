@@ -24,8 +24,9 @@ use x0x_api::harness::{
     RIDER_INBOX_MAX_LIMIT,
 };
 pub use x0x_client::rider::{
-    harness_dir, load_local_state, load_rider_token, resolve_daemon_base_url, resolve_data_dir,
-    HarnessLocalState, RiderClient,
+    harness_dir, load_local_state, load_rider_token, resolve_daemon_base_url,
+    resolve_daemon_base_url_with, resolve_data_dir, resolve_data_dir_with, HarnessLocalState,
+    RiderClient,
 };
 use x0x_client::rider::{
     load_or_generate_keypair, save_local_state, save_rider_token, validate_label, write_secret_file,
@@ -818,6 +819,7 @@ fn refuse_missing_harness_bin(
 #[allow(clippy::too_many_arguments)]
 pub async fn enrol(
     client: &DaemonClient,
+    data_dir_override: Option<&Path>,
     instance: Option<&str>,
     label: &str,
     group_id: Option<&str>,
@@ -833,7 +835,7 @@ pub async fn enrol(
     adapter_opts: &EnrolAdapterOptions<'_>,
     allow_missing: bool,
 ) -> Result<()> {
-    let data_dir = resolve_data_dir(instance)?;
+    let data_dir = resolve_data_dir_with(data_dir_override, instance)?;
     if !allow_missing && bin_path.is_none() {
         refuse_missing_harness_bin(&data_dir, label, adapter_opts, bin)?;
     }
@@ -856,7 +858,14 @@ pub async fn enrol(
     )
     .await?;
     if !auto_wake {
-        let x0x = instance.map_or_else(|| "x0x".to_string(), |name| format!("x0x --name {name}"));
+        let mut x0x =
+            instance.map_or_else(|| "x0x".to_string(), |name| format!("x0x --name {name}"));
+        if let Some(dir) = data_dir_override.filter(|p| !p.as_os_str().is_empty()) {
+            x0x.push_str(&format!(
+                " --data-dir {}",
+                super::setup::shell_word(&dir.to_string_lossy())
+            ));
+        }
         eprintln!(
             "Background wake is off for {label}. To receive messages in a live session, {}.",
             live_push_guidance(&x0x, label)
@@ -1055,6 +1064,29 @@ struct SavedMember {
     treekem_key_package_b64: Option<String>,
 }
 
+const GROUP_STATE_FILES: [&str; 2] = ["home-suite-groups.json", "named_groups.json"];
+
+fn unreadable_seated_keys_detail(data_dir: &Path) -> String {
+    let missing: Vec<&str> = GROUP_STATE_FILES
+        .iter()
+        .copied()
+        .filter(|file| !data_dir.join(file).exists())
+        .collect();
+    if missing.len() == GROUP_STATE_FILES.len() {
+        format!("missing {}", missing.join(", "))
+    } else if !missing.is_empty() {
+        format!(
+            "missing {}; no matching group state found",
+            missing.join(", ")
+        )
+    } else {
+        format!(
+            "no matching group state in {}",
+            GROUP_STATE_FILES.join(" or ")
+        )
+    }
+}
+
 /// The members of `gid` from the daemon's own files. No API returns a member's
 /// key package. The files count only if they hold the state the daemon reports.
 fn saved_group_members(
@@ -1062,16 +1094,14 @@ fn saved_group_members(
     gid: &str,
     live_state_hash: &str,
 ) -> Option<BTreeMap<String, SavedMember>> {
-    ["home-suite-groups.json", "named_groups.json"]
-        .iter()
-        .find_map(|file| {
-            let raw = Zeroizing::new(std::fs::read(data_dir.join(file)).ok()?);
-            let mut groups: HashMap<String, SavedGroup> = serde_json::from_slice(&raw).ok()?;
-            let group = groups.remove(gid)?;
-            // An owner-certified group has an empty placeholder in named_groups.json.
-            (group.state_hash == live_state_hash && !group.members_v2.is_empty())
-                .then_some(group.members_v2)
-        })
+    GROUP_STATE_FILES.iter().find_map(|file| {
+        let raw = Zeroizing::new(std::fs::read(data_dir.join(file)).ok()?);
+        let mut groups: HashMap<String, SavedGroup> = serde_json::from_slice(&raw).ok()?;
+        let group = groups.remove(gid)?;
+        // An owner-certified group has an empty placeholder in named_groups.json.
+        (group.state_hash == live_state_hash && !group.members_v2.is_empty())
+            .then_some(group.members_v2)
+    })
 }
 
 struct GroupLeaves {
@@ -1323,8 +1353,10 @@ async fn sweep_public_input_leaves(
         return problems;
     }
     let Some(members) = &leaves.members else {
+        let detail = unreadable_seated_keys_detail(data_dir);
         warn(format!(
-            "warning: could not read the seated keys of group {gid}, so its members were not checked for compromised keys; run this on the computer that runs x0xd, with the same data directory"
+            "warning: could not read the seated keys of group {gid} in {} ({detail}), so its members were not checked for compromised keys; run this on the computer that runs x0xd with `--data-dir <path>` pointing at x0xd's data directory",
+            data_dir.display()
         ));
         problems.unverified = 1;
         return problems;
@@ -5090,7 +5122,7 @@ mod enrol_owner_tests {
         seed_enrolled_state(dir.path(), "claude", vec!["g1".to_string()], inbox);
         let mock = recording_server(vec![]).await;
 
-        let base_url = who_base_url(None, Some(&mock.url));
+        let base_url = who_base_url(None, None, Some(&mock.url));
         let err = base_url.as_ref().expect_err("must reject --api");
         assert!(err.to_string().contains("`--api`"), "{err}");
 
@@ -5633,6 +5665,7 @@ async fn reissue_in_dir(
 #[allow(clippy::too_many_arguments)]
 pub async fn renew(
     client: &DaemonClient,
+    data_dir_override: Option<&Path>,
     instance: Option<&str>,
     label: &str,
     ttl_days: u64,
@@ -5641,7 +5674,7 @@ pub async fn renew(
     add_stores: &[RiderStoreGrant],
     remove_stores: &[(String, String)],
 ) -> Result<()> {
-    let data_dir = resolve_data_dir(instance)?;
+    let data_dir = resolve_data_dir_with(data_dir_override, instance)?;
     renew_in_dir(
         client,
         &data_dir,
@@ -5679,12 +5712,13 @@ async fn renew_in_dir(
 /// the daemon and renew the rider token with that group granted.
 pub async fn grant_group(
     client: &DaemonClient,
+    data_dir_override: Option<&Path>,
     instance: Option<&str>,
     label: &str,
     invite: &str,
     ttl_days: u64,
 ) -> Result<()> {
-    let data_dir = resolve_data_dir(instance)?;
+    let data_dir = resolve_data_dir_with(data_dir_override, instance)?;
     grant_group_in_dir(client, &data_dir, label, invite, ttl_days).await?;
     Ok(())
 }
@@ -5731,8 +5765,13 @@ async fn grant_group_in_dir(
 }
 
 /// `x0x harness rekey <label>` — replace the harness's TreeKEM key in its group.
-pub async fn rekey(client: &DaemonClient, instance: Option<&str>, label: &str) -> Result<()> {
-    let data_dir = resolve_data_dir(instance)?;
+pub async fn rekey(
+    client: &DaemonClient,
+    data_dir_override: Option<&Path>,
+    instance: Option<&str>,
+    label: &str,
+) -> Result<()> {
+    let data_dir = resolve_data_dir_with(data_dir_override, instance)?;
     let gid = rekey_in_dir(client, &data_dir, label, &mut |w| eprintln!("{w}")).await?;
     match client.format() {
         OutputFormat::Json => println!(
@@ -5792,8 +5831,12 @@ pub(crate) async fn rekey_in_dir(
 
 /// `x0x harness rekey --all` — replace or remove every compromised key in every
 /// TreeKEM group of this daemon.
-pub async fn rekey_all(client: &DaemonClient, instance: Option<&str>) -> Result<()> {
-    let data_dir = resolve_data_dir(instance)?;
+pub async fn rekey_all(
+    client: &DaemonClient,
+    data_dir_override: Option<&Path>,
+    instance: Option<&str>,
+) -> Result<()> {
+    let data_dir = resolve_data_dir_with(data_dir_override, instance)?;
     let (checked, problems) =
         rekey_all_in_dir(client, &data_dir, &mut |w| eprintln!("{w}")).await?;
     problems.into_result(&format!("went through {checked} TreeKEM group(s)"))?;
@@ -6231,9 +6274,13 @@ fn enrich_harness_list_response(resp: &mut serde_json::Value, data_dir: Option<&
 }
 
 /// `x0x harness list` — list local harnesses registered with x0xd's supervisor (`GET /owner/harnesses`).
-pub async fn list(client: &DaemonClient, instance: Option<&str>) -> Result<()> {
+pub async fn list(
+    client: &DaemonClient,
+    data_dir_override: Option<&Path>,
+    instance: Option<&str>,
+) -> Result<()> {
     let mut resp = client.get("/owner/harnesses").await?;
-    let data_dir = resolve_data_dir(instance).ok();
+    let data_dir = resolve_data_dir_with(data_dir_override, instance).ok();
     enrich_harness_list_response(&mut resp, data_dir.as_deref());
     crate::cli::print_value(client.format(), &resp);
     Ok(())
@@ -6241,6 +6288,7 @@ pub async fn list(client: &DaemonClient, instance: Option<&str>) -> Result<()> {
 
 /// `x0x harness ack --as <label> [--up-to <id>] [--msg-id <id>...]`
 pub async fn ack(
+    data_dir_override: Option<&Path>,
     instance: Option<&str>,
     api_override: Option<&str>,
     label: &str,
@@ -6248,7 +6296,7 @@ pub async fn ack(
     msg_ids: &[String],
     format: OutputFormat,
 ) -> Result<()> {
-    let mut rc = RiderClient::open(instance, api_override, label)?;
+    let mut rc = RiderClient::open_with_data_dir(data_dir_override, instance, api_override, label)?;
     let resp = rc
         .post_json(
             "/rider/inbox/ack",
@@ -6264,13 +6312,14 @@ pub async fn ack(
 
 /// `x0x harness status --as <label> <idle|busy|error>`
 pub async fn status(
+    data_dir_override: Option<&Path>,
     instance: Option<&str>,
     api_override: Option<&str>,
     label: &str,
     state: &str,
     format: OutputFormat,
 ) -> Result<()> {
-    let mut rc = RiderClient::open(instance, api_override, label)?;
+    let mut rc = RiderClient::open_with_data_dir(data_dir_override, instance, api_override, label)?;
     let resp = rc
         .post_json("/rider/status", &serde_json::json!({ "state": state }))
         .await?;
@@ -6280,12 +6329,13 @@ pub async fn status(
 
 /// `x0x harness node --as <label>` (`GET /rider/node`)
 pub async fn node(
+    data_dir_override: Option<&Path>,
     instance: Option<&str>,
     api_override: Option<&str>,
     label: &str,
     format: OutputFormat,
 ) -> Result<()> {
-    let mut rc = RiderClient::open(instance, api_override, label)?;
+    let mut rc = RiderClient::open_with_data_dir(data_dir_override, instance, api_override, label)?;
     let resp = rc.get_json("/rider/node").await?;
     crate::cli::print_value(format, &resp);
     Ok(())
@@ -6293,12 +6343,13 @@ pub async fn node(
 
 /// `x0x harness groups --as <label>` (`GET /rider/groups`)
 pub async fn groups(
+    data_dir_override: Option<&Path>,
     instance: Option<&str>,
     api_override: Option<&str>,
     label: &str,
     format: OutputFormat,
 ) -> Result<()> {
-    let mut rc = RiderClient::open(instance, api_override, label)?;
+    let mut rc = RiderClient::open_with_data_dir(data_dir_override, instance, api_override, label)?;
     let resp = rc.get_json("/rider/groups").await?;
     crate::cli::print_value(format, &resp);
     Ok(())
@@ -6306,12 +6357,13 @@ pub async fn groups(
 
 /// `x0x harness events --as <label> [--after-id <id>]` — tail `/rider/events` SSE stream.
 pub async fn events(
+    data_dir_override: Option<&Path>,
     instance: Option<&str>,
     api_override: Option<&str>,
     label: &str,
     after_id: Option<u64>,
 ) -> Result<()> {
-    let mut rc = RiderClient::open(instance, api_override, label)?;
+    let mut rc = RiderClient::open_with_data_dir(data_dir_override, instance, api_override, label)?;
     let mut resp = rc.get_events_stream(after_id).await?;
     while let Some(chunk) = resp.chunk().await? {
         print!("{}", String::from_utf8_lossy(&chunk));
@@ -6321,8 +6373,13 @@ pub async fn events(
 
 /// `x0x harness remove <label>` — unregister from supervisor, revoke the token
 /// family and leave every granted group.
-pub async fn remove(client: &DaemonClient, instance: Option<&str>, label: &str) -> Result<()> {
-    let data_dir = resolve_data_dir(instance)?;
+pub async fn remove(
+    client: &DaemonClient,
+    data_dir_override: Option<&Path>,
+    instance: Option<&str>,
+    label: &str,
+) -> Result<()> {
+    let data_dir = resolve_data_dir_with(data_dir_override, instance)?;
     let (resp, problems) =
         remove_in_dir(client, &data_dir, label, &mut |w| eprintln!("{w}")).await?;
     crate::cli::print_value(client.format(), &resp);
@@ -6412,25 +6469,34 @@ struct WhoReport {
     local_only_reason: Option<String>,
 }
 
-fn who_base_url(instance: Option<&str>, api_override: Option<&str>) -> Result<String> {
+fn who_base_url(
+    data_dir_override: Option<&Path>,
+    instance: Option<&str>,
+    api_override: Option<&str>,
+) -> Result<String> {
     if api_override.is_some() {
         bail!(
             "`--api` cannot be used with a local rider token; omit `--api` (or use `--name <instance>`) so local rider tokens are never sent to another host or port"
         );
     }
-    resolve_daemon_base_url(instance, None)
+    resolve_daemon_base_url_with(data_dir_override, instance, None)
 }
 
 /// `x0x harness who` — list the owner's harnesses on every machine (`GET /rider/directory`).
 ///
 /// Falls back to this machine's files when no enrolled harness can read the directory.
 pub async fn who(
+    data_dir_override: Option<&Path>,
     instance: Option<&str>,
     api_override: Option<&str>,
     format: OutputFormat,
 ) -> Result<()> {
-    let data_dir = resolve_data_dir(instance)?;
-    let report = who_in_dir(&data_dir, who_base_url(instance, api_override)).await;
+    let data_dir = resolve_data_dir_with(data_dir_override, instance)?;
+    let report = who_in_dir(
+        &data_dir,
+        who_base_url(data_dir_override, instance, api_override),
+    )
+    .await;
     println!("{}", render_who(&report, format)?);
     Ok(())
 }
@@ -6735,8 +6801,13 @@ pub fn wakes_in_dir(
 }
 
 /// `x0x harness wakes [--limit N] [--json]` — non-destructively show recent headless wakes.
-pub fn wakes(instance: Option<&str>, limit: usize, format: OutputFormat) -> Result<()> {
-    let data_dir = resolve_data_dir(instance)?;
+pub fn wakes(
+    data_dir_override: Option<&Path>,
+    instance: Option<&str>,
+    limit: usize,
+    format: OutputFormat,
+) -> Result<()> {
+    let data_dir = resolve_data_dir_with(data_dir_override, instance)?;
     let mut stdout = std::io::stdout();
     wakes_in_dir(&data_dir, limit, format, &mut stdout)
 }
@@ -7141,6 +7212,7 @@ fn mentions_for_group(
 /// `x0x harness send --as <label> [--group <id>] [--auto] <target> <text...>`
 #[allow(clippy::too_many_arguments)]
 pub async fn send(
+    data_dir_override: Option<&Path>,
     instance: Option<&str>,
     api_override: Option<&str>,
     from_label: &str,
@@ -7150,7 +7222,8 @@ pub async fn send(
     message: &str,
     format: OutputFormat,
 ) -> Result<()> {
-    let mut rc = RiderClient::open(instance, api_override, from_label)?;
+    let mut rc =
+        RiderClient::open_with_data_dir(data_dir_override, instance, api_override, from_label)?;
     let sent = send_as(&mut rc, group_override, auto_reply, target, message).await?;
     for note in &sent.notes {
         eprintln!("{note}");
@@ -7572,6 +7645,7 @@ fn format_dm_body(from_label: &str, message: &str, auto_reply: bool) -> String {
 /// `x0x harness dm --as <label> [--auto] (<target> | <daemon_agent_id> <target_sub_agent_id>) <text...>`
 #[allow(clippy::too_many_arguments)]
 pub async fn dm(
+    data_dir_override: Option<&Path>,
     instance: Option<&str>,
     api_override: Option<&str>,
     from_label: &str,
@@ -7584,7 +7658,8 @@ pub async fn dm(
     queue_on_ack_timeout_ms: Option<u64>,
     format: OutputFormat,
 ) -> Result<()> {
-    let mut rc = RiderClient::open(instance, api_override, from_label)?;
+    let mut rc =
+        RiderClient::open_with_data_dir(data_dir_override, instance, api_override, from_label)?;
     let aliases = load_aliases_for_dm_target(rc.data_dir(), daemon_agent_id)?;
     let directory = rc
         .get_json("/rider/directory")
@@ -7665,12 +7740,13 @@ pub async fn dm(
 
 /// `x0x harness refresh --as <label>`
 pub async fn refresh(
+    data_dir_override: Option<&Path>,
     instance: Option<&str>,
     api_override: Option<&str>,
     label: &str,
     format: OutputFormat,
 ) -> Result<()> {
-    let mut rc = RiderClient::open(instance, api_override, label)?;
+    let mut rc = RiderClient::open_with_data_dir(data_dir_override, instance, api_override, label)?;
     let resp = rc.refresh_now().await?;
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&resp)?),
@@ -7685,7 +7761,9 @@ pub async fn refresh(
 }
 
 /// `x0x harness veto --as <label> <target_sub_agent_id> <family_id> <reason>`
+#[allow(clippy::too_many_arguments)]
 pub async fn veto(
+    data_dir_override: Option<&Path>,
     instance: Option<&str>,
     api_override: Option<&str>,
     from_label: &str,
@@ -7694,7 +7772,8 @@ pub async fn veto(
     reason: &str,
     format: OutputFormat,
 ) -> Result<()> {
-    let mut rc = RiderClient::open(instance, api_override, from_label)?;
+    let mut rc =
+        RiderClient::open_with_data_dir(data_dir_override, instance, api_override, from_label)?;
     let resp = rc
         .post_json(
             "/rider/veto",
@@ -8236,6 +8315,7 @@ async fn wait_for_inbound_inbox_via_sse(
 /// exits 0, so a hook that is not migrated yet cannot delay or fail a prompt.
 #[allow(clippy::too_many_arguments)]
 pub async fn inbox(
+    data_dir_override: Option<&Path>,
     instance: Option<&str>,
     api_override: Option<&str>,
     label: Option<&str>,
@@ -8264,12 +8344,17 @@ pub async fn inbox(
     let resolved_label = match label {
         Some(lbl) => lbl.to_string(),
         None => {
-            let data_dir = resolve_data_dir(instance)?;
+            let data_dir = resolve_data_dir_with(data_dir_override, instance)?;
             resolve_default_harness_label(&data_dir)?
         }
     };
 
-    let mut rc = RiderClient::open(instance, api_override, &resolved_label)?;
+    let mut rc = RiderClient::open_with_data_dir(
+        data_dir_override,
+        instance,
+        api_override,
+        &resolved_label,
+    )?;
     let mut stdout = std::io::stdout();
     inbox_with_client_wait(
         &mut rc,
@@ -9093,6 +9178,14 @@ pub(crate) fn current_x0x_exe() -> Result<PathBuf> {
 /// hook. `--remove` does the same removal without the delivery notes, for
 /// `x0x uninstall` and `x0x purge`.
 pub fn setup(target: &str, remove: bool) -> Result<()> {
+    setup_with_data_dir(None, target, remove)
+}
+
+pub fn setup_with_data_dir(
+    data_dir_override: Option<&Path>,
+    target: &str,
+    remove: bool,
+) -> Result<()> {
     let home = dirs::home_dir().context("cannot determine home directory")?;
     let path_env = std::env::var_os("PATH");
     let fallback_dirs = default_fallback_bin_dirs(&home);
@@ -9100,7 +9193,9 @@ pub fn setup(target: &str, remove: bool) -> Result<()> {
         target,
         remove,
         &home,
-        resolve_data_dir(None).ok().as_deref(),
+        resolve_data_dir_with(data_dir_override, None)
+            .ok()
+            .as_deref(),
         path_env.as_deref(),
         &fallback_dirs,
         true,

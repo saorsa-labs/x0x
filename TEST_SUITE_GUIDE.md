@@ -10,7 +10,7 @@ the maintained quick reference (integration-test inventory, e2e run
 recipes, VPS ports), see [`tests/AGENTS.md`](tests/AGENTS.md).
 
 The capability source of truth is the manifest-driven parity test suite:
-the `ENDPOINTS` registry in `src/api/mod.rs` (projected to
+the `ENDPOINTS` registry in `crates/x0x-api/src/api/mod.rs` (projected to
 `docs/design/api-manifest.json` by `tests/api_manifest.rs`), enforced by
 `tests/api_coverage.rs`, `tests/parity_cli.rs`, and
 `tests/gui_named_group_parity.rs`. Every capability in x0x must be
