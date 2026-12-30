@@ -69,13 +69,47 @@ fn policy_validator(policy: Policy, clock: &Clock) -> TopicValidator {
     }
 }
 
+/// Frames that a node's validator has finished with.
+#[derive(Default)]
+struct Arrivals {
+    frames: AtomicU64,
+    bytes: AtomicU64,
+    notify: tokio::sync::Notify,
+}
+
+impl Arrivals {
+    /// A visible count lets the test move the shared clock, so `inner` must
+    /// have read the clock before its frame counts.
+    fn counting(self: &Arc<Self>, inner: TopicValidator) -> TopicValidator {
+        let arrivals = Arc::clone(self);
+        Arc::new(move |topic, payload| {
+            let action = inner(topic, payload);
+            arrivals
+                .bytes
+                .fetch_add(payload.len() as u64, Ordering::SeqCst);
+            arrivals.frames.fetch_add(1, Ordering::SeqCst);
+            arrivals.notify.notify_waiters();
+            action
+        })
+    }
+
+    async fn wait_above(&self, previous: u64) {
+        loop {
+            let mut notified = std::pin::pin!(self.notify.notified());
+            notified.as_mut().enable();
+            if self.frames.load(Ordering::SeqCst) > previous {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 struct Node {
     network: Arc<NetworkNode>,
     runtime: crate::gossip::GossipRuntime,
     received: Subscription,
-    arrived_frames: Arc<AtomicU64>,
-    arrived_bytes: Arc<AtomicU64>,
-    arrived_notify: Arc<tokio::sync::Notify>,
+    arrivals: Arc<Arrivals>,
 }
 
 async fn node(policy: Policy, clock: &Clock) -> Node {
@@ -101,24 +135,10 @@ async fn node(policy: Policy, clock: &Clock) -> Node {
     )
     .await
     .expect("runtime");
-    let arrived_frames = Arc::new(AtomicU64::new(0));
-    let arrived_bytes = Arc::new(AtomicU64::new(0));
-    let arrived_notify = Arc::new(tokio::sync::Notify::new());
-    let inner = policy_validator(policy, clock);
-    let (frames, bytes, notify) = (
-        Arc::clone(&arrived_frames),
-        Arc::clone(&arrived_bytes),
-        Arc::clone(&arrived_notify),
-    );
+    let arrivals = Arc::new(Arrivals::default());
     runtime.pubsub().relay_fanout.register_base(
         TopicId::from_entity(TOPIC.as_bytes()),
-        Arc::new(move |topic, payload| {
-            frames.fetch_add(1, Ordering::SeqCst);
-            bytes.fetch_add(payload.len() as u64, Ordering::SeqCst);
-            let action = inner(topic, payload);
-            notify.notify_waiters();
-            action
-        }),
+        arrivals.counting(policy_validator(policy, clock)),
     );
     runtime.start().await.expect("start");
     let received = runtime.pubsub().subscribe(TOPIC.to_string()).await;
@@ -126,32 +146,22 @@ async fn node(policy: Policy, clock: &Clock) -> Node {
         network,
         runtime,
         received,
-        arrived_frames,
-        arrived_bytes,
-        arrived_notify,
+        arrivals,
     }
 }
 
 impl Node {
     fn arrived(&self) -> (u64, u64) {
         (
-            self.arrived_frames.load(Ordering::SeqCst),
-            self.arrived_bytes.load(Ordering::SeqCst),
+            self.arrivals.frames.load(Ordering::SeqCst),
+            self.arrivals.bytes.load(Ordering::SeqCst),
         )
     }
 
     async fn wait_for_arrival_above(&self, previous: u64, what: &str) {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let notified = self.arrived_notify.notified();
-                if self.arrived_frames.load(Ordering::SeqCst) > previous {
-                    return;
-                }
-                notified.await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("{what}: frame did not arrive at relay"));
+        tokio::time::timeout(Duration::from_secs(10), self.arrivals.wait_above(previous))
+            .await
+            .unwrap_or_else(|_| panic!("{what}: frame did not arrive at relay"));
     }
 
     fn sent(&self) -> OutboundCount {
@@ -301,6 +311,37 @@ async fn reconnect_storm(policy: Policy) -> StormCost {
         let _ = node.runtime.shutdown().await;
     }
     cost
+}
+
+#[tokio::test]
+async fn arrival_counts_after_the_validator_returns_and_wakes_the_waiter() {
+    let arrivals = Arc::new(Arrivals::default());
+    let seen_inside = Arc::new(AtomicU64::new(u64::MAX));
+    let validator = arrivals.counting({
+        let (arrivals, seen_inside) = (Arc::clone(&arrivals), Arc::clone(&seen_inside));
+        Arc::new(move |_topic, _payload| {
+            seen_inside.store(arrivals.frames.load(Ordering::SeqCst), Ordering::SeqCst);
+            ValidationAction::Drop
+        })
+    });
+    let topic = TopicId::from_entity(TOPIC.as_bytes());
+
+    // `biased` polls the waiter first, so it is pending when the frame arrives.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(biased; arrivals.wait_above(0), async {
+            validator(&topic, b"frame");
+        })
+    })
+    .await
+    .expect("the arrival wakes the pending waiter");
+
+    assert_eq!(
+        seen_inside.load(Ordering::SeqCst),
+        0,
+        "a frame is not counted while its validator still runs"
+    );
+    assert_eq!(arrivals.frames.load(Ordering::SeqCst), 1);
+    assert_eq!(arrivals.bytes.load(Ordering::SeqCst), 5);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
