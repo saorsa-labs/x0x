@@ -23,7 +23,10 @@ impl Default for OsKeychainStore {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeychainDeleteStatus {
     Deleted,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     NotFound,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    NoUnlockedMatch,
     BackendUnavailable,
 }
 
@@ -35,7 +38,8 @@ impl OsKeychainStore {
     }
 
     /// Delete the entry for `service_url` when a platform keychain backend is
-    /// available, distinguishing a deleted entry, a missing entry, and a
+    /// available, distinguishing a deleted entry, a missing entry, no unlocked
+    /// match (on Linux where `secret-tool clear` skips locked items), and a
     /// missing/unsupported OS keychain backend so callers can still remove
     /// non-secret registry entries with accurate reporting.
     pub(crate) fn delete_if_backend_available(
@@ -171,9 +175,11 @@ fn classify_linux_clear_result(
     let trimmed = stderr.trim();
     match exit_code {
         Some(0) => Ok(KeychainDeleteStatus::Deleted),
-        // libsecret `secret-tool clear` exits 1 with empty output when no entry matches.
+        // libsecret `secret-tool clear` passes NULL for locked items, so silent
+        // exit 1 occurs both when no entry matches and when only locked entries
+        // match.
         Some(1) if stdout.trim().is_empty() && trimmed.is_empty() => {
-            Ok(KeychainDeleteStatus::NotFound)
+            Ok(KeychainDeleteStatus::NoUnlockedMatch)
         }
         Some(code) => {
             if trimmed.is_empty() {
@@ -502,21 +508,21 @@ mod tests {
     }
 
     #[test]
-    fn linux_clear_distinguishes_success_missing_and_error() {
+    fn linux_clear_distinguishes_deleted_no_unlocked_match_and_error() {
         assert_eq!(
             classify_linux_clear_result(Some(0), "", ""),
             Ok(KeychainDeleteStatus::Deleted)
         );
         assert_eq!(
             classify_linux_clear_result(Some(1), "", ""),
-            Ok(KeychainDeleteStatus::NotFound)
+            Ok(KeychainDeleteStatus::NoUnlockedMatch)
         );
         assert_eq!(
             classify_linux_clear_result(Some(1), " \n", "  "),
-            Ok(KeychainDeleteStatus::NotFound)
+            Ok(KeychainDeleteStatus::NoUnlockedMatch)
         );
         assert!(classify_linux_clear_result(Some(1), "unexpected", "").is_err());
-        assert!(classify_linux_clear_result(Some(1), "", "locked").is_err());
+        assert!(classify_linux_clear_result(Some(1), "", "secret service D-Bus error").is_err());
         assert!(classify_linux_clear_result(Some(2), "", "").is_err());
         assert!(classify_linux_clear_result(None, "", "").is_err());
     }

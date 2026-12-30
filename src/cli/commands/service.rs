@@ -341,6 +341,19 @@ pub fn list(data_dir: &Path, format: OutputFormat) -> Result<()> {
     Ok(())
 }
 
+fn keychain_delete_note(status: KeychainDeleteStatus) -> Option<&'static str> {
+    match status {
+        KeychainDeleteStatus::Deleted => None,
+        KeychainDeleteStatus::NotFound => Some("Note: no keychain entry existed for this service."),
+        KeychainDeleteStatus::NoUnlockedMatch => Some(
+            "Note: no unlocked keychain entry matched this service (on Linux, a locked keyring may still hold an entry).",
+        ),
+        KeychainDeleteStatus::BackendUnavailable => {
+            Some("Note: no OS keychain backend available on this host.")
+        }
+    }
+}
+
 /// Remove `url` by deleting its OS keychain entry first, then removing it from the registry JSON.
 pub fn remove(data_dir: &Path, url: &str, format: OutputFormat) -> Result<()> {
     let normalized_url = mcp_tasks::normalize_service_url(url).map_err(|e| anyhow::anyhow!(e))?;
@@ -380,14 +393,8 @@ pub fn remove(data_dir: &Path, url: &str, format: OutputFormat) -> Result<()> {
             } else {
                 println!("Remote MCP service was not in registry: {normalized_url}");
             }
-            match delete_status {
-                KeychainDeleteStatus::Deleted => {}
-                KeychainDeleteStatus::NotFound => {
-                    println!("Note: no keychain entry existed for this service.");
-                }
-                KeychainDeleteStatus::BackendUnavailable => {
-                    println!("Note: no OS keychain backend available on this host.");
-                }
+            if let Some(note) = keychain_delete_note(delete_status) {
+                println!("{note}");
             }
         }
     }
@@ -531,5 +538,22 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn keychain_delete_note_reports_status_accurately() {
+        assert_eq!(keychain_delete_note(KeychainDeleteStatus::Deleted), None);
+        assert_eq!(
+            keychain_delete_note(KeychainDeleteStatus::NotFound),
+            Some("Note: no keychain entry existed for this service.")
+        );
+        let linux_note = keychain_delete_note(KeychainDeleteStatus::NoUnlockedMatch).unwrap();
+        assert!(linux_note.contains("no unlocked keychain entry matched"));
+        assert!(linux_note.contains("locked keyring"));
+        assert!(!linux_note.contains("no keychain entry existed"));
+        assert_eq!(
+            keychain_delete_note(KeychainDeleteStatus::BackendUnavailable),
+            Some("Note: no OS keychain backend available on this host.")
+        );
     }
 }
