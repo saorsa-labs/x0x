@@ -2208,3 +2208,37 @@ async fn webhook_include_local_riders_per_webhook_and_owner_self_suppression() {
     handle.shutdown_and_wait().await.expect("shutdown");
     recv_task.abort();
 }
+
+#[test]
+fn xx318_webhook_payload_item_serializes_ts_utc_matching_ts() {
+    const VECTOR_MS: u64 = 1_798_645_440_123;
+    const VECTOR_UTC: &str = "2026-12-30T15:44:00.123Z";
+
+    let item = WebhookPayloadItem {
+        kind: "dm".to_string(),
+        from: "bb".repeat(32),
+        from_name: Some("Alice".to_string()),
+        group_id: None,
+        topic: None,
+        ts: VECTOR_MS,
+        text: Some("hello".to_string()),
+        msg_id: Some("cc".repeat(32)),
+        request_id: Some("dd".repeat(16)),
+        grant_id: None,
+        store_id: None,
+        revision: None,
+        flags: Vec::new(),
+        rider_agent_id: None,
+        local_rider: false,
+    };
+    let val = serde_json::to_value(&item).expect("serialize webhook item");
+    assert_eq!(val["ts"], VECTOR_MS);
+    assert_eq!(val["ts_utc"], VECTOR_UTC);
+    assert_eq!(
+        x0x_api::timestamp::parse_utc_rfc3339_ms(val["ts_utc"].as_str().unwrap()),
+        Some(VECTOR_MS)
+    );
+    let round_trip: WebhookPayloadItem =
+        serde_json::from_value(val).expect("deserialize ignores additive ts_utc");
+    assert_eq!(round_trip, item);
+}

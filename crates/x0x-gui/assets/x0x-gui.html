@@ -1501,6 +1501,7 @@ function handleWsMsg(m){
     const d=decodeDirectMessagePayload(m.payload);
     if(d){
       d._b64=m.payload;
+      if(typeof m.received_at_utc==='string'&&m.received_at_utc)d._received_at_utc=m.received_at_utc;
       if(typeof d.ts!=='number'||!Number.isFinite(d.ts)){
         d.ts=(typeof m.received_at==='number'&&Number.isFinite(m.received_at))?m.received_at:Date.now();
       }
@@ -1535,7 +1536,7 @@ function handleWsMsg(m){
       }
       return;
     }
-    onGossipMessage(m.topic,m.origin,decoded);
+    onGossipMessage(m.topic,m.origin,decoded,m.received_at_utc||'');
     return;
   }
   // ADR 0083: navigate in place + origin banner.
@@ -1843,6 +1844,13 @@ function comparePeople(a,b){
 function copyId(el){navigator.clipboard.writeText(el.textContent.replace('agent:','').replace('…','')).then(()=>toast('Copied to clipboard','info'))}
 function copyText(text){navigator.clipboard.writeText(text).then(()=>toast('Copied','info'))}
 function fmtTime(ts){return ts?new Date(typeof ts==='number'&&ts<1e12?ts*1000:ts).toLocaleString():'—'}
+function fmtUtc(utcStr,fallbackTs){
+  if(typeof utcStr==='string'&&utcStr)return utcStr;
+  if(!fallbackTs)return '';
+  const ms=typeof fallbackTs==='number'&&fallbackTs<1e12?fallbackTs*1000:fallbackTs;
+  const d=new Date(ms);
+  return Number.isNaN(d.getTime())?'':d.toISOString();
+}
 function fmtDate(ts){return ts?new Date(typeof ts==='number'&&ts<1e12?ts*1000:ts).toLocaleDateString():'—'}
 function fmtUp(s){if(!s&&s!==0)return'—';const h=Math.floor(s/3600),m=Math.floor((s%3600)/60);return(h?h+'h ':'')+(m+'m')}
 function normalizeTrust(t){
@@ -3919,6 +3927,7 @@ function normalizeSignedPublicMsg(sid,m){
       sender_name:resolveSpaceSenderName(sid,m.author_agent_id),
       sender_id:m.author_agent_id||'',
       timestamp:m.timestamp||Date.now(),
+      received_at_utc:m.seen_at_utc||m.timestamp_utc||fmtUtc('',m.timestamp),
       channel:'general',
       thread_root:m.thread_root||'',
       signed_public:true,
@@ -4121,10 +4130,13 @@ function appendChatMsg(container,m,spaceId){
   const dmStateTitle=dmState&&m.state_error?(' title="'+esc(m.state_error)+'"'):'';
   const dmStateHtml=dmStateLabel?'<span class="dm-state dm-state-'+dmState+'" data-delivery-state="'+dmState+'"'+dmStateTitle+'>'+esc(dmStateLabel)+'</span>':'';
 
+  const utcRecv=!isOwn?fmtUtc(m.received_at_utc,m.timestamp):(m.received_at_utc||'');
+  const utcHtml=utcRecv?`<span class="utc-ts" title="Received (UTC)" style="font-size:10px;color:var(--tx3);margin-left:4px">${esc(utcRecv)} UTC</span>`:'';
+
   d.innerHTML=`${actionsHtml}${quoteHtml}<div class="meta">
     <span class="who ${tclass}">${isOwn?'you':esc(m.sender_name||short(m.sender_id))}</span>
     ${!isOwn&&trust?'<span class="trust trust-'+tnorm+'" style="font-size:8px;padding:0 4px">'+esc(typeof formatTrust==='function'?formatTrust(trust):trust)+'</span>':''}
-    <span>${fmtTime(m.timestamp)}</span>
+    <span>${fmtTime(m.timestamp)}</span>${utcHtml}
     ${dmStateHtml}
     ${isBroadcast?'<span style="font-size:10px;color:var(--tx3);margin-left:4px">replied in thread</span>':''}
   </div>
@@ -4435,7 +4447,7 @@ function renderSpaceFiles(el){
   <div id="file-hash" style="font-size:11px;color:var(--tx3);margin-top:8px"></div>
   <h3>Incoming</h3><div id="file-incoming"></div>
   <h3>Transfers</h3>
-  <table><thead><tr><th>File</th><th>Direction</th><th>Status</th><th>Progress</th></tr></thead><tbody id="file-transfers"></tbody></table>`;
+  <table><thead><tr><th>File</th><th>Direction</th><th>Status</th><th>Progress</th><th>Time (UTC)</th></tr></thead><tbody id="file-transfers"></tbody></table>`;
   const dz=document.getElementById('file-drop');
   if(dz){
     dz.addEventListener('dragover',e=>{e.preventDefault();dz.classList.add('over')});
@@ -4547,18 +4559,29 @@ async function pollTransfers(){
   const r=await api('/files/transfers');if(!r||!r.transfers)return false;
   if(seq!==transfersPollSeq)return;
   const tb=document.getElementById('file-transfers');
-  if(tb)tb.innerHTML=r.transfers.map(x=>`<tr>
+  if(tb)tb.innerHTML=r.transfers.map(x=>{
+    const tsMs=x.completed_at_unix_ms||x.started_at_unix_ms||(x.started_at?x.started_at*1000:0);
+    const utcStr=x.completed_at_utc||x.started_at_utc||fmtUtc('',tsMs);
+    const localTitle=tsMs?fmtTime(tsMs):'';
+    const timeCell=utcStr?`<span title="${esc(localTitle)}">${esc(utcStr)} UTC</span>`:'—';
+    return `<tr>
     <td>${esc(x.filename||'—')}</td><td>${x.direction||'—'}</td>
     <td><span class="trust ${x.status==='Complete'?'trust-trusted':x.status==='InProgress'?'trust-known':'trust-unknown'}">${esc(x.status||'Pending')}</span></td>
     <td>${x.total_size?Math.round(100*(x.bytes_transferred||0)/x.total_size)+'%':'—'}</td>
-  </tr>`).join('')||'<tr><td colspan="4" style="color:var(--tx3)">No transfers</td></tr>';
+    <td style="font-size:11px;color:var(--tx3);white-space:nowrap">${timeCell}</td>
+  </tr>`;
+  }).join('')||'<tr><td colspan="5" style="color:var(--tx3)">No transfers</td></tr>';
   const inc=r.transfers.filter(x=>x.direction==='Receiving'&&x.status==='Pending');
   const ie=document.getElementById('file-incoming');
-  if(ie)ie.innerHTML=inc.map(x=>`<div class="card mb" style="display:flex;align-items:center;gap:8px">
-    <span>${esc(x.filename||'file')}</span> from <span class="aid-short">${short(x.remote_agent_id)}</span>
+  if(ie)ie.innerHTML=inc.map(x=>{
+    const recvUtc=x.started_at_utc||fmtUtc('',x.started_at_unix_ms||(x.started_at?x.started_at*1000:0));
+    const recvSpan=recvUtc?`<span style="font-size:11px;color:var(--tx3)">${esc(recvUtc)} UTC</span>`:'';
+    return `<div class="card mb" style="display:flex;align-items:center;gap:8px">
+    <span>${esc(x.filename||'file')}</span> from <span class="aid-short">${short(x.remote_agent_id)}</span> ${recvSpan}
     <button onclick="api('/files/accept/${x.transfer_id}',{method:'POST'}).then(()=>pollTransfers())">Accept</button>
     <button class="danger" onclick="api('/files/reject/${x.transfer_id}',{method:'POST'}).then(()=>pollTransfers())">Reject</button>
-  </div>`).join('')||'<span style="color:var(--tx3);font-size:12px">No pending transfers</span>';
+  </div>`;
+  }).join('')||'<span style="color:var(--tx3);font-size:12px">No pending transfers</span>';
 }
 
 // --- Space: Swarm ---
@@ -5612,7 +5635,8 @@ function addDmMsg(agentId,msg){
 
 function onDirectMessage(sender,data){
   refreshUnsettledDm(sender,250);
-  const msg={text:data.text,sender_name:data.sender_name||short(sender),sender_id:sender,timestamp:data.ts||Date.now(),own:false,...replyQuote('',data.reply_to)};
+  const ts=data.ts||Date.now();
+  const msg={text:data.text,sender_name:data.sender_name||short(sender),sender_id:sender,timestamp:ts,received_at_utc:data._received_at_utc||fmtUtc('',ts),own:false,...replyQuote('',data.reply_to)};
   if(data.edited)msg.edited=true;
   if(data._b64)msg.pk=dmPk(sender,data._b64);
   if(addDmMsg(sender,msg)===false)return;
@@ -5649,6 +5673,9 @@ async function hydrateDm(target){
     const rowState=out?normalizeDmDeliveryState(row.delivery_state):null;
     const byId=arr.find(x=>x&&x.msg_id===row.msg_id);
     if(byId){
+      if(!out&&row.seen_at_utc&&!byId.received_at_utc){
+        byId.received_at_utc=row.seen_at_utc;ch=true;domChanged=true;
+      }
       if(rowState&&dmStateAllows(byId.state,rowState,true)){
         byId.state=rowState;delete byId.state_error;ch=true;domChanged=true;
       }
@@ -5657,15 +5684,18 @@ async function hydrateDm(target){
     const d=decodeDirectMessagePayload(row.payload);if(!d)continue;
     const sender=out?me:(row.author_agent||target),pk=dmPk(sender,row.payload);
     const ts=typeof d.ts==='number'?d.ts:row.sent_at_ms,tol=out||typeof d.ts!=='number'?5000:0;
+    const recvUtc=!out?(row.seen_at_utc||fmtUtc('',row.seen_at_ms)):'';
     const ex=arr.find(x=>x&&!x.msg_id&&(x.pk?x.pk===pk:x.text===d.text&&!!x.own===out&&Math.abs((x.timestamp||0)-ts)<=tol));
     if(ex){
       ex.msg_id=row.msg_id;ex.pk=pk;ch=true;
+      if(recvUtc&&!ex.received_at_utc){ex.received_at_utc=recvUtc;domChanged=true;}
       if(rowState&&dmStateAllows(ex.state,rowState,true)){
         ex.state=rowState;delete ex.state_error;domChanged=true;
       }
       continue;
     }
     const item={text:d.text,sender_name:d.sender_name||(out?(LS.get('display_name','')||short(me)):short(sender)),sender_id:sender,timestamp:ts,own:out,msg_id:row.msg_id,pk,...replyQuote('',d.reply_to)};
+    if(recvUtc)item.received_at_utc=recvUtc;
     if(d.edited)item.edited=true;
     if(rowState)item.state=rowState;
     arr.push(item);ch=true;domChanged=true;
@@ -5734,6 +5764,7 @@ async function normalizeChannelHistoryRow(sid,chan,row,me,fromTopic,topicChan){
       own:out,
       channel:chan,
       timestamp:ts,
+      received_at_utc:row.seen_at_utc||fmtUtc('',row.seen_at_ms),
     },
   };
 }
@@ -8707,7 +8738,7 @@ async function importCardModal(){
 /* ═══════════════════════════════════════════════════════════════════
    JS SECTION 15: GOSSIP MESSAGE HANDLER
    ═══════════════════════════════════════════════════════════════════ */
-function applySpaceChannelPayload(groupId,chanName,topic,origin,payload){
+function applySpaceChannelPayload(groupId,chanName,topic,origin,payload,receivedAtUtc){
   const data=fromMsgV1(payload);
   if(!data)return;
   const chatKey=groupId+'_'+chanName;
@@ -8735,7 +8766,8 @@ function applySpaceChannelPayload(groupId,chanName,topic,origin,payload){
     const safeId=isSafeRemoteId(data.id)?data.id:generateMsgId();
     const safeQuoteId=isSafeRemoteId(data.quote_id)?data.quote_id:'';
     const knownName=resolveKnownSenderName(groupId,origin);
-    const msg={...data,id:safeId,quote_id:safeQuoteId,...replyQuote(chatKey,data.reply_to),timestamp:chatTimestamp(data,Date.now()),sender_id:origin,sender_name:knownName||data.sender_name||short(origin),own:false,channel:chanName};
+    const ts=chatTimestamp(data,Date.now());
+    const msg={...data,id:safeId,quote_id:safeQuoteId,...replyQuote(chatKey,data.reply_to),timestamp:ts,received_at_utc:receivedAtUtc||fmtUtc('',ts),sender_id:origin,sender_name:knownName||data.sender_name||short(origin),own:false,channel:chanName};
     addChatMsg(chatKey,msg);
     if(isMentioned(data.text)){
       toast((msg.sender_name||short(origin))+' mentioned you in #'+chanName,'info');
@@ -8752,7 +8784,7 @@ async function unwrapSpaceGossip(groupId,data){
   return data;
 }
 
-async function onGossipMessage(topic,origin,data){
+async function onGossipMessage(topic,origin,data,receivedAtUtc){
   if(!data)return;
   const sid=S.get('spaceId');
   const chan=S.get('channel')||'general';
@@ -8815,7 +8847,7 @@ async function onGossipMessage(topic,origin,data){
     if(match){
       if(isSignedPublicSpace(match))return;
       const payload=await unwrapSpaceGossip(match.group_id,data);
-      if(payload)applySpaceChannelPayload(match.group_id,chanName,topic,origin,payload);
+      if(payload)applySpaceChannelPayload(match.group_id,chanName,topic,origin,payload,receivedAtUtc);
     }
     return;
   }
@@ -8824,7 +8856,7 @@ async function onGossipMessage(topic,origin,data){
   if(topic===spaceChatTopic&&sid){
     if(isSignedPublicSpace(sid))return;
     const payload=await unwrapSpaceGossip(sid,data);
-    if(payload)applySpaceChannelPayload(sid,chan,topic,origin,payload);
+    if(payload)applySpaceChannelPayload(sid,chan,topic,origin,payload,receivedAtUtc);
     return;
   }
 

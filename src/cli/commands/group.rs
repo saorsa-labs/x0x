@@ -1505,6 +1505,25 @@ fn is_secure_envelope(env: &SecureGroupMessageEnvelopeView) -> bool {
         )
 }
 
+fn attach_encrypted_history_utc_fields(mut obj: Value, record: &Value, timestamp: u64) -> Value {
+    if let Some(map) = obj.as_object_mut() {
+        map.insert(
+            "timestamp_utc".to_string(),
+            Value::String(x0x_api::timestamp::format_utc_rfc3339_ms(timestamp)),
+        );
+        if let Some(seen_at_ms) = record.get("seen_at_ms").and_then(|v| v.as_i64()) {
+            map.insert("seen_at_ms".to_string(), json!(seen_at_ms));
+            let seen_at_utc = record
+                .get("seen_at_utc")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| x0x_api::timestamp::format_utc_rfc3339_i64_ms(seen_at_ms));
+            map.insert("seen_at_utc".to_string(), Value::String(seen_at_utc));
+        }
+    }
+    obj
+}
+
 fn transform_history_record(record: &Value) -> (u64, Value) {
     use base64::Engine as _;
 
@@ -1543,40 +1562,52 @@ fn transform_history_record(record: &Value) -> (u64, Value) {
                 let timestamp = env.sent_at_ms.unwrap_or(record_ts);
                 return (
                     timestamp,
-                    json!({
-                        "msg_id": msg_id,
-                        "author": author,
-                        "body": env.body,
-                        "mentions": env.mentions,
-                        "timestamp": timestamp,
-                        "direction": direction,
-                    }),
+                    attach_encrypted_history_utc_fields(
+                        json!({
+                            "msg_id": msg_id,
+                            "author": author,
+                            "body": env.body,
+                            "mentions": env.mentions,
+                            "timestamp": timestamp,
+                            "direction": direction,
+                        }),
+                        record,
+                        timestamp,
+                    ),
                 );
             }
         }
         if let Ok(text) = std::str::from_utf8(&bytes) {
             return (
                 record_ts,
-                json!({
-                    "msg_id": msg_id,
-                    "author": record_author,
-                    "body": text,
-                    "timestamp": record_ts,
-                    "direction": direction,
-                }),
+                attach_encrypted_history_utc_fields(
+                    json!({
+                        "msg_id": msg_id,
+                        "author": record_author,
+                        "body": text,
+                        "timestamp": record_ts,
+                        "direction": direction,
+                    }),
+                    record,
+                    record_ts,
+                ),
             );
         }
     }
 
     (
         record_ts,
-        json!({
-            "msg_id": msg_id,
-            "author": record_author,
-            "payload_b64": payload_b64,
-            "timestamp": record_ts,
-            "direction": direction,
-        }),
+        attach_encrypted_history_utc_fields(
+            json!({
+                "msg_id": msg_id,
+                "author": record_author,
+                "payload_b64": payload_b64,
+                "timestamp": record_ts,
+                "direction": direction,
+            }),
+            record,
+            record_ts,
+        ),
     )
 }
 
@@ -3413,5 +3444,49 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.to_string(), "join request rejected");
+    }
+
+    #[test]
+    fn xx318_encrypted_group_messages_include_utc_timestamp_and_seen_at() {
+        use base64::Engine as _;
+
+        const SENT_MS: u64 = 1_798_645_440_123;
+        const SEEN_MS: i64 = 1_798_645_440_999;
+
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let env = json!({
+            "version": 1,
+            "content_type": "application/x0x-secure-group-msg+json",
+            "body": "hello encrypted",
+            "mentions": [],
+            "sender_daemon_id": "22".repeat(32),
+            "sent_at_ms": SENT_MS,
+        });
+        let record = json!({
+            "msg_id": "m-318",
+            "provenance": "LocalAppDecrypt",
+            "author_agent": "22".repeat(32),
+            "sent_at_ms": SENT_MS,
+            "seen_at_ms": SEEN_MS,
+            "seen_at_utc": "2026-12-30T15:44:00.999Z",
+            "direction": "Inbound",
+            "payload": b64.encode(serde_json::to_vec(&env).unwrap()),
+        });
+        let (ts, transformed) = transform_history_record(&record);
+        assert_eq!(ts, SENT_MS);
+        assert_eq!(transformed["timestamp"], SENT_MS);
+        assert_eq!(transformed["timestamp_utc"], "2026-12-30T15:44:00.123Z");
+        assert_eq!(transformed["seen_at_ms"], SEEN_MS);
+        assert_eq!(transformed["seen_at_utc"], "2026-12-30T15:44:00.999Z");
+        assert_eq!(
+            x0x_api::timestamp::parse_utc_rfc3339_ms(
+                transformed["timestamp_utc"].as_str().unwrap()
+            ),
+            Some(SENT_MS)
+        );
+        assert_eq!(
+            x0x_api::timestamp::parse_utc_rfc3339_ms(transformed["seen_at_utc"].as_str().unwrap()),
+            Some(SEEN_MS as u64)
+        );
     }
 }

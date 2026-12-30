@@ -225,6 +225,12 @@ pub struct GossipMessageEvent {
     pub verified: bool,
     #[serde(default)]
     pub trust_level: Option<String>,
+    /// Local daemon arrival time (Unix ms), when stamped by the daemon.
+    #[serde(default)]
+    pub received_at: Option<u64>,
+    /// RFC 3339 UTC millisecond representation of `received_at`.
+    #[serde(default)]
+    pub received_at_utc: Option<String>,
 }
 
 /// Payload of `direct_message` and `history_direct_message`.
@@ -237,6 +243,9 @@ pub struct DirectMessageEvent {
     #[serde(default)]
     pub content_type: Option<String>,
     pub received_at: u64,
+    /// RFC 3339 UTC millisecond representation of `received_at`.
+    #[serde(default)]
+    pub received_at_utc: Option<String>,
     #[serde(default)]
     pub verified: bool,
     #[serde(default)]
@@ -375,6 +384,7 @@ pub struct ExecCompletedEvent {
     pub error_kind: Option<String>,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Decoded {
     Event(DaemonEvent),
     Lagged(String),
@@ -743,5 +753,58 @@ impl SeenIds {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod xx318_tests {
+    use super::*;
+
+    #[test]
+    fn event_structs_deserialize_with_and_without_utc_fields() {
+        let dm_with = serde_json::from_value::<DirectMessageEvent>(serde_json::json!({
+            "sender": "aa",
+            "machine_id": "bb",
+            "payload": "aGk=",
+            "received_at": 1_798_645_440_123_u64,
+            "received_at_utc": "2026-12-30T15:44:00.123Z",
+            "verified": true,
+        }))
+        .expect("dm with utc");
+        assert_eq!(dm_with.received_at, 1_798_645_440_123);
+        assert_eq!(
+            dm_with.received_at_utc.as_deref(),
+            Some("2026-12-30T15:44:00.123Z")
+        );
+
+        let dm_legacy = serde_json::from_value::<DirectMessageEvent>(serde_json::json!({
+            "sender": "aa",
+            "machine_id": "bb",
+            "payload": "aGk=",
+            "received_at": 1_798_645_440_123_u64,
+        }))
+        .expect("legacy dm without utc");
+        assert_eq!(dm_legacy.received_at_utc, None);
+
+        let gossip_with = serde_json::from_value::<GossipMessageEvent>(serde_json::json!({
+            "topic": "updates",
+            "payload": "aGk=",
+            "received_at": 1_798_645_440_123_u64,
+            "received_at_utc": "2026-12-30T15:44:00.123Z",
+        }))
+        .expect("gossip with utc");
+        assert_eq!(gossip_with.received_at, Some(1_798_645_440_123));
+        assert_eq!(
+            gossip_with.received_at_utc.as_deref(),
+            Some("2026-12-30T15:44:00.123Z")
+        );
+
+        let gossip_legacy = serde_json::from_value::<GossipMessageEvent>(serde_json::json!({
+            "topic": "updates",
+            "payload": "aGk=",
+        }))
+        .expect("legacy gossip without utc");
+        assert_eq!(gossip_legacy.received_at, None);
+        assert_eq!(gossip_legacy.received_at_utc, None);
     }
 }

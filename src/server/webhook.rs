@@ -1181,7 +1181,7 @@ pub(crate) enum Lane {
     Batch,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub(crate) struct WebhookPayloadItem {
     pub(crate) kind: String,
     pub(crate) from: String,
@@ -1209,6 +1209,60 @@ pub(crate) struct WebhookPayloadItem {
     pub(crate) rider_agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) local_rider: bool,
+}
+
+impl Serialize for WebhookPayloadItem {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct View<'a> {
+            kind: &'a str,
+            from: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            from_name: &'a Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            group_id: &'a Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            topic: &'a Option<String>,
+            ts: u64,
+            ts_utc: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            text: &'a Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            msg_id: &'a Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            request_id: &'a Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            grant_id: &'a Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            store_id: &'a Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            revision: Option<u64>,
+            flags: &'a [String],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            rider_agent_id: &'a Option<String>,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            local_rider: bool,
+        }
+        View {
+            kind: &self.kind,
+            from: &self.from,
+            from_name: &self.from_name,
+            group_id: &self.group_id,
+            topic: &self.topic,
+            ts: self.ts,
+            ts_utc: x0x_api::timestamp::format_utc_rfc3339_ms(self.ts),
+            text: &self.text,
+            msg_id: &self.msg_id,
+            request_id: &self.request_id,
+            grant_id: &self.grant_id,
+            store_id: &self.store_id,
+            revision: self.revision,
+            flags: &self.flags,
+            rider_agent_id: &self.rider_agent_id,
+            local_rider: self.local_rider,
+        }
+        .serialize(serializer)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

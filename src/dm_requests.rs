@@ -427,7 +427,7 @@ pub(crate) struct DeferredOwedAck {
 }
 
 /// Metadata + bounded UTF-8 preview returned by `GET /direct/requests`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DmRequestSummary {
     pub id: String,
     pub request_id: String,
@@ -441,6 +441,43 @@ pub struct DmRequestSummary {
     pub received_at_ms: u64,
     pub expires_at_ms: u64,
     pub protocol_version: u16,
+}
+
+impl Serialize for DmRequestSummary {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct View<'a> {
+            id: &'a str,
+            request_id: &'a str,
+            sender_agent_id: &'a str,
+            sender_machine_id: &'a str,
+            sender_user_id: &'a str,
+            origin_authenticated: bool,
+            content_type: &'a str,
+            payload_bytes: usize,
+            preview: &'a Option<String>,
+            received_at_ms: u64,
+            received_at_utc: String,
+            expires_at_ms: u64,
+            protocol_version: u16,
+        }
+        View {
+            id: &self.id,
+            request_id: &self.request_id,
+            sender_agent_id: &self.sender_agent_id,
+            sender_machine_id: &self.sender_machine_id,
+            sender_user_id: &self.sender_user_id,
+            origin_authenticated: self.origin_authenticated,
+            content_type: &self.content_type,
+            payload_bytes: self.payload_bytes,
+            preview: &self.preview,
+            received_at_ms: self.received_at_ms,
+            received_at_utc: x0x_api::timestamp::format_utc_rfc3339_ms(self.received_at_ms),
+            expires_at_ms: self.expires_at_ms,
+            protocol_version: self.protocol_version,
+        }
+        .serialize(serializer)
+    }
 }
 
 impl DmRequestEntry {

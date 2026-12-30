@@ -51,6 +51,31 @@ Errors use:
 {"ok":false,"error":"description"}
 ```
 
+### Readable UTC timestamps
+
+Every received message, history row, file request, file transfer, push event
+(SSE `/events`, `/direct/events`, `/rider/events`, WebSocket `/ws`,
+`/ws/direct`), received problem report, and webhook item carries an additive
+RFC 3339 UTC string with millisecond precision and a `Z` suffix (for example
+`"2026-12-30T15:44:00.123Z"`) next to its existing numeric Unix-millisecond
+field. All existing numeric fields are unchanged.
+
+- **Format:** `YYYY-MM-DDTHH:MM:SS.mmmZ`, always UTC, always 3 fractional
+  digits so the string round-trips exactly to the Unix-millisecond value.
+  Apps convert to local time themselves; there is no server-side timezone
+  setting.
+- **Naming rule:** drop any trailing `_ms` or `_unix_ms` from the numeric
+  field name and append `_utc`: `received_at` / `received_at_ms` /
+  `received_at_unix_ms` → `received_at_utc`, `seen_at_ms` → `seen_at_utc`,
+  `newest_seen_at_ms` → `newest_seen_at_utc`, `sent_at_ms` → `sent_at_utc`,
+  `started_at_unix_ms` → `started_at_utc`, `completed_at_unix_ms` →
+  `completed_at_utc`, `timestamp` → `timestamp_utc`, and webhook item `ts` →
+  `ts_utc`.
+- **Receive time vs. sender time:** `received_at_utc` and `seen_at_utc`
+  record this daemon's local receive clock. `sent_at_utc` and `timestamp_utc`
+  convert the sender's claimed clock to UTC — they are **not** verified and
+  **not** local receive time.
+
 ## Authentication and token classes
 
 Every endpoint except `GET /health` and `GET /constitution*` requires an
@@ -629,8 +654,9 @@ via `system.report_received` on `GET /events` and `/ws`. Only enable
 `accept_third_party_reports = true` on dedicated maintainer nodes: multiple
 distinct verified identities can still fill the 50-report inbox or the
 1024-sender 30 s rate-limit window. `GET /reports` (CLI `x0x report list`) lists
-received report summaries (`received_at_ms` in Unix ms, `created_unix` in
-Unix seconds) newest first, and `GET /reports/:id` (CLI
+received report summaries (`received_at_ms` in Unix ms, `received_at_utc` in
+RFC 3339 UTC ms, `created_unix` in Unix seconds) newest first, and
+`GET /reports/:id` (CLI
 `x0x report get <id>`) returns the full stored envelope and bundle. Both
 read routes accept the durable owner token or a GUI session bearer and
 refuse riders (`403 rider_not_allowed`). `413 report_too_large_to_send`
@@ -2267,7 +2293,9 @@ Each gossip message arrives as an envelope with the fields nested under
     "payload": "aGVsbG8=",
     "sender": "8a3f...",
     "verified": true,
-    "trust_level": "known"
+    "trust_level": "known",
+    "received_at": 1798645440123,
+    "received_at_utc": "2026-12-30T15:44:00.123Z"
   }
 }
 ```
@@ -2277,7 +2305,7 @@ Each gossip message arrives as an envelope with the fields nested under
 - `event: direct.request` — `{"type":"direct.request","data":{...}}` carrying a `DmRequestSummary` whenever a pending DM request is stored in `dm_requests.db`, plus local `direct.request.accepted` and `direct.request.dropped` outcome events when `POST /direct/requests/:id/accept` or `DELETE /direct/requests/:id` settles a queued request.
 - `event: direct_send.delivered` / `direct_send.failed` / `direct_send.cancelled` / `direct_send.expired` — terminal receipt transitions for durable direct sends (carrying identifiers and, except on `direct_send.expired`, `payload_digest`; never payload bytes).
 - `event: group.join_request` — `{"type":"group.join_request","data":{"request_id", "group_id", "group_name", "requester_agent_id", "requester_user_id", "requested_role", "message", "created_at", "status"}}` for groups this daemon administers. Home and `OwnerCertified` group join requests require the **durable owner token** and are hidden from browser session tokens.
-- `event: grant.data_changed` — `{"type":"grant.data_changed","data":{"grant_id", "agent_id", "group_id", "store_id", "revision", "received_at"}}` when a granted agent pushes a verified invalidation notice for an active received `ShareCap::Data` grant. Only the **durable owner token** sees it: session tokens cannot use `/grants/data/*` (no keys or values; re-read `/grants/data/:agent/:group/:store` on notification).
+- `event: grant.data_changed` — `{"type":"grant.data_changed","data":{"grant_id", "agent_id", "group_id", "store_id", "revision", "received_at", "received_at_utc"}}` when a granted agent pushes a verified invalidation notice for an active received `ShareCap::Data` grant. Only the **durable owner token** sees it: session tokens cannot use `/grants/data/*` (no keys or values; re-read `/grants/data/:agent/:group/:store` on notification).
 - `?backfill=N` replays up to `N` oldest-first pending `direct.request`, `group.join_request`, and retained active `grant.data_changed` events, deduplicating against live taps, and then emits `event: live` (`{"type":"live","data":{}}`) before switching to live events.
 - `event: resync` — `{"type":"resync","stream":"direct.request"}` when the `dm_requests` broadcast receiver lags (reconcile via `GET /direct/requests`), and one frame each for `"direct.request"` (a lost `direct.request.accepted` / `direct.request.dropped`), `"group.join_request"`, `"direct_send"`, `"group.lifecycle"`, `"broadcast"` (any other event; see [What to re-read on `resync`](#what-to-re-read-on-resync)) and, for the durable owner token only, `"grant.data_changed"` when the daemon broadcast receiver lags. A lone `"identity.revoked"` resync means that `identity.revoked` or `grant.revoked` events were lost inside the daemon: read `GET /identity/revocations`. The `grant.data_changed` resync is also sent when this daemon had to drop or could not yet verify inbound notices. Reconcile via `GET /direct/requests`, `GET /groups/:id/requests`, `GET /direct/receipts/:logical_id`, `/grants/data/:agent/:group/:store`, or `?backfill=N`; for `group.lifecycle`, which has no backfill, read `GET /groups/:id`, `GET /groups/:id/members` and `GET /groups/:id/join-status`. For the durable owner token only, after a daemon broadcast lag the stream also sends the current `system.revocation_status` if it differs from the last one sent; other missed events, including `identity.revoked`, are not replayed. Treat any `resync` as a sign that `presence.*`, `owner.synced` and `group.discovered` events may also be lost: re-read `GET /agents/discovered`, `GET /machines/discovered`, the owner registers and the group directory. For a client with the durable owner token, a daemon broadcast lag also sends `{"type":"resync","stream":"a2a"}` and then replays the `a2a.push` events that the client missed; `a2a.stream` frames may be missing (use `tasks/resubscribe`).
 
@@ -3040,7 +3068,8 @@ Direct messages arrive flat — no `data` envelope:
   "machine_id": "b2c4...",
   "payload": "aGVsbG8=",
   "content_type": "chat",
-  "received_at": 1774860000,
+  "received_at": 1798645440123,
+  "received_at_utc": "2026-12-30T15:44:00.123Z",
   "verified": true,
   "trust_decision": "Accept",
   "request_id": "0123...",
@@ -3115,7 +3144,7 @@ The receiving daemon forwards an indicator only from a verified sender that its
 trust policy accepts:
 
 ```json
-{"type":"direct.typing","sender":"<64-hex>","machine_id":"<64-hex>","active":true,"received_at_ms":1798243200000}
+{"type":"direct.typing","sender":"<64-hex>","machine_id":"<64-hex>","active":true,"received_at_ms":1798243200000,"received_at_utc":"2026-12-26T00:00:00.000Z"}
 ```
 
 `POST /direct/send` and the WebSocket `send_direct` command refuse a payload
@@ -4227,6 +4256,12 @@ are absent). A `kind: "delegation"` carrier must NOT also carry
 takes `--mentions <hex>` (repeatable) and `--delegation-digest <hex>`;
 grant *issuance* works via `x0x group delegate`.
 
+`GET /groups/:id/messages` augments each returned `GroupPublicMessage` API view
+with `msg_id`, `timestamp_utc` (the sender's claimed `timestamp` converted to
+RFC 3339 UTC ms — not verified, not local receive time), and — when the message
+is backed by durable history — local `seen_at_ms` and `seen_at_utc`. The signed
+wire struct itself is unchanged.
+
 ### Delegation (ADR-0040)
 
 `POST /groups/:id/delegate` issues a signed, bounded, expiring grant **inside
@@ -4868,7 +4903,7 @@ exactly this (saorsa-labs/x0x-symphony#10).
 
 A verified advert without bit 3 is a v0.47.0 peer. A stored offer counts as success. The sender does not return HTTP 500 and does not mark the send Failed. The sender does not wait, and this build does not send the frame. No verified advert uses that same success path. The sender does not wait. This build still sends the frame, because the peer may already be waiting on this node's advert. A v0.47.0 peer ignores an unknown JSON tag.
 
-`GET /files/transfers` and `GET /files/transfers/:id` populate an additive `file_exists` boolean on completed `Receiving` transfers that have an `output_path` (`true` when the regular file is present on disk, `false` when moved or deleted; omitted otherwise). `TransferStatus` stays `Complete`.
+`GET /files/transfers` and `GET /files/transfers/:id` populate an additive `file_exists` boolean on completed `Receiving` transfers that have an `output_path` (`true` when the regular file is present on disk, `false` when moved or deleted; omitted otherwise), plus additive `started_at_utc` (RFC 3339 UTC ms matching `started_at_unix_ms`) and `completed_at_utc` (present when `completed_at_unix_ms` is set). `TransferStatus` stays `Complete`.
 
 `DELETE /files/transfers/:id` (`x0x delete-transfer <transfer_id> [--delete-file]`) removes the transfer record from memory and emits a local `file:deleted` broadcast event. It returns `409 Conflict` while the transfer is `InProgress` or a chunk is being admitted, and `404 Not Found` when unknown. By default (`delete_file=false`), files on disk are left alone. With `?delete_file=true` on a completed `Receiving` transfer, the daemon verifies `output_path` is a regular file directly inside its `transfers` directory (never following or deleting symlinks or paths outside that directory) and removes it; if the file is already missing (`NotFound`), the record is still removed and the call returns `200 OK` with `{"ok": true, "transfer_id": "<id>", "file_deleted": false}`. Other filesystem or path-validation errors keep the record and return an error. Rider tokens are refused, matching the other `/files/*` routes.
 
@@ -4882,7 +4917,7 @@ All three `/files/requests*` routes require bearer authentication (durable API t
 
 The daemon drops invalid stranger offers silently. This includes offers from blocked or revoked senders, offers with an invalid transfer ID, unsafe filename, size above `MAX_TRANSFER_SIZE`, or `chunk_size` outside 1 to 32768, and duplicate transfer IDs already in `/files/requests` or `/files/transfers`. The same transfer ID, filename, size and `chunk_size` checks apply to offers from trusted senders. Queued requests expire after 20 minutes (`expires_at_unix_ms`). The queue holds at most 16 requests per sender and 128 requests globally. Offers past either cap are dropped silently without evicting existing entries. Blocking or revoking a contact removes that sender's queued requests.
 
-- **`GET /files/requests`** (`x0x file-requests list`): returns `{"ok": true, "count": N, "requests": [...]}` sorted by `received_at_unix_ms`, then `transfer_id`. Each entry contains `transfer_id`, `remote_agent_id`, `sender`, `filename`, `total_size`, `size`, `sha256`, `chunk_size`, `total_chunks`, `received_at_unix_ms`, and `expires_at_unix_ms`.
+- **`GET /files/requests`** (`x0x file-requests list`): returns `{"ok": true, "count": N, "requests": [...]}` sorted by `received_at_unix_ms`, then `transfer_id`. Each entry contains `transfer_id`, `remote_agent_id`, `sender`, `filename`, `total_size`, `size`, `sha256`, `chunk_size`, `total_chunks`, `received_at_unix_ms`, `received_at_utc`, and `expires_at_unix_ms`.
 - **`POST /files/requests/:id/accept`** (`x0x file-requests accept <transfer_id>`): removes the request from the queue and inserts an `InProgress` receiving transfer into `/files/transfers` before it sends `FileAccept`, so later chunks correlate and pass the stranger gate. It waits for `file-control-ack` when the peer advertises capability bit 3. Accepting does **not** grant contact trust. Returns `404` if absent or expired, `403` if the sender is now blocked or revoked, `400` if invalid, `409` if the transfer already exists, and `500` if the sender fails to confirm (an empty receive returns to `Pending` in `/files/transfers`, so retrying `POST /files/accept/:id` is safe).
 - **`DELETE /files/requests/:id`** (`x0x file-requests decline <transfer_id>`): removes the request locally and sends a best-effort `FileReject` with the generic reason `"declined"`. It does not wait for a reject `file-control-ack`. Returns `200 {"ok": true, "transfer_id": "<id>", "notified_sender": true|false}`. If delivery fails, the response includes `"warning"` and local removal still stands. If the sender is now blocked or revoked, the daemon drops the request silently with `notified_sender: false` and sends no message. Returns `404` if absent or expired.
 
@@ -4924,8 +4959,11 @@ commit here before the sender's `200` (ADR-0030).
 
 Each row has `id`, `msg_id`, `scope`, `direction`, `provenance`,
 `author_agent`, `author_machine`, `content_type`, `payload` (base64),
-`signed`, `sent_at_ms`, `seen_at_ms`, `replace_key`, `thread_root`,
-`thread_parent`, `mentions` and `rider_provenance`. For group rows,
+`signed`, `sent_at_ms`, `sent_at_utc` (the sender's claimed clock converted to
+RFC 3339 UTC ms — not verified, not local receive time), `seen_at_ms`,
+`seen_at_utc` (this daemon's local receive time in RFC 3339 UTC ms),
+`replace_key`, `thread_root`, `thread_parent`, `mentions` and
+`rider_provenance`. For group rows,
 `thread_root`, `thread_parent`, `mentions` and `rider_provenance` come from the
 signed group message. `mentions` is an array of AgentId hex (empty when there
 are none). `rider_provenance` is `null`, or
@@ -4992,9 +5030,11 @@ GET /history/scopes?after_scope=<canonical>&limit=<n>
   "next_after_scope": "group:g-1",
   "scopes": [
     {"scope": "dm:9f2c…", "scope_kind": 0, "scope_id": "9f2c…",
-     "rows": 128, "newest_seen_at_ms": 1788091312000},
+     "rows": 128, "newest_seen_at_ms": 1788091312000,
+     "newest_seen_at_utc": "2026-08-30T12:01:52.000Z"},
     {"scope": "group:g-1", "scope_kind": 1, "scope_id": "g-1",
-     "rows": 12, "newest_seen_at_ms": 1788091300000}
+     "rows": 12, "newest_seen_at_ms": 1788091300000,
+     "newest_seen_at_utc": "2026-08-30T12:01:40.000Z"}
   ]
 }
 ```
@@ -5773,12 +5813,12 @@ Server → client (complete outbound frame set):
 
 ```json
 {"type":"connected","session_id":"uuid","agent_id":"hex64..."}
-{"type":"message","topic":"topic-a","payload":"aGVsbG8=","origin":"hex64...","transport_msg_id":"hex64..."}
-{"type":"direct_message","sender":"hex64...","machine_id":"hex64...","payload":"aGVsbG8=","content_type":"chat","received_at":1234567890,"verified":true,"trust_decision":"Accept"}
+{"type":"message","topic":"topic-a","payload":"aGVsbG8=","origin":"hex64...","received_at":1798645440123,"received_at_utc":"2026-12-30T15:44:00.123Z","transport_msg_id":"hex64..."}
+{"type":"direct_message","sender":"hex64...","machine_id":"hex64...","payload":"aGVsbG8=","content_type":"chat","received_at":1798645440123,"received_at_utc":"2026-12-30T15:44:00.123Z","verified":true,"trust_decision":"Accept"}
 {"type":"live","topic":"topic-a"}
 {"type":"subscribed","topics":["topic-a","topic-b"]}
 {"type":"unsubscribed","topics":["topic-a"]}
-{"type":"mention","topic":"…","group_id":"…","msg_id":"…","author_agent_id":"hex64...","reason":"mention","mentions":["hex64..."],"timestamp":1788091402064}
+{"type":"mention","topic":"…","group_id":"…","msg_id":"…","author_agent_id":"hex64...","reason":"mention","mentions":["hex64..."],"timestamp":1788091402064,"timestamp_utc":"2026-08-30T12:03:22.064Z"}
 {"type":"system.health_verdict","data":{...}}
 {"type":"system.upgrade_state","data":{...}}
 {"type":"a2a.stream","data":{...}}
@@ -5815,16 +5855,16 @@ Server → client (complete outbound frame set):
 | `type` | Fields | Emitted when |
 |---|---|---|
 | `connected` | `session_id`, `agent_id` | Session registered (`/ws` and `/ws/direct`) |
-| `message` | `topic`, `payload` (base64), `origin?`, `transport_msg_id?` | Gossip arrives on a subscribed topic. Home/delegation group traffic arrives here as opaque base64 — decode `GroupPublicMessage` payloads yourself. `transport_msg_id` is the validated legacy v2 gossip `MessageHeader.msg_id` (64 lowercase hex) when x0x bound that id to this delivery. The key is absent when the metadata is absent. A key-cache v3 frame does not supply it: x0x cannot check that header, so a live frame between 0.47.x or 0.48.0 peers usually omits the key. It is not `HistoryRecord.msg_id` and not the ADR 0029 application `msg_id` |
-| `direct_message` | `sender`, `machine_id`, `payload`, `content_type`, `received_at`, `verified`, `trust_decision?`, `observed_origin?`, `direction?`, `request_id?`, `msg_id?` | DM arrives (`/ws/direct` only; protocol frames omitted unless `?include_protocol=true` with the durable owner token; `?backfill=N` requests best-effort history rows first and includes `direction` (`"inbound"` \| `"outbound"`), omitted on live frames; `request_id` is 32 hex and `msg_id` is 64 hex when available, omitted otherwise) |
-| `direct.typing` | `sender`, `machine_id`, `active`, `received_at_ms` | A [typing indicator](#typing-indicators-2879) arrives (`/ws/direct?include_typing=true` only; dropped without a `resync` when the queue is full) |
-| `direct.request` | `data` (`DmRequestSummary`) | Pending DM request stored in `dm_requests.db` (owner-only `/ws` and `/ws/direct`; `/ws/direct?backfill=N` also replays up to `N` pending requests before `live` and deduplicates live overlaps) |
+| `message` | `topic`, `payload` (base64), `origin?`, `received_at`, `received_at_utc`, `transport_msg_id?` | Gossip arrives on a subscribed topic (local arrival `received_at` ms + `received_at_utc`, or stored `seen_at_ms` on history backfill). Home/delegation group traffic arrives here as opaque base64 — decode `GroupPublicMessage` payloads yourself. `transport_msg_id` is the validated legacy v2 gossip `MessageHeader.msg_id` (64 lowercase hex) when x0x bound that id to this delivery. The key is absent when the metadata is absent. A key-cache v3 frame does not supply it: x0x cannot check that header, so a live frame between 0.47.x or 0.48.0 peers usually omits the key. It is not `HistoryRecord.msg_id` and not the ADR 0029 application `msg_id` |
+| `direct_message` | `sender`, `machine_id`, `payload`, `content_type`, `received_at`, `received_at_utc`, `verified`, `trust_decision?`, `observed_origin?`, `direction?`, `request_id?`, `msg_id?` | DM arrives (`/ws/direct` only; protocol frames omitted unless `?include_protocol=true` with the durable owner token; `?backfill=N` requests best-effort history rows first and includes `direction` (`"inbound"` \| `"outbound"`), omitted on live frames; `request_id` is 32 hex and `msg_id` is 64 hex when available, omitted otherwise) |
+| `direct.typing` | `sender`, `machine_id`, `active`, `received_at_ms`, `received_at_utc` | A [typing indicator](#typing-indicators-2879) arrives (`/ws/direct?include_typing=true` only; dropped without a `resync` when the queue is full) |
+| `direct.request` | `data` (`DmRequestSummary`, including `received_at_ms` and `received_at_utc`) | Pending DM request stored in `dm_requests.db` (owner-only `/ws` and `/ws/direct`; `/ws/direct?backfill=N` also replays up to `N` pending requests before `live` and deduplicates live overlaps) |
 | `group.join_request` | `data` (`request_id`, `group_id`, `group_name`, `requester_agent_id`, `requester_user_id`, `requested_role`, `message`, `created_at`, `status`) | Pending join request for an administered group (`/ws` and `/ws/direct`; `subscribe` with `backfill` also replays pending join requests for that group's topic before `live`). Home and `OwnerCertified` group requests are visible only to the durable owner token |
-| `grant.data_changed` | `data` (`grant_id`, `agent_id`, `group_id`, `store_id`, `revision`, `received_at`) | Verified invalidation notice for an active received `ShareCap::Data` grant (`/ws` and `/ws/direct`, durable owner token only; `/ws?backfill=N` replays retained active invalidations before `live` and deduplicates live overlaps) |
+| `grant.data_changed` | `data` (`grant_id`, `agent_id`, `group_id`, `store_id`, `revision`, `received_at`, `received_at_utc`) | Verified invalidation notice for an active received `ShareCap::Data` grant (`/ws` and `/ws/direct`, durable owner token only; `/ws?backfill=N` replays retained active invalidations before `live` and deduplicates live overlaps) |
 | `resync` | `stream` (`"direct.request"` \| `"group.join_request"` \| `"direct_send"` \| `"grant.data_changed"` \| `"broadcast"` \| `"a2a"` \| `"direct_message"` \| `"identity.revoked"` \| `"topic"`), `topic?` (only with `"topic"`) | Frames were lost: an upstream broadcast receiver lagged, frames of a subscribed topic were dropped, or a `direct.request`, `group.join_request`, `group.join_request.*`, `grant.data_changed`, `direct_send.delivered`, `file:request` or `group.secure_message` frame was dropped under back-pressure, or this daemon dropped or could not yet verify inbound `grant.data_changed` notices. Coalesced to one pending `resync` per stream (for `"topic"`, per topic) and sent once the writer has capacity, except `a2a`, which is queued on each lag ahead of the replayed `a2a.push` frames. A lagged daemon broadcast receiver sends every stream (`"grant.data_changed"` and `"a2a"` with the durable owner token only; on `/ws/direct`, `"a2a"` also needs `?include_protocol=true`); there `"direct.request"` covers a lost `direct.request.accepted` / `direct.request.dropped`. Reconcile via `GET /direct/requests`, `GET /groups/:id/requests`, `GET /direct/receipts/:logical_id`, `/grants/data/:agent/:group/:store`, or `?backfill=N`. See [What to re-read on `resync`](#what-to-re-read-on-resync) |
 | `live` | `topic` (`"direct"` on `/ws/direct?backfill=N`, `"events"` on `/ws?backfill=N`) | A requested best-effort backfill attempt has transitioned to live frames (ADR-0023); this does not confirm that history existed, its query succeeded, or every replay row reached the client |
 | `subscribed` / `unsubscribed` | `topics[]` | After the corresponding client command |
-| `mention` | `topic`, `group_id`, `msg_id`, `author_agent_id`, `reason` (`"mention"` \| `"delegation"`), `mentions[]` (omitted when empty), `timestamp` | An ingested, validated group message names the local agent (ADR-0040). **Emitted only on the group's shared topic channel — the session must be subscribed to the group's topic; an unsubscribed `/ws` session gets nothing (routing still happens daemon-side).** A delegation carrier directed at the local agent produces the same frame with `reason: "delegation"` — there is no separate `delegation` event type |
+| `mention` | `topic`, `group_id`, `msg_id`, `author_agent_id`, `reason` (`"mention"` \| `"delegation"`), `mentions[]` (omitted when empty), `timestamp`, `timestamp_utc` | An ingested, validated group message names the local agent (ADR-0040). `timestamp_utc` is the sender's claimed `timestamp` converted to RFC 3339 UTC ms (not verified, not local receive time). **Emitted only on the group's shared topic channel — the session must be subscribed to the group's topic; an unsubscribed `/ws` session gets nothing (routing still happens daemon-side).** A delegation carrier directed at the local agent produces the same frame with `reason: "delegation"` — there is no separate `delegation` event type |
 | `pong` | — | Reply to `ping`; also the 30 s keepalive |
 | `error` | `message` | Malformed command, invalid base64, publish/send failure |
 | `system.health_verdict` / `system.upgrade_state` | `data` (same object as on `GET /events`) | (#1351) The M1 health verdict or its upgrade input changed; every `/ws` and `/ws/direct` session. See the SSE table |
@@ -6071,14 +6111,14 @@ structured push.
 
 | Stream | `event:` name | `data:` shape |
 |---|---|---|
-| `GET /events` | `message` | outer `{"type":"message","data":{subscription_id, topic, payload, sender?, verified, trust_level?}}` — only for active REST `/subscribe` subscriptions |
-| `GET /events` | `file:accepted` / `file:rejected` / `file:failed` / `file:progress` | `{"transfer_id","direction":"Sending"\|"Receiving","remote_agent_id","filename","status","bytes_transferred","total_size","error"?}` in `data`, on both the sending and the receiving daemon. `file:accepted` is sent each time a transfer goes from `Pending` to `InProgress`; an accept that the sender does not confirm goes back to `Pending` without an event, and the accept call returns 500. `file:progress` is sent at most once per 250 ms for each transfer and never after its terminal event. Each transfer has one terminal event on each daemon: the first terminal status stands |
-| `GET /events` | `file:declined` | `{"transfer_id","direction":"Receiving","remote_agent_id","filename","total_size"}` in `data` — a stranger request was declined on this daemon |
-| `GET /events` | `file:deleted` | `{"transfer_id","direction":"Sending"\|"Receiving","remote_agent_id","filename","status","bytes_transferred","total_size","error"?,"file_deleted":<bool>}` in `data` — a transfer record was deleted locally via `DELETE /files/transfers/:id` |
-| `GET /events` | `file:offer` / `file:request` / `file:complete` | outer `{"type":"file:offer"\|"file:request"\|"file:complete","data":{...}}`; `file:offer` (trusted offers in `/files/transfers`) and `file:request` (offers queued in `/files/requests`; not emitted for inbound offers since #2476) carry `transfer_id`, `filename`, `size`, `sender`, while `file:complete` carries the `file:accepted` fields and `sha256`, on both daemons. Only the receiver has `path`, and there `filename` is the name of the stored file |
+| `GET /events` | `message` | outer `{"type":"message","data":{subscription_id, topic, payload, sender?, verified, trust_level?, received_at, received_at_utc}}` — only for active REST `/subscribe` subscriptions |
+| `GET /events` | `file:accepted` / `file:rejected` / `file:failed` / `file:progress` | `{"transfer_id","direction":"Sending"\|"Receiving","remote_agent_id","filename","status","bytes_transferred","total_size","started_at_unix_ms","started_at_utc","completed_at_unix_ms"?,"completed_at_utc"?,"error"?}` in `data`, on both the sending and the receiving daemon. `file:accepted` is sent each time a transfer goes from `Pending` to `InProgress`; an accept that the sender does not confirm goes back to `Pending` without an event, and the accept call returns 500. `file:progress` is sent at most once per 250 ms for each transfer and never after its terminal event. Each transfer has one terminal event on each daemon: the first terminal status stands |
+| `GET /events` | `file:declined` | `{"transfer_id","direction":"Receiving","remote_agent_id","filename","total_size","received_at_unix_ms","received_at_utc"}` in `data` — a stranger request was declined on this daemon |
+| `GET /events` | `file:deleted` | `{"transfer_id","direction":"Sending"\|"Receiving","remote_agent_id","filename","status","bytes_transferred","total_size","started_at_unix_ms","started_at_utc","completed_at_unix_ms"?,"completed_at_utc"?,"error"?,"file_deleted":<bool>}` in `data` — a transfer record was deleted locally via `DELETE /files/transfers/:id` |
+| `GET /events` | `file:offer` / `file:request` / `file:complete` | outer `{"type":"file:offer"\|"file:request"\|"file:complete","data":{...}}`; `file:offer` (trusted offers in `/files/transfers`) and `file:request` (offers queued in `/files/requests`; not emitted for inbound offers since #2476) carry `transfer_id`, `filename`, `size`, `sender`, `received_at_unix_ms`, `received_at_utc`, while `file:complete` carries the `file:accepted` fields (including `started_at_unix_ms`, `started_at_utc`, `completed_at_unix_ms`, `completed_at_utc`) and `sha256`, on both daemons. Only the receiver has `path`, and there `filename` is the name of the stored file |
 | `GET /events` | `kv:changed` | (#1094) `{"type":"kv:changed","data":{"store_id":"<topic>","origins":["local"\|"remote"]}}` — a KV store this daemon has open changed: a local write or delete, or a merged peer record or direct delta. Notices within 200 ms are merged into one event per store. No keys or values: read the store through `/stores/:id/*`. `{"store_id":null,"lagged":true}` means notices were lost; re-read every store you show |
 | `GET /events` | `kv:deleted` | `{"type":"kv:deleted","data":{"store_id":"<topic>"}}` — emitted when `DELETE /stores/:id` removes a local KV store (`kv` webhook selector) |
-| `GET /events` | `grant.data_changed` | `{"type":"grant.data_changed","data":{"grant_id":"<64-hex>","agent_id":"<64-hex>","group_id":"<group>","store_id":"<store>","revision":<u64>,"received_at":<ms>}}` — a granted store covered by an active received `ShareCap::Data` grant mutated on `agent_id`. Coalesced on the grantor (200 ms window, 1/s max per store); no keys or values: re-read through `/grants/data/:agent/:group/:store` |
+| `GET /events` | `grant.data_changed` | `{"type":"grant.data_changed","data":{"grant_id":"<64-hex>","agent_id":"<64-hex>","group_id":"<group>","store_id":"<store>","revision":<u64>,"received_at":<ms>,"received_at_utc":"<rfc3339-ms>"}}` — a granted store covered by an active received `ShareCap::Data` grant mutated on `agent_id`. Coalesced on the grantor (200 ms window, 1/s max per store); no keys or values: re-read through `/grants/data/:agent/:group/:store` |
 | `GET /events` | `task:changed` | (#1094) `{"type":"task:changed","data":{"list_id":"<topic>","origins":["local"\|"remote"]}}` — a task list this daemon has open changed: a local add, claim, complete, reorder or board migration, or a merged peer delta. Merged per 200 ms window like `kv:changed`; no task content: read the list through `/task-lists/:id/*`. `{"list_id":null,"lagged":true}` means notices were lost |
 | `GET /events` | `task:deleted` | `{"type":"task:deleted","data":{"list_id":"<topic>"}}` — emitted when `DELETE /task-lists/:id` removes a local task list (`task` webhook selector) |
 | `GET /events` | `system.health_verdict` | (#1351) `{"type":"system.health_verdict","data":{"verdict":"ok"\|"degraded"\|"error","previous":"<verdict>","reasons":["..."],"at_unix":<secs>}}` — the M1 `/health` verdict changed. Checked every 5 s by the health refresher; the first check after start is the baseline and emits nothing, so read `GET /health` for the current value. `reasons` use the redacted wording (no measured values) |
@@ -6094,7 +6134,7 @@ structured push.
 | `GET /events`, `GET /direct/events` | `direct.request.dropped` | `{"type":"direct.request.dropped","data":{"id":"<32-hex>","dropped_id":"<32-hex>","sender_agent_id":"<64-hex>","blocked_sender":<bool>}}` — local notification emitted on `DELETE /direct/requests/:id` (owner-only; zero wire traffic) |
 | `GET /events` | `presence.agent_discovered` / `presence.machine_discovered` / `presence.machine_removed` / `presence.online` / `presence.offline` | Reactive discovery and presence transitions (`presence` webhook selector). `presence.agent_discovered` and `presence.machine_discovered` carry the `DiscoveredAgentEntry` / `DiscoveredMachineEntry` objects on initial discovery or externally visible field updates; `presence.online` carries `{"agent_id","machine_id","reachable","addresses","self_name"}` and `presence.offline` carries `{"agent_id","reason":"ttl_expired"\|"revoked"\|"evicted"}`. `presence.machine_removed` carries `{"machine_id","reason":"ttl_expired"\|"revoked"\|"evicted"}` when a machine leaves the live set of `GET /machines/discovered`, so drop that machine from your view; `revoked` also covers a machine removed with its revoked agent |
 | `GET /events` | `system.revocation_status` | `{"type":"system.revocation_status","data":{"revocation_resync_required":true,"message":"..."}}` (and `{"revocation_resync_required":false}` on recovery) — pushed immediately when a revocation carrier enters or leaves resync hold, and on `/events` connect or `system` webhook startup when already held. Only the durable owner token receives it on `/events` |
-| `GET /events` | `group.secure_message` | `{"group_id","msg_id":"<64-hex>","sender":"<daemon agent id>","sub_agent_id"?,"sent_at_ms","secret_epoch","direction":"inbound"\|"outbound","stored"}` in `data` — an encrypted group message was sent with `POST /groups/:id/secure/send` or received. It never has the text, the ciphertext or the mentions. When `stored` is `true` the row is already readable: `GET /history/message/:msg_id`. `stored` is `false` when history is off or the write failed. No webhook selector |
+| `GET /events` | `group.secure_message` | `{"group_id","msg_id":"<64-hex>","sender":"<daemon agent id>","sub_agent_id"?,"sent_at_ms","sent_at_utc","received_at"?,"received_at_utc"?,"secret_epoch","direction":"inbound"\|"outbound","stored"}` in `data` — an encrypted group message was sent with `POST /groups/:id/secure/send` or received (`received_at` and `received_at_utc` are present on `"inbound"` notices; `sent_at_utc` converts the sender's claimed `sent_at_ms` to UTC). It never has the text, the ciphertext or the mentions. When `stored` is `true` the row is already readable: `GET /history/message/:msg_id`. `stored` is `false` when history is off or the write failed. No webhook selector |
 | `GET /events` | `grant.refused` | `{"grant_id","recipient","reason"}` in `data` — a recipient refused a grant that this owner issued for good: once for each refusal in a `POST /grants` or `POST /grants/:id/renew` response, and once when a queued delivery is refused later and dropped. `reason` is a refusal code of [`POST /grants`](#share-grants-adr-0070-2). Durable owner token only. No webhook selector |
 | `GET /events` | `grant.issued` / `grant.renewed` / `grant.received` / `grant.revoked` | The first three carry the grant object of `GET /grants` in `data`; `grant.renewed` adds `renews` (the old grant id), and `grant.received` adds `sender` and `role` (`"received"`, or `"issued"` when this owner signed the grant on another install). `grant.revoked` carries `grant_id`, `owner`, `role`, `revoked_at` and covers local and gossiped revocations of grants this install issued or received. Durable owner token only. No webhook selector; `identity` gets the revocation as `identity.revoked` |
 | `GET /events` | `names.suggestion_received` | `{"label","user_id","owner_name","machines":[{"machine_id","machine_name"}],"suggested_at"}` in `data` — a grant carried name defaults that wait for `x0x names accept`. The names are text from another owner. A repeated grant with the same names sends nothing. Durable owner token only |
@@ -6107,7 +6147,7 @@ structured push.
 | `GET /events` | `harness_unread_manual_wake` | `{"type":"harness_unread_manual_wake","data":{"label":"<label>","unread_count":<n>,"sender_id":"<64-hex>","same_owner":<bool>}}` — messages to a harness enrolled with `auto_wake: false` are still unread 30 s after they arrived. At most one event per harness per 30 s, and none again for the same messages. `unread_count` counts the unread messages alerted since the daemon started (up to 256); `sender_id` (rider sub-agent id, or daemon agent id) and `same_owner` describe the newest one. No message text |
 | `GET /events` | `group.join_status` / `group.keys_ready` / `group.epoch_changed` / `group.join_request_outcome` / `group.member_changed` / `group.updated` | outer `{"type":"<event>","data":{...}}`; the fields are in **Group lifecycle events** |
 | `GET /presence/events` | `presence` | `{"event":"online","agent_id","reachable"}` / `{"event":"offline","agent_id"}` / `{"event":"machine_removed","machine_id","reason"}` (no `agent_id`; same `reason` values as `presence.machine_removed` on `/events`; the opening snapshot lists agents only, and a removal missed by a slow client is not replayed) (driven reactively from discovery-cache broadcast and deadline-driven TTL expiry, with no polling loop) |
-| `GET /direct/events` | `direct_message` | flat DM row (`sender`, `machine_id`, `payload`, `content_type`, `received_at`, `verified`, `trust_decision?`, `observed_origin?`, `request_id?`, `msg_id?`); omits protocol frames by default (`?include_protocol=true` opts in, durable owner token only); `?backfill=N` attempts to replay `history_direct_message` rows (with additive `direction`: `"inbound"` \| `"outbound"`, plus `msg_id` and `request_id?`) then emits `live` `{}` even when history is unavailable or its query fails; 15 s keepalive is a `ping` comment |
+| `GET /direct/events` | `direct_message` | flat DM row (`sender`, `machine_id`, `payload`, `content_type`, `received_at`, `received_at_utc`, `verified`, `trust_decision?`, `observed_origin?`, `request_id?`, `msg_id?`); omits protocol frames by default (`?include_protocol=true` opts in, durable owner token only); `?backfill=N` attempts to replay `history_direct_message` rows (with additive `direction`: `"inbound"` \| `"outbound"`, `received_at_utc`, plus `msg_id` and `request_id?`) then emits `live` `{}` even when history is unavailable or its query fails; 15 s keepalive is a `ping` comment |
 | `GET /peers/events` | `peer-lifecycle` | `{"peer_id","event","at_ms"}` — `event` is the Debug text of the transition (`Established`, `Replaced`, `Closing`, `Closed`, `ReaderExited`); treat as open string |
 
 ## Voice and calls (ADR-0042, ADR-0073)

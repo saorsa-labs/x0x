@@ -64,6 +64,26 @@ pub async fn send_file_with_alias_dir(
     Ok(())
 }
 
+pub(crate) fn format_pending_transfer_line(t: &serde_json::Value) -> String {
+    let id = t.get("transfer_id").and_then(|v| v.as_str()).unwrap_or("?");
+    let name = t.get("filename").and_then(|v| v.as_str()).unwrap_or("?");
+    let size = t.get("total_size").and_then(|v| v.as_u64()).unwrap_or(0);
+    let received_utc = t
+        .get("started_at_utc")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            t.get("started_at_unix_ms")
+                .and_then(|v| v.as_u64())
+                .map(x0x_api::timestamp::format_utc_rfc3339_ms)
+        });
+    match received_utc {
+        Some(utc) => format!("  {id}  {name}  ({size} bytes)  received {utc}"),
+        None => format!("  {id}  {name}  ({size} bytes)"),
+    }
+}
+
 /// `x0x receive-file` — watch for incoming transfers and list pending ones.
 pub async fn receive_file(
     client: &DaemonClient,
@@ -96,10 +116,7 @@ pub async fn receive_file(
     } else {
         println!("{} pending incoming transfer(s):", pending.len());
         for t in &pending {
-            let id = t.get("transfer_id").and_then(|v| v.as_str()).unwrap_or("?");
-            let name = t.get("filename").and_then(|v| v.as_str()).unwrap_or("?");
-            let size = t.get("total_size").and_then(|v| v.as_u64()).unwrap_or(0);
-            println!("  {id}  {name}  ({size} bytes)");
+            println!("{}", format_pending_transfer_line(t));
         }
         println!("\nAccept with: x0x accept-file <transfer_id>");
         println!("Reject with: x0x reject-file <transfer_id> [--reason <text>]");
@@ -396,5 +413,36 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("invalid agent_id"), "{msg}");
         assert!(msg.contains("x0x alias list"), "{msg}");
+    }
+
+    #[test]
+    fn xx318_pending_transfer_text_displays_rfc3339_utc_receive_time() {
+        const VECTOR_MS: u64 = 1_798_645_440_123;
+        const VECTOR_UTC: &str = "2026-12-30T15:44:00.123Z";
+
+        let with_utc = serde_json::json!({
+            "transfer_id": "tx-318",
+            "filename": "notes.txt",
+            "total_size": 42,
+            "started_at_unix_ms": VECTOR_MS,
+            "started_at_utc": VECTOR_UTC,
+        });
+        let line = format_pending_transfer_line(&with_utc);
+        assert_eq!(
+            line,
+            "  tx-318  notes.txt  (42 bytes)  received 2026-12-30T15:44:00.123Z"
+        );
+
+        let ms_only = serde_json::json!({
+            "transfer_id": "tx-318b",
+            "filename": "notes.txt",
+            "total_size": 42,
+            "started_at_unix_ms": VECTOR_MS,
+        });
+        let fallback_line = format_pending_transfer_line(&ms_only);
+        assert_eq!(
+            fallback_line,
+            "  tx-318b  notes.txt  (42 bytes)  received 2026-12-30T15:44:00.123Z"
+        );
     }
 }

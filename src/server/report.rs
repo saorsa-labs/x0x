@@ -1949,6 +1949,32 @@ async fn is_owner_report_sender(state: &Arc<AppState>, sender: &crate::identity:
         .await
 }
 
+fn received_report_summary_api_json(summary: &ReceivedReportSummary) -> serde_json::Value {
+    let mut val = serde_json::to_value(summary).unwrap_or_default();
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "received_at_utc".to_string(),
+            serde_json::Value::String(x0x_api::timestamp::format_utc_rfc3339_ms(
+                summary.received_at_ms,
+            )),
+        );
+    }
+    val
+}
+
+fn received_report_envelope_api_json(envelope: &ReceivedReportEnvelope) -> serde_json::Value {
+    let mut val = serde_json::to_value(envelope).unwrap_or_default();
+    if let Some(summary) = val.get_mut("summary").and_then(|v| v.as_object_mut()) {
+        summary.insert(
+            "received_at_utc".to_string(),
+            serde_json::Value::String(x0x_api::timestamp::format_utc_rfc3339_ms(
+                envelope.summary.received_at_ms,
+            )),
+        );
+    }
+    val
+}
+
 /// Inspect one inbound direct message; if it is a verified problem report from
 /// an authorized, non-blocked, non-revoked sender (within per-sender rate and
 /// quota bounds), persist it and emit [`REPORT_RECEIVED_EVENT`]. Returns `true`
@@ -2031,12 +2057,11 @@ pub(crate) async fn handle_inbound_report_dm(
         tokio::task::spawn_blocking(move || store_received_report(&data_dir, &envelope)).await;
     match stored {
         Ok(Ok(StoreReceivedOutcome::Stored)) => {
-            if let Ok(data) = serde_json::to_value(&summary) {
-                let _ = state.broadcast_tx.send(SseEvent {
-                    event_type: REPORT_RECEIVED_EVENT.to_string(),
-                    data,
-                });
-            }
+            let data = received_report_summary_api_json(&summary);
+            let _ = state.broadcast_tx.send(SseEvent {
+                event_type: REPORT_RECEIVED_EVENT.to_string(),
+                data,
+            });
             true
         }
         Ok(Ok(StoreReceivedOutcome::Duplicate)) => true,
@@ -2091,15 +2116,21 @@ pub(super) async fn list_reports(
     }
     let data_dir = state.data_dir.clone();
     match tokio::task::spawn_blocking(move || list_received_reports(&data_dir)).await {
-        Ok(Ok(reports)) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "ok": true,
-                "count": reports.len(),
-                "reports": reports,
-            })),
-        )
-            .into_response(),
+        Ok(Ok(reports)) => {
+            let views: Vec<serde_json::Value> = reports
+                .iter()
+                .map(received_report_summary_api_json)
+                .collect();
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "count": views.len(),
+                    "reports": views,
+                })),
+            )
+                .into_response()
+        }
         Ok(Err(e)) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "reports_list_failed",
@@ -2140,7 +2171,7 @@ pub(super) async fn get_report(
             StatusCode::OK,
             Json(serde_json::json!({
                 "ok": true,
-                "report": report,
+                "report": received_report_envelope_api_json(&report),
             })),
         )
             .into_response(),

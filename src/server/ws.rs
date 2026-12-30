@@ -311,6 +311,8 @@ enum WsOutbound {
         topic: String,
         payload: String,
         origin: Option<String>,
+        received_at: u64,
+        received_at_utc: String,
         /// Validated gossip `MessageHeader.msg_id`, 64 lowercase hex characters.
         ///
         /// Omitted when that metadata is absent. This is not `HistoryRecord.msg_id`
@@ -333,6 +335,7 @@ enum WsOutbound {
         payload: String,
         content_type: String,
         received_at: u64,
+        received_at_utc: String,
         verified: bool,
         trust_decision: Option<String>,
         /// Issue #120: opt-in coarsened origin token. Entirely absent
@@ -361,6 +364,7 @@ enum WsOutbound {
         machine_id: String,
         active: bool,
         received_at_ms: u64,
+        received_at_utc: String,
     },
     #[serde(rename = "unsubscribed")]
     Unsubscribed { topics: Vec<String> },
@@ -395,6 +399,7 @@ enum WsOutbound {
         #[serde(skip_serializing_if = "Vec::is_empty")]
         mentions: Vec<String>,
         timestamp: u64,
+        timestamp_utc: String,
         /// ADR-0066 §3d: set when `group_id` is fork-quarantined on this
         /// node. The annotation describes what was OBSERVED, not what was
         /// authorized — a `delegation` mention may be annotated here while
@@ -1693,6 +1698,7 @@ async fn feed_direct_backfill_rows(
             payload: BASE64.encode(&record.payload),
             content_type: class.content_type.to_string(),
             received_at: u64::try_from(record.seen_at_ms).unwrap_or_default(),
+            received_at_utc: x0x_api::timestamp::format_utc_rfc3339_i64_ms(record.seen_at_ms),
             verified: matches!(
                 record.provenance,
                 crate::history::Provenance::VerifiedEnvelope
@@ -2919,6 +2925,9 @@ async fn handle_ws_connection(
                             payload: BASE64.encode(&msg.payload),
                             content_type: content_type.to_string(),
                             received_at: msg.received_at,
+                            received_at_utc: x0x_api::timestamp::format_utc_rfc3339_ms(
+                                msg.received_at,
+                            ),
                             verified: msg.verified,
                             trust_decision: msg.trust_decision.map(|d| d.to_string()),
                             observed_origin: msg.observed_origin.clone(),
@@ -2939,6 +2948,9 @@ async fn handle_ws_connection(
                             machine_id: hex::encode(typing.machine_id.as_bytes()),
                             active: typing.active,
                             received_at_ms: typing.received_at_ms,
+                            received_at_utc: x0x_api::timestamp::format_utc_rfc3339_ms(
+                                typing.received_at_ms,
+                            ),
                         };
                         if feed_below_critical_reserve(&tx, out, &dm_stats) == FeedOutcome::Closed {
                             break;
@@ -3228,6 +3240,7 @@ fn live_topic_message(
     topic: String,
     note: &crate::gossip::pubsub::PubSubNotification,
 ) -> WsOutbound {
+    let received_at = crate::dm::now_unix_ms();
     WsOutbound::Message {
         topic,
         payload: BASE64.encode(&note.message.payload),
@@ -3235,6 +3248,8 @@ fn live_topic_message(
             .message
             .sender
             .map(|sender| hex::encode(sender.as_bytes())),
+        received_at,
+        received_at_utc: x0x_api::timestamp::format_utc_rfc3339_ms(received_at),
         transport_msg_id: note.transport_msg_id.map(|id| id.to_hex()),
         // Raw live gossip plane: outside ADR-0066 row 25, and the one
         // per-frame path that takes no marker lock.
@@ -3479,6 +3494,12 @@ async fn handle_ws_command_with_dedupe(
                                         topic: topic.clone(),
                                         payload: BASE64.encode(&r.payload),
                                         origin: r.author_agent.clone(),
+                                        received_at: u64::try_from(r.seen_at_ms)
+                                            .unwrap_or_default(),
+                                        received_at_utc:
+                                            x0x_api::timestamp::format_utc_rfc3339_i64_ms(
+                                                r.seen_at_ms,
+                                            ),
                                         // History replay has no gossip header id.
                                         transport_msg_id: None,
                                         // Every replayed frame is annotated,
@@ -4240,6 +4261,7 @@ pub(super) async fn emit_mention_event(state: &AppState, frame: MentionFrame) {
             reason: frame.reason,
             mentions: frame.mentions,
             timestamp: frame.timestamp,
+            timestamp_utc: x0x_api::timestamp::format_utc_rfc3339_ms(frame.timestamp),
             quarantine,
         });
     }
@@ -5913,6 +5935,7 @@ mod tests {
             reason: "mention".to_string(),
             mentions: vec!["cc".repeat(32)],
             timestamp: 7,
+            timestamp_utc: x0x_api::timestamp::format_utc_rfc3339_ms(7),
             quarantine: None,
         };
         assert_eq!(
@@ -5926,6 +5949,7 @@ mod tests {
                 "reason": "mention",
                 "mentions": ["cc".repeat(32)],
                 "timestamp": 7,
+                "timestamp_utc": "1970-01-01T00:00:00.007Z",
             }),
             "the pre-ADR-0066 mention envelope, unchanged"
         );
@@ -5934,6 +5958,8 @@ mod tests {
             topic: "some.topic".to_string(),
             payload: String::new(),
             origin: None,
+            received_at: 0,
+            received_at_utc: x0x_api::timestamp::format_utc_rfc3339_ms(0),
             transport_msg_id: None,
             quarantine: None,
         });
@@ -6402,6 +6428,7 @@ mod tests {
             payload: "aGVsbG8=".to_string(),
             content_type: "chat".to_string(),
             received_at: 1_774_860_000,
+            received_at_utc: x0x_api::timestamp::format_utc_rfc3339_ms(1_774_860_000),
             verified: true,
             trust_decision: None,
             observed_origin,
@@ -6427,9 +6454,10 @@ mod tests {
         assert_eq!(
             s,
             format!(
-                "{{\"type\":\"direct_message\",\"sender\":\"{}\",\"machine_id\":\"{}\",\"payload\":\"aGVsbG8=\",\"content_type\":\"chat\",\"received_at\":1774860000,\"verified\":true,\"trust_decision\":null}}",
+                "{{\"type\":\"direct_message\",\"sender\":\"{}\",\"machine_id\":\"{}\",\"payload\":\"aGVsbG8=\",\"content_type\":\"chat\",\"received_at\":1774860000,\"received_at_utc\":\"{}\",\"verified\":true,\"trust_decision\":null}}",
                 hex::encode([0x8a; 32]),
                 hex::encode([0xb2; 32]),
+                x0x_api::timestamp::format_utc_rfc3339_ms(1_774_860_000),
             )
         );
     }
@@ -6470,6 +6498,7 @@ mod tests {
             payload: "aGVsbG8=".to_string(),
             content_type: "chat".to_string(),
             received_at: 1_774_860_000,
+            received_at_utc: x0x_api::timestamp::format_utc_rfc3339_ms(1_774_860_000),
             verified: true,
             trust_decision: None,
             observed_origin: None,
@@ -9457,6 +9486,8 @@ mod tests {
             topic: topic.to_string(),
             payload: BASE64.encode(payload),
             origin: None,
+            received_at: 0,
+            received_at_utc: x0x_api::timestamp::format_utc_rfc3339_ms(0),
             transport_msg_id: None,
             quarantine: None,
         }
@@ -11919,5 +11950,86 @@ mod tests {
         }
         assert_eq!(stats.ws_slow_consumer_closes.load(Ordering::Relaxed), 0);
         Ok(())
+    }
+
+    #[test]
+    fn xx318_ws_outbound_frames_include_matching_rfc3339_utc_siblings() {
+        const VECTOR_MS: u64 = 1_798_645_440_123;
+        const VECTOR_UTC: &str = "2026-12-30T15:44:00.123Z";
+
+        let dm = serde_json::to_value(WsOutbound::DirectMessage {
+            sender: "aa".repeat(32),
+            machine_id: "bb".repeat(32),
+            payload: "aGVsbG8=".to_string(),
+            content_type: "chat".to_string(),
+            received_at: VECTOR_MS,
+            received_at_utc: x0x_api::timestamp::format_utc_rfc3339_ms(VECTOR_MS),
+            verified: true,
+            trust_decision: Some("Accept".to_string()),
+            observed_origin: None,
+            direction: None,
+            request_id: None,
+            msg_id: None,
+        })
+        .expect("dm json");
+        assert_eq!(dm["received_at"], VECTOR_MS);
+        assert_eq!(dm["received_at_utc"], VECTOR_UTC);
+        assert_eq!(
+            x0x_api::timestamp::parse_utc_rfc3339_ms(dm["received_at_utc"].as_str().unwrap()),
+            Some(VECTOR_MS)
+        );
+
+        let typing = serde_json::to_value(WsOutbound::DirectTyping {
+            sender: "aa".repeat(32),
+            machine_id: "bb".repeat(32),
+            active: true,
+            received_at_ms: VECTOR_MS,
+            received_at_utc: x0x_api::timestamp::format_utc_rfc3339_ms(VECTOR_MS),
+        })
+        .expect("typing json");
+        assert_eq!(typing["received_at_ms"], VECTOR_MS);
+        assert_eq!(typing["received_at_utc"], VECTOR_UTC);
+        assert_eq!(
+            x0x_api::timestamp::parse_utc_rfc3339_ms(typing["received_at_utc"].as_str().unwrap()),
+            Some(VECTOR_MS)
+        );
+
+        let topic_msg = serde_json::to_value(WsOutbound::Message {
+            topic: "chat".to_string(),
+            payload: "aGVsbG8=".to_string(),
+            origin: Some("aa".repeat(32)),
+            received_at: VECTOR_MS,
+            received_at_utc: x0x_api::timestamp::format_utc_rfc3339_ms(VECTOR_MS),
+            transport_msg_id: None,
+            quarantine: None,
+        })
+        .expect("message json");
+        assert_eq!(topic_msg["received_at"], VECTOR_MS);
+        assert_eq!(topic_msg["received_at_utc"], VECTOR_UTC);
+        assert_eq!(
+            x0x_api::timestamp::parse_utc_rfc3339_ms(
+                topic_msg["received_at_utc"].as_str().unwrap()
+            ),
+            Some(VECTOR_MS)
+        );
+
+        let mention = serde_json::to_value(WsOutbound::Mention {
+            topic: "x0x.groups.public.g1".to_string(),
+            group_id: "g1".to_string(),
+            msg_id: "m1".to_string(),
+            author_agent_id: "bb".repeat(32),
+            reason: "mention".to_string(),
+            mentions: vec!["cc".repeat(32)],
+            timestamp: VECTOR_MS,
+            timestamp_utc: x0x_api::timestamp::format_utc_rfc3339_ms(VECTOR_MS),
+            quarantine: None,
+        })
+        .expect("mention json");
+        assert_eq!(mention["timestamp"], VECTOR_MS);
+        assert_eq!(mention["timestamp_utc"], VECTOR_UTC);
+        assert_eq!(
+            x0x_api::timestamp::parse_utc_rfc3339_ms(mention["timestamp_utc"].as_str().unwrap()),
+            Some(VECTOR_MS)
+        );
     }
 }

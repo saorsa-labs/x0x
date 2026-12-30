@@ -514,6 +514,19 @@ pub(crate) fn format_untrusted_cli_token(s: &str) -> String {
 pub(crate) fn format_direct_request_text(payload: &serde_json::Value) -> String {
     let id = payload["id"].as_str().unwrap_or("unknown");
     let sender = payload["sender_agent_id"].as_str().unwrap_or("unknown");
+    let received_utc = payload["received_at_utc"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(format_untrusted_cli_token)
+        .or_else(|| {
+            payload["received_at_ms"]
+                .as_u64()
+                .map(x0x_api::timestamp::format_utc_rfc3339_ms)
+        });
+    let at_part = match received_utc {
+        Some(ts) => format!(" at={ts}"),
+        None => String::new(),
+    };
     let detail = match payload["preview"].as_str() {
         Some(p) if !p.is_empty() => format!("{p:?}"),
         _ => format!("{} bytes", payload["payload_bytes"].as_u64().unwrap_or(0)),
@@ -527,7 +540,7 @@ pub(crate) fn format_direct_request_text(payload: &serde_json::Value) -> String 
     } else {
         "inspect with 'x0x direct requests list' (unsafe id characters escaped above)".to_string()
     };
-    format!("[direct.request] id={id_disp} from={sender_disp} ({detail}): {action}")
+    format!("[direct.request] id={id_disp} from={sender_disp}{at_part} ({detail}): {action}")
 }
 
 /// Format a `direct_send.delivered` payload for CLI text output.
@@ -2192,5 +2205,49 @@ mod tests {
             format_receipt_for_text(&hard_fail, Some("Bob"))["status"],
             "failed"
         );
+    }
+
+    #[test]
+    fn xx318_direct_request_text_displays_rfc3339_utc_time() {
+        const VECTOR_MS: u64 = 1_798_645_440_123;
+        const VECTOR_UTC: &str = "2026-12-30T15:44:00.123Z";
+
+        let with_utc = serde_json::json!({
+            "id": "req-318",
+            "sender_agent_id": "aa".repeat(32),
+            "payload_bytes": 5,
+            "preview": "hello",
+            "received_at_ms": VECTOR_MS,
+            "received_at_utc": VECTOR_UTC,
+        });
+        let text = format_direct_request_text(&with_utc);
+        assert!(
+            text.contains(&format!("at={VECTOR_UTC}")),
+            "expected UTC timestamp in text output: {text}"
+        );
+
+        // Falls back to formatting received_at_ms when received_at_utc is absent.
+        let ms_only = serde_json::json!({
+            "id": "req-318b",
+            "sender_agent_id": "aa".repeat(32),
+            "payload_bytes": 5,
+            "received_at_ms": VECTOR_MS,
+        });
+        let fallback_text = format_direct_request_text(&ms_only);
+        assert!(
+            fallback_text.contains(&format!("at={VECTOR_UTC}")),
+            "expected fallback UTC timestamp in text output: {fallback_text}"
+        );
+
+        // JSON mode preserves received_at_ms and received_at_utc unchanged.
+        let json_out = format_direct_sse_frame(
+            Some("direct.request"),
+            &with_utc.to_string(),
+            OutputFormat::Json,
+        )
+        .expect("json");
+        let parsed: serde_json::Value = serde_json::from_str(&json_out).expect("valid json");
+        assert_eq!(parsed["received_at_ms"], VECTOR_MS);
+        assert_eq!(parsed["received_at_utc"], VECTOR_UTC);
     }
 }

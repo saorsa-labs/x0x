@@ -27,6 +27,7 @@ fn record_topic_message(
     history: &x0x::history::HistoryHandle,
     topic: &str,
     msg: &x0x::gossip::PubSubMessage,
+    received_at_ms: u64,
 ) {
     if !msg.verified || msg.payload.is_empty() {
         return;
@@ -41,7 +42,7 @@ fn record_topic_message(
     } else {
         "application/octet-stream"
     };
-    let now = i64::try_from(x0x::dm::now_unix_ms()).unwrap_or(i64::MAX);
+    let now = i64::try_from(received_at_ms).unwrap_or(i64::MAX);
     history.record(x0x::history::HistoryRecord {
         msg_id: x0x::history::HistoryRecord::compute_msg_id(None, &payload),
         scope: x0x::history::Scope::Topic(topic.to_string()),
@@ -220,8 +221,9 @@ pub(in crate::server) async fn subscribe(
                         );
                         continue;
                     }
+                    let received_at = x0x::dm::now_unix_ms();
                     if let Some(history) = history.as_ref() {
-                        record_topic_message(history, &topic, &msg);
+                        record_topic_message(history, &topic, &msg, received_at);
                     }
                     tracing::info!(
                         topic = %topic,
@@ -238,6 +240,8 @@ pub(in crate::server) async fn subscribe(
                             "sender": msg.sender.map(|s| hex::encode(s.0)),
                             "verified": msg.verified,
                             "trust_level": msg.trust_level.map(|t| t.to_string()),
+                            "received_at": received_at,
+                            "received_at_utc": x0x_api::timestamp::format_utc_rfc3339_ms(received_at),
                         }),
                     };
                     match broadcast_tx.send(event) {

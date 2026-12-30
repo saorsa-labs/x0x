@@ -32,6 +32,25 @@ const FILE_DELETED_EVENT: &str = "file:deleted";
 /// At most one `file:progress` event per transfer in this window.
 const FILE_PROGRESS_WINDOW: Duration = Duration::from_millis(250);
 
+fn transfer_state_api_json(t: &x0x::files::TransferState) -> serde_json::Value {
+    let mut value = serde_json::to_value(t).unwrap_or_default();
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            "started_at_utc".to_string(),
+            serde_json::Value::String(x0x_api::timestamp::format_utc_rfc3339_ms(
+                t.started_at_unix_ms,
+            )),
+        );
+        if let Some(completed_ms) = t.completed_at_unix_ms {
+            obj.insert(
+                "completed_at_utc".to_string(),
+                serde_json::Value::String(x0x_api::timestamp::format_utc_rfc3339_ms(completed_ms)),
+            );
+        }
+    }
+    value
+}
+
 fn transfer_event_data(t: &x0x::files::TransferState) -> serde_json::Value {
     let mut data = serde_json::json!({
         "transfer_id": t.transfer_id,
@@ -41,7 +60,14 @@ fn transfer_event_data(t: &x0x::files::TransferState) -> serde_json::Value {
         "status": t.status,
         "bytes_transferred": t.bytes_transferred,
         "total_size": t.total_size,
+        "started_at_unix_ms": t.started_at_unix_ms,
+        "started_at_utc": x0x_api::timestamp::format_utc_rfc3339_ms(t.started_at_unix_ms),
     });
+    if let Some(completed_ms) = t.completed_at_unix_ms {
+        data["completed_at_unix_ms"] = serde_json::json!(completed_ms);
+        data["completed_at_utc"] =
+            serde_json::json!(x0x_api::timestamp::format_utc_rfc3339_ms(completed_ms));
+    }
     if let Some(error) = &t.error {
         data["error"] = serde_json::json!(error);
     }
@@ -1331,9 +1357,10 @@ pub(in crate::server) async fn file_transfers_handler(
     for transfer in &mut list {
         populate_transfer_file_exists(transfer).await;
     }
+    let views: Vec<serde_json::Value> = list.iter().map(transfer_state_api_json).collect();
     (
         StatusCode::OK,
-        Json(serde_json::json!({"ok": true, "transfers": list})),
+        Json(serde_json::json!({"ok": true, "transfers": views})),
     )
 }
 
@@ -1351,7 +1378,7 @@ pub(in crate::server) async fn file_transfer_status_handler(
             populate_transfer_file_exists(&mut t).await;
             (
                 StatusCode::OK,
-                Json(serde_json::json!({"ok": true, "transfer": t})),
+                Json(serde_json::json!({"ok": true, "transfer": transfer_state_api_json(&t)})),
             )
         }
         None => not_found("transfer not found"),
@@ -1617,6 +1644,8 @@ pub(in crate::server) async fn file_request_decline_handler(
             "remote_agent_id": req.sender_hex,
             "filename": req.filename,
             "total_size": req.size,
+            "received_at_unix_ms": req.received_at_unix_ms,
+            "received_at_utc": x0x_api::timestamp::format_utc_rfc3339_ms(req.received_at_unix_ms),
         }),
     );
 
@@ -1981,8 +2010,12 @@ async fn handle_file_offer(
                 received_at: std::time::Instant::now(),
                 received_at_unix_ms: now_ms,
             };
-            state.file_requests.enqueue(req, std::time::Instant::now())
+            (
+                now_ms,
+                state.file_requests.enqueue(req, std::time::Instant::now()),
+            )
         };
+        let (received_at_unix_ms, outcome) = outcome;
         match outcome {
             super::super::state::FileRequestEnqueueOutcome::Inserted => {
                 dispatch_file_control_ack(state, sender, &transfer_id, CONTROL_OP_OFFER);
@@ -1993,6 +2026,8 @@ async fn handle_file_offer(
                         "filename": offer.filename,
                         "size": offer.size,
                         "sender": sender_hex,
+                        "received_at_unix_ms": received_at_unix_ms,
+                        "received_at_utc": x0x_api::timestamp::format_utc_rfc3339_ms(received_at_unix_ms),
                     }),
                 });
             }
@@ -2083,6 +2118,8 @@ async fn handle_file_offer(
             "filename": offer.filename,
             "size": offer.size,
             "sender": sender_hex,
+            "received_at_unix_ms": now_ms,
+            "received_at_utc": x0x_api::timestamp::format_utc_rfc3339_ms(now_ms),
         }),
     });
 }
@@ -8914,6 +8951,100 @@ mod tests {
         assert!(
             sse_rx.try_recv().is_err(),
             "racing stranger offer must not emit file:request"
+        );
+    }
+
+    #[test]
+    fn xx318_file_transfer_api_views_and_events_carry_utc_while_struct_stays_unchanged() {
+        const STARTED_MS: u64 = 1_798_645_440_123;
+        const COMPLETED_MS: u64 = 1_798_645_441_456;
+
+        let mut transfer = x0x::files::TransferState {
+            transfer_id: "00000000-0000-4000-8000-000000000318".to_string(),
+            direction: x0x::files::TransferDirection::Receiving,
+            remote_agent_id: "aa".repeat(32),
+            filename: "report.pdf".to_string(),
+            total_size: 4096,
+            bytes_transferred: 0,
+            status: x0x::files::TransferStatus::Pending,
+            sha256: "bb".repeat(32),
+            error: None,
+            started_at: STARTED_MS / 1_000,
+            started_at_unix_ms: STARTED_MS,
+            completed_at_unix_ms: None,
+            source_path: None,
+            output_path: None,
+            file_exists: None,
+            chunk_size: x0x::files::DEFAULT_CHUNK_SIZE,
+            total_chunks: 1,
+            accept_dispatched: false,
+            chunk_admit_held: false,
+        };
+
+        // Persisted/wire struct serialization itself must remain unchanged.
+        let raw_struct = serde_json::to_value(&transfer).expect("raw transfer json");
+        assert!(raw_struct.get("started_at_utc").is_none());
+        assert!(raw_struct.get("completed_at_utc").is_none());
+
+        // API view adds started_at_utc and omits completed_at_utc while pending.
+        let pending_api = transfer_state_api_json(&transfer);
+        assert_eq!(pending_api["started_at"], STARTED_MS / 1_000);
+        assert_eq!(pending_api["started_at_unix_ms"], STARTED_MS);
+        assert_eq!(pending_api["started_at_utc"], "2026-12-30T15:44:00.123Z");
+        assert!(pending_api.get("completed_at_utc").is_none());
+        assert_eq!(
+            x0x_api::timestamp::parse_utc_rfc3339_ms(
+                pending_api["started_at_utc"].as_str().unwrap()
+            ),
+            Some(STARTED_MS)
+        );
+
+        let pending_ev = transfer_event_data(&transfer);
+        assert_eq!(pending_ev["started_at_unix_ms"], STARTED_MS);
+        assert_eq!(pending_ev["started_at_utc"], "2026-12-30T15:44:00.123Z");
+        assert!(pending_ev.get("completed_at_unix_ms").is_none());
+        assert!(pending_ev.get("completed_at_utc").is_none());
+
+        // Completed transfer adds completed_at_utc in both API view and event payload.
+        transfer.status = x0x::files::TransferStatus::Complete;
+        transfer.bytes_transferred = 4096;
+        transfer.completed_at_unix_ms = Some(COMPLETED_MS);
+
+        let complete_api = transfer_state_api_json(&transfer);
+        assert_eq!(complete_api["completed_at_unix_ms"], COMPLETED_MS);
+        assert_eq!(complete_api["completed_at_utc"], "2026-12-30T15:44:01.456Z");
+        assert_eq!(
+            x0x_api::timestamp::parse_utc_rfc3339_ms(
+                complete_api["completed_at_utc"].as_str().unwrap()
+            ),
+            Some(COMPLETED_MS)
+        );
+
+        let complete_ev = transfer_event_data(&transfer);
+        assert_eq!(complete_ev["completed_at_unix_ms"], COMPLETED_MS);
+        assert_eq!(complete_ev["completed_at_utc"], "2026-12-30T15:44:01.456Z");
+
+        // FileOfferRequestSummary carries received_at_utc matching received_at_unix_ms.
+        let req_summary = crate::server::state::FileOfferRequestSummary {
+            transfer_id: transfer.transfer_id.clone(),
+            remote_agent_id: transfer.remote_agent_id.clone(),
+            sender: transfer.remote_agent_id.clone(),
+            filename: transfer.filename.clone(),
+            total_size: transfer.total_size,
+            size: transfer.total_size,
+            sha256: transfer.sha256.clone(),
+            chunk_size: transfer.chunk_size,
+            total_chunks: transfer.total_chunks,
+            received_at_unix_ms: STARTED_MS,
+            received_at_utc: x0x_api::timestamp::format_utc_rfc3339_ms(STARTED_MS),
+            expires_at_unix_ms: STARTED_MS + 1_200_000,
+        };
+        let req_json = serde_json::to_value(&req_summary).expect("file request summary json");
+        assert_eq!(req_json["received_at_unix_ms"], STARTED_MS);
+        assert_eq!(req_json["received_at_utc"], "2026-12-30T15:44:00.123Z");
+        assert_eq!(
+            x0x_api::timestamp::parse_utc_rfc3339_ms(req_json["received_at_utc"].as_str().unwrap()),
+            Some(STARTED_MS)
         );
     }
 }

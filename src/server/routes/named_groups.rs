@@ -28954,7 +28954,7 @@ pub(in crate::server) async fn get_group_public_messages(
     // in-memory hot tail — history survives a daemon restart. Store rows
     // carry the signed `GroupPublicMessage` JSON verbatim as their
     // `signed_artifact`, so rows deserialize back to the exact wire form.
-    let (msgs, store_hit_cap) = match state.agent.history() {
+    let (msgs, store_hit_cap, seen_by_sig) = match state.agent.history() {
         Some(history) => {
             let store = std::sync::Arc::clone(history.store());
             let stable = stable_id.clone();
@@ -28969,11 +28969,20 @@ pub(in crate::server) async fn get_group_public_messages(
             match stored {
                 Ok(Ok(rows)) => {
                     let hit_cap = rows.len() >= store_query_limit;
-                    let mut merged: Vec<x0x::groups::GroupPublicMessage> = rows
-                        .iter()
-                        .filter_map(|r| r.record.signed_artifact.as_deref())
-                        .filter_map(|a| x0x::groups::GroupPublicMessage::decode_wire(a).ok())
-                        .collect();
+                    let mut seen_by_sig: std::collections::HashMap<String, i64> =
+                        std::collections::HashMap::new();
+                    let mut merged: Vec<x0x::groups::GroupPublicMessage> = Vec::new();
+                    for r in &rows {
+                        if let Some(artifact) = r.record.signed_artifact.as_deref() {
+                            if let Ok(msg) = x0x::groups::GroupPublicMessage::decode_wire(artifact)
+                            {
+                                seen_by_sig
+                                    .entry(msg.signature.clone())
+                                    .or_insert(r.record.seen_at_ms);
+                                merged.push(msg);
+                            }
+                        }
+                    }
                     let mut seen: std::collections::HashSet<String> =
                         merged.iter().map(|m| m.signature.clone()).collect();
                     for m in cached {
@@ -28982,12 +28991,12 @@ pub(in crate::server) async fn get_group_public_messages(
                         }
                     }
                     merged.sort_by_key(|m| m.timestamp);
-                    (merged, hit_cap)
+                    (merged, hit_cap, seen_by_sig)
                 }
-                _ => (cached, false),
+                _ => (cached, false, std::collections::HashMap::new()),
             }
         }
-        None => (cached, false),
+        None => (cached, false, std::collections::HashMap::new()),
     };
     // #1229: re-check the author at delivery. A sender revoked or Blocked
     // after the row was stored must not come back from history or the cache.
@@ -29044,13 +29053,28 @@ pub(in crate::server) async fn get_group_public_messages(
         None
     };
 
-    // Augment each message with its computed msg_id (ADR-0029).
+    // Augment each message with its computed msg_id (ADR-0029) and UTC times.
     let mut messages_with_id: Vec<serde_json::Value> = msgs
         .iter()
         .filter_map(|m| {
             let mut v = serde_json::to_value(m).ok()?;
             if let serde_json::Value::Object(ref mut map) = v {
                 map.insert("msg_id".to_string(), serde_json::Value::String(m.msg_id()));
+                map.insert(
+                    "timestamp_utc".to_string(),
+                    serde_json::Value::String(x0x_api::timestamp::format_utc_rfc3339_ms(
+                        m.timestamp,
+                    )),
+                );
+                if let Some(&seen_at_ms) = seen_by_sig.get(&m.signature) {
+                    map.insert("seen_at_ms".to_string(), serde_json::json!(seen_at_ms));
+                    map.insert(
+                        "seen_at_utc".to_string(),
+                        serde_json::Value::String(x0x_api::timestamp::format_utc_rfc3339_i64_ms(
+                            seen_at_ms,
+                        )),
+                    );
+                }
             }
             Some(v)
         })
@@ -47383,6 +47407,7 @@ struct SecureMessageNotice {
     sender: String,
     sub_agent_id: Option<String>,
     sent_at_ms: u64,
+    received_at: Option<u64>,
     secret_epoch: u64,
     direction: &'static str,
 }
@@ -47393,10 +47418,16 @@ fn emit_secure_message(state: &AppState, notice: &SecureMessageNotice, stored: b
         "msg_id": hex::encode(notice.msg_id),
         "sender": notice.sender,
         "sent_at_ms": notice.sent_at_ms,
+        "sent_at_utc": x0x_api::timestamp::format_utc_rfc3339_ms(notice.sent_at_ms),
         "secret_epoch": notice.secret_epoch,
         "direction": notice.direction,
         "stored": stored,
     });
+    if let Some(received_at) = notice.received_at {
+        data["received_at"] = serde_json::json!(received_at);
+        data["received_at_utc"] =
+            serde_json::json!(x0x_api::timestamp::format_utc_rfc3339_ms(received_at));
+    }
     if let Some(sub_agent_id) = &notice.sub_agent_id {
         data["sub_agent_id"] = serde_json::json!(sub_agent_id);
     }
@@ -47585,6 +47616,7 @@ pub(in crate::server) async fn secure_group_send(
             sender: sender_daemon_id,
             sub_agent_id,
             sent_at_ms,
+            received_at: None,
             secret_epoch,
             direction: "outbound",
         },
@@ -47787,6 +47819,7 @@ pub(in crate::server) async fn ingest_secure_group_wire_frame(
         .await?;
     }
 
+    let received_at_u64 = x0x::dm::now_unix_ms();
     let notice = SecureMessageNotice {
         group_id: stable_group_id.clone(),
         msg_id: x0x::history::HistoryRecord::compute_epoch_msg_id(
@@ -47800,11 +47833,12 @@ pub(in crate::server) async fn ingest_secure_group_wire_frame(
             .as_ref()
             .map(|prov| prov.sub_agent_id.clone()),
         sent_at_ms: env.sent_at_ms,
+        received_at: Some(received_at_u64),
         secret_epoch: frame.secret_epoch,
         direction: "inbound",
     };
     let recorded = if let Some(history) = state.agent.history() {
-        let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap_or(i64::MAX);
+        let now_ms = i64::try_from(received_at_u64).unwrap_or(i64::MAX);
         let record = x0x::history::HistoryRecord {
             msg_id: notice.msg_id,
             scope: x0x::history::Scope::Group(stable_group_id),
