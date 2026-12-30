@@ -9188,6 +9188,16 @@ mod tests {
         assert_eq!(sk_json["wait_ms"], 100);
     }
 
+    async fn wait_for_kv_store_registered(state: &AppState, topic: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !state.kv_stores.read().await.contains_key(topic) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("store handle was not registered in time");
+    }
+
     #[tokio::test]
     async fn k3_join_with_wait_returns_synced_true_and_clamps_wait_above_max() {
         let (state, _dir) = encrypted_store_test_state().await;
@@ -9238,14 +9248,7 @@ mod tests {
             (status, json)
         });
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while !state.kv_stores.read().await.contains_key(&topic) {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "store handle was not registered in time"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        wait_for_kv_store_registered(&state, &topic).await;
 
         apply_direct_kv_store_delta(
             &state,
@@ -9354,11 +9357,7 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&bytes).expect("parse json")
         });
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while !state.kv_stores.read().await.contains_key(&topic) {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        wait_for_kv_store_registered(&state, &topic).await;
 
         apply_direct_kv_store_delta(
             &state,
@@ -9428,11 +9427,7 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&bytes).expect("parse json")
         });
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while !state.kv_stores.read().await.contains_key(&topic) {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        wait_for_kv_store_registered(&state, &topic).await;
 
         apply_direct_kv_store_delta(
             &state,
