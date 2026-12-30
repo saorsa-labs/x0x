@@ -209,8 +209,23 @@ fn encode_targeted_capability_request(requested_agent_id: AgentId) -> NetworkRes
     })
 }
 
+/// Test wrapper discarding the eager-peer fan-out returned by
+/// [`publish_targeted_capability_request_with_fanout`].
+#[cfg(test)]
+pub(crate) async fn publish_targeted_capability_request(
+    pubsub: &PubSubManager,
+    requested_agent_id: AgentId,
+    reply_to: Option<MachineId>,
+) -> NetworkResult<()> {
+    publish_targeted_capability_request_with_fanout(pubsub, requested_agent_id, reply_to)
+        .await
+        .map(|_| ())
+}
+
 /// Publish an authenticated request asking exactly `requested_agent_id` to
-/// republish its signed capability advert (ADR 0030 §3).
+/// republish its signed capability advert (ADR 0030 §3), returning the total
+/// eager-peer fan-out observed across carriers (`0` when this node has no
+/// remote eager mesh peers on either carrier).
 ///
 /// It goes out on two carriers: the dedicated Critical request topic, and the
 /// steady advert topic behind a domain prefix. The second is not redundancy
@@ -221,11 +236,11 @@ fn encode_targeted_capability_request(requested_agent_id: AgentId) -> NetworkRes
 ///
 /// `reply_to` (#504) is this node's machine id when it can take the answer
 /// as a direct frame; it rides only the dedicated request topic.
-pub(crate) async fn publish_targeted_capability_request(
+pub(crate) async fn publish_targeted_capability_request_with_fanout(
     pubsub: &PubSubManager,
     requested_agent_id: AgentId,
     reply_to: Option<MachineId>,
-) -> NetworkResult<()> {
+) -> NetworkResult<u32> {
     let base = encode_targeted_capability_request(requested_agent_id)?;
     let mut targeted = base.clone();
     if let Some(machine) = reply_to {
@@ -239,39 +254,46 @@ pub(crate) async fn publish_targeted_capability_request(
         warm
     };
     let (targeted_result, warm_result) = tokio::join!(
-        pubsub.publish(
+        pubsub.publish_with_fanout(
             DM_CAPABILITY_TARGETED_REQUEST_TOPIC.to_string(),
             Bytes::from(targeted),
         ),
-        pubsub.publish(DM_CAPABILITY_TOPIC.to_string(), Bytes::from(warm)),
+        pubsub.publish_with_fanout(DM_CAPABILITY_TOPIC.to_string(), Bytes::from(warm)),
     );
-    match (targeted_result, warm_result) {
-        (Ok(()), Ok(())) => {}
-        (Ok(()), Err(error)) => tracing::warn!(
-            target: "dm.trace",
-            recipient = %hex::encode(requested_agent_id.as_bytes()),
-            %error,
-            "warm capability refresh request carrier publish failed"
-        ),
-        (Err(error), Ok(())) => tracing::warn!(
-            target: "dm.trace",
-            recipient = %hex::encode(requested_agent_id.as_bytes()),
-            %error,
-            "critical capability refresh request carrier publish failed"
-        ),
+    let total_fanout = match (targeted_result, warm_result) {
+        (Ok(targeted_fanout), Ok(warm_fanout)) => targeted_fanout.saturating_add(warm_fanout),
+        (Ok(targeted_fanout), Err(error)) => {
+            tracing::warn!(
+                target: "dm.trace",
+                recipient = %hex::encode(requested_agent_id.as_bytes()),
+                %error,
+                "warm capability refresh request carrier publish failed"
+            );
+            targeted_fanout
+        }
+        (Err(error), Ok(warm_fanout)) => {
+            tracing::warn!(
+                target: "dm.trace",
+                recipient = %hex::encode(requested_agent_id.as_bytes()),
+                %error,
+                "critical capability refresh request carrier publish failed"
+            );
+            warm_fanout
+        }
         (Err(targeted_error), Err(warm_error)) => {
             return Err(NetworkError::ConnectionFailed(format!(
                 "both targeted capability request carriers failed: \
                  critical={targeted_error}; warm={warm_error}"
             )));
         }
-    }
+    };
     tracing::debug!(
         target: "dm.trace",
         stage = "capability_refresh_request_published",
         recipient = %hex::encode(requested_agent_id.as_bytes()),
+        fanout = total_fanout,
     );
-    Ok(())
+    Ok(total_fanout)
 }
 
 /// Verify and ingest one capability advert using the same checks as the live

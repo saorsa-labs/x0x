@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use serde::Serialize;
@@ -26,6 +27,54 @@ pub(crate) enum IdentityPublishTrigger {
 }
 
 const IDENTITY_RATE_WINDOW_SECS: u64 = 60;
+
+/// Linearizable two-bucket sliding window for recent 60-second identity publish rates.
+#[derive(Debug, Default)]
+struct IdentityRateWindow {
+    window_idx: u64,
+    current_count: u64,
+    prev_count: u64,
+}
+
+impl IdentityRateWindow {
+    fn advance(&mut self, elapsed_secs: u64) -> u64 {
+        let bucket = elapsed_secs / IDENTITY_RATE_WINDOW_SECS;
+        if bucket > self.window_idx {
+            if bucket == self.window_idx + 1 {
+                self.prev_count = self.current_count;
+            } else {
+                self.prev_count = 0;
+            }
+            self.current_count = 0;
+            self.window_idx = bucket;
+            elapsed_secs % IDENTITY_RATE_WINDOW_SECS
+        } else if bucket == self.window_idx {
+            elapsed_secs % IDENTITY_RATE_WINDOW_SECS
+        } else {
+            // Out-of-order earlier timestamp after another caller already rotated:
+            // clamp to the start of the active bucket rather than misapplying ~59s
+            // from the previous bucket.
+            0
+        }
+    }
+
+    fn record(&mut self, elapsed_secs: u64) {
+        let bucket = elapsed_secs / IDENTITY_RATE_WINDOW_SECS;
+        let _ = self.advance(elapsed_secs);
+        if bucket >= self.window_idx {
+            self.current_count = self.current_count.saturating_add(1);
+        } else if bucket + 1 == self.window_idx {
+            self.prev_count = self.prev_count.saturating_add(1);
+        }
+    }
+
+    fn recent_per_minute(&mut self, elapsed_secs: u64) -> f64 {
+        let in_window_secs = self.advance(elapsed_secs);
+        let prev_weight =
+            (IDENTITY_RATE_WINDOW_SECS - in_window_secs) as f64 / IDENTITY_RATE_WINDOW_SECS as f64;
+        self.current_count as f64 + self.prev_count as f64 * prev_weight
+    }
+}
 
 /// The counters. Every field only grows.
 #[derive(Debug)]
@@ -89,12 +138,8 @@ pub(crate) struct BandwidthStats {
     pub(crate) identity_publish_other: AtomicU64,
     /// Monotonic origin for average and sliding-window origin-rate computation.
     origin: Instant,
-    /// Current 60-second bucket index for lock-free recent-rate estimation.
-    identity_rate_window_idx: AtomicU64,
-    /// Identity publishes observed in `identity_rate_window_idx`.
-    identity_rate_current_count: AtomicU64,
-    /// Identity publishes observed in `identity_rate_window_idx - 1`.
-    identity_rate_prev_count: AtomicU64,
+    /// Synchronized two-bucket 60-second sliding window for recent origin rate.
+    identity_rate_window: Mutex<IdentityRateWindow>,
 }
 
 impl Default for BandwidthStats {
@@ -140,9 +185,7 @@ impl Default for BandwidthStats {
             identity_publish_manual: AtomicU64::new(0),
             identity_publish_other: AtomicU64::new(0),
             origin: Instant::now(),
-            identity_rate_window_idx: AtomicU64::new(0),
-            identity_rate_current_count: AtomicU64::new(0),
-            identity_rate_prev_count: AtomicU64::new(0),
+            identity_rate_window: Mutex::new(IdentityRateWindow::default()),
         }
     }
 }
@@ -202,7 +245,8 @@ pub(crate) struct CapabilityDigestExtensionSnapshot {
     pub(crate) delayed: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CapabilityTargetedRequestsSnapshot {
     pub(crate) neg_cache_hits: u64,
     pub(crate) backoff_skips: u64,
@@ -231,7 +275,6 @@ pub(crate) struct BandwidthStatsSnapshot {
     pub(crate) space_cards: SpaceCardsSnapshot,
     pub(crate) bootstrap_outbox: BootstrapOutboxSnapshot,
     pub(crate) capability_digest_extension: CapabilityDigestExtensionSnapshot,
-    pub(crate) capability_targeted_requests: CapabilityTargetedRequestsSnapshot,
     pub(crate) identity_publishes: IdentityPublishesSnapshot,
 }
 
@@ -261,42 +304,7 @@ impl BandwidthStats {
         });
     }
 
-    fn advance_identity_rate_window(&self, elapsed_secs: u64) -> u64 {
-        let bucket = elapsed_secs / IDENTITY_RATE_WINDOW_SECS;
-        loop {
-            let cur = self.identity_rate_window_idx.load(Ordering::Acquire);
-            if bucket <= cur {
-                return elapsed_secs % IDENTITY_RATE_WINDOW_SECS;
-            }
-            if self
-                .identity_rate_window_idx
-                .compare_exchange(cur, bucket, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                let prev = if bucket == cur + 1 {
-                    self.identity_rate_current_count.swap(0, Ordering::AcqRel)
-                } else {
-                    self.identity_rate_current_count.store(0, Ordering::Release);
-                    0
-                };
-                self.identity_rate_prev_count.store(prev, Ordering::Release);
-                return elapsed_secs % IDENTITY_RATE_WINDOW_SECS;
-            }
-        }
-    }
-
-    /// Record one originated identity-class gossip publish attributed to `trigger`.
-    pub(crate) fn record_identity_publish(&self, trigger: IdentityPublishTrigger) {
-        let elapsed_secs = self.origin.elapsed().as_secs();
-        self.record_identity_publish_at(trigger, elapsed_secs);
-    }
-
-    /// Deterministic clock seam for [`Self::record_identity_publish`].
-    pub(crate) fn record_identity_publish_at(
-        &self,
-        trigger: IdentityPublishTrigger,
-        elapsed_secs: u64,
-    ) {
+    fn bump_identity_trigger(&self, trigger: IdentityPublishTrigger) {
         bump(match trigger {
             IdentityPublishTrigger::PeriodicHeartbeat => &self.identity_publish_periodic_heartbeat,
             IdentityPublishTrigger::OnConnect => &self.identity_publish_on_connect,
@@ -304,25 +312,80 @@ impl BandwidthStats {
             IdentityPublishTrigger::Manual => &self.identity_publish_manual,
             IdentityPublishTrigger::Other => &self.identity_publish_other,
         });
-        let _ = self.advance_identity_rate_window(elapsed_secs);
-        self.identity_rate_current_count
-            .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Read a point-in-time snapshot of all bandwidth counters.
+    /// Record one originated identity-class gossip publish attributed to `trigger`.
+    pub(crate) fn record_identity_publish(&self, trigger: IdentityPublishTrigger) {
+        self.bump_identity_trigger(trigger);
+        let mut window = self
+            .identity_rate_window
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let elapsed_secs = self.origin.elapsed().as_secs();
+        window.record(elapsed_secs);
+    }
+
+    /// Deterministic clock seam for [`Self::record_identity_publish`].
+    #[cfg(test)]
+    pub(crate) fn record_identity_publish_at(
+        &self,
+        trigger: IdentityPublishTrigger,
+        elapsed_secs: u64,
+    ) {
+        self.bump_identity_trigger(trigger);
+        let mut window = self
+            .identity_rate_window
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        window.record(elapsed_secs);
+    }
+
+    /// Read a point-in-time snapshot of internal targeted-request negative-cache counters.
+    #[cfg(test)]
+    pub(crate) fn capability_targeted_request_stats(&self) -> CapabilityTargetedRequestsSnapshot {
+        let read = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        CapabilityTargetedRequestsSnapshot {
+            neg_cache_hits: read(&self.caps_targeted_neg_cache_hits),
+            backoff_skips: read(&self.caps_targeted_backoff_skips),
+            neg_cache_misses_recorded: read(&self.caps_targeted_neg_cache_misses_recorded),
+            neg_cache_clears: read(&self.caps_targeted_neg_cache_clears),
+            neg_cache_evictions: read(&self.caps_targeted_neg_cache_evictions),
+        }
+    }
+
+    /// Read a point-in-time snapshot of all HTTP-exported bandwidth counters.
     pub(crate) fn snapshot(&self) -> BandwidthStatsSnapshot {
-        self.snapshot_at(self.origin.elapsed().as_secs())
+        let (elapsed_secs, recent_per_minute) = {
+            let mut window = self
+                .identity_rate_window
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let elapsed_secs = self.origin.elapsed().as_secs();
+            let recent = window.recent_per_minute(elapsed_secs);
+            (elapsed_secs, recent)
+        };
+        self.snapshot_with_rate(elapsed_secs, recent_per_minute)
     }
 
     /// Deterministic clock seam for [`Self::snapshot`].
+    #[cfg(test)]
     pub(crate) fn snapshot_at(&self, elapsed_secs: u64) -> BandwidthStatsSnapshot {
+        let recent_per_minute = {
+            let mut window = self
+                .identity_rate_window
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            window.recent_per_minute(elapsed_secs)
+        };
+        self.snapshot_with_rate(elapsed_secs, recent_per_minute)
+    }
+
+    fn snapshot_with_rate(
+        &self,
+        elapsed_secs: u64,
+        recent_per_minute: f64,
+    ) -> BandwidthStatsSnapshot {
         let read = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-        let in_window_secs = self.advance_identity_rate_window(elapsed_secs);
-        let cur_window = read(&self.identity_rate_current_count);
-        let prev_window = read(&self.identity_rate_prev_count);
-        let prev_weight =
-            (IDENTITY_RATE_WINDOW_SECS - in_window_secs) as f64 / IDENTITY_RATE_WINDOW_SECS as f64;
-        let recent_per_minute = cur_window as f64 + prev_window as f64 * prev_weight;
 
         let periodic_heartbeat = read(&self.identity_publish_periodic_heartbeat);
         let on_connect = read(&self.identity_publish_on_connect);
@@ -382,13 +445,6 @@ impl BandwidthStats {
                 sent: read(&self.digest_extension_sent),
                 delayed: read(&self.digest_extension_delayed),
             },
-            capability_targeted_requests: CapabilityTargetedRequestsSnapshot {
-                neg_cache_hits: read(&self.caps_targeted_neg_cache_hits),
-                backoff_skips: read(&self.caps_targeted_backoff_skips),
-                neg_cache_misses_recorded: read(&self.caps_targeted_neg_cache_misses_recorded),
-                neg_cache_clears: read(&self.caps_targeted_neg_cache_clears),
-                neg_cache_evictions: read(&self.caps_targeted_neg_cache_evictions),
-            },
             identity_publishes: IdentityPublishesSnapshot {
                 total,
                 periodic_heartbeat,
@@ -404,7 +460,13 @@ impl BandwidthStats {
 
     /// The counters, grouped for `GET /diagnostics/gossip`.
     pub(crate) fn to_json(&self) -> serde_json::Value {
-        serde_json::to_value(self.snapshot()).unwrap_or_else(|_| serde_json::json!({}))
+        match serde_json::to_value(self.snapshot()) {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(%error, "failed to serialize bandwidth stats snapshot");
+                serde_json::json!({})
+            }
+        }
     }
 }
 
@@ -551,7 +613,7 @@ mod tests {
     }
 
     #[test]
-    fn capability_targeted_request_counters_appear_in_snapshot_and_json() {
+    fn capability_targeted_request_counters_stay_internal_and_out_of_http_json() {
         let stats = BandwidthStats::default();
         bump(&stats.caps_targeted_neg_cache_hits);
         bump(&stats.caps_targeted_neg_cache_hits);
@@ -562,27 +624,75 @@ mod tests {
         bump(&stats.caps_targeted_neg_cache_clears);
         bump(&stats.caps_targeted_neg_cache_evictions);
 
-        let snap = stats.snapshot_at(10);
-        assert_eq!(snap.capability_targeted_requests.neg_cache_hits, 2);
-        assert_eq!(snap.capability_targeted_requests.backoff_skips, 3);
-        assert_eq!(
-            snap.capability_targeted_requests.neg_cache_misses_recorded,
-            1
-        );
-        assert_eq!(snap.capability_targeted_requests.neg_cache_clears, 1);
-        assert_eq!(snap.capability_targeted_requests.neg_cache_evictions, 1);
+        let caps = stats.capability_targeted_request_stats();
+        assert_eq!(caps.neg_cache_hits, 2);
+        assert_eq!(caps.backoff_skips, 3);
+        assert_eq!(caps.neg_cache_misses_recorded, 1);
+        assert_eq!(caps.neg_cache_clears, 1);
+        assert_eq!(caps.neg_cache_evictions, 1);
 
         let json = stats.to_json();
-        assert_eq!(json["capability_targeted_requests"]["neg_cache_hits"], 2);
-        assert_eq!(json["capability_targeted_requests"]["backoff_skips"], 3);
-        assert_eq!(
-            json["capability_targeted_requests"]["neg_cache_misses_recorded"],
-            1
+        assert!(
+            json.get("capability_targeted_requests").is_none(),
+            "capability_targeted_requests must stay internal and not appear in HTTP JSON"
         );
-        assert_eq!(json["capability_targeted_requests"]["neg_cache_clears"], 1);
+        assert!(json.get("identity_publishes").is_some());
+        assert!(json.get("revocation_publishes").is_some());
+        assert!(json.get("capability_digest_extension").is_some());
+    }
+
+    #[test]
+    fn identity_rate_window_is_linearizable_under_out_of_order_timestamps_and_concurrency() {
+        let stats = std::sync::Arc::new(BandwidthStats::default());
+
+        // Record 12 publishes in bucket 0, then rotate into bucket 1 at t=60s.
+        for _ in 0..12 {
+            stats.record_identity_publish_at(IdentityPublishTrigger::PeriodicHeartbeat, 30);
+        }
+        let at60 = stats.snapshot_at(60);
+        assert!((at60.identity_publishes.recent_per_minute - 12.0).abs() < 1e-9);
+
+        // An out-of-order snapshot with elapsed_secs=59 after rotation must NOT collapse
+        // prev_weight to 1/60; clamping to start of active bucket preserves prev_weight=1.0.
+        let ooo_snap = stats.snapshot_at(59);
+        assert!(
+            (ooo_snap.identity_publishes.recent_per_minute - 12.0).abs() < 1e-9,
+            "out-of-order timestamp must not collapse recent_per_minute: got {}",
+            ooo_snap.identity_publishes.recent_per_minute
+        );
+
+        // An out-of-order record for bucket 0 lands in prev_count cleanly.
+        stats.record_identity_publish_at(IdentityPublishTrigger::OnConnect, 59);
+        let after_ooo_record = stats.snapshot_at(60);
+        assert!((after_ooo_record.identity_publishes.recent_per_minute - 13.0).abs() < 1e-9);
+
+        // Concurrent multi-thread writers and readers across bucket boundaries never lose counts.
+        let threads = 4_u64;
+        let per_thread = 100_u64;
+        let mut handles = Vec::new();
+        for tid in 0..threads {
+            let s = std::sync::Arc::clone(&stats);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..per_thread {
+                    let t = 60 + (i % 180) + (tid % 2);
+                    s.record_identity_publish_at(IdentityPublishTrigger::OnChange, t);
+                    let snap = s.snapshot_at(t);
+                    assert!(snap.identity_publishes.recent_per_minute.is_finite());
+                    assert!(snap.identity_publishes.recent_per_minute >= 0.0);
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("thread join");
+        }
+        let final_snap = stats.snapshot_at(240);
         assert_eq!(
-            json["capability_targeted_requests"]["neg_cache_evictions"],
-            1
+            final_snap.identity_publishes.total,
+            13 + threads * per_thread
+        );
+        assert_eq!(
+            final_snap.identity_publishes.on_change,
+            threads * per_thread
         );
     }
 }
