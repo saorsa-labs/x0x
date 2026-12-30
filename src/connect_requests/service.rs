@@ -352,6 +352,7 @@ impl Agent {
         };
         self.learn_card_capabilities(sender, &card);
         self.pin_accepted_card(sender, &card).await;
+        self.seed_contact_name(&sender).await;
         service.reply_due.notify_one();
         Ok(accepted)
     }
@@ -458,6 +459,7 @@ impl Agent {
             return Err(error);
         }
         self.learn_card_capabilities(sender, &card);
+        self.seed_contact_name(&sender).await;
         Ok(ConnectAcceptOutcome::Connected(sender))
     }
 

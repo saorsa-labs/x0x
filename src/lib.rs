@@ -142,6 +142,7 @@ pub mod forward;
 pub mod socks;
 
 /// Contact store with trust levels for message filtering.
+pub mod contact_names;
 pub mod contacts;
 
 /// Trust evaluation for `(identity, machine)` pairs.
@@ -939,6 +940,8 @@ pub struct Agent {
     history_handle: Option<history::HistoryHandle>,
     /// Contact store for trust evaluation of incoming identity announcements.
     contact_store: std::sync::Arc<tokio::sync::RwLock<contacts::ContactStore>>,
+    /// Persisted cache of verified advertised names and own-machine hints for contacts (#2977).
+    contact_name_cache: std::sync::Arc<contact_names::ContactNameCache>,
     /// Direct messaging infrastructure for point-to-point communication.
     direct_messaging: std::sync::Arc<direct::DirectMessaging>,
     /// Who on this agent has A2A client streams open.
@@ -6166,6 +6169,59 @@ fn prioritize_discovery_addresses(addresses: &mut [std::net::SocketAddr]) {
 ///   to observe an entry that has genuinely aged past its window (a `max` clamp
 ///   would let a once-fresh entry mask a later stale observation and never
 ///   expire — see `test_ttl_expiry_removes_from_presence`).
+struct ContactNameFeed<'a> {
+    contact_store: &'a tokio::sync::RwLock<contacts::ContactStore>,
+    name_cache: &'a contact_names::ContactNameCache,
+    owner_trust: &'a owner_trust::OwnerTrust,
+    announced_bindings: &'a dm_inbox::AuthenticatedMachineBindings,
+    authenticated_bindings: &'a dm_inbox::AuthenticatedMachineBindings,
+    own_agent_id: identity::AgentId,
+}
+
+async fn feed_contact_name_from_upsert(
+    feed: &ContactNameFeed<'_>,
+    agent_id: identity::AgentId,
+    announce_machine: identity::MachineId,
+    raw_self_name: Option<String>,
+    observed_at: u64,
+) {
+    let Some(raw_name) = raw_self_name else {
+        // Legacy announce (None): no name information, keep cached name.
+        return;
+    };
+    if agent_id == feed.own_agent_id || announce_machine.0 == [0u8; 32] {
+        return;
+    }
+    let eligible_contact = {
+        let contacts = feed.contact_store.read().await;
+        contacts.contains(&agent_id) && !contacts.is_revoked(&agent_id)
+    };
+    if !eligible_contact {
+        return;
+    }
+    let confirmed = feed
+        .owner_trust
+        .authority_confirms_with(&agent_id, &announce_machine, true)
+        .await;
+    let announced = feed.announced_bindings.read().await.peek(&agent_id);
+    let attested = feed.authenticated_bindings.read().await.peek(&agent_id);
+    let auth = identity_authority::authority_machine(announced, attested);
+    let authority_machine =
+        identity_authority::authorized_machine(Some(announce_machine), confirmed, auth);
+    let Some(verified) =
+        names::verified_announce_self_name(announce_machine, authority_machine, Some(raw_name))
+    else {
+        return;
+    };
+    if verified.is_empty() {
+        feed.name_cache.clear_advertised_name(&agent_id).await;
+    } else {
+        feed.name_cache
+            .record_advertised_name(agent_id, &verified, announce_machine, observed_at)
+            .await;
+    }
+}
+
 #[cfg(test)]
 async fn upsert_discovered_agent(
     cache: &std::sync::Arc<
@@ -6174,7 +6230,7 @@ async fn upsert_discovered_agent(
     cert_events: &tokio::sync::broadcast::Sender<VerifiedCertificate>,
     incoming: DiscoveredAgent,
 ) -> bool {
-    upsert_discovered_agent_notifying(cache, cert_events, None, incoming).await
+    upsert_discovered_agent_notifying(cache, cert_events, None, None, incoming).await
 }
 
 async fn upsert_discovered_agent_notifying(
@@ -6183,173 +6239,162 @@ async fn upsert_discovered_agent_notifying(
     >,
     cert_events: &tokio::sync::broadcast::Sender<VerifiedCertificate>,
     discovery_events: Option<&tokio::sync::broadcast::Sender<DiscoveryCacheEvent>>,
+    name_feed: Option<&ContactNameFeed<'_>>,
     mut incoming: DiscoveredAgent,
 ) -> bool {
     prioritize_discovery_addresses(&mut incoming.addresses);
-    let mut cache = cache.write().await;
+    // Capture before merge turns Some("") into None (#2977).
+    let raw_incoming_self_name = incoming.self_name.clone();
+    let incoming_machine_id = incoming.machine_id;
+    let incoming_observed_at = incoming.last_seen;
     let agent_id = incoming.agent_id;
-    let before = cache.get(&agent_id).map(discovery_gate_inputs);
-    let mut evicted = false;
-    let mut evicted_agent: Option<identity::AgentId> = None;
-    // A stale beat leaves the entry as it is, except that it can move
-    // `last_seen`. That can bring an expired entry back to life, and the
-    // presence bridge must hear of it.
-    let entry_moved = cache.get(&agent_id).is_none_or(|existing| {
-        incoming.announced_at >= existing.announced_at || incoming.last_seen != existing.last_seen
-    });
-    match cache.get_mut(&incoming.agent_id) {
-        Some(existing) => {
-            if incoming.announced_at >= existing.announced_at {
-                // #1643: the beat the cache held BEFORE this merge. The
-                // cert branch below needs the pre-merge value: by then
-                // `existing.announced_at` is already the incoming one, so
-                // comparing there could never see an EQUAL second.
-                let previously_announced_at = existing.announced_at;
-                existing.announced_at = incoming.announced_at;
-                // Replace, don't union: the announcement carries the agent's
-                // full current address set, so the cached list stays bounded.
-                existing.addresses = incoming.addresses;
-                prioritize_discovery_addresses(&mut existing.addresses);
-                if incoming.machine_id.0 != [0u8; 32] {
-                    existing.machine_id = incoming.machine_id;
-                }
-                if incoming.user_id.is_some() || existing.user_id.is_none() {
-                    existing.user_id = incoming.user_id;
-                }
-                if !incoming.machine_public_key.is_empty() {
-                    existing.machine_public_key = incoming.machine_public_key;
-                }
-                if incoming.nat_type.is_some() {
-                    existing.nat_type = incoming.nat_type;
-                }
-                if incoming.can_receive_direct.is_some() {
-                    existing.can_receive_direct = incoming.can_receive_direct;
-                }
-                if incoming.is_relay.is_some() {
-                    existing.is_relay = incoming.is_relay;
-                }
-                if incoming.is_coordinator.is_some() {
-                    existing.is_coordinator = incoming.is_coordinator;
-                }
-                // ADR-0036 name semantics (review R2): Some(name) sets or
-                // renames; Some("") is the explicit CLEAR from an X0A4
-                // no-name beat (a cleared peer keeps dual-publishing X0A4,
-                // so the clear propagates instead of aging out); None is a
-                // legacy X0A3 beat — no name information, preserve.
-                match incoming.self_name.as_deref() {
-                    Some("") => existing.self_name = None,
-                    Some(_) => existing.self_name.clone_from(&incoming.self_name),
-                    None => {}
-                }
-                existing.reachable_via = incoming.reachable_via;
-                existing.relay_candidates = incoming.relay_candidates;
-                // ADR-0038 / review finding 5 + round-2 freshness: promote
-                // certificate evidence, COUPLED to the digest the latest
-                // announce committed to.
-                //  - incoming carries a resolved certificate → promote it
-                //    (it verified against this beat's digest) and record
-                //    that digest;
-                //  - incoming is cert-less but announces a digest that
-                //    DIFFERS from the one the cached cert arrived under →
-                //    the cached cert predates this announce (re-issue or
-                //    re-key) → DROP it; evidence reads a retryable
-                //    NoCertificate until the fetch lands instead of
-                //    trusting stale material;
-                //  - same digest, or a legacy digest-less record → keep
-                //    (monotone; never demote on missing information);
-                //  - an EQUAL-`announced_at` beat committing to the
-                //    ANONYMOUS digest → keep as well (#1643, a narrow
-                //    exception to ADR 0115 §1's equal-or-newer replace
-                //    rule): a one-second timestamp proves no order, so the
-                //    beat may be a pre-consent build racing the
-                //    disclosure, and no blob ever fetches for the
-                //    anonymous digest — a drop has no repair path, it
-                //    only deletes the disclosed evidence. An explicit
-                //    post-consent anonymous announce in the same second
-                //    is unordered the same way; the next strictly fresher
-                //    anonymous beat withdraws the certificate.
-                if let Some(cert) = incoming.agent_certificate.take() {
-                    // E2d: only a CHANGE lands — every announce re-carries
-                    // the same certificate, and replaying an identical one
-                    // must not re-fire the hydration bridge.
-                    let landed = existing.agent_certificate.as_ref() != Some(&cert);
-                    existing.cert_not_after = cert.not_after();
-                    existing.agent_certificate = Some(cert.clone());
-                    existing.cert_digest = incoming
-                        .cert_digest
-                        .or(Some(announce_v3::cert_digest(
-                            &existing.user_id,
-                            &existing.agent_certificate,
-                        )))
-                        .or(existing.cert_digest);
-                    if landed {
-                        publish_verified_certificate(cert_events, incoming.agent_id, &cert);
+    let (changed, name_accepted) = {
+        let mut cache = cache.write().await;
+        let before = cache.get(&agent_id).map(discovery_gate_inputs);
+        let mut evicted = false;
+        let mut evicted_agent: Option<identity::AgentId> = None;
+        let mut name_accepted = false;
+        // A stale beat leaves the entry as it is, except that it can move
+        // `last_seen`. That can bring an expired entry back to life, and the
+        // presence bridge must hear of it.
+        let entry_moved = cache.get(&agent_id).is_none_or(|existing| {
+            incoming.announced_at >= existing.announced_at
+                || incoming.last_seen != existing.last_seen
+        });
+        match cache.get_mut(&incoming.agent_id) {
+            Some(existing) => {
+                if incoming.announced_at >= existing.announced_at {
+                    name_accepted = true;
+                    // #1643: the beat the cache held BEFORE this merge. The
+                    // cert branch below needs the pre-merge value: by then
+                    // `existing.announced_at` is already the incoming one, so
+                    // comparing there could never see an EQUAL second.
+                    let previously_announced_at = existing.announced_at;
+                    existing.announced_at = incoming.announced_at;
+                    // Replace, don't union: the announcement carries the agent's
+                    // full current address set, so the cached list stays bounded.
+                    existing.addresses = incoming.addresses;
+                    prioritize_discovery_addresses(&mut existing.addresses);
+                    if incoming.machine_id.0 != [0u8; 32] {
+                        existing.machine_id = incoming.machine_id;
                     }
-                } else if let Some(digest) = incoming.cert_digest {
-                    let equal_second_anonymous = incoming.announced_at == previously_announced_at
-                        && digest == announce_v3::anonymous_cert_digest();
-                    if existing.cert_digest != Some(digest) && !equal_second_anonymous {
-                        if existing.agent_certificate.is_some() {
-                            tracing::debug!(
-                                agent = %hex::encode(&incoming.agent_id.0[..8]),
-                                "dropping stale cached certificate: announce committed to a new digest"
-                            );
+                    if incoming.user_id.is_some() || existing.user_id.is_none() {
+                        existing.user_id = incoming.user_id;
+                    }
+                    if !incoming.machine_public_key.is_empty() {
+                        existing.machine_public_key = incoming.machine_public_key;
+                    }
+                    if incoming.nat_type.is_some() {
+                        existing.nat_type = incoming.nat_type;
+                    }
+                    if incoming.can_receive_direct.is_some() {
+                        existing.can_receive_direct = incoming.can_receive_direct;
+                    }
+                    if incoming.is_relay.is_some() {
+                        existing.is_relay = incoming.is_relay;
+                    }
+                    if incoming.is_coordinator.is_some() {
+                        existing.is_coordinator = incoming.is_coordinator;
+                    }
+                    // ADR-0036 name semantics (review R2): Some(name) sets or
+                    // renames; Some("") is the explicit CLEAR from an X0A4
+                    // no-name beat (a cleared peer keeps dual-publishing X0A4,
+                    // so the clear propagates instead of aging out); None is a
+                    // legacy X0A3 beat — no name information, preserve.
+                    match incoming.self_name.as_deref() {
+                        Some("") => existing.self_name = None,
+                        Some(_) => existing.self_name.clone_from(&incoming.self_name),
+                        None => {}
+                    }
+                    existing.reachable_via = incoming.reachable_via;
+                    existing.relay_candidates = incoming.relay_candidates;
+                    if let Some(cert) = incoming.agent_certificate.take() {
+                        let landed = existing.agent_certificate.as_ref() != Some(&cert);
+                        existing.cert_not_after = cert.not_after();
+                        existing.agent_certificate = Some(cert.clone());
+                        existing.cert_digest = incoming
+                            .cert_digest
+                            .or(Some(announce_v3::cert_digest(
+                                &existing.user_id,
+                                &existing.agent_certificate,
+                            )))
+                            .or(existing.cert_digest);
+                        if landed {
+                            publish_verified_certificate(cert_events, incoming.agent_id, &cert);
                         }
-                        existing.agent_certificate = None;
-                        existing.cert_not_after = None;
-                        existing.cert_digest = Some(digest);
+                    } else if let Some(digest) = incoming.cert_digest {
+                        let equal_second_anonymous = incoming.announced_at
+                            == previously_announced_at
+                            && digest == announce_v3::anonymous_cert_digest();
+                        if existing.cert_digest != Some(digest) && !equal_second_anonymous {
+                            if existing.agent_certificate.is_some() {
+                                tracing::debug!(
+                                    agent = %hex::encode(&incoming.agent_id.0[..8]),
+                                    "dropping stale cached certificate: announce committed to a new digest"
+                                );
+                            }
+                            existing.agent_certificate = None;
+                            existing.cert_not_after = None;
+                            existing.cert_digest = Some(digest);
+                        }
+                    }
+                    if !incoming.agent_public_key.is_empty() {
+                        existing.agent_public_key = incoming.agent_public_key;
                     }
                 }
-                // LWW the agent public key — a v2 announcement always
-                // carries it; a legacy/rendezvous entry may not (#204).
-                if !incoming.agent_public_key.is_empty() {
-                    existing.agent_public_key = incoming.agent_public_key;
+                existing.last_seen = incoming.last_seen;
+            }
+            None => {
+                name_accepted = true;
+                if cache.len() >= DISCOVERY_CACHE_MAX_ENTRIES {
+                    if let Some(stalest) = cache
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.last_seen)
+                        .map(|(id, _)| *id)
+                    {
+                        cache.remove(&stalest);
+                        evicted = true;
+                        evicted_agent = Some(stalest);
+                    }
+                }
+                if incoming.self_name.as_deref() == Some("") {
+                    incoming.self_name = None;
+                }
+                let landed_cert = incoming.agent_certificate.clone();
+                let landed_agent = incoming.agent_id;
+                cache.insert(incoming.agent_id, incoming);
+                if let Some(cert) = landed_cert {
+                    publish_verified_certificate(cert_events, landed_agent, &cert);
                 }
             }
-            existing.last_seen = incoming.last_seen;
         }
-        None => {
-            // ADR-0038 round-2 (review finding 7): hard entry cap so Sybil
-            // announcements cannot grow the live cache (and thus every
-            // seal's evidence pass) without bound. At the cap, evict the
-            // stalest entry (lowest last_seen) — TTL pruning still runs,
-            // this is the belt to its braces.
-            if cache.len() >= DISCOVERY_CACHE_MAX_ENTRIES {
-                if let Some(stalest) = cache
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.last_seen)
-                    .map(|(id, _)| *id)
-                {
-                    cache.remove(&stalest);
-                    evicted = true;
-                    evicted_agent = Some(stalest);
-                }
+        let changed = evicted || cache.get(&agent_id).map(discovery_gate_inputs) != before;
+        let snapshot = (entry_moved && discovery_events.is_some())
+            .then(|| cache.get(&agent_id).cloned())
+            .flatten();
+        if let Some(tx) = discovery_events {
+            if let Some(stalest) = evicted_agent {
+                let _ = tx.send(DiscoveryCacheEvent::AgentRemoved {
+                    agent_id: stalest,
+                    reason: "evicted",
+                });
             }
-            // E2d: a certificate arriving with a COLD entry lands too —
-            // capture it before the record is moved into the map.
-            let landed_cert = incoming.agent_certificate.clone();
-            let landed_agent = incoming.agent_id;
-            cache.insert(incoming.agent_id, incoming);
-            if let Some(cert) = landed_cert {
-                publish_verified_certificate(cert_events, landed_agent, &cert);
+            if let Some(entry) = snapshot {
+                let _ = tx.send(DiscoveryCacheEvent::AgentUpserted(Box::new(entry)));
             }
         }
-    }
-    let changed = evicted || cache.get(&agent_id).map(discovery_gate_inputs) != before;
-    let snapshot = (entry_moved && discovery_events.is_some())
-        .then(|| cache.get(&agent_id).cloned())
-        .flatten();
-    // Send under the cache lock: a removal that follows this upsert must also
-    // follow it in the event stream.
-    if let Some(tx) = discovery_events {
-        if let Some(stalest) = evicted_agent {
-            let _ = tx.send(DiscoveryCacheEvent::AgentRemoved {
-                agent_id: stalest,
-                reason: "evicted",
-            });
-        }
-        if let Some(entry) = snapshot {
-            let _ = tx.send(DiscoveryCacheEvent::AgentUpserted(Box::new(entry)));
+        (changed, name_accepted)
+    };
+    if name_accepted {
+        if let Some(feed) = name_feed {
+            feed_contact_name_from_upsert(
+                feed,
+                agent_id,
+                incoming_machine_id,
+                raw_incoming_self_name,
+                incoming_observed_at,
+            )
+            .await;
         }
     }
     changed
@@ -6871,11 +6916,13 @@ async fn cache_verified_announcement(
         cache,
         cert_events,
         None,
+        None,
         discovered_agent,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn cache_verified_announcement_notifying(
     machine_cache: &std::sync::Arc<
         tokio::sync::RwLock<std::collections::HashMap<identity::MachineId, DiscoveredMachine>>,
@@ -6887,6 +6934,7 @@ async fn cache_verified_announcement_notifying(
     >,
     cert_events: &tokio::sync::broadcast::Sender<VerifiedCertificate>,
     discovery_events: Option<&tokio::sync::broadcast::Sender<DiscoveryCacheEvent>>,
+    name_feed: Option<&ContactNameFeed<'_>>,
     discovered_agent: DiscoveredAgent,
 ) -> bool {
     upsert_discovered_machine_from_agent_notifying(
@@ -6919,7 +6967,14 @@ async fn cache_verified_announcement_notifying(
     #[cfg(test)]
     announced_record_barrier::park(&agent_id, announced_record_barrier::INGEST_BETWEEN_WRITES)
         .await;
-    upsert_discovered_agent_notifying(cache, cert_events, discovery_events, discovered_agent).await
+    upsert_discovered_agent_notifying(
+        cache,
+        cert_events,
+        discovery_events,
+        name_feed,
+        discovered_agent,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -8943,6 +8998,7 @@ impl HeartbeatContext {
             &self.cache,
             &self.verified_cert_tx,
             Some(&self.discovery_event_tx),
+            None,
             discovered_agent,
         )
         .await;
@@ -12205,13 +12261,70 @@ impl Agent {
 
     #[cfg(test)]
     pub async fn upsert_discovered_agent_for_test(&self, agent: DiscoveredAgent) -> bool {
+        let feed = self.contact_name_feed();
         upsert_discovered_agent_notifying(
             &self.identity_discovery_cache,
             &self.verified_cert_tx,
             Some(&self.discovery_event_tx),
+            Some(&feed),
             agent,
         )
         .await
+    }
+
+    /// Persisted verified-name cache for contacts (#2977).
+    #[must_use]
+    pub fn contact_name_cache(&self) -> std::sync::Arc<contact_names::ContactNameCache> {
+        std::sync::Arc::clone(&self.contact_name_cache)
+    }
+
+    fn contact_name_feed(&self) -> ContactNameFeed<'_> {
+        ContactNameFeed {
+            contact_store: &self.contact_store,
+            name_cache: &self.contact_name_cache,
+            owner_trust: &self.owner_trust,
+            announced_bindings: &self.announced_machine_bindings,
+            authenticated_bindings: &self.authenticated_machine_bindings,
+            own_agent_id: self.agent_id(),
+        }
+    }
+
+    /// Seed the verified advertised name cache for a newly added contact from
+    /// the in-memory discovery cache if it holds a verified name (#2977).
+    pub async fn seed_contact_name(&self, agent_id: &identity::AgentId) {
+        if *agent_id == self.agent_id() {
+            return;
+        }
+        let eligible = {
+            let contacts = self.contact_store.read().await;
+            contacts.contains(agent_id) && !contacts.is_revoked(agent_id)
+        };
+        if !eligible {
+            return;
+        }
+        let seen = {
+            let cache = self.identity_discovery_cache.read().await;
+            cache.get(agent_id).cloned()
+        };
+        let Some(seen) = seen else {
+            return;
+        };
+        let Some(raw_name) = seen.self_name else {
+            return;
+        };
+        if raw_name.is_empty() || seen.machine_id.0 == [0u8; 32] {
+            return;
+        }
+        let authority_machine = self
+            .authorized_routing_machine_with(agent_id, Some(seen.machine_id), true)
+            .await;
+        if let Some(verified) =
+            names::verified_announce_self_name(seen.machine_id, authority_machine, Some(raw_name))
+        {
+            self.contact_name_cache
+                .record_advertised_name(*agent_id, &verified, seen.machine_id, seen.last_seen)
+                .await;
+        }
     }
 
     /// Snapshot of every authenticated `(agent_id, certificate)` pair
@@ -13736,6 +13849,7 @@ impl Agent {
         // 2. Stop the simple Option<JoinHandle> background tasks.
         self.stop_identity_heartbeat().await;
         self.stop_discovery_cache_reaper().await;
+        self.contact_name_cache.flush().await;
 
         // 2b. Drain and stop the ADR-0023 history writer (bounded grace,
         // then abandon-with-count — never abort mid-batch). A writer still
@@ -19553,6 +19667,7 @@ impl Agent {
             &self.identity_discovery_cache,
             &self.verified_cert_tx,
             Some(&self.discovery_event_tx),
+            None,
             discovered_agent,
         )
         .await;
@@ -19961,6 +20076,7 @@ impl Agent {
         let user_cache = std::sync::Arc::clone(&self.user_discovery_cache);
         let bootstrap_cache = self.bootstrap_cache.clone();
         let contact_store = std::sync::Arc::clone(&self.contact_store);
+        let contact_name_cache = std::sync::Arc::clone(&self.contact_name_cache);
         let direct_messaging = std::sync::Arc::clone(&self.direct_messaging);
         let network = self.network.as_ref().map(std::sync::Arc::clone);
         let allow_local_scope = network
@@ -21063,6 +21179,14 @@ impl Agent {
                     now,
                     cache_freshness_ttl_secs,
                 ) {
+                    let name_feed = ContactNameFeed {
+                        contact_store: &contact_store,
+                        name_cache: &contact_name_cache,
+                        owner_trust: &owner_trust_for_listener,
+                        announced_bindings: &announced_machine_bindings,
+                        authenticated_bindings: &authenticated_machine_bindings,
+                        own_agent_id,
+                    };
                     if cache_verified_announcement_notifying(
                         &machine_cache,
                         &announced_machine_bindings,
@@ -21070,6 +21194,7 @@ impl Agent {
                         &cache,
                         &cert_events,
                         Some(&discovery_events),
+                        Some(&name_feed),
                         discovered_agent,
                     )
                     .await
@@ -23898,6 +24023,17 @@ impl Agent {
                 }
             }
         };
+        if inserted {
+            match &record.subject {
+                revocation::RevokedSubject::Agent(agent_id) => {
+                    self.contact_name_cache.remove(agent_id).await;
+                }
+                revocation::RevokedSubject::AgentMachineBinding(binding) => {
+                    self.contact_name_cache.remove(&binding.agent).await;
+                }
+                _ => {}
+            }
+        }
         if let Some(machine_id) = newly_revoked_machine {
             record_revoked_machine_links_from_cache(
                 &[machine_id],
@@ -25716,10 +25852,12 @@ impl Agent {
                                     )
                                     .await;
                                 }
+                                let name_feed = self.contact_name_feed();
                                 if upsert_discovered_agent_notifying(
                                     &cache,
                                     &self.verified_cert_tx,
                                     Some(&self.discovery_event_tx),
+                                    Some(&name_feed),
                                     discovered_agent,
                                 )
                                 .await
@@ -25766,6 +25904,7 @@ impl Agent {
             &cache,
             &self.verified_cert_tx,
             Some(&self.discovery_event_tx),
+            None,
             DiscoveredAgent {
                 self_name: None,
                 agent_id,
@@ -29592,6 +29731,7 @@ impl Agent {
             &self.identity_discovery_cache,
             &self.verified_cert_tx,
             Some(&self.discovery_event_tx),
+            None,
             agent,
         )
         .await;
@@ -29647,6 +29787,8 @@ impl Agent {
         let agent_id = agent.agent_id;
         let machine_id = agent.machine_id;
         let seeded_at = agent.announced_at;
+        let raw_self_name = agent.self_name.clone();
+        let observed_at = agent.last_seen;
         // ADR 0115 §3: like V2 ingest, a seeded certificate commits to its
         // own digest when the seed names none (test-only class A seed).
         #[cfg(test)]
@@ -29670,6 +29812,7 @@ impl Agent {
             &self.identity_discovery_cache,
             &self.verified_cert_tx,
             Some(&self.discovery_event_tx),
+            None,
             agent,
         )
         .await;
@@ -29688,6 +29831,9 @@ impl Agent {
         .await;
 
         self.record_pinned_pairing(agent_id, machine_id, seeded_at)
+            .await;
+        let feed = self.contact_name_feed();
+        feed_contact_name_from_upsert(&feed, agent_id, machine_id, raw_self_name, observed_at)
             .await;
     }
 
@@ -33781,6 +33927,10 @@ impl AgentBuilder {
                 .unwrap_or_else(|| std::path::PathBuf::from("."))
                 .join("contacts.json")
         });
+        let contact_name_cache_path = contact_names::cache_path_for_contacts(&contacts_path);
+        let contact_name_cache = std::sync::Arc::new(contact_names::ContactNameCache::load(
+            contact_name_cache_path,
+        ));
         let mut contact_store_inner = contacts::ContactStore::new(contacts_path);
         contact_store_inner.set_change_notify(std::sync::Arc::clone(&stream_reauth));
         let contact_store = std::sync::Arc::new(tokio::sync::RwLock::new(contact_store_inner));
@@ -34076,6 +34226,7 @@ impl AgentBuilder {
             discovery_cache_reaper_handle: tokio::sync::Mutex::new(None),
             rendezvous_advertised: std::sync::atomic::AtomicBool::new(false),
             contact_store,
+            contact_name_cache,
             direct_messaging,
             a2a_stream_owners: a2a::binding::StreamOwners::default(),
             dm_requests: std::sync::Arc::new(std::sync::RwLock::new(None)),

@@ -291,6 +291,17 @@ pub struct EvidenceView {
     /// Verified owner certificate, if supplied.
     pub certificate: Option<AgentCertificate>,
 }
+
+/// Outcome of [`PeerEvidenceStore::try_usable_classified`], preserving why a
+/// record was not usable so read-only own-machine naming can distinguish
+/// absent evidence from definite negatives.
+#[derive(Debug, Clone)]
+pub(crate) enum TryUsableOutcome {
+    Usable(Arc<EvidenceView>),
+    Missing,
+    DefiniteNegative,
+    Busy,
+}
 fn fresh(t: u64, now: u64, age: u64) -> bool {
     t <= now.saturating_add(SKEW_MS) && now.saturating_sub(t) <= age
 }
@@ -982,6 +993,76 @@ impl PeerEvidenceStore {
             Ok(view) => Ok(Some(view)),
             Err(STORE_BUSY) => Err(()),
             Err(_) => Ok(None),
+        }
+    }
+
+    /// Non-blocking usability probe that preserves why a record was not usable
+    /// so read-only own-machine naming can distinguish absent evidence from a
+    /// definite negative (other machine, suspended/superseded, expired cert,
+    /// revocation or failed relationship).
+    pub(crate) fn try_usable_classified(
+        &self,
+        agent: AgentId,
+        machine: MachineId,
+        now: u64,
+    ) -> TryUsableOutcome {
+        let view = {
+            let state = match self.state_for_check(false) {
+                Ok(state) => state,
+                Err(STORE_BUSY) => return TryUsableOutcome::Busy,
+                Err(_) => return TryUsableOutcome::DefiniteNegative,
+            };
+            if state.suspended.contains(&agent) {
+                return TryUsableOutcome::DefiniteNegative;
+            }
+            let Some(view) = state.verified.get(&agent) else {
+                return TryUsableOutcome::Missing;
+            };
+            if view.announcement.machine_id != machine
+                || disqualified(&state.file.watermarks, agent, view)
+            {
+                return TryUsableOutcome::DefiniteNegative;
+            }
+            Arc::clone(view)
+        };
+        let cert_expired = view.certificate.as_ref().is_some_and(|cert| {
+            cert.is_expired(now / 1000) || cert.issued_at() > now.saturating_add(SKEW_MS) / 1000
+        });
+        if cert_expired {
+            return TryUsableOutcome::DefiniteNegative;
+        }
+        if !current(&view, now, self.max_age) {
+            return TryUsableOutcome::Missing;
+        }
+        match try_allowed(&*self.policy, &view, now) {
+            Some(true) => {}
+            Some(false) => return TryUsableOutcome::DefiniteNegative,
+            None => return TryUsableOutcome::Busy,
+        }
+        {
+            let mut state = match self.state_for_check(false) {
+                Ok(state) => state,
+                Err(STORE_BUSY) => return TryUsableOutcome::Busy,
+                Err(_) => return TryUsableOutcome::DefiniteNegative,
+            };
+            if state.suspended.contains(&agent)
+                || !state
+                    .verified
+                    .get(&agent)
+                    .is_some_and(|v| Arc::ptr_eq(v, &view))
+                || disqualified(&state.file.watermarks, agent, &view)
+            {
+                return TryUsableOutcome::DefiniteNegative;
+            }
+            state.last_used.insert(agent, now);
+        }
+        TryUsableOutcome::Usable(view)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn suspend_for_test(&self, agent: AgentId) {
+        if let Ok(mut state) = self.state.lock() {
+            state.suspended.insert(agent);
         }
     }
     /// Indexed candidates only; never substitutes for `usable` checks.

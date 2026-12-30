@@ -273,6 +273,8 @@ pub struct CardAdmission {
     admitted: Contact,
     previous: Option<Contact>,
     previous_card_time: Option<u64>,
+    previous_card_label: bool,
+    admitted_card_label: bool,
 }
 
 /// When the card that last set a contact's card fields was created.
@@ -301,6 +303,10 @@ pub struct ContactStore {
     /// Contacts whose label the local user set. A label without an entry may
     /// be a name the peer chose, for example from an imported card.
     local_labels: HashSet<[u8; 32]>,
+    /// Contacts whose current label was written by a card import or
+    /// [`Self::admit_from_card`]. Additive provenance separating card labels
+    /// from legacy pre-provenance labels (#2977).
+    card_labels: HashSet<[u8; 32]>,
     /// Local DM-allow records. Never holds a blocked or revoked agent.
     dm_allows: HashMap<[u8; 32], DmAllowRecord>,
     /// `created_at` of the card each contact's label and capabilities come
@@ -327,6 +333,8 @@ struct ContactsFile {
     interactions: Vec<InteractionRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     local_labels: Vec<AgentId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    card_labels: Vec<AgentId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     dm_allows: Vec<DmAllowRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -371,6 +379,13 @@ pub fn validate_contact_label(raw: &str) -> Result<Option<String>, String> {
     Ok(Some(trimmed.to_string()))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LabelProvenance {
+    Local,
+    Card,
+    Unproven,
+}
+
 impl ContactStore {
     /// Create a new contact store backed by the given file path.
     ///
@@ -383,6 +398,7 @@ impl ContactStore {
             revocations: Vec::new(),
             interactions: HashMap::new(),
             local_labels: HashSet::new(),
+            card_labels: HashSet::new(),
             dm_allows: HashMap::new(),
             card_times: HashMap::new(),
             announce_prune_done: false,
@@ -401,18 +417,25 @@ impl ContactStore {
     /// trust level forced to `Blocked`.
     ///
     /// The label is not treated as set by the local user. Use
-    /// [`Self::add_with_local_label`] for a label the local user chose.
+    /// [`Self::add_with_local_label`] for a label the local user chose, or
+    /// [`Self::add_with_card_label`] for a label written from an agent card.
     pub fn add(&mut self, contact: Contact) {
-        self.insert_contact(contact, false);
+        self.insert_contact(contact, LabelProvenance::Unproven);
     }
 
     /// Add or update a contact whose label the local user chose, so that
     /// [`Self::local_label`] returns it. Otherwise the same as [`Self::add`].
     pub fn add_with_local_label(&mut self, contact: Contact) {
-        self.insert_contact(contact, true);
+        self.insert_contact(contact, LabelProvenance::Local);
     }
 
-    fn insert_contact(&mut self, mut contact: Contact, label_is_local: bool) {
+    /// Add or update a contact whose label was written from an imported card,
+    /// recording it in `card_labels` so it is distinguished from legacy labels.
+    pub fn add_with_card_label(&mut self, contact: Contact) {
+        self.insert_contact(contact, LabelProvenance::Card);
+    }
+
+    fn insert_contact(&mut self, mut contact: Contact, provenance: LabelProvenance) {
         if self.revoked_keys.contains(&contact.agent_id.0) {
             contact.trust_level = TrustLevel::Blocked;
         }
@@ -427,10 +450,19 @@ impl ContactStore {
             .label
             .as_deref()
             .is_some_and(|label| !label.trim().is_empty());
-        if label_is_local && has_label {
-            self.local_labels.insert(contact.agent_id.0);
-        } else {
-            self.local_labels.remove(&contact.agent_id.0);
+        match (provenance, has_label) {
+            (LabelProvenance::Local, true) => {
+                self.local_labels.insert(contact.agent_id.0);
+                self.card_labels.remove(&contact.agent_id.0);
+            }
+            (LabelProvenance::Card, true) => {
+                self.card_labels.insert(contact.agent_id.0);
+                self.local_labels.remove(&contact.agent_id.0);
+            }
+            _ => {
+                self.local_labels.remove(&contact.agent_id.0);
+                self.card_labels.remove(&contact.agent_id.0);
+            }
         }
         if contact.trust_level == TrustLevel::Blocked {
             self.dm_allows.remove(&contact.agent_id.0);
@@ -451,6 +483,33 @@ impl ContactStore {
         self.get(agent_id)?.label.as_deref()
     }
 
+    /// Whether the contact's label is proven to have been set by the local user.
+    #[must_use]
+    pub fn is_local_label(&self, agent_id: &AgentId) -> bool {
+        self.local_labels.contains(&agent_id.0)
+            && self
+                .get(agent_id)
+                .and_then(|c| c.label.as_deref())
+                .is_some()
+    }
+
+    /// The contact's label, only when it was written by a card import or
+    /// [`Self::admit_from_card`].
+    #[must_use]
+    pub fn card_label(&self, agent_id: &AgentId) -> Option<&str> {
+        if !self.card_labels.contains(&agent_id.0) || self.local_labels.contains(&agent_id.0) {
+            return None;
+        }
+        self.get(agent_id)?.label.as_deref()
+    }
+
+    /// Whether the contact's label was written by a card import or
+    /// [`Self::admit_from_card`].
+    #[must_use]
+    pub fn is_card_label(&self, agent_id: &AgentId) -> bool {
+        self.card_label(agent_id).is_some()
+    }
+
     /// Remove a contact by agent ID.
     ///
     /// Returns the removed contact, if it existed.
@@ -460,6 +519,7 @@ impl ContactStore {
         if result.is_some() {
             self.interactions.remove(&agent_id.0);
             self.local_labels.remove(&agent_id.0);
+            self.card_labels.remove(&agent_id.0);
             self.dm_allows.remove(&agent_id.0);
             self.card_times.remove(&agent_id.0);
             let _ = self.save();
@@ -562,6 +622,7 @@ impl ContactStore {
         let now = now_secs();
         let previous = self.get(agent_id).cloned();
         let previous_card_time = self.card_times.get(&agent_id.0).copied();
+        let previous_card_label = self.card_labels.contains(&agent_id.0);
         let is_newer =
             previous.is_none() || previous_card_time.is_some_and(|time| card.created_at > time);
         let mut contact = previous.clone().unwrap_or_else(|| Contact {
@@ -583,6 +644,7 @@ impl ContactStore {
         let may_label = is_newer && !self.local_labels.contains(&agent_id.0);
         if (may_label || contact.label.is_none()) && !card.display_name.trim().is_empty() {
             contact.label = Some(card.display_name.clone());
+            self.card_labels.insert(agent_id.0);
         }
         if (is_newer || contact.dm_capabilities.is_none()) && card.dm_capabilities.is_some() {
             contact.dm_capabilities.clone_from(&card.dm_capabilities);
@@ -595,12 +657,15 @@ impl ContactStore {
             owner,
             allowed_at: now,
         };
+        let admitted_card_label = self.card_labels.contains(&agent_id.0);
         let admission = CardAdmission {
             allow,
             previous_allow: self.dm_allows.insert(agent_id.0, allow),
             admitted: contact.clone(),
             previous,
             previous_card_time,
+            previous_card_label,
+            admitted_card_label,
         };
         self.contacts.insert(agent_id.0, contact);
         if let Err(error) = self.save() {
@@ -619,6 +684,7 @@ impl ContactStore {
     pub fn undo_admission(&mut self, admission: CardAdmission) -> std::io::Result<()> {
         let agent_id = admission.allow.agent_id;
         let untouched = self.dm_allow(&agent_id) == Some(admission.allow)
+            && self.card_labels.contains(&agent_id.0) == admission.admitted_card_label
             && self.get(&agent_id).is_some_and(|contact| {
                 contact.trust_level == admission.admitted.trust_level
                     && contact.label == admission.admitted.label
@@ -637,6 +703,11 @@ impl ContactStore {
             Some(time) => self.card_times.insert(agent_id.0, time),
             None => self.card_times.remove(&agent_id.0),
         };
+        if admission.previous_card_label {
+            self.card_labels.insert(agent_id.0);
+        } else {
+            self.card_labels.remove(&agent_id.0);
+        }
         match (admission.previous, self.contacts.get_mut(&agent_id.0)) {
             (Some(previous), Some(contact)) => {
                 contact.trust_level = previous.trust_level;
@@ -971,6 +1042,7 @@ impl ContactStore {
             .collect();
         for agent in &doomed {
             self.card_times.remove(agent);
+            self.card_labels.remove(agent);
             self.contacts.remove(agent);
         }
         if !doomed.is_empty() {
@@ -1167,8 +1239,10 @@ impl ContactStore {
         });
         if cleaned.is_some() {
             self.local_labels.insert(agent_id.0);
+            self.card_labels.remove(&agent_id.0);
         } else {
             self.local_labels.remove(&agent_id.0);
+            self.card_labels.remove(&agent_id.0);
         }
         contact.label = cleaned;
         let _ = self.save();
@@ -1193,6 +1267,7 @@ impl ContactStore {
                 })
                 .collect(),
             local_labels: self.local_labels.iter().copied().map(AgentId).collect(),
+            card_labels: self.card_labels.iter().copied().map(AgentId).collect(),
             dm_allows: self.dm_allows.values().copied().collect(),
             card_times: self
                 .card_times
@@ -1230,6 +1305,7 @@ impl ContactStore {
             self.interactions.insert(record.agent_id.0, record.at);
         }
         self.local_labels = file.local_labels.into_iter().map(|agent| agent.0).collect();
+        self.card_labels = file.card_labels.into_iter().map(|agent| agent.0).collect();
         self.dm_allows = file
             .dm_allows
             .into_iter()
@@ -2359,5 +2435,87 @@ mod tests {
             "overwritten contacts.json must be 0600"
         );
         assert_eq!(ContactStore::new(path).trust_level(&id), TrustLevel::Known);
+    }
+
+    #[test]
+    fn card_labels_provenance_tracks_card_writes_and_reverts() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let path = dir.path().join("contacts.json");
+
+        let legacy_agent = test_agent_id();
+        let card_agent = test_agent_id();
+        let unlabelled_existing = test_agent_id();
+        {
+            let mut store = ContactStore::new(path.clone());
+            // Pre-provenance / unproven label has neither local nor card provenance.
+            store.add(labelled_contact(legacy_agent, "Old Manual"));
+            assert!(!store.is_local_label(&legacy_agent));
+            assert!(!store.is_card_label(&legacy_agent));
+
+            // Card-labelled contact records card_labels.
+            store.add_with_card_label(labelled_contact(card_agent, "Card Name"));
+            assert!(!store.is_local_label(&card_agent));
+            assert_eq!(store.card_label(&card_agent), Some("Card Name"));
+
+            // Existing unlabelled contact admitting from card records card_labels
+            // even when `is_newer` is false (no prior `card_times`).
+            store.set_trust(&unlabelled_existing, TrustLevel::Known);
+            let admission = store
+                .admit_from_card(
+                    &unlabelled_existing,
+                    &card(unlabelled_existing, "Accepted Card", 100),
+                    None,
+                )
+                .expect("admit");
+            assert_eq!(
+                store.card_label(&unlabelled_existing),
+                Some("Accepted Card")
+            );
+
+            // Undoing admission restores both label and card_labels.
+            store.undo_admission(admission).expect("undo");
+            assert!(!store.is_card_label(&unlabelled_existing));
+            assert_eq!(
+                store
+                    .get(&unlabelled_existing)
+                    .and_then(|c| c.label.as_deref()),
+                None
+            );
+
+            // Re-admit to verify persistence across reload.
+            store
+                .admit_from_card(
+                    &unlabelled_existing,
+                    &card(unlabelled_existing, "Accepted Card", 100),
+                    None,
+                )
+                .expect("re-admit");
+        }
+
+        let mut reloaded = ContactStore::new(path.clone());
+        assert!(!reloaded.is_local_label(&legacy_agent));
+        assert!(!reloaded.is_card_label(&legacy_agent));
+        assert_eq!(reloaded.card_label(&card_agent), Some("Card Name"));
+        assert_eq!(
+            reloaded.card_label(&unlabelled_existing),
+            Some("Accepted Card")
+        );
+
+        // Promoting via set_label moves provenance to local_labels and clears card_labels.
+        reloaded
+            .set_label(&card_agent, Some("Renamed By User".to_string()))
+            .expect("set_label");
+        assert_eq!(reloaded.local_label(&card_agent), Some("Renamed By User"));
+        assert!(!reloaded.is_card_label(&card_agent));
+
+        // Removing card_labels from JSON loads backward-compatibly with an empty set.
+        let json = std::fs::read_to_string(&path).expect("read");
+        let mut root: serde_json::Value = serde_json::from_str(&json).expect("parse");
+        if let Some(obj) = root.as_object_mut() {
+            obj.remove("card_labels");
+        }
+        std::fs::write(&path, serde_json::to_string_pretty(&root).unwrap()).expect("write");
+        let compat = ContactStore::new(path);
+        assert!(!compat.is_card_label(&unlabelled_existing));
     }
 }

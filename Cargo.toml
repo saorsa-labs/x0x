@@ -98,6 +98,8 @@ dirs = "5.0"
 postcard = { version = "1.1", features = ["use-std"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
 hex = "0.4"
+icu_normalizer = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
+icu_properties = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
 if-addrs = "0.13"
 axum = { version = "0.7", features = ["ws"] }
 base64 = "0.22"
