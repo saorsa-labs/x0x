@@ -894,20 +894,31 @@ pub fn sole_member_in_being(members: &BTreeMap<String, GroupMember>, agent_hex: 
             hit = hit || key.eq_ignore_ascii_case(agent_hex);
         }
     }
-    non_terminal == 1 && hit
+    non_terminal == 1 && hit && resolve_member_key_in(members, agent_hex).is_some()
 }
 
 /// Resolve a unique member map key by ASCII case-insensitive match.
-/// Returns `None` when absent or when duplicate case variants exist.
+/// A `Removed` leftover does not shadow a live or banned row.
+/// Returns `None` when absent or when duplicate non-removed (or all-removed)
+/// case variants exist.
 pub(crate) fn resolve_member_key_in<'a>(
     members: &'a BTreeMap<String, GroupMember>,
     agent_id_hex: &str,
 ) -> Option<&'a str> {
-    let mut matched = members
+    let mut live_or_banned = members
+        .iter()
+        .filter(|(key, m)| key.eq_ignore_ascii_case(agent_id_hex) && !m.is_removed());
+    if let Some((key, _)) = live_or_banned.next() {
+        if live_or_banned.next().is_some() {
+            return None;
+        }
+        return Some(key.as_str());
+    }
+    let mut removed = members
         .keys()
         .filter(|key| key.eq_ignore_ascii_case(agent_id_hex));
-    let key = matched.next()?;
-    if matched.next().is_some() {
+    let key = removed.next()?;
+    if removed.next().is_some() {
         return None;
     }
     Some(key.as_str())
@@ -946,7 +957,7 @@ pub fn sole_member_in_being_excluding_join_markers(
             hit = hit || key.eq_ignore_ascii_case(agent_hex);
         }
     }
-    non_terminal == 1 && hit
+    non_terminal == 1 && hit && resolve_member_key_in(members, agent_hex).is_some()
 }
 
 /// The single self-leave routing predicate (#369): classify `leaver_hex`'s
@@ -2639,8 +2650,15 @@ impl GroupInfo {
     ) {
         let now = now_millis();
         let admission_revision = self.state_revision;
+        let target_key = if self.members_v2.contains_key(&agent_id_hex) {
+            agent_id_hex.clone()
+        } else {
+            self.resolve_member_key(&agent_id_hex)
+                .map(str::to_owned)
+                .unwrap_or_else(|| agent_id_hex.clone())
+        };
         self.members_v2
-            .entry(agent_id_hex.clone())
+            .entry(target_key)
             .and_modify(|m| {
                 // A row that returns to Active starts a fresh republication epoch: a
                 // kept counter would refuse the member's every republication as stale.
@@ -3619,14 +3637,24 @@ mod tests {
         removed_dup.remove_member(&lower, Some(lower.clone()));
         removed_dup.members_v2.insert(upper.clone(), shadow);
 
-        assert!(!removed_dup.has_active_member(&lower));
-        assert!(!removed_dup.has_active_member(&upper));
-        assert_eq!(removed_dup.caller_role(&lower), None);
-        assert_eq!(removed_dup.caller_role(&upper), None);
+        assert!(removed_dup.has_active_member(&lower));
+        assert!(removed_dup.has_active_member(&upper));
+        assert_eq!(removed_dup.caller_role(&lower), Some(GroupRole::Owner));
+        assert_eq!(removed_dup.caller_role(&upper), Some(GroupRole::Owner));
 
         removed_dup.remove_member(&lower, Some(lower.clone()));
         assert!(removed_dup.members_v2[&lower].is_removed());
         assert!(removed_dup.members_v2[&upper].is_removed());
+
+        let mut rejoin = GroupInfo::new("T".into(), String::new(), agent(0xab), "dd".repeat(16));
+        let mut old_removed = rejoin.members_v2.remove(&lower).expect("creator entry");
+        old_removed.state = GroupMemberState::Removed;
+        old_removed.agent_id = upper.clone();
+        rejoin.members_v2.insert(upper.clone(), old_removed);
+        rejoin.add_member(lower.clone(), GroupRole::Member, None, None);
+        assert_eq!(rejoin.members_v2.len(), 1);
+        assert!(rejoin.members_v2.contains_key(&upper));
+        assert!(rejoin.has_active_member(&lower));
 
         let mut single_upper =
             GroupInfo::new("T".into(), String::new(), agent(0xab), "cc".repeat(16));
@@ -3692,6 +3720,23 @@ mod tests {
             &alice_hex.to_ascii_uppercase()
         ));
         assert!(!sole_member_in_being(&info.members_v2, &bob_hex));
+
+        let upper = alice_hex.to_ascii_uppercase();
+        let mut banned_and_active = BTreeMap::new();
+        let mut banned_row = info.members_v2[&alice_hex].clone();
+        banned_row.state = GroupMemberState::Banned;
+        banned_row.agent_id = alice_hex.clone();
+        let mut active_row = info.members_v2[&alice_hex].clone();
+        active_row.state = GroupMemberState::Active;
+        active_row.agent_id = upper.clone();
+        banned_and_active.insert(alice_hex.clone(), banned_row);
+        banned_and_active.insert(upper.clone(), active_row);
+        assert!(!sole_member_in_being(&banned_and_active, &alice_hex));
+        assert!(!sole_member_in_being_excluding_join_markers(
+            &banned_and_active,
+            &alice_hex,
+            &BTreeSet::new(),
+        ));
     }
 
     #[test]

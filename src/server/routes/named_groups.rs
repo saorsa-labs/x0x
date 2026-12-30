@@ -20704,8 +20704,8 @@ fn gss_removal_waits_for_share(
     secret_epoch.is_some_and(|epoch| {
         !treekem_removal
             && info.secure_plane != x0x::mls::SecureGroupPlane::TreeKem
-            && target_hex != local_hex
-            && actor_hex != local_hex
+            && !target_hex.eq_ignore_ascii_case(local_hex)
+            && !actor_hex.eq_ignore_ascii_case(local_hex)
             && info.secret_epoch < epoch
             && !legacy_gss_removal_receiver(state)
     })
@@ -23853,7 +23853,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 }
             }
             let cache_aliases = treekem_cache_group_aliases(state, &resolved_group_key).await;
-            let banned_self = agent_id == local_agent_hex;
+            let banned_self = agent_id.eq_ignore_ascii_case(&local_agent_hex);
             if banned_self {
                 // #1645 (round 5 audit): as for `member_removed_self`, refuse
                 // before the teardown while a re-seat swap has failed.
@@ -27713,7 +27713,10 @@ fn local_join_membership_state_with_keys(
     {
         return "pending_authority_commit";
     }
-    match info.members_v2.get(local_agent_hex) {
+    match info
+        .resolve_member_key(local_agent_hex)
+        .and_then(|key| info.members_v2.get(key))
+    {
         Some(member) if member.is_active() => active_seat,
         // #1578 rc8: the join's own-key marker row holds no admission
         // state, so it reads as `not_member` (see
@@ -43204,8 +43207,13 @@ pub(in crate::server) async fn treekem_ban_is_roster_only(
     agent_id_hex: &str,
     key_package_b64: Option<&str>,
 ) -> bool {
-    let row = info.members_v2.get(agent_id_hex);
-    let seated = row.is_some_and(|member| {
+    let matching_rows: Vec<&x0x::groups::GroupMember> = info
+        .members_v2
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case(agent_id_hex))
+        .map(|(_, member)| member)
+        .collect();
+    let seated = matching_rows.iter().any(|member| {
         matches!(
             member.state,
             x0x::groups::GroupMemberState::Active | x0x::groups::GroupMemberState::Pending
@@ -43217,10 +43225,14 @@ pub(in crate::server) async fn treekem_ban_is_roster_only(
     let Some(kp_b64) = key_package_b64 else {
         return false;
     };
-    if let Some(expected) = row.and_then(|member| member.treekem_key_package_hash.as_deref()) {
-        if blake3::hash(kp_b64.as_bytes()).to_hex().as_str() != expected {
-            return false;
-        }
+    let kp_hash = blake3::hash(kp_b64.as_bytes()).to_hex();
+    if matching_rows.iter().any(|member| {
+        member
+            .treekem_key_package_hash
+            .as_deref()
+            .is_some_and(|expected| kp_hash.as_str() != expected)
+    }) {
+        return false;
     }
     let (Ok(target), Ok(kp)) = (parse_agent_id_hex(agent_id_hex), BASE64.decode(kp_b64)) else {
         return false;
@@ -43244,7 +43256,8 @@ pub(in crate::server) fn apply_roster_only_ban_row(
     agent_id_hex: &str,
     actor_hex: &str,
 ) {
-    info.members_v2.remove(agent_id_hex);
+    info.members_v2
+        .retain(|key, _| !key.eq_ignore_ascii_case(agent_id_hex));
     info.ban_member(agent_id_hex, Some(actor_hex.to_string()));
 }
 

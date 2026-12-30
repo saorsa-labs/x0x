@@ -931,9 +931,11 @@ pub fn enforce_last_admin_invariant(
     if withdrawn {
         return Ok(());
     }
-    let has_active_admin = proposed_members
-        .values()
-        .any(|m| m.is_active() && m.role.at_least(GroupRole::Admin));
+    let has_active_admin = proposed_members.iter().any(|(key, m)| {
+        m.is_active()
+            && m.role.at_least(GroupRole::Admin)
+            && super::resolve_member_key_in(proposed_members, key) == Some(key.as_str())
+    });
     if has_active_admin {
         Ok(())
     } else {
@@ -2205,6 +2207,69 @@ mod tests {
         };
         assert!(matches!(
             validate_apply(&dup_ctx, &commit, ActionKind::MemberSelf),
+            Err(ApplyError::Unauthorized { .. })
+        ));
+    }
+
+    #[test]
+    fn enforce_last_admin_invariant_ignores_shadowed_duplicate_admin() {
+        let lower = hex::encode([0xabu8; 32]);
+        let upper = lower.to_ascii_uppercase();
+        assert_ne!(lower, upper);
+
+        let mut banned_shadow = make_member(&lower, GroupRole::Guest);
+        banned_shadow.state = GroupMemberState::Banned;
+        let mut members = BTreeMap::new();
+        members.insert(lower, banned_shadow);
+        members.insert(upper.clone(), make_member(&upper, GroupRole::Admin));
+
+        assert!(enforce_last_admin_invariant(&members, false).is_err());
+
+        let mut removed_shadow = make_member(&hex::encode([0xabu8; 32]), GroupRole::Guest);
+        removed_shadow.state = GroupMemberState::Removed;
+        let mut with_removed = BTreeMap::new();
+        with_removed.insert(hex::encode([0xabu8; 32]), removed_shadow);
+        with_removed.insert(upper.clone(), make_member(&upper, GroupRole::Admin));
+
+        assert!(enforce_last_admin_invariant(&with_removed, false).is_ok());
+    }
+
+    #[test]
+    fn validate_apply_terminal_blocks_banned_active_duplicate_sole_member() {
+        let kp = AgentKeypair::generate().unwrap();
+        let lower = hex::encode(kp.agent_id().as_bytes());
+        let upper = lower.to_ascii_uppercase();
+        assert_ne!(lower, upper);
+
+        let mut banned_row = make_member(&lower, GroupRole::Guest);
+        banned_row.state = GroupMemberState::Banned;
+        let mut members = BTreeMap::new();
+        members.insert(lower, banned_row);
+        members.insert(upper.clone(), make_member(&upper, GroupRole::Member));
+
+        let commit = GroupStateCommit::sign(
+            "g1".into(),
+            2,
+            Some("current".into()),
+            "r".into(),
+            "p".into(),
+            "m".into(),
+            None,
+            true,
+            0,
+            &kp,
+        )
+        .unwrap();
+        let ctx = ApplyContext {
+            current_state_hash: "current",
+            current_revision: 1,
+            current_withdrawn: false,
+            members_v2: &members,
+            join_seat_marker_agents: BTreeSet::new(),
+            group_id: "g1",
+        };
+        assert!(matches!(
+            validate_apply_terminal(&ctx, &commit, ActionKind::AdminOrHigher),
             Err(ApplyError::Unauthorized { .. })
         ));
     }
