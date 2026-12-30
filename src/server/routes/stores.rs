@@ -2652,7 +2652,9 @@ pub(in crate::server) async fn create_group_kv_store(
             return forbidden("rider token is missing scope scratch:read_write");
         }
     }
-    let snapshot_lease = claim_bound_store_open(&state, &binding).await;
+    // Lock order: store reservation -> snapshot lease -> group membership
+    // (matches `rehydrate_one` -> `restore_bound_gss_store`, `import_legacy_page_store`,
+    // and `delete_kv_store`).
     let reservation = crdt_subscriptions::handle_reservation(
         &state,
         crdt_subscriptions::KIND_KV_STORE,
@@ -2660,6 +2662,7 @@ pub(in crate::server) async fn create_group_kv_store(
     )
     .await;
     let _reservation_guard = reservation.lock().await;
+    let snapshot_lease = claim_bound_store_open(&state, &binding).await;
     // Use the same alias-canonicalizing mutex as all group membership writers.
     let membership = super::named_groups::group_membership_lock(&state, &binding.group_key).await;
     let _membership_guard = membership.lock().await;
@@ -3715,12 +3718,9 @@ pub(in crate::server) async fn import_legacy_page_store(
     )
     .await;
     let _reservation_guard = reservation.lock().await;
-    let snapshot_lease = state
-        .agent
-        .claim_group_kv_store_open(app, &id, &state.kv_store_state_dir)
-        .await;
-    // Serialize against DELETE /stores/:id and POST /groups/:id/stores on the
-    // destination store in the same lock order as `create_group_kv_store`.
+    // Lock order: store reservation -> snapshot lease -> group membership
+    // (matches `rehydrate_one` -> `restore_bound_gss_store`, `create_group_kv_store`,
+    // and `delete_kv_store`).
     let (_, destination_topic) = x0x::kv::encrypted::group_store_identity(&id, app);
     let store_reservation = crdt_subscriptions::handle_reservation(
         &state,
@@ -3729,6 +3729,10 @@ pub(in crate::server) async fn import_legacy_page_store(
     )
     .await;
     let store_reservation_guard = store_reservation.lock().await;
+    let snapshot_lease = state
+        .agent
+        .claim_group_kv_store_open(app, &id, &state.kv_store_state_dir)
+        .await;
     let membership = super::named_groups::group_membership_lock(&state, &id).await;
     let membership_guard = membership.lock().await;
     let (binding, authority_binding, public, treekem) = {
@@ -9611,8 +9615,6 @@ mod tests {
         let dest_snapshot = x0x::kv_snapshot_path(&state.kv_store_state_dir, &dest_store_id);
         assert!(!dest_snapshot.exists());
 
-        // Hold the KIND_KV_STORE reservation for the destination store as
-        // `delete_kv_store` does across retirement and snapshot unlink.
         let store_lock = crdt_subscriptions::handle_reservation(
             &state,
             crdt_subscriptions::KIND_KV_STORE,
@@ -9621,7 +9623,7 @@ mod tests {
         .await;
         let held = store_lock.lock().await;
 
-        let import_task = tokio::spawn({
+        let mut import_task = tokio::spawn({
             let state = Arc::clone(&state);
             let group_id = group_id.clone();
             async move {
@@ -9638,11 +9640,10 @@ mod tests {
             }
         });
 
-        for _ in 0..16 {
-            tokio::task::yield_now().await;
-        }
         assert!(
-            !import_task.is_finished(),
+            tokio::time::timeout(std::time::Duration::from_millis(250), &mut import_task)
+                .await
+                .is_err(),
             "legacy import must wait while KIND_KV_STORE reservation is held"
         );
         assert!(
@@ -9652,13 +9653,332 @@ mod tests {
         assert!(!state.kv_stores.read().await.contains_key(&dest_topic));
 
         drop(held);
-        let (code, body) = import_task.await.expect("import task");
+        let (code, body) = tokio::time::timeout(std::time::Duration::from_secs(5), import_task)
+            .await
+            .expect("legacy import must complete after reservation is released")
+            .expect("import task");
         assert!(
             code == StatusCode::OK || code == StatusCode::SERVICE_UNAVAILABLE,
             "unexpected status after releasing reservation: {code} {body:?}"
         );
         assert!(dest_snapshot.exists());
         assert!(state.kv_stores.read().await.contains_key(&dest_topic));
+    }
+
+    #[tokio::test]
+    async fn group_store_restore_does_not_deadlock_with_create() {
+        let (state, _dir) = encrypted_store_test_state().await;
+        let create_group = "93".repeat(16);
+        seed_public_migration_group(&state, &create_group).await;
+        let (code, body) = create_group_kv_store(
+            State(Arc::clone(&state)),
+            Path(create_group.clone()),
+            Extension(owner_actor()),
+            Json(CreateGroupStoreRequest {
+                name: "wiki".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CREATED, "{body:?}");
+        let (_, create_topic) = x0x::kv::encrypted::group_store_identity(&create_group, "wiki");
+        let create_entry =
+            crdt_subscriptions::find(&state, crdt_subscriptions::KIND_KV_STORE, &create_topic)
+                .await
+                .expect("create manifest entry");
+        let initial_handle = state
+            .kv_stores
+            .write()
+            .await
+            .remove(&create_topic)
+            .expect("initial create handle");
+        initial_handle.retire_and_drain().await;
+
+        let create_lock = crdt_subscriptions::handle_reservation(
+            &state,
+            crdt_subscriptions::KIND_KV_STORE,
+            &create_topic,
+        )
+        .await;
+        let create_guard = create_lock.lock().await;
+        let create_task = tokio::spawn({
+            let state = Arc::clone(&state);
+            let group_id = create_group.clone();
+            async move {
+                create_group_kv_store(
+                    State(state),
+                    Path(group_id),
+                    Extension(owner_actor()),
+                    Json(CreateGroupStoreRequest {
+                        name: "wiki".to_string(),
+                    }),
+                )
+                .await
+            }
+        });
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        let restore_vs_create = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            restore_bound_gss_store(&state, &create_entry),
+        )
+        .await;
+        drop(create_guard);
+        let restored_create = restore_vs_create
+            .expect("restore_bound_gss_store deadlocked against create_group_kv_store")
+            .expect("restore_bound_gss_store failed");
+        assert!(restored_create);
+        let (code, body) = tokio::time::timeout(std::time::Duration::from_secs(5), create_task)
+            .await
+            .expect("create_group_kv_store timed out after restore")
+            .expect("create task");
+        assert_eq!(code, StatusCode::OK, "{body:?}");
+    }
+
+    #[tokio::test]
+    async fn group_store_restore_does_not_deadlock_with_legacy_import() {
+        let (state, _dir) = encrypted_store_test_state().await;
+        let import_group = "94".repeat(16);
+        seed_public_migration_group(&state, &import_group).await;
+        let (source_id, _source_handle) =
+            seed_legacy_page_source(&state, &import_group, "wiki").await;
+        let (_, listing) = list_legacy_page_imports(
+            State(Arc::clone(&state)),
+            Path((import_group.clone(), "wiki".to_string())),
+            Extension(owner_actor()),
+        )
+        .await;
+        let digest = listing.0["candidates"][0]["source_digest"]
+            .as_str()
+            .expect("source digest")
+            .to_string();
+
+        let (code, body) = create_group_kv_store(
+            State(Arc::clone(&state)),
+            Path(import_group.clone()),
+            Extension(owner_actor()),
+            Json(CreateGroupStoreRequest {
+                name: "wiki".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CREATED, "{body:?}");
+        let (_, import_topic) = x0x::kv::encrypted::group_store_identity(&import_group, "wiki");
+        let import_entry =
+            crdt_subscriptions::find(&state, crdt_subscriptions::KIND_KV_STORE, &import_topic)
+                .await
+                .expect("import manifest entry");
+        let initial_import_handle = state
+            .kv_stores
+            .write()
+            .await
+            .remove(&import_topic)
+            .expect("initial import handle");
+        initial_import_handle.retire_and_drain().await;
+
+        let import_lock = crdt_subscriptions::handle_reservation(
+            &state,
+            crdt_subscriptions::KIND_KV_STORE,
+            &import_topic,
+        )
+        .await;
+        let import_guard = import_lock.lock().await;
+        let import_task = tokio::spawn({
+            let state = Arc::clone(&state);
+            let group_id = import_group.clone();
+            async move {
+                import_legacy_page_store(
+                    State(state),
+                    Path((group_id, "wiki".to_string(), source_id)),
+                    Extension(owner_actor()),
+                    Json(ImportLegacyStoreRequest {
+                        source_digest: digest,
+                        idempotency_key: "restore-vs-import".to_string(),
+                    }),
+                )
+                .await
+            }
+        });
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        let restore_vs_import = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            restore_bound_gss_store(&state, &import_entry),
+        )
+        .await;
+        drop(import_guard);
+        let restored_import = restore_vs_import
+            .expect("restore_bound_gss_store deadlocked against import_legacy_page_store")
+            .expect("restore_bound_gss_store failed");
+        assert!(restored_import);
+        let (code, body) = tokio::time::timeout(std::time::Duration::from_secs(5), import_task)
+            .await
+            .expect("import_legacy_page_store timed out after restore")
+            .expect("import task");
+        assert!(
+            code == StatusCode::OK || code == StatusCode::SERVICE_UNAVAILABLE,
+            "unexpected import status after restore: {code} {body:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_kv_store_does_not_trample_group_create_lease() {
+        let (state, _dir) = encrypted_store_test_state().await;
+        let create_group = "95".repeat(16);
+        seed_public_migration_group(&state, &create_group).await;
+        let (code, body) = create_group_kv_store(
+            State(Arc::clone(&state)),
+            Path(create_group.clone()),
+            Extension(owner_actor()),
+            Json(CreateGroupStoreRequest {
+                name: "wiki".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CREATED, "{body:?}");
+        let (create_store_id, create_topic) =
+            x0x::kv::encrypted::group_store_identity(&create_group, "wiki");
+        let create_snapshot = x0x::kv_snapshot_path(&state.kv_store_state_dir, &create_store_id);
+
+        let create_lock = crdt_subscriptions::handle_reservation(
+            &state,
+            crdt_subscriptions::KIND_KV_STORE,
+            &create_topic,
+        )
+        .await;
+        let held = create_lock.lock().await;
+        let delete_task = tokio::spawn({
+            let state = Arc::clone(&state);
+            let topic = create_topic.clone();
+            async move { delete_kv_store(None, State(state), Path(topic)).await }
+        });
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        let create_task = tokio::spawn({
+            let state = Arc::clone(&state);
+            let group_id = create_group.clone();
+            async move {
+                create_group_kv_store(
+                    State(state),
+                    Path(group_id),
+                    Extension(owner_actor()),
+                    Json(CreateGroupStoreRequest {
+                        name: "wiki".to_string(),
+                    }),
+                )
+                .await
+            }
+        });
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        drop(held);
+
+        let (del_code, del_body) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), delete_task)
+                .await
+                .expect("delete_kv_store timed out")
+                .expect("delete task");
+        assert_eq!(del_code, StatusCode::OK, "{del_body:?}");
+        let (create_code, create_body) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), create_task)
+                .await
+                .expect("create_group_kv_store timed out")
+                .expect("create task");
+        assert_eq!(
+            create_code, StatusCode::CREATED,
+            "create_group_kv_store must reopen cleanly after delete without trampled-lease 500: {create_body:?}"
+        );
+        assert!(create_snapshot.exists());
+        assert!(state.kv_stores.read().await.contains_key(&create_topic));
+    }
+
+    #[tokio::test]
+    async fn delete_kv_store_does_not_trample_legacy_import_lease() {
+        let (state, _dir) = encrypted_store_test_state().await;
+        let import_group = "96".repeat(16);
+        seed_public_migration_group(&state, &import_group).await;
+        let (source_id, _source_handle) =
+            seed_legacy_page_source(&state, &import_group, "wiki").await;
+        let (_, listing) = list_legacy_page_imports(
+            State(Arc::clone(&state)),
+            Path((import_group.clone(), "wiki".to_string())),
+            Extension(owner_actor()),
+        )
+        .await;
+        let digest = listing.0["candidates"][0]["source_digest"]
+            .as_str()
+            .expect("source digest")
+            .to_string();
+        let (code, body) = create_group_kv_store(
+            State(Arc::clone(&state)),
+            Path(import_group.clone()),
+            Extension(owner_actor()),
+            Json(CreateGroupStoreRequest {
+                name: "wiki".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CREATED, "{body:?}");
+        let (import_store_id, import_topic) =
+            x0x::kv::encrypted::group_store_identity(&import_group, "wiki");
+        let import_snapshot = x0x::kv_snapshot_path(&state.kv_store_state_dir, &import_store_id);
+
+        let import_lock = crdt_subscriptions::handle_reservation(
+            &state,
+            crdt_subscriptions::KIND_KV_STORE,
+            &import_topic,
+        )
+        .await;
+        let held = import_lock.lock().await;
+        let delete_task = tokio::spawn({
+            let state = Arc::clone(&state);
+            let topic = import_topic.clone();
+            async move { delete_kv_store(None, State(state), Path(topic)).await }
+        });
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        let import_task = tokio::spawn({
+            let state = Arc::clone(&state);
+            let group_id = import_group.clone();
+            async move {
+                import_legacy_page_store(
+                    State(state),
+                    Path((group_id, "wiki".to_string(), source_id)),
+                    Extension(owner_actor()),
+                    Json(ImportLegacyStoreRequest {
+                        source_digest: digest,
+                        idempotency_key: "delete-then-import".to_string(),
+                    }),
+                )
+                .await
+            }
+        });
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        drop(held);
+
+        let (del_code, del_body) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), delete_task)
+                .await
+                .expect("delete_kv_store timed out")
+                .expect("delete task");
+        assert_eq!(del_code, StatusCode::OK, "{del_body:?}");
+        let (import_code, import_body) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), import_task)
+                .await
+                .expect("import_legacy_page_store timed out")
+                .expect("import task");
+        assert!(
+            import_code == StatusCode::OK || import_code == StatusCode::SERVICE_UNAVAILABLE,
+            "import_legacy_page_store must reopen cleanly after delete without trampled-lease 500: {import_code} {import_body:?}"
+        );
+        assert!(import_snapshot.exists());
+        assert!(state.kv_stores.read().await.contains_key(&import_topic));
     }
 }
 
