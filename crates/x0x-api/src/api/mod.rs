@@ -1012,7 +1012,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "diagnostics gossip",
         description: "PubSub drop-detection counters (publish/deliver deltas)",
         category: "network",
-        request: RequestSpec::None,
+        request: RequestSpec::Fields(&[RequestField::query_api_only("limit"), RequestField::query_api_only("offset")]),
         retry_safe: true,
     },
     EndpointDef {

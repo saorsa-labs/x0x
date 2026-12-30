@@ -242,14 +242,64 @@ pub struct RelayMetering {
     /// published to itself.
     pub relay_bytes: u64,
     pub relay_msgs: u64,
-    /// Subscribed-topic epidemic forward. saorsa-gossip's origin meter
+    /// EAGER forwards of other nodes' messages on topics this node
+    /// subscribes to or publishes to. saorsa-gossip's origin meter
     /// (`outbound_publish_origin.relay_bytes`) mis-labels this as relay.
     pub epidemic_forward_bytes: u64,
     pub epidemic_forward_msgs: u64,
-    /// Outbound on unsubscribed topics this node published to itself.
+    /// EAGER sends of messages this node published itself.
     pub own_publish_bytes: u64,
     pub own_publish_msgs: u64,
+    /// IHAVE, IWANT, anti-entropy and IWANT-served EAGER on the same topics
+    /// as `epidemic_forward_bytes`, plus node-wide GRAFT and PRUNE.
+    pub repair_bytes: u64,
+    pub repair_msgs: u64,
     pub relay_bytes_semantics: &'static str,
+}
+
+/// Node-wide saorsa-gossip counters that the per-topic meters do not carry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct NodeOutboundMeters {
+    pub own_publish_bytes: u64,
+    pub own_publish_msgs: u64,
+    pub forward_bytes: u64,
+    pub forward_msgs: u64,
+    pub tree_control_bytes: u64,
+    pub tree_control_msgs: u64,
+}
+
+impl NodeOutboundMeters {
+    pub(crate) fn from_stages(stages: &saorsa_gossip_pubsub::PubSubStageStatsSnapshot) -> Self {
+        let origin = &stages.outbound_publish_origin;
+        let causes = &stages.eager_send_causes;
+        let mut meters = Self {
+            own_publish_bytes: origin.local_bytes,
+            own_publish_msgs: causes
+                .publish_fanout
+                .saturating_add(causes.publish_targeted)
+                .saturating_add(causes.stranded_publish_retry),
+            forward_bytes: origin.relay_bytes,
+            forward_msgs: causes
+                .relay_forward
+                .saturating_add(causes.anti_entropy_push)
+                .saturating_add(causes.iwant_reply_deferred_retry),
+            ..Self::default()
+        };
+        for kind in ["graft", "prune"] {
+            if let Some(meter) = stages.outbound_by_kind.get(kind) {
+                meters.tree_control_bytes = meters.tree_control_bytes.saturating_add(meter.bytes);
+                meters.tree_control_msgs = meters.tree_control_msgs.saturating_add(meter.msgs);
+            }
+        }
+        meters
+    }
+}
+
+/// Split non-relay EAGER traffic into `(own, forwarded, served on IWANT)`.
+fn split_eager(eager: u64, own: u64, forwarded: u64) -> (u64, u64, u64) {
+    let own = own.min(eager);
+    let forwarded = forwarded.min(eager - own);
+    (own, forwarded, eager - own - forwarded)
 }
 
 impl RelayMetering {
@@ -262,13 +312,54 @@ impl RelayMetering {
             epidemic_forward_msgs: 0,
             own_publish_bytes: 0,
             own_publish_msgs: 0,
+            repair_bytes: 0,
+            repair_msgs: 0,
             relay_bytes_semantics: RELAY_BYTES_SEMANTICS,
         }
+    }
+
+    /// Re-split the non-relay EAGER traffic by message origin, which the
+    /// per-topic meters cannot tell apart. The origin meters are node-wide
+    /// and do not count IWANT serves, so what they leave over is repair.
+    ///
+    /// Exact while `relay_bytes` is zero. On a relaying node the forwards
+    /// include relayed topics, so `epidemic_forward_bytes` is an upper bound.
+    #[must_use]
+    pub(crate) fn split_by_origin(mut self, node: NodeOutboundMeters) -> Self {
+        let (own, forwarded, served) = split_eager(
+            self.epidemic_forward_bytes
+                .saturating_add(self.own_publish_bytes),
+            node.own_publish_bytes,
+            node.forward_bytes,
+        );
+        self.own_publish_bytes = own;
+        self.epidemic_forward_bytes = forwarded;
+        self.repair_bytes = self
+            .repair_bytes
+            .saturating_add(served)
+            .saturating_add(node.tree_control_bytes);
+
+        let (own, forwarded, served) = split_eager(
+            self.epidemic_forward_msgs
+                .saturating_add(self.own_publish_msgs),
+            node.own_publish_msgs,
+            node.forward_msgs,
+        );
+        self.own_publish_msgs = own;
+        self.epidemic_forward_msgs = forwarded;
+        self.repair_msgs = self
+            .repair_msgs
+            .saturating_add(served)
+            .saturating_add(node.tree_control_msgs);
+        self
     }
 }
 
 /// Split sg `outbound_by_topic` into subscribed epidemic, own publish on
-/// unsubscribed topics, and relay.
+/// unsubscribed topics, repair on both, and relay (all kinds on the rest).
+///
+/// EAGER is attributed by topic only; `RelayMetering::split_by_origin`
+/// refines it.
 ///
 /// Topic keys match `TopicId`'s Display (first 8 hex bytes).
 #[must_use]
@@ -282,25 +373,39 @@ pub fn classify_outbound_relay_json(
     };
     let mut metering = RelayMetering::empty();
     for (topic_key, row) in map {
-        let (msgs, bytes) = topic_outbound_totals(row);
-        if subscribed_keys.contains(topic_key) {
-            metering.epidemic_forward_msgs = metering.epidemic_forward_msgs.saturating_add(msgs);
-            metering.epidemic_forward_bytes = metering.epidemic_forward_bytes.saturating_add(bytes);
-        } else if local_publish_keys.contains(topic_key) {
-            metering.own_publish_msgs = metering.own_publish_msgs.saturating_add(msgs);
-            metering.own_publish_bytes = metering.own_publish_bytes.saturating_add(bytes);
+        let (eager_msgs, eager_bytes) = outbound_totals(row, &["eager"]);
+        let (repair_msgs, repair_bytes) = outbound_totals(row, &["ihave", "iwant", "anti_entropy"]);
+        let subscribed = subscribed_keys.contains(topic_key);
+        if !subscribed && !local_publish_keys.contains(topic_key) {
+            metering.relay_msgs = metering
+                .relay_msgs
+                .saturating_add(eager_msgs)
+                .saturating_add(repair_msgs);
+            metering.relay_bytes = metering
+                .relay_bytes
+                .saturating_add(eager_bytes)
+                .saturating_add(repair_bytes);
+            continue;
+        }
+        metering.repair_msgs = metering.repair_msgs.saturating_add(repair_msgs);
+        metering.repair_bytes = metering.repair_bytes.saturating_add(repair_bytes);
+        if subscribed {
+            metering.epidemic_forward_msgs =
+                metering.epidemic_forward_msgs.saturating_add(eager_msgs);
+            metering.epidemic_forward_bytes =
+                metering.epidemic_forward_bytes.saturating_add(eager_bytes);
         } else {
-            metering.relay_msgs = metering.relay_msgs.saturating_add(msgs);
-            metering.relay_bytes = metering.relay_bytes.saturating_add(bytes);
+            metering.own_publish_msgs = metering.own_publish_msgs.saturating_add(eager_msgs);
+            metering.own_publish_bytes = metering.own_publish_bytes.saturating_add(eager_bytes);
         }
     }
     metering
 }
 
-fn topic_outbound_totals(row: &serde_json::Value) -> (u64, u64) {
+fn outbound_totals(row: &serde_json::Value, kinds: &[&str]) -> (u64, u64) {
     let mut msgs: u64 = 0;
     let mut bytes: u64 = 0;
-    for kind in ["eager", "ihave", "iwant", "anti_entropy"] {
+    for kind in kinds {
         if let Some(pair) = row.get(kind) {
             msgs = msgs.saturating_add(json_u64(pair, "msgs"));
             bytes = bytes.saturating_add(json_u64(pair, "bytes"));
@@ -365,12 +470,15 @@ pub struct ParticipationSnapshot {
     /// Non-subscribed outbound forward (C0 meaning of `relay_bytes`).
     pub relay_bytes: u64,
     pub relay_msgs: u64,
-    /// Subscribed-topic epidemic forward.
+    /// EAGER forwards of other nodes' messages (see [`RelayMetering`]).
     pub epidemic_forward_bytes: u64,
     pub epidemic_forward_msgs: u64,
-    /// Outbound on unsubscribed topics this node published to itself.
+    /// EAGER sends of messages this node published itself.
     pub own_publish_bytes: u64,
     pub own_publish_msgs: u64,
+    /// Tree repair traffic (see [`RelayMetering::repair_bytes`]).
+    pub repair_bytes: u64,
+    pub repair_msgs: u64,
     pub relay_bytes_semantics: &'static str,
     /// Whether `[network] auto_promote_public` is enabled.
     pub auto_promote_public: bool,
@@ -785,6 +893,70 @@ mod tests {
     }
 
     #[test]
+    fn repair_kinds_never_count_as_epidemic_forward_or_own_publish() {
+        let row = serde_json::json!({
+            "eager": { "msgs": 1, "bytes": 1_000 },
+            "ihave": { "msgs": 2, "bytes": 20 },
+            "iwant": { "msgs": 3, "bytes": 30 },
+            "anti_entropy": { "msgs": 4, "bytes": 40 }
+        });
+        let outbound = serde_json::json!({ "aaaaaaaa": row, "bbbbbbbb": row, "cccccccc": row });
+        let subscribed = HashSet::from(["aaaaaaaa".to_string()]);
+        let local = HashSet::from(["bbbbbbbb".to_string()]);
+        let metering = classify_outbound_relay_json(&outbound, &subscribed, &local);
+        assert_eq!(metering.epidemic_forward_bytes, 1_000);
+        assert_eq!(metering.own_publish_bytes, 1_000);
+        assert_eq!((metering.repair_msgs, metering.repair_bytes), (18, 180));
+        assert_eq!((metering.relay_msgs, metering.relay_bytes), (10, 1_090));
+    }
+
+    #[test]
+    fn origin_split_separates_own_forwarded_and_served_eager() {
+        let outbound = serde_json::json!({
+            "aaaaaaaa": {
+                "eager": { "msgs": 10, "bytes": 1_000 },
+                "ihave": { "msgs": 5, "bytes": 50 }
+            }
+        });
+        let subscribed = HashSet::from(["aaaaaaaa".to_string()]);
+        let by_topic = classify_outbound_relay_json(&outbound, &subscribed, &HashSet::new());
+        let metering = by_topic.split_by_origin(NodeOutboundMeters {
+            own_publish_bytes: 200,
+            own_publish_msgs: 2,
+            forward_bytes: 500,
+            forward_msgs: 5,
+            tree_control_bytes: 7,
+            tree_control_msgs: 1,
+        });
+        assert_eq!(metering.own_publish_bytes, 200);
+        assert_eq!(metering.epidemic_forward_bytes, 500);
+        assert_eq!(metering.repair_bytes, 50 + 300 + 7);
+        assert_eq!(metering.own_publish_msgs, 2);
+        assert_eq!(metering.epidemic_forward_msgs, 5);
+        assert_eq!(metering.repair_msgs, 5 + 3 + 1);
+        assert_eq!(metering.relay_bytes, 0);
+    }
+
+    #[test]
+    fn origin_split_never_exceeds_the_metered_eager_bytes() {
+        let outbound = serde_json::json!({
+            "aaaaaaaa": { "eager": { "msgs": 1, "bytes": 100 } }
+        });
+        let subscribed = HashSet::from(["aaaaaaaa".to_string()]);
+        let metering = classify_outbound_relay_json(&outbound, &subscribed, &HashSet::new())
+            .split_by_origin(NodeOutboundMeters {
+                own_publish_bytes: 60,
+                own_publish_msgs: 1,
+                forward_bytes: u64::MAX,
+                forward_msgs: u64::MAX,
+                ..NodeOutboundMeters::default()
+            });
+        assert_eq!(metering.own_publish_bytes, 60);
+        assert_eq!(metering.epidemic_forward_bytes, 40);
+        assert_eq!(metering.repair_bytes, 0);
+    }
+
+    #[test]
     fn bounded_topic_set_stops_growing_at_cap_and_never_evicts() {
         let set = BoundedTopicSet::default();
         let topic = |i: usize| {
@@ -988,6 +1160,8 @@ mod tests {
             epidemic_forward_msgs: 0,
             own_publish_bytes: 0,
             own_publish_msgs: 0,
+            repair_bytes: 0,
+            repair_msgs: 0,
             relay_bytes_semantics: "",
             auto_promote_public: true,
             auto_promoted: true,

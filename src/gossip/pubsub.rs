@@ -3434,6 +3434,8 @@ impl PubSubManager {
             epidemic_forward_msgs: metering.epidemic_forward_msgs,
             own_publish_bytes: metering.own_publish_bytes,
             own_publish_msgs: metering.own_publish_msgs,
+            repair_bytes: metering.repair_bytes,
+            repair_msgs: metering.repair_msgs,
             relay_bytes_semantics: RELAY_BYTES_SEMANTICS,
             auto_promote_public: self.auto_promote_public.load(Ordering::Relaxed),
             auto_promoted: self.auto_promoted.load(Ordering::Relaxed),
@@ -3549,14 +3551,15 @@ impl PubSubManager {
     }
 
     fn relay_metering(&self) -> super::participation::RelayMetering {
-        let stages = serde_json::to_value(self.plumtree.stage_stats()).unwrap_or_default();
+        let stages = self.plumtree.stage_stats();
         classify_outbound_relay_json(
-            stages
-                .get("outbound_by_topic")
-                .unwrap_or(&serde_json::Value::Null),
+            &serde_json::to_value(&stages.outbound_by_topic).unwrap_or_default(),
             &self.subscribed_topic_keys(),
             &self.local_publish_topics.keys(),
         )
+        .split_by_origin(super::participation::NodeOutboundMeters::from_stages(
+            &stages,
+        ))
     }
 
     /// Snapshot of drop-detection counters for the gossip pipeline.
@@ -7368,6 +7371,26 @@ mod tests {
         assert_eq!(snap.relay_bytes, 0);
         assert_eq!(snap.relay_msgs, 0);
         assert_eq!(snap.epidemic_forward_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn own_publish_on_subscribed_topic_is_not_metered_as_epidemic_forward() {
+        let manager = slice1_manager(2, false).await;
+        let name = "x0x/test/own-publish-subscribed";
+        let _sub = manager.subscribe(name.into()).await;
+        manager
+            .publish(name.into(), Bytes::from_static(b"own-publish-subscribed"))
+            .await
+            .unwrap();
+
+        let snap = manager.participation_snapshot();
+        let eager = manager.stage_stats().outbound_by_kind["eager"].clone();
+        assert!(eager.bytes > 0, "the publish must reach the wire meter");
+        assert_eq!(snap.own_publish_bytes, eager.bytes);
+        assert_eq!(snap.own_publish_msgs, eager.msgs);
+        assert_eq!(snap.epidemic_forward_bytes, 0);
+        assert_eq!(snap.epidemic_forward_msgs, 0);
+        assert_eq!(snap.relay_bytes, 0);
     }
 
     #[tokio::test]
