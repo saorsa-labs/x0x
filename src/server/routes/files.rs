@@ -8470,6 +8470,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
 
         let mut sse_rx = state.broadcast_tx.subscribe();
+        let now = std::time::Instant::now();
         handle_file_message(
             &state,
             &stranger,
@@ -8487,10 +8488,7 @@ mod tests {
         )
         .await;
         assert!(
-            state
-                .file_requests
-                .list(std::time::Instant::now())
-                .is_empty(),
+            state.file_requests.list(now).is_empty(),
             "late stranger offer for deleted transfer must not enter file_requests"
         );
         assert!(!state.file_transfers.read().await.contains_key(&deleted_id));
@@ -8516,7 +8514,7 @@ mod tests {
             true,
         )
         .await;
-        let queued = state.file_requests.list(std::time::Instant::now());
+        let queued = state.file_requests.list(now);
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].transfer_id, fresh_id);
 
@@ -8836,27 +8834,17 @@ mod tests {
             let _unrelated_write = state.file_transfers.write().await;
         }
         assert!(
-            x0x::files::correlate_file_continuation(
-                &index,
-                &sender,
-                &chunk_payload,
-                std::time::Instant::now(),
-            ),
+            x0x::files::correlate_file_continuation(&index, &sender, &chunk_payload, now),
             "unrelated table writes within grace must retain deleted completed-receive correlation"
         );
 
         let id_lower = id.to_ascii_lowercase();
         if let Some(entry) = index.write().expect("index write").get_mut(&id_lower) {
-            entry.terminal_since = std::time::Instant::now()
-                .checked_sub(x0x::files::FILE_CONTINUATION_GRACE + Duration::from_secs(1));
+            entry.terminal_since =
+                now.checked_sub(x0x::files::FILE_CONTINUATION_GRACE + Duration::from_secs(1));
         }
         assert!(
-            !x0x::files::correlate_file_continuation(
-                &index,
-                &sender,
-                &chunk_payload,
-                std::time::Instant::now(),
-            ),
+            !x0x::files::correlate_file_continuation(&index, &sender, &chunk_payload, now),
             "expired correlation entry must stop matching immediately"
         );
         {
