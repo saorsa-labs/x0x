@@ -301,7 +301,22 @@ pub(crate) async fn wait_until_linux_daemon_gone(
 /// when a current `x0xd` is available so supervisor inspection and unloading
 /// reuse `src/lifecycle/service.rs`, falling back to HTTP `/shutdown` for plain
 /// `stop` when `x0xd` is absent or older.
-pub async fn stop_local(name: Option<&str>, format: OutputFormat, for_good: bool) -> Result<()> {
+pub async fn stop_local(
+    data_dir_override: Option<&Path>,
+    name: Option<&str>,
+    format: OutputFormat,
+    for_good: bool,
+) -> Result<()> {
+    if data_dir_override.is_some() {
+        if for_good {
+            anyhow::bail!(
+                "x0x stop --for-good does not manage a daemon specified with --data-dir; it unloads a \
+                 supervisor on this machine. Drop --data-dir, or drop --for-good"
+            );
+        }
+        let client = DaemonClient::new_with_data_dir(name, None, data_dir_override, format)?;
+        return stop(&client).await;
+    }
     let args = stop_args(name, format, for_good);
     if !for_good {
         if let Ok(x0xd) = find_x0xd() {
@@ -399,18 +414,31 @@ pub async fn rebuild_revocation_store(
 }
 
 /// `x0x doctor` — `x0xd service doctor`, or the built-in fallback when no
-/// usable `x0xd` is found.
+/// usable `x0xd` is found (or when `--data-dir` targets an explicit daemon
+/// directory).
 pub async fn doctor(
+    data_dir_override: Option<&Path>,
     name: Option<&str>,
     api: Option<&str>,
     format: OutputFormat,
     dump_request: bool,
     bundle: Option<Option<&Path>>,
 ) -> Result<()> {
+    if data_dir_override.is_some() {
+        return lifecycle_fallback::doctor(
+            data_dir_override,
+            name,
+            api,
+            format,
+            dump_request,
+            bundle,
+        )
+        .await;
+    }
     run_x0xd_or_fallback(
         doctor_args(name, api, format, dump_request, bundle),
         "doctor",
-        lifecycle_fallback::doctor(name, api, format, dump_request, bundle),
+        lifecycle_fallback::doctor(None, name, api, format, dump_request, bundle),
     )
     .await
 }

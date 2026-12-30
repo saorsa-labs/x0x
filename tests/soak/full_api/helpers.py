@@ -1,7 +1,12 @@
 """Side-effect-free helpers for the full-API soak: importing this module opens no file and no socket."""
 import base64
+import sys
 import time
+from pathlib import Path
 from statistics import median
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
+import gossip_diagnostics_pages as pages
 
 ARM_ALLOCATOR = {"jemalloc": "jemalloc", "glibc": "system"}
 
@@ -101,13 +106,13 @@ def proc_kb(text):
 
 
 def topic_counts(gossip):
-    """(subscribed, wire) topic counts from GET /diagnostics/gossip; None where absent."""
-    def size(value):
-        return len(value) if isinstance(value, (list, dict)) else None
+    """(subscribed, wire) topic counts from GET /diagnostics/gossip; None where absent.
+
+    The endpoint pages both collections, so the counts are its totals, not the rows returned.
+    """
     gossip = gossip if isinstance(gossip, dict) else {}
-    stages = gossip.get("pubsub_stages")
-    stages = stages if isinstance(stages, dict) else {}
-    return size(gossip.get("subscribed_topics")), size(stages.get("outbound_by_topic"))
+    return (pages.collection_total(gossip, "subscribed_topics"),
+            pages.collection_total(gossip, "pubsub_stages.outbound_by_topic"))
 
 
 # CONSENSUS.md section 4 of the XX-312 investigation. Provisional until one baseline run.

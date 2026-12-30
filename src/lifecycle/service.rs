@@ -3448,14 +3448,43 @@ pub fn doctor_unreachable(
     err: &anyhow::Error,
     bundle: Option<Option<&Path>>,
 ) -> Result<()> {
-    doctor_unreachable_with_output(format, name, err, bundle, &mut std::io::stdout())
+    doctor_unreachable_with_data_dir(format, None, name, err, bundle)
+}
+
+pub fn doctor_unreachable_with_data_dir(
+    format: OutputFormat,
+    data_dir_override: Option<&Path>,
+    name: Option<&str>,
+    err: &anyhow::Error,
+    bundle: Option<Option<&Path>>,
+) -> Result<()> {
+    doctor_unreachable_with_output_and_data_dir(
+        format,
+        data_dir_override,
+        name,
+        err,
+        bundle,
+        &mut std::io::stdout(),
+    )
 }
 
 /// [`doctor_unreachable`] with the summary stream injected: tests assert the
 /// stdout contract — the summary is emitted even when the bundle write
 /// fails, and that error then wins (#1997 review finding 2).
+#[cfg(test)]
 pub(crate) fn doctor_unreachable_with_output(
     format: OutputFormat,
+    name: Option<&str>,
+    err: &anyhow::Error,
+    bundle: Option<Option<&Path>>,
+    out: &mut dyn Write,
+) -> Result<()> {
+    doctor_unreachable_with_output_and_data_dir(format, None, name, err, bundle, out)
+}
+
+pub(crate) fn doctor_unreachable_with_output_and_data_dir(
+    format: OutputFormat,
+    data_dir_override: Option<&Path>,
     name: Option<&str>,
     err: &anyhow::Error,
     bundle: Option<Option<&Path>>,
@@ -3465,7 +3494,15 @@ pub(crate) fn doctor_unreachable_with_output(
         Some(instance) => crate::cli::commands::user_id::instance_user_key_path(instance).ok(),
         None => crate::cli::commands::user_id::default_user_key_path().ok(),
     };
-    doctor_unreachable_with_key_path(format, name, err, bundle, key_path.as_deref(), out)
+    doctor_unreachable_with_key_path_and_data_dir(
+        format,
+        data_dir_override,
+        name,
+        err,
+        bundle,
+        key_path.as_deref(),
+        out,
+    )
 }
 
 fn down_key_health_check(key_path: &Path, name: Option<&str>) -> Option<DoctorCheck> {
@@ -3495,8 +3532,21 @@ fn down_key_health_check(key_path: &Path, name: Option<&str>) -> Option<DoctorCh
     ))
 }
 
+#[cfg(test)]
 pub(crate) fn doctor_unreachable_with_key_path(
     format: OutputFormat,
+    name: Option<&str>,
+    err: &anyhow::Error,
+    bundle: Option<Option<&Path>>,
+    key_path: Option<&Path>,
+    out: &mut dyn Write,
+) -> Result<()> {
+    doctor_unreachable_with_key_path_and_data_dir(format, None, name, err, bundle, key_path, out)
+}
+
+pub(crate) fn doctor_unreachable_with_key_path_and_data_dir(
+    format: OutputFormat,
+    data_dir_override: Option<&Path>,
     name: Option<&str>,
     err: &anyhow::Error,
     bundle: Option<Option<&Path>>,
@@ -3508,7 +3558,10 @@ pub(crate) fn doctor_unreachable_with_key_path(
     if let Some(check) = key_path.and_then(|path| down_key_health_check(path, name)) {
         report.key_health = check;
     }
-    let instance_dir = crate::secret_file_inventory::resolve_instance_data_dir(name);
+    let instance_dir = data_dir_override
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| crate::secret_file_inventory::resolve_instance_data_dir(name));
     report.upgrade = down_upgrade_check(instance_dir.as_deref());
     report.supervisor = crate::lifecycle::supervisor::supervisor_check(instance_dir.as_deref());
     report.secret_files = check_secret_files(instance_dir.as_deref());

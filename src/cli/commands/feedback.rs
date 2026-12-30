@@ -1222,13 +1222,15 @@ pub fn write_draft_no_overwrite(
 
 /// `x0x feedback draft [--output PATH] [--json]`.
 pub async fn draft(
+    data_dir_override: Option<&Path>,
     instance: Option<&str>,
     api_override: Option<&str>,
     output: Option<&Path>,
     format: OutputFormat,
 ) -> Result<()> {
-    let data_dir = x0x_client::rider::resolve_data_dir(instance)?;
-    let client = DaemonClient::new(instance, api_override, format).ok();
+    let data_dir = x0x_client::rider::resolve_data_dir_with(data_dir_override, instance)?;
+    let client =
+        DaemonClient::new_with_data_dir(instance, api_override, data_dir_override, format).ok();
     let home_dir = dirs::home_dir();
     let config_dir = dirs::config_dir();
     let log_dir_override = std::env::var_os("X0X_LOG_DIR")

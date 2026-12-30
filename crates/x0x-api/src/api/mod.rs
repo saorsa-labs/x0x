@@ -1012,7 +1012,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "diagnostics gossip",
         description: "PubSub drop-detection counters (publish/deliver deltas)",
         category: "network",
-        request: RequestSpec::None,
+        request: RequestSpec::Fields(&[RequestField::query_api_only("limit"), RequestField::query_api_only("offset")]),
         retry_safe: true,
     },
     EndpointDef {
@@ -2376,7 +2376,11 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "store join",
         description: "Join existing store",
         category: "stores",
-        request: RequestSpec::Fields(&[RequestField::body_as("expected_owner", false, "--owner"), RequestField::body("policy", false)]),
+        request: RequestSpec::Fields(&[
+            RequestField::body_as("expected_owner", false, "--owner"),
+            RequestField::body("policy", false),
+            RequestField::body("wait_ms", false),
+        ]),
         retry_safe: false,
     },
     EndpointDef {

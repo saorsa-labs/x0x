@@ -1514,7 +1514,21 @@
       "method": "GET",
       "path": "/diagnostics/gossip",
       "request": {
-        "kind": "none"
+        "fields": [
+          {
+            "cli": "api-only",
+            "in": "query",
+            "name": "limit",
+            "required": false
+          },
+          {
+            "cli": "api-only",
+            "in": "query",
+            "name": "offset",
+            "required": false
+          }
+        ],
+        "kind": "fields"
       }
     },
     {
@@ -4185,6 +4199,12 @@
             "cli": "default",
             "in": "body",
             "name": "policy",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "wait_ms",
             "required": false
           }
         ],

@@ -8773,11 +8773,18 @@ impl HeartbeatContext {
         self.self_name.read().ok().and_then(|g| g.clone())
     }
 
-    async fn announce(&self) -> error::Result<()> {
-        self.announce_with_options(true).await
+    async fn announce(
+        &self,
+        trigger: bandwidth_stats::IdentityPublishTrigger,
+    ) -> error::Result<()> {
+        self.announce_with_options(true, trigger).await
     }
 
-    async fn announce_with_options(&self, include_control_carriers: bool) -> error::Result<()> {
+    async fn announce_with_options(
+        &self,
+        include_control_carriers: bool,
+        trigger: bandwidth_stats::IdentityPublishTrigger,
+    ) -> error::Result<()> {
         let own_announce_guard = self.own_announce_order.lock().await;
         let machine_public_key = self
             .identity
@@ -9000,6 +9007,7 @@ impl HeartbeatContext {
                         "heartbeat: machine shard publish failed: {e}"
                     )))
                 })?;
+            bandwidth_stats::stats().record_identity_publish(trigger);
             self.runtime
                 .pubsub()
                 .publish(MACHINE_ANNOUNCE_TOPIC.to_string(), machine_payload)
@@ -9009,6 +9017,7 @@ impl HeartbeatContext {
                         "heartbeat: machine publish failed: {e}"
                     )))
                 })?;
+            bandwidth_stats::stats().record_identity_publish(trigger);
         }
 
         let encoded = serialize_identity_announcement(&announcement).map_err(|e| {
@@ -9031,6 +9040,7 @@ impl HeartbeatContext {
                         "heartbeat: publish failed: {e}"
                     )))
                 })?;
+            bandwidth_stats::stats().record_identity_publish(trigger);
         }
         // L3: publish the slim self-verifying V3 alongside V2 on the same
         // topic. Old nodes drop the unknown X0A3 magic; new nodes prefer it
@@ -9066,6 +9076,8 @@ impl HeartbeatContext {
                             .await
                         {
                             tracing::debug!("heartbeat: v3 publish failed: {e}");
+                        } else {
+                            bandwidth_stats::stats().record_identity_publish(trigger);
                         }
                     }
                     Err(e) => tracing::debug!("heartbeat: v3 serialize failed: {e}"),
@@ -9090,6 +9102,8 @@ impl HeartbeatContext {
                                     .await
                                 {
                                     tracing::debug!("heartbeat: v3.1 publish failed: {e}");
+                                } else {
+                                    bandwidth_stats::stats().record_identity_publish(trigger);
                                 }
                             }
                             Err(e) => tracing::debug!("heartbeat: v3.1 serialize failed: {e}"),
@@ -9199,6 +9213,8 @@ impl HeartbeatContext {
                                         tracing::debug!(
                                             "heartbeat: V3 machine publish failed: {e}"
                                         );
+                                    } else {
+                                        bandwidth_stats::stats().record_identity_publish(trigger);
                                     }
                                 }
                                 Err(e) => {
@@ -11136,6 +11152,11 @@ const CAPABILITY_REFRESH_POLL_INTERVAL: std::time::Duration = std::time::Duratio
 /// cannot change the answer. Must exceed
 /// [`CAPABILITY_REFRESH_CONVERGENCE_WAIT`] so a cooldown-skip never cuts
 /// short an otherwise-healthy convergence.
+///
+/// For flights with remote fan-out that receive no fresh verified response
+/// before the convergence deadline, [`dm_capability::TargetedRequestNegativeCache`]
+/// layers a per-target, per-purpose exponential backoff above this floor
+/// (`30s -> 15m` for `Requirement`, `15s -> 60s` for `Addressability`).
 const CAPABILITY_REFRESH_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11166,18 +11187,24 @@ impl CapabilityRefreshPurpose {
     /// signed advert, so a requirement flight also answers addressability;
     /// an addressability flight never answers a requirement.
     ///
-    /// This holds for the cooldown too, including a requirement flight
-    /// that ended at its convergence deadline with no advert at all: for
-    /// [`CAPABILITY_REFRESH_COOLDOWN`] (10 s) after it, an addressability
-    /// request to the same recipient is refused (`Unavailable`) and its
-    /// caller proceeds unaided. That is deliberate. The recipient did not
-    /// answer a request moments ago, so a second request inside the window
-    /// is unlikely to change the answer, and the Welcome fetch and the
-    /// join-result poll retry well past 10 s.
+    /// This holds for the cooldown and negative-cache backoff too, including a
+    /// requirement flight that ended at its convergence deadline with no advert
+    /// at all: for [`CAPABILITY_REFRESH_COOLDOWN`] (10 s) after it, and up to
+    /// [`dm_capability::TARGETED_NEG_CACHE_ADDRESSABILITY_MAX_BACKOFF`] (60 s)
+    /// in the negative cache when no fresh advert arrived, an addressability
+    /// request to the same recipient is suppressed and its caller proceeds
+    /// unaided. An addressability miss never suppresses a requirement flight.
     fn answered_by(self) -> &'static [Self] {
         match self {
             Self::Addressability => &[Self::Addressability, Self::Requirement],
             Self::Requirement => &[Self::Requirement],
+        }
+    }
+
+    const fn into_negative_cache_purpose(self) -> dm_capability::TargetedRequestPurpose {
+        match self {
+            Self::Addressability => dm_capability::TargetedRequestPurpose::Addressability,
+            Self::Requirement => dm_capability::TargetedRequestPurpose::Requirement,
         }
     }
 }
@@ -11302,6 +11329,7 @@ impl CapabilityRefreshRegistry {
                     .is_some_and(|finished_at| finished_at.elapsed() < state.cooldown)
             })
         {
+            bandwidth_stats::bump(&bandwidth_stats::stats().caps_targeted_backoff_skips);
             return CapabilityRefreshRegistration::Unavailable;
         }
         state.next_flight_id = state.next_flight_id.wrapping_add(1);
@@ -11516,6 +11544,45 @@ fn capability_refresh_reply_to(
     (direct_listener_started && !registry.unicast_answer_missed(recipient)).then_some(local_machine)
 }
 
+/// Extended outcome of one strict capability refresh flight, including
+/// eager-peer fan-out, whether a fresh verified response arrived during the
+/// flight, and whether shutdown cut the wait short.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StrictRefreshDetailedOutcome {
+    outcome: StrictRefreshOutcome,
+    fanout: u32,
+    fresh_response_arrived: bool,
+    cancelled: bool,
+}
+
+/// Whether `capability_store` already holds a binding that satisfies this
+/// refresh flight's requirement (durable ACK, application bit, or gossip
+/// addressability).
+fn capability_refresh_is_ready(
+    capability_store: &dm_capability::CapabilityStore,
+    recipient: &identity::AgentId,
+    required_application: Option<u64>,
+    require_durable_ack: bool,
+) -> bool {
+    let binding = capability_store.lookup_binding(recipient);
+    // #1776: a flight with neither a durable-ack nor an application-bit
+    // requirement still has one — a binding the gossip-inbox DM leg can
+    // actually use (`binding_is_gossip_usable`). A weaker conjunct would
+    // let such a flight return before publishing anything.
+    let binding_usable_for_gossip = binding
+        .as_ref()
+        .is_some_and(dm_capability::binding_is_gossip_usable);
+    (require_durable_ack || required_application.is_some() || binding_usable_for_gossip)
+        && binding.is_some()
+        && (!require_durable_ack || capability_binding_supports_durable_ack(binding.as_ref()))
+        && required_application.is_none_or(|bit| {
+            binding.as_ref().is_some_and(|binding| {
+                binding.machine_id.0 != [0; 32]
+                    && binding.capabilities.application_registry.supports(bit)
+            })
+        })
+}
+
 /// Publish exactly one targeted capability request for `recipient`, then wait
 /// (bounded) for the signed response to be ingested.
 ///
@@ -11529,6 +11596,7 @@ fn capability_refresh_reply_to(
 /// before the publish completes returns `false` at once. A failed publish
 /// returns `false` at once for an addressability flight; a strict flight
 /// still waits out its convergence window, as before #1776.
+#[cfg(test)]
 async fn run_strict_capability_refresh_outcome(
     recipient: identity::AgentId,
     required_application: Option<u64>,
@@ -11538,31 +11606,53 @@ async fn run_strict_capability_refresh_outcome(
     deadline: tokio::time::Instant,
     publish: impl std::future::Future<Output = error::NetworkResult<()>> + Send,
 ) -> StrictRefreshOutcome {
+    run_strict_capability_refresh_detailed(
+        recipient,
+        required_application,
+        require_durable_ack,
+        capability_store,
+        shutdown_token,
+        deadline,
+        async move { publish.await.map(|()| 1_u32) },
+    )
+    .await
+    .outcome
+}
+
+async fn run_strict_capability_refresh_detailed(
+    recipient: identity::AgentId,
+    required_application: Option<u64>,
+    require_durable_ack: bool,
+    capability_store: std::sync::Arc<dm_capability::CapabilityStore>,
+    shutdown_token: tokio_util::sync::CancellationToken,
+    deadline: tokio::time::Instant,
+    publish: impl std::future::Future<Output = error::NetworkResult<u32>> + Send,
+) -> StrictRefreshDetailedOutcome {
     let ready = || {
-        let binding = capability_store.lookup_binding(&recipient);
-        // #1776: a flight with neither a durable-ack nor an application-bit
-        // requirement still has one — a binding the gossip-inbox DM leg can
-        // actually use (`binding_is_gossip_usable`). A weaker conjunct would
-        // let such a flight return before publishing anything.
-        let binding_usable_for_gossip = binding
-            .as_ref()
-            .is_some_and(dm_capability::binding_is_gossip_usable);
-        (require_durable_ack || required_application.is_some() || binding_usable_for_gossip)
-            && binding.is_some()
-            && (!require_durable_ack || capability_binding_supports_durable_ack(binding.as_ref()))
-            && required_application.is_none_or(|bit| {
-                binding.as_ref().is_some_and(|binding| {
-                    binding.machine_id.0 != [0; 32]
-                        && binding.capabilities.application_registry.supports(bit)
-                })
-            })
+        capability_refresh_is_ready(
+            &capability_store,
+            &recipient,
+            required_application,
+            require_durable_ack,
+        )
     };
     if ready() {
-        return StrictRefreshOutcome {
-            published: false,
-            converged: true,
+        return StrictRefreshDetailedOutcome {
+            outcome: StrictRefreshOutcome {
+                published: false,
+                converged: true,
+            },
+            fanout: 0,
+            fresh_response_arrived: false,
+            cancelled: false,
         };
     }
+
+    let before_stamp = capability_store.verified_response_stamp(&recipient);
+    let fresh_response_arrived = || {
+        let after = capability_store.verified_response_stamp(&recipient);
+        after.0 > before_stamp.0 || after.1 > before_stamp.1
+    };
 
     let published = tokio::select! {
         result = publish => Some(result),
@@ -11574,13 +11664,18 @@ async fn run_strict_capability_refresh_outcome(
     // nothing can answer it. A strict flight keeps the convergence wait it
     // had before #1776, so the strict gate's refusal timing is unchanged.
     let Some(published) = published else {
-        return StrictRefreshOutcome {
-            published: false,
-            converged: ready(),
+        return StrictRefreshDetailedOutcome {
+            outcome: StrictRefreshOutcome {
+                published: false,
+                converged: ready(),
+            },
+            fanout: 0,
+            fresh_response_arrived: fresh_response_arrived(),
+            cancelled: shutdown_token.is_cancelled(),
         };
     };
-    let published = match published {
-        Ok(()) => true,
+    let (published, fanout) = match published {
+        Ok(fanout) => (true, fanout),
         Err(error) => {
             tracing::warn!(
                 target: "dm.trace",
@@ -11588,31 +11683,41 @@ async fn run_strict_capability_refresh_outcome(
                 %error,
                 "targeted capability refresh publish failed"
             );
-            false
+            (false, 0)
         }
     };
     if !published && !require_durable_ack && required_application.is_none() {
-        return StrictRefreshOutcome {
-            published: false,
-            converged: ready(),
+        return StrictRefreshDetailedOutcome {
+            outcome: StrictRefreshOutcome {
+                published: false,
+                converged: ready(),
+            },
+            fanout: 0,
+            fresh_response_arrived: fresh_response_arrived(),
+            cancelled: shutdown_token.is_cancelled(),
         };
     }
 
-    let outcome = |converged| StrictRefreshOutcome {
-        published,
-        converged,
+    let finish = |converged, cancelled| StrictRefreshDetailedOutcome {
+        outcome: StrictRefreshOutcome {
+            published,
+            converged,
+        },
+        fanout,
+        fresh_response_arrived: fresh_response_arrived(),
+        cancelled,
     };
     loop {
         if ready() {
-            return outcome(true);
+            return finish(true, false);
         }
         if tokio::time::Instant::now() >= deadline {
-            return outcome(false);
+            return finish(false, false);
         }
         tokio::select! {
             _ = tokio::time::sleep(CAPABILITY_REFRESH_POLL_INTERVAL) => {}
-            () = tokio::time::sleep_until(deadline) => return outcome(ready()),
-            () = shutdown_token.cancelled() => return outcome(ready()),
+            () = tokio::time::sleep_until(deadline) => return finish(ready(), false),
+            () = shutdown_token.cancelled() => return finish(ready(), true),
         }
     }
 }
@@ -11900,7 +12005,12 @@ impl Agent {
         {
             return Ok(());
         }
-        self.announce_identity(true, true).await
+        self.announce_identity_with_trigger(
+            true,
+            true,
+            bandwidth_stats::IdentityPublishTrigger::OnChange,
+        )
+        .await
     }
 
     /// Get the agent self-name (ADR-0036 `display_name`), if set.
@@ -16783,10 +16893,38 @@ impl Agent {
         let Some(runtime) = self.gossip_runtime.as_ref() else {
             return;
         };
+        if capability_refresh_is_ready(
+            &self.capability_store,
+            &recipient,
+            required_application,
+            require_durable_ack,
+        ) {
+            return;
+        }
+        let purpose = if require_durable_ack || required_application.is_some() {
+            CapabilityRefreshPurpose::Requirement
+        } else {
+            CapabilityRefreshPurpose::Addressability
+        };
+        let neg_purpose = purpose.into_negative_cache_purpose();
+        let now_tokio = tokio::time::Instant::now();
+        if self
+            .capability_store
+            .check_targeted_request_suppressed_at(&recipient, neg_purpose, now_tokio.into_std())
+            .is_some()
+        {
+            tracing::debug!(
+                target: "dm.trace",
+                stage = "capability_refresh_suppressed_negative_cache",
+                recipient = %hex::encode(recipient.as_bytes()),
+                ?purpose,
+            );
+            return;
+        }
         let pubsub = std::sync::Arc::clone(runtime.pubsub());
         let capability_store = std::sync::Arc::clone(&self.capability_store);
         let shutdown_token = self.shutdown_token.clone();
-        let deadline = tokio::time::Instant::now() + CAPABILITY_REFRESH_CONVERGENCE_WAIT;
+        let deadline = now_tokio + CAPABILITY_REFRESH_CONVERGENCE_WAIT;
         // #504 (A06): ask for the answer as a direct frame when the direct
         // listener that ingests it is running; the topic stays the fallback.
         // A recipient whose direct answer did not arrive last time answers
@@ -16800,36 +16938,44 @@ impl Agent {
         );
         let registry = std::sync::Arc::clone(&self.capability_refreshes);
 
-        let purpose = if require_durable_ack || required_application.is_some() {
-            CapabilityRefreshPurpose::Requirement
-        } else {
-            CapabilityRefreshPurpose::Addressability
-        };
         let mut completion = match self.capability_refreshes.register_or_start(
             recipient,
             purpose,
             move |mut guard, completion_tx| async move {
-                let outcome = run_strict_capability_refresh_outcome(
+                let detailed = run_strict_capability_refresh_detailed(
                     recipient,
                     required_application,
                     require_durable_ack,
-                    capability_store,
+                    std::sync::Arc::clone(&capability_store),
                     shutdown_token,
                     deadline,
-                    dm_capability_service::publish_targeted_capability_request(
+                    dm_capability_service::publish_targeted_capability_request_with_fanout(
                         &pubsub, recipient, reply_to,
                     ),
                 )
                 .await;
-                guard.published = outcome.published;
+                guard.published = detailed.outcome.published;
+                if detailed.outcome.published {
+                    if detailed.outcome.converged || detailed.fresh_response_arrived {
+                        capability_store.clear_targeted_request_negative_cache(&recipient);
+                    } else if detailed.fanout > 0 && !detailed.cancelled {
+                        capability_store.record_targeted_request_no_reply_at(
+                            &recipient,
+                            neg_purpose,
+                            tokio::time::Instant::now().into_std(),
+                        );
+                    }
+                }
                 note_capability_refresh_unicast_outcome(
                     &registry,
                     &recipient,
                     reply_to.is_some(),
-                    outcome,
+                    detailed.outcome,
                 );
-                completion_tx.send_replace(CapabilityRefreshState::Finished);
+                // Drop the guard before signalling `Finished` so the registry
+                // slot and cooldown stamp are finalized before any waiter wakes.
                 drop(guard);
+                completion_tx.send_replace(CapabilityRefreshState::Finished);
             },
         ) {
             CapabilityRefreshRegistration::Started(completion)
@@ -16837,6 +16983,11 @@ impl Agent {
             CapabilityRefreshRegistration::Unavailable => return,
         };
 
+        // Give the spawned worker a small defensive cushion past `deadline` so
+        // its own `sleep_until(deadline)` always completes its synchronous
+        // post-deadline bookkeeping (negative-cache record, guard drop, watch
+        // notify) rather than losing a timer tie with the waiter.
+        let waiter_deadline = deadline + std::time::Duration::from_millis(50);
         while *completion.borrow() != CapabilityRefreshState::Finished {
             tokio::select! {
                 changed = completion.changed() => {
@@ -16844,7 +16995,7 @@ impl Agent {
                         return;
                     }
                 }
-                () = tokio::time::sleep_until(deadline) => return,
+                () = tokio::time::sleep_until(waiter_deadline) => return,
                 () = self.shutdown_token.cancelled() => return,
             }
         }
@@ -19329,6 +19480,20 @@ impl Agent {
         include_user_identity: bool,
         human_consent: bool,
     ) -> error::Result<()> {
+        self.announce_identity_with_trigger(
+            include_user_identity,
+            human_consent,
+            bandwidth_stats::IdentityPublishTrigger::Manual,
+        )
+        .await
+    }
+
+    async fn announce_identity_with_trigger(
+        &self,
+        include_user_identity: bool,
+        human_consent: bool,
+        trigger: bandwidth_stats::IdentityPublishTrigger,
+    ) -> error::Result<()> {
         // Read before the publish: a withdrawal that completes after this
         // point must win over this announce (#1107).
         let consent_generation = self
@@ -19345,6 +19510,7 @@ impl Agent {
                 human_consent,
                 consent_generation,
                 &mut serve_guard,
+                trigger,
             )
             .await;
         // #1643: record consent only after the disclosure actually
@@ -19507,6 +19673,7 @@ impl Agent {
         human_consent: bool,
         consent_generation: u64,
         serve_guard: &mut BlobServeGuard<'_>,
+        trigger: bandwidth_stats::IdentityPublishTrigger,
     ) -> error::Result<()> {
         let runtime = self.gossip_runtime.as_ref().ok_or_else(|| {
             error::IdentityError::Storage(std::io::Error::other(
@@ -19670,6 +19837,7 @@ impl Agent {
                         "failed to publish machine announcement to shard topic: {e}"
                     )))
                 })?;
+            bandwidth_stats::stats().record_identity_publish(trigger);
         }
         if self.legacy_announce {
             runtime
@@ -19681,6 +19849,7 @@ impl Agent {
                         "failed to publish machine announcement: {e}"
                     )))
                 })?;
+            bandwidth_stats::stats().record_identity_publish(trigger);
         }
 
         let encoded = serialize_identity_announcement(&announcement).map_err(|e| {
@@ -19704,6 +19873,7 @@ impl Agent {
                         "failed to publish identity announcement to shard topic: {e}"
                     )))
                 })?;
+            bandwidth_stats::stats().record_identity_publish(trigger);
             if should_publish_identity_on_legacy(IdentityAnnouncementSource::LocallyAuthored) {
                 runtime
                     .pubsub()
@@ -19714,6 +19884,7 @@ impl Agent {
                             "failed to publish identity announcement: {e}"
                         )))
                     })?;
+                bandwidth_stats::stats().record_identity_publish(trigger);
             }
         }
 
@@ -19760,6 +19931,7 @@ impl Agent {
                             "failed to publish v3 identity announcement: {e}"
                         )))
                     })?;
+                bandwidth_stats::stats().record_identity_publish(trigger);
                 let publish_v31 = v3.self_name.is_some()
                     || self
                         .self_name_ever_set
@@ -19783,6 +19955,7 @@ impl Agent {
                                 "failed to publish v3.1 identity announcement: {e}"
                             )))
                         })?;
+                    bandwidth_stats::stats().record_identity_publish(trigger);
                 }
             }
             Err(e) => tracing::warn!("announce_identity: v3 build failed: {e}"),
@@ -20114,6 +20287,8 @@ impl Agent {
                     "failed to publish user announcement to shard topic: {e}"
                 )))
             })?;
+        bandwidth_stats::stats()
+            .record_identity_publish(bandwidth_stats::IdentityPublishTrigger::Manual);
         runtime
             .pubsub()
             .publish(USER_ANNOUNCE_TOPIC.to_string(), payload)
@@ -20123,6 +20298,8 @@ impl Agent {
                     "failed to publish user announcement: {e}"
                 )))
             })?;
+        bandwidth_stats::stats()
+            .record_identity_publish(bandwidth_stats::IdentityPublishTrigger::Manual);
 
         let now = Self::unix_timestamp_secs();
         let incoming = DiscoveredUser::from_announcement(&announcement, now);
@@ -21422,13 +21599,21 @@ impl Agent {
 
                 // Reconcile the agent-level direct-message registry if the transport peer
                 // is already connected (for example an inbound accept that happened before
-                // this announcement reached us).
+                // this announcement reached us). Clear the negative cache only on the
+                // disconnected->connected transition so periodic announcements for an
+                // already-connected peer do not reset backoff.
                 if let Some(ref net) = &network {
                     let ant_peer_id = ant_quic::PeerId(announcement.machine_id.0);
-                    if net.is_connected(&ant_peer_id).await {
-                        direct_messaging
-                            .mark_connected(announcement.agent_id, announcement.machine_id)
-                            .await;
+                    if net.is_connected(&ant_peer_id).await
+                        && direct_messaging
+                            .mark_connected_returning_new(
+                                announcement.agent_id,
+                                announcement.machine_id,
+                            )
+                            .await
+                    {
+                        evidence_capture_store
+                            .clear_targeted_request_negative_cache(&announcement.agent_id);
                     }
                 }
 
@@ -22054,7 +22239,14 @@ impl Agent {
         // publish a fresher anonymous digest that drops the certificate on
         // every peer.
         let consented = self.user_identity_consented();
-        if let Err(e) = self.announce_identity(consented, consented).await {
+        if let Err(e) = self
+            .announce_identity_with_trigger(
+                consented,
+                consented,
+                bandwidth_stats::IdentityPublishTrigger::OnConnect,
+            )
+            .await
+        {
             tracing::warn!("Initial identity announcement failed: {}", e);
         }
         if let Err(e) = self.start_identity_heartbeat().await {
@@ -22097,7 +22289,10 @@ impl Agent {
             // a one-shot self-completing task so no token arm is needed.
             self.spawn_tracked(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                if let Err(e) = ctx.announce().await {
+                if let Err(e) = ctx
+                    .announce(bandwidth_stats::IdentityPublishTrigger::OnConnect)
+                    .await
+                {
                     tracing::warn!("Delayed identity re-announcement failed: {e}");
                 } else {
                     tracing::info!(
@@ -23846,8 +24041,10 @@ impl Agent {
     /// later), so every direct send dies on the raw-QUIC `AgentNotFound`
     /// path. The targeted request travels on the same control topics the
     /// mesh already carries, giving the gossip-inbox DM leg its KEM
-    /// material. Concurrent callers share one flight; the cooldown, kept
-    /// per recipient and per purpose, bounds repeat requests.
+    /// material. Concurrent callers share one flight; the per-recipient,
+    /// per-purpose cooldown and bounded negative-cache backoff (`15s -> 60s`
+    /// for addressability) bound repeat requests while never holding back a
+    /// strict requirement refresh.
     pub(crate) async fn refresh_dm_capability_binding(&self, recipient: identity::AgentId) {
         self.refresh_strict_dm_capability(recipient, None, false)
             .await;
@@ -26587,6 +26784,7 @@ impl Agent {
         };
         let cache = std::sync::Arc::clone(&self.identity_discovery_cache);
         let dm = std::sync::Arc::clone(&self.direct_messaging);
+        let capability_store = std::sync::Arc::clone(&self.capability_store);
         let contact_store = std::sync::Arc::clone(&self.contact_store);
         let revocation_set = std::sync::Arc::clone(&self.revocation_set);
         let owner_trust = self.owner_trust.clone();
@@ -26667,6 +26865,7 @@ impl Agent {
                         };
                         if let Some(agent_id) = agent_id {
                             dm.mark_connected(agent_id, machine_id).await;
+                            capability_store.clear_targeted_request_negative_cache(&agent_id);
                             // Inbound / equivalent live Direct path: warm
                             // reverse-ACK topics before the first durable POST.
                             if let Some(runtime) = gossip_runtime.as_ref() {
@@ -27792,7 +27991,11 @@ impl Agent {
     /// restarted with an empty discovery cache). The caller rate-limits.
     /// A no-op without a gossip runtime and network.
     pub(crate) async fn reannounce_identity(&self) -> error::Result<()> {
-        self.reannounce_identity_with_options(true).await
+        self.reannounce_identity_with_options(
+            true,
+            bandwidth_stats::IdentityPublishTrigger::OnConnect,
+        )
+        .await
     }
 
     /// Publish fresh identity and machine announcements without rebroadcasting
@@ -27800,12 +28003,17 @@ impl Agent {
     /// demote transitions so fleet-wide reachability changes never trigger
     /// synchronized revocation storms).
     pub(crate) async fn reannounce_identity_lightweight(&self) -> error::Result<()> {
-        self.reannounce_identity_with_options(false).await
+        self.reannounce_identity_with_options(
+            false,
+            bandwidth_stats::IdentityPublishTrigger::OnChange,
+        )
+        .await
     }
 
     async fn reannounce_identity_with_options(
         &self,
         include_control_carriers: bool,
+        trigger: bandwidth_stats::IdentityPublishTrigger,
     ) -> error::Result<()> {
         let (Some(runtime), Some(network)) = (&self.gossip_runtime, &self.network) else {
             return Ok(());
@@ -27832,7 +28040,8 @@ impl Agent {
             own_announce_order: std::sync::Arc::clone(&self.own_announce_order),
             revocation_seen: self.revocation_seen_sources(),
         };
-        ctx.announce_with_options(include_control_carriers).await
+        ctx.announce_with_options(include_control_carriers, trigger)
+            .await
     }
 
     /// Outbound identity gate shared by every lane a peer connection can
@@ -29521,11 +29730,11 @@ impl Agent {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),
                 };
-                let (should_announce, include_control_carriers) = tokio::select! {
+                let (announce_trigger, include_control_carriers) = tokio::select! {
                     () = shutdown_token.cancelled() => break,
                     _ = ticker.tick() => {
                         peer_gate.note_announced(tokio::time::Instant::now().into_std());
-                        (true, true)
+                        (Some(bandwidth_stats::IdentityPublishTrigger::PeriodicHeartbeat), true)
                     }
                     () = relay_notify.notified() => {
                         if let Some(prev) = last_relay_announce {
@@ -29537,7 +29746,7 @@ impl Agent {
                         let now = tokio::time::Instant::now().into_std();
                         last_relay_announce = Some(now);
                         peer_gate.note_announced(now);
-                        (true, true)
+                        (Some(bandwidth_stats::IdentityPublishTrigger::OnChange), true)
                     }
                     change = neighbour_notify.notified() => {
                         let now = tokio::time::Instant::now().into_std();
@@ -29552,7 +29761,8 @@ impl Agent {
                             matches!(
                                 peer_gate.on_peer_trigger(now, trigger),
                                 PeerReannounceDecision::AnnounceNow
-                            ),
+                            )
+                            .then_some(bandwidth_stats::IdentityPublishTrigger::OnConnect),
                             false,
                         )
                     }
@@ -29565,7 +29775,7 @@ impl Agent {
                         } else {
                             consented_republish.clear();
                         }
-                        (false, false)
+                        (None, false)
                     }
                     () = async {
                         match combined_deadline {
@@ -29577,31 +29787,34 @@ impl Agent {
                         }
                     } => {
                         let now = tokio::time::Instant::now().into_std();
-                        let mut fire = false;
+                        let mut trigger = None;
                         if ctx
                             .user_identity_consented
                             .load(std::sync::atomic::Ordering::Acquire)
                         {
                             if consented_republish.pop_if_due(now) {
-                                fire = true;
+                                trigger = Some(bandwidth_stats::IdentityPublishTrigger::OnChange);
                                 peer_gate.note_announced(now);
                             }
                         } else {
                             consented_republish.clear();
                         }
-                        if !fire
+                        if trigger.is_none()
                             && matches!(
                                 peer_gate.on_deferred_deadline(now),
                                 PeerReannounceDecision::AnnounceNow
                             )
                         {
-                            fire = true;
+                            trigger = Some(bandwidth_stats::IdentityPublishTrigger::OnConnect);
                         }
-                        (fire, false)
+                        (trigger, false)
                     }
                 };
-                if should_announce {
-                    if let Err(e) = ctx.announce_with_options(include_control_carriers).await {
+                if let Some(trigger) = announce_trigger {
+                    if let Err(e) = ctx
+                        .announce_with_options(include_control_carriers, trigger)
+                        .await
+                    {
                         tracing::warn!("identity heartbeat announce failed: {e}");
                     }
                 }
@@ -33087,6 +33300,8 @@ impl Agent {
             }
 
             self.reset_reconnector_backoff_and_wake();
+            self.capability_store
+                .clear_all_targeted_request_negative_cache();
             report.reconnector_woken = true;
 
             if network.connected_peers().await.is_empty()
@@ -33105,6 +33320,8 @@ impl Agent {
             }
         } else {
             self.reset_reconnector_backoff_and_wake();
+            self.capability_store
+                .clear_all_targeted_request_negative_cache();
             report.reconnector_woken = true;
         }
 
@@ -36711,6 +36928,11 @@ impl std::fmt::Debug for KvStoreHandle {
 }
 
 impl KvStoreHandle {
+    /// Wait up to `timeout` for this store's initial sync state to arrive.
+    pub async fn wait_for_initial_sync(&self, timeout: std::time::Duration) -> bool {
+        self.sync.wait_for_initial_sync(timeout).await
+    }
+
     /// Cumulative local state-sync counters for this open store.
     pub fn state_sync_snapshot(&self) -> kv::sync::StateSyncSnapshot {
         self.sync.state_sync_snapshot()
@@ -37679,6 +37901,7 @@ impl KvStoreHandle {
             if let Some(sender) = writer {
                 self.sync.note_joined_peer(sender);
             }
+            self.sync.note_initial_sync_arrived();
         }
         self.sync.note_change(kv::KvChangeOrigin::Remote);
         // Direct-delivery deltas mutate state just like the gossip receive
@@ -62466,6 +62689,814 @@ mod tests {
         for agent in [alice, bob, coord] {
             let _ = agent.shutdown().await;
         }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn capability_refresh_negative_cache_agent_wiring_suppresses_escalates_and_clears() {
+        let plane = "caps-neg-cache-agent-wiring";
+        let fabric = network::sim::SimFabric::new(29791);
+        network::sim::register(plane, &fabric);
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let empty = std::collections::HashSet::new();
+        let alice = build_redial_sim_agent(dir.path(), "alice", plane, 31, 1, empty).await;
+        alice.join_network().await.expect("alice join");
+        let alice_peer = ant_quic::PeerId(alice.machine_id().0);
+        let count_targeted = || {
+            fabric
+                .publishes_from(&alice_peer, 0)
+                .into_iter()
+                .filter(|(_, topic, _)| {
+                    topic == dm_capability::DM_CAPABILITY_TARGETED_REQUEST_TOPIC
+                })
+                .count()
+        };
+
+        let offline = identity::AgentId([0xE1; 32]);
+
+        // 1. Zero fan-out (isolated node) must NOT record a negative-cache miss.
+        alice.set_publish_fanout_override(Some(0));
+        let before = count_targeted();
+        alice
+            .refresh_strict_dm_capability(offline, None, true)
+            .await;
+        assert_eq!(
+            count_targeted(),
+            before + 1,
+            "first refresh publishes once on targeted-v2"
+        );
+        assert_eq!(
+            alice
+                .capability_store
+                .targeted_request_negative_cache_stats()
+                .misses_recorded,
+            0,
+            "zero-fanout publish must not poison negative cache"
+        );
+        tokio::time::advance(CAPABILITY_REFRESH_COOLDOWN + std::time::Duration::from_secs(1)).await;
+        alice
+            .refresh_strict_dm_capability(offline, None, true)
+            .await;
+        assert_eq!(
+            count_targeted(),
+            before + 2,
+            "after cooldown, zero-fanout target is not suppressed by negative cache"
+        );
+
+        // 2. With remote fan-out >= 1, timeout records miss #1 (30s backoff) and suppresses
+        //    subsequent publishes well past the 10s registry cooldown.
+        alice.set_publish_fanout_override(Some(1));
+        tokio::time::advance(CAPABILITY_REFRESH_COOLDOWN + std::time::Duration::from_secs(1)).await;
+        let before_miss1 = count_targeted();
+        alice
+            .refresh_strict_dm_capability(offline, None, true)
+            .await;
+        assert_eq!(count_targeted(), before_miss1 + 1);
+        assert_eq!(
+            alice
+                .capability_store
+                .targeted_request_negative_cache_stats()
+                .misses_recorded,
+            1
+        );
+
+        // 15s later: past 10s cooldown, still inside 30s negative-cache window -> 0 publishes.
+        tokio::time::advance(std::time::Duration::from_secs(15)).await;
+        alice
+            .refresh_strict_dm_capability(offline, None, true)
+            .await;
+        assert_eq!(
+            count_targeted(),
+            before_miss1 + 1,
+            "second refresh inside 30s negative-cache window must publish nothing"
+        );
+        assert_eq!(
+            alice
+                .capability_store
+                .targeted_request_negative_cache_stats()
+                .neg_cache_hits,
+            1
+        );
+
+        // 16s later (31s total): window expired -> publishes again and escalates to 60s.
+        tokio::time::advance(std::time::Duration::from_secs(16)).await;
+        alice
+            .refresh_strict_dm_capability(offline, None, true)
+            .await;
+        assert_eq!(
+            count_targeted(),
+            before_miss1 + 2,
+            "refresh must publish again after 30s backoff expires"
+        );
+        assert_eq!(
+            alice
+                .capability_store
+                .targeted_request_negative_cache_stats()
+                .misses_recorded,
+            2
+        );
+
+        // 45s into the 60s window -> still suppressed.
+        tokio::time::advance(std::time::Duration::from_secs(45)).await;
+        alice
+            .refresh_strict_dm_capability(offline, None, true)
+            .await;
+        assert_eq!(
+            count_targeted(),
+            before_miss1 + 2,
+            "refresh inside 60s escalated backoff must publish nothing"
+        );
+
+        // 3. #1776 invariant at Agent level: an Addressability miss must never hold back
+        //    a strict Requirement refresh for the same target.
+        let target_1776 = identity::AgentId([0xE2; 32]);
+        let before_1776 = count_targeted();
+        alice.refresh_dm_capability_binding(target_1776).await;
+        assert_eq!(count_targeted(), before_1776 + 1);
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        // Another Addressability call inside 15s is suppressed...
+        alice.refresh_dm_capability_binding(target_1776).await;
+        assert_eq!(
+            count_targeted(),
+            before_1776 + 1,
+            "repeat addressability call inside 15s backoff must be suppressed"
+        );
+        // ...but a strict Requirement refresh immediately gets its own ADR 0030 §2 publish!
+        alice
+            .refresh_strict_dm_capability(target_1776, None, true)
+            .await;
+        assert_eq!(
+            count_targeted(),
+            before_1776 + 2,
+            "addressability miss must never refuse a strict requirement refresh (#1776)"
+        );
+
+        // 4. A live peer that replies with a fresh advert lacking the requested application bit
+        //    must NOT be negative-cached as "no reply".
+        let live_peer = identity::AgentId([0xE3; 32]);
+        let live_machine = identity::MachineId([0xF3; 32]);
+        let mut caps_without_bits = dm::DmCapabilities::v2_durable_gossip_ready(vec![7; 1184]);
+        caps_without_bits.application_registry = dm::CapabilityRegistry::default();
+        let misses_before_live = alice
+            .capability_store
+            .targeted_request_negative_cache_stats()
+            .misses_recorded;
+        let reply_store = std::sync::Arc::clone(&alice.capability_store);
+        let reply_caps = caps_without_bits.clone();
+        let reply_task = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert!(reply_store.insert(
+                live_peer,
+                live_machine,
+                reply_caps,
+                dm_capability::now_unix_ms().saturating_add(1),
+            ));
+        });
+        alice
+            .refresh_strict_dm_capability(
+                live_peer,
+                Some(dm::CapabilityRegistry::REMOVAL_COMMIT_BINDING_V1),
+                false,
+            )
+            .await;
+        reply_task.await.expect("reply task");
+        assert_eq!(
+            alice
+                .capability_store
+                .targeted_request_negative_cache_stats()
+                .misses_recorded,
+            misses_before_live,
+            "peer that replied with a fresh advert lacking the bit must not record a no-reply miss"
+        );
+
+        // 5. Already-ready target returns before touching the negative cache (no spurious hit).
+        let hits_before_ready = alice
+            .capability_store
+            .targeted_request_negative_cache_stats()
+            .neg_cache_hits;
+        alice
+            .refresh_strict_dm_capability(live_peer, None, true)
+            .await;
+        assert_eq!(
+            alice
+                .capability_store
+                .targeted_request_negative_cache_stats()
+                .neg_cache_hits,
+            hits_before_ready,
+            "already-ready target must not increment neg_cache_hits"
+        );
+
+        // 6. Verified capability advert clears negative cache immediately (without
+        //    waiting for the remaining 60s backoff window to expire).
+        let clears_before_insert = alice
+            .capability_store
+            .targeted_request_negative_cache_stats()
+            .clears;
+        assert!(alice.capability_store.insert(
+            offline,
+            identity::MachineId([0xF1; 32]),
+            caps_without_bits,
+            dm_capability::now_unix_ms().saturating_add(2),
+        ));
+        assert!(
+            alice
+                .capability_store
+                .targeted_request_negative_cache_stats()
+                .clears
+                > clears_before_insert,
+            "verified advert insert must increment negative-cache clears"
+        );
+        let before_after_clear = count_targeted();
+        alice
+            .refresh_strict_dm_capability(
+                offline,
+                Some(dm::CapabilityRegistry::REMOVAL_COMMIT_BINDING_V1),
+                false,
+            )
+            .await;
+        assert_eq!(
+            count_targeted(),
+            before_after_clear + 1,
+            "verified advert must clear negative cache so next refresh publishes without waiting"
+        );
+
+        // 7. Direct transport connection (`NetworkEvent::PeerConnected`) clears negative cache.
+        let direct_target = identity::AgentId([0xE4; 32]);
+        let direct_machine = identity::MachineId([0xF4; 32]);
+        alice
+            .direct_messaging
+            .register_agent(direct_target, direct_machine)
+            .await;
+        alice
+            .refresh_strict_dm_capability(direct_target, None, true)
+            .await;
+        let clears_before_connect = alice
+            .capability_store
+            .targeted_request_negative_cache_stats()
+            .clears;
+        alice
+            .network()
+            .expect("alice net")
+            .emit_event(network::NetworkEvent::PeerConnected {
+                peer_id: direct_machine.0,
+                address: std::net::SocketAddr::from(([198, 18, 31, 4], 5483)),
+            });
+        for _ in 0..50 {
+            if alice
+                .capability_store
+                .targeted_request_negative_cache_stats()
+                .clears
+                > clears_before_connect
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            alice
+                .capability_store
+                .targeted_request_negative_cache_stats()
+                .clears
+                > clears_before_connect,
+            "PeerConnected must clear the connected peer's negative-cache entry"
+        );
+
+        // 8. Local network resume clears negative cache entries for fast recovery.
+        let resume_target = identity::AgentId([0xE5; 32]);
+        alice
+            .refresh_strict_dm_capability(resume_target, None, true)
+            .await;
+        assert!(
+            alice
+                .capability_store
+                .targeted_request_negative_cache_stats()
+                .active_entries
+                >= 1
+        );
+        let _ = alice
+            .handle_network_resume(
+                connect::resume::NetworkResumeEvent {
+                    reason: connect::resume::NetworkResumeReason::SleepWake { jump_secs: 30 },
+                    at_unix: 1_800_000_100,
+                },
+                false,
+            )
+            .await;
+        assert_eq!(
+            alice
+                .capability_store
+                .targeted_request_negative_cache_stats()
+                .active_entries,
+            0,
+            "handle_network_resume must clear negative-cache entries on local recovery"
+        );
+
+        // 9. Measurable 1-hour before/after reduction: retrying every 15s for 3600s
+        //    would send 240 requests under the old 10s flat cooldown vs 8 under 30s->15m.
+        let burn_target = identity::AgentId([0xE6; 32]);
+        let before_burn = count_targeted();
+        for _ in 0..240 {
+            alice
+                .refresh_strict_dm_capability(burn_target, None, true)
+                .await;
+            tokio::time::advance(std::time::Duration::from_secs(15)).await;
+        }
+        let sent_in_hour = count_targeted() - before_burn;
+        assert!(
+            sent_in_hour <= 9,
+            "expected <= 9 targeted-v2 requests over 1h against an offline peer (vs 240 before), got {sent_in_hour}"
+        );
+
+        let _ = alice.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn capability_refresh_negative_cache_ignores_gossip_identity_announcements() {
+        let plane = "caps-neg-cache-ignores-gossip-announce";
+        let fabric = network::sim::SimFabric::new(29792);
+        network::sim::register(plane, &fabric);
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let empty = std::collections::HashSet::new();
+        let alice = build_redial_sim_agent(dir.path(), "alice", plane, 32, 1, empty.clone()).await;
+        let bob = build_redial_sim_agent(dir.path(), "bob", plane, 32, 2, empty).await;
+
+        let alice_addr = std::net::SocketAddr::from(([198, 18, 32, 1], 5483));
+        // Drop capability-topic frames so bob behaves like a peer that emits identity
+        // heartbeats over gossip while never answering targeted-v2 capability requests.
+        fabric.add_rule(|write| {
+            if write.bytes.windows(9).any(|w| w == b"x0x/caps/") {
+                network::sim::Fault::Drop
+            } else {
+                network::sim::Fault::Pass
+            }
+        });
+        alice.join_network().await.expect("alice join");
+        bob.join_network().await.expect("bob join");
+        bob.network()
+            .expect("bob net")
+            .connect_addr(alice_addr)
+            .await
+            .expect("bob connect alice");
+        alice
+            .gossip_runtime
+            .as_ref()
+            .expect("alice runtime")
+            .pubsub()
+            .refresh_topic_peers()
+            .await;
+        bob.gossip_runtime
+            .as_ref()
+            .expect("bob runtime")
+            .pubsub()
+            .refresh_topic_peers()
+            .await;
+
+        // Let the mesh settle and initial peer-connected events finish before recording a miss.
+        for _ in 0..20 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        alice.set_publish_fanout_override(Some(1));
+        let alice_peer = ant_quic::PeerId(alice.machine_id().0);
+        let count_targeted = || {
+            fabric
+                .publishes_from(&alice_peer, 0)
+                .into_iter()
+                .filter(|(_, topic, _)| {
+                    topic == dm_capability::DM_CAPABILITY_TARGETED_REQUEST_TOPIC
+                })
+                .count()
+        };
+
+        // Record a Requirement miss on alice for bob (who never answers targeted-v2).
+        let bob_agent = bob.agent_id();
+        let bob_mid = bob.machine_id();
+        alice
+            .identity_discovery_cache
+            .write()
+            .await
+            .remove(&bob_agent);
+        alice
+            .refresh_strict_dm_capability(bob_agent, None, true)
+            .await;
+        let clears_before = alice
+            .capability_store
+            .targeted_request_negative_cache_stats()
+            .clears;
+        assert_eq!(
+            alice
+                .capability_store
+                .targeted_request_negative_cache_stats()
+                .misses_recorded,
+            1
+        );
+
+        // Publish a stale replayed V3 announcement for bob, then a fresh class-A announcement.
+        let now_secs = Agent::unix_timestamp_secs();
+        let stale_at = now_secs.saturating_sub(7_200);
+        let bob_machine_pub = bob
+            .identity
+            .machine_keypair()
+            .public_key()
+            .as_bytes()
+            .to_vec();
+        let bob_agent_pub = bob
+            .identity
+            .agent_keypair()
+            .public_key()
+            .as_bytes()
+            .to_vec();
+        let unsigned = IdentityAnnouncementUnsigned {
+            agent_id: bob_agent,
+            machine_id: bob_mid,
+            user_id: None,
+            agent_certificate: None,
+            machine_public_key: bob_machine_pub.clone(),
+            addresses: vec![],
+            announced_at: stale_at,
+            nat_type: None,
+            can_receive_direct: None,
+            is_relay: None,
+            is_coordinator: None,
+            reachable_via: vec![],
+            relay_candidates: vec![],
+        };
+        let unsigned_bytes = bincode::serialize(&unsigned).expect("serialize unsigned");
+        let machine_signature = ant_quic::crypto::raw_public_keys::pqc::sign_with_ml_dsa(
+            bob.identity.machine_keypair().secret_key(),
+            &unsigned_bytes,
+        )
+        .expect("sign unsigned")
+        .as_bytes()
+        .to_vec();
+        let stale_v2 = IdentityAnnouncement {
+            self_name: None,
+            agent_id: unsigned.agent_id,
+            machine_id: unsigned.machine_id,
+            user_id: None,
+            agent_certificate: None,
+            machine_public_key: bob_machine_pub,
+            machine_signature,
+            addresses: vec![],
+            announced_at: stale_at,
+            nat_type: None,
+            can_receive_direct: None,
+            is_relay: None,
+            is_coordinator: None,
+            reachable_via: vec![],
+            relay_candidates: vec![],
+            agent_public_key: bob_agent_pub,
+        };
+        let stale_v3 = announce_v3::IdentityAnnouncementV3::build_from_v2(
+            &stale_v2,
+            bob.identity.machine_keypair().secret_key(),
+            0,
+        )
+        .expect("build stale v3");
+        let stale_wire = announce_v3::serialize_v3(&stale_v3).expect("serialize stale v3");
+        bob.gossip_runtime
+            .as_ref()
+            .expect("bob runtime")
+            .pubsub()
+            .publish(
+                IDENTITY_ANNOUNCE_TOPIC.to_string(),
+                bytes::Bytes::from(stale_wire),
+            )
+            .await
+            .expect("publish stale v3");
+        bob.announce_identity(false, false)
+            .await
+            .expect("publish fresh bob announce");
+
+        // Wait until alice's start_identity_listener ingests bob's fresh announcement.
+        let mut ingested = false;
+        for _ in 0..80 {
+            if alice
+                .identity_discovery_cache
+                .read()
+                .await
+                .contains_key(&bob_agent)
+            {
+                ingested = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            ingested,
+            "alice's identity listener must ingest bob's fresh gossip announcement"
+        );
+
+        // Neither the stale nor the fresh gossip-relayed announcement may clear the negative cache.
+        assert_eq!(
+            alice
+                .capability_store
+                .targeted_request_negative_cache_stats()
+                .clears,
+            clears_before,
+            "gossip identity announcements must not clear targeted negative cache"
+        );
+        // Advance past the 10s registry cooldown but stay inside the 30s negative-cache window:
+        // a retry must still be suppressed by the negative cache (0 publishes).
+        tokio::time::advance(std::time::Duration::from_secs(12)).await;
+        let targeted_before_retry = count_targeted();
+        alice
+            .refresh_strict_dm_capability(bob_agent, None, true)
+            .await;
+        assert_eq!(
+            count_targeted(),
+            targeted_before_retry,
+            "target must remain suppressed after gossip identity announcements"
+        );
+
+        for agent in [alice, bob] {
+            let _ = agent.shutdown().await;
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn capability_refresh_negative_cache_clears_when_peer_connected_precedes_mapping() {
+        let plane = "caps-neg-cache-peer-connected-before-mapping";
+        let fabric = network::sim::SimFabric::new(29794);
+        network::sim::register(plane, &fabric);
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let empty = std::collections::HashSet::new();
+        let alice = build_redial_sim_agent(dir.path(), "alice", plane, 34, 1, empty.clone()).await;
+        let bob = build_redial_sim_agent(dir.path(), "bob", plane, 34, 2, empty).await;
+
+        let alice_addr = std::net::SocketAddr::from(([198, 18, 34, 1], 5483));
+        let bob_agent = bob.agent_id();
+        let bob_mid = bob.machine_id();
+        let allow_identity_announce =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let allow_identity_announce_rule = std::sync::Arc::clone(&allow_identity_announce);
+        let legacy_topic_id =
+            *saorsa_gossip_types::TopicId::from_entity(IDENTITY_ANNOUNCE_TOPIC).as_bytes();
+        let bob_shard_topic_id =
+            *saorsa_gossip_types::TopicId::from_entity(shard_topic_for_agent(&bob_agent))
+                .as_bytes();
+        fabric.add_rule(move |write| {
+            // Drop capability frames so only negative-cache clearing (never a fresh
+            // capability advert) can allow an immediate follow-up publish.
+            if write.bytes.windows(9).any(|w| w == b"x0x/caps/") {
+                return network::sim::Fault::Drop;
+            }
+            // Hold identity announcements until after PeerConnected has been processed
+            // without a machine->agent mapping.
+            if !allow_identity_announce_rule.load(std::sync::atomic::Ordering::Acquire)
+                && (write.bytes.windows(13).any(|w| w == b"x0x.identity.")
+                    || write.bytes.windows(32).any(|w| w == legacy_topic_id)
+                    || write.bytes.windows(32).any(|w| w == bob_shard_topic_id))
+            {
+                return network::sim::Fault::Drop;
+            }
+            network::sim::Fault::Pass
+        });
+
+        alice.join_network().await.expect("alice join");
+        bob.join_network().await.expect("bob join");
+
+        // Record a Requirement miss on alice while bob is still offline and unknown.
+        alice.set_publish_fanout_override(Some(1));
+        let alice_peer = ant_quic::PeerId(alice.machine_id().0);
+        let count_targeted = || {
+            fabric
+                .publishes_from(&alice_peer, 0)
+                .into_iter()
+                .filter(|(_, topic, _)| {
+                    topic == dm_capability::DM_CAPABILITY_TARGETED_REQUEST_TOPIC
+                })
+                .count()
+        };
+        alice
+            .refresh_strict_dm_capability(bob_agent, None, true)
+            .await;
+        assert_eq!(
+            alice
+                .capability_store
+                .targeted_request_negative_cache_stats()
+                .misses_recorded,
+            1
+        );
+        // Past the 10s flat cooldown, still inside the 30s negative-cache window.
+        tokio::time::advance(std::time::Duration::from_secs(12)).await;
+        let targeted_while_offline = count_targeted();
+        alice
+            .refresh_strict_dm_capability(bob_agent, None, true)
+            .await;
+        assert_eq!(
+            count_targeted(),
+            targeted_while_offline,
+            "offline peer must be suppressed inside negative-cache window"
+        );
+
+        let clears_before_connect = alice
+            .capability_store
+            .targeted_request_negative_cache_stats()
+            .clears;
+
+        // Bob connects directly while alice has no machine->agent mapping for bob.
+        bob.network()
+            .expect("bob net")
+            .connect_addr(alice_addr)
+            .await
+            .expect("bob connect alice");
+        alice
+            .gossip_runtime
+            .as_ref()
+            .expect("alice runtime")
+            .pubsub()
+            .refresh_topic_peers()
+            .await;
+        bob.gossip_runtime
+            .as_ref()
+            .expect("bob runtime")
+            .pubsub()
+            .refresh_topic_peers()
+            .await;
+        for _ in 0..20 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        assert!(
+            alice
+                .network()
+                .expect("alice net")
+                .is_connected(&ant_quic::PeerId(bob_mid.0))
+                .await,
+            "alice must have a live direct transport link to bob"
+        );
+        assert_eq!(
+            alice.direct_messaging.lookup_agent(&bob_mid).await,
+            None,
+            "mapping must still be unknown when PeerConnected arrives"
+        );
+        assert!(
+            !alice.direct_messaging.is_connected(&bob_agent).await,
+            "bob must not be marked connected before identity mapping arrives"
+        );
+        assert_eq!(
+            alice
+                .capability_store
+                .targeted_request_negative_cache_stats()
+                .clears,
+            clears_before_connect,
+            "PeerConnected without mapping cannot clear the negative cache"
+        );
+
+        // Now bob's identity announcement arrives while the transport is already connected.
+        allow_identity_announce.store(true, std::sync::atomic::Ordering::Release);
+        bob.announce_identity(false, false)
+            .await
+            .expect("bob announce after connect");
+        let mut reconciled = false;
+        for _ in 0..80 {
+            if alice.direct_messaging.is_connected(&bob_agent).await {
+                reconciled = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            reconciled,
+            "alice's identity listener must mark bob connected once mapping arrives"
+        );
+        assert_eq!(
+            alice
+                .capability_store
+                .targeted_request_negative_cache_stats()
+                .clears,
+            clears_before_connect + 1,
+            "identity listener must clear negative cache on newly-connected reconciliation"
+        );
+
+        let before_immediate_retry = count_targeted();
+        alice
+            .refresh_strict_dm_capability(bob_agent, None, true)
+            .await;
+        assert_eq!(
+            count_targeted(),
+            before_immediate_retry + 1,
+            "strict capability refresh must publish immediately after reconciliation clear"
+        );
+
+        // Subsequent periodic announcement while already marked connected must not
+        // clear the negative cache or reset backoff.
+        let clears_after_reconcile = alice
+            .capability_store
+            .targeted_request_negative_cache_stats()
+            .clears;
+        alice
+            .identity_discovery_cache
+            .write()
+            .await
+            .remove(&bob_agent);
+        bob.announce_identity(false, false)
+            .await
+            .expect("bob periodic announce while already connected");
+        let mut reingested = false;
+        for _ in 0..80 {
+            if alice
+                .identity_discovery_cache
+                .read()
+                .await
+                .contains_key(&bob_agent)
+            {
+                reingested = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            reingested,
+            "alice's identity listener must ingest bob's subsequent announcement"
+        );
+        assert_eq!(
+            alice
+                .capability_store
+                .targeted_request_negative_cache_stats()
+                .clears,
+            clears_after_reconcile,
+            "periodic identity announcement for an already-connected agent must not clear negative cache"
+        );
+        tokio::time::advance(std::time::Duration::from_secs(12)).await;
+        let before_suppressed_retry = count_targeted();
+        alice
+            .refresh_strict_dm_capability(bob_agent, None, true)
+            .await;
+        assert_eq!(
+            count_targeted(),
+            before_suppressed_retry,
+            "agent must stay suppressed after periodic identity announcement while already connected"
+        );
+
+        for agent in [alice, bob] {
+            let _ = agent.shutdown().await;
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn identity_publish_trigger_attribution_and_diagnostics_json_shape() {
+        let plane = "identity-trigger-attribution";
+        let fabric = network::sim::SimFabric::new(29793);
+        network::sim::register(plane, &fabric);
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let empty = std::collections::HashSet::new();
+        let alice = build_redial_sim_agent(dir.path(), "alice", plane, 33, 1, empty).await;
+
+        let before_join = bandwidth_stats::stats().snapshot().identity_publishes;
+        alice.join_network().await.expect("alice join");
+        let after_join = bandwidth_stats::stats().snapshot().identity_publishes;
+        assert!(
+            after_join.on_connect > before_join.on_connect,
+            "join_network must attribute startup announces to on_connect"
+        );
+
+        let before_manual = bandwidth_stats::stats().snapshot().identity_publishes;
+        alice
+            .announce_identity(false, false)
+            .await
+            .expect("manual announce");
+        let after_manual = bandwidth_stats::stats().snapshot().identity_publishes;
+        assert!(
+            after_manual.manual > before_manual.manual,
+            "announce_identity must attribute publishes to manual"
+        );
+
+        let before_change = bandwidth_stats::stats().snapshot().identity_publishes;
+        alice
+            .reannounce_identity_lightweight()
+            .await
+            .expect("on_change reannounce");
+        let after_change = bandwidth_stats::stats().snapshot().identity_publishes;
+        assert!(
+            after_change.on_change > before_change.on_change,
+            "reannounce_identity_lightweight must attribute publishes to on_change"
+        );
+
+        let json = bandwidth_stats::stats().to_json();
+        assert!(
+            json.get("capability_targeted_requests").is_none(),
+            "GET /diagnostics/gossip bandwidth JSON must not expose unapproved capability_targeted_requests"
+        );
+        let id = json
+            .get("identity_publishes")
+            .expect("identity_publishes must be present in bandwidth diagnostics JSON");
+        for key in [
+            "total",
+            "periodic_heartbeat",
+            "on_connect",
+            "on_change",
+            "manual",
+            "other",
+            "recent_per_minute",
+            "avg_per_minute",
+        ] {
+            assert!(
+                id.get(key).is_some(),
+                "identity_publishes JSON must include {key}"
+            );
+        }
+
+        let _ = alice.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

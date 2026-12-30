@@ -14,7 +14,7 @@ GET  /constitution/json                                  constitution --json    
 GET  /groups/:id/stores/:app/legacy-imports/:source_id   group store legacy download  query: idempotency_key        Download the exact reviewed legacy Wiki/Web snapshot without changing it
 GET  /stores                                             store list                                              List key-value stores
 POST  /stores                                             store create              body: name,topic,policy       Create key-value store
-POST  /stores/:id/join                                    store join                body: expected_owner,policy   Join existing store
+POST  /stores/:id/join                                    store join                body: expected_owner,policy,wait_ms  Join existing store
 POST  /groups/:id/stores                                  group store create        body: name                    Open a creator-anchored group store: signed plaintext for SignedPublic, encrypted for MlsEncrypted GSS; current group policy gates writes
 GET  /groups/:id/stores/:app/legacy-imports              group store legacy imports                                List local legacy Wiki/Web snapshots with durable import and local sync-publication status
 POST  /groups/:id/stores/:app/legacy-imports/:source_id   group store legacy import  body: source_digest,idempotency_key  Import a reviewed local legacy Wiki/Web snapshot and offer its retained history for shared-space sync
