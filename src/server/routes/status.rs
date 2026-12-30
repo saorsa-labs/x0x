@@ -1900,6 +1900,15 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn status_response_reports_the_installed_allocator() {
+            let (state, _dir) = test_state().await;
+            let payload = get_status(&state).await;
+            let installed = serde_json::to_value(crate::allocator::allocator_info())
+                .expect("allocator info serializes");
+            assert_eq!(payload["allocator"], installed, "{payload}");
+        }
+
+        #[tokio::test]
         async fn status_response_reflects_show_parked_true() {
             let (mut state, _dir) = test_state().await;
             Arc::get_mut(&mut state)

@@ -331,6 +331,9 @@ async fn run_daemon() -> anyhow::Result<()> {
         let dir = std::env::var("DHAT_OUT_DIR").unwrap_or_else(|_| ".".to_string());
         let path = format!("{}/dhat-heap-{}.json", dir, std::process::id());
         eprintln!("dhat: writing heap dump to {} on exit", path);
+        eprintln!(
+            "dhat: is the global allocator, not jemalloc; do not measure RSS with this build"
+        );
         Some(dhat::Profiler::builder().file_name(&path).build())
     } else {
         eprintln!("dhat: heap profiler off, an argument is not UTF-8");
