@@ -1181,7 +1181,7 @@ pub(crate) enum Lane {
     Batch,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub(crate) struct WebhookPayloadItem {
     pub(crate) kind: String,
     pub(crate) from: String,
@@ -1209,6 +1209,83 @@ pub(crate) struct WebhookPayloadItem {
     pub(crate) rider_agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) local_rider: bool,
+}
+
+impl Serialize for WebhookPayloadItem {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            kind,
+            from,
+            from_name,
+            group_id,
+            topic,
+            ts,
+            text,
+            msg_id,
+            request_id,
+            grant_id,
+            store_id,
+            revision,
+            flags,
+            rider_agent_id,
+            local_rider,
+        } = self;
+
+        #[derive(Serialize)]
+        struct View<'a> {
+            kind: &'a str,
+            from: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            from_name: &'a Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            group_id: &'a Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            topic: &'a Option<String>,
+            ts: u64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            ts_utc: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            text: &'a Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            msg_id: &'a Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            request_id: &'a Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            grant_id: &'a Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            store_id: &'a Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            revision: Option<u64>,
+            flags: &'a [String],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            rider_agent_id: &'a Option<String>,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            local_rider: bool,
+        }
+        let ts_utc = match kind.as_str() {
+            "mention" | "group" => x0x_api::timestamp::try_format_sender_utc_rfc3339_ms(*ts),
+            _ => x0x_api::timestamp::try_format_utc_rfc3339_ms(*ts),
+        };
+        View {
+            kind,
+            from,
+            from_name,
+            group_id,
+            topic,
+            ts: *ts,
+            ts_utc,
+            text,
+            msg_id,
+            request_id,
+            grant_id,
+            store_id,
+            revision: *revision,
+            flags,
+            rider_agent_id,
+            local_rider: *local_rider,
+        }
+        .serialize(serializer)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

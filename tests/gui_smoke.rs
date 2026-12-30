@@ -4757,3 +4757,500 @@ const settle=async()=>{for(let i=0;i<20;i++)await Promise.resolve()};
 "##,
     );
 }
+
+/// XX-318: GUI UTC receive timestamps never label sender-claimed clocks or
+/// own/outbound messages as "Received (UTC)", never duplicate "Z UTC", and
+/// preserve hydration of true daemon receive times.
+#[test]
+fn xx318_gui_utc_timestamps_distinguish_receive_and_sender_clocks() {
+    run_gui_node_behavior(
+        "XX-318 GUI UTC clock labeling check",
+        r##"const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+const html=fs.readFileSync(process.env.X0X_GUI_HTML_PATH,'utf8');
+const script=html.match(/<script>([\s\S]*?)<\/script>/)[1].split('// Apply theme on startup')[0];
+function makeEl(id=''){
+  const el={
+    id,innerHTML:'',textContent:'',value:'',style:{},children:[],parentNode:null,
+    classList:{add(){},remove(){},toggle(){},contains(){return false}},
+    appendChild(c){c.parentNode=this;this.children.push(c);return c},
+    replaceWith(next){
+      if(!this.parentNode)return;
+      const idx=this.parentNode.children.indexOf(this);
+      if(idx>=0){next.parentNode=this.parentNode;this.parentNode.children[idx]=next}
+    },
+    get firstChild(){return this.children[0]||null},
+    remove(){},focus(){},querySelector(){return null},querySelectorAll(){return []},
+    addEventListener(){},setAttribute(){},getAttribute(){return null},removeAttribute(){},
+    scrollTop:0,scrollHeight:0,clientHeight:0,
+  };
+  return el;
+}
+const b64=s=>Buffer.from(s,'utf8').toString('base64');
+const b64Json=o=>b64(JSON.stringify(o));
+const settle=async()=>{for(let i=0;i<20;i++)await Promise.resolve()};
+(async()=>{
+  const els=new Map();
+  const getEl=id=>{if(!els.has(id))els.set(id,makeEl(id));return els.get(id)};
+  const store=new Map();
+  const storage={getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)};
+  const ctx=vm.createContext({
+    console,crypto,URL,URLSearchParams,Intl,TextDecoder,TextEncoder,
+    setTimeout:()=>0,clearTimeout:()=>{},setInterval:()=>0,clearInterval:()=>{},
+    location:{origin:'http://127.0.0.1:12700',href:'http://127.0.0.1:12700/gui',hash:'',search:'',pathname:'/gui'},
+    history:{replaceState(){}},localStorage:storage,sessionStorage:storage,
+    navigator:{clipboard:{writeText:async()=>{}}},
+    matchMedia:()=>({matches:false,addEventListener(){}}),
+    document:{
+      getElementById:getEl,querySelector:()=>null,querySelectorAll:()=>[],
+      createElement:()=>makeEl(),documentElement:{setAttribute(){}},addEventListener(){},visibilityState:'visible',
+    },
+    confirm:()=>true,prompt:()=>null,fetch:async()=>{throw new Error('unexpected fetch')},WebSocket:function(){},
+    btoa:s=>Buffer.from(s,'binary').toString('base64'),atob:s=>Buffer.from(s,'base64').toString('binary'),
+  });
+  ctx.window=ctx;ctx.globalThis=ctx;
+  vm.runInContext(script,ctx);
+  const S=vm.runInContext('S',ctx);
+  const dmHistory=vm.runInContext('dmHistory',ctx);
+  const ME='00'.repeat(32),ALICE='aa'.repeat(32),SID='33'.repeat(32);
+  S.set('agentId',ME);
+  ctx.renderSidebar=()=>{};ctx.toast=()=>{};ctx.refreshUnsettledDm=()=>{};
+
+  const SENT_MS=1798645440000, SENT_UTC='2026-12-30T15:44:00.000Z';
+  const RECV_MS=1798645440123, RECV_UTC='2026-12-30T15:44:00.123Z';
+
+  // 1. SignedPublic message WITHOUT seen_at_utc must NOT store sender time in received_at_utc.
+  const spCache=ctx.normalizeSignedPublicMsg(SID,{
+    author_agent_id:ALICE,body:'cache-only',timestamp:SENT_MS,timestamp_utc:SENT_UTC,signature:'sig1'
+  }).msg;
+  assert.equal(spCache.received_at_utc,'','sender timestamp must never populate received_at_utc');
+  assert.equal(spCache.sent_at_utc,SENT_UTC);
+  const box1=makeEl();
+  ctx.appendChatMsg(box1,spCache,SID);
+  const h1=box1.children[0].innerHTML;
+  assert(!h1.includes('Received (UTC)'),'cache-only signed-public must not be labeled Received (UTC)');
+  assert(h1.includes('Sender claimed time (UTC)'),'cache-only signed-public labeled as sender claimed time');
+  assert(h1.includes(SENT_UTC)&&!h1.includes(SENT_UTC+' UTC'),'no redundant Z UTC');
+
+  // 2. SignedPublic message WITH seen_at_utc renders Received (UTC) with exact seen_at_utc.
+  const spHist=ctx.normalizeSignedPublicMsg(SID,{
+    author_agent_id:ALICE,body:'with-history',timestamp:SENT_MS,timestamp_utc:SENT_UTC,
+    seen_at_ms:RECV_MS,seen_at_utc:RECV_UTC,signature:'sig2',msg_id:'11'.repeat(32)
+  }).msg;
+  assert.equal(spHist.received_at_utc,RECV_UTC);
+  const box2=makeEl();
+  ctx.appendChatMsg(box2,spHist,SID);
+  const h2=box2.children[0].innerHTML;
+  assert(h2.includes('title="Received (UTC)"')&&h2.includes(RECV_UTC));
+  assert(!h2.includes(RECV_UTC+' UTC'),'no redundant Z UTC');
+
+  // 3. Own SignedPublic and own channel history messages are NEVER labeled Received (UTC).
+  const spOwn=ctx.normalizeSignedPublicMsg(SID,{
+    author_agent_id:ME,body:'my-msg',timestamp:SENT_MS,timestamp_utc:SENT_UTC,
+    seen_at_ms:RECV_MS,seen_at_utc:RECV_UTC,signature:'sig3'
+  }).msg;
+  assert.equal(spOwn.own,true);
+  assert.equal(spOwn.received_at_utc,'','own signed-public message has no received_at_utc');
+  const box3=makeEl();
+  ctx.appendChatMsg(box3,spOwn,SID);
+  assert(!box3.children[0].innerHTML.includes('Received (UTC)'));
+
+  const chOut=await ctx.normalizeChannelHistoryRow(SID,'general',{
+    msg_id:'22'.repeat(32),direction:'Outbound',author_agent:ME,
+    sent_at_ms:SENT_MS,sent_at_utc:SENT_UTC,seen_at_ms:RECV_MS,seen_at_utc:RECV_UTC,
+    payload:b64Json({text:'own channel msg',ts:SENT_MS,channel:'general'}),
+  },ME,false,'general');
+  assert.equal(chOut.msg.own,true);
+  assert.equal(chOut.msg.received_at_utc,'','outbound channel row must not set received_at_utc');
+  const box4=makeEl();
+  ctx.appendChatMsg(box4,chOut.msg,SID);
+  assert(!box4.children[0].innerHTML.includes('Received (UTC)'));
+  assert(box4.children[0].innerHTML.includes('Sent (UTC)'));
+
+  // 4. Live DM without daemon receive time leaves received_at_utc empty so hydrateDm can populate it.
+  const payloadB64=b64Json({text:'dm hi',ts:SENT_MS});
+  ctx.handleWsMsg({type:'direct_message',sender:ALICE,payload:payloadB64});
+  assert.equal(dmHistory[ALICE][0].received_at_utc,'','must not fall back to sender data.ts');
+  ctx.api=async(path)=>{
+    if(path.startsWith('/history?'))return {ok:true,records:[{
+      msg_id:'33'.repeat(32),direction:'Inbound',author_agent:ALICE,
+      sent_at_ms:SENT_MS,sent_at_utc:SENT_UTC,seen_at_ms:RECV_MS,seen_at_utc:RECV_UTC,
+      payload:payloadB64,
+    }]};
+    if(path==='/files/transfers')return {ok:true,transfers:[{
+      transfer_id:'t1',filename:'doc.pdf',direction:'Receiving',status:'Pending',
+      total_size:100,bytes_transferred:0,remote_agent_id:ALICE,
+      started_at_unix_ms:RECV_MS,started_at_utc:RECV_UTC,
+    }]};
+    return {ok:true};
+  };
+  await ctx.hydrateDm(ALICE);
+  assert.equal(dmHistory[ALICE][0].received_at_utc,RECV_UTC,'hydrateDm fills true daemon receive time');
+
+  // 5. File transfers view renders UTC without redundant "Z UTC".
+  await ctx.pollTransfers();
+  await settle();
+  assert(getEl('file-transfers').innerHTML.includes(RECV_UTC));
+  assert(!getEl('file-transfers').innerHTML.includes(RECV_UTC+' UTC'));
+  assert(getEl('file-incoming').innerHTML.includes(RECV_UTC));
+  assert(!getEl('file-incoming').innerHTML.includes(RECV_UTC+' UTC'));
+
+  console.log('PASS xx318_gui_utc_timestamps_distinguish_receive_and_sender_clocks');
+})().catch(e=>{console.error(e);process.exit(1)});
+"##,
+    );
+}
+
+/// XX-318: Live WebSocket paths reject peer-forged receive/UTC fields, use
+/// daemon receive times, upgrade stored signed-public receive times from API
+/// history, format pre-2001 ms values without scaling, and render em-dash for
+/// missing or out-of-range transfer timestamps.
+#[test]
+fn xx318_gui_forged_timestamps_and_transfer_fallbacks() {
+    run_gui_node_behavior(
+        "XX-318 GUI forged timestamps and transfer fallback check",
+        r##"const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+const html=fs.readFileSync(process.env.X0X_GUI_HTML_PATH,'utf8');
+const script=html.match(/<script>([\s\S]*?)<\/script>/)[1].split('// Apply theme on startup')[0];
+function makeEl(id=''){
+  const el={
+    id,innerHTML:'',textContent:'',value:'',style:{},children:[],parentNode:null,
+    classList:{add(){},remove(){},toggle(){},contains(){return false}},
+    appendChild(c){c.parentNode=this;this.children.push(c);return c},
+    replaceWith(next){
+      if(!this.parentNode)return;
+      const idx=this.parentNode.children.indexOf(this);
+      if(idx>=0){next.parentNode=this.parentNode;this.parentNode.children[idx]=next}
+    },
+    get firstChild(){return this.children[0]||null},
+    remove(){},focus(){},querySelector(){return null},querySelectorAll(){return []},
+    addEventListener(){},setAttribute(){},getAttribute(){return null},removeAttribute(){},
+    scrollTop:0,scrollHeight:0,clientHeight:0,
+  };
+  return el;
+}
+const b64=s=>Buffer.from(s,'utf8').toString('base64');
+const b64Json=o=>b64(JSON.stringify(o));
+const settle=async()=>{for(let i=0;i<20;i++)await Promise.resolve()};
+(async()=>{
+  const els=new Map();
+  const getEl=id=>{
+    if(els.has(id))return els.get(id);
+    for(const el of els.values()){
+      const found=el.children.find(c=>c.id===id);
+      if(found)return found;
+    }
+    const created=makeEl(id);
+    els.set(id,created);
+    return created;
+  };
+  const store=new Map();
+  const storage={getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)};
+  const ctx=vm.createContext({
+    console,crypto,URL,URLSearchParams,Intl,TextDecoder,TextEncoder,
+    setTimeout:()=>0,clearTimeout:()=>{},setInterval:()=>0,clearInterval:()=>{},
+    location:{origin:'http://127.0.0.1:12700',href:'http://127.0.0.1:12700/gui',hash:'',search:'',pathname:'/gui'},
+    history:{replaceState(){}},localStorage:storage,sessionStorage:storage,
+    navigator:{clipboard:{writeText:async()=>{}}},
+    matchMedia:()=>({matches:false,addEventListener(){}}),
+    document:{
+      getElementById:getEl,querySelector:()=>null,querySelectorAll:()=>[],
+      createElement:()=>makeEl(),documentElement:{setAttribute(){}},addEventListener(){},visibilityState:'visible',
+    },
+    confirm:()=>true,prompt:()=>null,fetch:async()=>{throw new Error('unexpected fetch')},WebSocket:function(){},
+    btoa:s=>Buffer.from(s,'binary').toString('base64'),atob:s=>Buffer.from(s,'base64').toString('binary'),
+  });
+  ctx.window=ctx;ctx.globalThis=ctx;
+  vm.runInContext(script,ctx);
+  const S=vm.runInContext('S',ctx);
+  const dmHistory=vm.runInContext('dmHistory',ctx);
+  const chatHistory=vm.runInContext('chatHistory',ctx);
+  const threadReplies=vm.runInContext('threadReplies',ctx);
+  const ME='00'.repeat(32),ALICE='aa'.repeat(32),SID='33'.repeat(32),CHAN_SID='44'.repeat(32);
+  S.set('agentId',ME);
+  ctx.renderSidebar=()=>{};ctx.toast=()=>{};ctx.refreshUnsettledDm=()=>{};
+
+  const SENT_MS=1798645440000, SENT_UTC='2026-12-30T15:44:00.000Z';
+  const RECV_MS=1798645440123, RECV_UTC='2026-12-30T15:44:00.123Z';
+  const API_RECV_MS=1798645440128, API_RECV_UTC='2026-12-30T15:44:00.128Z';
+  const COMP_MS=1798645500000, COMP_UTC='2026-12-30T15:45:00.000Z';
+  const FORGED_UTC='2001-01-01T00:00:00.000Z';
+
+  // 1. Live SignedPublic handleWsMsg ignores forged seen_at_utc / seen_at_ms / timestamp_utc / msg_id
+  //    and uses only the daemon WS frame receive time, then lets API seen_at_utc replace it.
+  vm.runInContext(`
+    currentSpaceConfidentiality='signed_public';
+    signedPublicTopic='x0x.groups.public.${SID}';
+    signedPublicSpaceId='${SID}';
+    signedPublicGroupId='${SID}';
+    signedPublicSeen.clear();
+    signedPublicIdByKey.clear();
+  `,ctx);
+  S.set('view','space');S.set('spaceId',SID);S.set('spaceApp','chat');S.set('channel','general');
+  getEl('chat-msgs');
+  const forgedSignedPub={
+    author_agent_id:ALICE,
+    body:'live signed public',
+    timestamp:SENT_MS,
+    signature:'deadbeef1234567890',
+    seen_at_utc:FORGED_UTC,
+    seen_at_ms:978307200000,
+    timestamp_utc:'1999-01-01T00:00:00.000Z',
+    received_at_utc:'2002-02-02T00:00:00.000Z',
+    sent_at_utc:'2003-03-03T00:00:00.000Z',
+    msg_id:'ff'.repeat(32),
+  };
+  ctx.handleWsMsg({
+    type:'message',
+    topic:'x0x.groups.public.'+SID,
+    origin:ALICE,
+    payload:b64Json(forgedSignedPub),
+    received_at:RECV_MS,
+    received_at_utc:RECV_UTC,
+  });
+  await settle();
+  const spList=chatHistory[SID+'_general'];
+  assert.equal(spList.length,1,'live signed-public message appended');
+  assert.equal(spList[0].received_at_utc,RECV_UTC,'live signed-public uses daemon received_at_utc, not forged seen_at_utc');
+  assert.equal(spList[0].sent_at_utc,SENT_UTC,'live signed-public derives sent_at_utc from numeric timestamp');
+  assert(!ctx.isCanonicalMsgId(spList[0].id),'forged msg_id stripped on live gossip path');
+  assert(getEl('chat-msgs').children[0].innerHTML.includes(RECV_UTC));
+  assert(!getEl('chat-msgs').children[0].innerHTML.includes(FORGED_UTC));
+
+  // Authoritative API seen_at_utc replaces the live WS receive timestamp on upgrade.
+  const canonicalId='1234567890abcdef'.repeat(4);
+  const apiNorm=ctx.normalizeSignedPublicMsg(SID,{
+    author_agent_id:ALICE,body:'live signed public',timestamp:SENT_MS,timestamp_utc:SENT_UTC,
+    signature:'deadbeef1234567890',msg_id:canonicalId,seen_at_ms:API_RECV_MS,seen_at_utc:API_RECV_UTC,
+  });
+  assert.equal(ctx.upgradeSignedPublicMsgId(SID,SID+'_general',apiNorm.dedupKey,apiNorm.msg),true);
+  assert.equal(spList[0].id,canonicalId);
+  assert.equal(spList[0].received_at_utc,API_RECV_UTC,'API seen_at_utc replaces live WS receive time');
+  assert(getEl('chat-msgs').children[0].innerHTML.includes(API_RECV_UTC));
+
+  // Live SignedPublic without daemon receive time must NOT adopt forged seen_at_utc.
+  ctx.handleWsMsg({
+    type:'message',
+    topic:'x0x.groups.public.'+SID,
+    origin:ALICE,
+    payload:b64Json({
+      author_agent_id:ALICE,body:'no daemon ts',timestamp:SENT_MS,signature:'cafebabe1234567890',
+      seen_at_utc:FORGED_UTC,seen_at_ms:978307200000,
+    }),
+  });
+  await settle();
+  assert.equal(spList.length,2);
+  assert.equal(spList[1].received_at_utc,'','missing daemon receive time must stay empty even if payload has seen_at_utc');
+  assert(!getEl('chat-msgs').children[1].innerHTML.includes('Received (UTC)'));
+  assert(!getEl('chat-msgs').children[1].innerHTML.includes(FORGED_UTC));
+
+  // Own live SignedPublic message never gets received_at_utc even with daemon receive time.
+  ctx.handleWsMsg({
+    type:'message',
+    topic:'x0x.groups.public.'+SID,
+    origin:ME,
+    payload:b64Json({
+      author_agent_id:ME,body:'own live',timestamp:SENT_MS,signature:'feedface1234567890',
+      seen_at_utc:FORGED_UTC,
+    }),
+    received_at:RECV_MS,
+    received_at_utc:RECV_UTC,
+  });
+  await settle();
+  assert.equal(spList[2].own,true);
+  assert.equal(spList[2].received_at_utc,'','own live signed-public never has received_at_utc');
+
+  // 2. upgradeSignedPublicMsgId updates threadReplies even when prevId === canonicalMsg.id.
+  const replyId='ab'.repeat(32);
+  const replyRoot='cd'.repeat(32);
+  const replyApi1=ctx.normalizeSignedPublicMsg(SID,{
+    author_agent_id:ALICE,body:'thread reply',timestamp:SENT_MS,timestamp_utc:SENT_UTC,
+    signature:'replysig123456',msg_id:replyId,thread_root:replyRoot,
+  });
+  vm.runInContext('signedPublicSeen',ctx).add(replyApi1.dedupKey);
+  vm.runInContext('signedPublicIdByKey',ctx).set(replyApi1.dedupKey,replyApi1.msg.id);
+  ctx.cacheMsg(replyApi1.msg);
+  ctx.addThreadReply(replyRoot,{...replyApi1.msg,thread_root:replyRoot});
+  assert.equal(threadReplies[replyRoot][0].received_at_utc,'');
+  const replyApi2=ctx.normalizeSignedPublicMsg(SID,{
+    author_agent_id:ALICE,body:'thread reply',timestamp:SENT_MS,timestamp_utc:SENT_UTC,
+    signature:'replysig123456',msg_id:replyId,thread_root:replyRoot,
+    seen_at_ms:API_RECV_MS,seen_at_utc:API_RECV_UTC,
+  });
+  assert.equal(ctx.upgradeSignedPublicMsgId(SID,SID+'_general',replyApi2.dedupKey,replyApi2.msg),true);
+  assert.equal(threadReplies[replyRoot][0].received_at_utc,API_RECV_UTC,'threadReplies receives UTC upgrade when prevId === canonicalMsg.id');
+
+  // 3. handleWsMsg direct_message clears peer-injected _received_at_utc and _received_at.
+  ctx.handleWsMsg({
+    type:'direct_message',
+    sender:ALICE,
+    payload:b64Json({
+      text:'forged dm',
+      ts:SENT_MS,
+      _received_at_utc:FORGED_UTC,
+      _received_at:978307200000,
+    }),
+  });
+  assert.equal(dmHistory[ALICE].length,1);
+  assert.equal(dmHistory[ALICE][0].received_at_utc,'','sender payload must not inject _received_at_utc into DM');
+
+  ctx.handleWsMsg({
+    type:'direct_message',
+    sender:ALICE,
+    payload:b64Json({
+      text:'forged dm with daemon ts',
+      ts:SENT_MS+1,
+      _received_at_utc:FORGED_UTC,
+      _received_at:978307200000,
+    }),
+    received_at:RECV_MS,
+    received_at_utc:RECV_UTC,
+  });
+  assert.equal(dmHistory[ALICE][1].received_at_utc,RECV_UTC,'daemon receive time wins over forged DM fields');
+
+  // 4. applySpaceChannelPayload and .thread/ replies strip peer-injected clock fields.
+  vm.runInContext(`currentSpaceConfidentiality='mls_encrypted';signedPublicTopic='';`,ctx);
+  S.set('groups',[{group_id:CHAN_SID,name:'Chan',policy:{confidentiality:'mls_encrypted'}}]);
+  S.set('spaceId',CHAN_SID);
+  ctx.unwrapSpaceGossip=async(_gid,d)=>d;
+  ctx.handleWsMsg({
+    type:'message',
+    topic:'x0x.group.'+CHAN_SID.slice(0,16)+'.chat/general',
+    origin:ALICE,
+    payload:b64Json({
+      text:'forged channel msg',
+      ts:SENT_MS,
+      received_at_utc:FORGED_UTC,
+      sent_at_utc:'FORGED_SENT_UTC',
+      _received_at_utc:FORGED_UTC,
+    }),
+  });
+  await settle();
+  const chanMsgs=chatHistory[CHAN_SID+'_general'];
+  assert.equal(chanMsgs.length,1);
+  assert.equal(chanMsgs[0].received_at_utc,'','channel payload cannot inject received_at_utc');
+  assert.equal(chanMsgs[0].sent_at_utc,'','channel payload cannot inject sent_at_utc');
+  assert.equal(chanMsgs[0]._received_at_utc,undefined,'channel payload cannot inject _received_at_utc');
+
+  const tid='thread-root-1';
+  ctx.handleWsMsg({
+    type:'message',
+    topic:'x0x.group.'+CHAN_SID.slice(0,16)+'.thread/'+tid,
+    origin:ALICE,
+    payload:b64Json({
+      text:'forged thread reply',
+      ts:SENT_MS,
+      received_at_utc:FORGED_UTC,
+      sent_at_utc:'FORGED_THREAD_SENT',
+      _received_at_utc:FORGED_UTC,
+    }),
+  });
+  await settle();
+  assert.equal(threadReplies[tid].length,1);
+  assert.equal(threadReplies[tid][0].received_at_utc,'','thread payload cannot inject received_at_utc');
+  assert.equal(threadReplies[tid][0].sent_at_utc,'','thread payload cannot inject sent_at_utc');
+  assert.equal(threadReplies[tid][0]._received_at_utc,undefined,'thread payload cannot inject _received_at_utc');
+
+  // 5. fmtUtc does not mis-scale pre-2001 Unix millisecond values.
+  assert.equal(ctx.fmtUtc('',951868799999),'2000-02-29T23:59:59.999Z');
+  assert.equal(ctx.fmtUtc('',0),'1970-01-01T00:00:00.000Z');
+  assert.equal(ctx.fmtUtc('',null),'');
+
+  // 6. pollTransfers renders em-dash for missing timestamps, never falls back
+  //    to started_at_utc when the transfer has a completion timestamp, and
+  //    labels Failed/Rejected transfers "Ended (UTC)" instead of "Completed (UTC)".
+  ctx.api=async(path)=>{
+    if(path==='/files/transfers')return {ok:true,transfers:[
+      {
+        transfer_id:'t-missing',filename:'missing.bin',direction:'Receiving',status:'Pending',
+        total_size:100,bytes_transferred:0,remote_agent_id:ALICE,
+      },
+      {
+        transfer_id:'t-oor-done',filename:'oor-done.bin',direction:'Receiving',status:'Complete',
+        total_size:100,bytes_transferred:100,remote_agent_id:ALICE,
+        started_at_unix_ms:RECV_MS,started_at_utc:RECV_UTC,
+        completed_at_unix_ms:253402300800000,
+      },
+      {
+        transfer_id:'t-done',filename:'done.bin',direction:'Receiving',status:'Complete',
+        total_size:100,bytes_transferred:100,remote_agent_id:ALICE,
+        started_at_unix_ms:RECV_MS,started_at_utc:RECV_UTC,
+        completed_at_unix_ms:COMP_MS,completed_at_utc:COMP_UTC,
+      },
+      {
+        transfer_id:'t-failed',filename:'failed.bin',direction:'Receiving',status:'Failed',
+        total_size:100,bytes_transferred:50,remote_agent_id:ALICE,
+        started_at_unix_ms:RECV_MS,started_at_utc:RECV_UTC,
+        completed_at_unix_ms:COMP_MS,completed_at_utc:COMP_UTC,
+      },
+      {
+        transfer_id:'t-rejected',filename:'rejected.bin',direction:'Receiving',status:'Rejected',
+        total_size:100,bytes_transferred:0,remote_agent_id:ALICE,
+        started_at_unix_ms:RECV_MS,started_at_utc:RECV_UTC,
+        completed_at_unix_ms:COMP_MS,completed_at_utc:COMP_UTC,
+      },
+    ]};
+    return {ok:true};
+  };
+  await ctx.pollTransfers();
+  await settle();
+  const rows=getEl('file-transfers').innerHTML.split('</tr>').filter(r=>r.includes('<tr>'));
+  assert.equal(rows.length,5);
+  assert(!rows[0].includes('1970-01-01'),'missing timestamp must never render 1970-01-01');
+  assert(rows[0].includes('>—</td>'),'missing timestamp renders em dash');
+  assert(!getEl('file-incoming').innerHTML.includes('1970-01-01'),'incoming pending without timestamp must not render 1970-01-01');
+  assert(!rows[1].includes(RECV_UTC),'Completed transfer with out-of-range completion time must not fall back to started_at_utc');
+  assert(rows[1].includes('>—</td>'),'Completed transfer with out-of-range completion time renders em dash');
+  assert(rows[2].includes('Completed (UTC)')&&rows[2].includes(COMP_UTC),'Completed transfer renders completion UTC');
+  assert(!rows[2].includes(RECV_UTC),'Completed transfer does not display started_at_utc');
+  assert(rows[3].includes('Ended (UTC)')&&!rows[3].includes('Completed (UTC)')&&rows[3].includes(COMP_UTC),'Failed transfer renders Ended (UTC)');
+  assert(rows[4].includes('Ended (UTC)')&&!rows[4].includes('Completed (UTC)')&&rows[4].includes(COMP_UTC),'Rejected transfer renders Ended (UTC)');
+
+  // 7. hydrateChannel backfills received_at_utc on legacy cached rows whose hmid
+  //    is already cached, without trusting peer-supplied clocks or stamping own rows.
+  const LEGACY_HMID_IN='11'.repeat(32);
+  const LEGACY_HMID_OUT='22'.repeat(32);
+  const LEGACY_HMID_OOR='55'.repeat(32);
+  chatHistory[CHAN_SID+'_general']=[
+    {id:'legacy-in',hmid:LEGACY_HMID_IN,text:'old cached inbound',sender_id:ALICE,sender_name:'Alice',own:false,channel:'general',timestamp:SENT_MS},
+    {id:'legacy-out',hmid:LEGACY_HMID_OUT,text:'old cached outbound',sender_id:ME,sender_name:'Me',own:true,channel:'general',timestamp:SENT_MS+1},
+    {id:'legacy-oor',hmid:LEGACY_HMID_OOR,text:'old cached oor',sender_id:ALICE,sender_name:'Alice',own:false,channel:'general',timestamp:SENT_MS+2},
+  ];
+  S.set('view','space');S.set('spaceId',CHAN_SID);S.set('spaceApp','chat');S.set('channel','general');
+  ctx.api=async(path)=>{
+    if(path==='/groups/'+CHAN_SID+'/state')return {ok:true,group_id:CHAN_SID};
+    if(path.startsWith('/history?scope='))return {ok:true,records:[
+      {
+        msg_id:LEGACY_HMID_IN,direction:'inbound',author_agent:ALICE,
+        seen_at_ms:API_RECV_MS,seen_at_utc:API_RECV_UTC,
+        sent_at_ms:SENT_MS,sent_at_utc:SENT_UTC,
+        payload:b64Json({text:'old cached inbound',ts:SENT_MS,received_at_utc:FORGED_UTC}),
+      },
+      {
+        msg_id:LEGACY_HMID_OUT,direction:'outbound',author_agent:ME,
+        seen_at_ms:API_RECV_MS,seen_at_utc:API_RECV_UTC,
+        sent_at_ms:SENT_MS+1,sent_at_utc:SENT_UTC,
+        payload:b64Json({text:'old cached outbound',ts:SENT_MS+1}),
+      },
+      {
+        msg_id:LEGACY_HMID_OOR,direction:'inbound',author_agent:ALICE,
+        seen_at_ms:-5,seen_at_utc:null,
+        sent_at_ms:SENT_MS+2,sent_at_utc:SENT_UTC,
+        payload:b64Json({text:'old cached oor',ts:SENT_MS+2,received_at_utc:FORGED_UTC}),
+      },
+    ]};
+    return {ok:true};
+  };
+  await ctx.hydrateChannel(CHAN_SID,'general');
+  await settle();
+  const hydrated=chatHistory[CHAN_SID+'_general'];
+  assert.equal(hydrated[0].received_at_utc,API_RECV_UTC,'cached inbound row backfills daemon seen_at_utc');
+  assert.equal(hydrated[0].sent_at_utc,SENT_UTC,'cached inbound row backfills daemon sent_at_utc');
+  assert.equal(hydrated[1].received_at_utc,undefined,'cached outbound row never gets received_at_utc');
+  assert.equal(hydrated[1].sent_at_utc,SENT_UTC,'cached outbound row backfills sent_at_utc');
+  assert.equal(hydrated[2].received_at_utc,undefined,'negative seen_at_ms does not backfill epoch or forged clock');
+
+  console.log('PASS xx318_gui_forged_timestamps_and_transfer_fallbacks');
+})().catch(e=>{console.error(e);process.exit(1)});
+"##,
+    );
+}

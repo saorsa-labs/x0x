@@ -2208,3 +2208,93 @@ async fn webhook_include_local_riders_per_webhook_and_owner_self_suppression() {
     handle.shutdown_and_wait().await.expect("shutdown");
     recv_task.abort();
 }
+
+#[test]
+fn xx318_webhook_payload_item_serializes_ts_utc_matching_ts() {
+    const VECTOR_MS: u64 = 1_798_645_440_123;
+    const VECTOR_UTC: &str = "2026-12-30T15:44:00.123Z";
+
+    let item = WebhookPayloadItem {
+        kind: "dm".to_string(),
+        from: "bb".repeat(32),
+        from_name: Some("Alice".to_string()),
+        group_id: Some("11".repeat(32)),
+        topic: Some("updates".to_string()),
+        ts: VECTOR_MS,
+        text: Some("hello".to_string()),
+        msg_id: Some("cc".repeat(32)),
+        request_id: Some("dd".repeat(16)),
+        grant_id: Some("ee".repeat(32)),
+        store_id: Some("store-1".to_string()),
+        revision: Some(42),
+        flags: vec!["verified".to_string()],
+        rider_agent_id: Some("ff".repeat(32)),
+        local_rider: true,
+    };
+    let val = serde_json::to_value(&item).expect("serialize webhook item");
+    assert_eq!(val["kind"], "dm");
+    assert_eq!(val["from"], "bb".repeat(32));
+    assert_eq!(val["from_name"], "Alice");
+    assert_eq!(val["group_id"], "11".repeat(32));
+    assert_eq!(val["topic"], "updates");
+    assert_eq!(val["ts"], VECTOR_MS);
+    assert_eq!(val["ts_utc"], VECTOR_UTC);
+    assert_eq!(val["text"], "hello");
+    assert_eq!(val["msg_id"], "cc".repeat(32));
+    assert_eq!(val["request_id"], "dd".repeat(16));
+    assert_eq!(val["grant_id"], "ee".repeat(32));
+    assert_eq!(val["store_id"], "store-1");
+    assert_eq!(val["revision"], 42);
+    assert_eq!(val["flags"], serde_json::json!(["verified"]));
+    assert_eq!(val["rider_agent_id"], "ff".repeat(32));
+    assert_eq!(val["local_rider"], true);
+    assert_eq!(
+        x0x_api::timestamp::parse_utc_rfc3339_ms(val["ts_utc"].as_str().unwrap()),
+        Some(VECTOR_MS)
+    );
+    let round_trip: WebhookPayloadItem =
+        serde_json::from_value(val).expect("deserialize ignores additive ts_utc");
+    assert_eq!(round_trip, item);
+
+    // Out-of-range year (> 9999) omits ts_utc rather than emitting non-RFC-3339 text.
+    let mut future = item.clone();
+    future.ts = x0x_api::timestamp::MAX_RFC3339_UNIX_MS + 1;
+    future.local_rider = false;
+    let future_val = serde_json::to_value(&future).expect("serialize future webhook item");
+    assert_eq!(future_val["ts"], future.ts);
+    assert!(future_val.get("ts_utc").is_none());
+    assert!(future_val.get("local_rider").is_none());
+
+    // Local receive kinds keep formatting ts == 0 via the local clock formatter.
+    let mut dm_epoch = item.clone();
+    dm_epoch.ts = 0;
+    let dm_epoch_val = serde_json::to_value(&dm_epoch).expect("serialize dm epoch webhook item");
+    assert_eq!(dm_epoch_val["ts"], 0);
+    assert_eq!(dm_epoch_val["ts_utc"], "1970-01-01T00:00:00.000Z");
+
+    // Sender-claimed kinds ("mention" and "group") omit ts_utc when ts == 0,
+    // and format positive in-range timestamps via the sender formatter.
+    for sender_kind in ["mention", "group"] {
+        let mut zero = item.clone();
+        zero.kind = sender_kind.to_string();
+        zero.ts = 0;
+        let zero_val = serde_json::to_value(&zero).expect("serialize sender-kind ts==0 item");
+        assert_eq!(zero_val["ts"], 0);
+        assert!(
+            zero_val.get("ts_utc").is_none(),
+            "sender-claimed webhook kind {sender_kind} with ts == 0 must omit ts_utc"
+        );
+
+        let mut valid = zero.clone();
+        valid.ts = VECTOR_MS;
+        let valid_val = serde_json::to_value(&valid).expect("serialize sender-kind valid item");
+        assert_eq!(valid_val["ts"], VECTOR_MS);
+        assert_eq!(valid_val["ts_utc"], VECTOR_UTC);
+
+        let mut oor = zero.clone();
+        oor.ts = x0x_api::timestamp::MAX_RFC3339_UNIX_MS + 1;
+        let oor_val = serde_json::to_value(&oor).expect("serialize sender-kind out-of-range item");
+        assert_eq!(oor_val["ts"], oor.ts);
+        assert!(oor_val.get("ts_utc").is_none());
+    }
+}

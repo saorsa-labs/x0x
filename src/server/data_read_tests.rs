@@ -1601,6 +1601,21 @@ async fn sharecap_data_mutation_pushes_notice_and_emits_on_events_ws_and_webhook
     assert_eq!(ws_frame["data"]["group_id"], GROUP);
     assert_eq!(ws_frame["data"]["store_id"], STORE);
     assert_eq!(ws_frame["data"]["revision"], rev_put);
+    let ws_received_at = ws_frame["data"]["received_at"]
+        .as_u64()
+        .expect("received_at u64");
+    let ws_received_at_utc = ws_frame["data"]["received_at_utc"]
+        .as_str()
+        .expect("received_at_utc str");
+    assert_eq!(
+        x0x_api::timestamp::parse_utc_rfc3339_ms(ws_received_at_utc),
+        Some(ws_received_at),
+        "ws grant.data_changed received_at_utc must match received_at: {ws_frame}"
+    );
+    assert!(
+        sse_text.contains(&format!("\"received_at_utc\":\"{ws_received_at_utc}\"")),
+        "sse grant.data_changed missing received_at_utc: {sse_text}"
+    );
 
     for (stream, who) in [
         (&mut rider_stream, "a rider"),
@@ -1626,6 +1641,13 @@ async fn sharecap_data_mutation_pushes_notice_and_emits_on_events_ws_and_webhook
     assert_eq!(item["store_id"], STORE);
     assert_eq!(item["revision"], rev_put);
     assert_eq!(item["from"], hex::encode(grantor_agent.as_bytes()));
+    let hook_ts = item["ts"].as_u64().expect("webhook ts u64");
+    let hook_ts_utc = item["ts_utc"].as_str().expect("webhook ts_utc str");
+    assert_eq!(
+        x0x_api::timestamp::parse_utc_rfc3339_ms(hook_ts_utc),
+        Some(hook_ts),
+        "webhook grant.data_changed ts_utc must match ts: {item}"
+    );
 
     tokio::time::sleep(Duration::from_millis(30)).await;
     handle.remove("secret-key-name").await.expect("delete");
@@ -3171,4 +3193,34 @@ async fn sharecap_data_changed_ws_backfill_larger_than_the_queue_is_complete() {
     assert_eq!(kinds.len(), sent);
     assert!(kinds.iter().all(|kind| kind == GRANT_DATA_CHANGED_EVENT));
     server.abort();
+}
+
+#[test]
+fn xx318_grant_data_changed_event_serializes_all_fields_and_matching_received_at_utc() {
+    const VECTOR_MS: u64 = 1_798_645_440_123;
+    const VECTOR_UTC: &str = "2026-12-30T15:44:00.123Z";
+
+    let ev = GrantDataChangedEvent {
+        grant_id: "aa".repeat(32),
+        agent_id: "bb".repeat(32),
+        group_id: "cc".repeat(32),
+        store_id: "store-1".to_string(),
+        revision: 9,
+        received_at: VECTOR_MS,
+    };
+    let val = serde_json::to_value(&ev).expect("serialize GrantDataChangedEvent");
+    assert_eq!(val["grant_id"], "aa".repeat(32));
+    assert_eq!(val["agent_id"], "bb".repeat(32));
+    assert_eq!(val["group_id"], "cc".repeat(32));
+    assert_eq!(val["store_id"], "store-1");
+    assert_eq!(val["revision"], 9);
+    assert_eq!(val["received_at"], VECTOR_MS);
+    assert_eq!(val["received_at_utc"], VECTOR_UTC);
+    assert_eq!(
+        x0x_api::timestamp::parse_utc_rfc3339_ms(val["received_at_utc"].as_str().unwrap()),
+        Some(VECTOR_MS)
+    );
+    let round_trip: GrantDataChangedEvent =
+        serde_json::from_value(val).expect("deserialize ignores additive received_at_utc");
+    assert_eq!(round_trip, ev);
 }

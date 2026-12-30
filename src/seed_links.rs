@@ -17,6 +17,9 @@ use crate::network::{normalize_v4_mapped_addr, NetworkNode, PeerOrigin, SeedPeer
 /// allocation, so it names the relayed peer and not the seed.
 const SEED_PORTS: [u16; 2] = [443, 5483];
 
+/// Preferred seed listener port (ADR-0011).
+pub(crate) const PRIMARY_SEED_PORT: u16 = 443;
+
 /// Seed listeners dialled at the same time.
 const SEED_DIAL_BATCH: usize = 2;
 
@@ -28,17 +31,94 @@ const SHED_STABILITY_WINDOW: Duration = Duration::from_secs(60);
 
 const SHED_CHECK_INTERVAL: Duration = Duration::from_secs(15);
 
+/// How long duplicate-host shedding waits for an unadmitted `:443` link to
+/// receive its plane admission verdict before dropping the unadmitted link.
+const SHED_DUPLICATE_PRIMARY_WAIT: Duration = Duration::from_secs(30);
+
 /// A shed link that comes back (the seed can dial us) stays open this long, so
 /// the two ends do not close and redial in a loop.
 const SHED_RETRY_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum SeedHost {
+    Ip(IpAddr),
+    Peer(PeerId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum DialHostKey {
+    Ip(IpAddr),
+    Addr(SocketAddr),
+}
+
+/// Maps every seed-port IP in a dual-stack pin component to its minimum IP so
+/// `:443` and `:5483` listeners on the same physical host share one host key
+/// even across IPv4 and IPv6.
+fn canonical_host_ips(pins: &[SeedPeerPin]) -> HashMap<IpAddr, IpAddr> {
+    let mut by_peer: HashMap<[u8; 32], Vec<IpAddr>> = HashMap::new();
+    for pin in pins {
+        let Ok(addr) = pin.addr.parse::<SocketAddr>() else {
+            continue;
+        };
+        let addr = normalize_v4_mapped_addr(addr);
+        if !SEED_PORTS.contains(&addr.port()) {
+            continue;
+        }
+        for id in pin.expected_peer_ids {
+            by_peer.entry(**id).or_default().push(addr.ip());
+        }
+    }
+    let mut groups: Vec<HashSet<IpAddr>> = Vec::new();
+    for ips in by_peer.into_values() {
+        let mut merged: HashSet<IpAddr> = ips.into_iter().collect();
+        let mut i = 0;
+        while i < groups.len() {
+            if groups[i].iter().any(|ip| merged.contains(ip)) {
+                merged.extend(groups.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        groups.push(merged);
+    }
+    let mut canonical = HashMap::new();
+    for group in groups {
+        if let Some(&canon) = group.iter().min() {
+            for ip in group {
+                canonical.insert(ip, canon);
+            }
+        }
+    }
+    canonical
+}
+
+fn dial_host_key(addr: SocketAddr, canonical: &HashMap<IpAddr, IpAddr>) -> DialHostKey {
+    let norm = normalize_v4_mapped_addr(addr);
+    if SEED_PORTS.contains(&norm.port()) {
+        DialHostKey::Ip(canonical.get(&norm.ip()).copied().unwrap_or(norm.ip()))
+    } else {
+        DialHostKey::Addr(norm)
+    }
+}
+
 /// Recognises the configured bootstrap seeds by address and pinned identity.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct SeedIndex {
     addrs: HashSet<SocketAddr>,
     ips: HashSet<IpAddr>,
     ids: HashSet<[u8; 32]>,
     pins: &'static [SeedPeerPin],
+    canonical_ips: HashMap<IpAddr, IpAddr>,
+    /// Canonical IPs of configured seed hosts that listen on a seed port
+    /// (`:443` or `:5483`). Restricts same-host deduplication to configured
+    /// seeds so unrelated peers sharing a NAT IP on ports 443/5483 stay distinct.
+    seed_host_ips: HashSet<IpAddr>,
+}
+
+impl Default for SeedIndex {
+    fn default() -> Self {
+        Self::new(&[], &[])
+    }
 }
 
 /// The identities pinned at the addresses that `matches` accepts.
@@ -51,19 +131,91 @@ fn pinned_ids(pins: &[SeedPeerPin], matches: impl Fn(SocketAddr) -> bool) -> Has
 
 impl SeedIndex {
     pub(crate) fn new(bootstrap_nodes: &[SocketAddr], pins: &'static [SeedPeerPin]) -> Self {
-        let addrs: HashSet<SocketAddr> = bootstrap_nodes
-            .iter()
-            .copied()
-            .map(normalize_v4_mapped_addr)
-            .collect();
         let mut index = Self {
-            ips: addrs.iter().map(SocketAddr::ip).collect(),
-            addrs,
+            addrs: HashSet::new(),
+            ips: HashSet::new(),
             ids: HashSet::new(),
             pins,
+            canonical_ips: canonical_host_ips(pins),
+            seed_host_ips: HashSet::new(),
         };
-        index.ids = pinned_ids(pins, |addr| index.is_seed_addr(addr));
+        index.extend_bootstrap(bootstrap_nodes, pins);
         index
+    }
+
+    pub(crate) fn extend_bootstrap(
+        &mut self,
+        bootstrap_nodes: &[SocketAddr],
+        pins: &'static [SeedPeerPin],
+    ) {
+        if self.pins.is_empty() && !pins.is_empty() {
+            self.pins = pins;
+            self.canonical_ips = canonical_host_ips(pins);
+            // Recompute canonical seed host IPs under the newly attached pins.
+            self.seed_host_ips = self
+                .addrs
+                .iter()
+                .filter(|addr| SEED_PORTS.contains(&addr.port()))
+                .map(|addr| {
+                    let ip = addr.ip();
+                    self.canonical_ips.get(&ip).copied().unwrap_or(ip)
+                })
+                .collect();
+        }
+        for &raw in bootstrap_nodes {
+            let norm = normalize_v4_mapped_addr(raw);
+            self.addrs.insert(norm);
+            self.ips.insert(norm.ip());
+            if SEED_PORTS.contains(&norm.port()) {
+                let ip = norm.ip();
+                let canon = self.canonical_ips.get(&ip).copied().unwrap_or(ip);
+                self.seed_host_ips.insert(canon);
+            }
+        }
+        self.ids = pinned_ids(self.pins, |addr| self.is_seed_addr(addr));
+    }
+
+    /// Canonical physical host IP for a configured seed address on a seed port
+    /// (`:443` or `:5483`). Returns `None` for non-seed ports or IPs that are
+    /// not configured bootstrap seeds.
+    pub(crate) fn seed_host_key(&self, addr: SocketAddr) -> Option<IpAddr> {
+        let norm = normalize_v4_mapped_addr(addr);
+        if !SEED_PORTS.contains(&norm.port()) {
+            return None;
+        }
+        let canon = self
+            .canonical_ips
+            .get(&norm.ip())
+            .copied()
+            .unwrap_or(norm.ip());
+        self.seed_host_ips.contains(&canon).then_some(canon)
+    }
+
+    /// Whether `a` and `b` refer to the same physical configured seed host
+    /// (exact normalized match, `:443`/`:5483` on the same configured seed IP,
+    /// or dual-stack IPs linked by `pins` for a configured seed host).
+    pub(crate) fn same_seed_host(&self, a: SocketAddr, b: SocketAddr) -> bool {
+        let a = normalize_v4_mapped_addr(a);
+        let b = normalize_v4_mapped_addr(b);
+        if a == b {
+            return true;
+        }
+        match (self.seed_host_key(a), self.seed_host_key(b)) {
+            (Some(ha), Some(hb)) => ha == hb,
+            _ => false,
+        }
+    }
+
+    /// Whether `a` and `b` refer to the same seed listener (exact normalized
+    /// match, or dual-stack addresses on the same configured seed host and the
+    /// same seed port).
+    pub(crate) fn same_seed_listener(&self, a: SocketAddr, b: SocketAddr) -> bool {
+        let a = normalize_v4_mapped_addr(a);
+        let b = normalize_v4_mapped_addr(b);
+        if a == b {
+            return true;
+        }
+        a.port() == b.port() && self.same_seed_host(a, b)
     }
 
     pub(crate) fn is_seed_addr(&self, addr: SocketAddr) -> bool {
@@ -97,6 +249,7 @@ impl SeedIndex {
             .iter()
             .filter(|pin| pin.expected_peer_ids.iter().any(|id| **id == peer_id.0))
             .filter_map(|pin| pin.addr.parse::<SocketAddr>().ok())
+            .map(normalize_v4_mapped_addr)
             .filter(|addr| self.is_seed_addr(*addr))
             .collect();
         if let Some(remote) = remote
@@ -107,30 +260,86 @@ impl SeedIndex {
         }
         addrs
     }
+
+    fn host_of(&self, peer_id: &PeerId, remote: Option<SocketAddr>) -> SeedHost {
+        let mut seed_ips = self
+            .addrs_of(peer_id, remote)
+            .into_iter()
+            .filter(|addr| SEED_PORTS.contains(&addr.port()))
+            .map(|addr| {
+                let ip = addr.ip();
+                self.canonical_ips.get(&ip).copied().unwrap_or(ip)
+            });
+        match seed_ips.next() {
+            Some(first) => SeedHost::Ip(seed_ips.fold(first, IpAddr::min)),
+            None => SeedHost::Peer(*peer_id),
+        }
+    }
+
+    fn is_primary_port(&self, peer_id: &PeerId, remote: Option<SocketAddr>) -> bool {
+        if let Some(addr) = remote.map(normalize_v4_mapped_addr) {
+            if self.is_seed_addr(addr) {
+                return addr.port() == PRIMARY_SEED_PORT;
+            }
+        }
+        self.addrs_of(peer_id, remote)
+            .iter()
+            .any(|addr| addr.port() == PRIMARY_SEED_PORT)
+    }
 }
 
-/// One seed listener to dial: its dual-stack addresses, or one unpinned address.
+/// One physical seed host to dial: its `:443` dual-stack addresses followed by
+/// any `:5483` fallback addresses on the same host, or one custom-port address.
 pub(crate) type SeedDialUnit = Vec<SocketAddr>;
 
-/// Random dial order with every `:443` listener before the other ports.
+/// Random dial order with every `:443`-capable host before fallback-only hosts.
+/// Addresses on the same physical seed host collapse into one unit so a host is
+/// not dialled twice while preserving port and dual-stack fallback.
 pub(crate) fn seed_dial_units(
     addrs: &[SocketAddr],
     pins: &[SeedPeerPin],
 ) -> VecDeque<SeedDialUnit> {
-    let (port443, other): (Vec<_>, Vec<_>) = addrs.iter().copied().partition(|a| a.port() == 443);
-    let mut rng = rand::thread_rng();
-    let mut units = VecDeque::new();
-    for class in [port443, other] {
-        let (mut listeners, unpinned) = crate::Agent::group_bootstrap_addrs_by_pin(&class, pins);
-        listeners.extend(unpinned.into_iter().map(|addr| vec![addr]));
-        listeners.shuffle(&mut rng);
-        units.extend(listeners);
+    let canonical = canonical_host_ips(pins);
+    let mut host_order: Vec<DialHostKey> = Vec::new();
+    let mut by_host: HashMap<DialHostKey, Vec<SocketAddr>> = HashMap::new();
+
+    for &addr in addrs {
+        let norm = normalize_v4_mapped_addr(addr);
+        let key = dial_host_key(norm, &canonical);
+        let entry = by_host.entry(key).or_insert_with(|| {
+            host_order.push(key);
+            Vec::new()
+        });
+        if !entry.contains(&norm) {
+            entry.push(norm);
+        }
     }
+
+    let mut primary_units = Vec::new();
+    let mut fallback_units = Vec::new();
+    for key in host_order {
+        let mut unit = by_host.remove(&key).unwrap_or_default();
+        unit.sort_by_key(|addr| addr.port() != PRIMARY_SEED_PORT);
+        if is_443(&unit) {
+            primary_units.push(unit);
+        } else {
+            fallback_units.push(unit);
+        }
+    }
+
+    let mut rng = rand::thread_rng();
+    primary_units.shuffle(&mut rng);
+    fallback_units.shuffle(&mut rng);
+
+    let mut units = VecDeque::with_capacity(primary_units.len() + fallback_units.len());
+    units.extend(primary_units);
+    units.extend(fallback_units);
     units
 }
 
-/// Take the next batch: at most [`SEED_DIAL_BATCH`] listeners, no more than
-/// `needed`, and never `:443` together with another port.
+/// Take the next batch: at most [`SEED_DIAL_BATCH`] physical host units, no
+/// more than `needed`, keeping `:443`-capable host units separate from
+/// fallback-only units. Within each unit, Phase 2 stages `:443` before `:5483`.
 pub(crate) fn next_seed_batch(
     units: &mut VecDeque<SeedDialUnit>,
     needed: usize,
@@ -147,7 +356,8 @@ pub(crate) fn next_seed_batch(
 }
 
 fn is_443(unit: &SeedDialUnit) -> bool {
-    unit.first().is_some_and(|addr| addr.port() == 443)
+    unit.first()
+        .is_some_and(|addr| addr.port() == PRIMARY_SEED_PORT)
 }
 
 /// What one Phase 2 run did.
@@ -167,13 +377,18 @@ impl SeedDialReport {
 }
 
 /// One connected peer, as the shedding decision sees it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LinkedPeer {
     peer_id: PeerId,
     remote_addr: Option<SocketAddr>,
     seed: bool,
+    host: Option<SeedHost>,
+    primary_port: bool,
     admitted: bool,
+    /// Why shedding must not close this link.
     keep: Option<KeepReason>,
+    /// The `keep_reason` that `GET /network/status` shows for this link.
+    reported: Option<KeepReason>,
 }
 
 /// Why shedding leaves a seed link open.
@@ -194,6 +409,51 @@ impl KeepReason {
             Self::RelaySession => "relay_session",
         }
     }
+
+    const fn prefers_keeping(self) -> bool {
+        matches!(
+            self,
+            Self::OperatorPinned | Self::RelayHost | Self::RelaySession
+        )
+    }
+}
+
+/// What this node knows about one seed link when it decides whether to keep it.
+#[derive(Debug, Clone, Copy, Default)]
+struct KeepFacts {
+    operator_pinned: bool,
+    relay_host: bool,
+    relay_session: bool,
+    /// Some link to the same physical host, this one included, carries a relay
+    /// session.
+    host_has_relay_session: bool,
+    shed_recently: bool,
+}
+
+impl KeepFacts {
+    fn reported(self) -> Option<KeepReason> {
+        if self.operator_pinned {
+            Some(KeepReason::OperatorPinned)
+        } else if self.relay_host {
+            Some(KeepReason::RelayHost)
+        } else if self.relay_session {
+            Some(KeepReason::RelaySession)
+        } else if self.shed_recently {
+            Some(KeepReason::ShedRecently)
+        } else {
+            None
+        }
+    }
+
+    /// As [`Self::reported`], but a relay-host match does not protect a link
+    /// whose sibling on the same host is the one carrying the relay session.
+    fn shedding(self) -> Option<KeepReason> {
+        Self {
+            relay_host: self.relay_host && (self.relay_session || !self.host_has_relay_session),
+            ..self
+        }
+        .reported()
+    }
 }
 
 /// The seed links the last shedding check saw, for `GET /network/status`.
@@ -208,8 +468,10 @@ pub(crate) struct SeedLinksSnapshot {
     pub(crate) seeds: Vec<SeedLinkState>,
 }
 
-/// One connected seed link. Without a `keep_reason`, the link closes once the
-/// node has held enough admitted non-seed peers for the stability window.
+/// One connected seed link. Without a `keep_reason`, the link closes at a later
+/// check: as a duplicate of another link to the same host, or once the node has
+/// held enough admitted non-seed peers for the stability window. A `relay_host`
+/// link can also close when a sibling on that host carries the relay session.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct SeedLinkState {
     pub(crate) peer_id: String,
@@ -225,7 +487,7 @@ fn snapshot(peers: &[LinkedPeer], kept_all: Option<&'static str>) -> SeedLinksSn
         .map(|p| SeedLinkState {
             peer_id: hex::encode(p.peer_id.0),
             keep_reason: kept_all
-                .or(p.keep.map(KeepReason::as_str))
+                .or(p.reported.map(KeepReason::as_str))
                 .or(last.then_some("last_seed_link")),
         })
         .collect();
@@ -245,17 +507,132 @@ fn connected_seeds(peers: &[LinkedPeer]) -> usize {
     peers.iter().filter(|p| p.seed).count()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShedKind {
+    Duplicate(SeedHost),
+    Healthy,
+}
+
+/// Pick a redundant seed link when the node holds more than one connection to
+/// the same physical seed host (for example `:443` and `:5483` on one IP).
+///
+/// Hosts in `waiting_hosts` currently have an unadmitted `:443` link still
+/// within [`SHED_DUPLICATE_PRIMARY_WAIT`]; we protect that `:443` link and one
+/// sibling until the verdict arrives or the wait expires, while still shedding
+/// any 3rd+ duplicate link on the same host.
+fn duplicate_seed_link_to_shed<'a>(
+    peers: &'a [LinkedPeer],
+    waiting_hosts: &HashSet<SeedHost>,
+) -> Option<(&'a LinkedPeer, SeedHost)> {
+    let mut by_host: Vec<(SeedHost, Vec<&LinkedPeer>)> = Vec::new();
+    for peer in peers.iter().filter(|p| p.seed) {
+        let Some(host) = peer.host else {
+            continue;
+        };
+        if let Some((_, group)) = by_host.iter_mut().find(|(h, _)| *h == host) {
+            group.push(peer);
+        } else {
+            by_host.push((host, vec![peer]));
+        }
+    }
+
+    for (host, group) in by_host {
+        if group.len() < 2 {
+            continue;
+        }
+        if waiting_hosts.contains(&host) {
+            if group.len() == 2 {
+                continue;
+            }
+            let primary_waiting = group
+                .iter()
+                .copied()
+                .find(|p| p.primary_port && !p.admitted)
+                .map(|p| p.peer_id);
+            let best_sibling = group
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(_, p)| Some(p.peer_id) != primary_waiting)
+                .max_by_key(|(idx, p)| {
+                    (
+                        p.keep.is_some_and(KeepReason::prefers_keeping),
+                        p.admitted,
+                        p.primary_port,
+                        std::cmp::Reverse(*idx),
+                    )
+                })
+                .map(|(_, p)| p.peer_id);
+            if let Some(extra) = group
+                .iter()
+                .copied()
+                .filter(|p| {
+                    Some(p.peer_id) != primary_waiting
+                        && Some(p.peer_id) != best_sibling
+                        && p.keep.is_none()
+                })
+                .min_by_key(|p| (p.admitted, p.primary_port))
+            {
+                return Some((extra, host));
+            }
+            continue;
+        }
+        let survivor = group
+            .iter()
+            .copied()
+            .enumerate()
+            .max_by_key(|(idx, p)| {
+                (
+                    p.keep.is_some_and(KeepReason::prefers_keeping),
+                    p.admitted,
+                    p.primary_port,
+                    std::cmp::Reverse(*idx),
+                )
+            })
+            .map(|(_, p)| p)?;
+        if let Some(duplicate) = group
+            .iter()
+            .copied()
+            .filter(|p| p.peer_id != survivor.peer_id && p.keep.is_none())
+            .min_by_key(|p| (p.admitted, p.primary_port))
+        {
+            return Some((duplicate, host));
+        }
+    }
+    None
+}
+
 /// The seed link to close now, if any. `healthy_for` is how long the node has
-/// held enough admitted non-seed peers. Always keeps at least one seed link to
-/// avoid permanent islands and preserve Tier 1 coordinator hints (#2892).
-fn seed_link_to_shed(peers: &[LinkedPeer], healthy_for: Duration) -> Option<&LinkedPeer> {
+/// held enough admitted non-seed peers. Duplicate links to the same physical
+/// seed host are shed immediately (leaving one link to that host open); excess
+/// distinct seed hosts always keep at least one seed link to avoid permanent
+/// islands and preserve Tier 1 coordinator hints (#2892).
+fn seed_link_to_shed_with_wait<'a>(
+    peers: &'a [LinkedPeer],
+    healthy_for: Duration,
+    waiting_hosts: &HashSet<SeedHost>,
+) -> Option<(&'a LinkedPeer, ShedKind)> {
+    if let Some((duplicate, host)) = duplicate_seed_link_to_shed(peers, waiting_hosts) {
+        return Some((duplicate, ShedKind::Duplicate(host)));
+    }
     if healthy_for < SHED_STABILITY_WINDOW
         || admitted_non_seed_peers(peers) < SHED_MIN_NON_SEED_PEERS
         || connected_seeds(peers) <= 1
     {
         return None;
     }
-    peers.iter().find(|p| p.seed && p.keep.is_none())
+    peers
+        .iter()
+        .filter(|p| {
+            p.seed && p.keep.is_none() && !p.host.is_some_and(|h| waiting_hosts.contains(&h))
+        })
+        .min_by_key(|p| (p.admitted, p.primary_port))
+        .map(|p| (p, ShedKind::Healthy))
+}
+
+#[cfg(test)]
+fn seed_link_to_shed(peers: &[LinkedPeer], healthy_for: Duration) -> Option<&LinkedPeer> {
+    seed_link_to_shed_with_wait(peers, healthy_for, &HashSet::new()).map(|(p, _)| p)
 }
 
 /// The connected peers that may host this node's relay address `relay`.
@@ -303,32 +680,44 @@ async fn linked_peers(
         .relay_public_addr()
         .map(|relay| relay_hosts(relay.ip(), &origins, pins))
         .unwrap_or_default();
-    let mut peers = Vec::with_capacity(origins.len());
+    let mut seed_meta = Vec::with_capacity(origins.len());
+    let mut hosts_with_relay_session: HashSet<SeedHost> = HashSet::new();
     for origin in &origins {
-        let peer_id = origin.peer_id;
         let seed = seeds.is_seed_origin(origin);
-        let keep = if !seed {
-            None
-        } else if network.config().pinned_bootstrap_peers.contains(&peer_id.0) {
-            Some(KeepReason::OperatorPinned)
-        } else if relay_hosts.contains(&peer_id) {
-            Some(KeepReason::RelayHost)
-        } else if network.carries_relay_session(&peer_id).await {
-            Some(KeepReason::RelaySession)
-        } else if recently_shed
-            .get(&peer_id)
-            .is_some_and(|at| at.elapsed() < SHED_RETRY_INTERVAL)
-        {
-            Some(KeepReason::ShedRecently)
+        let host = seed.then(|| seeds.host_of(&origin.peer_id, origin.remote_addr));
+        let carries_relay = seed && network.carries_relay_session(&origin.peer_id).await;
+        if carries_relay {
+            if let Some(h) = host {
+                hosts_with_relay_session.insert(h);
+            }
+        }
+        seed_meta.push((seed, host, carries_relay));
+    }
+    let mut peers = Vec::with_capacity(origins.len());
+    for (origin, (seed, host, carries_relay)) in origins.iter().zip(seed_meta) {
+        let peer_id = origin.peer_id;
+        let facts = if seed {
+            KeepFacts {
+                operator_pinned: network.config().pinned_bootstrap_peers.contains(&peer_id.0),
+                relay_host: relay_hosts.contains(&peer_id),
+                relay_session: carries_relay,
+                host_has_relay_session: host.is_some_and(|h| hosts_with_relay_session.contains(&h)),
+                shed_recently: recently_shed
+                    .get(&peer_id)
+                    .is_some_and(|at| at.elapsed() < SHED_RETRY_INTERVAL),
+            }
         } else {
-            None
+            KeepFacts::default()
         };
         peers.push(LinkedPeer {
             peer_id,
             remote_addr: origin.remote_addr,
             seed,
+            host,
+            primary_port: seed && seeds.is_primary_port(&peer_id, origin.remote_addr),
             admitted: network.is_peer_admitted(&peer_id).await,
-            keep,
+            keep: facts.shedding(),
+            reported: facts.reported(),
         });
     }
     peers
@@ -339,9 +728,55 @@ async fn linked_peers(
 struct SeedShedder {
     healthy_since: Option<Instant>,
     recently_shed: HashMap<PeerId, Instant>,
+    /// When a host first presented a duplicate pair with an unadmitted `:443`,
+    /// bounding `waiting_for_primary` to [`SHED_DUPLICATE_PRIMARY_WAIT`].
+    primary_wait_since: HashMap<SeedHost, Instant>,
+    /// Peers shed as same-host duplicates, keyed by host so their shed blocks
+    /// clear immediately if that host's surviving link dies.
+    duplicate_shed_by_host: HashMap<SeedHost, Vec<PeerId>>,
+    /// Peers shed by normal healthy shedding, unblocked when non-seed peers
+    /// drop below [`SHED_MIN_NON_SEED_PEERS`] without disturbing duplicate-host
+    /// blocks on hosts that still hold a live seed link.
+    healthy_shed_peers: HashSet<PeerId>,
+    /// Hosts intentionally shed down to zero links by normal healthy shedding.
+    normal_shed_hosts: HashSet<SeedHost>,
 }
 
 impl SeedShedder {
+    /// Compute the hosts currently inside their bounded
+    /// [`SHED_DUPLICATE_PRIMARY_WAIT`] grace period for an unadmitted `:443`.
+    fn primary_waiting_hosts(&mut self, peers: &[LinkedPeer]) -> HashSet<SeedHost> {
+        let now = Instant::now();
+        let mut counts: HashMap<SeedHost, (usize, bool)> = HashMap::new();
+        for peer in peers.iter().filter(|p| p.seed) {
+            let Some(host) = peer.host else {
+                continue;
+            };
+            let entry = counts.entry(host).or_insert((0, false));
+            entry.0 += 1;
+            if peer.primary_port && !peer.admitted {
+                entry.1 = true;
+            }
+        }
+        let active: HashSet<SeedHost> = counts
+            .into_iter()
+            .filter_map(|(host, (count, has_unadmitted_primary))| {
+                (count >= 2 && has_unadmitted_primary).then_some(host)
+            })
+            .collect();
+        self.primary_wait_since
+            .retain(|host, _| active.contains(host));
+
+        let mut waiting = HashSet::new();
+        for host in active {
+            let since = *self.primary_wait_since.entry(host).or_insert(now);
+            if now.saturating_duration_since(since) < SHED_DUPLICATE_PRIMARY_WAIT {
+                waiting.insert(host);
+            }
+        }
+        waiting
+    }
+
     /// Close at most one unneeded seed link, and record the links left open.
     async fn check(
         &mut self,
@@ -357,12 +792,15 @@ impl SeedShedder {
             .filter(|p| Some(p.peer_id) != shed)
             .collect();
         for peer in &open {
+            if let Some(host) = peer.host {
+                self.normal_shed_hosts.remove(&host);
+            }
             network.unblock_reconnected_seed(&peer.peer_id).await;
         }
         network.record_seed_links(snapshot(&open, None));
     }
 
-    /// Close the seed link [`seed_link_to_shed`] picks, if any; returns it.
+    /// Close the seed link [`seed_link_to_shed_with_wait`] picks, if any; returns it.
     async fn shed_one(
         &mut self,
         network: &NetworkNode,
@@ -370,15 +808,57 @@ impl SeedShedder {
         peers: &[LinkedPeer],
         stop: &CancellationToken,
     ) -> Option<PeerId> {
+        let now = Instant::now();
         let non_seed_peers = admitted_non_seed_peers(peers);
-        if connected_seeds(peers) == 0 || non_seed_peers < SHED_MIN_NON_SEED_PEERS {
-            network.clear_shed_seed_links().await;
-        }
+        let was_healthy = self.healthy_since.is_some();
         if non_seed_peers < SHED_MIN_NON_SEED_PEERS {
             self.healthy_since = None;
-            return None;
         }
-        for (peer, reason) in peers.iter().filter_map(|p| p.keep.map(|keep| (p, keep))) {
+        if connected_seeds(peers) == 0 {
+            network.clear_shed_seed_links().await;
+            for shed_peers in self.duplicate_shed_by_host.drain().map(|(_, ids)| ids) {
+                for shed_peer in shed_peers {
+                    self.recently_shed.remove(&shed_peer);
+                }
+            }
+            self.healthy_shed_peers.clear();
+            self.normal_shed_hosts.clear();
+        } else {
+            if was_healthy && non_seed_peers < SHED_MIN_NON_SEED_PEERS {
+                for shed_peer in self.healthy_shed_peers.drain() {
+                    network.clear_shed_seed_link(&shed_peer).await;
+                }
+                self.normal_shed_hosts.clear();
+            }
+            // If a host whose duplicate `:5483` was shed later loses its
+            // surviving `:443` link (without us having intentionally shed that
+            // whole host while healthy), unblock its duplicate fallback at once.
+            let connected_hosts: HashSet<SeedHost> = peers
+                .iter()
+                .filter(|p| p.seed)
+                .filter_map(|p| p.host)
+                .collect();
+            let lost_hosts: Vec<SeedHost> = self
+                .duplicate_shed_by_host
+                .keys()
+                .copied()
+                .filter(|host| {
+                    !connected_hosts.contains(host) && !self.normal_shed_hosts.contains(host)
+                })
+                .collect();
+            for host in lost_hosts {
+                if let Some(shed_peers) = self.duplicate_shed_by_host.remove(&host) {
+                    for shed_peer in shed_peers {
+                        self.recently_shed.remove(&shed_peer);
+                        network.clear_shed_seed_link(&shed_peer).await;
+                    }
+                }
+            }
+        }
+        for (peer, reason) in peers
+            .iter()
+            .filter_map(|p| p.keep.and(p.reported).map(|reason| (p, reason)))
+        {
             tracing::debug!(
                 target: "x0x::connect",
                 peer_id_prefix = %crate::network::hex_prefix(&peer.peer_id.0, 4),
@@ -386,16 +866,48 @@ impl SeedShedder {
                 "keeping a bootstrap seed link"
             );
         }
-        let since = *self.healthy_since.get_or_insert_with(Instant::now);
-        let peer = seed_link_to_shed(peers, since.elapsed())?;
+        let healthy_for = if non_seed_peers >= SHED_MIN_NON_SEED_PEERS {
+            now.saturating_duration_since(*self.healthy_since.get_or_insert(now))
+        } else {
+            Duration::ZERO
+        };
+        let waiting_hosts = self.primary_waiting_hosts(peers);
+        let (peer, kind) = seed_link_to_shed_with_wait(peers, healthy_for, &waiting_hosts)?;
         let peer_id = peer.peer_id;
+        let peer_host = peer.host;
         if stop.is_cancelled() {
             return None;
         }
         let addrs = seeds.addrs_of(&peer_id, peer.remote_addr);
         match network.shed_seed_link(&peer_id, &addrs).await {
             Ok(()) => {
-                self.recently_shed.insert(peer_id, Instant::now());
+                self.recently_shed.insert(peer_id, now);
+                match kind {
+                    ShedKind::Duplicate(host) => {
+                        self.healthy_shed_peers.remove(&peer_id);
+                        let entry = self.duplicate_shed_by_host.entry(host).or_default();
+                        if !entry.contains(&peer_id) {
+                            entry.push(peer_id);
+                        }
+                    }
+                    ShedKind::Healthy => {
+                        self.healthy_shed_peers.insert(peer_id);
+                        if let Some(host) = peer_host {
+                            if let Some(entry) = self.duplicate_shed_by_host.get_mut(&host) {
+                                entry.retain(|id| *id != peer_id);
+                                if entry.is_empty() {
+                                    self.duplicate_shed_by_host.remove(&host);
+                                }
+                            }
+                            let host_still_connected = peers
+                                .iter()
+                                .any(|p| p.seed && p.peer_id != peer_id && p.host == Some(host));
+                            if !host_still_connected {
+                                self.normal_shed_hosts.insert(host);
+                            }
+                        }
+                    }
+                }
                 tracing::info!(
                     target: "x0x::connect",
                     peer_id_prefix = %crate::network::hex_prefix(&peer_id.0, 4),
@@ -422,12 +934,16 @@ async fn record_kept_seed_links(network: &NetworkNode, seeds: &SeedIndex, reason
     let origins = network.connected_peer_origins().await;
     let mut peers = Vec::with_capacity(origins.len());
     for origin in &origins {
+        let seed = seeds.is_seed_origin(origin);
         peers.push(LinkedPeer {
             peer_id: origin.peer_id,
             remote_addr: origin.remote_addr,
-            seed: seeds.is_seed_origin(origin),
+            seed,
+            host: seed.then(|| seeds.host_of(&origin.peer_id, origin.remote_addr)),
+            primary_port: seed && seeds.is_primary_port(&origin.peer_id, origin.remote_addr),
             admitted: network.is_peer_admitted(&origin.peer_id).await,
             keep: None,
+            reported: None,
         });
     }
     network.record_seed_links(snapshot(&peers, Some(reason)));
@@ -502,8 +1018,11 @@ mod tests {
             peer_id: peer(n),
             remote_addr: None,
             seed,
+            host: seed.then(|| SeedHost::Peer(peer(n))),
+            primary_port: false,
             admitted: true,
             keep: None,
+            reported: None,
         }
     }
 
@@ -601,12 +1120,93 @@ mod tests {
             sa("203.0.113.10:443"),
             sa("192.0.2.1:443"),
             sa("[2001:db8::10]:443"),
+            sa("198.51.100.7:5483"),
         ];
         let units = seed_dial_units(&addrs, PINS);
         assert_eq!(units.len(), 3);
-        assert!(units.iter().take(2).flatten().all(|a| a.port() == 443));
-        assert!(units.contains(&vec![sa("203.0.113.10:443"), sa("[2001:db8::10]:443")]));
-        assert_eq!(units[2], vec![sa("203.0.113.10:5483")]);
+        assert!(units.iter().take(2).all(is_443));
+        assert!(units.contains(&vec![
+            sa("203.0.113.10:443"),
+            sa("[2001:db8::10]:443"),
+            sa("203.0.113.10:5483"),
+        ]));
+        assert!(units.contains(&vec![sa("192.0.2.1:443")]));
+        assert_eq!(units[2], vec![sa("198.51.100.7:5483")]);
+    }
+
+    #[test]
+    fn seed_dial_units_deduplicates_443_and_5483_per_ip_and_preserves_fallback() {
+        let addrs = [
+            sa("203.0.113.10:5483"),
+            sa("203.0.113.10:443"),
+            sa("[::ffff:203.0.113.10]:443"),
+            sa("198.51.100.20:443"),
+            sa("198.51.100.20:5483"),
+            sa("[2001:db8::20]:5483"),
+            sa("[2001:db8::20]:443"),
+        ];
+        let units = seed_dial_units(&addrs, &[]);
+        assert_eq!(units.len(), 3, "one unit per distinct host IP");
+        assert!(units.contains(&vec![sa("203.0.113.10:443"), sa("203.0.113.10:5483")]));
+        assert!(units.contains(&vec![sa("198.51.100.20:443"), sa("198.51.100.20:5483"),]));
+        assert!(units.contains(&vec![sa("[2001:db8::20]:443"), sa("[2001:db8::20]:5483"),]));
+
+        let custom = [sa("127.0.0.1:41000"), sa("127.0.0.1:41001")];
+        let custom_units = seed_dial_units(&custom, &[]);
+        assert_eq!(
+            custom_units.len(),
+            2,
+            "custom non-seed ports on loopback stay distinct"
+        );
+    }
+
+    #[test]
+    fn default_bootstrap_peers_collapse_to_one_unit_per_physical_host() {
+        let addrs: Vec<SocketAddr> = crate::network::DEFAULT_BOOTSTRAP_PEERS
+            .iter()
+            .map(|s| sa(s))
+            .collect();
+        let units = seed_dial_units(&addrs, crate::network::SEED_PEER_ID_PINS);
+        assert_eq!(units.len(), 4, "16 default seed rows span 4 physical hosts");
+        for unit in &units {
+            assert_eq!(
+                unit.len(),
+                4,
+                "each host unit carries dual-stack :443 then dual-stack :5483 fallback"
+            );
+            assert!(unit[..2].iter().all(|a| a.port() == 443));
+            assert!(unit[2..].iter().all(|a| a.port() == 5483));
+            assert!(unit[..2].iter().any(SocketAddr::is_ipv4));
+            assert!(unit[..2].iter().any(SocketAddr::is_ipv6));
+            assert!(unit[2..].iter().any(SocketAddr::is_ipv4));
+            assert!(unit[2..].iter().any(SocketAddr::is_ipv6));
+        }
+    }
+
+    #[test]
+    fn same_seed_host_handles_ports_mapped_v4_dual_stack_and_custom_ports() {
+        let index = SeedIndex::new(
+            &[
+                sa("203.0.113.10:443"),
+                sa("203.0.113.10:5483"),
+                sa("198.51.100.20:443"),
+                sa("127.0.0.1:41000"),
+                sa("127.0.0.1:41001"),
+            ],
+            PINS,
+        );
+        assert!(index.same_seed_host(sa("203.0.113.10:443"), sa("203.0.113.10:5483")));
+        assert!(index.same_seed_host(sa("[::ffff:203.0.113.10]:443"), sa("203.0.113.10:5483")));
+        assert!(index.same_seed_host(sa("203.0.113.10:443"), sa("[2001:db8::10]:5483")));
+        assert!(index.same_seed_listener(sa("203.0.113.10:443"), sa("[2001:db8::10]:443")));
+        assert!(!index.same_seed_listener(sa("203.0.113.10:443"), sa("203.0.113.10:5483")));
+        assert!(!index.same_seed_host(sa("203.0.113.10:443"), sa("198.51.100.20:443")));
+        assert!(!index.same_seed_host(sa("127.0.0.1:41000"), sa("127.0.0.1:41001")));
+        assert!(!index.same_seed_host(sa("127.0.0.1:443"), sa("127.0.0.1:41000")));
+        assert!(
+            !index.same_seed_host(sa("198.51.100.99:443"), sa("198.51.100.99:5483")),
+            "unrelated non-seed peers sharing an IP on ports 443 and 5483 must not collapse"
+        );
     }
 
     #[test]
@@ -939,6 +1539,7 @@ mod tests {
         peers[0].admitted = false;
         peers.push(LinkedPeer {
             keep: Some(KeepReason::ShedRecently),
+            reported: Some(KeepReason::ShedRecently),
             ..linked(100, true)
         });
         peers.push(linked(101, true));
@@ -971,7 +1572,7 @@ mod tests {
             Some("shed_recently"),
             "a specific reason outranks last_seed_link"
         );
-        peers.last_mut().unwrap().keep = None;
+        peers.last_mut().unwrap().reported = None;
         assert_eq!(
             snapshot(&peers, None).seeds[0].keep_reason,
             Some("last_seed_link")
@@ -998,5 +1599,597 @@ mod tests {
         assert!(report(3, 5).can_continue());
         assert!(!report(0, 5).can_continue());
         assert!(!report(8, 0).can_continue());
+    }
+
+    fn seed_linked(
+        index: &SeedIndex,
+        peer_id: PeerId,
+        remote: Option<SocketAddr>,
+        keep: Option<KeepReason>,
+    ) -> LinkedPeer {
+        LinkedPeer {
+            peer_id,
+            remote_addr: remote,
+            seed: true,
+            host: Some(index.host_of(&peer_id, remote)),
+            primary_port: index.is_primary_port(&peer_id, remote),
+            admitted: true,
+            keep,
+            reported: keep,
+        }
+    }
+
+    #[test]
+    fn status_reports_relay_host_while_shedding_still_drops_the_sibling_link() {
+        let index = SeedIndex::new(&[sa("203.0.113.10:443"), sa("203.0.113.10:5483")], PINS);
+        let session = KeepFacts {
+            relay_host: true,
+            relay_session: true,
+            host_has_relay_session: true,
+            ..KeepFacts::default()
+        };
+        let sibling = KeepFacts {
+            relay_session: false,
+            ..session
+        };
+        let link = |id, addr, facts: KeepFacts| LinkedPeer {
+            reported: facts.reported(),
+            ..seed_linked(&index, PeerId(id), Some(sa(addr)), facts.shedding())
+        };
+        let reasons = |peers: &[LinkedPeer]| -> Vec<Option<&'static str>> {
+            snapshot(peers, None)
+                .seeds
+                .iter()
+                .map(|s| s.keep_reason)
+                .collect()
+        };
+
+        // The session is on :5483, so only the suppressed relay-host match can
+        // make the preferred :443 link the one that closes.
+        let peers = [
+            link(SEED_443, "203.0.113.10:443", sibling),
+            link(SEED_5483, "203.0.113.10:5483", session),
+        ];
+        assert_eq!(reasons(&peers), [Some("relay_host"), Some("relay_host")]);
+        assert_eq!(shed_pick(&peers, Duration::ZERO), Some(PeerId(SEED_443)));
+
+        // A sibling that came back inside the cooldown survives, and still
+        // reports relay_host rather than shed_recently.
+        let returned = KeepFacts {
+            shed_recently: true,
+            ..sibling
+        };
+        let peers = [
+            link(SEED_443, "203.0.113.10:443", returned),
+            link(SEED_5483, "203.0.113.10:5483", session),
+        ];
+        assert_eq!(shed_pick(&peers, Duration::ZERO), None);
+        assert_eq!(reasons(&peers), [Some("relay_host"), Some("relay_host")]);
+
+        // Without a session on the host, the relay-host match protects both.
+        let host_only = KeepFacts {
+            host_has_relay_session: false,
+            ..sibling
+        };
+        let peers = [
+            link(SEED_443, "203.0.113.10:443", host_only),
+            link(SEED_5483, "203.0.113.10:5483", host_only),
+        ];
+        assert_eq!(shed_pick(&peers, Duration::ZERO), None);
+
+        let session_only = KeepFacts {
+            relay_host: false,
+            ..session
+        };
+        assert_eq!(session_only.reported(), Some(KeepReason::RelaySession));
+    }
+
+    #[test]
+    fn duplicate_host_ports_are_shed_preferring_primary_port_even_below_non_seed_threshold() {
+        let bootstrap = [
+            sa("142.93.199.50:443"),
+            sa("[2604:a880:400:d1:0:3:7db3:f001]:443"),
+            sa("142.93.199.50:5483"),
+            sa("[2604:a880:400:d1:0:3:7db3:f001]:5483"),
+            sa("147.182.234.192:443"),
+            sa("147.182.234.192:5483"),
+            sa("152.42.210.67:443"),
+            sa("170.64.176.102:443"),
+        ];
+        let index = SeedIndex::new(&bootstrap, crate::network::SEED_PEER_ID_PINS);
+        let nyc_443 = peer(10);
+        let nyc_5483 = peer(11);
+        let sfo_443 = peer(12);
+        let sfo_5483 = peer(13);
+        let sgp_443 = peer(14);
+        let syd_443 = peer(15);
+
+        // 6 seed connections across 4 physical hosts, with only 3 non-seed peers
+        // (< SHED_MIN_NON_SEED_PEERS) and :5483 listed before :443 on NYC.
+        let mut peers: Vec<LinkedPeer> = (1..=3).map(|n| linked(n, false)).collect();
+        peers.extend([
+            seed_linked(
+                &index,
+                nyc_5483,
+                Some(sa("[2604:a880:400:d1:0:3:7db3:f001]:5483")),
+                None,
+            ),
+            seed_linked(&index, nyc_443, Some(sa("142.93.199.50:443")), None),
+            seed_linked(&index, sfo_443, Some(sa("147.182.234.192:443")), None),
+            seed_linked(&index, sfo_5483, Some(sa("147.182.234.192:5483")), None),
+            seed_linked(&index, sgp_443, Some(sa("152.42.210.67:443")), None),
+            seed_linked(&index, syd_443, Some(sa("170.64.176.102:443")), None),
+        ]);
+
+        // Sheds NYC :5483 even though it was listed first and connected over IPv6.
+        assert_eq!(shed_pick(&peers, Duration::ZERO), Some(nyc_5483));
+        peers.retain(|p| p.peer_id != nyc_5483);
+
+        // Sheds SFO :5483 next.
+        assert_eq!(shed_pick(&peers, Duration::ZERO), Some(sfo_5483));
+        peers.retain(|p| p.peer_id != sfo_5483);
+
+        // 4 distinct hosts remain; below SHED_MIN_NON_SEED_PEERS nothing else sheds.
+        assert_eq!(connected_seeds(&peers), 4);
+        assert_eq!(shed_pick(&peers, Duration::ZERO), None);
+    }
+
+    #[test]
+    fn duplicate_host_shedding_respects_keep_reasons_and_port_fallback() {
+        let index = SeedIndex::new(
+            &[
+                sa("203.0.113.10:443"),
+                sa("203.0.113.10:5483"),
+                sa("198.51.100.20:5483"),
+            ],
+            PINS,
+        );
+        let p443 = PeerId(SEED_443);
+        let p5483 = PeerId(SEED_5483);
+
+        // Active relay session on :5483 keeps :5483 and sheds duplicate :443.
+        let peers = vec![
+            seed_linked(&index, p443, Some(sa("203.0.113.10:443")), None),
+            seed_linked(
+                &index,
+                p5483,
+                Some(sa("203.0.113.10:5483")),
+                Some(KeepReason::RelaySession),
+            ),
+        ];
+        assert_eq!(shed_pick(&peers, Duration::ZERO), Some(p443));
+
+        // Recently-shed anti-flap cooldown on :5483 must not drop primary :443.
+        let peers = vec![
+            seed_linked(&index, p443, Some(sa("203.0.113.10:443")), None),
+            seed_linked(
+                &index,
+                p5483,
+                Some(sa("203.0.113.10:5483")),
+                Some(KeepReason::ShedRecently),
+            ),
+        ];
+        assert_eq!(shed_pick(&peers, Duration::ZERO), None);
+
+        // When waiting window is active, keep both; when expired (empty
+        // waiting_hosts), drop the unadmitted :443 and keep admitted :5483.
+        let mut waiting = seed_linked(&index, p443, Some(sa("203.0.113.10:443")), None);
+        waiting.admitted = false;
+        let peers = vec![
+            waiting,
+            seed_linked(&index, p5483, Some(sa("203.0.113.10:5483")), None),
+        ];
+        let waiting_set = HashSet::from([index.host_of(&p443, Some(sa("203.0.113.10:443")))]);
+        assert_eq!(
+            seed_link_to_shed_with_wait(&peers, Duration::ZERO, &waiting_set),
+            None
+        );
+        assert_eq!(shed_pick(&peers, Duration::ZERO), Some(p443));
+
+        // Port fallback: if :443 is absent, lone :5483 is preserved as last seed.
+        let mut peers: Vec<LinkedPeer> = (1..=6).map(|n| linked(n, false)).collect();
+        peers.push(seed_linked(
+            &index,
+            p5483,
+            Some(sa("203.0.113.10:5483")),
+            None,
+        ));
+        assert_eq!(shed_pick(&peers, SHED_STABILITY_WINDOW), None);
+
+        // Distinct IPs: healthy shedding drops unadmitted :443 before admitted :5483.
+        let mut peers: Vec<LinkedPeer> = (1..=6).map(|n| linked(n, false)).collect();
+        let mut unadmitted_443 = seed_linked(&index, p443, Some(sa("203.0.113.10:443")), None);
+        unadmitted_443.admitted = false;
+        let other_5483 = peer(77);
+        peers.push(unadmitted_443);
+        peers.push(seed_linked(
+            &index,
+            other_5483,
+            Some(sa("198.51.100.20:5483")),
+            None,
+        ));
+        assert_eq!(
+            shed_pick(&peers, SHED_STABILITY_WINDOW),
+            Some(p443),
+            "normal shedding must drop an unadmitted :443 before an admitted :5483"
+        );
+
+        // Distinct IPs: when both are admitted, healthy shedding drops :5483 before :443.
+        let mut peers: Vec<LinkedPeer> = (1..=6).map(|n| linked(n, false)).collect();
+        peers.push(seed_linked(
+            &index,
+            p443,
+            Some(sa("203.0.113.10:443")),
+            None,
+        ));
+        peers.push(seed_linked(
+            &index,
+            other_5483,
+            Some(sa("198.51.100.20:5483")),
+            None,
+        ));
+        assert_eq!(shed_pick(&peers, SHED_STABILITY_WINDOW), Some(other_5483));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_primary_is_bounded_and_never_drops_admitted_5483_while_waiting() {
+        let index = SeedIndex::new(&[sa("203.0.113.10:443"), sa("203.0.113.10:5483")], PINS);
+        let p443 = PeerId(SEED_443);
+        let p5483 = PeerId(SEED_5483);
+
+        let mut waiting_443 = seed_linked(&index, p443, Some(sa("203.0.113.10:443")), None);
+        waiting_443.admitted = false;
+        let admitted_5483 = seed_linked(&index, p5483, Some(sa("203.0.113.10:5483")), None);
+
+        // Healthy node (>= 6 non-seed peers for SHED_STABILITY_WINDOW) holding
+        // unadmitted :443 and admitted :5483 on the same host.
+        let mut peers: Vec<LinkedPeer> = (1..=SHED_MIN_NON_SEED_PEERS as u8)
+            .map(|n| linked(n, false))
+            .collect();
+        peers.push(waiting_443);
+        peers.push(admitted_5483);
+
+        let mut shedder = SeedShedder::default();
+        let waiting = shedder.primary_waiting_hosts(&peers);
+        assert_eq!(
+            seed_link_to_shed_with_wait(&peers, SHED_STABILITY_WINDOW, &waiting),
+            None,
+            "during bounded wait, neither link drops (and normal shedding must not drop admitted :5483)"
+        );
+
+        // When both :443 and :5483 are still pending admission, neither drops
+        // during the bounded wait.
+        let mut pending_5483 = admitted_5483;
+        pending_5483.admitted = false;
+        let both_pending = vec![waiting_443, pending_5483];
+        let waiting_both = shedder.primary_waiting_hosts(&both_pending);
+        assert_eq!(
+            seed_link_to_shed_with_wait(&both_pending, Duration::ZERO, &waiting_both),
+            None
+        );
+
+        // Even with a 3rd duplicate on that host during the wait, the extra
+        // duplicate is still shed while keeping waiting :443 and admitted :5483.
+        let mut peers_with_extra = peers.clone();
+        let extra = seed_linked(&index, peer(88), Some(sa("203.0.113.10:5483")), None);
+        peers_with_extra.push(extra);
+        let waiting_extra = shedder.primary_waiting_hosts(&peers_with_extra);
+        assert_eq!(
+            seed_link_to_shed_with_wait(&peers_with_extra, Duration::ZERO, &waiting_extra)
+                .map(|(p, _)| p.peer_id),
+            Some(peer(88))
+        );
+
+        // Once SHED_DUPLICATE_PRIMARY_WAIT expires without :443 admitting, the
+        // stuck unadmitted :443 is shed and admitted :5483 is kept.
+        tokio::time::advance(SHED_DUPLICATE_PRIMARY_WAIT).await;
+        let waiting_expired = shedder.primary_waiting_hosts(&peers);
+        assert!(waiting_expired.is_empty());
+        assert_eq!(
+            seed_link_to_shed_with_wait(&peers, Duration::ZERO, &waiting_expired)
+                .map(|(p, _)| p.peer_id),
+            Some(p443),
+            "after wait expires, unadmitted :443 is shed instead of keeping duplicates forever"
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_host_shed_unblocks_5483_when_443_dies_below_threshold() {
+        let nyc_443 = loopback_nodes(1).await.pop().unwrap();
+        let nyc_5483 = loopback_nodes(1).await.pop().unwrap();
+        let sfo_443 = loopback_nodes(1).await.pop().unwrap();
+        let client = loopback_nodes(1).await.pop().unwrap().0;
+
+        let id_nyc_443: &'static [u8; 32] = Box::leak(Box::new(nyc_443.0.peer_id().0));
+        let id_nyc_5483: &'static [u8; 32] = Box::leak(Box::new(nyc_5483.0.peer_id().0));
+        let id_sfo_443: &'static [u8; 32] = Box::leak(Box::new(sfo_443.0.peer_id().0));
+        let pins: &'static [SeedPeerPin] = Box::leak(Box::new([
+            SeedPeerPin {
+                addr: "203.0.113.10:443",
+                expected_peer_ids: Box::leak(Box::new([id_nyc_443])),
+            },
+            SeedPeerPin {
+                addr: "203.0.113.10:5483",
+                expected_peer_ids: Box::leak(Box::new([id_nyc_5483])),
+            },
+            SeedPeerPin {
+                addr: "198.51.100.20:443",
+                expected_peer_ids: Box::leak(Box::new([id_sfo_443])),
+            },
+        ]));
+        let seeds = SeedIndex::new(
+            &[
+                sa("203.0.113.10:443"),
+                sa("203.0.113.10:5483"),
+                sa("198.51.100.20:443"),
+            ],
+            pins,
+        );
+
+        client.connect_addr(nyc_443.1).await.unwrap();
+        client.connect_addr(nyc_5483.1).await.unwrap();
+        client.connect_addr(sfo_443.1).await.unwrap();
+
+        let stop = CancellationToken::new();
+        let mut shedder = SeedShedder::default();
+
+        // Before check: 3 seed links across 2 hosts, 0 non-seed peers (< 6).
+        assert_eq!(client.connected_peers().await.len(), 3);
+
+        // Check 1: sheds duplicate NYC :5483 immediately below SHED_MIN_NON_SEED_PEERS.
+        shedder.check(&client, &seeds, pins, &stop).await;
+        assert!(client.is_connected(&nyc_443.0.peer_id()).await);
+        assert!(!client.is_connected(&nyc_5483.0.peer_id()).await);
+        assert!(client.is_connected(&sfo_443.0.peer_id()).await);
+        assert!(client.is_seed_link_shed(nyc_5483.0.peer_id().0));
+        assert!(
+            client
+                .is_bootstrap_addr_blocked(sa("203.0.113.10:5483"))
+                .await
+        );
+        assert!(
+            !client
+                .is_bootstrap_addr_blocked(sa("203.0.113.10:443"))
+                .await
+        );
+
+        // Check 2 (still unhealthy): NYC :5483 remains blocked while NYC :443 is alive.
+        shedder.check(&client, &seeds, pins, &stop).await;
+        assert!(client.is_seed_link_shed(nyc_5483.0.peer_id().0));
+        assert!(
+            client
+                .is_bootstrap_addr_blocked(sa("203.0.113.10:5483"))
+                .await
+        );
+
+        // NYC :443 dies while SFO :443 remains connected (connected_seeds == 1,
+        // node never healthy). Subscribe before shutdown so we wait on the event.
+        let mut events = client.subscribe_all_peer_events().await.unwrap();
+        let dead_id = nyc_443.0.peer_id();
+        let _ = nyc_443.0.shutdown().await;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while client.is_connected(&dead_id).await {
+                if events.recv().await.is_err() {
+                    tokio::task::yield_now().await;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        // Check 3: NYC has no surviving seed link, so NYC :5483's shed block clears.
+        shedder.check(&client, &seeds, pins, &stop).await;
+        assert!(client.is_connected(&sfo_443.0.peer_id()).await);
+        assert!(
+            !client.is_seed_link_shed(nyc_5483.0.peer_id().0),
+            "shed block for duplicate :5483 must clear when its host's :443 dies"
+        );
+        assert!(
+            !client
+                .is_bootstrap_addr_blocked(sa("203.0.113.10:5483"))
+                .await,
+            "ant-quic bootstrap block for duplicate :5483 must clear when its host's :443 dies"
+        );
+
+        let _ = client.shutdown().await;
+        let _ = nyc_5483.0.shutdown().await;
+        let _ = sfo_443.0.shutdown().await;
+    }
+
+    async fn shutdown_and_wait_disconnect(client: &NetworkNode, peer: NetworkNode) {
+        let mut events = client.subscribe_all_peer_events().await.unwrap();
+        let peer_id = peer.peer_id();
+        let _ = peer.shutdown().await;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while client.is_connected(&peer_id).await {
+                if events.recv().await.is_err() {
+                    tokio::task::yield_now().await;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn brief_non_seed_dip_preserves_duplicate_host_block_while_unblocking_healthy_shed_seeds()
+    {
+        let nyc_443 = loopback_nodes(1).await.pop().unwrap();
+        let nyc_5483 = loopback_nodes(1).await.pop().unwrap();
+        let sfo_443 = loopback_nodes(1).await.pop().unwrap();
+        let sgp_443 = loopback_nodes(1).await.pop().unwrap();
+        let sgp_5483 = loopback_nodes(1).await.pop().unwrap();
+        let mut others = loopback_nodes(SHED_MIN_NON_SEED_PEERS + 1).await;
+        let extra_peer_2 = others.pop().unwrap();
+        let extra_peer_1 = others.pop().unwrap();
+
+        let mut client_cfg = loopback_config(Vec::new());
+        // Pin NYC :443 and SFO :443 so healthy shedding deterministically picks SGP :443.
+        client_cfg.pinned_bootstrap_peers =
+            HashSet::from([nyc_443.0.peer_id().0, sfo_443.0.peer_id().0]);
+        let client = NetworkNode::new(client_cfg, None, None).await.unwrap();
+
+        let id_nyc_443: &'static [u8; 32] = Box::leak(Box::new(nyc_443.0.peer_id().0));
+        let id_nyc_5483: &'static [u8; 32] = Box::leak(Box::new(nyc_5483.0.peer_id().0));
+        let id_sfo_443: &'static [u8; 32] = Box::leak(Box::new(sfo_443.0.peer_id().0));
+        let id_sgp_443: &'static [u8; 32] = Box::leak(Box::new(sgp_443.0.peer_id().0));
+        let id_sgp_5483: &'static [u8; 32] = Box::leak(Box::new(sgp_5483.0.peer_id().0));
+        let pins: &'static [SeedPeerPin] = Box::leak(Box::new([
+            SeedPeerPin {
+                addr: "203.0.113.10:443",
+                expected_peer_ids: Box::leak(Box::new([id_nyc_443])),
+            },
+            SeedPeerPin {
+                addr: "203.0.113.10:5483",
+                expected_peer_ids: Box::leak(Box::new([id_nyc_5483])),
+            },
+            SeedPeerPin {
+                addr: "198.51.100.20:443",
+                expected_peer_ids: Box::leak(Box::new([id_sfo_443])),
+            },
+            SeedPeerPin {
+                addr: "192.0.2.30:443",
+                expected_peer_ids: Box::leak(Box::new([id_sgp_443])),
+            },
+            SeedPeerPin {
+                addr: "192.0.2.30:5483",
+                expected_peer_ids: Box::leak(Box::new([id_sgp_5483])),
+            },
+        ]));
+        let seeds = SeedIndex::new(
+            &[
+                sa("203.0.113.10:443"),
+                sa("203.0.113.10:5483"),
+                sa("198.51.100.20:443"),
+                sa("192.0.2.30:443"),
+                sa("192.0.2.30:5483"),
+            ],
+            pins,
+        );
+
+        for (_, addr) in [&nyc_443, &nyc_5483, &sfo_443, &sgp_443, &sgp_5483] {
+            client.connect_addr(*addr).await.unwrap();
+        }
+        // Start with 5 non-seed peers (< SHED_MIN_NON_SEED_PEERS = 6).
+        for (_, addr) in &others {
+            client.connect_addr(*addr).await.unwrap();
+        }
+
+        let stop = CancellationToken::new();
+        let mut shedder = SeedShedder::default();
+
+        // Checks 1-2: shed duplicate :5483 on NYC and SGP below non-seed threshold.
+        shedder.check(&client, &seeds, pins, &stop).await;
+        shedder.check(&client, &seeds, pins, &stop).await;
+        assert!(!client.is_connected(&nyc_5483.0.peer_id()).await);
+        assert!(!client.is_connected(&sgp_5483.0.peer_id()).await);
+        assert!(client.is_seed_link_shed(nyc_5483.0.peer_id().0));
+        assert!(client.is_seed_link_shed(sgp_5483.0.peer_id().0));
+        assert!(
+            client
+                .is_bootstrap_addr_blocked(sa("203.0.113.10:5483"))
+                .await
+        );
+        assert!(
+            client
+                .is_bootstrap_addr_blocked(sa("192.0.2.30:5483"))
+                .await
+        );
+
+        // Brief >= 6 -> < 6 dip before SHED_STABILITY_WINDOW elapses (no healthy shed).
+        client.connect_addr(extra_peer_1.1).await.unwrap();
+        shedder.check(&client, &seeds, pins, &stop).await;
+        assert!(shedder.healthy_since.is_some());
+        shutdown_and_wait_disconnect(&client, extra_peer_1.0).await;
+
+        shedder.check(&client, &seeds, pins, &stop).await;
+        assert!(shedder.healthy_since.is_none());
+        assert!(
+            client.is_seed_link_shed(nyc_5483.0.peer_id().0)
+                && client
+                    .is_bootstrap_addr_blocked(sa("203.0.113.10:5483"))
+                    .await,
+            "brief non-seed dip must not unblock duplicate :5483 on live NYC host"
+        );
+        assert!(
+            client.is_seed_link_shed(sgp_5483.0.peer_id().0)
+                && client
+                    .is_bootstrap_addr_blocked(sa("192.0.2.30:5483"))
+                    .await,
+            "brief non-seed dip must not unblock duplicate :5483 on live SGP host"
+        );
+
+        // Now become stably healthy and healthy-shed SGP :443.
+        client.connect_addr(extra_peer_2.1).await.unwrap();
+        shedder.check(&client, &seeds, pins, &stop).await;
+        shedder.healthy_since = shedder
+            .healthy_since
+            .and_then(|since| since.checked_sub(SHED_STABILITY_WINDOW));
+        assert!(shedder.healthy_since.is_some());
+
+        shedder.check(&client, &seeds, pins, &stop).await;
+        assert!(!client.is_connected(&sgp_443.0.peer_id()).await);
+        assert!(client.is_seed_link_shed(sgp_443.0.peer_id().0));
+        assert!(client.is_bootstrap_addr_blocked(sa("192.0.2.30:443")).await);
+        assert!(
+            client.is_seed_link_shed(sgp_5483.0.peer_id().0)
+                && client
+                    .is_bootstrap_addr_blocked(sa("192.0.2.30:5483"))
+                    .await,
+            "SGP :5483 stays blocked while SGP is intentionally healthy-shed"
+        );
+
+        // Dip back below 6 non-seed peers while NYC :443 and SFO :443 remain live:
+        // healthy-shed SGP (:443 and prior duplicate :5483) unblocks, while live
+        // NYC's duplicate :5483 remains blocked.
+        shutdown_and_wait_disconnect(&client, extra_peer_2.0).await;
+
+        shedder.check(&client, &seeds, pins, &stop).await;
+        assert!(
+            !client.is_seed_link_shed(sgp_443.0.peer_id().0)
+                && !client.is_bootstrap_addr_blocked(sa("192.0.2.30:443")).await,
+            "healthy-shed SGP :443 must unblock when non-seed peers drop below threshold"
+        );
+        assert!(
+            !client.is_seed_link_shed(sgp_5483.0.peer_id().0)
+                && !client
+                    .is_bootstrap_addr_blocked(sa("192.0.2.30:5483"))
+                    .await,
+            "prior duplicate SGP :5483 on disconnected healthy-shed host must also unblock"
+        );
+        assert!(
+            !shedder.recently_shed.contains_key(&sgp_5483.0.peer_id()),
+            "unblocked duplicate SGP :5483 must not remain trapped in ShedRecently cooldown"
+        );
+        assert!(
+            client.is_seed_link_shed(nyc_5483.0.peer_id().0)
+                && client
+                    .is_bootstrap_addr_blocked(sa("203.0.113.10:5483"))
+                    .await,
+            "live NYC host's duplicate :5483 block must survive unhealthy transition"
+        );
+
+        // If NYC :443 later dies while SFO :443 remains connected, NYC :5483 unblocks
+        // at once and leaves recently_shed.
+        shutdown_and_wait_disconnect(&client, nyc_443.0).await;
+
+        shedder.check(&client, &seeds, pins, &stop).await;
+        assert!(
+            !client.is_seed_link_shed(nyc_5483.0.peer_id().0)
+                && !client
+                    .is_bootstrap_addr_blocked(sa("203.0.113.10:5483"))
+                    .await,
+            "duplicate NYC :5483 must unblock when NYC :443 dies"
+        );
+        assert!(!shedder.recently_shed.contains_key(&nyc_5483.0.peer_id()));
+
+        let _ = client.shutdown().await;
+        let _ = nyc_5483.0.shutdown().await;
+        let _ = sfo_443.0.shutdown().await;
+        let _ = sgp_443.0.shutdown().await;
+        let _ = sgp_5483.0.shutdown().await;
+        for (node, _) in others {
+            let _ = node.shutdown().await;
+        }
     }
 }

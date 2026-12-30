@@ -97,7 +97,7 @@ const DATA_CHANGED_INBOUND_INTERVAL: Duration = Duration::from_secs(1);
 const DATA_CHANGED_RESYNC_DELAY: Duration = Duration::from_secs(10);
 
 /// Verified invalidation event broadcast locally and retained for `?backfill`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub(in crate::server) struct GrantDataChangedEvent {
     pub grant_id: String,
     pub agent_id: String,
@@ -106,6 +106,41 @@ pub(in crate::server) struct GrantDataChangedEvent {
     pub revision: u64,
     /// Local arrival time (Unix ms), strictly increasing per daemon run.
     pub received_at: u64,
+}
+
+impl serde::Serialize for GrantDataChangedEvent {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            grant_id,
+            agent_id,
+            group_id,
+            store_id,
+            revision,
+            received_at,
+        } = self;
+
+        #[derive(serde::Serialize)]
+        struct View<'a> {
+            grant_id: &'a str,
+            agent_id: &'a str,
+            group_id: &'a str,
+            store_id: &'a str,
+            revision: u64,
+            received_at: u64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            received_at_utc: Option<String>,
+        }
+        View {
+            grant_id,
+            agent_id,
+            group_id,
+            store_id,
+            revision: *revision,
+            received_at: *received_at,
+            received_at_utc: x0x_api::timestamp::try_format_utc_rfc3339_ms(*received_at),
+        }
+        .serialize(serializer)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]

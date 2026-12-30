@@ -388,7 +388,9 @@ fn row_json(row: &StoredRecord, marker: Option<&x0x::groups::ForkQuarantine>) ->
         "author_agent": r.author_agent,
         "author_machine": r.author_machine,
         "sent_at_ms": r.sent_at_ms,
+        "sent_at_utc": x0x_api::timestamp::try_format_sender_utc_rfc3339_i64_ms(r.sent_at_ms),
         "seen_at_ms": r.seen_at_ms,
+        "seen_at_utc": x0x_api::timestamp::try_format_utc_rfc3339_i64_ms(r.seen_at_ms),
         "direction": r.direction,
         "content_type": content_type,
         "payload": BASE64.encode(&r.payload),
@@ -1223,6 +1225,7 @@ fn scope_json(summary: &ScopeSummary) -> serde_json::Value {
         "scope_id": summary.scope.id(),
         "rows": summary.rows,
         "newest_seen_at_ms": summary.newest_seen_at_ms,
+        "newest_seen_at_utc": x0x_api::timestamp::try_format_utc_rfc3339_i64_ms(summary.newest_seen_at_ms),
     })
 }
 
@@ -4623,5 +4626,78 @@ mod reader_presence_tests {
             "GET /history/stats must not count as an owner message read"
         );
         Ok(())
+    }
+
+    #[test]
+    fn xx318_history_row_and_scope_json_include_exact_utc_siblings() {
+        use crate::history::{Direction, HistoryRecord, Provenance};
+
+        const SENT_MS: i64 = 1_798_645_440_000;
+        const SEEN_MS: i64 = 1_798_645_440_123;
+
+        let stored = StoredRecord {
+            id: 7,
+            record: HistoryRecord {
+                msg_id: [0x11; 32],
+                scope: Scope::Dm("aa".repeat(32)),
+                author_agent: Some("aa".repeat(32)),
+                author_machine: Some("bb".repeat(32)),
+                author_pubkey: None,
+                sent_at_ms: SENT_MS,
+                seen_at_ms: SEEN_MS,
+                direction: Direction::Inbound,
+                content_type: "text/plain".to_string(),
+                payload: b"hello".to_vec(),
+                signed_artifact: None,
+                signature: None,
+                sig_context: None,
+                provenance: Provenance::VerifiedEnvelope,
+                replace_key: None,
+                thread_root: None,
+                thread_parent: None,
+                ingress_sender_agent: None,
+                logical_request_id: None,
+            },
+        };
+        let row = row_json(&stored, None);
+        assert_eq!(row["sent_at_ms"], SENT_MS);
+        assert_eq!(row["seen_at_ms"], SEEN_MS);
+        assert_eq!(row["sent_at_utc"], "2026-12-30T15:44:00.000Z");
+        assert_eq!(row["seen_at_utc"], "2026-12-30T15:44:00.123Z");
+        assert_eq!(
+            x0x_api::timestamp::parse_utc_rfc3339_ms(row["sent_at_utc"].as_str().unwrap()),
+            Some(SENT_MS as u64)
+        );
+        assert_eq!(
+            x0x_api::timestamp::parse_utc_rfc3339_ms(row["seen_at_utc"].as_str().unwrap()),
+            Some(SEEN_MS as u64)
+        );
+
+        let summary = ScopeSummary {
+            scope: Scope::Dm("aa".repeat(32)),
+            rows: 3,
+            newest_seen_at_ms: SEEN_MS,
+        };
+        let sc = scope_json(&summary);
+        assert_eq!(sc["newest_seen_at_ms"], SEEN_MS);
+        assert_eq!(sc["newest_seen_at_utc"], "2026-12-30T15:44:00.123Z");
+        assert_eq!(
+            x0x_api::timestamp::parse_utc_rfc3339_ms(sc["newest_seen_at_utc"].as_str().unwrap()),
+            Some(SEEN_MS as u64)
+        );
+
+        // Unknown/negative/out-of-range sender timestamps emit null sent_at_utc
+        // rather than a misleading epoch or 5-digit year.
+        for bad_sent in [0_i64, -5, i64::MAX] {
+            let mut bad = stored.clone();
+            bad.record.sent_at_ms = bad_sent;
+            let row = row_json(&bad, None);
+            assert_eq!(row["sent_at_ms"], bad_sent);
+            assert!(
+                row["sent_at_utc"].is_null(),
+                "expected null sent_at_utc for sent_at_ms={bad_sent}, got {row}"
+            );
+            assert_eq!(row["seen_at_utc"], "2026-12-30T15:44:00.123Z");
+        }
     }
 }
