@@ -1,21 +1,34 @@
 #!/usr/bin/env python3
-"""XX-311 full-API soak driver. Runs on one host against that host's named test instances.
+"""Full-API soak driver. Runs on one host against that host's named test instances.
 Usage: soak.py --conf conf.json
-conf: {"host": "vm", "root": "/home/.../soak-xx311", "bin": "...", "duration_s": 7200,
-       "nodes": {"a": {"name":..., "api":..., "quic":..., "boot":[...]}, ...}, "primary": "a", "remote": {"name":..., "api":...} or null}
+README.md in this directory documents the conf keys and the output files.
 """
 import json, os, sys, time, base64, hashlib, subprocess, threading, traceback, urllib.request, urllib.error, urllib.parse, re, signal
 from collections import defaultdict
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ws import WS
+from helpers import (PASS, FAIL, SOFT, SKIP, grant_outcome, is_active_member, poll_until, preflight_problem,
+                     proc_kb, route_present, topic_counts)
 
 ARGS = dict(zip(sys.argv[1::2], sys.argv[2::2]))
-CONF = json.load(open(ARGS["--conf"]))
+with open(ARGS["--conf"]) as _f: CONF = json.load(_f)
 ROOT = CONF["root"]
 OUT = os.path.join(ROOT, "results")
 os.makedirs(OUT, exist_ok=True)
 DURATION = float(CONF.get("duration_s", 7200))
+MAX_CYCLES = CONF.get("cycles")
+CYCLE_PERIOD_S = float(CONF.get("cycle_period_s", 180))
+SAMPLE_DELAY_S = 60
+ARM = CONF.get("arm", "jemalloc")
+OBJECT_MODE = CONF.get("object_mode", "reuse")
+if OBJECT_MODE not in ("reuse", "fresh"):
+    sys.exit("object_mode must be reuse or fresh, got %r" % OBJECT_MODE)
 HOST = CONF["host"]
+REPLICATION_TIMEOUT_S = 30
+REPLICATION_SLOW_S = 5
+JOIN_WAIT_MS = 30000
+# Longer than the 30 s that x0xd itself may wait (GRANT_SEND_DEADLINE, join wait_ms).
+DAEMON_WAIT_TIMEOUT_S = 45
 
 def now(): return time.time()
 def ts(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -23,6 +36,8 @@ def ts(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 class Node:
     def __init__(self, key, c):
         self.key = key; self.name = c["name"]; self.api = c["api"]; self.quic = c["quic"]; self.boot = c.get("boot", [])
+        if not self.name.startswith("soak-"):
+            sys.exit("refusing node %r: the soak only drives instances named soak-*" % self.name)
         self.dir = os.path.join(ROOT, self.name)
         self.agent = None; self.machine = None; self.user = None
     def token(self):
@@ -52,15 +67,21 @@ def log(*a):
     LOG.write(ts() + " " + " ".join(str(x) for x in a) + "\n")
 
 CYCLE = 0
-STATS = defaultdict(lambda: {"pass": 0, "fail": 0, "cycles_pass": set(), "cycles_fail": set(), "last": None, "node": None})
+STATS = defaultdict(lambda: {PASS: 0, FAIL: 0, SOFT: 0, SKIP: 0, "cycles_pass": set(), "cycles_fail": set(), "last": None, "node": None})
 
-def record(route_key, ok, node, status, detail, test):
+def record(route_key, ok, node, status, detail, test, outcome=None):
+    outcome = outcome or (PASS if ok else FAIL)
+    ok = outcome == PASS
     s = STATS[route_key]
-    s["pass" if ok else "fail"] += 1
-    s["cycles_pass" if ok else "cycles_fail"].add(CYCLE)
+    s[outcome] += 1
+    if outcome in (PASS, FAIL):
+        s["cycles_" + outcome].add(CYCLE)
     s["last"] = {"status": status, "detail": detail[:600] if isinstance(detail, str) else detail, "test": test, "cycle": CYCLE, "at": ts()}
     s["node"] = node
-    EVENTS.write(json.dumps({"t": ts(), "cycle": CYCLE, "route": route_key, "test": test, "node": node, "ok": ok, "status": status, "detail": (detail[:800] if isinstance(detail, str) else detail)}) + "\n")
+    EVENTS.write(json.dumps({"t": ts(), "cycle": CYCLE, "route": route_key, "test": test, "node": node, "ok": ok, "outcome": outcome, "status": status, "detail": (detail[:800] if isinstance(detail, str) else detail)}) + "\n")
+
+def skip(route_key, node, reason):
+    record(route_key, False, node, None, reason, "skipped", outcome=SKIP)
 
 def req(node, method, path, body=None, token="durable", timeout=30, headers=None, raw=False):
     n = NODES[node] if isinstance(node, str) else node
@@ -127,7 +148,7 @@ def find_key(js, *keys):
 
 def cli(node, args, timeout=60, token=None):
     n = NODES[node]
-    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin") + ":/usr/local/bin", "HOME": os.path.expanduser("~"), "X0X_HOME": os.path.join(n.dir, "home"), "X0X_API_TOKEN": n.token() or ""}
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin") + ":/usr/local/bin", "HOME": os.path.expanduser("~"), "X0X_HOME": os.path.join(n.dir, "data"), "X0X_API_TOKEN": n.token() or ""}
     cmd = [os.path.join(CONF["bin"], "x0x"), "--api", "http://127.0.0.1:%d" % n.api]
     try:
         p = subprocess.run(cmd + args, capture_output=True, text=True, timeout=timeout, env=env, cwd=n.dir)
@@ -165,7 +186,15 @@ def wait_health(n, secs=60):
         time.sleep(1)
     return False
 
-STATE = {"groups": {}, "stores": {}, "subs": {}, "mls": {}, "tasks": {}, "forwards": {}, "cycle_notes": []}
+STATE = {"groups": {}, "store": None, "task_list": None, "restarted": set()}
+CAPS = {}
+
+def discover_capabilities():
+    """Which XX-312 routes this build serves. An unknown id has no side effect."""
+    for cap, path in (("delete_store", "/stores/soak-capability-probe"), ("delete_task_list", "/task-lists/soak-capability-probe")):
+        st, js, _ = req(PRIMARY, "DELETE", path)
+        CAPS[cap] = route_present(st, js)
+    log("capabilities", json.dumps(CAPS))
 
 def discover_ids():
     for k, n in NODES.items():
@@ -422,6 +451,19 @@ def dm_flow(k):
         st, js, _ = req(k, "DELETE", "/direct/requests/deadbeef", {})
         record("DELETE /direct/requests/:id", st in (400, 404), k, st, short(js), "negative unknown id (no pending request)")
 
+def leave_then_delete(gid, member, owner, what):
+    """The owner's delete is refused with LastAdminBlocked while another member is seated."""
+    path, agent = f"/groups/{gid}", NODES[member].agent
+    def members(): return req(owner, "GET", path + "/members")[:2]
+    def seated(r): return r[0] == 200 and is_active_member(r[1], agent)
+    if seated(members()):
+        # The leave is refused until the member's own replica has seen its seat commit.
+        (st, js), left, dt = poll_until(lambda: req(member, "DELETE", path)[:2], lambda r: r[0] in (200, 204), REPLICATION_TIMEOUT_S, interval=1)
+        record("DELETE /groups/:id (member leaves)", left, member, st, "latency_s=%.1f %s" % (dt, short(js)), what)
+        (st, js), gone, dt = poll_until(members, lambda r: r[0] == 200 and not seated(r), REPLICATION_TIMEOUT_S)
+        record("E2E group leave reaches owner", gone, owner, st, "latency_s=%.1f %s" % (dt, short(js)), what)
+    check("DELETE /groups/:id (owner deletes)", owner, "DELETE", path, expect=(200, 204), test=what)
+
 def groups_flow():
     keys = list(NODES)
     a = PRIMARY
@@ -507,8 +549,7 @@ def groups_flow():
     st, xj, _ = req(b, "POST", "/groups/secure/open-envelope", {"group_id": sgid or gid, "recipient": B, "secret_epoch": 0, "kem_ciphertext_b64": b64("x"), "aead_nonce_b64": b64("x"), "aead_ciphertext_b64": b64("x")})
     record("POST /groups/secure/open-envelope", st in (200, 400, 404, 409, 422, 424), b, st, short(xj), "exercised")
     if sgid:
-        req(b, "DELETE", f"/groups/{sgid}")
-        req(a, "DELETE", f"/groups/{sgid}")
+        leave_then_delete(sgid, b, a, "soak-secure")
     # discovery
     check("GET /groups/discover", a, "GET", "/groups/discover")
     check("GET /groups/discover (limit=1)", a, "GET", "/groups/discover?limit=1", test="paging")
@@ -537,7 +578,8 @@ def groups_flow():
         st, cj, _ = req(a, "GET", f"/groups/cards/{ogid}")
         card = cj.get("card", cj) if isinstance(cj, dict) else cj
         req(b, "POST", "/groups/cards/import", card if isinstance(card, dict) else {})
-        check("POST /groups/:id/open-join", b, "POST", f"/groups/{ogid}/open-join", {"display_name": "soak"}, expect=(200, 202, 400, 403, 409), timeout=60)
+        st, _js = check("POST /groups/:id/open-join", b, "POST", f"/groups/{ogid}/open-join", {"display_name": "soak"}, expect=(200, 202, 400, 403, 409), timeout=60)
+        open_joined = st in (200, 202)
     else:
         st, xj, _ = req(b, "POST", f"/groups/{gid}/open-join", {})
         record("POST /groups/:id/open-join", st in (200, 202, 400, 403, 409), b, st, short(xj), "exercised")
@@ -562,30 +604,62 @@ def groups_flow():
     check("POST /groups/:id/state/seal", a, "POST", g + "/state/seal", expect=(200, 400, 409))
     check("POST /groups/:id/state/withdraw", a, "POST", g + "/state/withdraw", expect=(200, 400, 409))
     if ogid:
-        req(a, "DELETE", f"/groups/{ogid}")
+        if open_joined:
+            (st, mj), seated, dt = poll_until(lambda: req(a, "GET", f"/groups/{ogid}/members")[:2], lambda r: r[0] == 200 and is_active_member(r[1], B), REPLICATION_TIMEOUT_S)
+            record("E2E open-join reaches owner", seated, a, st, "latency_s=%.1f %s" % (dt, short(mj)), "soak-open")
+        leave_then_delete(ogid, b, a, "soak-open")
+
+def await_replicated_key(node, q, key, val, kind):
+    (st, js), ok, dt = poll_until(lambda: req(node, "GET", f"/stores/{q}/{key}")[:2],
+                                  lambda r: r[0] == 200 and find_key(r[1], "value") == val, REPLICATION_TIMEOUT_S)
+    slow = ok and dt > REPLICATION_SLOW_S
+    record("E2E store value replicated to peer", ok, node, st, "latency_s=%.2f %s%s" % (dt, "SLOW " if slow else "", short(js)),
+           f"cross-instance store check ({kind} store)", outcome=SOFT if slow else None)
+    LATENCY.write(json.dumps({"t": ts(), "cycle": CYCLE, "node": node, "store": kind, "ok": ok, "latency_s": round(dt, 3)}) + "\n")
+
+def throwaway_store_flow(a, b):
+    if not CAPS.get("delete_store"):
+        skip("DELETE /stores/:id", a, "route absent on this build")
+        skip("POST /stores/:id/join (wait_ms)", b, "needs DELETE /stores/:id: only a new store can be joined, and one per cycle would be retained")
+        return
+    topic = f"soak-throwaway-{HOST}-{CYCLE}-{int(time.time())}"
+    st, sj, _ = req(a, "POST", "/stores", {"name": "soak-throwaway", "topic": topic})
+    q = urllib.parse.quote(str(find_key(sj, "store_id", "id", "topic") or topic), safe="")
+    val = b64(f"throwaway {CYCLE}")
+    req(a, "PUT", f"/stores/{q}/k", {"value": val})
+    st, jj, dt = req(b, "POST", f"/stores/{q}/join", {"expected_owner": NODES[a].agent, "wait_ms": JOIN_WAIT_MS}, timeout=DAEMON_WAIT_TIMEOUT_S)
+    if st in (200, 201, 202) and "synced" not in jj:
+        skip("POST /stores/:id/join (wait_ms)", b, "wait_ms not supported: the join response has no synced field")
+    else:
+        record("POST /stores/:id/join (wait_ms)", st in (200, 201, 202) and jj.get("synced") is True, b, st, "join_s=%.2f %s" % (dt, short(jj)), "join waits for the initial sync")
+    await_replicated_key(b, q, "k", val, "throwaway")
+    for node in (b, a):
+        check("DELETE /stores/:id", node, "DELETE", f"/stores/{q}", expect=(200, 204))
+        check("NEG deleted store GET /stores/:id/keys", node, "GET", f"/stores/{q}/keys", expect=(404,), test="deleted store -> 404")
 
 def stores_files_flow():
     keys = list(NODES)
     a = PRIMARY
     b = [x for x in keys if x != a][-1]
-    topic = f"soak-{HOST}-{CYCLE}-{int(time.time())}"
-    st, sj = check("POST /stores", a, "POST", "/stores", {"name": f"soak{CYCLE}", "topic": topic}, expect=(200, 201))
-    sid = find_key(sj, "store_id", "id", "topic") or topic
-    q = urllib.parse.quote(str(sid), safe="")
+    q = STATE["store"] if OBJECT_MODE == "reuse" else None
+    if not q:
+        topic = f"soak-{HOST}-{CYCLE}-{int(time.time())}"
+        st, sj = check("POST /stores", a, "POST", "/stores", {"name": f"soak{CYCLE}", "topic": topic}, expect=(200, 201))
+        q = urllib.parse.quote(str(find_key(sj, "store_id", "id", "topic") or topic), safe="")
+        if st in (200, 201):
+            STATE["store"] = q
     val = b64(f"soak value {CYCLE}")
     check("PUT /stores/:id/:key", a, "PUT", f"/stores/{q}/k{CYCLE}", {"value": val})
     check("GET /stores/:id/keys", a, "GET", f"/stores/{q}/keys")
     check("GET /stores/:id/:key", a, "GET", f"/stores/{q}/k{CYCLE}")
-    owner = NODES[a].agent
-    check("POST /stores/:id/join", b, "POST", f"/stores/{q}/join", {"expected_owner": owner}, expect=(200, 201, 202, 409), timeout=40)
-    time.sleep(3)
-    st, gj, _ = req(b, "GET", f"/stores/{q}/k{CYCLE}")
-    record("E2E store value replicated to peer", st == 200, b, st, short(gj), "cross-instance store check")
+    check("POST /stores/:id/join", b, "POST", f"/stores/{q}/join", {"expected_owner": NODES[a].agent}, expect=(200, 201, 202, 409), timeout=40)
+    await_replicated_key(b, q, f"k{CYCLE}", val, OBJECT_MODE)
     check("DELETE /stores/:id/:key", a, "DELETE", f"/stores/{q}/k{CYCLE}", expect=(200, 204, 404))
+    throwaway_store_flow(a, b)
     # files
     payload = os.urandom(64 * 1024)
     fp = os.path.join(ROOT, f"send-{CYCLE}.bin")
-    open(fp, "wb").write(payload)
+    with open(fp, "wb") as f: f.write(payload)
     sha = hashlib.sha256(payload).hexdigest()
     st, fj = check("POST /files/send", a, "POST", "/files/send", {"agent_id": NODES[b].agent, "filename": f"soak-{CYCLE}.bin", "size": len(payload), "sha256": sha, "path": fp}, expect=(200, 201, 202), timeout=90)
     tid = find_key(fj, "transfer_id", "id")
@@ -629,6 +703,12 @@ def stores_files_flow():
     try: os.remove(fp)
     except Exception: pass
 
+def grant_check(route_key, node, path, body):
+    st, js, dt = req(node, "POST", path, body, timeout=DAEMON_WAIT_TIMEOUT_S)
+    outcome, reason = grant_outcome(st, js)
+    record(route_key, None, node, st, "%s; took_s=%.1f %s" % (reason, dt, short(js)), "positive (queued or refused = soft failure)", outcome=outcome)
+    return find_key(js, "grant_id"), js
+
 def misc_flow():
     keys = list(NODES)
     a = PRIMARY
@@ -648,11 +728,10 @@ def misc_flow():
     for p in ("/direct/events", "/presence/events", "/peers/events"):
         sse_probe(a, p + ("?backfill=5" if p == "/direct/events" else ""), seconds=2)
     # tasks
-    st, tj = check("POST /task-lists", a, "POST", "/task-lists", {"name": f"soak{CYCLE}-{int(time.time())}", "topic": f"soak/tasks/{HOST}/{CYCLE}-{int(time.time())}"}, expect=(200, 201))
-    tl = find_key(tj, "task_list_id", "id")
-    if not tl and st == 409:
-        tl = f"soak/tasks/{HOST}/{CYCLE}"
-        record("POST /task-lists", True, a, st, "already exists (kept from an earlier run); reusing " + tl, "positive reuse")
+    tl = STATE["task_list"] if OBJECT_MODE == "reuse" else None
+    if not tl:
+        st, tj = check("POST /task-lists", a, "POST", "/task-lists", {"name": f"soak{CYCLE}", "topic": f"soak/tasks/{HOST}/{CYCLE}-{int(time.time())}"}, expect=(200, 201))
+        tl = STATE["task_list"] = find_key(tj, "task_list_id", "id")
     tlq = urllib.parse.quote(str(tl), safe="") if tl else None
     if tl:
         check("GET /task-lists/:id/tasks", a, "GET", f"/task-lists/{tlq}/tasks")
@@ -666,6 +745,17 @@ def misc_flow():
         record("GET /task-lists/:id/tasks", False, a, st, "no list id", "setup")
         record("POST /task-lists/:id/tasks", False, a, st, "no list id", "setup")
         record("PATCH /task-lists/:id/tasks/:tid", False, a, st, "no list id", "setup")
+    if CAPS.get("delete_task_list"):
+        st, tj, _ = req(a, "POST", "/task-lists", {"name": "soak-throwaway", "topic": f"soak/tasks-throwaway/{HOST}/{CYCLE}-{int(time.time())}"})
+        ttl = find_key(tj, "task_list_id", "id")
+        if ttl:
+            ttq = urllib.parse.quote(str(ttl), safe="")
+            check("DELETE /task-lists/:id", a, "DELETE", f"/task-lists/{ttq}", expect=(200, 204))
+            check("NEG deleted task list GET /task-lists/:id/tasks", a, "GET", f"/task-lists/{ttq}/tasks", expect=(404,), test="deleted list -> 404")
+        else:
+            record("DELETE /task-lists/:id", False, a, st, "no list id: " + short(tj), "setup")
+    else:
+        skip("DELETE /task-lists/:id", a, "route absent on this build")
     # legacy MLS
     st, mj = check("POST /mls/groups", a, "POST", "/mls/groups", {}, expect=(200, 201))
     mid = find_key(mj, "group_id", "id")
@@ -738,14 +828,18 @@ def misc_flow():
         record(f"DELETE /acl/{kind}/:id", st in (200, 204, 400, 404), a, st, short(xj), "exercised")
     check("POST /acl/reload", a, "POST", "/acl/reload", expect=(200, 400))
     # grants
-    st, gj = check("POST /grants", a, "POST", "/grants", {"grantee_agent": B, "agents": [A], "caps": ["dm"], "ttl_secs": 3600}, expect=(200, 201, 400))
-    gid = find_key(gj, "grant_id", "id")
+    gid, made = grant_check("POST /grants", a, "/grants", {"grantee_agent": B, "agents": [A], "caps": ["dm"], "ttl_secs": 3600})
     if gid:
-        check("POST /grants/:id/renew", a, "POST", f"/grants/{gid}/renew", {"ttl_secs": 3600}, expect=(200, 400, 404, 409))
+        _new, renewed = grant_check("POST /grants/:id/renew", a, f"/grants/{gid}/renew", {"ttl_secs": 3600})
+        grant = renewed.get("grant") or {}
+        if "supersedes" in grant:
+            record("POST /grants/:id/renew (supersedes)", grant["supersedes"] == gid, a, 200, short(grant), "the renewal names the grant it renews")
+        elif grant:
+            skip("POST /grants/:id/renew (supersedes)", a, "the renewed grant has no supersedes field")
         check("DELETE /grants/:id", a, "DELETE", f"/grants/{gid}", expect=(200, 204, 404))
     else:
-        record("POST /grants/:id/renew", False, a, st, "no grant: " + short(gj), "setup")
-        record("DELETE /grants/:id", False, a, st, "no grant", "setup")
+        for r_ in ("POST /grants/:id/renew", "DELETE /grants/:id"):
+            skip(r_, a, "no grant id from POST /grants: " + short(made))
     gp = f"/grants/data/{B}/g/s"
     st, xj, _ = req(b, "PUT", gp + "/k", {"value": b64("x")})
     record("PUT /grants/data/:agent/:group/:store/:key", st in (200, 201, 400, 403, 404, 424), b, st, short(xj), "exercised (424 = documented when the agent does not advertise data_write_v1)")
@@ -849,14 +943,8 @@ def misc_flow():
 RIDER = {"token": None, "label": "pi", "tried": False}
 
 def rider_token_file():
-    a = NODES[PRIMARY]
-    base = os.path.join(a.dir, "home")
-    hits = []
-    for root, dirs, files in os.walk(base):
-        for f in files:
-            if RIDER["label"] in (root + "/" + f) and ("token" in f or f.endswith(".json")):
-                hits.append(os.path.join(root, f))
-    return hits
+    path = os.path.join(NODES[PRIMARY].dir, "data", "harnesses", RIDER["label"], "rider.token")
+    return [path] if os.path.exists(path) else []
 
 def ensure_rider():
     if RIDER["token"] or RIDER["tried"]:
@@ -943,6 +1031,7 @@ def cli_flow():
 
 def restart_check():
     victim = [x for x in NODES if x != PRIMARY][-1]
+    STATE["restarted"].add(victim)
     mode = "sigterm" if CYCLE % 2 == 0 else "shutdown-api"  # cycle 1 uses POST /shutdown so the route is covered from the first cycle
     t0 = time.time()
     if mode == "shutdown-api":
@@ -964,9 +1053,14 @@ def restart_check():
     st, xj, _ = req(victim, "POST", "/direct/send", {"agent_id": NODES[PRIMARY].agent, "payload": b64("from restarted"), "logical_id": lid + "-r"}, timeout=60)
     record("E2E first DM from restarted instance", st in (200, 202), victim, st, short(xj), "restart via " + mode)
 
+CSV_COLUMNS = ["time_utc", "epoch", "cycle", "node", "pid", "rss_kb", "cpu_pct", "threads", "fds", "udp_tx_bytes", "udp_rx_bytes", "peers",
+               "rss_anon_kb", "vm_swap_kb", "uptime_s", "restarted", "allocator", "subscribed_topics", "wire_topics", "named_groups_bytes", "sample_offset_s"]
 SAMPLES = open(os.path.join(OUT, "resources.csv"), "a", buffering=1)
 if SAMPLES.tell() == 0:
-    SAMPLES.write("time_utc,epoch,cycle,node,pid,rss_kb,cpu_pct,threads,fds,udp_tx_bytes,udp_rx_bytes,peers\n")
+    SAMPLES.write(",".join(CSV_COLUMNS) + "\n")
+SAMPLES_FULL = open(os.path.join(OUT, "samples.jsonl"), "a", buffering=1)
+DM_DIAGNOSTICS = open(os.path.join(OUT, "diagnostics-dm.jsonl"), "a", buffering=1)
+LATENCY = open(os.path.join(OUT, "store-latency.jsonl"), "a", buffering=1)
 PREV = {}
 CLK = os.sysconf("SC_CLK_TCK")
 
@@ -983,49 +1077,65 @@ def _summ(x, key):
             v2, f2 = _summ(v, key); tot += v2; found = found or f2
     return tot, found
 
-def sample():
-    for k, n in NODES.items():
-        p = n.pid()
-        if not p:
-            SAMPLES.write("%s,%d,%d,%s,,,,,,,,\n" % (ts(), int(time.time()), CYCLE, n.name)); continue
-        try:
-            stt = open("/proc/%d/stat" % p).read().rsplit(") ", 1)[1].split()
-            ticks = int(stt[11]) + int(stt[12])
-            status = open("/proc/%d/status" % p).read()
-            rss = int(status.split("VmRSS:")[1].split()[0])
-            threads = int(status.split("Threads:")[1].split()[0])
-            fds = len(os.listdir("/proc/%d/fd" % p))
-        except Exception as e:
-            log("sample error", n.name, repr(e)); continue
-        t = time.time()
-        cpu = ""
-        if k in PREV:
-            pt, pticks = PREV[k]
-            if t > pt: cpu = "%.1f" % ((ticks - pticks) / CLK / (t - pt) * 100)
-        PREV[k] = (t, ticks)
-        stx, trx, peers = "", "", ""
-        s, dj, _ = req(k, "GET", "/diagnostics/transport", timeout=10)
-        if s == 200:
-            v, f = _summ(dj, "udp_tx_bytes"); stx = v if f else ""
-            v, f = _summ(dj, "udp_rx_bytes"); trx = v if f else ""
-        s, pj, _ = req(k, "GET", "/peers", timeout=10)
-        if s == 200 and isinstance(pj, dict):
-            lst = pj.get("peers")
-            if isinstance(lst, list): peers = len(lst)
-            elif isinstance(lst, int): peers = lst
-        SAMPLES.write("%s,%d,%d,%s,%d,%d,%s,%d,%d,%s,%s,%s\n" % (ts(), int(t), CYCLE, n.name, p, rss, cpu, threads, fds, stx, trx, peers))
+def read_proc(key, n):
+    p = n.pid()
+    if not p:
+        return {}
+    try:
+        with open("/proc/%d/stat" % p) as f: stat = f.read().rsplit(") ", 1)[1].split()
+        with open("/proc/%d/status" % p) as f: status = f.read()
+        with open("/proc/%d/smaps_rollup" % p) as f: rollup = proc_kb(f.read())
+        fds = len(os.listdir("/proc/%d/fd" % p))
+    except OSError as e:
+        log("sample error", n.name, repr(e))
+        return {}
+    kb = proc_kb(status)
+    t, ticks = time.time(), int(stat[11]) + int(stat[12])
+    cpu = None
+    prev = PREV.get(key)
+    if prev and prev[0] == p and t > prev[1]:
+        cpu = round((ticks - prev[2]) / CLK / (t - prev[1]) * 100, 1)
+    PREV[key] = (p, t, ticks)
+    return {"pid": p, "rss_kb": kb.get("VmRSS"), "rss_anon_kb": kb.get("RssAnon"), "vm_swap_kb": kb.get("VmSwap"), "cpu_pct": cpu,
+            "threads": int(status.split("Threads:")[1].split()[0]), "fds": fds, "smaps_rollup_kb": rollup}
 
-def sampler_loop(stop):
-    while not stop.is_set():
-        try: sample()
-        except Exception: log("sampler", traceback.format_exc())
-        stop.wait(300)
+def sample(cycle_end=None):
+    """One sample per node. All memory is read before any HTTP request, so the diagnostics calls do not perturb it."""
+    rows = {}
+    for k, n in NODES.items():
+        rows[k] = {"time_utc": ts(), "epoch": int(time.time()), "cycle": CYCLE, "key": k, "node": n.name, "restarted": int(k in STATE["restarted"]),
+                   "sample_offset_s": None if cycle_end is None else round(time.time() - cycle_end, 1)}
+        rows[k].update(read_proc(k, n))
+        try:
+            rows[k]["named_groups_bytes"] = os.path.getsize(os.path.join(n.dir, "data", "named_groups.json"))
+        except OSError:
+            rows[k]["named_groups_bytes"] = None
+    for k, row in rows.items():
+        s, js, _ = req(k, "GET", "/status", timeout=10)
+        if s == 200:
+            row["uptime_s"] = js.get("uptime_secs")
+            row["allocator"] = (js.get("allocator") or {}).get("name")
+        s, js, _ = req(k, "GET", "/diagnostics/gossip", timeout=10)
+        if s == 200:
+            row["subscribed_topics"], row["wire_topics"] = topic_counts(js)
+        s, js, _ = req(k, "GET", "/diagnostics/transport", timeout=10)
+        if s == 200:
+            for name in ("udp_tx_bytes", "udp_rx_bytes"):
+                total, found = _summ(js, name)
+                row[name] = total if found else None
+        s, js, _ = req(k, "GET", "/peers", timeout=10)
+        peers = js.get("peers") if s == 200 else None
+        row["peers"] = len(peers) if isinstance(peers, list) else peers
+        s, js, _ = req(k, "GET", "/diagnostics/dm", timeout=10)
+        DM_DIAGNOSTICS.write(json.dumps({"t": ts(), "cycle": CYCLE, "node": row["node"], "status": s, "body": js}) + "\n")
+        SAMPLES_FULL.write(json.dumps(row) + "\n")
+        SAMPLES.write(",".join("" if row.get(c) is None else str(row[c]) for c in CSV_COLUMNS) + "\n")
 
 def dump_matrix():
     rows = []
     for key in sorted(STATS):
         s = STATS[key]
-        rows.append({"route": key, "node": s["node"], "pass": s["pass"], "fail": s["fail"], "cycles_pass": len(s["cycles_pass"]), "cycles_fail": len(s["cycles_fail"]), "last": s["last"]})
+        rows.append({"route": key, "node": s["node"], "pass": s[PASS], "fail": s[FAIL], "soft": s[SOFT], "skip": s[SKIP], "cycles_pass": len(s["cycles_pass"]), "cycles_fail": len(s["cycles_fail"]), "last": s["last"]})
     json.dump({"updated": ts(), "cycle": CYCLE, "rows": rows}, open(os.path.join(OUT, "matrix.json"), "w"), indent=1)
 
 def legacy_publish_check():
@@ -1061,13 +1171,37 @@ def run_cycle():
         try: fn()
         except Exception: log("error", fn.__name__, traceback.format_exc())
 
+def dhat_linked():
+    with open(os.path.join(CONF["bin"], "x0xd"), "rb") as f:
+        return b"dhat-heap" in f.read()
+
+def preflight():
+    if os.path.getsize(os.path.join(OUT, "samples.jsonl")):
+        sys.exit("preflight: %s already holds a run; move it away first" % OUT)
+    dhat = dhat_linked()
+    report = {"at": ts(), "arm": ARM, "object_mode": OBJECT_MODE, "nodes": {}}
+    problems = []
+    for k, n in NODES.items():
+        st, js, _ = req(k, "GET", "/status", timeout=10)
+        problem = preflight_problem(ARM, js, dhat) if st == 200 else "GET /status answered %s: %s" % (st, short(js))
+        report["nodes"][n.name] = {"allocator": js.get("allocator"), "version": js.get("version"), "problem": problem}
+        if problem: problems.append("%s: %s" % (n.name, problem))
+    with open(os.path.join(OUT, "preflight.json"), "w") as f:
+        json.dump(report, f, indent=1)
+    log("preflight", json.dumps(report))
+    if problems:
+        sys.exit("preflight failed\n" + "\n".join(problems))
+
+def last_cycle(start):
+    return CYCLE >= MAX_CYCLES if MAX_CYCLES else time.time() - start >= DURATION
+
 def main():
     global CYCLE
+    preflight()
     start = time.time()
     log("soak start", HOST, json.dumps({k: v.name for k, v in NODES.items()}))
-    stop = threading.Event()
-    th = threading.Thread(target=sampler_loop, args=(stop,), daemon=True); th.start()
     discover_ids()
+    discover_capabilities()
     if CONF.get("setup_owner", True):
         for k in NODES:
             st, uj, _ = req(k, "GET", "/agent/user-id")
@@ -1078,20 +1212,24 @@ def main():
         time.sleep(5)
         discover_ids()
     ensure_contacts(); connect_all()
+    sample()
     while True:
         CYCLE += 1
+        STATE["restarted"].clear()
         c0 = time.time()
         run_cycle()
-        if (CYCLE == 1 or CYCLE % 3 == 0) and time.time() - start < DURATION - 120:
+        if CYCLE == 1 or CYCLE % 3 == 0:
             try: restart_check()
             except Exception: log("restart error", traceback.format_exc())
         dump_matrix()
-        log("cycle", CYCLE, "done in %.1fs" % (time.time() - c0), "elapsed %.0fs" % (time.time() - start))
-        if time.time() - start >= DURATION:
+        cycle_end = time.time()
+        log("cycle", CYCLE, "done in %.1fs" % (cycle_end - c0), "elapsed %.0fs" % (cycle_end - start))
+        time.sleep(SAMPLE_DELAY_S)
+        try: sample(cycle_end)
+        except Exception: log("sample error", traceback.format_exc())
+        if last_cycle(start):
             break
-        time.sleep(max(5, 180 - (time.time() - c0)))
-    stop.set()
-    sample()
+        time.sleep(max(5, CYCLE_PERIOD_S - (time.time() - c0)))
     dump_matrix()
     log("soak end", "cycles", CYCLE, "elapsed %.0fs" % (time.time() - start))
     open(os.path.join(OUT, "DONE"), "w").write(ts())

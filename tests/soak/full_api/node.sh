@@ -2,9 +2,10 @@
 # usage: node.sh start|stop|restart <name> <api_port> <quic_port> [bootstrap_quic_port...]
 set -u
 ROOT="${SOAK_ROOT:-$HOME/soak-xx311}"
-BIN="${SOAK_BIN:-$HOME/soak/src/target/release}"
+BIN="${SOAK_BIN:-$HOME/soak/src/target/soak-jemalloc/release}"
 PLANE="${SOAK_PLANE:-x0x.soakxx311}"
 cmd=$1; name=$2; api=$3; quic=$4; shift 4
+case $name in soak-*) ;; *) echo "refusing $name: only instances named soak-* are managed here" >&2; exit 2 ;; esac
 D="$ROOT/$name"
 start() {
   mkdir -p "$D/data" "$D/home"
