@@ -56,3 +56,6 @@ pub mod plugins;
 
 /// The `x0xd service --version` probe line shared by x0xd and the x0x CLI.
 pub mod service_contract;
+
+/// Shared UTC RFC 3339 millisecond timestamp formatting and parsing.
+pub mod timestamp;

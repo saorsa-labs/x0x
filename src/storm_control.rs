@@ -40,6 +40,8 @@
 //! The classifier is pure and deterministic (caller supplies `now`), so the
 //! whole policy is unit-testable without a network.
 
+pub(crate) mod revocation_guard;
+
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -482,7 +484,7 @@ pub struct BroadcastGuard {
 
 impl BroadcastGuard {
     /// Classify a wire payload on a broadcast topic with no per-format
-    /// timestamp semantics (revocation sets, group cards):
+    /// timestamp semantics (group cards):
     ///
     /// - identical INNER payload (envelope stripped) seen inside
     ///   `INNER_REPLAY_WINDOW` → `Drop` (pure replay; receivers already
@@ -944,6 +946,15 @@ impl MachineAnnounceV3Guard {
     }
 }
 
+fn to_action(verdict: Verdict) -> saorsa_gossip_pubsub::ValidationAction {
+    use saorsa_gossip_pubsub::ValidationAction;
+    match verdict {
+        Verdict::Forward => ValidationAction::ForwardAndDeliver,
+        Verdict::DeliverOnly => ValidationAction::DeliverOnly,
+        Verdict::Drop => ValidationAction::Drop,
+    }
+}
+
 /// Register announce-topic validators as the BASE (content) layer of the
 /// #674 relay fan-out composite.
 ///
@@ -965,15 +976,17 @@ impl MachineAnnounceV3Guard {
 pub(crate) fn register_announce_validators<T>(
     plumtree: &saorsa_gossip_pubsub::PlumtreePubSub<T>,
     fanout: &std::sync::Arc<crate::gossip::relay_fanout::RelayFanout>,
+    waits_for_resync: revocation_guard::ResyncProbe,
 ) where
     T: saorsa_gossip_transport::GossipTransport + Send + Sync + 'static,
 {
-    register_announce_validators_with(plumtree, fanout);
+    register_announce_validators_with(plumtree, fanout, waits_for_resync);
 }
 
 fn register_announce_validators_with<R>(
     registry: &R,
     fanout: &std::sync::Arc<crate::gossip::relay_fanout::RelayFanout>,
+    waits_for_resync: revocation_guard::ResyncProbe,
 ) where
     R: crate::gossip::relay_fanout::ValidatorRegistry + ?Sized,
 {
@@ -985,13 +998,6 @@ fn register_announce_validators_with<R>(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0)
-    }
-    fn to_action(v: Verdict) -> ValidationAction {
-        match v {
-            Verdict::Forward => ValidationAction::ForwardAndDeliver,
-            Verdict::DeliverOnly => ValidationAction::DeliverOnly,
-            Verdict::Drop => ValidationAction::Drop,
-        }
     }
 
     let identity_rate = std::sync::Arc::new(std::sync::Mutex::new(AuthorRate::default()));
@@ -1046,19 +1052,22 @@ fn register_announce_validators_with<R>(
     fanout.register_base(machine_v3_topic, machine_v3_validator);
     fanout.ensure_registered(registry, machine_v3_topic);
 
-    // Broadcast topics with no per-format timestamp semantics get the
-    // generic guard: inner-payload replay dedupe + per-author rate limit.
-    // The measured storm migrated here the moment the announce topics were
-    // guarded (revocation.v1 hit 405 KB/s of identical stale sets).
-    // On the revocation topics the empty-set statement is deduped per
-    // author (#1867); see `broadcast_replay_key`.
-    let empty_set_statement = crate::revocation::encode_empty_set_statement().ok();
-    for (topic, statement) in [
-        (crate::REVOCATION_TOPIC, empty_set_statement.clone()),
-        (crate::REVOCATION_V2_TOPIC, empty_set_statement.clone()),
-        (crate::REVOCATION_V3_TOPIC, empty_set_statement),
-        ("x0x.discovery.groups", None),
+    for topic in [
+        crate::REVOCATION_TOPIC,
+        crate::REVOCATION_V2_TOPIC,
+        crate::REVOCATION_V3_TOPIC,
     ] {
+        let topic_id = TopicId::from_entity(topic.as_bytes());
+        fanout.register_base(
+            topic_id,
+            revocation_guard::validator(topic, std::sync::Arc::clone(&waits_for_resync), now_unix),
+        );
+        fanout.ensure_registered(registry, topic_id);
+    }
+
+    // Generic broadcast guard for group discovery cards.
+    {
+        let topic = "x0x.discovery.groups";
         let guard = std::sync::Arc::new(std::sync::Mutex::new(BroadcastGuard::default()));
         let validator: saorsa_gossip_pubsub::TopicValidator = {
             let guard = std::sync::Arc::clone(&guard);
@@ -1070,7 +1079,7 @@ fn register_announce_validators_with<R>(
                     &mut guard,
                     topic,
                     payload,
-                    statement.as_deref(),
+                    None,
                     now_unix(),
                 ))
             })
@@ -1237,7 +1246,11 @@ mod tests {
         );
     }
 
-    fn statement_1867() -> Vec<u8> {
+    pub(super) fn no_resync() -> revocation_guard::ResyncProbe {
+        std::sync::Arc::new(|_carrier| false)
+    }
+
+    pub(super) fn statement_1867() -> Vec<u8> {
         crate::revocation::encode_empty_set_statement().unwrap()
     }
 
@@ -1304,7 +1317,7 @@ mod tests {
     /// A copy of `genuine` with one signature byte changed: the envelope
     /// still names the same author, but the inner signature is wrong. A
     /// peer that cannot sign for the author can make these bytes.
-    fn forged_copy_1877(genuine: &[u8]) -> Vec<u8> {
+    pub(super) fn forged_copy_1877(genuine: &[u8]) -> Vec<u8> {
         let decoded = crate::gossip::pubsub::decode_v2(genuine).unwrap();
         assert!(decoded.verified);
         let key_len = decoded.sender_public_key.unwrap().len();
@@ -2224,7 +2237,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct RecordingValidatorRegistry {
+    pub(super) struct RecordingValidatorRegistry {
         installed: std::sync::Mutex<std::collections::HashSet<saorsa_gossip_types::TopicId>>,
     }
 
@@ -2257,7 +2270,7 @@ mod tests {
             ])));
         let fanout = crate::gossip::relay_fanout::RelayFanout::new(subscribed);
         let registry = RecordingValidatorRegistry::default();
-        register_announce_validators_with(&registry, &fanout);
+        register_announce_validators_with(&registry, &fanout, no_resync());
 
         let installed = registry.installed.lock().unwrap();
         assert!(installed.contains(&v1_id), "v1 guard row must exist");
@@ -2327,7 +2340,7 @@ mod tests {
             ])));
         let fanout = crate::gossip::relay_fanout::RelayFanout::new(subscribed);
         let registry = RecordingValidatorRegistry::default();
-        register_announce_validators_with(&registry, &fanout);
+        register_announce_validators_with(&registry, &fanout, no_resync());
 
         let statement = bytes::Bytes::from(statement_1867());
         let authority = signing_context();
@@ -2991,7 +3004,7 @@ mod tests {
             ])));
         let fanout = crate::gossip::relay_fanout::RelayFanout::new(subscribed);
         let registry = RecordingValidatorRegistry::default();
-        register_announce_validators_with(&registry, &fanout);
+        register_announce_validators_with(&registry, &fanout, no_resync());
 
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

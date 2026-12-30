@@ -20,6 +20,9 @@
 //! - `152.42.210.67` - Singapore, SG (DigitalOcean)
 //! - `170.64.176.102` - Sydney, AU (DigitalOcean)
 
+use crate::connect::backoff::{
+    ConnectedDialGuard, DeadPeerBackoff, DialCaller, LinkedPeers, DEAD_PEER_BACKOFF_FILE,
+};
 use crate::error::{NetworkError, NetworkResult};
 
 mod churn;
@@ -3594,6 +3597,10 @@ pub struct NetworkNode {
     #[cfg(test)]
     registry_clear_pause_for_test: Arc<Mutex<Option<RegistryClearPause>>>,
     in_flight_peer_dials: Arc<Mutex<InFlightPeerDialTable>>,
+    /// Durable backoff for background redials of unreachable peers (#2595).
+    dead_peer_backoff: Arc<DeadPeerBackoff>,
+    connected_dial_guard: Arc<ConnectedDialGuard>,
+    linked_peers: Arc<LinkedPeers>,
     #[cfg(test)]
     peer_dial_pause_for_test: Arc<Mutex<HashMap<AntPeerId, PeerDialPause>>>,
     #[cfg(test)]
@@ -3636,6 +3643,8 @@ struct InFlightPeerDial {
     result_rx: tokio::sync::watch::Receiver<Option<CoalescedDialOutput>>,
     cancel: tokio_util::sync::CancellationToken,
     waiters: std::sync::atomic::AtomicUsize,
+    /// Longest time one caller waited before it left.
+    longest_wait_ms: AtomicU64,
 }
 
 #[derive(Debug, Default)]
@@ -3646,14 +3655,52 @@ struct InFlightPeerDialTable {
     tasks: HashMap<u64, tokio::task::JoinHandle<()>>,
 }
 
+/// An abandoned dial is a failed dial once one caller has waited this long.
+/// Sends and per-address redials give up after 3 to 5 s, which a live peer
+/// behind a NAT can exceed, so those must not count. The reconnect ladder's
+/// 10 s dials must, or a blackholed peer never backs off.
+const ABANDONED_DIAL_COUNTS_AFTER: Duration = Duration::from_secs(6);
+
+/// Whether a link of this kind answers a dial. A relayed link never answers a
+/// direct-only one, whose caller wants a path without the relay.
+fn link_satisfies(direct_only: bool, method: ant_quic::TraversalMethod) -> bool {
+    !direct_only || method != ant_quic::TraversalMethod::Relay
+}
+
+enum ExistingConnection {
+    Udp(SocketAddr, ant_quic::TraversalMethod),
+    NonUdp,
+}
+
+fn dead_peer_refusal(peer_id: &AntPeerId, hold: Duration, caller: DialCaller) -> NetworkError {
+    debug!(
+        target: "x0x::connect",
+        %caller,
+        peer_id_prefix = %hex_prefix(&peer_id.0, 4),
+        hold_secs = hold.as_secs(),
+        "background redial skipped: peer is in dead-peer backoff"
+    );
+    NetworkError::ConnectionFailed(format!(
+        "peer {} is in dead-peer backoff for {} s ({})",
+        hex_prefix(&peer_id.0, 4),
+        hold.as_secs(),
+        caller.origin
+    ))
+}
+
 struct PeerDialWaiterGuard {
     table: Arc<Mutex<InFlightPeerDialTable>>,
     peer_id: AntPeerId,
     flight: Arc<InFlightPeerDial>,
+    joined: tokio::time::Instant,
 }
 
 impl Drop for PeerDialWaiterGuard {
     fn drop(&mut self) {
+        let waited_ms = u64::try_from(self.joined.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.flight
+            .longest_wait_ms
+            .fetch_max(waited_ms, Ordering::AcqRel);
         let mut table = self
             .table
             .lock()
@@ -3939,6 +3986,14 @@ impl NetworkNode {
         // its own copy of the config — see the sim claim below.
         #[cfg(test)]
         let sim_cache_config = bootstrap_cache_config.clone();
+        let dead_peer_backoff = DeadPeerBackoff::open(
+            bootstrap_cache_config
+                .as_ref()
+                .filter(|cache| cache.persist)
+                .map(|cache| cache.cache_dir.join(DEAD_PEER_BACKOFF_FILE)),
+            crate::dm::now_unix_ms(),
+        )
+        .await;
         if let Some(cache_config) = bootstrap_cache_config {
             builder = builder.bootstrap_cache(cache_config);
         }
@@ -3978,6 +4033,7 @@ impl NetworkNode {
                 expected_peer_id,
                 transport_signing_key,
                 cache,
+                dead_peer_backoff,
             )
             .await);
         }
@@ -4002,6 +4058,7 @@ impl NetworkNode {
             peer_id,
             transport_signing_key,
             bootstrap_cache,
+            dead_peer_backoff,
         )
         .await)
     }
@@ -4016,6 +4073,7 @@ impl NetworkNode {
         peer_id: AntPeerId,
         transport_signing_key: TransportSigningKey,
         bootstrap_cache: Option<Arc<ant_quic::BootstrapCache>>,
+        dead_peer_backoff: DeadPeerBackoff,
     ) -> Self {
         #[cfg(test)]
         let sim_link = match &node {
@@ -4135,6 +4193,9 @@ impl NetworkNode {
             #[cfg(test)]
             registry_clear_pause_for_test: Arc::new(Mutex::new(None)),
             in_flight_peer_dials: Arc::new(Mutex::new(InFlightPeerDialTable::default())),
+            dead_peer_backoff: Arc::new(dead_peer_backoff),
+            connected_dial_guard: Arc::new(ConnectedDialGuard::default()),
+            linked_peers: Arc::new(LinkedPeers::default()),
             #[cfg(test)]
             peer_dial_pause_for_test: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
@@ -4538,7 +4599,21 @@ impl NetworkNode {
     /// disconnect is reconnect-eligible, so the scheduler also runs. It
     /// must wait out this backoff. The repair dial is the attempt inside
     /// the window.
+    ///
+    /// A peer in dead-peer backoff (#2595) also answers here, because every
+    /// background redialer asks this before it dials. The answer is zero, not
+    /// the real hold: the scheduler sleeps for this value while it keeps its
+    /// reconnect slot, and the zero-peer re-bootstrap loop waits for all
+    /// slots to clear. Zero means "skip this attempt". An isolated node gets
+    /// no dead-peer hold ([`Self::background_redial_hold`]).
     pub(crate) fn one_sided_repair_backoff_remaining(&self, peer_id: [u8; 32]) -> Option<Duration> {
+        self.one_sided_repair_hold(peer_id).or_else(|| {
+            self.background_redial_hold(&peer_id)
+                .map(|_| Duration::ZERO)
+        })
+    }
+
+    fn one_sided_repair_hold(&self, peer_id: [u8; 32]) -> Option<Duration> {
         let map = match self.one_sided_repairs.lock() {
             Ok(map) => map,
             Err(poisoned) => poisoned.into_inner(),
@@ -5620,7 +5695,7 @@ impl NetworkNode {
 
         let cache_result = tokio::time::timeout(
             PRE_SEND_RECONNECT_TIMEOUT,
-            self.connect_cached_peer(*peer_id),
+            self.dial_cached_peer_now(*peer_id, DialCaller::here("send_refresh")),
         )
         .await;
 
@@ -5802,7 +5877,8 @@ impl NetworkNode {
 
     async fn ensure_peer_send_ready_inner(&self, peer_id: &AntPeerId) -> NetworkResult<()> {
         let Some((fallback_addr, idle_for)) = self.connected_peer_snapshot(peer_id).await else {
-            self.connect_cached_peer(*peer_id).await?;
+            self.dial_cached_peer_now(*peer_id, DialCaller::here("send_ready"))
+                .await?;
             self.remember_peer_send_ready(*peer_id)?;
             return Ok(());
         };
@@ -5891,7 +5967,26 @@ impl NetworkNode {
     /// socketed — a fully poisoned row fails without a dial — and an answered
     /// landing on a pinned seed address outside its pin set is refused and
     /// closed by the peer-authenticated dial underneath (`connect_peer_with_addrs`).
-    pub async fn connect_cached_peer(&self, peer_id: AntPeerId) -> NetworkResult<SocketAddr> {
+    ///
+    /// This is a background redial, so it is also refused while the peer is in
+    /// dead-peer backoff (#2595), unless this node has no connection at all.
+    #[track_caller]
+    pub fn connect_cached_peer(
+        &self,
+        peer_id: AntPeerId,
+    ) -> impl std::future::Future<Output = NetworkResult<SocketAddr>> + Send + '_ {
+        let caller = DialCaller::here("cached_peer");
+        async move {
+            self.refuse_if_held(&peer_id, caller).await?;
+            self.dial_cached_peer_now(peer_id, caller).await
+        }
+    }
+
+    async fn dial_cached_peer_now(
+        &self,
+        peer_id: AntPeerId,
+        caller: DialCaller,
+    ) -> NetworkResult<SocketAddr> {
         // Issue #292 invariant C: the gate outranks the connected
         // fast-path below — a suppressed peer refuses even while a
         // transient transport winner exists, and never refreshes the
@@ -5912,29 +6007,19 @@ impl NetworkNode {
             }
         }
 
-        if self.is_connected(&peer_id).await {
-            let node = self.node.read().await.as_ref().cloned();
-            if let Some(node) = node {
-                if let Some(addr) = node
-                    .connected_peers()
-                    .await
-                    .into_iter()
-                    .find(|conn| conn.peer_id == peer_id)
-                    .and_then(|conn| match conn.remote_addr {
-                        TransportAddr::Udp(addr) => Some(addr),
-                        _ => None,
-                    })
-                {
-                    // #1112 (round 23, Codex P2: the connected fast path
-                    // bypassed pin enforcement): an EXISTING connection
-                    // the pins refuse — an ant-quic-internal establishment
-                    // or a pre-pin leftover — is refused and closed here,
-                    // never reported as a cached-dial success the
-                    // coordination plane can reuse.
-                    self.enforce_seed_pin_on_answered_id_dial(&node, addr, &peer_id, "cached_peer")
-                        .await?;
-                    return Ok(addr);
-                }
+        let node = self.node.read().await.as_ref().cloned();
+        if let Some(node) = node {
+            if let Some((addr, _)) = self.existing_connection(&node, &peer_id).await {
+                // #1112 (round 23, Codex P2: the connected fast path
+                // bypassed pin enforcement): an EXISTING connection
+                // the pins refuse — an ant-quic-internal establishment
+                // or a pre-pin leftover — is refused and closed here,
+                // never reported as a cached-dial success the
+                // coordination plane can reuse.
+                self.enforce_seed_pin_on_answered_id_dial(&node, addr, &peer_id, "cached_peer")
+                    .await?;
+                self.note_skipped_dial(&node, &peer_id, caller);
+                return Ok(addr);
             }
         }
 
@@ -6033,12 +6118,18 @@ impl NetworkNode {
     /// # Errors
     ///
     /// Returns `NetworkError` if connection fails or node is not initialized.
-    pub async fn connect_addr(&self, addr: SocketAddr) -> NetworkResult<AntPeerId> {
+    #[track_caller]
+    pub fn connect_addr(
+        &self,
+        addr: SocketAddr,
+    ) -> impl std::future::Future<Output = NetworkResult<AntPeerId>> + Send + '_ {
         // #484: normalize v4-mapped addresses at the explicit dial boundary.
-        let fut: std::pin::Pin<
-            Box<dyn std::future::Future<Output = NetworkResult<AntPeerId>> + Send + '_>,
-        > = Box::pin(self.connect_addr_with_origin(normalize_v4_mapped_addr(addr), "manual"));
-        fut.await
+        Box::pin(
+            self.connect_addr_with_origin(
+                normalize_v4_mapped_addr(addr),
+                DialCaller::here("manual"),
+            ),
+        )
     }
 
     /// Address-only dial carrying the #292 refusal-log origin (eager-set,
@@ -6049,8 +6140,9 @@ impl NetworkNode {
     pub(crate) async fn connect_addr_with_origin(
         &self,
         addr: SocketAddr,
-        origin: &'static str,
+        caller: DialCaller,
     ) -> NetworkResult<AntPeerId> {
+        let origin = caller.origin;
         // #484 (code review r2 item 3): normalize v4-mapped addresses at
         // the SHARED address-dial boundary — every caller (manual
         // connect_addr, bootstrap dial_bootstrap, auto-connect) routes
@@ -6083,6 +6175,9 @@ impl NetworkNode {
                 "test isolation: dial to public address {addr} refused ({origin}); \
                  X0X_TEST_LIVE_MESH=1 allows it"
             )));
+        }
+        if let Some(peer_id) = self.skip_connected_addr_dial(&node, addr, caller).await? {
+            return Ok(peer_id);
         }
         let family = if addr.is_ipv4() { "v4" } else { "v6" };
         tracing::debug!(
@@ -6155,6 +6250,7 @@ impl NetworkNode {
                         .record_success(&peer_conn.peer_id, rtt_ms.max(1))
                         .await;
                 }
+                self.note_peer_contact(&node, &peer_conn.peer_id);
                 self.emit_event(NetworkEvent::PeerConnected {
                     peer_id: peer_conn.peer_id.0,
                     address: addr,
@@ -6200,6 +6296,56 @@ impl NetworkNode {
                 Err(NetworkError::ConnectionFailed(e.to_string()))
             }
         }
+    }
+
+    /// The peer already connected directly at `addr`, checked by the same
+    /// gates as a peer that has just answered there.
+    async fn skip_connected_addr_dial(
+        &self,
+        node: &LinkNode,
+        addr: SocketAddr,
+        caller: DialCaller,
+    ) -> NetworkResult<Option<AntPeerId>> {
+        let existing = node.connected_peers().await.into_iter().find(|conn| {
+            // A relayed link reports a path address, not the peer's own.
+            conn.traversal_method.is_direct()
+                && matches!(conn.remote_addr, TransportAddr::Udp(remote)
+                    if normalize_v4_mapped_addr(remote) == addr)
+        });
+        let Some(existing) = existing else {
+            return Ok(None);
+        };
+        let peer_id = existing.peer_id;
+        if !node.is_connected(&peer_id).await {
+            return Ok(None);
+        }
+        self.admit_connected_peer(node, &peer_id, addr, caller)
+            .await?;
+        Ok(Some(peer_id))
+    }
+
+    /// Finish a skipped dial. ant-quic can open a connection x0x has not
+    /// announced yet, so this still emits `PeerConnected`, as a dial that
+    /// reuses the connection did.
+    async fn admit_connected_peer(
+        &self,
+        node: &LinkNode,
+        peer_id: &AntPeerId,
+        addr: SocketAddr,
+        caller: DialCaller,
+    ) -> NetworkResult<()> {
+        self.dial_gated_answered(node, peer_id, caller.origin)
+            .await?;
+        self.enforce_seed_pin_on_answered_id_dial(node, addr, peer_id, caller.origin)
+            .await?;
+        self.note_skipped_dial(node, peer_id, caller);
+        self.note_observed_connection(node, peer_id, addr);
+        self.emit_event(NetworkEvent::PeerConnected {
+            peer_id: peer_id.0,
+            address: addr,
+        });
+        self.note_connection_pool_activity(*peer_id).await;
+        Ok(())
     }
 
     /// The shared refusal for a pinned seed address that answered outside
@@ -6369,10 +6515,17 @@ impl NetworkNode {
     /// # Errors
     ///
     /// Returns `NetworkError` if connection fails.
-    pub async fn connect_peer(&self, peer_id: AntPeerId) -> NetworkResult<(SocketAddr, AntPeerId)> {
-        self.connect_peer_coalesced(peer_id, Vec::new(), false, "peer")
-            .await
-            .map(|(addr, peer, _)| (addr, peer))
+    #[track_caller]
+    pub fn connect_peer(
+        &self,
+        peer_id: AntPeerId,
+    ) -> impl std::future::Future<Output = NetworkResult<(SocketAddr, AntPeerId)>> + Send + '_ {
+        let caller = DialCaller::here("peer");
+        async move {
+            self.connect_peer_coalesced(peer_id, Vec::new(), false, caller)
+                .await
+                .map(|(addr, peer, _)| (addr, peer))
+        }
     }
 
     /// Connect to a specific peer by ID using explicit address hints.
@@ -6381,29 +6534,32 @@ impl NetworkNode {
     /// supplied address candidates, which is important when higher layers know
     /// candidate addresses (for example from imported agent cards) but ant-quic
     /// has not yet learned them itself.
-    pub async fn connect_peer_with_addrs(
+    #[track_caller]
+    pub fn connect_peer_with_addrs(
         &self,
         peer_id: AntPeerId,
         addrs: Vec<SocketAddr>,
-    ) -> NetworkResult<(SocketAddr, AntPeerId)> {
-        self.connect_peer_with_addrs_with_method(peer_id, addrs, false)
-            .await
-            .map(|(addr, peer, _)| (addr, peer))
+    ) -> impl std::future::Future<Output = NetworkResult<(SocketAddr, AntPeerId)>> + Send + '_ {
+        let dial = self.connect_peer_with_addrs_with_method(peer_id, addrs, false);
+        async move { dial.await.map(|(addr, peer, _)| (addr, peer)) }
     }
 
-    pub(crate) async fn connect_peer_with_addrs_with_method(
+    #[track_caller]
+    pub(crate) fn connect_peer_with_addrs_with_method(
         &self,
         peer_id: AntPeerId,
         addrs: Vec<SocketAddr>,
         direct_only: bool,
-    ) -> NetworkResult<(SocketAddr, AntPeerId, ant_quic::TraversalMethod)> {
-        let strategy = if direct_only {
+    ) -> impl std::future::Future<
+        Output = NetworkResult<(SocketAddr, AntPeerId, ant_quic::TraversalMethod)>,
+    > + Send
+           + '_ {
+        let caller = DialCaller::here(if direct_only {
             "peer_direct_only"
         } else {
             "peer_with_addrs"
-        };
-        self.connect_peer_coalesced(peer_id, addrs, direct_only, strategy)
-            .await
+        });
+        self.connect_peer_coalesced(peer_id, addrs, direct_only, caller)
     }
 
     async fn connect_peer_coalesced(
@@ -6411,9 +6567,22 @@ impl NetworkNode {
         peer_id: AntPeerId,
         addrs: Vec<SocketAddr>,
         direct_only: bool,
-        strategy: &'static str,
+        caller: DialCaller,
     ) -> NetworkResult<(SocketAddr, AntPeerId, ant_quic::TraversalMethod)> {
+        let strategy = caller.origin;
         self.dial_gated(&peer_id, strategy).await?;
+        {
+            let node = self.require_node().await?;
+            let existing = self
+                .existing_connection(&node, &peer_id)
+                .await
+                .filter(|(_, method)| link_satisfies(direct_only, *method));
+            if let Some((addr, method)) = existing {
+                self.admit_connected_peer(&node, &peer_id, addr, caller)
+                    .await?;
+                return Ok((addr, peer_id, method));
+            }
+        }
         let mut normalized_addrs = Vec::with_capacity(addrs.len());
         for raw in addrs {
             let addr = normalize_v4_mapped_addr(raw);
@@ -6440,13 +6609,13 @@ impl NetworkNode {
                     let id = table.next_id;
                     table.next_id = table.next_id.wrapping_add(1);
                     let (result_tx, result_rx) = tokio::sync::watch::channel(None);
-                    let cancel = tokio_util::sync::CancellationToken::new();
                     let flight = Arc::new(InFlightPeerDial {
                         direct_only,
                         addrs: normalized_addrs.clone(),
                         result_rx: result_rx.clone(),
-                        cancel: cancel.clone(),
+                        cancel: tokio_util::sync::CancellationToken::new(),
                         waiters: std::sync::atomic::AtomicUsize::new(1),
+                        longest_wait_ms: AtomicU64::new(0),
                     });
                     table.active.insert(peer_id, Arc::clone(&flight));
 
@@ -6461,7 +6630,7 @@ impl NetworkNode {
                                 task_addrs,
                                 direct_only,
                                 strategy,
-                                cancel,
+                                &flight_for_task,
                             )
                             .await;
                         let mut table = this
@@ -6488,6 +6657,7 @@ impl NetworkNode {
                 table: Arc::clone(&self.in_flight_peer_dials),
                 peer_id,
                 flight: Arc::clone(&flight),
+                joined: tokio::time::Instant::now(),
             };
 
             let outcome = tokio::select! {
@@ -6511,6 +6681,17 @@ impl NetworkNode {
                 Ok((addr, connected_peer, method)) => {
                     if is_follower {
                         self.dial_gated(&connected_peer, strategy).await?;
+                    }
+                    if !link_satisfies(direct_only, method) {
+                        // Joined a dial that was allowed to use a relay.
+                        if is_follower && !flight.direct_only && !retried_after_narrower {
+                            retried_after_narrower = true;
+                            continue;
+                        }
+                        return Err(NetworkError::ConnectionFailed(format!(
+                            "direct dial of peer {} found only a relayed connection",
+                            hex_prefix(&peer_id.0, 4)
+                        )));
                     }
                     return Ok((addr, connected_peer, method));
                 }
@@ -6541,7 +6722,7 @@ impl NetworkNode {
         addrs: Vec<SocketAddr>,
         direct_only: bool,
         strategy: &'static str,
-        cancel: tokio_util::sync::CancellationToken,
+        flight: &InFlightPeerDial,
     ) -> CoalescedDialOutput {
         let v4_count = addrs.iter().filter(|a| a.is_ipv4()).count();
         let v6_count = addrs.len() - v4_count;
@@ -6560,11 +6741,11 @@ impl NetworkNode {
             .map(|conn| conn.peer_id)
             .collect();
 
-        let start = std::time::Instant::now();
+        let start = tokio::time::Instant::now();
         let Some(peer_conn_res) = (tokio::select! {
             biased;
             () = self.shutdown_state.teardown.cancelled() => None,
-            () = cancel.cancelled() => None,
+            () = flight.cancel.cancelled() => None,
             res = async {
                 #[cfg(test)]
                 {
@@ -6588,6 +6769,15 @@ impl NetworkNode {
                 }
             } => Some(res),
         }) else {
+            // Callers bound their dials, so a blackholed peer usually ends
+            // here and not in a dial error.
+            let longest_wait =
+                Duration::from_millis(flight.longest_wait_ms.load(Ordering::Acquire));
+            if longest_wait >= ABANDONED_DIAL_COUNTS_AFTER
+                && !self.shutdown_state.teardown.is_cancelled()
+            {
+                self.note_dial_failure(&node, &peer_id).await;
+            }
             return Err(CoalescedDialError::from_network_error(dial_abandoned(
                 strategy,
             )));
@@ -6606,6 +6796,7 @@ impl NetworkNode {
                     error = %e,
                     "peer-authenticated dial failed"
                 );
+                self.note_dial_failure(&node, &peer_id).await;
                 return Err(CoalescedDialError::ConnectionFailed(e.to_string()));
             }
         };
@@ -6648,6 +6839,7 @@ impl NetworkNode {
             if let Some(ref cache) = self.bootstrap_cache {
                 cache.record_failure(&peer_id).await;
             }
+            self.note_dial_failure(&node, &peer_id).await;
             return Err(CoalescedDialError::ConnectionFailed(format!(
                 "identity mismatch: expected {:?} but {:?} answered at {}",
                 peer_id, peer_conn.peer_id, addr,
@@ -6681,6 +6873,7 @@ impl NetworkNode {
                 .await;
         }
 
+        self.note_peer_contact(&node, &peer_conn.peer_id);
         self.emit_event(NetworkEvent::PeerConnected {
             peer_id: peer_conn.peer_id.0,
             address: addr,
@@ -6718,6 +6911,7 @@ impl NetworkNode {
                 .await
                 .into_iter()
                 .find(|conn| conn.peer_id == peer_id)
+                .filter(|conn| link_satisfies(true, conn.traversal_method))
             {
                 return Ok(existing);
             }
@@ -7043,9 +7237,136 @@ impl NetworkNode {
     }
 
     /// Whether background redials of `peer_id` are off because its seed link
-    /// was shed and the node has stayed healthy since.
+    /// was shed and the node has stayed healthy since, or because the peer is
+    /// in dead-peer backoff (#2595).
+    ///
+    /// Only background redialers ask this: the lifecycle `Closed` watchers and
+    /// the announcement auto-connect.
     pub(crate) fn is_seed_link_shed(&self, peer_id: [u8; 32]) -> bool {
         self.lock_shed_seed_links().contains_key(&peer_id)
+            || self.background_redial_hold(&peer_id).is_some()
+    }
+
+    /// Time left before a background redial of this unreachable peer.
+    fn dead_peer_hold(&self, peer_id: &[u8; 32]) -> Option<Duration> {
+        self.dead_peer_backoff
+            .hold(peer_id, crate::dm::now_unix_ms())
+    }
+
+    /// The dead-peer hold that applies to a background redial right now. A node
+    /// with no connection at all may still try every peer it knows.
+    fn background_redial_hold(&self, peer_id: &[u8; 32]) -> Option<Duration> {
+        let hold = self.dead_peer_hold(peer_id)?;
+        (!self.is_isolated()).then_some(hold)
+    }
+
+    /// Whether this node has no live connection. Synchronous because the
+    /// reconnect hooks are. It asks the transport about each linked peer: the
+    /// `Closed` watchers can run before our own watcher sees the same event,
+    /// so a count kept from events would still include the link just lost.
+    fn is_isolated(&self) -> bool {
+        // The node slot is only written at shutdown, when nothing may dial.
+        let Ok(node) = self.node.try_read() else {
+            return false;
+        };
+        node.as_ref().is_some_and(|node| {
+            !self
+                .linked_peers
+                .has_any_live(|peer| node.current_connection_generation(peer).is_some())
+        })
+    }
+
+    /// Refuse a background redial while the peer is in dead-peer backoff.
+    async fn refuse_if_held(&self, peer_id: &AntPeerId, caller: DialCaller) -> NetworkResult<()> {
+        let Some(hold) = self.background_redial_hold(&peer_id.0) else {
+            return Ok(());
+        };
+        if self.is_connected(peer_id).await {
+            return Ok(());
+        }
+        Err(dead_peer_refusal(peer_id, hold, caller))
+    }
+
+    async fn note_dial_failure(&self, node: &LinkNode, peer_id: &AntPeerId) {
+        let connected = node.connected_peers().await;
+        // The peer can connect to us while our own dial to it fails.
+        if node.is_connected(peer_id).await {
+            return;
+        }
+        let isolated = !connected
+            .iter()
+            .any(|conn| node.current_connection_generation(&conn.peer_id).is_some());
+        if self.dead_peer_backoff.record_failure(
+            peer_id.0,
+            crate::dm::now_unix_ms(),
+            isolated,
+            rand::random::<f64>(),
+        ) {
+            // Awaited so that a shutdown right after the dial keeps the record.
+            self.dead_peer_backoff.save().await;
+        }
+    }
+
+    /// Dials skipped because the peer was already connected, keyed by
+    /// `origin@file:line` of the caller. Process lifetime.
+    #[cfg(test)]
+    pub(crate) fn connected_dial_skips(&self) -> BTreeMap<String, u64> {
+        self.connected_dial_guard.snapshot()
+    }
+
+    /// Whether `peer_id` has a live transport connection and what kind of
+    /// address it carries. Distinguishing non-UDP from disconnected closes
+    /// the race where a freshly established UDP connection bypasses pin
+    /// enforcement.
+    async fn existing_connection_state(
+        &self,
+        node: &LinkNode,
+        peer_id: &AntPeerId,
+    ) -> Option<ExistingConnection> {
+        if !node.is_connected(peer_id).await {
+            return None;
+        }
+        let existing = node
+            .connected_peers()
+            .await
+            .into_iter()
+            .find(|conn| conn.peer_id == *peer_id)?;
+        match existing.remote_addr {
+            TransportAddr::Udp(addr) => {
+                Some(ExistingConnection::Udp(addr, existing.traversal_method))
+            }
+            _ => Some(ExistingConnection::NonUdp),
+        }
+    }
+
+    /// The live connection to `peer_id`, if a dial to it would be redundant.
+    /// `LinkNode::is_connected` needs both the peer table entry and a live
+    /// transport connection, so a zombie entry does not block a redial.
+    ///
+    /// The caller runs the admission and pin gates on it, and only then
+    /// [`Self::note_skipped_dial`].
+    async fn existing_connection(
+        &self,
+        node: &LinkNode,
+        peer_id: &AntPeerId,
+    ) -> Option<(SocketAddr, ant_quic::TraversalMethod)> {
+        match self.existing_connection_state(node, peer_id).await {
+            Some(ExistingConnection::Udp(addr, method)) => Some((addr, method)),
+            _ => None,
+        }
+    }
+
+    /// Record a dial that an admitted live connection made redundant.
+    fn note_skipped_dial(&self, node: &LinkNode, peer_id: &AntPeerId, caller: DialCaller) {
+        self.connected_dial_guard.record_skip(&peer_id.0, caller);
+        self.note_peer_contact(node, peer_id);
+    }
+
+    fn note_peer_contact(&self, node: &LinkNode, peer_id: &AntPeerId) {
+        self.linked_peers.insert_live(*peer_id, |p| {
+            node.current_connection_generation(p).is_some()
+        });
+        note_peer_contact(&self.dead_peer_backoff, &peer_id.0);
     }
 
     /// Lift the ant-quic block on a shed seed that is connected again, so the
@@ -7056,6 +7377,26 @@ impl NetworkNode {
             Some(addrs) if !addrs.is_empty() => std::mem::take(addrs),
             _ => return,
         };
+        let Some(node) = self.node.read().await.as_ref().cloned() else {
+            return;
+        };
+        if let Some(quic) = node.quic() {
+            for addr in addrs {
+                quic.unblock_bootstrap_node(addr);
+            }
+        }
+    }
+
+    /// Allow background redials and ant-quic coordinator selection for one
+    /// previously shed seed again (for example, when its host's `:443` link
+    /// dies after its duplicate `:5483` link was shed).
+    pub(crate) async fn clear_shed_seed_link(&self, peer_id: &AntPeerId) {
+        let Some(addrs) = self.lock_shed_seed_links().remove(&peer_id.0) else {
+            return;
+        };
+        if addrs.is_empty() {
+            return;
+        }
         let Some(node) = self.node.read().await.as_ref().cloned() else {
             return;
         };
@@ -9461,10 +9802,15 @@ impl NetworkNode {
     /// frames — including ant-quic-internal connections, which never pass
     /// an x0x seam. A broadcast lag is fine: the seams, the accept loop
     /// and the pump ledger as well; a missed event only narrows the
-    /// evidence window. Skips all work while the pin table is empty.
+    /// evidence window. Skips the ledger while the pin table is empty.
+    /// Also keeps [`LinkedPeers`] current and ends dead-peer backoff.
     fn spawn_session_ledger_watcher(&self) -> tokio::task::JoinHandle<()> {
         let node = Arc::clone(&self.node);
         let ledger = Arc::clone(&self.session_addr_ledger);
+        let dead_peer_backoff = Arc::clone(&self.dead_peer_backoff);
+        let linked_peers = Arc::clone(&self.linked_peers);
+        let reconnect_suppressions = Arc::clone(&self.reconnect_suppressions);
+        let inbound_allowlist = self.config.inbound_allowlist.clone();
         tokio::spawn(async move {
             let mut lifecycle = {
                 let guard = node.read().await;
@@ -9478,9 +9824,43 @@ impl NetworkNode {
                 // by the time this task runs, a newer connection may have
                 // replaced the established one. A broadcast lag only
                 // narrows the evidence window — keep listening.
-                let event = match lifecycle.recv().await {
+                let received = lifecycle.recv().await;
+                let Some(link) = node.read().await.as_ref().cloned() else {
+                    break;
+                };
+                let event = match received {
                     Ok(event) => event,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        linked_peers
+                            .retain(|peer| link.current_connection_generation(peer).is_some());
+                        for conn in link.connected_peers().await {
+                            let peer = conn.peer_id;
+                            let Some(generation) = link.current_connection_generation(&peer) else {
+                                continue;
+                            };
+                            let Some(addr) = link
+                                .session_connection(&peer)
+                                .and_then(|session| session.remote_address())
+                            else {
+                                continue;
+                            };
+                            if link.current_connection_generation(&peer) != Some(generation) {
+                                continue;
+                            }
+                            let refused = peer == link.peer_id()
+                                || reconnect_suppression_is_live(&reconnect_suppressions, peer.0)
+                                || seed_pin_mismatch_at(addr, peer.0)
+                                || (!inbound_allowlist.is_empty()
+                                    && !inbound_allowlist.contains(&peer.0));
+                            if !refused {
+                                linked_peers.insert_live(peer, |p| {
+                                    link.current_connection_generation(p).is_some()
+                                });
+                                note_peer_contact(&dead_peer_backoff, &peer.0);
+                            }
+                        }
+                        continue;
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 };
                 // Round 16: a connection's FIRST registration emits
@@ -9496,23 +9876,22 @@ impl NetworkNode {
                     (peer, ant_quic::PeerLifecycleEvent::Replaced { new_generation, .. }) => {
                         (peer, new_generation)
                     }
+                    (peer, ant_quic::PeerLifecycleEvent::Closed { .. }) => {
+                        if link.current_connection_generation(&peer).is_none() {
+                            linked_peers.remove(&peer);
+                        }
+                        continue;
+                    }
                     _ => continue,
                 };
-                if dial_pin_table().is_empty() {
-                    continue;
-                }
-                let node_handle = node.read().await.as_ref().cloned();
-                let Some(link) = node_handle else {
-                    break;
-                };
-                // Round 14-15: only ledger while the event's generation is
-                // the current one, and RE-CHECK after the address read —
-                // a replacement landing between the two reads would
-                // describe a different connection than the event's. The
-                // nanosecond-scale residue of this check-sequence is a
-                // transport limitation: ant-quic exposes no atomic
-                // (generation, address) snapshot (see the PR's
-                // FOR-ENGINEER fenced-dependency note).
+                // Round 14-15: only ledger and admit while the event's
+                // generation is the current one, and RE-CHECK after the
+                // address read — a replacement landing between the two reads
+                // would describe a different connection than the event's.
+                // Fail closed when the connection already closed (e.g. a
+                // seed-pin or identity mismatch disconnected by the dialer or
+                // accept loop) so refused connections never enter
+                // `linked_peers` or clear dead-peer backoff.
                 if link.current_connection_generation(&peer) != Some(generation) {
                     continue;
                 }
@@ -9525,7 +9904,18 @@ impl NetworkNode {
                 if link.current_connection_generation(&peer) != Some(generation) {
                     continue;
                 }
-                note_session_address_in(&ledger, peer, generation, addr);
+                if !dial_pin_table().is_empty() {
+                    note_session_address_in(&ledger, peer, generation, addr);
+                }
+                let refused = peer == link.peer_id()
+                    || reconnect_suppression_is_live(&reconnect_suppressions, peer.0)
+                    || seed_pin_mismatch_at(addr, peer.0)
+                    || (!inbound_allowlist.is_empty() && !inbound_allowlist.contains(&peer.0));
+                if !refused {
+                    linked_peers
+                        .insert_live(peer, |p| link.current_connection_generation(p).is_some());
+                    note_peer_contact(&dead_peer_backoff, &peer.0);
+                }
             }
         })
     }
@@ -9547,6 +9937,8 @@ impl NetworkNode {
         let inbound_allowlist = self.config.inbound_allowlist.clone();
         let session_addr_ledger = Arc::clone(&self.session_addr_ledger);
         let seed_pin_rejections = Arc::clone(&self.seed_pin_rejections);
+        let dead_peer_backoff = Arc::clone(&self.dead_peer_backoff);
+        let linked_peers = Arc::clone(&self.linked_peers);
         #[cfg(test)]
         let test_seed_pin_rejection_ttl = Arc::clone(&self.test_seed_pin_rejection_ttl);
         #[cfg(test)]
@@ -9756,6 +10148,10 @@ impl NetworkNode {
                             .await;
                             continue;
                         };
+                        linked_peers.insert_live(peer_conn.peer_id, |p| {
+                            node_ref.current_connection_generation(p).is_some()
+                        });
+                        note_peer_contact(&dead_peer_backoff, &peer_conn.peer_id.0);
                         feeler_probe_closes
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -10736,6 +11132,15 @@ fn note_session_address_in(
     }
 }
 
+/// End the peer's dead-peer backoff. The save runs detached so that accept
+/// and event loops do not wait for the disk.
+fn note_peer_contact(backoff: &Arc<DeadPeerBackoff>, peer_id: &[u8; 32]) {
+    if backoff.record_contact(peer_id) {
+        let backoff = Arc::clone(backoff);
+        tokio::spawn(async move { backoff.save().await });
+    }
+}
+
 /// Convert ant-quic PeerId to saorsa-gossip PeerId
 fn ant_to_gossip_peer_id(ant_id: &AntPeerId) -> GossipPeerId {
     GossipPeerId::new(ant_id.0)
@@ -10763,10 +11168,23 @@ impl saorsa_gossip_transport::GossipTransport for NetworkNode {
             .map_err(|e| anyhow::anyhow!("dial refused: {}", e))?;
 
         // Check if already connected
-        if self.is_connected(&ant_peer).await {
-            debug!("Already connected to peer {:?} at {}", peer, addr);
-            return Ok(());
+        let caller = DialCaller::here("eager_set");
+        let node = self.require_node().await?;
+        match self.existing_connection_state(&node, &ant_peer).await {
+            Some(ExistingConnection::Udp(addr, _)) => {
+                self.enforce_seed_pin_on_answered_id_dial(&node, addr, &ant_peer, caller.origin)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("dial refused: {}", e))?;
+                self.note_skipped_dial(&node, &ant_peer, caller);
+                return Ok(());
+            }
+            Some(ExistingConnection::NonUdp) => {
+                self.note_skipped_dial(&node, &ant_peer, caller);
+                return Ok(());
+            }
+            None => {}
         }
+        self.refuse_if_held(&ant_peer, caller).await?;
 
         // #398: peer-authenticated dial. Dialling by bare address skipped
         // ant-quic's HolePunching/Relay stages (they require the target's
@@ -10806,7 +11224,7 @@ impl saorsa_gossip_transport::GossipTransport for NetworkNode {
         // Address-only: no id pre-socket, so the #292 suppression gate is
         // connect_addr's post-handshake re-check of the answered id.
         let ant_peer_id = self
-            .connect_addr_with_origin(addr, "bootstrap")
+            .connect_addr_with_origin(addr, DialCaller::here("bootstrap"))
             .await
             .map_err(|e| anyhow::anyhow!("bootstrap dial failed: {}", e))?;
 
@@ -15267,7 +15685,10 @@ mod tests {
         }
     }
 
-    fn discovered_for_reconnect(peer: [u8; 32], addr: SocketAddr) -> crate::DiscoveredMachine {
+    pub(super) fn discovered_for_reconnect(
+        peer: [u8; 32],
+        addr: SocketAddr,
+    ) -> crate::DiscoveredMachine {
         crate::DiscoveredMachine {
             machine_id: crate::identity::MachineId(peer),
             addresses: vec![addr],
@@ -19853,6 +20274,709 @@ mod merge_peer_tests {
         assert_eq!(*slot.lock().unwrap(), None);
         notify.notified().await;
         assert_eq!(NetworkNode::clear_relay_public_addr(&slot, &notify), None);
+    }
+
+    /// #2595: connected peers are not redialled, and dead peers wait out a
+    /// durable backoff.
+    mod dial_discipline_tests {
+        use super::*;
+        use saorsa_gossip_transport::GossipTransport;
+
+        async fn node_at(
+            plane: &str,
+            host: u8,
+            cache_dir: Option<&std::path::Path>,
+        ) -> NetworkNode {
+            let config = NetworkConfig {
+                bind_addr: Some(addr_of(host)),
+                network_id: Some(plane.to_string()),
+                bootstrap_nodes: Vec::new(),
+                mdns_enabled: false,
+                port_mapping_enabled: false,
+                ..NetworkConfig::default()
+            };
+            let cache = cache_dir.map(|dir| {
+                ant_quic::BootstrapCacheConfig::builder()
+                    .cache_dir(dir)
+                    .build()
+            });
+            NetworkNode::new(config, cache, None).await.unwrap()
+        }
+
+        fn addr_of(host: u8) -> SocketAddr {
+            SocketAddr::from(([198, 18, 0, host], 5483))
+        }
+
+        /// Put `peer` in backoff: one failure, old enough that the first
+        /// retry window has closed.
+        fn hold_peer(node: &NetworkNode, peer: &AntPeerId) {
+            let failed_at = crate::dm::now_unix_ms() - 46_000;
+            node.dead_peer_backoff
+                .record_failure(peer.0, failed_at, false, 1.0);
+            assert!(node.dead_peer_hold(&peer.0).is_some());
+        }
+
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn connected_peer_dials_are_skipped_and_name_the_caller() {
+            let plane = "dial-guard-connected";
+            sim::register(plane, &sim::SimFabric::new(259_501));
+            let alice = node_at(plane, 1, None).await;
+            let bob = node_at(plane, 2, None).await;
+            let bob_peer = bob.peer_id();
+
+            alice.connect_peer(bob_peer).await.unwrap_err();
+            alice
+                .connect_peer_with_addrs(bob_peer, vec![addr_of(2)])
+                .await
+                .unwrap();
+            let dials = alice.peer_dial_executions_for_test();
+            assert!(
+                alice.connected_dial_skips().is_empty(),
+                "a needed dial is not a skip"
+            );
+
+            let line = line!() + 1;
+            alice.connect_peer(bob_peer).await.unwrap();
+            for _ in 0..2 {
+                let dialled = alice
+                    .connect_peer_with_addrs(bob_peer, vec![addr_of(2)])
+                    .await;
+                assert_eq!(dialled.unwrap(), (addr_of(2), bob_peer));
+            }
+            let direct = alice
+                .connect_peer_with_addrs_with_method(bob_peer, vec![addr_of(2)], true)
+                .await;
+            assert_eq!(direct.unwrap().1, bob_peer);
+            let cached = alice.connect_cached_peer(bob_peer).await;
+            assert_eq!(cached.unwrap(), addr_of(2));
+            assert_eq!(alice.connect_addr(addr_of(2)).await.unwrap(), bob_peer);
+            GossipTransport::dial(&alice, ant_to_gossip_peer_id(&bob_peer), addr_of(2))
+                .await
+                .unwrap();
+
+            assert_eq!(alice.peer_dial_executions_for_test(), dials);
+            let skips = alice.connected_dial_skips();
+            assert_eq!(
+                skips.get(&format!("peer@{}:{line}", file!())),
+                Some(&1),
+                "{skips:?}"
+            );
+            for (origin, expected) in [
+                ("peer@", 1),
+                ("peer_with_addrs@", 2),
+                ("peer_direct_only@", 1),
+                ("cached_peer@", 1),
+                ("manual@", 1),
+                ("eager_set@", 1),
+            ] {
+                let count: u64 = skips
+                    .iter()
+                    .filter(|(caller, _)| caller.starts_with(origin))
+                    .map(|(_, count)| count)
+                    .sum();
+                assert_eq!(count, expected, "{origin} in {skips:?}");
+            }
+
+            alice.disconnect(&bob_peer).await.unwrap();
+            alice
+                .connect_peer_with_addrs(bob_peer, vec![addr_of(2)])
+                .await
+                .unwrap();
+            assert_eq!(
+                alice.peer_dial_executions_for_test(),
+                dials + 1,
+                "a dropped peer is dialled again"
+            );
+            alice.try_shutdown().await.unwrap();
+            bob.try_shutdown().await.unwrap();
+        }
+
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn held_peer_blocks_background_redials_but_not_demand_dials() {
+            let plane = "dial-guard-held";
+            sim::register(plane, &sim::SimFabric::new(259_502));
+            let alice = node_at(plane, 1, None).await;
+            let bob = node_at(plane, 2, None).await;
+            let carol = node_at(plane, 3, None).await;
+            let bob_peer = bob.peer_id();
+            alice.connect_addr(addr_of(3)).await.unwrap();
+            hold_peer(&alice, &bob_peer);
+
+            assert_eq!(
+                alice.one_sided_repair_backoff_remaining(bob_peer.0),
+                Some(Duration::ZERO),
+                "schedulers skip the peer and do not sleep on their slot"
+            );
+            assert!(alice.is_seed_link_shed(bob_peer.0));
+            alice.connect_cached_peer(bob_peer).await.unwrap_err();
+            GossipTransport::dial(&alice, ant_to_gossip_peer_id(&bob_peer), addr_of(2))
+                .await
+                .unwrap_err();
+            assert_eq!(alice.peer_dial_executions_for_test(), 0);
+
+            alice
+                .connect_peer_with_addrs(bob_peer, vec![addr_of(2)])
+                .await
+                .unwrap();
+            assert_eq!(alice.peer_dial_executions_for_test(), 1);
+            assert_eq!(alice.dead_peer_backoff.failures(&bob_peer.0), None);
+            assert_eq!(alice.one_sided_repair_backoff_remaining(bob_peer.0), None);
+            assert!(!alice.is_seed_link_shed(bob_peer.0));
+            for node in [alice, bob, carol] {
+                node.try_shutdown().await.unwrap();
+            }
+        }
+
+        /// A node with no connection may still try every cached peer.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn isolated_node_still_dials_held_peers() {
+            let plane = "dial-guard-isolated";
+            sim::register(plane, &sim::SimFabric::new(259_503));
+            let alice = node_at(plane, 1, None).await;
+            let bob = node_at(plane, 2, None).await;
+            let bob_peer = bob.peer_id();
+            hold_peer(&alice, &bob_peer);
+            GossipTransport::dial(&alice, ant_to_gossip_peer_id(&bob_peer), addr_of(2))
+                .await
+                .unwrap();
+            assert!(alice.is_connected(&bob_peer).await);
+            alice.try_shutdown().await.unwrap();
+            bob.try_shutdown().await.unwrap();
+        }
+
+        /// Seven failed episodes, the last one just past its episode window:
+        /// the hold is close to one hour.
+        fn hold_peer_for_an_hour(node: &NetworkNode, peer: &AntPeerId) {
+            let last = crate::dm::now_unix_ms() - 46_000;
+            for episodes_ago in (0..7).rev() {
+                node.dead_peer_backoff.record_failure(
+                    peer.0,
+                    last - episodes_ago * 2 * 3_600_000,
+                    false,
+                    0.5,
+                );
+            }
+            let hold = node.dead_peer_hold(&peer.0).unwrap();
+            assert!(hold > Duration::from_secs(3000), "{hold:?}");
+        }
+
+        /// Run the production reconnect ladder for `peer` and return how many
+        /// dials it made.
+        async fn ladder_dials(node: &Arc<NetworkNode>, peer: AntPeerId, addr: SocketAddr) -> usize {
+            let before = node.peer_dial_executions_for_test();
+            let machine = crate::network::tests::discovered_for_reconnect(peer.0, addr);
+            let cache = HashMap::from([(crate::identity::MachineId(peer.0), machine)]);
+            let token = tokio_util::sync::CancellationToken::new();
+            crate::schedule_reconnect(
+                Arc::clone(node),
+                Arc::new(tokio::sync::RwLock::new(cache)),
+                token.clone(),
+                peer.0,
+                Arc::new(Mutex::new(HashMap::new())),
+                crate::DialClaims::default(),
+                Arc::new(crate::connect::ReconnectDiagnostics::new()),
+                crate::ReconnectClassifyContext::default(),
+            );
+            tokio::time::sleep(Duration::from_secs(45)).await;
+            token.cancel();
+            node.peer_dial_executions_for_test() - before
+        }
+
+        /// The hooks must see the isolation at once: a `Closed` watcher asks
+        /// them as soon as the last link drops, and it does not ask again.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn scheduler_hooks_hold_only_while_connected() {
+            let plane = "dial-guard-hooks";
+            sim::register(plane, &sim::SimFabric::new(259_506));
+            let alice = Arc::new(node_at(plane, 1, None).await);
+            let bob = node_at(plane, 2, None).await;
+            let carol = node_at(plane, 3, None).await;
+            let bob_peer = bob.peer_id();
+            hold_peer_for_an_hour(&alice, &bob_peer);
+            assert_eq!(alice.one_sided_repair_backoff_remaining(bob_peer.0), None);
+            assert!(!alice.is_seed_link_shed(bob_peer.0));
+
+            alice.connect_addr(addr_of(3)).await.unwrap();
+            assert_eq!(
+                alice.one_sided_repair_backoff_remaining(bob_peer.0),
+                Some(Duration::ZERO)
+            );
+            assert!(alice.is_seed_link_shed(bob_peer.0));
+            assert_eq!(ladder_dials(&alice, bob_peer, addr_of(2)).await, 0);
+            assert!(!alice.is_connected(&bob_peer).await);
+
+            let node = alice.node.read().await.as_ref().cloned().unwrap();
+            node.disconnect(&carol.peer_id()).await.unwrap();
+            assert_eq!(alice.one_sided_repair_backoff_remaining(bob_peer.0), None);
+            assert!(!alice.is_seed_link_shed(bob_peer.0));
+            assert_eq!(ladder_dials(&alice, bob_peer, addr_of(2)).await, 1);
+            assert!(alice.is_connected(&bob_peer).await);
+            alice.try_shutdown().await.unwrap();
+            bob.try_shutdown().await.unwrap();
+            carol.try_shutdown().await.unwrap();
+        }
+
+        /// A link another peer opened to us also ends the isolation.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn inbound_link_ends_the_isolation() {
+            let plane = "dial-guard-inbound-link";
+            sim::register(plane, &sim::SimFabric::new(259_507));
+            let alice = node_at(plane, 1, None).await;
+            let carol = node_at(plane, 3, None).await;
+            let dead = ant_quic::PeerId([77; 32]);
+            hold_peer_for_an_hour(&alice, &dead);
+            assert!(!alice.is_seed_link_shed(dead.0));
+            carol.connect_addr(addr_of(1)).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(alice.is_seed_link_shed(dead.0));
+            carol.try_shutdown().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!alice.is_seed_link_shed(dead.0));
+            alice.try_shutdown().await.unwrap();
+        }
+
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn suppressed_peer_is_not_a_skipped_dial() {
+            let plane = "dial-guard-suppressed";
+            sim::register(plane, &sim::SimFabric::new(259_508));
+            let alice = node_at(plane, 1, None).await;
+            let bob = node_at(plane, 2, None).await;
+            let bob_peer = bob.peer_id();
+            alice.connect_addr(addr_of(2)).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            hold_peer(&alice, &bob_peer);
+            alice.suppress_reconnect(bob_peer.0, DisconnectReason::PolicyRejection);
+
+            alice.connect_addr(addr_of(2)).await.unwrap_err();
+            assert_eq!(alice.connected_dial_skips(), BTreeMap::new());
+            assert_eq!(alice.dead_peer_backoff.failures(&bob_peer.0), Some(1));
+
+            // The refused peer dialling back in does not end it either.
+            bob.connect_addr(addr_of(1)).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(alice.dead_peer_backoff.failures(&bob_peer.0), Some(1));
+            alice.try_shutdown().await.unwrap();
+            bob.try_shutdown().await.unwrap();
+        }
+
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn seed_pin_mismatch_is_not_a_skipped_dial() {
+            const PINS: [SeedPeerPin; 1] = [SeedPeerPin {
+                addr: "198.18.0.2:5483",
+                expected_peer_ids: &[&[0xAB; 32]],
+            }];
+            for (seed, seam) in (259_510..).zip(["address", "peer", "cached", "eager"]) {
+                let plane = format!("dial-guard-pin-{seam}");
+                sim::register(&plane, &sim::SimFabric::new(seed));
+                let alice = node_at(&plane, 1, None).await;
+                let bob = node_at(&plane, 2, None).await;
+                let bob_peer = bob.peer_id();
+                alice.connect_addr(addr_of(2)).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                hold_peer(&alice, &bob_peer);
+
+                let pins = TestPinTableGuard::set(&PINS);
+                let refused = match seam {
+                    "address" => alice.connect_addr(addr_of(2)).await.is_err(),
+                    "peer" => alice.connect_peer(bob_peer).await.is_err(),
+                    "cached" => alice.connect_cached_peer(bob_peer).await.is_err(),
+                    _ => {
+                        let peer = ant_to_gossip_peer_id(&bob_peer);
+                        let dial = GossipTransport::dial(&alice, peer, addr_of(2));
+                        dial.await.is_err()
+                    }
+                };
+                drop(pins);
+                assert!(refused, "{seam}");
+                assert_eq!(alice.connected_dial_skips(), BTreeMap::new(), "{seam}");
+                let failures = alice.dead_peer_backoff.failures(&bob_peer.0);
+                assert_eq!(failures, Some(1), "{seam}");
+                alice.try_shutdown().await.unwrap();
+                bob.try_shutdown().await.unwrap();
+            }
+        }
+
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn relayed_link_does_not_answer_a_direct_only_dial() {
+            let plane = "dial-guard-relayed";
+            let fabric = sim::SimFabric::new(259_509);
+            sim::register(plane, &fabric);
+            let alice = node_at(plane, 1, None).await;
+            let bob = node_at(plane, 2, None).await;
+            let bob_peer = bob.peer_id();
+            let relay = ant_quic::TraversalMethod::Relay;
+            alice.connect_addr(addr_of(2)).await.unwrap();
+            assert!(fabric.set_link_traversal_method(alice.peer_id(), bob_peer, relay));
+
+            // The simulated transport reuses the relayed link, so the dial
+            // goes out but must not report that link as a direct one.
+            let direct = alice
+                .connect_peer_with_addrs_with_method(bob_peer, vec![addr_of(2)], true)
+                .await;
+            assert!(direct.is_err(), "{direct:?}");
+            assert_eq!(alice.peer_dial_executions_for_test(), 1);
+            assert_eq!(alice.connected_dial_skips(), BTreeMap::new());
+
+            let any = alice
+                .connect_peer_with_addrs_with_method(bob_peer, vec![addr_of(2)], false)
+                .await;
+            assert_eq!(any.unwrap(), (addr_of(2), bob_peer, relay));
+            assert_eq!(alice.peer_dial_executions_for_test(), 1);
+
+            let hole_punch = ant_quic::TraversalMethod::HolePunch;
+            assert!(fabric.set_link_traversal_method(alice.peer_id(), bob_peer, hole_punch));
+            let direct = alice
+                .connect_peer_with_addrs_with_method(bob_peer, vec![addr_of(2)], true)
+                .await;
+            assert_eq!(direct.unwrap().2, hole_punch);
+            assert_eq!(alice.peer_dial_executions_for_test(), 1);
+            alice.try_shutdown().await.unwrap();
+            bob.try_shutdown().await.unwrap();
+        }
+
+        /// A direct-only caller that joins a dial allowed to use a relay makes
+        /// its own dial when that one ends on a relay.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn direct_only_follower_does_not_accept_a_relayed_result() {
+            let plane = "dial-guard-relayed-join";
+            let fabric = sim::SimFabric::new(259_520);
+            sim::register(plane, &fabric);
+            let alice = node_at(plane, 1, None).await;
+            let bob = node_at(plane, 2, None).await;
+            let bob_peer = bob.peer_id();
+            let (reached_tx, reached) = tokio::sync::oneshot::channel();
+            let (resume, resume_rx) = tokio::sync::oneshot::channel();
+            alice
+                .peer_dial_pause_for_test
+                .lock()
+                .unwrap()
+                .insert(bob_peer, (reached_tx, resume_rx));
+            let dial = |direct_only| {
+                let alice = alice.clone();
+                tokio::spawn(async move {
+                    alice
+                        .connect_peer_with_addrs_with_method(
+                            bob_peer,
+                            vec![addr_of(2)],
+                            direct_only,
+                        )
+                        .await
+                })
+            };
+            let leader = dial(false);
+            reached.await.unwrap();
+            let follower = dial(true);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            bob.connect_addr(addr_of(1)).await.unwrap();
+            let relay = ant_quic::TraversalMethod::Relay;
+            assert!(fabric.set_link_traversal_method(alice.peer_id(), bob_peer, relay));
+            resume.send(()).unwrap();
+
+            assert_eq!(leader.await.unwrap().unwrap().2, relay);
+            let direct = follower.await.unwrap();
+            assert!(direct.is_err(), "{direct:?}");
+            assert_eq!(alice.peer_dial_executions_for_test(), 2);
+            alice.try_shutdown().await.unwrap();
+            bob.try_shutdown().await.unwrap();
+        }
+
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn inbound_connection_ends_the_backoff() {
+            let plane = "dial-guard-inbound";
+            sim::register(plane, &sim::SimFabric::new(259_504));
+            let alice = node_at(plane, 1, None).await;
+            let bob = node_at(plane, 2, None).await;
+            let bob_peer = bob.peer_id();
+            hold_peer(&alice, &bob_peer);
+            bob.connect_addr(addr_of(1)).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(alice.dead_peer_backoff.failures(&bob_peer.0), None);
+            alice.try_shutdown().await.unwrap();
+            bob.try_shutdown().await.unwrap();
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn failed_dials_are_remembered_across_a_restart() {
+            let plane = "dial-guard-restart";
+            sim::register(plane, &sim::SimFabric::new(259_505));
+            let dir = tempfile::tempdir().unwrap();
+            let carol = node_at(plane, 3, None).await;
+            let alice = node_at(plane, 1, Some(dir.path())).await;
+            alice.connect_addr(addr_of(3)).await.unwrap();
+            let dead = ant_quic::PeerId([77; 32]);
+            alice
+                .connect_peer_with_addrs(dead, vec![addr_of(77)])
+                .await
+                .unwrap_err();
+            assert_eq!(alice.dead_peer_backoff.failures(&dead.0), Some(1));
+            alice.try_shutdown().await.unwrap();
+
+            let restarted = node_at(plane, 4, Some(dir.path())).await;
+            assert_eq!(restarted.dead_peer_backoff.failures(&dead.0), Some(1));
+            restarted.connect_addr(addr_of(3)).await.unwrap();
+            assert_eq!(
+                restarted.dead_peer_backoff.failures(&dead.0),
+                Some(1),
+                "joining the network does not reset dead peers"
+            );
+            restarted.try_shutdown().await.unwrap();
+            carol.try_shutdown().await.unwrap();
+        }
+
+        /// Fresh refused connections (seed-pin mismatch outbound/inbound,
+        /// outbound identity mismatch, and inbound allowlist rejection) must
+        /// fail closed in `spawn_session_ledger_watcher` and never clear
+        /// dead-peer backoff, `while_isolated` records, or `linked_peers`.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn fresh_refused_connections_do_not_end_backoff() {
+            const PINS: [SeedPeerPin; 1] = [SeedPeerPin {
+                addr: "198.18.0.2:5483",
+                expected_peer_ids: &[&[0xAB; 32]],
+            }];
+            let iso = ant_quic::PeerId([0x55; 32]);
+            let hold_bob_and_iso = |alice: &NetworkNode, bob_peer: &AntPeerId| {
+                hold_peer(alice, bob_peer);
+                let failed_at = crate::dm::now_unix_ms() - 46_000;
+                alice
+                    .dead_peer_backoff
+                    .record_failure(iso.0, failed_at, true, 1.0);
+                assert_eq!(alice.dead_peer_backoff.failures(&iso.0), Some(1));
+            };
+
+            for (seed, case) in (259_530..).zip([
+                "outbound_addr_pin",
+                "outbound_peer_pin",
+                "inbound_pin",
+                "outbound_identity_mismatch",
+                "inbound_allowlist",
+            ]) {
+                let plane = format!("dial-guard-fresh-refused-{case}");
+                sim::register(&plane, &sim::SimFabric::new(seed));
+                let alice = if case == "inbound_allowlist" {
+                    let config = NetworkConfig {
+                        bind_addr: Some(addr_of(1)),
+                        network_id: Some(plane.clone()),
+                        bootstrap_nodes: Vec::new(),
+                        inbound_allowlist: std::collections::HashSet::from([[0xFF; 32]]),
+                        mdns_enabled: false,
+                        port_mapping_enabled: false,
+                        ..NetworkConfig::default()
+                    };
+                    NetworkNode::new(config, None, None).await.unwrap()
+                } else {
+                    node_at(&plane, 1, None).await
+                };
+                let bob = node_at(&plane, 2, None).await;
+                let bob_peer = bob.peer_id();
+                hold_bob_and_iso(&alice, &bob_peer);
+
+                match case {
+                    "outbound_addr_pin" => {
+                        let pins = TestPinTableGuard::set(&PINS);
+                        assert!(alice.connect_addr(addr_of(2)).await.is_err());
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        drop(pins);
+                    }
+                    "outbound_peer_pin" => {
+                        let pins = TestPinTableGuard::set(&PINS);
+                        assert!(alice
+                            .connect_peer_with_addrs(bob_peer, vec![addr_of(2)])
+                            .await
+                            .is_err());
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        drop(pins);
+                    }
+                    "inbound_pin" => {
+                        let pins = TestPinTableGuard::set(&PINS);
+                        let _ = bob.connect_addr(addr_of(1)).await;
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        drop(pins);
+                    }
+                    "outbound_identity_mismatch" => {
+                        let wrong_peer = ant_quic::PeerId([0xAA; 32]);
+                        assert_ne!(wrong_peer, bob_peer);
+                        assert!(alice
+                            .connect_peer_with_addrs(wrong_peer, vec![addr_of(2)])
+                            .await
+                            .is_err());
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    "inbound_allowlist" => {
+                        bob.connect_addr(addr_of(1)).await.unwrap();
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    _ => unreachable!(),
+                }
+
+                assert_eq!(
+                    alice.dead_peer_backoff.failures(&bob_peer.0),
+                    Some(1),
+                    "{case}: refused connection cleared peer backoff"
+                );
+                assert_eq!(
+                    alice.dead_peer_backoff.failures(&iso.0),
+                    Some(1),
+                    "{case}: refused connection cleared while_isolated backoff"
+                );
+                assert_eq!(
+                    alice.linked_peers.len(),
+                    0,
+                    "{case}: refused connection entered linked_peers"
+                );
+                assert!(
+                    alice.is_isolated(),
+                    "{case}: refused connection ended isolation"
+                );
+                alice.try_shutdown().await.unwrap();
+                bob.try_shutdown().await.unwrap();
+            }
+        }
+
+        /// A caller-bounded dial to a silent peer that times out past
+        /// `ABANDONED_DIAL_COUNTS_AFTER` records a failure, and once the
+        /// first episode window closes the reconnect ladder holds off.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn abandoned_dial_past_threshold_records_failure_and_holds_ladder() {
+            let plane = "dial-guard-abandoned";
+            sim::register(plane, &sim::SimFabric::new(259_540));
+            let alice = Arc::new(node_at(plane, 1, None).await);
+            let carol = node_at(plane, 3, None).await;
+            alice.connect_addr(addr_of(3)).await.unwrap();
+            let dead = ant_quic::PeerId([0x77; 32]);
+
+            // Abandoning before ABANDONED_DIAL_COUNTS_AFTER records nothing.
+            let (reached1_tx, reached1_rx) = tokio::sync::oneshot::channel();
+            let (_resume1_tx, resume1_rx) = tokio::sync::oneshot::channel();
+            alice.pause_next_peer_dial_for_test(dead, reached1_tx, resume1_rx);
+            let a1 = Arc::clone(&alice);
+            let short = tokio::spawn(async move {
+                tokio::time::timeout(
+                    Duration::from_secs(1),
+                    a1.connect_peer_with_addrs(dead, vec![addr_of(77)]),
+                )
+                .await
+            });
+            reached1_rx.await.unwrap();
+            assert!(short.await.unwrap().is_err(), "1 s timeout must elapse");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(alice.dead_peer_backoff.failures(&dead.0), None);
+
+            // Abandoning past ABANDONED_DIAL_COUNTS_AFTER (10 s) records failure #1.
+            let (reached2_tx, reached2_rx) = tokio::sync::oneshot::channel();
+            let (_resume2_tx, resume2_rx) = tokio::sync::oneshot::channel();
+            alice.pause_next_peer_dial_for_test(dead, reached2_tx, resume2_rx);
+            let a2 = Arc::clone(&alice);
+            let long = tokio::spawn(async move {
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    a2.connect_peer_with_addrs(dead, vec![addr_of(77)]),
+                )
+                .await
+            });
+            reached2_rx.await.unwrap();
+            assert!(long.await.unwrap().is_err(), "10 s timeout must elapse");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(alice.dead_peer_backoff.failures(&dead.0), Some(1));
+            assert_eq!(
+                alice.one_sided_repair_backoff_remaining(dead.0),
+                None,
+                "still inside the 45 s first episode window"
+            );
+
+            // Once the 45 s episode window closes, the ladder holds off.
+            alice
+                .dead_peer_backoff
+                .age_for_test(&dead.0, Duration::from_secs(46));
+            assert_eq!(
+                alice.one_sided_repair_backoff_remaining(dead.0),
+                Some(Duration::ZERO)
+            );
+            assert!(alice.is_seed_link_shed(dead.0));
+            assert_eq!(ladder_dials(&alice, dead, addr_of(77)).await, 0);
+
+            alice.try_shutdown().await.unwrap();
+            carol.try_shutdown().await.unwrap();
+        }
+
+        /// A live peer that needs 12 s to connect: sends that give up after
+        /// 3 s, alone or overlapping on one dial, must not lengthen its
+        /// backoff, or the `OnlineReconnector`'s 35 s dial never goes out.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn short_send_dials_do_not_hold_back_a_slow_live_peer() {
+            let plane = "dial-guard-slow-peer";
+            sim::register(plane, &sim::SimFabric::new(259_541));
+            let alice = node_at(plane, 1, None).await;
+            let bob = node_at(plane, 2, None).await;
+            let carol = node_at(plane, 3, None).await;
+            alice.connect_addr(addr_of(3)).await.unwrap();
+            let bob_peer = bob.peer_id();
+            let send = || {
+                let alice = alice.clone();
+                tokio::spawn(async move {
+                    alice
+                        .refresh_peer_connection(&bob_peer, None, "test".to_string())
+                        .await
+                })
+            };
+
+            hold_peer(&alice, &bob_peer);
+            for overlapping in [1, 1, 4] {
+                // The previous hold has run out.
+                alice
+                    .dead_peer_backoff
+                    .age_for_test(&bob_peer.0, Duration::from_secs(2 * 3600));
+                let before = alice.peer_dial_executions_for_test();
+                let (reached_tx, reached) = tokio::sync::oneshot::channel();
+                let (_resume, resume_rx) = tokio::sync::oneshot::channel();
+                alice.pause_next_peer_dial_for_test(bob_peer, reached_tx, resume_rx);
+                let mut sends = vec![send()];
+                reached.await.unwrap();
+                for _ in 1..overlapping {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    sends.push(send());
+                }
+                for sent in sends {
+                    assert!(sent.await.unwrap().is_err(), "3 s send dial must time out");
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert_eq!(alice.peer_dial_executions_for_test(), before + 1);
+            }
+
+            // Past any episode window, where a new hold would apply.
+            alice
+                .dead_peer_backoff
+                .age_for_test(&bob_peer.0, Duration::from_secs(46));
+            assert_eq!(
+                (
+                    alice.dead_peer_backoff.failures(&bob_peer.0),
+                    alice.one_sided_repair_backoff_remaining(bob_peer.0),
+                ),
+                (Some(1), None),
+                "the reconnector must be free to dial"
+            );
+
+            let (reached_tx, reached) = tokio::sync::oneshot::channel();
+            let (resume, resume_rx) = tokio::sync::oneshot::channel();
+            alice.pause_next_peer_dial_for_test(bob_peer, reached_tx, resume_rx);
+            let dialer = alice.clone();
+            let coordinated = tokio::spawn(async move {
+                tokio::time::timeout(
+                    Duration::from_secs(35),
+                    dialer.connect_peer_with_addrs_with_method(bob_peer, vec![addr_of(2)], false),
+                )
+                .await
+            });
+            reached.await.unwrap();
+            tokio::time::sleep(Duration::from_secs(12)).await;
+            resume.send(()).unwrap();
+            assert_eq!(coordinated.await.unwrap().unwrap().unwrap().1, bob_peer);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(alice.dead_peer_backoff.failures(&bob_peer.0), None);
+
+            for node in [alice, bob, carol] {
+                node.try_shutdown().await.unwrap();
+            }
+        }
     }
 
     mod peer_dial_coalescing_tests {

@@ -727,6 +727,7 @@ fn direct_message_event_data_with_type(
         "payload": BASE64.encode(&msg.payload),
         "content_type": content_type,
         "received_at": msg.received_at,
+        "received_at_utc": x0x_api::timestamp::format_utc_rfc3339_ms(msg.received_at),
         "verified": msg.verified,
         "trust_decision": msg.trust_decision.as_ref().map(|d| d.to_string())
     });
@@ -762,6 +763,7 @@ fn history_direct_message_event_data(
         "payload": BASE64.encode(&record.payload),
         "content_type": content_type,
         "received_at": record.seen_at_ms,
+        "received_at_utc": x0x_api::timestamp::try_format_utc_rfc3339_i64_ms(record.seen_at_ms),
         "verified": matches!(
             record.provenance,
             crate::history::Provenance::VerifiedEnvelope
@@ -1124,8 +1126,9 @@ pub(super) mod tests {
         assert_eq!(
             s,
             format!(
-                "{{\"content_type\":\"chat\",\"machine_id\":\"{}\",\"payload\":\"aGVsbG8=\",\"received_at\":1774860000,\"sender\":\"{}\",\"trust_decision\":null,\"verified\":true}}",
+                "{{\"content_type\":\"chat\",\"machine_id\":\"{}\",\"payload\":\"aGVsbG8=\",\"received_at\":1774860000,\"received_at_utc\":\"{}\",\"sender\":\"{}\",\"trust_decision\":null,\"verified\":true}}",
                 hex::encode([0xb2; 32]),
+                x0x_api::timestamp::format_utc_rfc3339_ms(1_774_860_000),
                 hex::encode([0x8a; 32]),
             )
         );
@@ -2604,5 +2607,80 @@ pub(super) mod tests {
         let with_req = history_direct_message_event_data(&record, "chat");
         assert_eq!(with_req["msg_id"], hex::encode(msg_bytes));
         assert_eq!(with_req["request_id"], hex::encode([0x19; 16]));
+    }
+
+    #[test]
+    fn xx318_direct_sse_events_carry_exact_rfc3339_utc_siblings() {
+        const VECTOR_MS: u64 = 1_798_645_440_123;
+        const VECTOR_UTC: &str = "2026-12-30T15:44:00.123Z";
+
+        let mut msg = DirectMessage::new(
+            AgentId([0x8a; 32]),
+            MachineId([0xb2; 32]),
+            b"hello".to_vec(),
+        );
+        msg.received_at = VECTOR_MS;
+        msg.verified = true;
+        let live = direct_message_event_data(&msg);
+        assert_eq!(live["received_at"], VECTOR_MS);
+        let live_utc = live["received_at_utc"].as_str().expect("received_at_utc");
+        assert_eq!(live_utc, VECTOR_UTC);
+        assert_eq!(
+            x0x_api::timestamp::parse_utc_rfc3339_ms(live_utc),
+            Some(VECTOR_MS)
+        );
+
+        let record = crate::history::HistoryRecord {
+            msg_id: [0x42; 32],
+            scope: crate::history::Scope::Dm("aa".repeat(32)),
+            author_agent: Some("aa".repeat(32)),
+            author_machine: Some("bb".repeat(32)),
+            author_pubkey: None,
+            sent_at_ms: 1_798_645_440_000,
+            seen_at_ms: VECTOR_MS as i64,
+            direction: crate::history::Direction::Inbound,
+            content_type: "text/plain".to_string(),
+            payload: b"hello".to_vec(),
+            signed_artifact: None,
+            signature: None,
+            sig_context: None,
+            provenance: crate::history::Provenance::VerifiedEnvelope,
+            replace_key: None,
+            thread_root: None,
+            thread_parent: None,
+            ingress_sender_agent: None,
+            logical_request_id: None,
+        };
+        let hist = history_direct_message_event_data(&record, "chat");
+        assert_eq!(hist["received_at"], VECTOR_MS as i64);
+        let hist_utc = hist["received_at_utc"].as_str().expect("received_at_utc");
+        assert_eq!(hist_utc, VECTOR_UTC);
+        assert_eq!(
+            x0x_api::timestamp::parse_utc_rfc3339_ms(hist_utc),
+            Some(VECTOR_MS)
+        );
+
+        let summary = crate::dm_requests::DmRequestSummary {
+            id: "req-318".to_string(),
+            request_id: "11".repeat(16),
+            sender_agent_id: "aa".repeat(32),
+            sender_machine_id: "bb".repeat(32),
+            sender_user_id: "cc".repeat(32),
+            origin_authenticated: true,
+            content_type: "text/plain".to_string(),
+            payload_bytes: 5,
+            preview: Some("hello".to_string()),
+            received_at_ms: VECTOR_MS,
+            expires_at_ms: VECTOR_MS + 60_000,
+            protocol_version: 1,
+        };
+        let req_val: serde_json::Value =
+            serde_json::from_str(&direct_request_sse_data(&summary)).expect("json");
+        assert_eq!(req_val["received_at_ms"], VECTOR_MS);
+        assert_eq!(req_val["received_at_utc"], VECTOR_UTC);
+        assert_eq!(
+            x0x_api::timestamp::parse_utc_rfc3339_ms(req_val["received_at_utc"].as_str().unwrap()),
+            Some(VECTOR_MS)
+        );
     }
 }

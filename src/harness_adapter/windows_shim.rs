@@ -606,13 +606,16 @@ fn is_ignored_batch_control(line: &str) -> bool {
             .is_some_and(|s| s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("on"))
             && third.is_none();
     }
+    // cmd.exe expands `%` before parsing, so a GOTO or CALL target containing it
+    // can introduce an operator.
     if first.eq_ignore_ascii_case("goto") {
-        return second.is_some_and(|target| !target.chars().any(|c| matches!(c, '(' | ')' | '"')))
+        return second
+            .is_some_and(|target| !target.chars().any(|c| matches!(c, '(' | ')' | '"' | '%')))
             && third.is_none();
     }
     if first.eq_ignore_ascii_case("call") {
         return second.is_some_and(|target| {
-            target.starts_with(':') && !target.chars().any(|c| matches!(c, '(' | ')' | '"'))
+            target.starts_with(':') && !target.chars().any(|c| matches!(c, '(' | ')' | '"' | '%'))
         }) && third.is_none();
     }
     if first.eq_ignore_ascii_case("exit") {
@@ -1264,6 +1267,45 @@ mod tests {
                 parse_batch_shim(&shim(line), shim_dir).is_some(),
                 "expected {line:?} to stay accepted"
             );
+        }
+    }
+
+    #[test]
+    fn rejects_goto_and_call_targets_with_expansions() {
+        let shim_dir = Path::new("shim");
+        let parses = |line: &str| {
+            let body = format!("@echo off\r\n{line}\r\nnode \"%~dp0\\cli.js\" %*\r\n");
+            parse_batch_shim(&body, shim_dir).is_some()
+        };
+
+        let wrongly_accepted: Vec<&str> = [
+            "GOTO %OTHER%",
+            "@goto\t%OTHER%",
+            "GOTO :%OTHER%",
+            "GOTO start%OTHER%",
+            "GOTO %1",
+            "GOTO %~1",
+            "GOTO %OTHER:a=b%",
+            "CALL :%OTHER%",
+            "@call\t:%OTHER%",
+            "CALL :find_dp0%OTHER%",
+            "CALL :%1",
+        ]
+        .into_iter()
+        .filter(|line| parses(line))
+        .collect();
+        assert_eq!(wrongly_accepted, Vec::<&str>::new());
+
+        for line in [
+            "GOTO start",
+            "@goto :start",
+            "GOTO :EOF",
+            "CALL :find_dp0",
+            "EXIT /b",
+            "EXIT /b 0",
+            "EXIT /b %errorlevel%",
+        ] {
+            assert!(parses(line), "expected {line:?} to stay accepted");
         }
     }
 

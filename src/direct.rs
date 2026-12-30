@@ -1612,13 +1612,26 @@ impl DirectMessaging {
 
     /// Mark an agent as connected.
     pub async fn mark_connected(&self, agent_id: AgentId, machine_id: MachineId) {
-        // Ensure we have the mapping
+        let _ = self
+            .mark_connected_returning_new(agent_id, machine_id)
+            .await;
+    }
+
+    /// Mark an agent as connected, returning `true` only when the agent was not
+    /// already marked connected.
+    pub(crate) async fn mark_connected_returning_new(
+        &self,
+        agent_id: AgentId,
+        machine_id: MachineId,
+    ) -> bool {
         self.register_agent(agent_id, machine_id).await;
 
         let mut connected = self.connected_agents.write().await;
-        connected.insert(agent_id, machine_id);
+        let newly_connected = connected.insert(agent_id, machine_id).is_none();
+        drop(connected);
         self.record_lifecycle_established(machine_id, None);
         tracing::info!("Agent connected: {:?}", agent_id);
+        newly_connected
     }
 
     /// Mark a raw-Direct sender connected — but only when the listener

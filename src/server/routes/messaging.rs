@@ -27,6 +27,7 @@ fn record_topic_message(
     history: &x0x::history::HistoryHandle,
     topic: &str,
     msg: &x0x::gossip::PubSubMessage,
+    received_at_ms: u64,
 ) {
     if !msg.verified || msg.payload.is_empty() {
         return;
@@ -41,7 +42,7 @@ fn record_topic_message(
     } else {
         "application/octet-stream"
     };
-    let now = i64::try_from(x0x::dm::now_unix_ms()).unwrap_or(i64::MAX);
+    let now = i64::try_from(received_at_ms).unwrap_or(i64::MAX);
     history.record(x0x::history::HistoryRecord {
         msg_id: x0x::history::HistoryRecord::compute_msg_id(None, &payload),
         scope: x0x::history::Scope::Topic(topic.to_string()),
@@ -151,6 +152,27 @@ pub(in crate::server) async fn publish(
     }
 }
 
+fn topic_message_sse_event(
+    sub_id: &str,
+    topic: &str,
+    msg: &x0x::gossip::pubsub::PubSubMessage,
+    received_at: u64,
+) -> SseEvent {
+    SseEvent {
+        event_type: "message".to_string(),
+        data: serde_json::json!({
+            "subscription_id": sub_id,
+            "topic": topic,
+            "payload": BASE64.encode(&msg.payload),
+            "sender": msg.sender.map(|s| hex::encode(s.0)),
+            "verified": msg.verified,
+            "trust_level": msg.trust_level.map(|t| t.to_string()),
+            "received_at": received_at,
+            "received_at_utc": x0x_api::timestamp::try_format_utc_rfc3339_ms(received_at),
+        }),
+    }
+}
+
 /// POST /subscribe
 pub(in crate::server) async fn subscribe(
     State(state): State<Arc<AppState>>,
@@ -220,8 +242,9 @@ pub(in crate::server) async fn subscribe(
                         );
                         continue;
                     }
+                    let received_at = x0x::dm::now_unix_ms();
                     if let Some(history) = history.as_ref() {
-                        record_topic_message(history, &topic, &msg);
+                        record_topic_message(history, &topic, &msg, received_at);
                     }
                     tracing::info!(
                         topic = %topic,
@@ -229,17 +252,7 @@ pub(in crate::server) async fn subscribe(
                         payload_len = msg.payload.len(),
                         "[5/6 x0xd] received from subscriber channel, broadcasting to SSE"
                     );
-                    let event = SseEvent {
-                        event_type: "message".to_string(),
-                        data: serde_json::json!({
-                            "subscription_id": sub_id,
-                            "topic": topic,
-                            "payload": BASE64.encode(&msg.payload),
-                            "sender": msg.sender.map(|s| hex::encode(s.0)),
-                            "verified": msg.verified,
-                            "trust_level": msg.trust_level.map(|t| t.to_string()),
-                        }),
-                    };
+                    let event = topic_message_sse_event(&sub_id, &topic, &msg, received_at);
                     match broadcast_tx.send(event) {
                         Ok(n) => tracing::info!(
                             topic = %topic,
@@ -929,5 +942,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn xx318_topic_message_sse_event_emits_matching_received_at_and_utc() {
+        const VECTOR_MS: u64 = 1_798_645_440_123;
+        const VECTOR_UTC: &str = "2026-12-30T15:44:00.123Z";
+
+        let msg = crate::gossip::pubsub::PubSubMessage {
+            topic: "updates".to_string(),
+            payload: bytes::Bytes::from_static(b"hello"),
+            sender: Some(crate::identity::AgentId([0xaa; 32])),
+            sender_public_key: None,
+            verified: true,
+            trust_level: Some(crate::contacts::TrustLevel::Known),
+            raw_envelope: None,
+        };
+        let event = super::topic_message_sse_event("sub-1", "updates", &msg, VECTOR_MS);
+        assert_eq!(event.event_type, "message");
+        assert_eq!(event.data["subscription_id"], "sub-1");
+        assert_eq!(event.data["topic"], "updates");
+        assert_eq!(event.data["received_at"], VECTOR_MS);
+        assert_eq!(event.data["received_at_utc"], VECTOR_UTC);
+        assert_eq!(
+            x0x_api::timestamp::parse_utc_rfc3339_ms(
+                event.data["received_at_utc"].as_str().unwrap()
+            ),
+            Some(VECTOR_MS)
+        );
     }
 }
