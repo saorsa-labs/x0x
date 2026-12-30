@@ -139,6 +139,11 @@ fn is_ipv6_ssrf_blocked(ip: Ipv6Addr) -> bool {
         || ip.is_multicast()
         || (segs[0] & 0xfe00) == 0xfc00
         || (segs[0] & 0xffc0) == 0xfe80
+        || (segs[0] & 0xffc0) == 0xfec0
+        || segs[..4] == [0x0100, 0, 0, 0]
+        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001)
+        || (segs[0] == 0x2001 && segs[1] == 0x0000)
+        || (segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000)
         || (segs[0] == 0x2001 && segs[1] == 0x0db8)
 }
 
