@@ -8522,7 +8522,7 @@ mod tests {
             chunk_admit_held: false,
         };
         assert!(state.file_transfers.is_deleted(&deleted_id));
-        for i in 0..super::super::state::MAX_DELETED_TRANSFER_TOMBSTONES {
+        for i in 0..crate::server::state::MAX_DELETED_TRANSFER_TOMBSTONES {
             let tid = format!("evict-{i:05}");
             state.file_transfers.mark_deleted(&base_transfer(&tid));
         }
@@ -8532,7 +8532,7 @@ mod tests {
         );
         assert!(state.file_transfers.is_deleted(&format!(
             "evict-{:05}",
-            super::super::state::MAX_DELETED_TRANSFER_TOMBSTONES - 1
+            crate::server::state::MAX_DELETED_TRANSFER_TOMBSTONES - 1
         )));
     }
 
