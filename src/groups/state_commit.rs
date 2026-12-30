@@ -2196,7 +2196,7 @@ mod tests {
         };
         assert!(validate_apply(&ctx, &commit, ActionKind::MemberSelf).is_ok());
 
-        let mut dup = single;
+        let mut dup = single.clone();
         dup.insert(lower.clone(), make_member(&lower, GroupRole::Admin));
         assert_eq!(active_signer_role(&dup, &lower), None);
         let dup_ctx = ApplyContext {
