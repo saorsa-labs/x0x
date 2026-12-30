@@ -21553,7 +21553,7 @@ impl Agent {
         // still open. Settle those verdicts. If the settled admitted set is
         // below min_connected, run each phase that an open verdict made the
         // join skip. Phase 1 runs at most once per join. Phase 2 runs again
-        // only while it left seeds untried (#2892): it stops at min_connected
+        // only while a seed is left to reach (#2892): it stops at min_connected
         // usable peers, and the plane gate can still refuse those. After
         // shutdown began, no fallback phase starts, and a running one stops.
         let shutdown = &self.shutdown_token;
@@ -21569,11 +21569,11 @@ impl Agent {
             plan = all_connected.settle(node, min_connected, shutdown).await;
         }
         while plan.admitted_peers < min_connected
-            && phase2
-                .as_ref()
-                .is_none_or(seed_links::SeedDialReport::can_continue)
             && !bootstrap_nodes.is_empty()
             && !shutdown.is_cancelled()
+            && all_connected
+                .can_continue_phase2(node, phase2.as_ref(), &bootstrap_nodes, shutdown)
+                .await
         {
             tracing::info!(
                 target: "x0x::connect",
@@ -22445,7 +22445,7 @@ impl Agent {
         network: &std::sync::Arc<network::NetworkNode>,
         batch: &[seed_links::SeedDialUnit],
         stop: &tokio_util::sync::CancellationToken,
-    ) -> (BootstrapDialOutcome, usize) {
+    ) -> (BootstrapDialOutcome, Vec<std::net::SocketAddr>) {
         Self::dial_bootstrap_batch_serialized(network, batch, stop, &self.bootstrap_dial_state)
             .await
     }
@@ -22455,13 +22455,13 @@ impl Agent {
         batch: &[seed_links::SeedDialUnit],
         stop: &tokio_util::sync::CancellationToken,
         dial_state: &std::sync::Arc<BootstrapDialState>,
-    ) -> (BootstrapDialOutcome, usize) {
+    ) -> (BootstrapDialOutcome, Vec<std::net::SocketAddr>) {
         if stop.is_cancelled() || batch.is_empty() {
-            return ((Vec::new(), Vec::new()), 0);
+            return ((Vec::new(), Vec::new()), Vec::new());
         }
         let flight_guard = tokio::select! {
             biased;
-            () = stop.cancelled() => return ((Vec::new(), Vec::new()), 0),
+            () = stop.cancelled() => return ((Vec::new(), Vec::new()), Vec::new()),
             guard = dial_state.in_flight.lock() => guard,
         };
         #[cfg(test)]
@@ -30729,19 +30729,19 @@ enum PeerlessRoundOutcome {
 
 /// Stage ports within one physical seed host unit: dial `:443` first and dial
 /// fallback addresses (`:5483`) only if `:443` fails. Returns `(outcome,
-/// has_untried_fallback)` with empty `failed` whenever the host connects so
+/// skipped_fallbacks)` with empty `failed` whenever the host connects so
 /// connected hosts are excluded from retries.
 async fn dial_seed_unit_staged_with<F, Fut>(
     unit: &[std::net::SocketAddr],
     stop: &tokio_util::sync::CancellationToken,
     dial_stage: &F,
-) -> (BootstrapDialOutcome, bool)
+) -> (BootstrapDialOutcome, Vec<std::net::SocketAddr>)
 where
     F: Fn(Vec<std::net::SocketAddr>) -> Fut,
     Fut: std::future::Future<Output = BootstrapDialOutcome>,
 {
     if stop.is_cancelled() || unit.is_empty() {
-        return ((Vec::new(), Vec::new()), false);
+        return ((Vec::new(), Vec::new()), Vec::new());
     }
     let (primary, fallback): (Vec<_>, Vec<_>) = unit
         .iter()
@@ -30751,36 +30751,36 @@ where
     if !primary.is_empty() {
         let (ok, failed) = dial_stage(primary).await;
         if !ok.is_empty() {
-            return ((ok, Vec::new()), !fallback.is_empty());
+            return ((ok, Vec::new()), fallback);
         }
         if fallback.is_empty() || stop.is_cancelled() {
-            return ((Vec::new(), failed), false);
+            return ((Vec::new(), failed), Vec::new());
         }
         let (fb_ok, fb_failed) = dial_stage(fallback).await;
         if !fb_ok.is_empty() {
-            return ((fb_ok, Vec::new()), false);
+            return ((fb_ok, Vec::new()), Vec::new());
         }
         let mut all_failed = failed;
         all_failed.extend(fb_failed);
-        return ((Vec::new(), all_failed), false);
+        return ((Vec::new(), all_failed), Vec::new());
     }
 
     let (ok, failed) = dial_stage(fallback).await;
     if !ok.is_empty() {
-        ((ok, Vec::new()), false)
+        ((ok, Vec::new()), Vec::new())
     } else {
-        ((Vec::new(), failed), false)
+        ((Vec::new(), failed), Vec::new())
     }
 }
 
 /// Dial a batch of physical seed host units concurrently, staging `:443`
 /// before `:5483` inside each host unit. Returns `(combined_outcome,
-/// untried_fallback_count)`.
+/// skipped_fallbacks)`.
 async fn dial_seed_batch_staged_with<F, Fut>(
     batch: &[seed_links::SeedDialUnit],
     stop: &tokio_util::sync::CancellationToken,
     dial_stage: F,
-) -> (BootstrapDialOutcome, usize)
+) -> (BootstrapDialOutcome, Vec<std::net::SocketAddr>)
 where
     F: Fn(Vec<std::net::SocketAddr>) -> Fut,
     Fut: std::future::Future<Output = BootstrapDialOutcome>,
@@ -30794,15 +30794,13 @@ where
     .await;
     let mut all_ok = Vec::new();
     let mut all_failed = Vec::new();
-    let mut untried_fallbacks = 0;
-    for ((ok, failed), has_untried_fallback) in results {
+    let mut skipped_fallbacks = Vec::new();
+    for ((ok, failed), skipped) in results {
         all_ok.extend(ok);
         all_failed.extend(failed);
-        if has_untried_fallback {
-            untried_fallbacks += 1;
-        }
+        skipped_fallbacks.extend(skipped);
     }
-    ((all_ok, all_failed), untried_fallbacks)
+    ((all_ok, all_failed), skipped_fallbacks)
 }
 
 /// Dial `addrs` in host-grouped batches and stop once `min_connected`
@@ -30819,19 +30817,23 @@ async fn dial_seed_batches_with<A, F, Fut>(
 where
     A: gossip::join_seeds::SeedAdmission + ?Sized,
     F: FnMut(Vec<seed_links::SeedDialUnit>) -> Fut,
-    Fut: std::future::Future<Output = (BootstrapDialOutcome, usize)>,
+    Fut: std::future::Future<Output = (BootstrapDialOutcome, Vec<std::net::SocketAddr>)>,
 {
     let mut units = seed_links::seed_dial_units(addrs, pins);
     let mut report = seed_links::SeedDialReport::default();
-    let mut untried_fallbacks = 0;
     while let Some(usable) = candidates.usable(admission, stop).await {
         let batch = seed_links::next_seed_batch(&mut units, min_connected.saturating_sub(usable));
         if batch.is_empty() {
             break;
         }
         report.dialled += batch.len();
-        let ((ok, failed), batch_untried) = dial_batch(batch).await;
-        untried_fallbacks += batch_untried;
+        let planned = batch.concat();
+        let ((ok, failed), skipped_fallbacks) = dial_batch(batch).await;
+        candidates.record_dialled(
+            planned
+                .into_iter()
+                .filter(|addr| !skipped_fallbacks.contains(addr)),
+        );
         tracing::info!(
             connected = ok.len(),
             failed = failed.len(),
@@ -30841,7 +30843,7 @@ where
         candidates.extend(ok);
         report.failed.extend(failed);
     }
-    report.untried = units.len() + untried_fallbacks;
+    report.untried = units.len();
     report
 }
 
@@ -30859,7 +30861,7 @@ async fn join_phase2_bootstrap_with<A, F, Fut>(
 where
     A: gossip::join_seeds::SeedAdmission + ?Sized,
     F: FnMut(Vec<seed_links::SeedDialUnit>) -> Fut,
-    Fut: std::future::Future<Output = (BootstrapDialOutcome, usize)>,
+    Fut: std::future::Future<Output = (BootstrapDialOutcome, Vec<std::net::SocketAddr>)>,
 {
     const RETRY_DELAYS: [std::time::Duration; 2] = [
         std::time::Duration::from_secs(10),
@@ -30882,9 +30884,11 @@ where
         &mut dial_batch,
     )
     .await;
+    let mut retries_spent = true;
     for delay in RETRY_DELAYS {
         let usable = candidates.usable(admission, stop).await;
         if report.failed.is_empty() || usable.is_none_or(|u| u >= min_connected) {
+            retries_spent = false;
             break;
         }
         tokio::select! {
@@ -30915,6 +30919,9 @@ where
         report.dialled += retry.dialled;
         report.untried += retry.untried;
         report.failed = retry.failed;
+    }
+    if retries_spent {
+        candidates.record_exhausted(&report.failed);
     }
 
     if !report.failed.is_empty() && !stop.is_cancelled() {
@@ -68619,10 +68626,6 @@ mod bootstrap_happy_eyeballs_tests {
             .await;
 
             assert!(
-                report1.can_continue(),
-                "untried :5483 fallbacks must keep Phase 2 continuation eligible ({failure_verdict:?})"
-            );
-            assert!(
                 dialled
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -68641,6 +68644,12 @@ mod bootstrap_happy_eyeballs_tests {
 
             let plan1 = candidates.settle(admission.as_ref(), 2, &stop).await;
             assert_eq!(plan1.admitted_peers, 1);
+            assert!(
+                candidates
+                    .can_continue_phase2(admission.as_ref(), Some(&report1), &bootstrap, &stop)
+                    .await,
+                "an untried :5483 fallback must keep Phase 2 continuation eligible ({failure_verdict:?})"
+            );
 
             // Pass 2 (exact join_network continuation loop, no manual drop_candidate):
             // skips live SFO and already-tried NYC :443 (both v4 and v6), dials NYC :5483.
@@ -68705,6 +68714,116 @@ mod bootstrap_happy_eyeballs_tests {
                 .iter()
                 .any(|a| a.port() == 5483
                     && (a.ip() == nyc_v4_5483.ip() || a.ip() == nyc_v6_5483.ip())));
+        }
+    }
+
+    /// Drive Phase 2 and its `join_network` continuation loop with
+    /// `min_connected = 3`. Only the listeners in `answers` connect. The link
+    /// at `lost` drops after pass 1. Returns the pass count and every dialled
+    /// address.
+    async fn drive_phase2_passes(
+        bootstrap: &[SocketAddr],
+        answers: &[SocketAddr],
+        lost: Option<SocketAddr>,
+    ) -> (usize, Vec<SocketAddr>) {
+        let admission = Phase2FakeAdmission::default();
+        let dialled = std::sync::Mutex::new(Vec::<SocketAddr>::new());
+        let mut candidates = gossip::join_seeds::JoinCandidates::for_bootstrap(bootstrap);
+        let stop = tokio_util::sync::CancellationToken::new();
+        let (adm, log, stop) = (&admission, &dialled, &stop);
+
+        let mut passes = 0;
+        let mut report = None;
+        let mut plan = gossip::join_seeds::JoinSeedPlan::default();
+        while plan.admitted_peers < 3
+            && candidates
+                .can_continue_phase2(adm, report.as_ref(), bootstrap, stop)
+                .await
+        {
+            assert!(passes < 5, "Phase 2 continuation must terminate");
+            report = Some(
+                join_phase2_bootstrap_with(
+                    adm,
+                    bootstrap,
+                    network::SEED_PEER_ID_PINS,
+                    &mut candidates,
+                    3,
+                    stop,
+                    |batch| async move {
+                        dial_seed_batch_staged_with(&batch, stop, |stage| async move {
+                            log.lock().unwrap().extend(stage.iter().copied());
+                            match stage.iter().copied().find(|a| answers.contains(a)) {
+                                Some(addr) => {
+                                    let peer = pinned_peer_for(addr);
+                                    adm.set(peer, network::PeerAdmission::Admitted);
+                                    (vec![(addr, peer)], Vec::new())
+                                }
+                                None => (Vec::new(), stage),
+                            }
+                        })
+                        .await
+                    },
+                )
+                .await,
+            );
+            passes += 1;
+            if let Some(addr) = lost.filter(|_| passes == 1) {
+                adm.set(pinned_peer_for(addr), network::PeerAdmission::NotConnected);
+            }
+            plan = candidates.settle(adm, 3, stop).await;
+        }
+        let dials = log.lock().unwrap().clone();
+        (passes, dials)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn phase2_does_not_repeat_for_fallbacks_of_live_hosts() {
+        let addr = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let hosts = [
+            "142.93.199.50",
+            "147.182.234.192",
+            "152.42.210.67",
+            "170.64.176.102",
+        ];
+        let primary = hosts.map(|h| addr(&format!("{h}:443")));
+        let fallback = hosts.map(|h| addr(&format!("{h}:5483")));
+        let bootstrap = [primary, fallback].concat();
+        let count = |dials: &[SocketAddr], a: SocketAddr| dials.iter().filter(|d| **d == a).count();
+
+        for live in [1, 2] {
+            let (passes, dials) = drive_phase2_passes(&bootstrap, &primary[..live], None).await;
+            let dead_dials: usize = (live..4)
+                .map(|i| count(&dials, primary[i]) + count(&dials, fallback[i]))
+                .sum();
+            assert_eq!(
+                (passes, dead_dials),
+                (1, (4 - live) * 6),
+                "{live} live host(s): one pass of three rounds, two listeners per dead host"
+            );
+            for i in 0..live {
+                assert_eq!(count(&dials, primary[i]), 1);
+                assert_eq!(count(&dials, fallback[i]), 0);
+            }
+        }
+
+        // Host 1 loses its `:443` link after pass 1: only its fallback is
+        // dialled again, whether or not that fallback answers.
+        for fallback_answers in [true, false] {
+            let mut answers = primary[..2].to_vec();
+            if fallback_answers {
+                answers.push(fallback[1]);
+            }
+            let (passes, dials) = drive_phase2_passes(&bootstrap, &answers, Some(primary[1])).await;
+            assert_eq!(passes, 2);
+            assert_eq!(count(&dials, primary[1]), 1);
+            assert_eq!(
+                count(&dials, fallback[1]),
+                if fallback_answers { 1 } else { 3 }
+            );
+            for i in 2..4 {
+                assert_eq!(count(&dials, primary[i]), 3, "dead seeds are not repeated");
+                assert_eq!(count(&dials, fallback[i]), 3, "dead seeds are not repeated");
+            }
         }
     }
 }

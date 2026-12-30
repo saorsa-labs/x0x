@@ -8,6 +8,7 @@
 //! #292 invariant A: [`crate::network::NetworkNode::peer_admission`] is the
 //! predicate for every gossip-affecting decision, never transport truth.
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -20,7 +21,7 @@ use crate::network::{
     normalize_v4_mapped_addr, NetworkNode, PeerAdmission, SeedPeerPin, PLANE_HELLO_RETRY_INTERVAL,
     PLANE_LEGACY_GRACE,
 };
-use crate::seed_links::{SeedIndex, PRIMARY_SEED_PORT};
+use crate::seed_links::{SeedDialReport, SeedIndex, PRIMARY_SEED_PORT};
 
 pub(crate) const JOIN_SEED_VERDICT_WAIT: Duration =
     PLANE_LEGACY_GRACE.saturating_add(PLANE_HELLO_RETRY_INTERVAL);
@@ -160,6 +161,10 @@ struct Candidate {
 pub(crate) struct JoinCandidates {
     connected: Vec<Candidate>,
     refused: Vec<SocketAddr>,
+    /// Seed addresses Phase 2 has dialled in this join, whatever the result.
+    dialled: HashSet<SocketAddr>,
+    /// Seed addresses that failed every Phase 2 retry round in this join.
+    exhausted: HashSet<SocketAddr>,
     ledger: JoinLedger,
     seeds: SeedIndex,
 }
@@ -222,9 +227,10 @@ impl JoinCandidates {
 
     /// Filter `bootstrap_nodes` to listeners Phase 2 should still dial:
     /// exclude any listener already present in `connected` or `refused`
-    /// (including dual-stack siblings on the same seed port), and exclude
-    /// every address on a configured seed host that already has a live
-    /// (`Admitted` or `PlanePending`) candidate.
+    /// (including dual-stack siblings on the same seed port), any address
+    /// that already failed every retry round, and every address on a
+    /// configured seed host that already has a live (`Admitted` or
+    /// `PlanePending`) candidate.
     pub(crate) async fn untried_seed_addrs<A: SeedAdmission + ?Sized>(
         &mut self,
         admission: &A,
@@ -258,10 +264,46 @@ impl JoinCandidates {
                 let host_live = live_addrs
                     .iter()
                     .any(|live| self.seeds.same_seed_host(*live, norm));
-                !listener_tried && !host_live
+                !listener_tried && !host_live && !self.exhausted.contains(&norm)
             })
             .collect();
         Some(remaining)
+    }
+
+    pub(crate) fn record_dialled(&mut self, addrs: impl IntoIterator<Item = SocketAddr>) {
+        self.dialled
+            .extend(addrs.into_iter().map(normalize_v4_mapped_addr));
+    }
+
+    pub(crate) fn record_exhausted(&mut self, failed: &[SocketAddr]) {
+        self.exhausted
+            .extend(failed.iter().copied().map(normalize_v4_mapped_addr));
+    }
+
+    /// Whether another Phase 2 run has a seed to reach: a host that `last` left
+    /// in its queue with retries unspent, or a never-dialled listener on a host
+    /// that is not live. Call it after [`Self::settle`], so that the fallback of a
+    /// host that stayed live does not count.
+    pub(crate) async fn can_continue_phase2<A: SeedAdmission + ?Sized>(
+        &mut self,
+        admission: &A,
+        last: Option<&SeedDialReport>,
+        bootstrap_nodes: &[SocketAddr],
+        shutdown: &CancellationToken,
+    ) -> bool {
+        let Some(last) = last else {
+            return true;
+        };
+        if last.dialled == 0 || last.can_continue() {
+            return last.can_continue();
+        }
+        self.untried_seed_addrs(admission, bootstrap_nodes, shutdown)
+            .await
+            .is_some_and(|remaining| {
+                remaining
+                    .into_iter()
+                    .any(|addr| !self.dialled.contains(&normalize_v4_mapped_addr(addr)))
+            })
     }
 
     /// Filter failed addresses for a Phase 2 retry, dropping any host that now
