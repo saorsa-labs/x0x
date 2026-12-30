@@ -15,7 +15,7 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::cli::commands::mcp_keychain::OsKeychainStore;
+use crate::cli::commands::mcp_keychain::{KeychainDeleteStatus, OsKeychainStore};
 use crate::cli::commands::mcp_tasks;
 use crate::cli::{print_value, OutputFormat};
 
@@ -344,11 +344,12 @@ pub fn list(data_dir: &Path, format: OutputFormat) -> Result<()> {
 /// Remove `url` by deleting its OS keychain entry first, then removing it from the registry JSON.
 pub fn remove(data_dir: &Path, url: &str, format: OutputFormat) -> Result<()> {
     let normalized_url = mcp_tasks::normalize_service_url(url).map_err(|e| anyhow::anyhow!(e))?;
-    let keychain_deleted = OsKeychainStore::default()
+    let delete_status = OsKeychainStore::default()
         .delete_if_backend_available(&normalized_url)
         .map_err(|e| {
             anyhow::anyhow!("failed to delete OS keychain entry for {normalized_url}: {e}")
         })?;
+    let keychain_deleted = delete_status == KeychainDeleteStatus::Deleted;
 
     let path = registry_path(data_dir);
     let mut registry = load_registry(&path)?;
@@ -379,8 +380,14 @@ pub fn remove(data_dir: &Path, url: &str, format: OutputFormat) -> Result<()> {
             } else {
                 println!("Remote MCP service was not in registry: {normalized_url}");
             }
-            if !keychain_deleted {
-                println!("Note: no OS keychain backend available on this host.");
+            match delete_status {
+                KeychainDeleteStatus::Deleted => {}
+                KeychainDeleteStatus::NotFound => {
+                    println!("Note: no keychain entry existed for this service.");
+                }
+                KeychainDeleteStatus::BackendUnavailable => {
+                    println!("Note: no OS keychain backend available on this host.");
+                }
             }
         }
     }

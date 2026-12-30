@@ -20,6 +20,13 @@ impl Default for OsKeychainStore {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeychainDeleteStatus {
+    Deleted,
+    NotFound,
+    BackendUnavailable,
+}
+
 impl OsKeychainStore {
     pub(crate) fn new(service: impl Into<String>) -> Self {
         Self {
@@ -28,9 +35,13 @@ impl OsKeychainStore {
     }
 
     /// Delete the entry for `service_url` when a platform keychain backend is
-    /// available. Returns `Ok(false)` when no backend is installed/supported so
-    /// callers can still remove non-secret registry entries.
-    pub(crate) fn delete_if_backend_available(&self, service_url: &str) -> Result<bool, String> {
+    /// available, distinguishing a deleted entry, a missing entry, and a
+    /// missing/unsupported OS keychain backend so callers can still remove
+    /// non-secret registry entries with accurate reporting.
+    pub(crate) fn delete_if_backend_available(
+        &self,
+        service_url: &str,
+    ) -> Result<KeychainDeleteStatus, String> {
         let account = account_key(service_url)?;
         platform::delete_if_available(&self.service, &account)
     }
@@ -156,12 +167,14 @@ fn classify_linux_clear_result(
     exit_code: Option<i32>,
     stdout: &str,
     stderr: &str,
-) -> Result<bool, String> {
+) -> Result<KeychainDeleteStatus, String> {
     let trimmed = stderr.trim();
     match exit_code {
-        Some(0) => Ok(true),
+        Some(0) => Ok(KeychainDeleteStatus::Deleted),
         // libsecret `secret-tool clear` exits 1 with empty output when no entry matches.
-        Some(1) if stdout.trim().is_empty() && trimmed.is_empty() => Ok(false),
+        Some(1) if stdout.trim().is_empty() && trimmed.is_empty() => {
+            Ok(KeychainDeleteStatus::NotFound)
+        }
         Some(code) => {
             if trimmed.is_empty() {
                 Err(format!("Linux keyring delete failed (exit {code})"))
@@ -240,14 +253,19 @@ mod platform {
         Ok(())
     }
 
-    pub(super) fn delete_if_available(service: &str, account: &str) -> Result<bool, String> {
+    pub(super) fn delete_if_available(
+        service: &str,
+        account: &str,
+    ) -> Result<super::KeychainDeleteStatus, String> {
         validate_no_control_chars("service", service)?;
         let output = match Command::new(SECURITY_BIN)
             .args(["delete-generic-password", "-s", service, "-a", account])
             .output()
         {
             Ok(out) => out,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(super::KeychainDeleteStatus::BackendUnavailable)
+            }
             Err(e) => {
                 return Err(format!(
                     "failed to launch macOS `{SECURITY_BIN}` binary: {e}"
@@ -257,11 +275,11 @@ mod platform {
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             if is_macos_not_found(output.status.code(), &stderr) {
-                return Ok(true);
+                return Ok(super::KeychainDeleteStatus::NotFound);
             }
             return Err(format!("macOS keychain delete failed: {}", stderr.trim()));
         }
-        Ok(true)
+        Ok(super::KeychainDeleteStatus::Deleted)
     }
 }
 
@@ -336,14 +354,19 @@ mod platform {
         Ok(())
     }
 
-    pub(super) fn delete_if_available(service: &str, account: &str) -> Result<bool, String> {
+    pub(super) fn delete_if_available(
+        service: &str,
+        account: &str,
+    ) -> Result<super::KeychainDeleteStatus, String> {
         validate_no_control_chars("service", service)?;
         let output = match Command::new(SECRET_TOOL_BIN)
             .args(["clear", "service", service, "account", account])
             .output()
         {
             Ok(out) => out,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(super::KeychainDeleteStatus::BackendUnavailable)
+            }
             Err(e) => {
                 return Err(format!(
                     "failed to launch Linux `{SECRET_TOOL_BIN}` binary: {e}"
@@ -379,8 +402,11 @@ mod platform {
         )
     }
 
-    pub(super) fn delete_if_available(_service: &str, _account: &str) -> Result<bool, String> {
-        Ok(false)
+    pub(super) fn delete_if_available(
+        _service: &str,
+        _account: &str,
+    ) -> Result<super::KeychainDeleteStatus, String> {
+        Ok(super::KeychainDeleteStatus::BackendUnavailable)
     }
 }
 
@@ -477,9 +503,18 @@ mod tests {
 
     #[test]
     fn linux_clear_distinguishes_success_missing_and_error() {
-        assert_eq!(classify_linux_clear_result(Some(0), "", ""), Ok(true));
-        assert_eq!(classify_linux_clear_result(Some(1), "", ""), Ok(false));
-        assert_eq!(classify_linux_clear_result(Some(1), " \n", "  "), Ok(false));
+        assert_eq!(
+            classify_linux_clear_result(Some(0), "", ""),
+            Ok(KeychainDeleteStatus::Deleted)
+        );
+        assert_eq!(
+            classify_linux_clear_result(Some(1), "", ""),
+            Ok(KeychainDeleteStatus::NotFound)
+        );
+        assert_eq!(
+            classify_linux_clear_result(Some(1), " \n", "  "),
+            Ok(KeychainDeleteStatus::NotFound)
+        );
         assert!(classify_linux_clear_result(Some(1), "unexpected", "").is_err());
         assert!(classify_linux_clear_result(Some(1), "", "locked").is_err());
         assert!(classify_linux_clear_result(Some(2), "", "").is_err());
