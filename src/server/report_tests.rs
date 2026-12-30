@@ -1325,6 +1325,12 @@ async fn received_report_routes_list_and_get() {
     assert!(is_valid_report_id(&report_id));
     assert_eq!(ev.data["sender"], hex::encode(owner_device_id.as_bytes()));
     assert_eq!(ev.data["received_at_ms"], 1_774_900_000_123u64);
+    let expected_report_utc = x0x_api::timestamp::format_utc_rfc3339_ms(1_774_900_000_123);
+    assert_eq!(ev.data["received_at_utc"], expected_report_utc);
+    assert_eq!(
+        x0x_api::timestamp::parse_utc_rfc3339_ms(ev.data["received_at_utc"].as_str().unwrap()),
+        Some(1_774_900_000_123u64)
+    );
     assert_eq!(ev.data["audience"], "owner");
 
     // Duplicate delivery is idempotent and does NOT emit a second event or trip
@@ -1375,6 +1381,16 @@ async fn received_report_routes_list_and_get() {
         1_774_900_000_123u64
     );
     assert_eq!(
+        list_body["reports"][0]["received_at_utc"],
+        expected_report_utc
+    );
+    assert_eq!(
+        x0x_api::timestamp::parse_utc_rfc3339_ms(
+            list_body["reports"][0]["received_at_utc"].as_str().unwrap()
+        ),
+        Some(1_774_900_000_123u64)
+    );
+    assert_eq!(
         list_body["reports"][0]["sender"],
         hex::encode(owner_device_id.as_bytes())
     );
@@ -1392,6 +1408,22 @@ async fn received_report_routes_list_and_get() {
     assert_eq!(status, StatusCode::OK, "{get_body}");
     assert_eq!(get_body["ok"], true);
     assert_eq!(get_body["report"]["summary"]["report_id"], report_id);
+    assert_eq!(
+        get_body["report"]["summary"]["received_at_ms"],
+        1_774_900_000_123u64
+    );
+    assert_eq!(
+        get_body["report"]["summary"]["received_at_utc"],
+        expected_report_utc
+    );
+    assert_eq!(
+        x0x_api::timestamp::parse_utc_rfc3339_ms(
+            get_body["report"]["summary"]["received_at_utc"]
+                .as_str()
+                .unwrap()
+        ),
+        Some(1_774_900_000_123u64)
+    );
     assert_eq!(get_body["report"]["bundle"]["schema"], REPORT_SCHEMA);
 
     // Invalid / traversal id -> 400; unknown valid hex id -> 404.

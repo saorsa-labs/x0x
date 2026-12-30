@@ -629,23 +629,7 @@ pub(crate) fn check_no_symlink_under_home(home: &Path, target: &Path) -> Result<
 }
 
 pub(crate) fn format_utc_timestamp(secs: u64) -> String {
-    let (days, rem) = ((secs / 86_400) as i64 + 719_468, secs % 86_400);
-    let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
-    let doe = days - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let (d, m) = (
-        doy - (153 * mp + 2) / 5 + 1,
-        if mp < 10 { mp + 3 } else { mp - 9 },
-    );
-    let yr = yoe + era * 400 + i64::from(m <= 2);
-    format!(
-        "{yr:04}{m:02}{d:02}T{:02}{:02}{:02}Z",
-        rem / 3_600,
-        (rem % 3_600) / 60,
-        rem % 60
-    )
+    x0x_api::timestamp::format_utc_compact_secs(secs)
 }
 
 fn create_backup(data_dir: &Path, tool: &str, target: &Path, raw: &[u8]) -> Result<PathBuf> {

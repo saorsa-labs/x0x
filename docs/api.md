@@ -317,6 +317,19 @@ admin-equivalent for old groups but are not assignable.
 
 - Success responses are usually flattened: `{"ok":true,...}`.
 - Error responses use: `{"ok":false,"error":"..."}`.
+- Receive and transfer timestamps carry an additive RFC 3339 UTC millisecond
+  sibling string alongside each numeric Unix-millisecond field (e.g.
+  `"2026-12-30T15:44:00.123Z"`, always UTC with 3 fractional digits and a `Z`
+  suffix for canonical years `1970..=9999`, named by dropping any trailing
+  `_ms` or `_unix_ms` and appending `_utc`: `received_at_utc`, `seen_at_utc`,
+  `sent_at_utc`, `started_at_utc`, `completed_at_utc`, `timestamp_utc`,
+  `ts_utc`; unknown/non-positive sender timestamps or out-of-range years are
+  emitted as `null` or omitted). `seen_at_utc` / `received_at_utc` are this
+  daemon's local receive time; `sent_at_utc` / `timestamp_utc` convert the
+  sender's claimed clock to UTC (not verified, not local receive time). Webhook
+  `ts_utc` uses local receive/observation time for `dm`, `grant.data_changed`,
+  `topic`, `resync`, and broadcast events, and sender-claimed time for
+  `mention` and `group`. Apps adjust to local time themselves.
 - `x0x routes` prints the live registry — use it whenever this doc and the
   daemon disagree (the registry wins).
 - For request/response examples and the WebSocket message schema, see

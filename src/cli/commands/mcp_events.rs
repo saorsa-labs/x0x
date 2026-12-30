@@ -23,7 +23,6 @@ use tokio_util::sync::CancellationToken;
 use x0x_client::rider::RiderEventsHttpError;
 
 use super::harness::{RiderClient, SseFrameParser};
-use super::integrations::format_utc_timestamp;
 use super::mcp_protocol::error_response;
 
 pub(super) const EXTENSION_ID: &str = "io.modelcontextprotocol/events";
@@ -470,7 +469,9 @@ impl EventType {
                         "scope": { "type": "string", "description": "dm:<agent id> or group:<group id>" },
                         "author_agent": { "type": ["string", "null"] },
                         "sent_at_ms": { "type": "integer", "description": "Sender's clock" },
+                        "sent_at_utc": { "type": ["string", "null"], "description": "Sender's claimed clock as RFC 3339 UTC ms (null when unknown or out of range)" },
                         "seen_at_ms": { "type": "integer", "description": "This daemon's clock" },
+                        "seen_at_utc": { "type": ["string", "null"], "description": "This daemon's local receive clock as RFC 3339 UTC ms" },
                         "content_type": { "type": "string" },
                         "mentions": { "type": "array", "items": { "type": "string" } },
                         "rider_provenance": {
@@ -857,13 +858,7 @@ fn optional_ms(params: &Value, key: &str) -> Result<Option<u64>, EventError> {
 }
 
 fn rfc3339(unix_ms: i64) -> String {
-    let unix_ms = u64::try_from(unix_ms).unwrap_or(0);
-    let mut stamp = format_utc_timestamp(unix_ms / 1_000);
-    for (at, separator) in [(13, ':'), (11, ':'), (6, '-'), (4, '-')] {
-        stamp.insert(at, separator);
-    }
-    stamp.insert_str(stamp.len() - 1, &format!(".{:03}", unix_ms % 1_000));
-    stamp
+    x0x_api::timestamp::format_utc_rfc3339_i64_ms(unix_ms)
 }
 
 fn unix_now_ms() -> u64 {

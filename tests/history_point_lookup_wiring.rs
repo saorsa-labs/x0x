@@ -175,13 +175,22 @@ async fn history_row_json_shape_unchanged_by_schema_v4() {
             "rider_provenance",
             "scope",
             "seen_at_ms",
+            "seen_at_utc",
             "sender_standing",
             "sent_at_ms",
+            "sent_at_utc",
             "signed",
             "thread_parent",
             "thread_root",
         ],
-        "schema v4 must not change the /history record shape: {record:?}"
+        "schema v4 + XX-318 additive UTC fields must not drift the /history record shape: {record:?}"
+    );
+    let seen_at_ms = record["seen_at_ms"].as_u64().expect("seen_at_ms u64");
+    let seen_at_utc = record["seen_at_utc"].as_str().expect("seen_at_utc str");
+    assert_eq!(
+        x0x_api::timestamp::parse_utc_rfc3339_ms(seen_at_utc),
+        Some(seen_at_ms),
+        "seen_at_utc must round-trip to seen_at_ms: {record:?}"
     );
 
     // A rootless group message still reports null ancestry — the dormant
