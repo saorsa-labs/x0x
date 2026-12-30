@@ -21305,13 +21305,21 @@ impl Agent {
 
                 // Reconcile the agent-level direct-message registry if the transport peer
                 // is already connected (for example an inbound accept that happened before
-                // this announcement reached us).
+                // this announcement reached us). Clear the negative cache only on the
+                // disconnected->connected transition so periodic announcements for an
+                // already-connected peer do not reset backoff.
                 if let Some(ref net) = &network {
                     let ant_peer_id = ant_quic::PeerId(announcement.machine_id.0);
-                    if net.is_connected(&ant_peer_id).await {
-                        direct_messaging
-                            .mark_connected(announcement.agent_id, announcement.machine_id)
-                            .await;
+                    if net.is_connected(&ant_peer_id).await
+                        && direct_messaging
+                            .mark_connected_returning_new(
+                                announcement.agent_id,
+                                announcement.machine_id,
+                            )
+                            .await
+                    {
+                        evidence_capture_store
+                            .clear_targeted_request_negative_cache(&announcement.agent_id);
                     }
                 }
 
@@ -62835,6 +62843,227 @@ mod tests {
             count_targeted(),
             targeted_before_retry,
             "target must remain suppressed after gossip identity announcements"
+        );
+
+        for agent in [alice, bob] {
+            let _ = agent.shutdown().await;
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn capability_refresh_negative_cache_clears_when_peer_connected_precedes_mapping() {
+        let plane = "caps-neg-cache-peer-connected-before-mapping";
+        let fabric = network::sim::SimFabric::new(29794);
+        network::sim::register(plane, &fabric);
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let empty = std::collections::HashSet::new();
+        let alice = build_redial_sim_agent(dir.path(), "alice", plane, 34, 1, empty.clone()).await;
+        let bob = build_redial_sim_agent(dir.path(), "bob", plane, 34, 2, empty).await;
+
+        let alice_addr = std::net::SocketAddr::from(([198, 18, 34, 1], 5483));
+        let bob_agent = bob.agent_id();
+        let bob_mid = bob.machine_id();
+        let allow_identity_announce =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let allow_identity_announce_rule = std::sync::Arc::clone(&allow_identity_announce);
+        let legacy_topic_id =
+            *saorsa_gossip_types::TopicId::from_entity(IDENTITY_ANNOUNCE_TOPIC).as_bytes();
+        let bob_shard_topic_id =
+            *saorsa_gossip_types::TopicId::from_entity(shard_topic_for_agent(&bob_agent))
+                .as_bytes();
+        fabric.add_rule(move |write| {
+            // Drop capability frames so only negative-cache clearing (never a fresh
+            // capability advert) can allow an immediate follow-up publish.
+            if write.bytes.windows(9).any(|w| w == b"x0x/caps/") {
+                return network::sim::Fault::Drop;
+            }
+            // Hold identity announcements until after PeerConnected has been processed
+            // without a machine->agent mapping.
+            if !allow_identity_announce_rule.load(std::sync::atomic::Ordering::Acquire)
+                && (write.bytes.windows(13).any(|w| w == b"x0x.identity.")
+                    || write.bytes.windows(32).any(|w| w == legacy_topic_id)
+                    || write.bytes.windows(32).any(|w| w == bob_shard_topic_id))
+            {
+                return network::sim::Fault::Drop;
+            }
+            network::sim::Fault::Pass
+        });
+
+        alice.join_network().await.expect("alice join");
+        bob.join_network().await.expect("bob join");
+
+        // Record a Requirement miss on alice while bob is still offline and unknown.
+        alice.set_publish_fanout_override(Some(1));
+        let alice_peer = ant_quic::PeerId(alice.machine_id().0);
+        let count_targeted = || {
+            fabric
+                .publishes_from(&alice_peer, 0)
+                .into_iter()
+                .filter(|(_, topic, _)| {
+                    topic == dm_capability::DM_CAPABILITY_TARGETED_REQUEST_TOPIC
+                })
+                .count()
+        };
+        alice
+            .refresh_strict_dm_capability(bob_agent, None, true)
+            .await;
+        assert_eq!(
+            alice
+                .capability_store
+                .targeted_request_negative_cache_stats()
+                .misses_recorded,
+            1
+        );
+        // Past the 10s flat cooldown, still inside the 30s negative-cache window.
+        tokio::time::advance(std::time::Duration::from_secs(12)).await;
+        let targeted_while_offline = count_targeted();
+        alice
+            .refresh_strict_dm_capability(bob_agent, None, true)
+            .await;
+        assert_eq!(
+            count_targeted(),
+            targeted_while_offline,
+            "offline peer must be suppressed inside negative-cache window"
+        );
+
+        let clears_before_connect = alice
+            .capability_store
+            .targeted_request_negative_cache_stats()
+            .clears;
+
+        // Bob connects directly while alice has no machine->agent mapping for bob.
+        bob.network()
+            .expect("bob net")
+            .connect_addr(alice_addr)
+            .await
+            .expect("bob connect alice");
+        alice
+            .gossip_runtime
+            .as_ref()
+            .expect("alice runtime")
+            .pubsub()
+            .refresh_topic_peers()
+            .await;
+        bob.gossip_runtime
+            .as_ref()
+            .expect("bob runtime")
+            .pubsub()
+            .refresh_topic_peers()
+            .await;
+        for _ in 0..20 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        assert!(
+            alice
+                .network()
+                .expect("alice net")
+                .is_connected(&ant_quic::PeerId(bob_mid.0))
+                .await,
+            "alice must have a live direct transport link to bob"
+        );
+        assert_eq!(
+            alice.direct_messaging.lookup_agent(&bob_mid).await,
+            None,
+            "mapping must still be unknown when PeerConnected arrives"
+        );
+        assert!(
+            !alice.direct_messaging.is_connected(&bob_agent).await,
+            "bob must not be marked connected before identity mapping arrives"
+        );
+        assert_eq!(
+            alice
+                .capability_store
+                .targeted_request_negative_cache_stats()
+                .clears,
+            clears_before_connect,
+            "PeerConnected without mapping cannot clear the negative cache"
+        );
+
+        // Now bob's identity announcement arrives while the transport is already connected.
+        allow_identity_announce.store(true, std::sync::atomic::Ordering::Release);
+        bob.announce_identity(false, false)
+            .await
+            .expect("bob announce after connect");
+        let mut reconciled = false;
+        for _ in 0..80 {
+            if alice.direct_messaging.is_connected(&bob_agent).await {
+                reconciled = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            reconciled,
+            "alice's identity listener must mark bob connected once mapping arrives"
+        );
+        assert_eq!(
+            alice
+                .capability_store
+                .targeted_request_negative_cache_stats()
+                .clears,
+            clears_before_connect + 1,
+            "identity listener must clear negative cache on newly-connected reconciliation"
+        );
+
+        let before_immediate_retry = count_targeted();
+        alice
+            .refresh_strict_dm_capability(bob_agent, None, true)
+            .await;
+        assert_eq!(
+            count_targeted(),
+            before_immediate_retry + 1,
+            "strict capability refresh must publish immediately after reconciliation clear"
+        );
+
+        // Subsequent periodic announcement while already marked connected must not
+        // clear the negative cache or reset backoff.
+        let clears_after_reconcile = alice
+            .capability_store
+            .targeted_request_negative_cache_stats()
+            .clears;
+        alice
+            .identity_discovery_cache
+            .write()
+            .await
+            .remove(&bob_agent);
+        bob.announce_identity(false, false)
+            .await
+            .expect("bob periodic announce while already connected");
+        let mut reingested = false;
+        for _ in 0..80 {
+            if alice
+                .identity_discovery_cache
+                .read()
+                .await
+                .contains_key(&bob_agent)
+            {
+                reingested = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            reingested,
+            "alice's identity listener must ingest bob's subsequent announcement"
+        );
+        assert_eq!(
+            alice
+                .capability_store
+                .targeted_request_negative_cache_stats()
+                .clears,
+            clears_after_reconcile,
+            "periodic identity announcement for an already-connected agent must not clear negative cache"
+        );
+        tokio::time::advance(std::time::Duration::from_secs(12)).await;
+        let before_suppressed_retry = count_targeted();
+        alice
+            .refresh_strict_dm_capability(bob_agent, None, true)
+            .await;
+        assert_eq!(
+            count_targeted(),
+            before_suppressed_retry,
+            "agent must stay suppressed after periodic identity announcement while already connected"
         );
 
         for agent in [alice, bob] {
