@@ -2119,6 +2119,7 @@ async fn serve_with_options_inner(
         ),
         data_changed_tracker: StdMutex::new(Default::default()),
         group_membership_locks: RwLock::new(HashMap::new()),
+        left_group_clock: Default::default(),
         reseat_stagings: Default::default(),
         treekem_groups: reseat_scope::ScopedGroupMap::new(treekem_groups),
         treekem_dir,
@@ -3633,6 +3634,12 @@ async fn serve_with_options_inner(
     bg_tasks.push((
         "call_sweeper",
         tokio::spawn(routes::calls::run_call_sweeper(Arc::clone(&state))),
+    ));
+    bg_tasks.push((
+        "left_group_sweeper",
+        tokio::spawn(routes::named_groups::run_left_group_sweeper(Arc::clone(
+            &state,
+        ))),
     ));
     {
         let sweep_state = Arc::clone(&state);

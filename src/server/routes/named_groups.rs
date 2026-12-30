@@ -18,6 +18,8 @@ pub(in crate::server) use gss_share_hold::GssShareHolds;
 mod key_republish;
 pub(in crate::server) mod lifecycle_events;
 pub(in crate::server) use lifecycle_events::TrackedJoinStatus;
+mod left_group_sweep;
+pub(in crate::server) use left_group_sweep::{run_left_group_sweeper, LeftGroupClock};
 mod listener_lifecycle;
 pub(in crate::server) use key_republish::republish_outstanding_keyless_seats;
 pub(in crate::server) use key_republish::PendingKeyRepublish;
@@ -13020,12 +13022,14 @@ async fn log_treekem_membership_event(state: &AppState, event: &NamedGroupMetada
         (None, None) => return false,
     };
     let group_id = named_group_metadata_event_group_id(event);
-    {
-        let groups = state.named_groups.read().await;
-        if has_withdrawn_group_record(&groups, group_id) {
-            return false;
-        }
+    // Held across the insert: a withdrawal must take this lock to store its
+    // tombstone, so its wipe cannot run between the check and the insert.
+    let groups = state.named_groups.read().await;
+    if has_withdrawn_group_record(&groups, group_id) {
+        return false;
     }
+    #[cfg(test)]
+    tests::xx312_left_group_sweep::park_before_log_insert(state).await;
     let mut logs = state.treekem_event_log.write().await;
     let log = logs.entry(group_id.to_string()).or_default();
     if let Some(key) = treekem_membership_event_key(event) {
@@ -18149,6 +18153,24 @@ fn treekem_page_stopped_peers_drop_group(state: &AppState, group_ids: &[String])
     }
 }
 
+/// The group ids that [`treekem_page_stopped_peers_drop_group`] can clear.
+fn treekem_page_bookkeeping_group_ids(state: &AppState) -> HashSet<String> {
+    use left_group_sweep::map_keys;
+    let pages = &state.treekem_page_bookkeeping;
+    let mut ids: HashSet<String> = HashSet::new();
+    ids.extend(map_keys(&pages.stopped_peers));
+    ids.extend(map_keys(&pages.ask_cursors));
+    ids.extend(map_keys(&pages.rearm_baselines));
+    ids.extend(map_keys(&state.self_leave_rekey_fences));
+    ids.extend(
+        map_keys(&pages.stop_rewarn)
+            .iter()
+            .filter_map(|key| key.split_once(':'))
+            .map(|(group_id, _)| group_id.to_string()),
+    );
+    ids
+}
+
 /// #1685 round 3: the peers with an armed stopped-loop row under any of
 /// the fence aliases. Read-only; the row leaves through
 /// [`treekem_page_stopped_peers_clear`] once one of its page requests
@@ -23248,6 +23270,12 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 let artifact_aliases =
                     join_artifact_group_aliases(state, &resolved_group_key).await;
                 retire_local_group_join_artifacts(state, &artifact_aliases).await;
+                let left_aliases = left_group_sweep::begin_group_leave(
+                    state,
+                    &resolved_group_key,
+                    Some(info.stable_group_id()),
+                )
+                .await;
                 remove_cached_group_cards(state, [resolved_group_key.as_str()]).await;
                 state.mls_groups.write().await.remove(&resolved_group_key);
                 state
@@ -23303,6 +23331,11 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 save_mls_groups(state).await;
                 let _ =
                     prune_treekem_cache_groups(state, &cache_aliases, "member_removed_self").await;
+                Box::pin(left_group_sweep::clear_left_group_caches(
+                    state,
+                    &left_aliases,
+                ))
+                .await;
                 return ApplyMetadataResult::ACCEPTED_EXIT;
             }
             if let Some((commit_b64, _epoch)) = treekem_payload {
@@ -35389,12 +35422,7 @@ async fn wipe_local_group_crypto_material(
         }
     }
     remove_treekem_catchup_logs(state, &aliases).await;
-    {
-        let mut catchup = state.treekem_catchup_throttle.write().await;
-        for alias in &aliases {
-            catchup.remove(alias);
-        }
-    }
+    left_group_sweep::remove_treekem_catchup_throttle(state, &aliases).await;
     {
         let mut messages = state.public_messages.write().await;
         for alias in &aliases {
@@ -35581,6 +35609,7 @@ async fn drop_local_named_group_state(
     artifact_aliases.extend(stable_group_id.map(str::to_string));
     retire_local_group_join_artifacts(state, &artifact_aliases).await;
     let cache_aliases = treekem_cache_group_aliases(state, id).await;
+    let left_aliases = left_group_sweep::begin_group_leave(state, id, stable_group_id).await;
     let stable_group_id = stable_group_id.filter(|stable| *stable != id);
     // #457 r8 items 8.3/8.8 — DELETE ORDERING (reworked from r7):
     //
@@ -35771,6 +35800,7 @@ async fn drop_local_named_group_state(
     {
         listener_lifecycle::retire_unwanted_public_message_listener(state, key).await;
     }
+    left_group_sweep::clear_left_group_caches(state, &left_aliases).await;
     true
 }
 
@@ -38650,6 +38680,8 @@ async fn leave_treekem_group(
     let artifact_aliases = join_artifact_group_aliases(&state, &id).await;
     retire_local_group_join_artifacts(&state, &artifact_aliases).await;
     let cache_aliases = treekem_cache_group_aliases(&state, &id).await;
+    let left_aliases =
+        left_group_sweep::begin_group_leave(&state, &id, Some(&event_group_id)).await;
     if !matches!(
         persist_named_groups_mutation(&state, |groups| {
             groups.remove(&id);
@@ -38683,6 +38715,7 @@ async fn leave_treekem_group(
     // #1366: the record is gone, so neither listener is wanted. The
     // public-message listener is keyed by the stable id.
     listener_lifecycle::reconcile_named_group_listeners(&state, &id, Some(&event_group_id)).await;
+    left_group_sweep::clear_left_group_caches(&state, &left_aliases).await;
 
     let event = NamedGroupMetadataEvent::MemberRemoved {
         target_key_package_b64: None,
@@ -40370,6 +40403,12 @@ pub(in crate::server) async fn leave_group(
     retire_local_group_join_artifacts(&state, &artifact_aliases).await;
     let cache_aliases = treekem_cache_group_aliases(&state, &id).await;
     let _ = prune_treekem_cache_groups(&state, &cache_aliases, "leave_group").await;
+    let left_aliases = left_group_sweep::begin_group_leave(
+        &state,
+        &id,
+        Some(named_group_metadata_event_group_id(&event)),
+    )
+    .await;
     if !matches!(
         persist_named_groups_mutation(&state, |groups| {
             groups.remove(&id);
@@ -40420,6 +40459,7 @@ pub(in crate::server) async fn leave_group(
         Some(named_group_metadata_event_group_id(&event)),
     )
     .await;
+    left_group_sweep::clear_left_group_caches(&state, &left_aliases).await;
 
     (
         StatusCode::OK,
@@ -63681,6 +63721,7 @@ pub(in crate::server) mod tests {
     #[path = "issue1224_unsigned_group_card.rs"]
     mod unsigned_group_card_1224;
     mod wp_c;
+    pub(in crate::server) mod xx312_left_group_sweep;
     mod xx312_scoped_diff;
 
     /// #1616: the transport machine of a simulated DM whose sender device
@@ -64663,6 +64704,7 @@ pub(in crate::server) mod tests {
             data_watch_registry: StdMutex::new(Default::default()),
             data_changed_tracker: StdMutex::new(Default::default()),
             group_membership_locks: RwLock::new(HashMap::new()),
+            left_group_clock: Default::default(),
             reseat_stagings: Default::default(),
             treekem_groups: crate::server::reseat_scope::ScopedGroupMap::default(),
             treekem_dir,

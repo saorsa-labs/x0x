@@ -1862,6 +1862,19 @@ fn republish_releases(info: &x0x::groups::GroupInfo, hold: &ExclusionHold) -> bo
     holds(info, Some(hold.secret_epoch)) && info.shared_secret.is_none() && hold.removed.is_empty()
 }
 
+/// The groups that [`forget_group`] has something in memory to drop for.
+pub(super) fn group_keys(state: &AppState) -> HashSet<String> {
+    use super::left_group_sweep::map_keys;
+    let holds = &state.gss_share_holds;
+    let mut ids: HashSet<String> = HashSet::new();
+    ids.extend(map_keys(&holds.exclusions));
+    ids.extend(map_keys(&holds.share_senders));
+    ids.extend(map_keys(&holds.keyless));
+    ids.extend(map_keys(&holds.parked));
+    ids.extend(map_keys(&state.parked_gss_removals));
+    ids
+}
+
 /// The group is gone from this node: drop its holds and their files.
 pub(super) async fn forget_group<'a>(
     state: &AppState,

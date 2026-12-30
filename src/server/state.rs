@@ -2150,6 +2150,9 @@ pub(super) struct AppState {
     /// permanently diverged. This per-group mutex serializes those applies so
     /// the second observes the committed add and cleanly no-ops.
     pub(super) group_membership_locks: RwLock<HashMap<String, Arc<Mutex<()>>>>,
+    /// Since when each group id has had per-group memory but no stored
+    /// record; the left-group sweeper reads it.
+    pub(super) left_group_clock: crate::server::routes::named_groups::LeftGroupClock,
     /// Live real-TreeKEM groups (ADR-0012), keyed by group-id hex. Each is
     /// wrapped in its own async mutex so a group's encrypt/decrypt/commit op
     /// and the snapshot-persist that follows it are serialized per group
@@ -2638,6 +2641,10 @@ pub(super) struct NamedGroupTestRecorders {
     /// #1508 rc18: a one-shot pause after a GSS encrypt checks the hold
     /// under its publication permit (`gss_encrypt_after_hold_probe`).
     pub(super) gss_encrypt_hold_pause:
+        StdMutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    /// XX-312 M3: a one-shot pause of a membership-log insert between its
+    /// withdrawn check and the insert (`park_before_log_insert`).
+    pub(super) membership_log_insert_pause:
         StdMutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     /// #1663: tests that pin the #1578 keyless state machine (the hold,
     /// the head disclaimer and the open S4 row while the seat stays
