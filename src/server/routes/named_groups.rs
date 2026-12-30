@@ -10784,20 +10784,22 @@ async fn persist_named_group_info_inner(
     // #457 r5b/r5c rollback — PRE-DURABLE only (the named save failed or
     // the journal preparation failed): discard both journals when this
     // transaction wrote them (#1645 round 5: never journals another
-    // transaction left), restore the in-memory map, the stub marker, AND
+    // transaction left), restore the records this transaction wrote (#470:
+    // some map writers bypass the persistence lock), the stub marker, AND
     // the on-disk sidecar to its pre-transaction bytes.
     async fn rollback_pre_durable(
         state: &AppState,
         group_id: &str,
         journals_ours: bool,
-        snapshot: &HashMap<String, x0x::groups::GroupInfo>,
+        before: &HashMap<String, x0x::groups::GroupInfo>,
+        after: &HashMap<String, x0x::groups::GroupInfo>,
         confirmed_stub: bool,
         pre_sidecar_bytes: &Option<Vec<u8>>,
     ) {
         if journals_ours {
             discard_rebind_journal(state, group_id).await;
         }
-        *state.named_groups.write().await = snapshot.clone();
+        compare_and_restore_named_groups(state, before, after).await;
         if confirmed_stub {
             state
                 .pending_join_stubs
@@ -10807,9 +10809,9 @@ async fn persist_named_group_info_inner(
         }
         restore_home_suite_sidecar(state, pre_sidecar_bytes.as_deref(), Some(group_id)).await;
     }
-    let snapshot = {
+    let (before, after) = {
         let mut groups = state.named_groups.write().await;
-        let snapshot = groups.clone();
+        let before = groups.clone();
         if !store_named_group_info_locked(&mut groups, group_id, info) {
             return Ok(AtomicWriteOutcome::NotReplaced);
         }
@@ -10829,8 +10831,9 @@ async fn persist_named_group_info_inner(
         // use the gated candidate transaction above; the eviction-arm seal
         // clear uses the gated mutation wrapper. Each enforces the same alias
         // invariant before serializing its candidate.
-        enforce_containment_invariant(&mut groups, &snapshot);
-        snapshot
+        enforce_containment_invariant(&mut groups, &before);
+        let after = groups.clone();
+        (before, after)
     };
     // Journal-first (TreeKEM-plane groups only; NotApplicable otherwise).
     let prejournaled = prepare_rebind_journal_locked(state, group_id).await;
@@ -10844,7 +10847,8 @@ async fn persist_named_group_info_inner(
                 state,
                 group_id,
                 journals_ours,
-                &snapshot,
+                &before,
+                &after,
                 confirmed_stub,
                 &pre_sidecar_bytes,
             )
@@ -10864,7 +10868,8 @@ async fn persist_named_group_info_inner(
             state,
             group_id,
             journals_ours,
-            &snapshot,
+            &before,
+            &after,
             confirmed_stub,
             &pre_sidecar_bytes,
         )
@@ -10915,8 +10920,7 @@ async fn persist_named_group_info_inner(
                 )));
             }
         }
-        let after = state.named_groups.read().await.clone();
-        lifecycle_events::emit_durable_group_transitions(state, &snapshot, &after).await;
+        lifecycle_events::emit_durable_group_transitions(state, &before, &after).await;
     }
     outcome
 }
@@ -89838,8 +89842,8 @@ mod hs451_downgrade_safety {
 mod cas_rollback_470 {
     use super::tests::secure_endpoint_test_state;
     use super::{
-        persist_named_groups_mutation, refresh_group_rosters_for_gossip, save_named_groups,
-        set_save_fault, AtomicWriteOutcome, SaveFault,
+        persist_named_group_info, persist_named_groups_mutation, refresh_group_rosters_for_gossip,
+        save_named_groups, set_save_fault, AtomicWriteOutcome, SaveFault,
     };
     use crate as x0x;
     use crate::server::AppState;
@@ -90277,6 +90281,58 @@ mod cas_rollback_470 {
         .await;
         assert!(outcome.is_err());
         assert_eq!(current(&case.state, X_ID).await, Some(expected));
+    }
+
+    /// The single-record transaction rolls back with the same per-key rule:
+    /// its own record is restored, a concurrent change to another group
+    /// stays, and so does a concurrent change to the same record.
+    #[tokio::test]
+    async fn single_record_rollback_keeps_concurrent_writes() {
+        for same_key in [false, true] {
+            let case = seeded_state().await;
+            let reached = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            *case
+                .state
+                .named_groups_save_after_snapshot_notify
+                .lock()
+                .expect("hook lock") = Some((Arc::clone(&reached), Arc::clone(&release)));
+            let _fault_guard = set_save_fault(&case.state, SaveFault::NotReplaced);
+            let mut next = case.x_before.clone().expect("X seeded");
+            next.name = "x-renamed".to_string();
+            let task_state = Arc::clone(&case.state);
+            let join =
+                tokio::spawn(
+                    async move { persist_named_group_info(&task_state, X_ID, next).await },
+                );
+            reached.notified().await;
+            *case
+                .state
+                .named_groups_save_after_snapshot_notify
+                .lock()
+                .expect("hook lock") = None;
+            YVariant::CertMissingSince.apply(&case.state).await;
+            if same_key {
+                let mut groups = case.state.named_groups.write().await;
+                groups.get_mut(X_ID).expect("X present").description = "concurrent".to_string();
+            }
+            release.notify_one();
+            let outcome = join.await.expect("task").expect("Ok");
+            assert_eq!(outcome, AtomicWriteOutcome::NotReplaced);
+
+            let x_now = current(&case.state, X_ID).await.expect("X kept");
+            if same_key {
+                assert_eq!(x_now.description, "concurrent");
+            } else {
+                assert_eq!(Some(x_now), case.x_before);
+            }
+            let y_now = current(&case.state, Y_ID).await.expect("Y kept");
+            assert_eq!(
+                y_now.members_v2[Y_MEMBER].certificate_missing_since_ms,
+                Some(1_234_567),
+                "same_key={same_key}: the concurrent change to Y survives"
+            );
+        }
     }
 
     #[tokio::test]
