@@ -7,7 +7,7 @@ import json, os, sys, time, base64, hashlib, subprocess, threading, traceback, u
 from collections import defaultdict
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ws import WS
-from helpers import (PASS, FAIL, SOFT, SKIP, grant_outcome, is_active_member, poll_until, preflight_problem,
+from helpers import (PASS, FAIL, SOFT, SKIP, file_contains, grant_outcome, is_active_member, poll_until, preflight_problem,
                      proc_kb, route_present, topic_counts)
 
 ARGS = dict(zip(sys.argv[1::2], sys.argv[2::2]))
@@ -464,6 +464,11 @@ def leave_then_delete(gid, member, owner, what):
         record("E2E group leave reaches owner", gone, owner, st, "latency_s=%.1f %s" % (dt, short(js)), what)
     check("DELETE /groups/:id (owner deletes)", owner, "DELETE", path, expect=(200, 204), test=what)
 
+def await_member(route_key, gid, member, owner, what):
+    agent = NODES[member].agent
+    (st, js), seated, dt = poll_until(lambda: req(owner, "GET", f"/groups/{gid}/members")[:2], lambda r: r[0] == 200 and is_active_member(r[1], agent), REPLICATION_TIMEOUT_S)
+    record(route_key, seated, owner, st, "latency_s=%.1f %s" % (dt, short(js)), what)
+
 def groups_flow():
     keys = list(NODES)
     a = PRIMARY
@@ -522,6 +527,7 @@ def groups_flow():
     check("POST /owner/groups/:id/recovery-mandate", a, "POST", f"/owner/groups/{gid}/recovery-mandate", {"promoted_agent_id": B}, expect=(200, 201, 400, 403, 409))
     # secure: use an mls_encrypted group (preset private_secure) with b invited
     sgid = None
+    secure_joined = False
     st, sj2, _ = req(a, "POST", "/groups", {"name": f"soak-secure-{HOST}-{CYCLE}", "preset": "private_secure"})
     sgid = find_key(sj2, "group_id", "id")
     gsec = g
@@ -529,7 +535,8 @@ def groups_flow():
         st, ij2, _ = req(a, "POST", f"/groups/{sgid}/invite", {})
         inv2 = find_key(ij2, "invite", "invite_link", "link")
         if inv2:
-            req(b, "POST", "/groups/join", {"invite": inv2, "display_name": NODES[b].name}, timeout=60)
+            st, _js = check("POST /groups/join", b, "POST", "/groups/join", {"invite": inv2, "display_name": NODES[b].name}, expect=(200, 201, 202), test="soak-secure", timeout=60)
+            secure_joined = st in (200, 201, 202)
         time.sleep(4)
         gsec = f"/groups/{sgid}"
     sg = gsec
@@ -549,6 +556,8 @@ def groups_flow():
     st, xj, _ = req(b, "POST", "/groups/secure/open-envelope", {"group_id": sgid or gid, "recipient": B, "secret_epoch": 0, "kem_ciphertext_b64": b64("x"), "aead_nonce_b64": b64("x"), "aead_ciphertext_b64": b64("x")})
     record("POST /groups/secure/open-envelope", st in (200, 400, 404, 409, 422, 424), b, st, short(xj), "exercised")
     if sgid:
+        if secure_joined:
+            await_member("E2E invite join reaches owner", sgid, b, a, "soak-secure")
         leave_then_delete(sgid, b, a, "soak-secure")
     # discovery
     check("GET /groups/discover", a, "GET", "/groups/discover")
@@ -605,8 +614,7 @@ def groups_flow():
     check("POST /groups/:id/state/withdraw", a, "POST", g + "/state/withdraw", expect=(200, 400, 409))
     if ogid:
         if open_joined:
-            (st, mj), seated, dt = poll_until(lambda: req(a, "GET", f"/groups/{ogid}/members")[:2], lambda r: r[0] == 200 and is_active_member(r[1], B), REPLICATION_TIMEOUT_S)
-            record("E2E open-join reaches owner", seated, a, st, "latency_s=%.1f %s" % (dt, short(mj)), "soak-open")
+            await_member("E2E open-join reaches owner", ogid, b, a, "soak-open")
         leave_then_delete(ogid, b, a, "soak-open")
 
 def await_replicated_key(node, q, key, val, kind):
@@ -628,12 +636,18 @@ def throwaway_store_flow(a, b):
     val = b64(f"throwaway {CYCLE}")
     req(a, "PUT", f"/stores/{q}/k", {"value": val})
     st, jj, dt = req(b, "POST", f"/stores/{q}/join", {"expected_owner": NODES[a].agent, "wait_ms": JOIN_WAIT_MS}, timeout=DAEMON_WAIT_TIMEOUT_S)
-    if st in (200, 201, 202) and "synced" not in jj:
+    joined = st in (200, 201, 202)
+    synced = jj.get("synced") if isinstance(jj, dict) else None
+    if joined and synced is None:
         skip("POST /stores/:id/join (wait_ms)", b, "wait_ms not supported: the join response has no synced field")
     else:
-        record("POST /stores/:id/join (wait_ms)", st in (200, 201, 202) and jj.get("synced") is True, b, st, "join_s=%.2f %s" % (dt, short(jj)), "join waits for the initial sync")
-    await_replicated_key(b, q, "k", val, "throwaway")
-    for node in (b, a):
+        record("POST /stores/:id/join (wait_ms)", joined and synced is True, b, st, "join_s=%.2f %s" % (dt, short(jj)), "join waits for the initial sync")
+    if joined:
+        await_replicated_key(b, q, "k", val, "throwaway")
+    else:
+        # A join that timed out here may still have landed on b.
+        req(b, "DELETE", f"/stores/{q}")
+    for node in (b, a) if joined else (a,):
         check("DELETE /stores/:id", node, "DELETE", f"/stores/{q}", expect=(200, 204))
         check("NEG deleted store GET /stores/:id/keys", node, "GET", f"/stores/{q}/keys", expect=(404,), test="deleted store -> 404")
 
@@ -707,7 +721,7 @@ def grant_check(route_key, node, path, body):
     st, js, dt = req(node, "POST", path, body, timeout=DAEMON_WAIT_TIMEOUT_S)
     outcome, reason = grant_outcome(st, js)
     record(route_key, None, node, st, "%s; took_s=%.1f %s" % (reason, dt, short(js)), "positive (queued or refused = soft failure)", outcome=outcome)
-    return find_key(js, "grant_id"), js
+    return st, find_key(js, "grant_id"), js
 
 def misc_flow():
     keys = list(NODES)
@@ -828,13 +842,15 @@ def misc_flow():
         record(f"DELETE /acl/{kind}/:id", st in (200, 204, 400, 404), a, st, short(xj), "exercised")
     check("POST /acl/reload", a, "POST", "/acl/reload", expect=(200, 400))
     # grants
-    gid, made = grant_check("POST /grants", a, "/grants", {"grantee_agent": B, "agents": [A], "caps": ["dm"], "ttl_secs": 3600})
+    _st, gid, made = grant_check("POST /grants", a, "/grants", {"grantee_agent": B, "agents": [A], "caps": ["dm"], "ttl_secs": 3600})
     if gid:
-        _new, renewed = grant_check("POST /grants/:id/renew", a, f"/grants/{gid}/renew", {"ttl_secs": 3600})
-        grant = renewed.get("grant") or {}
-        if "supersedes" in grant:
-            record("POST /grants/:id/renew (supersedes)", grant["supersedes"] == gid, a, 200, short(grant), "the renewal names the grant it renews")
-        elif grant:
+        st, _new, renewed = grant_check("POST /grants/:id/renew", a, f"/grants/{gid}/renew", {"ttl_secs": 3600})
+        grant = renewed.get("grant") if isinstance(renewed, dict) else None
+        if not isinstance(grant, dict) or not grant:
+            record("POST /grants/:id/renew (supersedes)", False, a, st, "no grant in the renewal: " + short(renewed), "the renewal names the grant it renews", outcome=FAIL if st in (200, 201) else SKIP)
+        elif "supersedes" in grant:
+            record("POST /grants/:id/renew (supersedes)", grant["supersedes"] == gid, a, st, short(grant), "the renewal names the grant it renews")
+        else:
             skip("POST /grants/:id/renew (supersedes)", a, "the renewed grant has no supersedes field")
         check("DELETE /grants/:id", a, "DELETE", f"/grants/{gid}", expect=(200, 204, 404))
     else:
@@ -876,7 +892,7 @@ def misc_flow():
     st, xj, _ = req(b, "GET", "/contact-requests")
     crid = find_key(xj, "request_id", "id")
     st, yj, _ = req(b, "POST", f"/contact-requests/{A}/accept", {"request_id": crid or "none"})
-    record("POST /contact-requests/:agent_id/accept", st in (200, 201, 400, 404, 409), b, yj and st, short(yj), "exercised")
+    record("POST /contact-requests/:agent_id/accept", st in (200, 201, 400, 404, 409), b, st, short(yj), "exercised")
     st, yj, _ = req(b, "DELETE", f"/contact-requests/{A}")
     record("DELETE /contact-requests/:agent_id", st in (200, 204, 404), b, st, short(yj), "exercised")
     # sync devices
@@ -1173,7 +1189,7 @@ def run_cycle():
 
 def dhat_linked():
     with open(os.path.join(CONF["bin"], "x0xd"), "rb") as f:
-        return b"dhat-heap" in f.read()
+        return file_contains(f, b"dhat-heap")
 
 def preflight():
     if os.path.getsize(os.path.join(OUT, "samples.jsonl")):

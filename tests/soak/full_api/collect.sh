@@ -16,6 +16,8 @@ VM_SRC="${VM_SRC:-$VM_HOME/soak/src}"
 VM_BIN="${VM_BIN:-$VM_SRC/target/soak-jemalloc/release}"
 VM_HARNESS="$VM_SRC/tests/soak/full_api"
 
+# `bash -lc` carries the whole command in its own argv, so every -f pattern below is written not to
+# match its own text ([s]oak.py); otherwise pgrep finds, and pkill kills, the remote shell.
 vm() { ssh -o ConnectTimeout=15 studio1.local "limactl shell soak-xx311 -- bash -lc $(printf '%q' "$1")"; }
 
 mkdir -p "$DEST/results"
@@ -27,7 +29,9 @@ cp "$HERE/routes_code2.tsv" "$DEST/" 2>/dev/null || true
 cp "$HERE/soak.py" "$DEST/soak.py" 2>/dev/null || true
 
 echo "== summary"
-python3 "$HERE/summarize.py" "$DEST/results" "$DEST/routes_code2.tsv" "$DEST/SUMMARY.md" "$DEST/run-meta.json" ${ENFORCE_RSS:+--enforce-rss}
+enforce=""
+if [ "${ENFORCE_RSS:-0}" = 1 ]; then enforce=--enforce-rss; fi
+python3 "$HERE/summarize.py" "$DEST/results" "$DEST/routes_code2.tsv" "$DEST/SUMMARY.md" "$DEST/run-meta.json" ${enforce:+"$enforce"}
 summary_rc=$?
 
 if [ "$MODE" = "--no-teardown" ]; then
@@ -36,12 +40,12 @@ else
   if ! vm "test -f $VM_ROOT/results/DONE" && [ "$MODE" != "--force" ]; then
     echo "== soak has not written DONE; not tearing down (use --force to override)"; exit 2
   fi
-  if vm 'pgrep -f "soak.py --conf" >/dev/null'; then
+  if vm 'pgrep -f "[s]oak.py --conf" >/dev/null'; then
     echo "== soak.py still running; stopping it"
-    vm 'pkill -f "soak.py --conf"; sleep 1; true'
+    vm 'pkill -f "[s]oak.py --conf"; sleep 1; true'
   fi
   echo "== stopping test instances (only names soak-a-studio1, soak-b-studio1, soak-d-studio1)"
-  vm "cd $VM_HARNESS && export SOAK_ROOT=$VM_ROOT SOAK_BIN=$VM_BIN; ./node.sh stop soak-a-studio1 18701 18801; ./node.sh stop soak-b-studio1 18702 18802; ./node.sh stop soak-d-studio1 18704 18804; sleep 2; pkill -f 'node.sh restart soak-[abd]-studio1' || true"
+  vm "cd $VM_HARNESS && export SOAK_ROOT=$VM_ROOT SOAK_BIN=$VM_BIN; ./node.sh stop soak-a-studio1 18701 18801; ./node.sh stop soak-b-studio1 18702 18802; ./node.sh stop soak-d-studio1 18704 18804; sleep 2; pkill -f '[n]ode.sh restart soak-[abd]-studio1' || true"
   echo "== removing scratch data"
   vm "cd $VM_ROOT && rm -rf soak-a-studio1 soak-b-studio1 soak-d-studio1 send-*.bin && ls -la"
   vm 'pgrep -af "soak-[abd]-studio1" || echo "no soak test instances running"'

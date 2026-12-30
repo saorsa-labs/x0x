@@ -6,8 +6,10 @@ Run: python3 -B tests/soak/full_api/test_full_api_soak.py
 import csv
 import functools
 import importlib.util
+import io
 import json
 import os
+import shlex
 import re
 import subprocess
 import sys
@@ -38,10 +40,13 @@ class FakeClock:
 class FakeDaemons:
     """Three daemons on one shared state. Stores and memberships replicate at once unless told otherwise."""
 
-    def __init__(self, new_routes=False, clock=None, replicate_after=0.0):
+    def __init__(self, new_routes=False, clock=None, replicate_after=0.0, seat_after=0.0, join_answer=None, renew_answer=None):
         self.new_routes = new_routes
         self.clock = clock or FakeClock()
         self.replicate_after = replicate_after
+        self.seat_after = seat_after
+        self.join_answer, self.renew_answer = join_answer, renew_answer
+        self.group_names, self.seated_at = {}, {}
         self.stores, self.joined, self.lists = {}, {}, set()
         self.members = defaultdict(set)
         self.calls = []
@@ -68,6 +73,8 @@ class FakeDaemons:
             return self.group(node, method, parts[1:], body)
         if path == "/agent":
             return 200, {"agent_id": AGENTS[node], "machine_id": AGENTS[node], "user_id": "cc" * 32}
+        if self.renew_answer and path.endswith("/renew"):
+            return self.renew_answer
         if path == "/grants" or path.endswith("/renew"):
             grant = {"grant_id": self.new_id("grant")}
             if self.new_routes and path != "/grants":
@@ -93,6 +100,8 @@ class FakeDaemons:
             if self.joined.pop((node, sid), None) is None:
                 return 404, {"ok": False, "error": "store not found"}
             return 200, {"ok": True, "id": sid}
+        if parts[1] == "join" and self.join_answer and "wait_ms" in body:
+            return self.join_answer
         if parts[1] == "join":
             if (node, sid) in self.joined:
                 return 409, {"ok": False, "error": "store already joined"}
@@ -129,26 +138,34 @@ class FakeDaemons:
             return 404, {"ok": False, "error": "task list not found"}
         return 200, {"ok": True, "task_id": "t1"}
 
+    def seat(self, gid, node):
+        self.members[gid].add(node)
+        self.seated_at[(gid, node)] = self.clock.now + self.seat_after
+
+    def members_seen_by_owner(self, gid):
+        return [n for n in sorted(self.members[gid]) if self.seated_at.get((gid, n), 0.0) <= self.clock.now]
+
     def group(self, node, method, parts, body):
         if not parts:
             gid = self.new_id("group")
             self.members[gid].add(node)
+            self.group_names[gid] = body["name"]
             return 201, {"ok": True, "group_id": gid}
         gid = parts[0]
         if parts[-1] == "invite":
             return 200, {"ok": True, "invite": gid}
         if gid == "join":
-            self.members[body["invite"]].add(node)
+            self.seat(body["invite"], node)
             return 200, {"ok": True}
         if parts[-1] == "open-join":
-            self.members[gid].add(node)
+            self.seat(gid, node)
             return 202, {"ok": True, "status": "requested"}
         if parts[-1] == "members" and method == "GET":
-            return 200, {"members": [{"agent_id": AGENTS[n], "state": "active"} for n in sorted(self.members[gid])]}
+            return 200, {"members": [{"agent_id": AGENTS[n], "state": "active"} for n in self.members_seen_by_owner(gid)]}
         if parts[-1] == "join-status":
             return 200, {"membership_state": "active" if node in self.members[gid] else "none"}
         if len(parts) == 1 and method == "DELETE":
-            if node == "a" and len(self.members[gid]) > 1:
+            if node == "a" and len(self.members_seen_by_owner(gid)) > 1:
                 return 409, {"ok": False, "error": "last admin"}
             self.members[gid].discard(node)
             return 200, {"ok": True}
@@ -171,6 +188,7 @@ class SoakCase(unittest.TestCase):
             self.addCleanup(handle.close)
         soak.req = daemons.req
         soak.poll_until = functools.partial(h.poll_until, clock=daemons.clock.clock, sleep=daemons.clock.sleep)
+        self.real_cli = soak.cli
         soak.cli = lambda *args, **kw: (0, "")
         soak.sse_probe = soak.ws_probe = lambda *args, **kw: (200, "")
         patcher = mock.patch.object(soak.time, "sleep", daemons.clock.sleep)
@@ -222,10 +240,45 @@ class FullCycle(SoakCase):
         self.assertEqual(self.outcomes("DELETE /groups/:id (owner deletes)"), ["pass"] * 4)
         self.assertEqual([c for c in daemons.calls if c[0] == "a" and c[1] == "DELETE" and len(daemons.members.get(c[2].split("/")[-1], ())) > 1], [])
 
+    def test_a_slow_join_still_leaves_no_group_behind(self):
+        daemons = FakeDaemons(seat_after=12.0)
+        self.load(daemons).groups_flow()
+        left = {name: daemons.members[gid] for gid, name in daemons.group_names.items() if name.startswith(("soak-secure-", "soak-open-"))}
+        self.assertEqual(list(left.values()), [set(), set()], left)
+        for route in ("E2E invite join reaches owner", "E2E open-join reaches owner"):
+            self.assertEqual(self.outcomes(route), ["pass"], route)
+
     def test_grant_calls_outlast_the_daemons_own_30_s_deadline(self):
         daemons = self.run_cycles(new_routes=False, count=1)
         timeouts = [t for _, m, p, _, t in daemons.calls if m == "POST" and (p == "/grants" or p.endswith("/renew"))]
         self.assertEqual(timeouts, [45, 45])
+
+
+class OddResponses(SoakCase):
+    ROUTE = "POST /grants/:id/renew (supersedes)"
+
+    def renew(self, status, body):
+        self.load(FakeDaemons(renew_answer=(status, body))).misc_flow()
+        return [(h.outcome_of(e), e["status"]) for e in self.events() if e["route"] == self.ROUTE]
+
+    def test_a_renewal_records_its_own_status(self):
+        self.assertEqual(self.renew(201, {"grant": {"supersedes": "grant-1"}}), [("pass", 201)])
+
+    def test_a_renewal_without_a_grant_is_recorded(self):
+        self.assertEqual(self.renew(200, ["odd"]), [("fail", 200)])
+
+    def test_a_refused_renewal_is_a_skip(self):
+        self.assertEqual(self.renew(507, {"error": "full"}), [("skip", 507)])
+
+    def join(self, status, body):
+        self.load(FakeDaemons(new_routes=True, join_answer=(status, body))).throwaway_store_flow("a", "b")
+        return self.outcomes("POST /stores/:id/join (wait_ms)"), self.outcomes("E2E store value replicated to peer")
+
+    def test_a_failed_store_join_is_not_followed_by_a_replication_check(self):
+        self.assertEqual(self.join(500, ["odd"]), (["fail"], []))
+
+    def test_a_store_join_answer_that_is_not_an_object_does_not_raise(self):
+        self.assertEqual(self.join(200, ["odd"])[0], ["skip"])
 
 
 class Replication(SoakCase):
@@ -285,8 +338,66 @@ class Guards(SoakCase):
         self.assertEqual(run.returncode, 2, run.stderr)
 
     def test_the_cli_gets_the_daemons_data_dir_as_its_home(self):
-        body = re.search(r"def cli\(.*?\n\ndef ", (HERE / "soak.py").read_text(), re.S).group()
-        self.assertIn('"X0X_HOME": os.path.join(n.dir, "data")', body)
+        soak = self.load(FakeDaemons())
+        done = subprocess.CompletedProcess([], 0, "out", "")
+        with mock.patch.object(soak.subprocess, "run", return_value=done) as run:
+            self.assertEqual(self.real_cli("b", ["status"]), (0, "out"))
+        self.assertEqual(run.call_args.kwargs["env"]["X0X_HOME"], str(self.root / "soak-b-test" / "data"))
+        self.assertEqual(run.call_args.args[0][-1], "status")
+
+    def test_node_sh_validates_its_arguments(self):
+        for args in ((), ("stop", "soak-a"), ("stopp", "soak-a", "1", "2"), ("stop", "soak-../x", "1", "2"), ("stop", "soak-a", "1", "x")):
+            run = subprocess.run(["bash", str(HERE / "node.sh"), *args], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 2, (args, run.stderr))
+            self.assertIn("usage: node.sh", run.stderr)
+
+
+STUBS = {
+    "ssh": 'for last; do :; done\nexec bash -c "$last"\n',
+    "limactl": """shift 3
+if [ "$1" = tar ]; then mkdir -p "$STUB/results"; exec tar -C "$STUB" -czf - results; fi
+if [ "$1" = bash ]; then printf '%s\\0' "$3" >> "$STUB/vm-commands"; fi
+""",
+    "python3": 'printf "%s\\n" "$@" > "$STUB/summarize-args"\n',
+    "ps": "exit 0\n",
+}
+
+
+class Collect(unittest.TestCase):
+    """collect.sh with ssh, limactl, ps and python3 stubbed: nothing leaves this machine."""
+
+    def collect(self, *args, **env):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, body in STUBS.items():
+                stub = Path(tmp) / "bin" / name
+                stub.parent.mkdir(exist_ok=True)
+                stub.write_text("#!/usr/bin/env bash\n" + body)
+                stub.chmod(0o755)
+            base = {k: v for k, v in os.environ.items() if k != "ENFORCE_RSS"}
+            env = {**base, "PATH": tmp + "/bin:" + os.environ["PATH"], "STUB": tmp, "DEST": tmp + "/dest", **env}
+            run = subprocess.run(["bash", str(HERE / "collect.sh"), *args], capture_output=True, text=True, env=env)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            commands = (Path(tmp) / "vm-commands").read_text().split("\0")[:-1]
+            return commands, (Path(tmp) / "summarize-args").read_text().split("\n")
+
+    def test_no_process_pattern_matches_the_shell_that_runs_it(self):
+        commands, _ = self.collect("--force")
+        patterns = []
+        for command in commands:
+            words = shlex.split(command.replace(";", " ; "))
+            for i, word in enumerate(words):
+                if word in ("pgrep", "pkill"):
+                    self.assertRegex(words[i + 1], "^-a?f$")
+                    patterns.append(words[i + 2])
+                    self.assertIsNone(re.search(words[i + 2], "bash -lc " + command), command)
+        self.assertEqual(len(patterns), 4, patterns)
+        for pattern in patterns[:2]:
+            self.assertRegex("python3 soak.py --conf conf-vm.json", pattern)
+        self.assertRegex("bash ./node.sh restart soak-a-studio1 18701 18801", patterns[2])
+
+    def test_enforcement_needs_enforce_rss_to_be_1(self):
+        for env, enforced in (({}, False), ({"ENFORCE_RSS": ""}, False), ({"ENFORCE_RSS": "0"}, False), ({"ENFORCE_RSS": "1"}, True)):
+            self.assertEqual("--enforce-rss" in self.collect("--no-teardown", **env)[1], enforced, env)
 
 
 class Helpers(unittest.TestCase):
@@ -304,6 +415,11 @@ class Helpers(unittest.TestCase):
         self.assertFalse(h.route_present(405, {"_text": ""}))
         self.assertFalse(h.route_present(401, {"error": "unauthorized"}))
         self.assertTrue(h.route_present(404, {"ok": False, "error": "store not found"}))
+
+    def test_file_contains_finds_a_needle_split_across_chunks(self):
+        for chunk in range(1, 12):
+            self.assertTrue(h.file_contains(io.BytesIO(b"..dhat-heap.."), b"dhat-heap", chunk), chunk)
+            self.assertFalse(h.file_contains(io.BytesIO(b"..dhat-hea..p"), b"dhat-heap", chunk), chunk)
 
     def test_proc_kb_reads_status_and_smaps_rollup(self):
         text = "Name:\tx0xd\n55d0-7ffc ---p 00000000 00:00 0  [rollup]\nRssAnon:\t  123 kB\nVmSwap:\t0 kB\nThreads:\t9\n"
@@ -361,13 +477,27 @@ class BoundedRss(unittest.TestCase):
         self.assertEqual(self.check("a", rows)[0], "INCOMPLETE")
 
 
+    def test_a_restart_just_after_the_base_cycle_makes_the_run_incomparable(self):
+        rows = samples()
+        for s in rows[10:]:
+            s["pid"] = 2
+        verdict, checks = self.check("a", rows)
+        self.assertEqual((verdict, checks["largest rise over cycle 10, MB"]), ("INCOMPLETE", None))
+
+    def test_sample_order_does_not_matter(self):
+        rows = samples(step_after=3500, step=20)
+        self.assertEqual(self.check("a", rows[::-1]), self.check("a", rows))
+
+
 class Summary(unittest.TestCase):
     def summarise(self, slope, *flags):
         with tempfile.TemporaryDirectory() as tmp:
             res = Path(tmp)
             (res / "matrix.json").write_text(json.dumps({"updated": "t", "cycle": 41, "rows": [
-                {"route": "DELETE /stores/:id", "node": "a", "pass": 0, "fail": 0, "soft": 0, "skip": 1, "last": None}]}))
-            (res / "events.jsonl").write_text(json.dumps({"route": "DELETE /stores/:id", "ok": False, "outcome": "skip", "cycle": 1, "detail": "route absent on this build"}) + "\n")
+                {"route": "DELETE /stores/:id", "node": "a", "pass": 0, "fail": 0, "soft": 0, "skip": 1, "last": None},
+                {"route": "CLI x0x status", "node": "a", "pass": 0, "fail": 1, "last": None}]}))
+            (res / "events.jsonl").write_text(json.dumps({"route": "DELETE /stores/:id", "ok": False, "outcome": "skip", "cycle": 1, "detail": "route absent on this build"}) + "\n"
+                                              + json.dumps({"route": "CLI x0x status", "ok": False, "cycle": 1, "node": "a", "status": 1, "detail": "e"}) + "\n")
             (res / "preflight.json").write_text(json.dumps({"arm": "jemalloc"}))
             (res / "inv.tsv").write_text("DELETE\t/stores/:id\tx\n")
             rows = [dict(s, key=k, allocator="jemalloc") for k in "abd" for s in samples(slope, restarted=k == "d")]
@@ -385,6 +515,8 @@ class Summary(unittest.TestCase):
     def test_a_skipped_route_is_listed_with_its_reason_and_not_counted_as_covered(self):
         _, text = self.summarise(0.0)
         self.assertIn("route absent on this build", text)
+        self.assertIn("1 failed, 0 soft failures, 1 skipped", text)
+        self.assertIn("target/soak-jemalloc/release/x0x", text)
         self.assertIn("exercised at least once: **0**", text)
 
 

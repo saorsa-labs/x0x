@@ -70,6 +70,16 @@ def is_active_member(body, agent):
     return any(m.get("agent_id") == agent and m.get("state") == "active" for m in members or [])
 
 
+def file_contains(f, needle, chunk=1 << 20):
+    """Whether binary file `f` holds `needle`, reading `chunk` bytes at a time."""
+    tail = b""
+    while block := f.read(chunk):
+        if needle in tail + block:
+            return True
+        tail = (tail + block)[-(len(needle) - 1):]
+    return False
+
+
 def proc_kb(text):
     """`Name: N kB` fields of /proc/<pid>/status or smaps_rollup."""
     out = {}
@@ -146,11 +156,11 @@ def evaluate_bounded_rss(samples, limits):
         ok = None if value is None else value <= limit
         checks.append({"check": name, "value": value, "limit": limit, "ok": ok, "note": note})
 
-    rows = [s for s in samples if s.get("cycle", 0) >= 1 and held_mb(s) is not None
-            and s.get("uptime_s") is not None]
+    rows = sorted((s for s in samples if s.get("cycle", 0) >= 1 and held_mb(s) is not None
+                   and s.get("uptime_s") is not None), key=lambda s: s["cycle"])
     after_restart = limits.get("after_restart_only", False)
     window = [s for s in rows if FIRST_CYCLE <= s["cycle"] <= LAST_CYCLE]
-    pids = {s.get("pid") for s in window}
+    pids = {s.get("pid") for s in rows if BASE_CYCLE <= s["cycle"] <= LAST_CYCLE}
     if after_restart:
         window = [s for s in window if s.get("restarted")]
     else:
@@ -160,7 +170,7 @@ def evaluate_bounded_rss(samples, limits):
         (s["cycle"] for s in rows), default=0) >= LAST_CYCLE
     note = "%d points" % len(window)
     if not comparable:
-        note += "; the daemon restarted inside the window"
+        note += "; the daemon restarted between cycles %d and %d" % (BASE_CYCLE, LAST_CYCLE)
     elif not enough:
         note += "; needs %d points and a run to cycle %d" % (MIN_POINTS, LAST_CYCLE)
 

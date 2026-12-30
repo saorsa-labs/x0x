@@ -21,6 +21,7 @@ def load_lines(name):
     return [json.loads(l) for l in open(path)] if os.path.exists(path) else []
 meta = load(args.meta)
 preflight = load(os.path.join(res, "preflight.json"))
+arm = preflight.get("arm")
 
 inv = [tuple(l.rstrip("\n").split("\t")[:2]) for l in open(inv_path) if l.strip()]
 invset = set(inv)
@@ -64,7 +65,7 @@ def repro(key, e):
     rt = route_of(key)
     node = e.get("node")
     if key.startswith("CLI "):
-        return "on the VM: X0X_HOME=~/soak-xx311/soak-a-studio1/data ~/soak/src/target/release/x0x --api http://127.0.0.1:18701 %s" % key[len("CLI x0x "):]
+        return "on the VM: X0X_HOME=~/soak-xx311/soak-a-studio1/data ~/soak/src/target/soak-%s/release/x0x --api http://127.0.0.1:18701 %s" % (arm or "jemalloc", key[len("CLI x0x "):])
     if rt:
         meth, path = rt
         return "on the VM: curl -s -X %s -H \"Authorization: Bearer $(cat ~/soak-xx311/%s/data/api-token)\" -H 'Content-Type: application/json' http://127.0.0.1:%d%s  (fill path params as in the detail; case: %s)" % (meth, NAMES.get(node, "soak-a-studio1"), PORTS.get(node, 18701), path, e.get("test"))
@@ -99,14 +100,14 @@ L.append("")
 L.append("## Pass / fail per check\n")
 L.append("| check | node | pass | fail | soft | skip | last status | last case |")
 L.append("|---|---|---|---|---|---|---|---|")
-tot_p = tot_f = tot_s = 0
+tot_p = tot_f = tot_s = tot_k = 0
 for key in sorted(by_route):
     for r in by_route[key]:
-        tot_p += r["pass"]; tot_f += r["fail"]; tot_s += r.get("soft", 0)
+        tot_p += r["pass"]; tot_f += r["fail"]; tot_s += r.get("soft", 0); tot_k += r.get("skip", 0)
         last = r.get("last") or {}
         L.append("| %s | %s | %d | %d | %d | %d | %s | %s |" % (key.replace("|", "\\|"), r.get("node"), r["pass"], r["fail"], r.get("soft", 0), r.get("skip", 0), last.get("status"), clean(last.get("test", ""), 120)))
 L.append("")
-L.append("Totals: %d passed, %d failed, %d soft failures, %d checks.\n" % (tot_p, tot_f, tot_s, len(rows)))
+L.append("Totals: %d passed, %d failed, %d soft failures, %d skipped, %d checks.\n" % (tot_p, tot_f, tot_s, tot_k, len(rows)))
 
 L.append("## Failures\n")
 bad = [k for k in sorted(by_route) if any(r["fail"] for r in by_route[k])]
@@ -146,7 +147,6 @@ else:
 
 L.append("## Bounded-RSS assertion\n")
 samples = load_lines("samples.jsonl")
-arm = preflight.get("arm")
 verdicts = {}
 if samples:
     L.append("Arm: %s. Metric: RssAnon + VmSwap, 60 s after each cycle. Limits are provisional.\n" % arm)
