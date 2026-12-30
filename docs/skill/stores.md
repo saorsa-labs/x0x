@@ -11,9 +11,9 @@ x0x tasks claim hsd1-tasks <task_id>               # PATCH .../tasks/<tid> {"act
 x0x store create shared-config team-config         # POST /stores {"name","topic"} -> {id}
 curl -X PUT "http://$API/stores/team-config/greeting" -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" -d '{"value":"'$(echo -n hello | base64 | tr -d '\n')'","content_type":"text/plain"}'
-# Join a store another agent created — anchor with the owner's agent_id learned OUT-OF-BAND:
+# Join a store (optional wait_ms<=30000 / --wait-ms waits for initial sync -> {synced,timed_out}):
 curl -X POST "http://$API/stores/team-config/join" -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" -d '{"expected_owner":"<owner agent_id>"}'
+  -H "Content-Type: application/json" -d '{"expected_owner":"<owner agent_id>","wait_ms":10000}'
 ```
 
 **Group-scoped encrypted stores** use a separate route from ordinary `/stores`;

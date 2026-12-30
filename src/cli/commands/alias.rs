@@ -391,25 +391,35 @@ pub fn remove_in(data_dir: &Path, alias: &str, format: OutputFormat) -> Result<(
 
 /// `x0x alias add <alias> <agent-id> [--harness-id <sub-agent-id>]`.
 pub fn add(
+    data_dir_override: Option<&Path>,
     instance: Option<&str>,
     alias: &str,
     agent_id: &str,
     harness_id: Option<&str>,
     format: OutputFormat,
 ) -> Result<()> {
-    let data_dir = x0x_client::rider::resolve_data_dir(instance)?;
+    let data_dir = x0x_client::rider::resolve_data_dir_with(data_dir_override, instance)?;
     add_in(&data_dir, alias, agent_id, harness_id, format)
 }
 
 /// `x0x alias list [--json]`.
-pub fn list(instance: Option<&str>, format: OutputFormat) -> Result<()> {
-    let data_dir = x0x_client::rider::resolve_data_dir(instance)?;
+pub fn list(
+    data_dir_override: Option<&Path>,
+    instance: Option<&str>,
+    format: OutputFormat,
+) -> Result<()> {
+    let data_dir = x0x_client::rider::resolve_data_dir_with(data_dir_override, instance)?;
     list_in(&data_dir, format)
 }
 
 /// `x0x alias remove <alias>`.
-pub fn remove(instance: Option<&str>, alias: &str, format: OutputFormat) -> Result<()> {
-    let data_dir = x0x_client::rider::resolve_data_dir(instance)?;
+pub fn remove(
+    data_dir_override: Option<&Path>,
+    instance: Option<&str>,
+    alias: &str,
+    format: OutputFormat,
+) -> Result<()> {
+    let data_dir = x0x_client::rider::resolve_data_dir_with(data_dir_override, instance)?;
     remove_in(&data_dir, alias, format)
 }
 

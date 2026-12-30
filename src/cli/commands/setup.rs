@@ -25,7 +25,7 @@ use crate::cli::commands::{integrations, lifecycle, user_id};
 use crate::cli::{DaemonClient, OutputFormat};
 use crate::lifecycle::service as daemon;
 use x0x_api::harness::{harness_bin_name_matches, is_executable_file};
-use x0x_client::rider::{load_local_state, load_rider_token, resolve_data_dir, RiderClient};
+use x0x_client::rider::{load_local_state, load_rider_token, resolve_data_dir_with, RiderClient};
 use x0x_identity::profile::{
     KeySource, OwnerProfile, KEY_SOURCE_PHRASE_V1, KEY_SOURCE_RANDOM, KEY_SOURCE_SEED,
 };
@@ -70,16 +70,18 @@ pub struct Options {
 
 /// `x0x setup`.
 pub async fn run(
+    data_dir_override: Option<&Path>,
     instance: Option<&str>,
     api: Option<&str>,
     format: OutputFormat,
     options: &Options,
 ) -> Result<()> {
-    let host = Host::detect(instance, api)?;
+    let host = Host::detect(data_dir_override, instance, api)?;
     let mut daemon = LocalDaemon {
         x0x: host.x0x_command(),
         instance: instance.map(str::to_string),
         api: api.map(str::to_string),
+        data_dir_override: data_dir_override.map(Path::to_path_buf),
         format,
     };
     let mut prompter = TerminalPrompter {
@@ -145,7 +147,11 @@ pub(crate) struct Host {
 }
 
 impl Host {
-    fn detect(instance: Option<&str>, api: Option<&str>) -> Result<Self> {
+    fn detect(
+        data_dir_override: Option<&Path>,
+        instance: Option<&str>,
+        api: Option<&str>,
+    ) -> Result<Self> {
         let user_key = match instance {
             Some(name) => user_id::instance_user_key_path(name)?,
             None => user_id::default_user_key_path()?,
@@ -156,7 +162,7 @@ impl Host {
             instance: instance.map(str::to_string),
             api: api.map(str::to_string),
             user_key,
-            data_dir: resolve_data_dir(instance)?,
+            data_dir: resolve_data_dir_with(data_dir_override, instance)?,
             home,
             path_var: std::env::var_os("PATH"),
             wake_fallback_dirs,
@@ -251,6 +257,7 @@ struct LocalDaemon {
     x0x: String,
     instance: Option<String>,
     api: Option<String>,
+    data_dir_override: Option<PathBuf>,
     format: OutputFormat,
 }
 
@@ -297,7 +304,12 @@ impl LocalDaemon {
 
 impl DaemonControl for LocalDaemon {
     fn client(&self) -> Result<DaemonClient> {
-        DaemonClient::new(self.instance.as_deref(), self.api.as_deref(), self.format)
+        DaemonClient::new_with_data_dir(
+            self.instance.as_deref(),
+            self.api.as_deref(),
+            self.data_dir_override.as_deref(),
+            self.format,
+        )
     }
 
     fn managed(&self) -> bool {

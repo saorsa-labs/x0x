@@ -301,7 +301,16 @@ pub(crate) async fn wait_until_linux_daemon_gone(
 /// when a current `x0xd` is available so supervisor inspection and unloading
 /// reuse `src/lifecycle/service.rs`, falling back to HTTP `/shutdown` for plain
 /// `stop` when `x0xd` is absent or older.
-pub async fn stop_local(name: Option<&str>, format: OutputFormat, for_good: bool) -> Result<()> {
+pub async fn stop_local(
+    data_dir_override: Option<&Path>,
+    name: Option<&str>,
+    format: OutputFormat,
+    for_good: bool,
+) -> Result<()> {
+    if data_dir_override.is_some() && !for_good {
+        let client = DaemonClient::new_with_data_dir(name, None, data_dir_override, format)?;
+        return stop(&client).await;
+    }
     let args = stop_args(name, format, for_good);
     if !for_good {
         if let Ok(x0xd) = find_x0xd() {
@@ -311,7 +320,7 @@ pub async fn stop_local(name: Option<&str>, format: OutputFormat, for_good: bool
                 }
             }
         }
-        let client = DaemonClient::new(name, None, format)?;
+        let client = DaemonClient::new_with_data_dir(name, None, data_dir_override, format)?;
         return stop(&client).await;
     }
     run_x0xd(args).await

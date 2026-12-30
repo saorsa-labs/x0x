@@ -1357,12 +1357,15 @@ where
 
 /// Run the stdio JSON-RPC 2.0 MCP server loop until EOF.
 pub async fn run_stdio(
+    data_dir_override: Option<&std::path::Path>,
     instance: Option<&str>,
     api_override: Option<&str>,
     label: &str,
 ) -> Result<()> {
     x0x_client::rider::validate_label(label)?;
-    let mut rider = DeferredRider::new(label, || RiderClient::open(instance, api_override, label));
+    let mut rider = DeferredRider::new(label, || {
+        RiderClient::open_with_data_dir(data_dir_override, instance, api_override, label)
+    });
     run_loop(
         BufReader::new(tokio::io::stdin()),
         tokio::io::stdout(),
@@ -1704,7 +1707,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_stdio_rejects_malformed_label_before_reading_stdin() {
-        let err = run_stdio(None, None, "BAD LABEL").await.unwrap_err();
+        let err = run_stdio(None, None, None, "BAD LABEL").await.unwrap_err();
         assert!(err.to_string().contains("invalid harness label"), "{err}");
     }
 

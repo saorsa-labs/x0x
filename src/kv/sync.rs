@@ -1264,6 +1264,7 @@ struct RequestSlotScheduler {
     refresh_tick: tokio::time::Interval,
     digest_beacon: Option<DigestBeaconPlan>,
     parked_converged: Option<Arc<std::sync::atomic::AtomicBool>>,
+    initial_sync_tx: Option<Arc<tokio::sync::watch::Sender<bool>>>,
 }
 
 struct RequestSlotContext<'a> {
@@ -1294,11 +1295,17 @@ impl RequestSlotScheduler {
             refresh_tick,
             digest_beacon: None,
             parked_converged: None,
+            initial_sync_tx: None,
         }
     }
 
     fn with_parked_converged(mut self, parked: Arc<std::sync::atomic::AtomicBool>) -> Self {
         self.parked_converged = Some(parked);
+        self
+    }
+
+    fn with_initial_sync(mut self, tx: Arc<tokio::sync::watch::Sender<bool>>) -> Self {
+        self.initial_sync_tx = Some(tx);
         self
     }
 
@@ -1666,6 +1673,16 @@ impl RequestSlotScheduler {
                     }
                 }
                 if bootstrap_converged(&ev, is_empty, cp_hwm, local_digest) {
+                    if let Some(tx) = self.initial_sync_tx.as_ref() {
+                        tx.send_if_modified(|synced| {
+                            if *synced {
+                                false
+                            } else {
+                                *synced = true;
+                                true
+                            }
+                        });
+                    }
                     // Schedulers with a beacon plan (sealed stores and plain
                     // Signed stores, #1117/#2502) park instead of exiting;
                     // other plain stores keep the legacy exit.
@@ -1708,6 +1725,17 @@ impl Drop for BootstrapGuard {
     fn drop(&mut self) {
         self.0.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+fn mark_initial_sync_arrived(tx: &tokio::sync::watch::Sender<bool>) {
+    tx.send_if_modified(|synced| {
+        if *synced {
+            false
+        } else {
+            *synced = true;
+            true
+        }
+    });
 }
 
 /// Convergence rule for the bootstrap tail (pure for unit-testing).
@@ -1870,6 +1898,11 @@ pub struct KvStoreSync {
     /// is active. Used by `reap_pruned_retained_images` to suppress post-heal
     /// repair requests (beacons own post-convergence repair).
     parked_converged: Arc<std::sync::atomic::AtomicBool>,
+    /// Set to `true` once initial sync state has arrived (either via remote
+    /// merge, verified served-evidence convergence, or immediate readiness
+    /// when bootstrap is not required). Drives `POST /stores/:id/join`
+    /// `wait_ms` without polling.
+    initial_sync_tx: Arc<tokio::sync::watch::Sender<bool>>,
     #[cfg(test)]
     retained_publish_test: Arc<std::sync::Mutex<RetainedPublishTestState>>,
     #[cfg(test)]
@@ -2114,6 +2147,7 @@ impl KvStoreSync {
             retained_pages: Arc::new(std::sync::Mutex::new(RetainedPagePool::default())),
             retained_image_repair: Arc::new(std::sync::Mutex::new(RetainedImageRepair::default())),
             parked_converged: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            initial_sync_tx: Arc::new(tokio::sync::watch::Sender::new(false)),
             #[cfg(test)]
             retained_publish_test: Arc::new(std::sync::Mutex::new(
                 RetainedPublishTestState::default(),
@@ -2174,6 +2208,33 @@ impl KvStoreSync {
     /// once the content has changed, whatever persist and publish then do.
     pub fn note_change(&self, origin: KvChangeOrigin) {
         self.state_sync_counters.note_change(origin);
+    }
+
+    /// Record that initial sync state has arrived for this store.
+    pub fn note_initial_sync_arrived(&self) {
+        mark_initial_sync_arrived(&self.initial_sync_tx);
+    }
+
+    /// Wait up to `timeout` for initial sync state to arrive on this store.
+    ///
+    /// Returns `true` if initial sync has already arrived or arrives before
+    /// `timeout` elapses, and `false` if the deadline passes or the sync is
+    /// cancelled first.
+    pub async fn wait_for_initial_sync(&self, timeout: std::time::Duration) -> bool {
+        let mut rx = self.initial_sync_tx.subscribe();
+        if *rx.borrow_and_update() {
+            return true;
+        }
+        if timeout.is_zero() {
+            return false;
+        }
+        tokio::select! {
+            biased;
+            res = tokio::time::timeout(timeout, rx.wait_for(|&synced| synced)) => {
+                matches!(res, Ok(Ok(_)))
+            }
+            () = self.cancel.cancelled() => *self.initial_sync_tx.borrow(),
+        }
     }
 
     /// Attach the group security/authorization context and refresh hook.
@@ -3689,6 +3750,9 @@ impl KvStoreSync {
         let bootstrap_active = Arc::new(std::sync::atomic::AtomicBool::new(bootstrap_needed));
         self.parked_converged
             .store(!bootstrap_needed, std::sync::atomic::Ordering::Release);
+        if !bootstrap_needed {
+            mark_initial_sync_arrived(&self.initial_sync_tx);
+        }
         let store_is_sealed = store_is_encrypted || store_is_treekem;
         // Sealed stores watch peer beacons on all replicas; plain Signed stores
         // watch owner beacons on non-owner replicas only (#2502).
@@ -3851,6 +3915,7 @@ impl KvStoreSync {
         let listener_state_topic = self.state_sync_topic();
         let listener_repair = Arc::clone(&self.retained_image_repair);
         let listener_parked_converged = Arc::clone(&self.parked_converged);
+        let listener_initial_sync = Arc::clone(&self.initial_sync_tx);
         let listener_joined_peers = Arc::clone(&self.joined_peers);
         let listener_local_agent_id = self.local_agent_id;
         #[cfg(test)]
@@ -3987,6 +4052,7 @@ impl KvStoreSync {
                     )
                     .await;
                     if merged {
+                        mark_initial_sync_arrived(&listener_initial_sync);
                         if let Some(ctx) = loop_persist_ctx.as_ref() {
                             let _ = persist_snapshot(&store, ctx).await;
                         }
@@ -4030,6 +4096,7 @@ impl KvStoreSync {
                     };
                     if merged {
                         listener_counters.note_remote_merge();
+                        mark_initial_sync_arrived(&listener_initial_sync);
                         if let Some(ctx) = loop_persist_ctx.as_ref() {
                             let _ = persist_snapshot(&store, ctx).await;
                         }
@@ -4061,6 +4128,7 @@ impl KvStoreSync {
                                             );
                                         }
                                     }
+                                    mark_initial_sync_arrived(&listener_initial_sync);
                                     false
                                 }
                                 Ok(MergeOutcome::Applied) => {
@@ -4185,6 +4253,7 @@ impl KvStoreSync {
                         // wedge on this node's disk.
                         if merged {
                             listener_counters.note_remote_merge();
+                            mark_initial_sync_arrived(&listener_initial_sync);
                             #[cfg(test)]
                             listener_receive_merged_test.notify_one();
                             if let Some(ctx) = loop_persist_ctx.as_ref() {
@@ -4231,6 +4300,7 @@ impl KvStoreSync {
         let responder_served = Arc::clone(&served_evidence);
         let responder_cancel = self.cancel.clone();
         let responder_parked_converged = Arc::clone(&self.parked_converged);
+        let responder_initial_sync = Arc::clone(&self.initial_sync_tx);
         let responder_lifecycle = Arc::clone(&self.lifecycle);
         // Encrypted-path handles (#341 Phase B): Some together whenever the
         // store is encrypted (enforced by the startup guard above).
@@ -4802,22 +4872,34 @@ impl KvStoreSync {
                             let anchored = responder_store.read().await.owner().copied();
                             anchored.is_some() && verified_sender.as_ref() == anchored.as_ref()
                         };
-                        let Some(mut ev) = served_evidence_for_authorization(
-                            &responder_served,
-                            responder_public_changes.as_ref(),
-                            verified_authorization,
-                        ) else {
-                            continue;
-                        };
-                        if empty {
-                            if owner_verified {
-                                ev.saw_owner_empty = true;
+                        let ev_snapshot = {
+                            let Some(mut ev) = served_evidence_for_authorization(
+                                &responder_served,
+                                responder_public_changes.as_ref(),
+                                verified_authorization,
+                            ) else {
+                                continue;
+                            };
+                            if empty {
+                                if owner_verified {
+                                    ev.saw_owner_empty = true;
+                                }
+                            } else {
+                                ev.saw_nonempty = true;
                             }
-                        } else {
-                            ev.saw_nonempty = true;
-                        }
-                        if let Some(seq) = checkpoint_seq.filter(|_| owner_verified) {
-                            ev.max_checkpoint_seq = ev.max_checkpoint_seq.max(seq);
+                            if let Some(seq) = checkpoint_seq.filter(|_| owner_verified) {
+                                ev.max_checkpoint_seq = ev.max_checkpoint_seq.max(seq);
+                            }
+                            ev.clone()
+                        };
+                        if !*responder_initial_sync.borrow() {
+                            let (is_empty, cp_hwm, local_digest) = {
+                                let s = responder_store.read().await;
+                                (s.is_empty(), s.highest_checkpoint_seq, s.served_digest())
+                            };
+                            if bootstrap_converged(&ev_snapshot, is_empty, cp_hwm, local_digest) {
+                                mark_initial_sync_arrived(&responder_initial_sync);
+                            }
                         }
                     }
                     KvSyncMessage::StateServedV2 {
@@ -4837,7 +4919,7 @@ impl KvStoreSync {
                         // requires the full-delta SENDER to be an
                         // authorized writer (see the listener), so a
                         // marker alone can never truncate anything.
-                        {
+                        let ev_snapshot = {
                             let Some(mut ev) = served_evidence_for_authorization(
                                 &responder_served,
                                 responder_public_changes.as_ref(),
@@ -4852,6 +4934,16 @@ impl KvStoreSync {
                                     entry_count,
                                 },
                             );
+                            ev.clone()
+                        };
+                        if !*responder_initial_sync.borrow() {
+                            let (is_empty, cp_hwm, local_digest) = {
+                                let s = responder_store.read().await;
+                                (s.is_empty(), s.highest_checkpoint_seq, s.served_digest())
+                            };
+                            if bootstrap_converged(&ev_snapshot, is_empty, cp_hwm, local_digest) {
+                                mark_initial_sync_arrived(&responder_initial_sync);
+                            }
                         }
                         if pending_serve.is_some() && entry_count > 0 {
                             let (local_digest, local_entries) = {
@@ -5097,6 +5189,7 @@ impl KvStoreSync {
                 store_is_sealed || (is_plain_signed && local_is_owner);
             let requester_start_parked = !bootstrap_needed;
             let requester_parked_converged = Arc::clone(&self.parked_converged);
+            let requester_initial_sync = Arc::clone(&self.initial_sync_tx);
             #[cfg(test)]
             let requester_loop_exits = Arc::clone(&self.loop_exits);
             // #765 r4: the loop-exit tracker wraps the WHOLE loop future,
@@ -5109,7 +5202,8 @@ impl KvStoreSync {
                 // full-replace adopt must never fire outside bootstrap.
                 let _guard = BootstrapGuard(Arc::clone(&requester_bootstrap_active));
                 let mut schedule = RequestSlotScheduler::new(requester_public_changes)
-                    .with_parked_converged(requester_parked_converged);
+                    .with_parked_converged(requester_parked_converged)
+                    .with_initial_sync(requester_initial_sync);
                 if requester_digest_beacon.is_some() || requester_digest_divergence.is_some() {
                     schedule = schedule
                         .with_digest_beacon(requester_digest_beacon, requester_digest_divergence);

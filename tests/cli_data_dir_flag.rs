@@ -1,0 +1,285 @@
+#![allow(clippy::expect_used, clippy::panic)]
+#![cfg(unix)]
+
+//! H3: global `--data-dir <path>` CLI flag precedence and isolation tests.
+//!
+//! Proves:
+//! - `--data-dir <path>` targets that daemon data directory (`api.port`,
+//!   `api-token`, local `aliases.json`) over `X0X_HOME` and platform default.
+//! - Precedence order: `--data-dir` > `X0X_HOME` > platform default.
+//! - `--data-dir` with `--api` preserves #2437 (never leaks local `api-token`).
+//! - Empty `--data-dir ""` is rejected explicitly.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+const DEFAULT_TOKEN: &str = "default-data-dir-token-h3";
+const CUSTOM_TOKEN: &str = "custom-data-dir-token-h3";
+
+#[derive(Debug, Clone)]
+struct Seen {
+    path: String,
+    auth: Option<String>,
+}
+
+struct Mock {
+    addr: String,
+    seen: Arc<Mutex<Vec<Seen>>>,
+}
+
+impl Mock {
+    fn start(expected_tag: &'static str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+        let addr = listener.local_addr().expect("mock addr").to_string();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                serve(stream, expected_tag, &sink);
+            }
+        });
+        Self { addr, seen }
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn requests(&self) -> Vec<Seen> {
+        self.seen.lock().expect("mock lock").clone()
+    }
+}
+
+fn serve(mut stream: TcpStream, tag: &str, sink: &Mutex<Vec<Seen>>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines = text.split("\r\n");
+    let path = lines
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .unwrap_or("")
+        .to_string();
+    let auth = lines.take_while(|l| !l.is_empty()).find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim()
+            .eq_ignore_ascii_case("authorization")
+            .then(|| v.trim().to_string())
+    });
+    sink.lock().expect("mock lock").push(Seen {
+        path: path.clone(),
+        auth,
+    });
+    let body = format!("{{\"ok\":true,\"status\":\"ok\",\"agent_id\":\"{tag}\"}}");
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+struct Scratch {
+    _dir: tempfile::TempDir,
+    home: PathBuf,
+    data_base: PathBuf,
+    x0x_home: PathBuf,
+    custom_data_dir: PathBuf,
+}
+
+impl Scratch {
+    fn new(default_addr: &str, custom_addr: &str) -> Self {
+        let dir = tempfile::tempdir().expect("scratch");
+        let home = dir.path().join("home");
+        let data_base = if cfg!(target_os = "macos") {
+            home.join("Library").join("Application Support")
+        } else {
+            home.join(".local").join("share")
+        };
+        let default_instance = data_base.join("x0x");
+        std::fs::create_dir_all(&default_instance).expect("mkdir default");
+        std::fs::write(
+            default_instance.join("api.port"),
+            format!("{default_addr}\n"),
+        )
+        .expect("write default port");
+        std::fs::write(
+            default_instance.join("api-token"),
+            format!("{DEFAULT_TOKEN}\n"),
+        )
+        .expect("write default token");
+
+        let x0x_home = dir.path().join("x0x-home-env");
+        std::fs::create_dir_all(&x0x_home).expect("mkdir x0x_home");
+
+        let custom_data_dir = dir.path().join("node-custom-data");
+        std::fs::create_dir_all(&custom_data_dir).expect("mkdir custom");
+        std::fs::write(custom_data_dir.join("api.port"), format!("{custom_addr}\n"))
+            .expect("write custom port");
+        std::fs::write(
+            custom_data_dir.join("api-token"),
+            format!("{CUSTOM_TOKEN}\n"),
+        )
+        .expect("write custom token");
+
+        Self {
+            _dir: dir,
+            home,
+            data_base,
+            x0x_home,
+            custom_data_dir,
+        }
+    }
+
+    fn run(&self, args: &[&str], set_x0x_home: bool) -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_x0x"));
+        cmd.env_clear()
+            .env("HOME", &self.home)
+            .env("XDG_DATA_HOME", &self.data_base)
+            .env("TMPDIR", &self.home)
+            .env("NO_PROXY", "*")
+            .env("no_proxy", "*")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if set_x0x_home {
+            cmd.env("X0X_HOME", &self.x0x_home);
+        }
+        if let Some(path) = std::env::var_os("PATH") {
+            cmd.env("PATH", path);
+        }
+        cmd.args(args)
+            .spawn()
+            .expect("spawn x0x")
+            .wait_with_output()
+            .expect("wait x0x")
+    }
+}
+
+#[test]
+fn data_dir_flag_selects_daemon_directory_and_token() {
+    let default_mock = Mock::start("default-daemon");
+    let custom_mock = Mock::start("custom-daemon");
+    let scratch = Scratch::new(&default_mock.addr, &custom_mock.addr);
+    let custom = scratch.custom_data_dir.to_string_lossy().to_string();
+
+    let out_default = scratch.run(&["--json", "agent"], true);
+    assert!(
+        out_default.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_default.stderr)
+    );
+    let body_default: serde_json::Value =
+        serde_json::from_slice(&out_default.stdout).expect("parse default json");
+    assert_eq!(body_default["agent_id"], "default-daemon");
+    assert!(default_mock.requests().iter().any(
+        |s| s.path == "/agent" && s.auth.as_deref() == Some(&format!("Bearer {DEFAULT_TOKEN}"))
+    ));
+
+    let out_custom = scratch.run(&["--data-dir", &custom, "--json", "agent"], true);
+    assert!(
+        out_custom.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_custom.stderr)
+    );
+    let body_custom: serde_json::Value =
+        serde_json::from_slice(&out_custom.stdout).expect("parse custom json");
+    assert_eq!(body_custom["agent_id"], "custom-daemon");
+    assert!(custom_mock.requests().iter().any(
+        |s| s.path == "/agent" && s.auth.as_deref() == Some(&format!("Bearer {CUSTOM_TOKEN}"))
+    ));
+}
+
+#[test]
+fn data_dir_flag_precedence_for_local_data_over_x0x_home_and_default() {
+    let default_mock = Mock::start("default-daemon");
+    let custom_mock = Mock::start("custom-daemon");
+    let scratch = Scratch::new(&default_mock.addr, &custom_mock.addr);
+    let custom = scratch.custom_data_dir.to_string_lossy().to_string();
+    let agent_a = "11".repeat(32);
+    let agent_b = "22".repeat(32);
+    let agent_c = "33".repeat(32);
+
+    let out = scratch.run(
+        &["--data-dir", &custom, "alias", "add", "from-flag", &agent_a],
+        true,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(scratch.custom_data_dir.join("aliases.json").is_file());
+    assert!(!scratch.x0x_home.join("aliases.json").exists());
+    assert!(!scratch.data_base.join("x0x").join("aliases.json").exists());
+
+    let out = scratch.run(&["alias", "add", "from-env", &agent_b], true);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(scratch.x0x_home.join("aliases.json").is_file());
+    assert!(!scratch.data_base.join("x0x").join("aliases.json").exists());
+
+    let out = scratch.run(&["alias", "add", "from-default", &agent_c], false);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(scratch.data_base.join("x0x").join("aliases.json").is_file());
+
+    let list_custom = scratch.run(&["--data-dir", &custom, "--json", "alias", "list"], true);
+    assert!(list_custom.status.success());
+    let text = String::from_utf8_lossy(&list_custom.stdout);
+    assert!(text.contains("from-flag"), "{text}");
+    assert!(!text.contains("from-env"), "{text}");
+    assert!(!text.contains("from-default"), "{text}");
+}
+
+#[test]
+fn data_dir_with_api_override_preserves_token_isolation_and_rejects_empty() {
+    let default_mock = Mock::start("default-daemon");
+    let custom_mock = Mock::start("custom-daemon");
+    let scratch = Scratch::new(&default_mock.addr, &custom_mock.addr);
+    let custom = scratch.custom_data_dir.to_string_lossy().to_string();
+    let api_url = custom_mock.url();
+
+    // --api + --data-dir must NOT send custom/api-token (#2437).
+    let out = scratch.run(
+        &["--data-dir", &custom, "--api", &api_url, "--json", "health"],
+        true,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        custom_mock.requests().iter().all(|s| s.auth.is_none()),
+        "local api-token must never be attached when --api is set: {:?}",
+        custom_mock.requests()
+    );
+
+    let empty_out = scratch.run(&["--data-dir", "", "--json", "health"], true);
+    assert!(!empty_out.status.success());
+    let stderr = String::from_utf8_lossy(&empty_out.stderr);
+    assert!(stderr.contains("--data-dir"), "{stderr}");
+}

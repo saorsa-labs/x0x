@@ -607,6 +607,12 @@ struct Cli {
     #[arg(long, global = true, alias = "api-url")]
     api: Option<String>,
 
+    /// Daemon data directory override (contains `api.port`, `api-token`,
+    /// `named_groups.json`, `harnesses/`, etc.). Takes precedence over
+    /// `X0X_HOME` and the platform default without moving identity files.
+    #[arg(long = "data-dir", global = true, value_name = "PATH")]
+    data_dir_override: Option<PathBuf>,
+
     /// Backward-compatible output format selector (`json` or `text`). [dev]
     #[arg(long, global = true, hide = true)]
     format: Option<String>,
@@ -3821,6 +3827,10 @@ enum StoreSub {
         /// stores (the daemon infers the default otherwise).
         #[arg(long)]
         policy: Option<String>,
+        /// Wait up to this many milliseconds on the server for the store's
+        /// initial sync to arrive before returning (bounded at 30000 ms).
+        #[arg(long, value_name = "MS")]
+        wait_ms: Option<u64>,
     },
     /// List keys in a store.
     Keys {
@@ -4100,10 +4110,20 @@ async fn run_cli() -> ExitCode {
         OutputFormat::Text
     };
 
+    if cli
+        .data_dir_override
+        .as_deref()
+        .is_some_and(|p| p.as_os_str().is_empty())
+    {
+        x0x::cli::print_error("--data-dir cannot be empty");
+        return ExitCode::FAILURE;
+    }
+
     let result = run(
         cli.command,
         cli.instance.as_deref(),
         cli.api.as_deref(),
+        cli.data_dir_override.as_deref(),
         format,
         cli.dump_request,
     )
@@ -4128,6 +4148,7 @@ async fn run(
     command: Commands,
     name: Option<&str>,
     api: Option<&str>,
+    data_dir_override: Option<&Path>,
     format: OutputFormat,
     dump_request: bool,
 ) -> anyhow::Result<()> {
@@ -4137,7 +4158,14 @@ async fn run(
         Commands::Feedback {
             sub: FeedbackSub::Draft { output },
         } => {
-            return commands::feedback::draft(name, api, output.as_deref(), format).await;
+            return commands::feedback::draft(
+                data_dir_override,
+                name,
+                api,
+                output.as_deref(),
+                format,
+            )
+            .await;
         }
         Commands::Alias { sub } => {
             return match sub {
@@ -4148,10 +4176,12 @@ async fn run(
                     harness_id,
                 } => {
                     let sub_id = harness_id.as_deref().or(positional_harness_id.as_deref());
-                    commands::alias::add(name, alias, agent_id, sub_id, format)
+                    commands::alias::add(data_dir_override, name, alias, agent_id, sub_id, format)
                 }
-                AliasSub::List => commands::alias::list(name, format),
-                AliasSub::Remove { alias } => commands::alias::remove(name, alias, format),
+                AliasSub::List => commands::alias::list(data_dir_override, name, format),
+                AliasSub::Remove { alias } => {
+                    commands::alias::remove(data_dir_override, name, alias, format)
+                }
             };
         }
         Commands::Tree(args) => {
@@ -4165,7 +4195,7 @@ async fn run(
         Commands::Constitution { raw, json } => {
             // Daemon-served text when reachable (source of truth); the
             // embedded copy remains the offline fallback.
-            let client = DaemonClient::new(name, api, format).ok();
+            let client = DaemonClient::new_with_data_dir(name, api, data_dir_override, format).ok();
             return commands::constitution::display(client.as_ref(), *raw, *json).await;
         }
         Commands::Upgrade {
@@ -4222,7 +4252,7 @@ async fn run(
                     .as_ref()
                     .map(|v| v.iter().filter(|s| !s.trim().is_empty()).cloned().collect()),
             };
-            return commands::setup::run(name, api, format, &options).await;
+            return commands::setup::run(data_dir_override, name, api, format, &options).await;
         }
         Commands::Start { config, foreground } => {
             return commands::lifecycle::start(name, config.as_deref(), *foreground).await;
@@ -4234,7 +4264,8 @@ async fn run(
             );
         }
         Commands::Stop { for_good } if !dump_request && api.is_none() => {
-            return commands::lifecycle::stop_local(name, format, *for_good).await;
+            return commands::lifecycle::stop_local(data_dir_override, name, format, *for_good)
+                .await;
         }
         Commands::Restart => {
             if api.is_some() {
@@ -4340,7 +4371,7 @@ async fn run(
                     let online = if dump_request {
                         DaemonClient::new_dump(api, format).context("--dump-request failed")?
                     } else {
-                        DaemonClient::new(name, api, format).context(
+                        DaemonClient::new_with_data_dir(name, api, data_dir_override, format).context(
                             "the daemon is running but no API client could be built for POST /agent/user-id; not writing the key locally while the daemon runs",
                         )?
                     };
@@ -4660,7 +4691,7 @@ async fn run(
             }
         },
         Commands::Mcp { label } => {
-            return commands::mcp::run_stdio(name, api, label).await;
+            return commands::mcp::run_stdio(data_dir_override, name, api, label).await;
         }
         Commands::Ai { sub } => {
             let models_dir = x0x_identity::storage::default_home_dir()
@@ -4749,10 +4780,14 @@ async fn run(
             };
         }
         Commands::Harness { sub } => match sub {
-            HarnessSub::Who => return commands::harness::who(name, api, format).await,
-            HarnessSub::Wakes { limit } => return commands::harness::wakes(name, *limit, format),
+            HarnessSub::Who => {
+                return commands::harness::who(data_dir_override, name, api, format).await
+            }
+            HarnessSub::Wakes { limit } => {
+                return commands::harness::wakes(data_dir_override, name, *limit, format)
+            }
             HarnessSub::Setup { target, remove } => {
-                return commands::harness::setup(target, *remove)
+                return commands::harness::setup_with_data_dir(data_dir_override, target, *remove)
             }
             HarnessSub::AcpProbe { bin_path } => {
                 return commands::harness::acp_probe(bin_path, format).await;
@@ -4769,6 +4804,7 @@ async fn run(
             } => {
                 let text = message.join(" ");
                 return commands::harness::send(
+                    data_dir_override,
                     name,
                     api,
                     from,
@@ -4797,6 +4833,7 @@ async fn run(
                     *queue_on_timeout
                 };
                 return commands::harness::dm(
+                    data_dir_override,
                     name,
                     api,
                     from,
@@ -4821,6 +4858,7 @@ async fn run(
                 _hook_event: _,
             } => {
                 return commands::harness::inbox(
+                    data_dir_override,
                     name,
                     api,
                     label.as_deref(),
@@ -4834,29 +4872,49 @@ async fn run(
                 .await;
             }
             HarnessSub::Refresh { label } => {
-                return commands::harness::refresh(name, api, label, format).await;
+                return commands::harness::refresh(data_dir_override, name, api, label, format)
+                    .await;
             }
             HarnessSub::Ack {
                 label,
                 up_to_id,
                 msg_ids,
             } => {
-                return commands::harness::ack(name, api, label, *up_to_id, msg_ids, format).await;
+                return commands::harness::ack(
+                    data_dir_override,
+                    name,
+                    api,
+                    label,
+                    *up_to_id,
+                    msg_ids,
+                    format,
+                )
+                .await;
             }
             HarnessSub::Events { label, after_id } => {
-                return commands::harness::events(name, api, label, *after_id).await;
+                return commands::harness::events(data_dir_override, name, api, label, *after_id)
+                    .await;
             }
             HarnessSub::Status {
                 label: Some(label),
                 state: Some(state),
             } => {
-                return commands::harness::status(name, api, label, state, format).await;
+                return commands::harness::status(
+                    data_dir_override,
+                    name,
+                    api,
+                    label,
+                    state,
+                    format,
+                )
+                .await;
             }
             HarnessSub::Node { label } => {
-                return commands::harness::node(name, api, label, format).await;
+                return commands::harness::node(data_dir_override, name, api, label, format).await;
             }
             HarnessSub::Groups { label } => {
-                return commands::harness::groups(name, api, label, format).await;
+                return commands::harness::groups(data_dir_override, name, api, label, format)
+                    .await;
             }
             HarnessSub::Veto {
                 from,
@@ -4865,6 +4923,7 @@ async fn run(
                 reason,
             } => {
                 return commands::harness::veto(
+                    data_dir_override,
                     name,
                     api,
                     from,
@@ -4945,7 +5004,7 @@ async fn run(
     let client = if dump_request {
         DaemonClient::new_dump(api, format)?
     } else {
-        DaemonClient::new(name, api, format)?
+        DaemonClient::new_with_data_dir(name, api, data_dir_override, format)?
     };
 
     // Commands that need a running daemon.
@@ -5584,7 +5643,8 @@ async fn run(
                 to_rider,
             } => {
                 let effective_queue_on_timeout = if no_queue { Some(0) } else { queue_on_timeout };
-                let alias_dir = x0x_client::rider::resolve_data_dir(name).ok();
+                let alias_dir =
+                    x0x_client::rider::resolve_data_dir_with(data_dir_override, name).ok();
                 commands::direct::send_with_alias_dir(
                     &client,
                     &agent_id,
@@ -5614,7 +5674,8 @@ async fn run(
                 agent_id,
                 wait,
             } => {
-                let alias_dir = x0x_client::rider::resolve_data_dir(name).ok();
+                let alias_dir =
+                    x0x_client::rider::resolve_data_dir_with(data_dir_override, name).ok();
                 commands::direct::receipt(
                     &client,
                     &logical_id,
@@ -6079,7 +6140,17 @@ async fn run(
                 topic,
                 owner,
                 policy,
-            }) => commands::store::join(&client, &topic, owner.as_deref(), policy.as_deref()).await,
+                wait_ms,
+            }) => {
+                commands::store::join(
+                    &client,
+                    &topic,
+                    owner.as_deref(),
+                    policy.as_deref(),
+                    wait_ms,
+                )
+                .await
+            }
             Some(StoreSub::Keys { store_id }) => commands::store::keys(&client, &store_id).await,
             Some(StoreSub::Put {
                 store_id,
@@ -6245,7 +6316,7 @@ async fn run(
             anyhow::bail!("command dispatched earlier — dispatch table out of sync")
         }
         Commands::SendFile { agent_id, path } => {
-            let alias_dir = x0x_client::rider::resolve_data_dir(name).ok();
+            let alias_dir = x0x_client::rider::resolve_data_dir_with(data_dir_override, name).ok();
             commands::files::send_file_with_alias_dir(
                 &client,
                 &agent_id,
@@ -6493,6 +6564,7 @@ async fn run(
                 };
                 commands::harness::enrol(
                     &client,
+                    data_dir_override,
                     name,
                     &label,
                     group.as_deref(),
@@ -6533,6 +6605,7 @@ async fn run(
             } => {
                 commands::harness::renew(
                     &client,
+                    data_dir_override,
                     name,
                     &label,
                     ttl_days,
@@ -6544,20 +6617,34 @@ async fn run(
                 .await
             }
             HarnessSub::Rekey { label, all: _ } => match label {
-                Some(label) => commands::harness::rekey(&client, name, &label).await,
-                None => commands::harness::rekey_all(&client, name).await,
+                Some(label) => {
+                    commands::harness::rekey(&client, data_dir_override, name, &label).await
+                }
+                None => commands::harness::rekey_all(&client, data_dir_override, name).await,
             },
             HarnessSub::GrantGroup {
                 label,
                 invite,
                 ttl_days,
-            } => commands::harness::grant_group(&client, name, &label, &invite, ttl_days).await,
-            HarnessSub::Remove { label } => commands::harness::remove(&client, name, &label).await,
+            } => {
+                commands::harness::grant_group(
+                    &client,
+                    data_dir_override,
+                    name,
+                    &label,
+                    &invite,
+                    ttl_days,
+                )
+                .await
+            }
+            HarnessSub::Remove { label } => {
+                commands::harness::remove(&client, data_dir_override, name, &label).await
+            }
             HarnessSub::List
             | HarnessSub::Status {
                 label: None,
                 state: None,
-            } => commands::harness::list(&client, name).await,
+            } => commands::harness::list(&client, data_dir_override, name).await,
             _ => {
                 anyhow::bail!("harness subcommand dispatched earlier — dispatch table out of sync")
             }
