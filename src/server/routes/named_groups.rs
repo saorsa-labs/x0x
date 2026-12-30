@@ -1538,6 +1538,7 @@ fn apply_withdrawn_group_card_to_group_info(
     info.prev_state_hash = card.prev_state_hash.clone();
     info.withdrawn = true;
     clear_group_info_key_material(info);
+    info.compact_withdrawn_tombstone();
     if info
         .genesis
         .as_ref()
@@ -4857,8 +4858,15 @@ fn named_group_member_values_all(
 
 /// How long the owner or a delegated admin announces a deleted Space. Twice
 /// the card lifetime: every listing made before the deletion has expired by
-/// then. The local tombstone stays.
+/// then.
 const WITHDRAWN_CARD_ANNOUNCE_MS: u64 = 48 * 60 * 60 * 1_000;
+
+/// How long a withdrawn group tombstone is kept locally before the periodic
+/// maintenance pass expires it from memory and disk. Matches
+/// [`WITHDRAWN_CARD_ANNOUNCE_MS`] (48 hours) so discovery supersession cards
+/// and `/state` / `/state/commits` verification stay available for the full
+/// withdrawal announcement window.
+pub(in crate::server) const WITHDRAWN_TOMBSTONE_RETENTION_MS: u64 = WITHDRAWN_CARD_ANNOUNCE_MS;
 
 /// Whether a deleted Space is no longer announced. `updated_at` is the time
 /// of the withdrawal commit, which is the last commit of a group.
@@ -7227,6 +7235,7 @@ pub(in crate::server) fn signed_public_bootstrap_snapshot(
     group.max_minted_delegation_expires_at = None;
     group.minted_delegations.clear();
     group.stub_delegated_authority = None;
+    group.downgrade_quarantined = false;
     group.join_requests.clear();
     group.shared_secret = None;
     group.secret_epoch = 0;
@@ -7285,6 +7294,7 @@ pub(in crate::server) fn validate_public_group_bootstrap(
         || group.max_minted_delegation_expires_at.is_some()
         || !group.minted_delegations.is_empty()
         || group.stub_delegated_authority.is_some()
+        || group.downgrade_quarantined
         || !group.has_active_member(local_agent_hex)
         || !group
             .caller_role(sender_hex)
@@ -7601,6 +7611,7 @@ pub(in crate::server) fn apply_signed_public_revision_catchup(
         || snapshot.max_minted_delegation_expires_at.is_some()
         || !snapshot.minted_delegations.is_empty()
         || snapshot.stub_delegated_authority.is_some()
+        || snapshot.downgrade_quarantined
         || snapshot.stable_group_id() != local.stable_group_id()
         || snapshot.state_revision != local.state_revision.saturating_add(1)
         || snapshot.prev_state_hash.as_deref() != Some(local.state_hash.as_str())
@@ -35542,6 +35553,372 @@ async fn remove_directory_cache_entries_for_group_info(
     }
 }
 
+pub(in crate::server) fn compact_loaded_withdrawn_tombstones(
+    groups: &mut HashMap<String, x0x::groups::GroupInfo>,
+) -> usize {
+    let mut compacted = 0;
+    for info in groups.values_mut() {
+        if info.withdrawn && info.compact_withdrawn_tombstone() {
+            compacted += 1;
+        }
+    }
+    compacted
+}
+
+async fn stored_canonical_home_group_id(state: &AppState) -> Option<String> {
+    state
+        .owner_sync
+        .as_ref()?
+        .canonical_home()
+        .await
+        .map(|home| home.group_id)
+}
+
+fn collect_expired_withdrawn_tombstone_groups(
+    groups: &HashMap<String, x0x::groups::GroupInfo>,
+    now_ms: u64,
+    canonical_home_id: Option<&str>,
+) -> HashSet<String> {
+    let mut by_stable: HashMap<&str, (bool, bool, u64)> = HashMap::new();
+    for (key, info) in groups {
+        let stable = info.stable_group_id();
+        // Keep #1604 quarantine placeholders and any retired Home still named by the stored pointer (A06).
+        let exempt = info.downgrade_quarantined
+            || canonical_home_id.is_some_and(|canonical| {
+                key.as_str() == canonical
+                    || stable == canonical
+                    || info.mls_group_id.as_str() == canonical
+            });
+        by_stable
+            .entry(stable)
+            .and_modify(|(all_withdrawn, any_exempt, newest_updated_at)| {
+                *all_withdrawn &= info.withdrawn;
+                *any_exempt |= exempt;
+                *newest_updated_at = (*newest_updated_at).max(info.updated_at);
+            })
+            .or_insert((info.withdrawn, exempt, info.updated_at));
+    }
+    by_stable
+        .into_iter()
+        .filter(|&(_, (all_withdrawn, any_exempt, newest_updated_at))| {
+            all_withdrawn
+                && !any_exempt
+                && now_ms.saturating_sub(newest_updated_at) > WITHDRAWN_TOMBSTONE_RETENTION_MS
+        })
+        .map(|(stable, _)| stable.to_string())
+        .collect()
+}
+
+fn sync_treekem_dir_if_present(treekem_dir: &FsPath) -> std::io::Result<()> {
+    match sync_dir_contents(treekem_dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+async fn prune_idle_group_membership_locks<'a>(
+    state: &AppState,
+    keys: impl IntoIterator<Item = &'a String>,
+) {
+    let mut locks = state.group_membership_locks.write().await;
+    for key in keys {
+        if locks
+            .get(key)
+            .is_some_and(|lock| Arc::strong_count(lock) == 1)
+        {
+            locks.remove(key);
+        }
+    }
+}
+
+pub(in crate::server) async fn expire_withdrawn_group_tombstones(state: &AppState) -> usize {
+    expire_withdrawn_group_tombstones_at(state, now_millis_u64()).await
+}
+
+pub(in crate::server) async fn expire_withdrawn_group_tombstones_at(
+    state: &AppState,
+    now_ms: u64,
+) -> usize {
+    let canonical_home_id = stored_canonical_home_group_id(state).await;
+    let mut candidate_aliases: BTreeMap<String, BTreeSet<String>> = {
+        let groups = state.named_groups.read().await;
+        let expired_stables = collect_expired_withdrawn_tombstone_groups(
+            &groups,
+            now_ms,
+            canonical_home_id.as_deref(),
+        );
+        let mut candidates: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (key, info) in groups.iter() {
+            let stable = info.stable_group_id();
+            if !expired_stables.contains(stable) || group_recovery::is_held_back(state, stable) {
+                continue;
+            }
+            let aliases = candidates.entry(stable.to_string()).or_default();
+            if !stable.is_empty() {
+                aliases.insert(stable.to_string());
+            }
+            if !key.is_empty() {
+                aliases.insert(key.clone());
+            }
+            if !info.mls_group_id.is_empty() {
+                aliases.insert(info.mls_group_id.clone());
+            }
+        }
+        candidates
+    };
+    if candidate_aliases.is_empty() {
+        return 0;
+    }
+
+    // Lock order (`OwnerSyncStore::canonical_home_gate`): take the read gate
+    // before per-group membership locks and hold it across persist to serialize
+    // with HomePointer commits.
+    let canonical_gate = match state.owner_sync.as_ref() {
+        Some(sync) => Some(sync.store().canonical_home_gate_read().await),
+        None => None,
+    };
+    let canonical_home_id = stored_canonical_home_group_id(state).await;
+    if let Some(canonical) = canonical_home_id.as_deref() {
+        candidate_aliases
+            .retain(|stable, aliases| stable.as_str() != canonical && !aliases.contains(canonical));
+        if candidate_aliases.is_empty() {
+            return 0;
+        }
+    }
+
+    // Non-blocking try_lock_owned preserves membership -> persistence lock
+    // order and defers groups with an in-flight mutation.
+    let mut created_lock_keys: HashSet<String> = HashSet::new();
+    let candidate_locks: Vec<(String, Vec<Arc<Mutex<()>>>)> = {
+        let mut locks = state.group_membership_locks.write().await;
+        candidate_aliases
+            .into_iter()
+            .map(|(stable, aliases)| {
+                let mut entries = Vec::with_capacity(aliases.len());
+                for alias in aliases {
+                    if alias.is_empty() {
+                        continue;
+                    }
+                    if !locks.contains_key(&alias) {
+                        created_lock_keys.insert(alias.clone());
+                    }
+                    let lock = Arc::clone(
+                        locks
+                            .entry(alias)
+                            .or_insert_with(|| Arc::new(Mutex::new(()))),
+                    );
+                    entries.push(lock);
+                }
+                (stable, entries)
+            })
+            .collect()
+    };
+
+    let mut locked_candidates: HashSet<String> = HashSet::new();
+    let mut held_guards: Vec<tokio::sync::OwnedMutexGuard<()>> = Vec::new();
+    for (stable, entries) in candidate_locks {
+        let mut candidate_guards = Vec::with_capacity(entries.len());
+        let mut all_acquired = true;
+        for lock in entries {
+            match lock.try_lock_owned() {
+                Ok(guard) => candidate_guards.push(guard),
+                Err(_) => {
+                    all_acquired = false;
+                    break;
+                }
+            }
+        }
+        if all_acquired {
+            locked_candidates.insert(stable);
+            held_guards.extend(candidate_guards);
+        }
+    }
+    if locked_candidates.is_empty() {
+        drop(held_guards);
+        drop(canonical_gate);
+        if !created_lock_keys.is_empty() {
+            prune_idle_group_membership_locks(state, &created_lock_keys).await;
+        }
+        return 0;
+    }
+
+    let mut removed_entries: Vec<(String, x0x::groups::GroupInfo)> = Vec::new();
+    let outcome = {
+        let _persistence_guard = state.named_groups_persistence_lock.lock().await;
+        if let Err(err) = group_recovery::refuse_roster_write_during_failed_swap(state, None).await
+        {
+            tracing::warn!(
+                error = %err,
+                "deferring withdrawn tombstone expiry while a re-seat swap has failed"
+            );
+            Ok(AtomicWriteOutcome::NotReplaced)
+        } else {
+            let candidate_aliases_to_drop: BTreeMap<String, BTreeSet<String>> = {
+                let groups = state.named_groups.read().await;
+                let expired_stables = collect_expired_withdrawn_tombstone_groups(
+                    &groups,
+                    now_ms,
+                    canonical_home_id.as_deref(),
+                );
+                let mut by_stable: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+                for (key, info) in groups.iter() {
+                    let stable = info.stable_group_id();
+                    if !expired_stables.contains(stable)
+                        || !locked_candidates.contains(stable)
+                        || group_recovery::is_held_back(state, stable)
+                    {
+                        continue;
+                    }
+                    let aliases = by_stable.entry(stable.to_string()).or_default();
+                    if !stable.is_empty() {
+                        aliases.insert(stable.to_string());
+                    }
+                    if !key.is_empty() {
+                        aliases.insert(key.clone());
+                    }
+                    if !info.mls_group_id.is_empty() {
+                        aliases.insert(info.mls_group_id.clone());
+                    }
+                }
+                by_stable
+            };
+
+            if candidate_aliases_to_drop.is_empty() {
+                Ok(AtomicWriteOutcome::NotReplaced)
+            } else if let Err(err) = sync_treekem_dir_if_present(&state.treekem_dir) {
+                tracing::warn!(
+                    dir = %state.treekem_dir.display(),
+                    error = %err,
+                    "deferring withdrawn tombstone expiry: failed to fsync treekem dir before journal removal"
+                );
+                Ok(AtomicWriteOutcome::NotReplaced)
+            } else {
+                // Remove TreeKEM journals and fsync before persisting absence so
+                // a leftover journal can never resurrect an expired tombstone
+                // (same order as `drop_local_named_group_state`).
+                let mut journal_ready: HashSet<String> = HashSet::new();
+                for (stable, aliases) in &candidate_aliases_to_drop {
+                    let mut ok = true;
+                    for alias in aliases {
+                        if treekem_journal_path_for_drop_in_dir(&state.treekem_dir, alias).is_none()
+                        {
+                            continue;
+                        }
+                        if let Err(err) = remove_group_journals_failing(
+                            &state.treekem_dir,
+                            alias,
+                            "withdrawn_tombstone_expired",
+                        )
+                        .await
+                        {
+                            tracing::warn!(
+                                group_id = %LogHexId::group(alias),
+                                error = %err,
+                                "deferring withdrawn tombstone expiry: failed to remove TreeKEM journal"
+                            );
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        journal_ready.insert(stable.clone());
+                    }
+                }
+
+                if journal_ready.is_empty() {
+                    Ok(AtomicWriteOutcome::NotReplaced)
+                } else if let Err(err) = sync_treekem_dir_if_present(&state.treekem_dir) {
+                    tracing::warn!(
+                        dir = %state.treekem_dir.display(),
+                        error = %err,
+                        "deferring withdrawn tombstone expiry: failed to fsync treekem dir after journal removal"
+                    );
+                    Ok(AtomicWriteOutcome::NotReplaced)
+                } else {
+                    persist_named_groups_mutation_unlocked(state, |groups| {
+                        removed_entries.clear();
+                        let mut expired_stables = collect_expired_withdrawn_tombstone_groups(
+                            groups,
+                            now_ms,
+                            canonical_home_id.as_deref(),
+                        );
+                        expired_stables.retain(|stable| {
+                            journal_ready.contains(stable)
+                                && !group_recovery::is_held_back(state, stable)
+                        });
+                        if expired_stables.is_empty() {
+                            return false;
+                        }
+                        let keys_to_remove: Vec<String> = groups
+                            .iter()
+                            .filter(|(_, info)| expired_stables.contains(info.stable_group_id()))
+                            .map(|(key, _)| key.clone())
+                            .collect();
+                        for key in keys_to_remove {
+                            if let Some(info) = groups.remove(&key) {
+                                removed_entries.push((key, info));
+                            }
+                        }
+                        !removed_entries.is_empty()
+                    })
+                    .await
+                }
+            }
+        }
+    };
+    drop(canonical_gate);
+
+    if !matches!(
+        outcome,
+        Ok(AtomicWriteOutcome::Durable | AtomicWriteOutcome::ReplacedNotDurable)
+    ) {
+        if let Err(err) = outcome {
+            tracing::warn!("failed to persist expired withdrawn tombstone cleanup: {err}");
+        }
+        drop(held_guards);
+        if !created_lock_keys.is_empty() {
+            prune_idle_group_membership_locks(state, &created_lock_keys).await;
+        }
+        return 0;
+    }
+
+    let mut removed_aliases: HashSet<String> = HashSet::new();
+    let mut seen_stables: HashSet<String> = HashSet::new();
+    for (key, info) in &removed_entries {
+        if !key.is_empty() {
+            removed_aliases.insert(key.clone());
+        }
+        if !info.mls_group_id.is_empty() {
+            removed_aliases.insert(info.mls_group_id.clone());
+        }
+        let stable = info.stable_group_id().to_string();
+        if !stable.is_empty() {
+            removed_aliases.insert(stable.clone());
+        }
+        if seen_stables.insert(stable) {
+            remove_directory_cache_entries_for_group_info(state, info).await;
+        }
+    }
+    remove_cached_group_cards(state, removed_aliases.iter().map(String::as_str)).await;
+    remove_treekem_catchup_logs(state, &removed_aliases).await;
+    for alias in &removed_aliases {
+        remove_treekem_persistence_for_group_id(state, alias, "withdrawn_tombstone_expired").await;
+    }
+    drop(held_guards);
+    prune_idle_group_membership_locks(state, removed_aliases.union(&created_lock_keys)).await;
+
+    let expired_groups = seen_stables.len();
+    tracing::info!(
+        expired_groups,
+        removed_keys = removed_entries.len(),
+        removed_aliases = removed_aliases.len(),
+        retention_hours = WITHDRAWN_TOMBSTONE_RETENTION_MS / (60 * 60 * 1_000),
+        "expired withdrawn group tombstones past retention window"
+    );
+    expired_groups
+}
+
 async fn retain_withdrawn_group_tombstone(
     state: &AppState,
     group_id: &str,
@@ -35551,6 +35928,7 @@ async fn retain_withdrawn_group_tombstone(
     let stable_group_id = info.stable_group_id().to_string();
     info.withdrawn = true;
     clear_group_info_key_material(&mut info);
+    info.compact_withdrawn_tombstone();
     // ADR 0107 (r5, G4): quiesce every in-flight join-artifact egress of
     // the group, awaited, before the terminal commit.
     quiesce_group_join_egress(state, group_id).await;
@@ -39141,10 +39519,10 @@ pub(in crate::server) struct StateCommitsQuery {
 /// **Members-only for live groups.** Unlike `/groups/:id/state` (which serves
 /// the public projection even to non-member card-importers), retained roster
 /// projections are member content, so this endpoint requires the local agent to
-/// be an **active member** while the group is live. Withdrawn groups are
-/// keyless terminal audit shells after delete; their retained commits
-/// remain readable locally so members keep a keyless audit history after key
-/// wipe.
+/// be an **active member** while the group is live. Withdrawn tombstones are
+/// compacted to their final signed withdrawal commit and remain readable
+/// locally for the 48-hour retention window so callers and peers can verify
+/// the withdrawal before the tombstone expires.
 ///
 /// Each entry is `{ commit, roster, roster_root_verified }`, ordered by
 /// ascending revision. `roster_root_verified` recomputes the roster root over
@@ -40100,10 +40478,11 @@ async fn withdraw_named_group_terminal(
                 ));
             }
         };
-        // Delete retains a keyless withdrawn tombstone: ADR-0012's "leave
-        // nothing behind" means no MLS/TreeKEM/GSS key material survives, not
-        // that the terminal metadata record is deleted. Keeping this record is
-        // the stale-card reanimation guard for future imports.
+        // Delete retains a keyless withdrawn tombstone during the 48-hour
+        // retention window: ADR-0012's "leave nothing behind" means no
+        // MLS/TreeKEM/GSS key material survives, not that the terminal
+        // metadata record is immediately deleted. Keeping this record during
+        // that window is the stale-card reanimation guard for future imports.
         // `seal_withdrawal` already nulls `shared_secret` on success (its
         // documented contract, covered by `seal_withdrawal_success_clears_shared_secret`),
         // so the wipe lives inside the library method and stays atomic with the
@@ -51749,9 +52128,9 @@ pub(in crate::server) async fn load_treekem_member_key_packages(
     Ok(cache)
 }
 
-pub(in crate::server) async fn load_named_groups(
+async fn load_named_groups_with_legacy_placeholders(
     named_groups_path: &FsPath,
-) -> Result<HashMap<String, x0x::groups::GroupInfo>> {
+) -> Result<(HashMap<String, x0x::groups::GroupInfo>, HashSet<String>)> {
     match tokio::fs::read_to_string(named_groups_path).await {
         Ok(json) => {
             let mut groups = serde_json::from_str::<HashMap<String, x0x::groups::GroupInfo>>(&json)
@@ -51761,7 +52140,15 @@ pub(in crate::server) async fn load_named_groups(
                         named_groups_path.display()
                     )
                 })?;
-            for info in groups.values_mut() {
+            let default_policy = x0x::groups::GroupPolicy::default();
+            let mut raw_legacy_placeholders = HashSet::new();
+            for (key, info) in &mut groups {
+                // Capture the pre-migration #1604 placeholder shape before
+                // `migrate_from_v1` populates a synthetic creator roster and
+                // `gss:epoch=N` binding.
+                if is_raw_legacy_downgrade_quarantine_placeholder(info, &default_policy) {
+                    raw_legacy_placeholders.insert(key.clone());
+                }
                 info.migrate_from_v1();
                 info.repair_member_certificate_digests();
                 // ADR-0038 review finding 6: restored OwnerCertified state
@@ -51778,11 +52165,11 @@ pub(in crate::server) async fn load_named_groups(
                 groups.len(),
                 named_groups_path.display()
             );
-            Ok(groups)
+            Ok((groups, raw_legacy_placeholders))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             tracing::info!("No named groups file found, starting fresh");
-            Ok(HashMap::new())
+            Ok((HashMap::new(), HashSet::new()))
         }
         Err(e) => Err(e).with_context(|| {
             format!(
@@ -51791,6 +52178,15 @@ pub(in crate::server) async fn load_named_groups(
             )
         }),
     }
+}
+
+#[cfg(test)]
+pub(in crate::server) async fn load_named_groups(
+    named_groups_path: &FsPath,
+) -> Result<HashMap<String, x0x::groups::GroupInfo>> {
+    load_named_groups_with_legacy_placeholders(named_groups_path)
+        .await
+        .map(|(groups, _)| groups)
 }
 
 /// Load the Home-Suite sidecar (issue #451). Absent file ⇒ empty map (no
@@ -51954,17 +52350,18 @@ pub(in crate::server) fn merge_home_suite_groups(
 /// durable, content-addressed backup (`<file>.unsupported-1604-<blake3>.bak`) for
 /// a later upgrade. If the backup fails, or a placeholder still holds an
 /// `Unknown`, startup fails loudly rather than lose data or fail open.
+fn saved_group_holds_unknown(info: &x0x::groups::GroupInfo) -> bool {
+    crate::wire_compat::reject_unknown("SavedGroupInfo", info).is_err()
+}
+
 async fn quarantine_unsupported_saved_groups(
     groups: &mut HashMap<String, x0x::groups::GroupInfo>,
     named_groups_path: &FsPath,
     sidecar_path: &FsPath,
 ) -> Result<()> {
-    let holds_unknown = |info: &x0x::groups::GroupInfo| {
-        crate::wire_compat::reject_unknown("SavedGroupInfo", info).is_err()
-    };
     let affected: std::collections::HashSet<String> = groups
         .values()
-        .filter(|info| holds_unknown(info))
+        .filter(|info| saved_group_holds_unknown(info))
         .map(|info| info.stable_group_id().to_string())
         .collect();
     if affected.is_empty() {
@@ -52005,9 +52402,11 @@ async fn quarantine_unsupported_saved_groups(
         let mut placeholder = legacy_safe_placeholder(info);
         // The existing withdrawn tombstone: every path that could reinstall
         // or refresh the group by its id (card import, journal replay,
-        // bootstrap, re-create) already refuses a withdrawn record.
+        // bootstrap, re-create) already refuses a withdrawn record. Mark it
+        // downgrade-quarantined so 48-hour tombstone expiry never deletes it.
         placeholder.withdrawn = true;
-        if holds_unknown(&placeholder) {
+        placeholder.downgrade_quarantined = true;
+        if saved_group_holds_unknown(&placeholder) {
             anyhow::bail!(
                 "saved named group {key} holds a value this x0xd build cannot represent; \
                  upgrade x0xd (the saved bytes are kept in *.unsupported-1604-*.bak)"
@@ -52074,6 +52473,185 @@ async fn write_durably(path: &FsPath, bytes: &[u8]) -> Result<()> {
         .with_context(|| format!("failed to write {}", path.display()))
 }
 
+fn matches_legacy_downgrade_quarantine_common_fields(
+    info: &x0x::groups::GroupInfo,
+    default_policy: &x0x::groups::GroupPolicy,
+) -> bool {
+    info.withdrawn
+        && !info.downgrade_quarantined
+        && info.policy == *default_policy
+        && info.secure_plane == x0x::mls::SecureGroupPlane::Gss
+        && info.shared_secret.is_none()
+        && info.join_requests.is_empty()
+        && info.issued_invite_secrets.is_empty()
+        && info.issued_invites.is_empty()
+        && info.commit_log.is_empty()
+        && info.home.is_none()
+}
+
+fn is_raw_legacy_downgrade_quarantine_placeholder(
+    info: &x0x::groups::GroupInfo,
+    default_policy: &x0x::groups::GroupPolicy,
+) -> bool {
+    matches_legacy_downgrade_quarantine_common_fields(info, default_policy)
+        && info.security_binding.is_none()
+        && info.members_v2.is_empty()
+        && info.members.is_empty()
+        && info.display_names.is_empty()
+}
+
+fn is_post_migrate_legacy_downgrade_quarantine_candidate(
+    info: &x0x::groups::GroupInfo,
+    default_policy: &x0x::groups::GroupPolicy,
+) -> bool {
+    if !matches_legacy_downgrade_quarantine_common_fields(info, default_policy) {
+        return false;
+    }
+    let expected_binding = format!("gss:epoch={}", info.secret_epoch);
+    if info.security_binding.as_deref() != Some(expected_binding.as_str()) {
+        return false;
+    }
+    if info.members_v2.len() != 1 {
+        return false;
+    }
+    let creator_hex = hex::encode(info.creator.as_bytes());
+    let Some(member) = info.members_v2.get(&creator_hex) else {
+        return false;
+    };
+    member.agent_id == creator_hex
+        && member.role == x0x::groups::GroupRole::Admin
+        && member.state == x0x::groups::GroupMemberState::Active
+        && member.display_name.is_none()
+        && member.added_by.is_none()
+        && member.certificate.is_none()
+        && member.certificate_digest.is_none()
+}
+
+async fn collect_unsupported_1604_backup_group_ids(
+    named_groups_path: &FsPath,
+    sidecar_path: &FsPath,
+) -> HashSet<String> {
+    let mut dir_prefixes: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+    for store_path in [named_groups_path, sidecar_path] {
+        let Some(parent) = store_path.parent() else {
+            continue;
+        };
+        let Some(name) = store_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let prefix = format!("{name}.unsupported-1604-");
+        let prefixes = dir_prefixes.entry(parent.to_path_buf()).or_default();
+        if !prefixes.contains(&prefix) {
+            prefixes.push(prefix);
+        }
+    }
+
+    let mut backup_ids = HashSet::new();
+    for (dir, prefixes) in dir_prefixes {
+        let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
+            continue;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if !name.ends_with(".bak") || !prefixes.iter().any(|prefix| name.starts_with(prefix)) {
+                continue;
+            }
+            let Ok(bytes) = tokio::fs::read(entry.path()).await else {
+                continue;
+            };
+            let Ok(serde_json::Value::Object(map)) =
+                serde_json::from_slice::<serde_json::Value>(&bytes)
+            else {
+                continue;
+            };
+            for (key, value) in map {
+                if let Ok(parsed) = serde_json::from_value::<x0x::groups::GroupInfo>(value.clone())
+                {
+                    if !saved_group_holds_unknown(&parsed) {
+                        continue;
+                    }
+                }
+                if !key.is_empty() {
+                    backup_ids.insert(key);
+                }
+                if let Some(stable) = value
+                    .get("genesis")
+                    .and_then(|genesis| genesis.get("group_id"))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    backup_ids.insert(stable.to_string());
+                }
+                if let Some(mls_id) = value
+                    .get("mls_group_id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    backup_ids.insert(mls_id.to_string());
+                }
+            }
+        }
+    }
+    backup_ids
+}
+
+/// Backfill `downgrade_quarantined` on `#1604` placeholders already saved by
+/// v0.49.0–v0.73.0 (before the marker existed):
+/// - First-save placeholders carry the exact pre-`migrate_from_v1`
+///   `legacy_safe_placeholder` shape (`members_v2` empty, `security_binding`
+///   absent), which no normal group or tombstone writes to disk.
+/// - Placeholders that restarted and re-saved on v0.49.0–v0.73.0 after
+///   `migrate_from_v1` populated the synthetic creator-only roster and
+///   `gss:epoch=N` binding are matched only when a `*.unsupported-1604-*.bak`
+///   backup beside the store holds an unsupported entry for the group.
+async fn backfill_legacy_downgrade_quarantine_markers(
+    groups: &mut HashMap<String, x0x::groups::GroupInfo>,
+    raw_legacy_placeholders: &HashSet<String>,
+    sidecar_stables: &HashSet<String>,
+    named_groups_path: &FsPath,
+    sidecar_path: &FsPath,
+) {
+    let default_policy = x0x::groups::GroupPolicy::default();
+    let mut has_post_migrate_candidates = false;
+    for (key, info) in groups.iter_mut() {
+        if sidecar_stables.contains(info.stable_group_id()) {
+            continue;
+        }
+        if raw_legacy_placeholders.contains(key)
+            && matches_legacy_downgrade_quarantine_common_fields(info, &default_policy)
+        {
+            info.downgrade_quarantined = true;
+            continue;
+        }
+        if is_post_migrate_legacy_downgrade_quarantine_candidate(info, &default_policy) {
+            has_post_migrate_candidates = true;
+        }
+    }
+    if !has_post_migrate_candidates {
+        return;
+    }
+    let backup_ids =
+        collect_unsupported_1604_backup_group_ids(named_groups_path, sidecar_path).await;
+    if backup_ids.is_empty() {
+        return;
+    }
+    for (key, info) in groups.iter_mut() {
+        if sidecar_stables.contains(info.stable_group_id()) {
+            continue;
+        }
+        if is_post_migrate_legacy_downgrade_quarantine_candidate(info, &default_policy)
+            && (backup_ids.contains(key)
+                || backup_ids.contains(info.stable_group_id())
+                || backup_ids.contains(&info.mls_group_id))
+        {
+            info.downgrade_quarantined = true;
+        }
+    }
+}
+
 pub(in crate::server) async fn load_named_groups_merged(
     named_groups_path: &FsPath,
     sidecar_path: &FsPath,
@@ -52086,8 +52664,14 @@ pub(in crate::server) async fn load_named_groups_merged(
         // #1809: both files hold group shared secrets.
         tighten_secret_file_mode(named_groups_path).await;
         tighten_secret_file_mode(sidecar_path).await;
-        let named = load_named_groups(named_groups_path).await?;
+        let (named, mut raw_legacy_placeholders) =
+            load_named_groups_with_legacy_placeholders(named_groups_path).await?;
         let sidecar = load_home_suite_groups(sidecar_path).await?;
+        let sidecar_stables: HashSet<String> = sidecar
+            .values()
+            .map(|info| info.stable_group_id().to_string())
+            .collect();
+        raw_legacy_placeholders.retain(|key| !sidecar.contains_key(key));
         let mut merged = merge_home_suite_groups(named, sidecar);
         // #477 (r9 item 1): a group whose join-install marker survived is
         // a FAILED install whose rollback never reached disk durably (the
@@ -52108,6 +52692,14 @@ pub(in crate::server) async fn load_named_groups_merged(
         if let Some(data_dir) = named_groups_path.parent() {
             group_recovery::splice_authoritative_records(data_dir, &mut merged).await;
         }
+        backfill_legacy_downgrade_quarantine_markers(
+            &mut merged,
+            &raw_legacy_placeholders,
+            &sidecar_stables,
+            named_groups_path,
+            sidecar_path,
+        )
+        .await;
         warn_non_canonical_member_keys(&merged);
         Ok(merged)
     })
@@ -63703,6 +64295,7 @@ pub(in crate::server) mod tests {
     mod join_pending_notice_1575;
     mod join_pending_notice_limiter_1575;
     mod join_pending_notice_wire_1575;
+    mod m7_tombstone_trim;
     mod owner_mandate;
     mod owner_offline_delegation;
     pub(in crate::server) mod pr291_restart_marker_matrix;

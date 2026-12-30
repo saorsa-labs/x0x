@@ -122,6 +122,23 @@ pub async fn transfer_status(client: &DaemonClient, transfer_id: &str) -> Result
     Ok(())
 }
 
+/// `x0x delete-transfer` — DELETE /files/transfers/:id
+pub async fn delete_transfer(
+    client: &DaemonClient,
+    transfer_id: &str,
+    delete_file: bool,
+) -> Result<()> {
+    client.ensure_running().await?;
+    let path = if delete_file {
+        format!("/files/transfers/{transfer_id}?delete_file=true")
+    } else {
+        format!("/files/transfers/{transfer_id}")
+    };
+    let resp = client.delete(&path).await?;
+    print_value(client.format(), &resp);
+    Ok(())
+}
+
 /// `x0x accept-file` — POST /files/accept/:id
 pub async fn accept_file(client: &DaemonClient, transfer_id: &str) -> Result<()> {
     client.ensure_running().await?;
@@ -251,6 +268,55 @@ mod tests {
             result.is_ok(),
             "transfer_status should succeed: {:?}",
             result
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_transfer_sends_expected_delete_paths() {
+        let captured: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cap_clone = std::sync::Arc::clone(&captured);
+        let app = axum::Router::new()
+            .route(
+                "/health",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({"ok": true, "status": "ok"}))
+                }),
+            )
+            .route(
+                "/files/transfers/:id",
+                axum::routing::delete(move |uri: axum::http::Uri| {
+                    let cap = std::sync::Arc::clone(&cap_clone);
+                    async move {
+                        cap.lock().unwrap().push(uri.to_string());
+                        axum::Json(serde_json::json!({
+                            "ok": true,
+                            "transfer_id": "transfer-123",
+                            "file_deleted": uri.query() == Some("delete_file=true"),
+                        }))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
+
+        delete_transfer(&client, "transfer-123", false)
+            .await
+            .expect("delete_transfer default should succeed");
+        delete_transfer(&client, "transfer-123", true)
+            .await
+            .expect("delete_transfer with --delete-file should succeed");
+        server.abort();
+
+        let paths = captured.lock().unwrap().clone();
+        assert_eq!(
+            paths,
+            vec![
+                "/files/transfers/transfer-123".to_string(),
+                "/files/transfers/transfer-123?delete_file=true".to_string(),
+            ]
         );
     }
 

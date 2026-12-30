@@ -1282,6 +1282,57 @@ pub(super) struct DelegationFloorsPersistenceState {
     pub(super) last_save_at: Option<std::time::Instant>,
 }
 
+/// Maximum number of deleted transfer IDs remembered in memory to block late
+/// duplicate offers from resurrecting a deleted transfer and to re-ack
+/// retransmitted chunks for recently deleted completed receives.
+pub(in crate::server) const MAX_DELETED_TRANSFER_TOMBSTONES: usize = 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompletedReceiveReack {
+    remote_agent_id_lower: String,
+    total_chunks: u64,
+}
+
+#[derive(Default)]
+struct DeletedTransferTombstones {
+    entries: HashMap<String, Option<CompletedReceiveReack>>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl DeletedTransferTombstones {
+    fn insert(&mut self, id_lower: String, completed_receive: Option<CompletedReceiveReack>) {
+        if let Some(slot) = self.entries.get_mut(&id_lower) {
+            *slot = completed_receive;
+            return;
+        }
+        self.entries.insert(id_lower.clone(), completed_receive);
+        self.order.push_back(id_lower);
+        while self.order.len() > MAX_DELETED_TRANSFER_TOMBSTONES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+    }
+
+    fn contains(&self, id_lower: &str) -> bool {
+        self.entries.contains_key(id_lower)
+    }
+
+    fn has_completed_receive(&self, id_lower: &str) -> bool {
+        self.entries.get(id_lower).is_some_and(Option::is_some)
+    }
+
+    fn should_reack_chunk(&self, id_lower: &str, sender_hex: &str, sequence: u64) -> bool {
+        self.entries
+            .get(id_lower)
+            .and_then(Option::as_ref)
+            .is_some_and(|reack| {
+                reack.remote_agent_id_lower.eq_ignore_ascii_case(sender_hex)
+                    && sequence < reack.total_chunks
+            })
+    }
+}
+
 /// Transfer table that keeps the file correlation index in step.
 ///
 /// Every write guard refreshes the index when it is dropped, so inserts,
@@ -1293,6 +1344,7 @@ pub(in crate::server) struct FileTransferTable {
     index: x0x::files::FileCorrelationIndex,
     /// Transfers with a `file:progress` event already scheduled.
     progress_armed: StdMutex<HashSet<String>>,
+    deleted_ids: StdMutex<DeletedTransferTombstones>,
 }
 
 impl FileTransferTable {
@@ -1301,7 +1353,48 @@ impl FileTransferTable {
             inner: RwLock::new(HashMap::new()),
             index: x0x::files::FileCorrelationIndex::default(),
             progress_armed: StdMutex::new(HashSet::new()),
+            deleted_ids: StdMutex::new(DeletedTransferTombstones::default()),
         }
+    }
+
+    pub(in crate::server) fn mark_deleted(&self, transfer: &x0x::files::TransferState) {
+        let completed_receive = (transfer.direction == x0x::files::TransferDirection::Receiving
+            && transfer.status == x0x::files::TransferStatus::Complete)
+            .then(|| CompletedReceiveReack {
+                remote_agent_id_lower: transfer.remote_agent_id.to_ascii_lowercase(),
+                total_chunks: x0x::files::total_chunks_for_size(
+                    transfer.total_size,
+                    transfer.chunk_size,
+                )
+                .min(transfer.total_chunks),
+            });
+        self.deleted_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(transfer.transfer_id.to_ascii_lowercase(), completed_receive);
+    }
+
+    pub(in crate::server) fn is_deleted(&self, transfer_id: &str) -> bool {
+        self.deleted_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&transfer_id.to_ascii_lowercase())
+    }
+
+    pub(in crate::server) fn should_reack_deleted_chunk(
+        &self,
+        transfer_id: &str,
+        sender_hex: &str,
+        chunk_sequence: u64,
+    ) -> bool {
+        self.deleted_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .should_reack_chunk(
+                &transfer_id.to_ascii_lowercase(),
+                sender_hex,
+                chunk_sequence,
+            )
     }
 
     /// `false` when a progress event for this transfer is already scheduled.
@@ -1333,6 +1426,7 @@ impl FileTransferTable {
         FileTransferWriteGuard {
             guard: self.inner.write().await,
             index: &self.index,
+            deleted_ids: &self.deleted_ids,
         }
     }
 }
@@ -1340,6 +1434,7 @@ impl FileTransferTable {
 pub(in crate::server) struct FileTransferWriteGuard<'a> {
     guard: tokio::sync::RwLockWriteGuard<'a, HashMap<String, x0x::files::TransferState>>,
     index: &'a x0x::files::FileCorrelationIndex,
+    deleted_ids: &'a StdMutex<DeletedTransferTombstones>,
 }
 
 impl std::ops::Deref for FileTransferWriteGuard<'_> {
@@ -1358,13 +1453,31 @@ impl std::ops::DerefMut for FileTransferWriteGuard<'_> {
 impl Drop for FileTransferWriteGuard<'_> {
     fn drop(&mut self) {
         let now = Instant::now();
+        let deleted = self
+            .deleted_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut index = self
             .index
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        index.retain(|id, _| {
-            self.guard.contains_key(id) || self.guard.keys().any(|k| k.eq_ignore_ascii_case(id))
+        index.retain(|id, entry| {
+            if self.guard.contains_key(id) || self.guard.keys().any(|k| k.eq_ignore_ascii_case(id))
+            {
+                return true;
+            }
+            // Preserve terminal correlation for deleted completed receives
+            // across FILE_CONTINUATION_GRACE so a stranger-accepted sender's
+            // late Complete frame or retransmitted final chunk still clears
+            // the raw-direct gate without resurrecting the deleted record.
+            entry.direction == x0x::files::TransferDirection::Receiving
+                && entry.status == x0x::files::TransferStatus::Complete
+                && entry.terminal_since.is_some_and(|since| {
+                    now.saturating_duration_since(since) <= x0x::files::FILE_CONTINUATION_GRACE
+                })
+                && deleted.has_completed_receive(id)
         });
+        drop(deleted);
         for (id, t) in self.guard.iter() {
             let id_lower = id.to_ascii_lowercase();
             let terminal = t.status.is_terminal();

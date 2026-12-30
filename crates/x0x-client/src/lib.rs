@@ -63,6 +63,7 @@ pub use mock::{MockClient, MockQuery, RecordedCall};
 #[cfg(feature = "rider")]
 pub use rider::{
     harness_dir, load_local_state, load_or_generate_keypair, load_rider_token,
-    resolve_daemon_base_url, resolve_data_dir, save_local_state, save_rider_token, validate_label,
-    write_secret_file, HarnessLocalState, RiderClient,
+    resolve_daemon_base_url, resolve_daemon_base_url_with, resolve_data_dir, resolve_data_dir_from,
+    resolve_data_dir_with, save_local_state, save_rider_token, validate_label, write_secret_file,
+    HarnessLocalState, RiderClient,
 };

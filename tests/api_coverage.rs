@@ -813,6 +813,11 @@ const COVERED: &[CoveredEndpoint] = &[
     covered!(Post, "/files/send", "POST /files/send"),
     covered!(Get, "/files/transfers", "GET /files/transfers"),
     covered!(Get, "/files/transfers/:id", "GET /files/transfers/:id"),
+    covered!(
+        Delete,
+        "/files/transfers/:id",
+        issue2967_delete_transfer_and_file_exists_behaviour
+    ),
     covered!(Post, "/files/accept/:id", "POST /files/accept/:id"),
     covered!(Post, "/files/reject/:id", "POST /files/reject/:id"),
     covered!(

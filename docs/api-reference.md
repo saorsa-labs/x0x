@@ -5,6 +5,7 @@ Complete REST and WebSocket reference for the `x0xd` daemon and the matching `x0
 - Default daemon base URL: `http://127.0.0.1:12700`
 - Override from the CLI with: `x0x --api 127.0.0.1:12700 ...`
 - Named instances use their own auto-discovered local API port: `x0x --name alice ...`
+- Override the daemon data directory from the CLI with: `x0x --data-dir /path/to/data ...` (global flag; takes precedence over `--name` for the data directory path, selects `api.port` and `api-token` ahead of the platform default without moving identity files under `X0X_HOME`, and takes precedence `--data-dir` > `X0X_HOME` > platform default for local data paths `harnesses/`, `named_groups.json`, and `aliases.json`; supervisor, home-directory, machine-wide, and destructive commands — `start`, `stop --for-good`, `restart`, `autostart`, `instances`, `purge`, `uninstall`, `owner unlink`, `identity rebuild-revocation-store`, `service`, `ai`, `plugin`, and `voice` — refuse `--data-dir`; static read-only inspection commands such as `routes` and `tree` do not access a data directory)
 
 ## Response shape
 
@@ -4168,8 +4169,11 @@ irreversible: **group over for everyone, permanently**. It seals the unchanged
 signed terminal `GroupDeleted` commit over metadata/direct delivery; the
 withdrawn public card supersedes discovery. After delete, each recipient keeps
 only a withdrawn keyless tombstone/terminality marker: MLS/TreeKEM/GSS key
-material is wiped, the terminal record remains to block stale-card reanimation,
-and all authoring is rejected. Delivery is best-effort to online/reachable peers;
+material is wiped, the tombstone's commit log is compacted to the final signed
+withdrawal commit, all authoring is rejected, and the tombstone expires from
+memory and disk after the 48-hour withdrawal retention window (matching the
+48-hour withdrawn-card announcement window, after which all pre-deletion 24 h
+cards have expired). Delivery is best-effort to online/reachable peers;
 offline peers are not guaranteed to receive the delete event.
 
 ### Phase C.2 — distributed shard discovery
@@ -4418,8 +4422,10 @@ Each named group maintains a signed commit chain:
   `withdrawn=true`. Members are notified with the unchanged signed
   `GroupDeleted` metadata event over the group metadata topic plus direct
   delivery; recipients verify the terminal commit, retain the withdrawn
-  tombstone/terminality marker, and wipe local MLS/TreeKEM/GSS key material. The
-  terminal commit remains signed/verifiable in that retained record.
+  tombstone/terminality marker, compact its commit log to that final withdrawal
+  commit, and wipe local MLS/TreeKEM/GSS key material. The terminal commit
+  remains signed/verifiable in that retained record for the 48-hour withdrawal
+  retention window, after which the tombstone expires from memory and disk.
   A withdrawn card is also refreshed to supersede public discovery listings on
   receipt regardless of TTL; Hidden groups rely on the metadata/direct delete
   event, not public-card discovery.
@@ -4473,8 +4479,18 @@ commits — paired with the roster projection it effected:
 
 - `GET /groups/:id/state/commits?from_revision=0&limit=100` —
   **members only while live** (retained roster projections are member content,
-  so this does *not* use `/state`'s public-projection gate). Withdrawn local
-  tombstones remain readable so terminal delete preserves keyless audit history.
+  so this does *not* use `/state`'s public-projection gate). While a withdrawn
+  local tombstone is retained (for 48 hours after withdrawal, except S3
+  `group_recovery` held-back groups, `#1604` downgrade-quarantine placeholders,
+  and a retired Home still named by the stored owner-sync `("home")` pointer),
+  its commit log is compacted to **only the final signed withdrawal commit**
+  when present (pre-withdrawal commits are dropped; card-only withdrawal stubs
+  hold no commit, while member and owner tombstones keep the final commit
+  readable so callers and peers can verify the withdrawal without retaining
+  full pre-delete history). After
+  the 48-hour retention window expires, the tombstone is removed from memory
+  and disk and `/groups/:id`, `/groups/:id/state`, and
+  `/groups/:id/state/commits` return `404`.
   Returns `{ ok, group_id, state_revision, withdrawn, total_retained,
   first_available_revision, latest_retained_revision, from_revision,
   limit, count, has_more, next_from_revision, commits }`, where each
@@ -4493,9 +4509,10 @@ commits — paired with the roster projection it effected:
   therefore surfaces instead of serving silently-wrong history. While the
   group is live, the endpoint is members-only. These owner certificates
   therefore go only to a local caller whose agent holds an active seat.
-  After the group is withdrawn, the local tombstone's history is
-  `PublicRead` to the local API caller. The newest retained commits still
-  carry their certificate bytes. `limit` is capped at 500.
+  After the group is withdrawn, the compacted tombstone's final withdrawal
+  commit is `PublicRead` to the local API caller until the 48-hour retention
+  window expires, and still carries its certificate bytes. `limit` is capped at
+  500.
 
 Scope and honest limits: retention is **not retroactive** — history begins
 at the first release that retains it, and each daemon holds only the suffix
@@ -4712,7 +4729,7 @@ claim, or conclude the task is gone if it stays absent.
 | GET | `/stores` | `x0x store list` | List stores. A group store carries `image` (#1970): `state` (`ok`, `full` above the 12 MiB soft limit, `full_diverged` after a remote merge was refused at the 16 MiB hard limit, `over_limit` above 16 MiB), `image_bytes`, `soft_limit_bytes`, `hard_limit_bytes`, `refused_merges`, `diverged_sources` and `last_refusal` (`source`, `refusals`, `image_bytes`, `at_ms`, `retry_after_ms`); `null` for other stores. `x0x doctor` warns on `full_diverged` and `over_limit` |
 | POST | `/stores` | `x0x store create <name> <topic>` | Create a store |
 | DELETE | `/stores/:id` | `x0x store delete <store_id>` | Leave and delete a local KV store: removes its subscription manifest entry, in-memory handle, persisted snapshot file, and unsubscribes its gossip topics when unused. Percent-encode `/` in group store IDs (`%2F`). Emits `kv:deleted`. 404 when not found; riders 403 |
-| POST | `/stores/:id/join` | `x0x store join <topic> --owner <hex>` or `x0x store join <topic> --policy self_keyed` | Join an existing store. An owner-anchored join REQUIRES `expected_owner` (a bare join is a 422 `owner_required`); `--policy self_keyed` is the one owner-free join and must be sent WITHOUT `--owner` (422 `owner_not_allowed` otherwise) |
+| POST | `/stores/:id/join` | `x0x store join <topic> --owner <hex> [--wait-ms <ms>]` or `x0x store join <topic> --policy self_keyed [--wait-ms <ms>]` | Join an existing store. An owner-anchored join REQUIRES `expected_owner` (a bare join is a 422 `owner_required`); `--policy self_keyed` is the one owner-free join and must be sent WITHOUT `--owner` (422 `owner_not_allowed` otherwise). Pass optional `wait_ms` (JSON body field or `?wait_ms=<ms>` query parameter, body takes precedence, clamped to `30000` ms) to wait server-side until a verified remote state/delta merge (`Applied` or verified owner `SubsumedCheckpoint`) arrives (rejected deltas and metadata-only updates do not count) or the anchored owner confirms the store is empty with a verified `StateServed { empty: true }` marker (`synced: true` confirms initial sync activity—including a single live write—not global convergence across every peer; an empty ownerless `self_keyed` store or unreachable owner waits until `wait_ms` expires and returns `synced: false, timed_out: true`); when omitted the call returns immediately with today's response shape, and when set the `200` response adds `synced` (`bool`), `timed_out` (`bool`), `wait_ms` (effective clamped budget), and `waited_ms` |
 | GET | `/stores/:id/keys` | `x0x store keys <store_id>` | List keys. A group store id is its topic, `x0x/group/<gid>/kv/<id>`, so a raw HTTP client must percent-encode it as one path segment (`/` as `%2F`) in this and every other `/stores/:id` route; the CLI encodes every path segment |
 | PUT | `/stores/:id/:key` | `x0x store put <store_id> <key> <value>` | Put a base64 value. On a group store (`x0x/group/...`) the entry is signed by this agent, and by the rider's sub-agent id when a rider token makes the write (#1094 P1/P2). 507 `store full` when the put would take a group store's canonical retained image past the 12 MiB soft limit (#1970). Remote merges are kept only when the merged image is at most 16 MiB. A refused merge is not seen by a REST caller: it shows in `GET /stores` (`image`) and `GET /diagnostics/state-sync`; legacy import is the exception and answers 413 (it has its own row). Removing entries is the repair |
 | GET | `/stores/:id/:key` | `x0x store get <store_id> <key>` | Get a value. `writer` is `{"verified": true, "agent": <hex>, "rider": <sub-agent hex or null>}` when the entry's writer mark verifies for this value, store and key, and `{"verified": false}` (writer unknown: an older writer, a writer key this daemon has not seen, or a replaced mark; not evidence of tampering) otherwise. The mark's reserved metadata keys (`x0x.writer.agent.v1`, `x0x.writer.sig.v1`, `x0x.writer.for.v1`, `x0x.writer.rider.v1`) are not returned in `metadata` (#1094 P2) |
@@ -4841,6 +4858,7 @@ exactly this (saorsa-labs/x0x-symphony#10).
 | POST | `/files/send` | `x0x send-file <agent_id> <path>` | Create an outgoing transfer |
 | GET | `/files/transfers` | `x0x transfers` | List transfers |
 | GET | `/files/transfers/:id` | `x0x transfer-status <transfer_id>` | Inspect one transfer |
+| DELETE | `/files/transfers/:id` | `x0x delete-transfer <transfer_id> [--delete-file]` | Delete a transfer record (`?delete_file=true` also removes the received file on disk) |
 | POST | `/files/accept/:id` | `x0x accept-file <transfer_id>` | Accept a pending transfer |
 | POST | `/files/reject/:id` | `x0x reject-file <transfer_id> [--reason ...]` | Reject a pending transfer |
 | GET | `/files/requests` | `x0x file-requests list` | List pending file transfer requests (no inbound offer enters this queue since v0.68) |
@@ -4850,6 +4868,10 @@ exactly this (saorsa-labs/x0x-symphony#10).
 `POST /files/send` and `POST /files/accept/:id` wait for `file-control-ack` only when the peer's current verified advert sets capability bit 3, `file_control_ack_v1`. The peer sends that frame after it stores the offer, accept, or reject. A raw QUIC receive-ACK is not that commitment. The ack names the peer the frame was sent to. An ack from any other agent is ignored. If that peer does not commit an offer, send returns 500 and marks the local transfer failed. Accept returns 500 when that sender does not confirm the frame. An empty receive returns to pending so the caller can retry. Bytes already stored stay. A later accept does not start a second send when the sender is already in progress or complete. Reject stays rejected locally. When that peer's verified advert sets bit 3 and the ack is missing, reject returns 500. When the peer does not advertise bit 3, a stored reject still returns 200.
 
 A verified advert without bit 3 is a v0.47.0 peer. A stored offer counts as success. The sender does not return HTTP 500 and does not mark the send Failed. The sender does not wait, and this build does not send the frame. No verified advert uses that same success path. The sender does not wait. This build still sends the frame, because the peer may already be waiting on this node's advert. A v0.47.0 peer ignores an unknown JSON tag.
+
+`GET /files/transfers` and `GET /files/transfers/:id` populate an additive `file_exists` boolean on completed `Receiving` transfers that have an `output_path` (`true` when the regular file is present on disk, `false` when moved or deleted; omitted otherwise). `TransferStatus` stays `Complete`.
+
+`DELETE /files/transfers/:id` (`x0x delete-transfer <transfer_id> [--delete-file]`) removes the transfer record from memory and emits a local `file:deleted` broadcast event. It returns `409 Conflict` while the transfer is `InProgress` or a chunk is being admitted, and `404 Not Found` when unknown. By default (`delete_file=false`), files on disk are left alone. With `?delete_file=true` on a completed `Receiving` transfer, the daemon verifies `output_path` is a regular file directly inside its `transfers` directory (never following or deleting symlinks or paths outside that directory) and removes it; if the file is already missing (`NotFound`), the record is still removed and the call returns `200 OK` with `{"ok": true, "transfer_id": "<id>", "file_deleted": false}`. Other filesystem or path-validation errors keep the record and return an error. Rider tokens are refused, matching the other `/files/*` routes.
 
 ### Stranger file requests
 
@@ -5828,7 +5850,7 @@ command is needed.
 | `type` | Session token |
 |---|---|
 | `status` | Delivered |
-| `file:offer`, `file:request`, `file:accepted`, `file:rejected`, `file:declined`, `file:progress`, `file:failed`, `file:complete` | Delivered |
+| `file:offer`, `file:request`, `file:accepted`, `file:rejected`, `file:declined`, `file:progress`, `file:failed`, `file:complete`, `file:deleted` | Delivered |
 | `identity.revoked` | Delivered |
 | `owner.synced` | Delivered only when `registers` has `devices` or `home`, and with only those names in it |
 | `group.discovered` | Delivered, except for a Home or `OwnerCertified` group that this daemon holds |
@@ -6053,6 +6075,7 @@ structured push.
 | `GET /events` | `message` | outer `{"type":"message","data":{subscription_id, topic, payload, sender?, verified, trust_level?}}` — only for active REST `/subscribe` subscriptions |
 | `GET /events` | `file:accepted` / `file:rejected` / `file:failed` / `file:progress` | `{"transfer_id","direction":"Sending"\|"Receiving","remote_agent_id","filename","status","bytes_transferred","total_size","error"?}` in `data`, on both the sending and the receiving daemon. `file:accepted` is sent each time a transfer goes from `Pending` to `InProgress`; an accept that the sender does not confirm goes back to `Pending` without an event, and the accept call returns 500. `file:progress` is sent at most once per 250 ms for each transfer and never after its terminal event. Each transfer has one terminal event on each daemon: the first terminal status stands |
 | `GET /events` | `file:declined` | `{"transfer_id","direction":"Receiving","remote_agent_id","filename","total_size"}` in `data` — a stranger request was declined on this daemon |
+| `GET /events` | `file:deleted` | `{"transfer_id","direction":"Sending"\|"Receiving","remote_agent_id","filename","status","bytes_transferred","total_size","error"?,"file_deleted":<bool>}` in `data` — a transfer record was deleted locally via `DELETE /files/transfers/:id` |
 | `GET /events` | `file:offer` / `file:request` / `file:complete` | outer `{"type":"file:offer"\|"file:request"\|"file:complete","data":{...}}`; `file:offer` (trusted offers in `/files/transfers`) and `file:request` (offers queued in `/files/requests`; not emitted for inbound offers since #2476) carry `transfer_id`, `filename`, `size`, `sender`, while `file:complete` carries the `file:accepted` fields and `sha256`, on both daemons. Only the receiver has `path`, and there `filename` is the name of the stored file |
 | `GET /events` | `kv:changed` | (#1094) `{"type":"kv:changed","data":{"store_id":"<topic>","origins":["local"\|"remote"]}}` — a KV store this daemon has open changed: a local write or delete, or a merged peer record or direct delta. Notices within 200 ms are merged into one event per store. No keys or values: read the store through `/stores/:id/*`. `{"store_id":null,"lagged":true}` means notices were lost; re-read every store you show |
 | `GET /events` | `kv:deleted` | `{"type":"kv:deleted","data":{"store_id":"<topic>"}}` — emitted when `DELETE /stores/:id` removes a local KV store (`kv` webhook selector) |

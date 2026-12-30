@@ -188,10 +188,14 @@ Disabled unless an exec ACL is loaded with `[exec].enabled = true`. See
 | POST | `/groups/join` | `x0x group join` | Join from invite |
 | PUT | `/groups/:id/display-name` | `x0x group set-name` | Set display name |
 
-Deleted/withdrawn groups keep a withdrawn tombstone locally (anti-resurrection
-record). `GET /groups` hides withdrawn tombstones; `GET /groups/:id` still
-serves them with `"withdrawn": true`; `GET /groups/discover` deliberately
-still emits withdrawn cards so stale public listings are superseded.
+Deleted/withdrawn groups keep a compacted withdrawn tombstone locally for 48 hours
+(retaining only the final signed withdrawal commit when present; S3
+`group_recovery` held-back groups, `#1604` downgrade-quarantine placeholders,
+and a retired Home still named by the stored owner-sync `("home")` pointer stay
+exempt). `GET /groups` hides withdrawn
+tombstones; `GET /groups/:id` serves them with `"withdrawn": true` until expiry
+(then `404`); `GET /groups/discover` emits withdrawn cards during the 48-hour
+window so stale public listings are superseded.
 
 ## Named groups — public messaging (Phase E)
 
@@ -280,6 +284,7 @@ admin-equivalent for old groups but are not assignable.
 | POST | `/files/send` | `x0x send-file` | Start outgoing transfer |
 | GET | `/files/transfers` | `x0x transfers` | List transfers |
 | GET | `/files/transfers/:id` | `x0x transfer-status` | Inspect one transfer |
+| DELETE | `/files/transfers/:id` | `x0x delete-transfer` | Delete a transfer record (optional `?delete_file=true`) |
 | POST | `/files/accept/:id` | `x0x accept-file` | Accept incoming transfer |
 | POST | `/files/reject/:id` | `x0x reject-file` | Reject incoming transfer |
 
