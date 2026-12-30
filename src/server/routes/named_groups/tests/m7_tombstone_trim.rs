@@ -473,9 +473,11 @@ async fn expired_tombstones_are_removed_after_48h_freeing_memory_and_disk_while_
         load_named_groups_merged(&state.named_groups_path, &state.home_suite_groups_path).await?;
     assert!(!reloaded_after_unlock.contains_key(&held_lock_id));
 
-    // Expired tombstone returns 404 on /state and /state/commits; fresh tombstone still verifies.
+    // Expired tombstone returns 404 on /groups/:id, /state and /state/commits; fresh tombstone still verifies.
     let app = m7_router(&state);
     let session = state.sessions.issue();
+    let (exp_group_status, _) = get_json(&app, &session, &format!("/groups/{expired_id}")).await?;
+    assert_eq!(exp_group_status, StatusCode::NOT_FOUND);
     let (exp_state_status, _) =
         get_json(&app, &session, &format!("/groups/{expired_id}/state")).await?;
     assert_eq!(exp_state_status, StatusCode::NOT_FOUND);
@@ -808,6 +810,315 @@ async fn legacy_unmarked_downgrade_quarantine_placeholder_survives_upgrade_reloa
 }
 
 #[tokio::test]
+async fn default_policy_withdrawn_tombstone_with_only_pre_withdrawal_commits_compacts_and_expires(
+) -> Result<()> {
+    let (state, _dir) = secure_endpoint_test_state().await?;
+    let owner_kp = state.agent.identity().agent_keypair();
+    let now_ms = now_millis_u64();
+    let old_ts = now_ms - 55 * HOUR_MS;
+
+    // A GroupPolicy::default() (PrivateSecure) withdrawn record holding only
+    // pre-withdrawal commits plus non-terminal caches must NOT be marked
+    // downgrade_quarantined; it must compact and expire after 48h.
+    let mut pre_commit_tombstone = GroupInfo::with_policy(
+        "Pre-Commit Tombstone".to_string(),
+        "initial".to_string(),
+        owner_kp.agent_id(),
+        hex::encode(blake3::hash(b"m7-default-pre-withdrawal-commits").as_bytes()),
+        x0x::groups::GroupPolicy::default(),
+    );
+    pre_commit_tombstone.shared_secret = Some(vec![0x7c; 32]);
+    pre_commit_tombstone.seal_commit(owner_kp, old_ts)?;
+    pre_commit_tombstone.description = "rev-2".to_string();
+    pre_commit_tombstone.seal_commit(owner_kp, old_ts + 1_000)?;
+    let tombstone_id = pre_commit_tombstone.stable_group_id().to_string();
+
+    let req = x0x::groups::JoinRequest::new(
+        tombstone_id.clone(),
+        hex::encode(blake3::hash(b"requester").as_bytes()),
+        Some("let me in".to_string()),
+        old_ts + 2_000,
+    );
+    pre_commit_tombstone
+        .join_requests
+        .insert(req.request_id.clone(), req);
+    pre_commit_tombstone
+        .issued_invite_secrets
+        .insert("legacy-invite-secret".to_string());
+    pre_commit_tombstone.record_issued_invite(
+        "structured-invite-secret".to_string(),
+        old_ts / 1_000,
+        (old_ts + HOUR_MS) / 1_000,
+        GroupRole::Member,
+    );
+    pre_commit_tombstone.withdrawn = true;
+    pre_commit_tombstone.updated_at = now_ms - 49 * HOUR_MS;
+    assert_eq!(pre_commit_tombstone.commit_log.len(), 2);
+    assert!(pre_commit_tombstone
+        .commit_log
+        .iter()
+        .all(|rc| !rc.commit.withdrawn));
+
+    let saved = serde_json::json!({
+        tombstone_id.clone(): serde_json::to_value(&pre_commit_tombstone)?,
+    });
+    tokio::fs::write(&state.named_groups_path, serde_json::to_vec(&saved)?).await?;
+
+    let mut loaded =
+        load_named_groups_merged(&state.named_groups_path, &state.home_suite_groups_path).await?;
+    let loaded_entry = loaded.get_mut(&tombstone_id).expect("tombstone loaded");
+    assert!(
+        !loaded_entry.downgrade_quarantined,
+        "default-policy tombstone with only pre-withdrawal commits must not be backfilled"
+    );
+    let user_kp = x0x::identity::UserKeypair::generate()?;
+    let cert = x0x::identity::AgentCertificate::issue(&user_kp, owner_kp)?;
+    loaded_entry.displaced_certificates.insert(
+        "displaced-digest".to_string(),
+        x0x::groups::cert_rebind::RetainedCertificate {
+            certificate: cert,
+            retained_seq: 1,
+        },
+    );
+
+    assert_eq!(
+        compact_loaded_withdrawn_tombstones(&mut loaded),
+        1,
+        "default-policy tombstone with pre-withdrawal commits must compact"
+    );
+    let compacted = loaded.get(&tombstone_id).expect("compacted tombstone");
+    assert!(compacted.commit_log.is_empty());
+    assert!(compacted.shared_secret.is_none());
+    assert!(compacted.join_requests.is_empty());
+    assert!(compacted.issued_invite_secrets.is_empty());
+    assert!(compacted.issued_invites.is_empty());
+    assert!(compacted.displaced_certificates.is_empty());
+    assert!(!compacted.downgrade_quarantined);
+
+    // Persisting the now-commitless compacted tombstone and reloading across a
+    // restart must STILL keep it unmarked so it expires after 48h.
+    let outcome = persist_named_groups_mutation(&state, |groups| {
+        *groups = loaded.clone();
+        true
+    })
+    .await?;
+    assert_eq!(outcome, AtomicWriteOutcome::Durable);
+
+    let reloaded =
+        load_named_groups_merged(&state.named_groups_path, &state.home_suite_groups_path).await?;
+    let after_restart = reloaded
+        .get(&tombstone_id)
+        .expect("reloaded compacted tombstone");
+    assert!(after_restart.withdrawn);
+    assert!(after_restart.commit_log.is_empty());
+    assert!(
+        !after_restart.downgrade_quarantined,
+        "compacted default-policy tombstone must not flip to downgrade_quarantined on restart"
+    );
+
+    {
+        let mut groups = state.named_groups.write().await;
+        *groups = reloaded;
+    }
+    assert_eq!(
+        expire_withdrawn_group_tombstones_at(&state, now_ms).await,
+        1,
+        "default-policy tombstone with only pre-withdrawal commits must expire after 48h"
+    );
+    assert!(!state.named_groups.read().await.contains_key(&tombstone_id));
+    let on_disk =
+        load_named_groups_merged(&state.named_groups_path, &state.home_suite_groups_path).await?;
+    assert!(!on_disk.contains_key(&tombstone_id));
+    Ok(())
+}
+
+#[tokio::test]
+async fn post_m7_commitless_default_policy_tombstone_stays_unmarked_across_restart_and_expires(
+) -> Result<()> {
+    let (state, _dir) = secure_endpoint_test_state().await?;
+    let owner_kp = state.agent.identity().agent_keypair();
+    let now_ms = now_millis_u64();
+    let expired_ts = now_ms - 49 * HOUR_MS;
+
+    // 1) Post-M7 GSS default-policy tombstone retained without any commit in commit_log.
+    let mut gss_commitless = GroupInfo::with_policy(
+        "Commitless GSS".to_string(),
+        "desc".to_string(),
+        owner_kp.agent_id(),
+        hex::encode(blake3::hash(b"m7-post-commitless-gss").as_bytes()),
+        x0x::groups::GroupPolicy::default(),
+    );
+    gss_commitless.updated_at = expired_ts;
+    let gss_id = gss_commitless.stable_group_id().to_string();
+    assert!(
+        retain_withdrawn_group_tombstone(&state, &gss_id, gss_commitless, "test_commitless_gss")
+            .await
+    );
+
+    // 2) Post-M7 TreeKEM default-policy tombstone retained without any commit in commit_log.
+    let mut treekem_commitless = GroupInfo::with_policy(
+        "Commitless TreeKEM".to_string(),
+        "desc".to_string(),
+        owner_kp.agent_id(),
+        hex::encode(blake3::hash(b"m7-post-commitless-treekem").as_bytes()),
+        x0x::groups::GroupPolicy::default(),
+    );
+    treekem_commitless.secure_plane = x0x::mls::SecureGroupPlane::TreeKem;
+    treekem_commitless.security_binding = Some("treekem:epoch=0".to_string());
+    treekem_commitless.updated_at = expired_ts;
+    let treekem_id = treekem_commitless.stable_group_id().to_string();
+    assert!(
+        retain_withdrawn_group_tombstone(
+            &state,
+            &treekem_id,
+            treekem_commitless,
+            "test_commitless_treekem",
+        )
+        .await
+    );
+
+    // 3) Post-M7 default-policy tombstone populated via apply_withdrawn_group_card_to_group_info
+    // (empty commit_log, non-empty roster with owner).
+    let mut card_source = GroupInfo::with_policy(
+        "Commitless Card".to_string(),
+        "desc".to_string(),
+        owner_kp.agent_id(),
+        hex::encode(blake3::hash(b"m7-post-commitless-card").as_bytes()),
+        x0x::groups::GroupPolicy::default(),
+    );
+    card_source.withdrawn = true;
+    card_source.state_revision = 2;
+    card_source.updated_at = expired_ts;
+    let card = card_source
+        .to_signed_group_card_at(owner_kp, expired_ts)?
+        .expect("withdrawn card");
+    let mut card_target = GroupInfo::with_policy(
+        "Commitless Card".to_string(),
+        "old".to_string(),
+        owner_kp.agent_id(),
+        card_source.mls_group_id.clone(),
+        x0x::groups::GroupPolicy::default(),
+    );
+    card_target.state_revision = 1;
+    card_target.updated_at = expired_ts - HOUR_MS;
+    assert!(apply_withdrawn_group_card_to_group_info(
+        &mut card_target,
+        &card
+    ));
+    let card_id = card_target.stable_group_id().to_string();
+    assert!(
+        retain_withdrawn_group_tombstone(&state, &card_id, card_target, "test_commitless_card")
+            .await
+    );
+
+    // Simulate daemon restart: none of these post-M7 commitless default-policy
+    // tombstones may be promoted to downgrade_quarantined.
+    let reloaded =
+        load_named_groups_merged(&state.named_groups_path, &state.home_suite_groups_path).await?;
+    for id in [&gss_id, &treekem_id, &card_id] {
+        let info = reloaded.get(id).expect("post-M7 tombstone persisted");
+        assert!(info.withdrawn);
+        assert!(info.commit_log.is_empty());
+        assert!(
+            !info.downgrade_quarantined,
+            "post-M7 commitless default-policy tombstone {id} must not be marked downgrade_quarantined on restart"
+        );
+    }
+
+    {
+        let mut groups = state.named_groups.write().await;
+        *groups = reloaded;
+    }
+    assert_eq!(
+        expire_withdrawn_group_tombstones_at(&state, now_ms).await,
+        3,
+        "all three post-M7 commitless default-policy tombstones must expire after 48h"
+    );
+    let on_disk =
+        load_named_groups_merged(&state.named_groups_path, &state.home_suite_groups_path).await?;
+    for id in [&gss_id, &treekem_id, &card_id] {
+        assert!(!state.named_groups.read().await.contains_key(id));
+        assert!(!on_disk.contains_key(id));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_restarted_downgrade_quarantine_placeholder_with_backup_survives_upgrade_and_expiry(
+) -> Result<()> {
+    let (state, _dir) = secure_endpoint_test_state().await?;
+    let owner_kp = state.agent.identity().agent_keypair();
+    let now_ms = now_millis_u64();
+    let old_ts = now_ms - 72 * HOUR_MS;
+
+    // Simulate a v0.49.0-v0.73.0 install that:
+    // 1) quarantined an unsupported group and wrote *.unsupported-1604-*.bak,
+    // 2) saved the placeholder, then restarted on v0.49.0-v0.73.0 (so
+    //    migrate_from_v1 populated the synthetic creator-only roster and
+    //    gss:epoch=0 binding) and saved named_groups.json again before M7 upgrade.
+    let mut original_live =
+        build_multi_commit_group(owner_kp, "m7-legacy-restarted-1604", old_ts, 1)?;
+    original_live.updated_at = old_ts;
+    let legacy_id = original_live.stable_group_id().to_string();
+
+    let mut backup_entry = serde_json::to_value(&original_live)?;
+    backup_entry["policy"]["read_access"] = "future_read_mode_v99".into();
+    let backup_bytes = serde_json::to_vec(&serde_json::json!({
+        legacy_id.clone(): backup_entry,
+    }))?;
+    let backup_path = unsupported_backup_path(&state.named_groups_path, &backup_bytes);
+    tokio::fs::write(&backup_path, &backup_bytes).await?;
+
+    let mut resaved_placeholder = legacy_safe_placeholder(&original_live);
+    resaved_placeholder.withdrawn = true;
+    resaved_placeholder.downgrade_quarantined = false;
+    resaved_placeholder.migrate_from_v1();
+
+    // An unrelated post-M7 commitless default-policy tombstone alongside it
+    // (not in the #1604 backup) must still remain unmarked and expire.
+    let mut unrelated = GroupInfo::with_policy(
+        "Unrelated Commitless".to_string(),
+        "desc".to_string(),
+        owner_kp.agent_id(),
+        hex::encode(blake3::hash(b"m7-unrelated-commitless-beside-bak").as_bytes()),
+        x0x::groups::GroupPolicy::default(),
+    );
+    unrelated.withdrawn = true;
+    unrelated.shared_secret = None;
+    unrelated.updated_at = now_ms - 49 * HOUR_MS;
+    let unrelated_id = unrelated.stable_group_id().to_string();
+
+    let saved = serde_json::json!({
+        legacy_id.clone(): serde_json::to_value(&resaved_placeholder)?,
+        unrelated_id.clone(): serde_json::to_value(&unrelated)?,
+    });
+    tokio::fs::write(&state.named_groups_path, serde_json::to_vec(&saved)?).await?;
+
+    let loaded =
+        load_named_groups_merged(&state.named_groups_path, &state.home_suite_groups_path).await?;
+    assert!(
+        loaded[&legacy_id].downgrade_quarantined,
+        "restarted/resaved legacy #1604 placeholder backed by *.unsupported-1604-*.bak must be backfilled"
+    );
+    assert!(
+        !loaded[&unrelated_id].downgrade_quarantined,
+        "unrelated commitless tombstone absent from #1604 backup must not be backfilled"
+    );
+
+    {
+        let mut groups = state.named_groups.write().await;
+        *groups = loaded;
+    }
+    assert_eq!(
+        expire_withdrawn_group_tombstones_at(&state, now_ms).await,
+        1
+    );
+    assert!(state.named_groups.read().await.contains_key(&legacy_id));
+    assert!(!state.named_groups.read().await.contains_key(&unrelated_id));
+    Ok(())
+}
+
+#[tokio::test]
 async fn tombstone_expiry_removes_treekem_journals_before_persisting_absence() -> Result<()> {
     let (state, _dir) = secure_endpoint_test_state().await?;
     let owner_kp = state.agent.identity().agent_keypair();
@@ -994,6 +1305,10 @@ async fn retired_advertised_home_tombstone_survives_expiry_until_replacement_poi
     );
     assert!(!state.named_groups.read().await.contains_key(&advertised));
     assert!(state.named_groups.read().await.contains_key(&replacement));
+    let on_disk =
+        load_named_groups_merged(&state.named_groups_path, &state.home_suite_groups_path).await?;
+    assert!(!on_disk.contains_key(&advertised));
+    assert!(on_disk.contains_key(&replacement));
     Ok(())
 }
 

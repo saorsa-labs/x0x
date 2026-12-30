@@ -2139,7 +2139,7 @@ impl GroupInfo {
             }
         }
         if !self.join_requests.is_empty() {
-            self.join_requests.clear();
+            self.join_requests = BTreeMap::new();
             changed = true;
         }
         if self.issued_invite_secrets.capacity() > 0 {
@@ -2153,7 +2153,7 @@ impl GroupInfo {
             changed |= was_non_empty;
         }
         if !self.displaced_certificates.is_empty() {
-            self.displaced_certificates.clear();
+            self.displaced_certificates = BTreeMap::new();
             changed = true;
         }
         changed

@@ -52072,9 +52072,9 @@ pub(in crate::server) async fn load_treekem_member_key_packages(
     Ok(cache)
 }
 
-pub(in crate::server) async fn load_named_groups(
+async fn load_named_groups_with_legacy_placeholders(
     named_groups_path: &FsPath,
-) -> Result<HashMap<String, x0x::groups::GroupInfo>> {
+) -> Result<(HashMap<String, x0x::groups::GroupInfo>, HashSet<String>)> {
     match tokio::fs::read_to_string(named_groups_path).await {
         Ok(json) => {
             let mut groups = serde_json::from_str::<HashMap<String, x0x::groups::GroupInfo>>(&json)
@@ -52084,7 +52084,15 @@ pub(in crate::server) async fn load_named_groups(
                         named_groups_path.display()
                     )
                 })?;
-            for info in groups.values_mut() {
+            let default_policy = x0x::groups::GroupPolicy::default();
+            let mut raw_legacy_placeholders = HashSet::new();
+            for (key, info) in &mut groups {
+                // Capture the pre-migration #1604 placeholder shape before
+                // `migrate_from_v1` populates a synthetic creator roster and
+                // `gss:epoch=N` binding.
+                if is_raw_legacy_downgrade_quarantine_placeholder(info, &default_policy) {
+                    raw_legacy_placeholders.insert(key.clone());
+                }
                 info.migrate_from_v1();
                 info.repair_member_certificate_digests();
                 // ADR-0038 review finding 6: restored OwnerCertified state
@@ -52101,11 +52109,11 @@ pub(in crate::server) async fn load_named_groups(
                 groups.len(),
                 named_groups_path.display()
             );
-            Ok(groups)
+            Ok((groups, raw_legacy_placeholders))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             tracing::info!("No named groups file found, starting fresh");
-            Ok(HashMap::new())
+            Ok((HashMap::new(), HashSet::new()))
         }
         Err(e) => Err(e).with_context(|| {
             format!(
@@ -52114,6 +52122,15 @@ pub(in crate::server) async fn load_named_groups(
             )
         }),
     }
+}
+
+#[cfg(test)]
+pub(in crate::server) async fn load_named_groups(
+    named_groups_path: &FsPath,
+) -> Result<HashMap<String, x0x::groups::GroupInfo>> {
+    load_named_groups_with_legacy_placeholders(named_groups_path)
+        .await
+        .map(|(groups, _)| groups)
 }
 
 /// Load the Home-Suite sidecar (issue #451). Absent file ⇒ empty map (no
@@ -52399,18 +52416,186 @@ async fn write_durably(path: &FsPath, bytes: &[u8]) -> Result<()> {
         .with_context(|| format!("failed to write {}", path.display()))
 }
 
+fn matches_legacy_downgrade_quarantine_common_fields(
+    info: &x0x::groups::GroupInfo,
+    default_policy: &x0x::groups::GroupPolicy,
+) -> bool {
+    info.withdrawn
+        && !info.downgrade_quarantined
+        && info.policy == *default_policy
+        && info.secure_plane == x0x::mls::SecureGroupPlane::Gss
+        && info.shared_secret.is_none()
+        && info.join_requests.is_empty()
+        && info.issued_invite_secrets.is_empty()
+        && info.issued_invites.is_empty()
+        && info.commit_log.is_empty()
+        && info.home.is_none()
+}
+
+fn is_raw_legacy_downgrade_quarantine_placeholder(
+    info: &x0x::groups::GroupInfo,
+    default_policy: &x0x::groups::GroupPolicy,
+) -> bool {
+    matches_legacy_downgrade_quarantine_common_fields(info, default_policy)
+        && info.security_binding.is_none()
+        && info.members_v2.is_empty()
+        && info.members.is_empty()
+        && info.display_names.is_empty()
+}
+
+fn is_post_migrate_legacy_downgrade_quarantine_candidate(
+    info: &x0x::groups::GroupInfo,
+    default_policy: &x0x::groups::GroupPolicy,
+) -> bool {
+    if !matches_legacy_downgrade_quarantine_common_fields(info, default_policy) {
+        return false;
+    }
+    let expected_binding = format!("gss:epoch={}", info.secret_epoch);
+    if info.security_binding.as_deref() != Some(expected_binding.as_str()) {
+        return false;
+    }
+    if info.members_v2.len() != 1 {
+        return false;
+    }
+    let creator_hex = hex::encode(info.creator.as_bytes());
+    let Some(member) = info.members_v2.get(&creator_hex) else {
+        return false;
+    };
+    member.agent_id == creator_hex
+        && member.role == x0x::groups::GroupRole::Admin
+        && member.state == x0x::groups::GroupMemberState::Active
+        && member.display_name.is_none()
+        && member.added_by.is_none()
+        && member.certificate.is_none()
+        && member.certificate_digest.is_none()
+}
+
+async fn collect_unsupported_1604_backup_group_ids(
+    named_groups_path: &FsPath,
+    sidecar_path: &FsPath,
+    default_policy: &x0x::groups::GroupPolicy,
+) -> HashSet<String> {
+    let mut dir_prefixes: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+    for store_path in [named_groups_path, sidecar_path] {
+        let Some(parent) = store_path.parent() else {
+            continue;
+        };
+        let Some(name) = store_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let prefix = format!("{name}.unsupported-1604-");
+        let prefixes = dir_prefixes.entry(parent.to_path_buf()).or_default();
+        if !prefixes.contains(&prefix) {
+            prefixes.push(prefix);
+        }
+    }
+
+    let mut backup_ids = HashSet::new();
+    for (dir, prefixes) in dir_prefixes {
+        let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
+            continue;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if !name.ends_with(".bak") || !prefixes.iter().any(|prefix| name.starts_with(prefix)) {
+                continue;
+            }
+            let Ok(bytes) = tokio::fs::read(entry.path()).await else {
+                continue;
+            };
+            let Ok(serde_json::Value::Object(map)) =
+                serde_json::from_slice::<serde_json::Value>(&bytes)
+            else {
+                continue;
+            };
+            for (key, value) in map {
+                // Skip bystander entries that were already unmarked commitless
+                // post-migration placeholders before #1604 quarantine ran.
+                if let Ok(parsed) = serde_json::from_value::<x0x::groups::GroupInfo>(value.clone())
+                {
+                    if crate::wire_compat::reject_unknown("SavedGroupInfo", &parsed).is_ok()
+                        && is_post_migrate_legacy_downgrade_quarantine_candidate(
+                            &parsed,
+                            default_policy,
+                        )
+                    {
+                        continue;
+                    }
+                }
+                backup_ids.insert(key);
+                if let Some(stable) = value
+                    .get("genesis")
+                    .and_then(|genesis| genesis.get("group_id"))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    backup_ids.insert(stable.to_string());
+                }
+                if let Some(mls_id) = value
+                    .get("mls_group_id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    backup_ids.insert(mls_id.to_string());
+                }
+            }
+        }
+    }
+    backup_ids
+}
+
 /// Backfill `downgrade_quarantined` on `#1604` placeholders already saved by
-/// v0.49.0–v0.73.0 (before the marker existed): they load as withdrawn records
-/// with `GroupPolicy::default()` and no withdrawn commit in `commit_log`.
-fn backfill_legacy_downgrade_quarantine_markers(
+/// v0.49.0–v0.73.0 (before the marker existed):
+/// - First-save placeholders carry the exact pre-`migrate_from_v1`
+///   `legacy_safe_placeholder` shape (`members_v2` empty, `security_binding`
+///   absent), which no normal group or tombstone writes to disk.
+/// - Placeholders that restarted and re-saved on v0.49.0–v0.73.0 after
+///   `migrate_from_v1` populated the synthetic creator-only roster and
+///   `gss:epoch=N` binding are matched only when a `*.unsupported-1604-*.bak`
+///   backup beside the store names the group.
+async fn backfill_legacy_downgrade_quarantine_markers(
     groups: &mut HashMap<String, x0x::groups::GroupInfo>,
+    raw_legacy_placeholders: &HashSet<String>,
+    sidecar_stables: &HashSet<String>,
+    named_groups_path: &FsPath,
+    sidecar_path: &FsPath,
 ) {
     let default_policy = x0x::groups::GroupPolicy::default();
-    for info in groups.values_mut() {
-        if info.withdrawn
-            && !info.downgrade_quarantined
-            && info.policy == default_policy
-            && !info.commit_log.iter().any(|rc| rc.commit.withdrawn)
+    let mut has_post_migrate_candidates = false;
+    for (key, info) in groups.iter_mut() {
+        if sidecar_stables.contains(info.stable_group_id()) {
+            continue;
+        }
+        if raw_legacy_placeholders.contains(key)
+            && matches_legacy_downgrade_quarantine_common_fields(info, &default_policy)
+        {
+            info.downgrade_quarantined = true;
+            continue;
+        }
+        if is_post_migrate_legacy_downgrade_quarantine_candidate(info, &default_policy) {
+            has_post_migrate_candidates = true;
+        }
+    }
+    if !has_post_migrate_candidates {
+        return;
+    }
+    let backup_ids =
+        collect_unsupported_1604_backup_group_ids(named_groups_path, sidecar_path, &default_policy)
+            .await;
+    if backup_ids.is_empty() {
+        return;
+    }
+    for (key, info) in groups.iter_mut() {
+        if sidecar_stables.contains(info.stable_group_id()) {
+            continue;
+        }
+        if is_post_migrate_legacy_downgrade_quarantine_candidate(info, &default_policy)
+            && (backup_ids.contains(key)
+                || backup_ids.contains(info.stable_group_id())
+                || backup_ids.contains(&info.mls_group_id))
         {
             info.downgrade_quarantined = true;
         }
@@ -52429,8 +52614,14 @@ pub(in crate::server) async fn load_named_groups_merged(
         // #1809: both files hold group shared secrets.
         tighten_secret_file_mode(named_groups_path).await;
         tighten_secret_file_mode(sidecar_path).await;
-        let named = load_named_groups(named_groups_path).await?;
+        let (named, mut raw_legacy_placeholders) =
+            load_named_groups_with_legacy_placeholders(named_groups_path).await?;
         let sidecar = load_home_suite_groups(sidecar_path).await?;
+        let sidecar_stables: HashSet<String> = sidecar
+            .values()
+            .map(|info| info.stable_group_id().to_string())
+            .collect();
+        raw_legacy_placeholders.retain(|key| !sidecar.contains_key(key));
         let mut merged = merge_home_suite_groups(named, sidecar);
         // #477 (r9 item 1): a group whose join-install marker survived is
         // a FAILED install whose rollback never reached disk durably (the
@@ -52451,7 +52642,14 @@ pub(in crate::server) async fn load_named_groups_merged(
         if let Some(data_dir) = named_groups_path.parent() {
             group_recovery::splice_authoritative_records(data_dir, &mut merged).await;
         }
-        backfill_legacy_downgrade_quarantine_markers(&mut merged);
+        backfill_legacy_downgrade_quarantine_markers(
+            &mut merged,
+            &raw_legacy_placeholders,
+            &sidecar_stables,
+            named_groups_path,
+            sidecar_path,
+        )
+        .await;
         warn_non_canonical_member_keys(&merged);
         Ok(merged)
     })
