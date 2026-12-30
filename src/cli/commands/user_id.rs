@@ -186,6 +186,31 @@ pub fn daemon_running(instance: Option<&str>) -> bool {
     daemon_listening(instance)
 }
 
+pub fn daemon_running_with_data_dir(
+    data_dir_override: Option<&Path>,
+    instance: Option<&str>,
+) -> bool {
+    if let Some(dir) = data_dir_override.filter(|p| !p.as_os_str().is_empty()) {
+        return daemon_listening_at_port_file(&dir.join("api.port"));
+    }
+    daemon_listening(instance)
+}
+
+pub fn daemon_live_in_data_dir(data_dir: &Path) -> bool {
+    match registered_daemon_probes() {
+        Some(probes) => daemon_alive(data_dir, &probes),
+        None => daemon_listening_in_data_dir(data_dir),
+    }
+}
+
+pub fn daemon_live_for_instance(instance: Option<&str>) -> bool {
+    daemon_live_in_data_dir(&resolve_daemon_data_dir(instance))
+}
+
+pub fn same_data_dir_as_instance(data_dir: &Path, instance: Option<&str>) -> bool {
+    same_file_path(data_dir, &resolve_daemon_data_dir(instance))
+}
+
 /// Best-effort check that a daemon for this instance is
 /// listening on the address in its `api.port` file. A stale file from a
 /// crashed daemon fails the connect, so it does not count as running.
@@ -231,7 +256,16 @@ pub fn resolve_sync_data_dir(
     path: Option<&std::path::Path>,
     name: Option<&str>,
 ) -> Option<PathBuf> {
-    resolve_sync_data_dir_in(
+    resolve_sync_data_dir_with(None, path, name)
+}
+
+pub fn resolve_sync_data_dir_with(
+    data_dir_override: Option<&std::path::Path>,
+    path: Option<&std::path::Path>,
+    name: Option<&str>,
+) -> Option<PathBuf> {
+    resolve_sync_data_dir_in_with(
+        data_dir_override,
         path,
         name,
         default_user_key_path().ok().as_deref(),
@@ -242,6 +276,7 @@ pub fn resolve_sync_data_dir(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn resolve_sync_data_dir_in(
     path: Option<&std::path::Path>,
     name: Option<&str>,
@@ -250,15 +285,39 @@ pub(crate) fn resolve_sync_data_dir_in(
     config_base: Option<&std::path::Path>,
     data_base: Option<&std::path::Path>,
 ) -> Option<PathBuf> {
+    resolve_sync_data_dir_in_with(
+        None,
+        path,
+        name,
+        default_key_path,
+        instance_key_path,
+        config_base,
+        data_base,
+    )
+}
+
+pub(crate) fn resolve_sync_data_dir_in_with(
+    data_dir_override: Option<&std::path::Path>,
+    path: Option<&std::path::Path>,
+    name: Option<&str>,
+    default_key_path: Option<&std::path::Path>,
+    instance_key_path: Option<&std::path::Path>,
+    config_base: Option<&std::path::Path>,
+    data_base: Option<&std::path::Path>,
+) -> Option<PathBuf> {
+    let daemon_dir = |inst: Option<&str>| {
+        data_dir_override
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| resolve_daemon_data_dir_in(config_base, data_base, inst))
+    };
     match (path, name) {
-        (Some(p), None) if default_key_path == Some(p) => {
-            Some(resolve_daemon_data_dir_in(config_base, data_base, None))
+        (Some(p), None) if default_key_path == Some(p) => Some(daemon_dir(None)),
+        (Some(p), Some(instance)) if instance_key_path == Some(p) => {
+            Some(daemon_dir(Some(instance)))
         }
-        (Some(p), Some(instance)) if instance_key_path == Some(p) => Some(
-            resolve_daemon_data_dir_in(config_base, data_base, Some(instance)),
-        ),
         (Some(p), _) => p.parent().map(std::path::Path::to_path_buf),
-        (None, _) => Some(resolve_daemon_data_dir_in(config_base, data_base, name)),
+        (None, _) => Some(daemon_dir(name)),
     }
 }
 
@@ -1310,20 +1369,39 @@ fn instance_lock_blocks_adopt(data_dir: &Path, probes: &DaemonProbes) -> bool {
     })
 }
 
-fn refuse_adopt_if(blocker: Option<AdoptBlocker>, instance: Option<&str>) -> Result<()> {
-    let sel = instance
-        .map(|name| format!(" --name {name}"))
-        .unwrap_or_default();
+pub fn format_stop_selector(data_dir_override: Option<&Path>, instance: Option<&str>) -> String {
+    let mut sel = String::new();
+    if let Some(dir) = data_dir_override.filter(|p| !p.as_os_str().is_empty()) {
+        let word = crate::cli::commands::setup::shell_word(&dir.display().to_string());
+        sel.push_str(&format!(" --data-dir {word}"));
+    }
+    if let Some(name) = instance {
+        sel.push_str(&format!(" --name {name}"));
+    }
+    sel
+}
+
+fn refuse_adopt_if(
+    blocker: Option<AdoptBlocker>,
+    instance: Option<&str>,
+    data_dir_override: Option<&Path>,
+) -> Result<()> {
     match blocker {
         None => Ok(()),
-        Some(AdoptBlocker::Supervised) => anyhow::bail!(
-            "cannot adopt user identity while x0xd is running or autostart would start it again; \
-             stop it first with `x0x{sel} stop --for-good`, then retry"
-        ),
-        Some(AdoptBlocker::Unsupervised) => anyhow::bail!(
-            "cannot adopt user identity while x0xd is running; stop it first with `x0x{sel} \
-             stop`, then retry once it has exited"
-        ),
+        Some(AdoptBlocker::Supervised) => {
+            let sel = format_stop_selector(None, instance);
+            anyhow::bail!(
+                "cannot adopt user identity while x0xd is running or autostart would start it again; \
+                 stop it first with `x0x{sel} stop --for-good`, then retry"
+            );
+        }
+        Some(AdoptBlocker::Unsupervised) => {
+            let sel = format_stop_selector(data_dir_override, instance);
+            anyhow::bail!(
+                "cannot adopt user identity while x0xd is running; stop it first with `x0x{sel} \
+                 stop`, then retry once it has exited"
+            );
+        }
     }
 }
 
@@ -1333,24 +1411,53 @@ pub async fn adopt(
     instance: Option<&str>,
     yes: bool,
 ) -> Result<AdoptReport> {
+    adopt_with_data_dir(None, source_key, instance, yes).await
+}
+
+pub async fn adopt_with_data_dir(
+    data_dir_override: Option<&Path>,
+    source_key: Option<&Path>,
+    instance: Option<&str>,
+    yes: bool,
+) -> Result<AdoptReport> {
     let probes = require_daemon_probes(registered_daemon_probes(), "adopt user identity")?;
     let target_key_path = match instance {
         Some(name) => instance_user_key_path(name)?,
         None => default_user_key_path()?,
     };
-    let data_dir = resolve_daemon_data_dir(instance);
-    adopt_with(
+    let default_data_dir = resolve_daemon_data_dir(instance);
+    let override_dir = data_dir_override
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .filter(|dir| !same_file_path(dir, &default_data_dir));
+    let extra_quarantine_dir = override_dir.as_ref().map(|_| default_data_dir.clone());
+    let primary_data_dir = override_dir
+        .clone()
+        .unwrap_or_else(|| default_data_dir.clone());
+    adopt_with_dirs(
         target_key_path,
-        data_dir.clone(),
+        primary_data_dir,
+        extra_quarantine_dir,
         source_key,
         instance,
         yes,
-        |name| adopt_blocker(name, &data_dir, &probes),
+        |name| {
+            if let Some(blocker) = adopt_blocker(name, &default_data_dir, &probes) {
+                return Some((blocker, None));
+            }
+            if let Some(ref custom) = override_dir {
+                if let Some(blocker) = adopt_blocker(name, custom, &probes) {
+                    return Some((blocker, Some(custom.clone())));
+                }
+            }
+            None
+        },
         |old_id, new_id| confirm_owner_switch_tty(old_id, new_id, instance),
     )
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn adopt_with<F, C>(
     target_key_path: PathBuf,
     data_dir: PathBuf,
@@ -1364,7 +1471,37 @@ where
     F: Fn(Option<&str>) -> Option<AdoptBlocker>,
     C: FnOnce(&str, &str) -> Result<bool>,
 {
-    refuse_adopt_if(find_blocker(instance), instance)?;
+    adopt_with_dirs(
+        target_key_path,
+        data_dir,
+        None,
+        source_key,
+        instance,
+        yes,
+        |name| find_blocker(name).map(|b| (b, None)),
+        confirm_switch,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn adopt_with_dirs<F, C>(
+    target_key_path: PathBuf,
+    data_dir: PathBuf,
+    extra_quarantine_dir: Option<PathBuf>,
+    source_key: Option<&Path>,
+    instance: Option<&str>,
+    yes: bool,
+    find_blocker: F,
+    confirm_switch: C,
+) -> Result<AdoptReport>
+where
+    F: Fn(Option<&str>) -> Option<(AdoptBlocker, Option<PathBuf>)>,
+    C: FnOnce(&str, &str) -> Result<bool>,
+{
+    if let Some((blocker, dir)) = find_blocker(instance) {
+        refuse_adopt_if(Some(blocker), instance, dir.as_deref())?;
+    }
 
     let _rotate_lock = RotateLock::acquire(&target_key_path).await?;
 
@@ -1398,7 +1535,9 @@ where
     }
 
     // The confirmation prompt can take any time, and x0xd may start during it.
-    refuse_adopt_if(find_blocker(instance), instance)?;
+    if let Some((blocker, dir)) = find_blocker(instance) {
+        refuse_adopt_if(Some(blocker), instance, dir.as_deref())?;
+    }
 
     let copied_source = match source_key {
         Some(src) if !same_file_path(src, &target_key_path) => {
@@ -1415,10 +1554,25 @@ where
         _ => false,
     };
 
-    let quarantined =
+    let mut quarantined =
         owner_quarantine::quarantine_foreign_owner_state(&data_dir, *keypair.user_id().as_bytes())
             .await
             .map_err(|e| anyhow::anyhow!("failed to quarantine foreign owner sync state: {e}"))?;
+    if let Some(extra_dir) = extra_quarantine_dir.as_deref().filter(|d| d.exists()) {
+        let extra = owner_quarantine::quarantine_foreign_owner_state(
+            extra_dir,
+            *keypair.user_id().as_bytes(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to quarantine foreign owner sync state: {e}"))?;
+        if quarantined.quarantine_dir.is_none() {
+            quarantined.quarantine_dir = extra.quarantine_dir;
+        }
+        quarantined.records_moved += extra.records_moved;
+        quarantined.enrollments_moved += extra.enrollments_moved;
+        quarantined.pending_applies_moved += extra.pending_applies_moved;
+        quarantined.journal_intents_moved += extra.journal_intents_moved;
+    }
 
     if !already_matched {
         let owner = OwnerProfile {
@@ -2356,10 +2510,22 @@ mod tests {
             assert!(err.contains(want), "{err}");
             assert_eq!(fixture.owner_bytes(), before);
         }
-        let named = refuse_adopt_if(Some(AdoptBlocker::Unsupervised), Some("alice"))
+        let named = refuse_adopt_if(Some(AdoptBlocker::Unsupervised), Some("alice"), None)
             .expect_err("a live x0xd must block adopt")
             .to_string();
         assert!(named.contains("`x0x --name alice stop`"), "{named}");
+
+        let custom = refuse_adopt_if(
+            Some(AdoptBlocker::Unsupervised),
+            Some("alice"),
+            Some(Path::new("/tmp/custom dir")),
+        )
+        .expect_err("a live --data-dir x0xd must block adopt")
+        .to_string();
+        assert!(
+            custom.contains("`x0x --data-dir \"/tmp/custom dir\" --name alice stop`"),
+            "{custom}"
+        );
     }
 
     #[tokio::test]
@@ -2923,5 +3089,35 @@ mod tests {
         unsafe {
             assert_eq!(libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0), 0);
         }
+    }
+
+    #[test]
+    fn data_dir_override_controls_sync_dir_and_liveness_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let custom_dir = dir.path().join("custom-data");
+        let default_base = dir.path().join("default-base");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        std::fs::create_dir_all(default_base.join("x0x")).unwrap();
+
+        let resolved = resolve_sync_data_dir_in_with(
+            Some(&custom_dir),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&default_base),
+        );
+        assert_eq!(resolved, Some(custom_dir.clone()));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::fs::write(custom_dir.join("api.port"), format!("{addr}\n")).unwrap();
+        assert!(daemon_running_with_data_dir(Some(&custom_dir), None));
+
+        drop(listener);
+        let empty_dir = dir.path().join("empty-data");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        assert!(!daemon_running_with_data_dir(Some(&empty_dir), None));
     }
 }

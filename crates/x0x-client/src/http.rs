@@ -128,15 +128,14 @@ fn not_running_port_error(name: Option<&str>, reason: &str, port_file: &Path) ->
     }
 }
 
-pub(crate) fn discover_instance_base_url(
+pub(crate) fn discover_base_url_in_instance_dir(
     name: Option<&str>,
-    data_dir: &Path,
+    instance_dir: &Path,
 ) -> Result<String, Error> {
     if let Some(n) = name {
         validate_instance_name(n)?;
     }
-    let dir = data_dir.join(instance_dir_name(name));
-    let port_file = dir.join("api.port");
+    let port_file = instance_dir.join("api.port");
     let raw = match std::fs::read_to_string(&port_file) {
         Ok(content) => content,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -155,6 +154,32 @@ pub(crate) fn discover_instance_base_url(
         return Err(not_running_port_error(name, "empty", &port_file));
     }
     normalize_base_url(addr)
+}
+
+pub(crate) fn discover_instance_base_url(
+    name: Option<&str>,
+    data_dir: &Path,
+) -> Result<String, Error> {
+    if let Some(n) = name {
+        validate_instance_name(n)?;
+    }
+    let dir = data_dir.join(instance_dir_name(name));
+    discover_base_url_in_instance_dir(name, &dir)
+}
+
+#[cfg(any(feature = "cli", feature = "rider"))]
+pub(crate) fn resolve_base_url_in_instance_dir(
+    name: Option<&str>,
+    api_override: Option<&str>,
+    instance_dir: &Path,
+) -> anyhow::Result<String> {
+    if let Some(api) = api_override {
+        if api.starts_with("http://") || api.starts_with("https://") {
+            return Ok(api.to_string());
+        }
+        return Ok(format!("http://{api}"));
+    }
+    discover_base_url_in_instance_dir(name, instance_dir).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 #[cfg(any(feature = "cli", feature = "rider"))]

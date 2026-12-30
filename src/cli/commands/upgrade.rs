@@ -182,6 +182,15 @@ pub fn split_cli_notice_after_apply(
     name: Option<&str>,
     api: Option<&str>,
 ) -> Option<String> {
+    split_cli_notice_after_apply_with_data_dir(response, None, name, api)
+}
+
+pub fn split_cli_notice_after_apply_with_data_dir(
+    response: &serde_json::Value,
+    data_dir_override: Option<&Path>,
+    name: Option<&str>,
+    api: Option<&str>,
+) -> Option<String> {
     let applied_version = applied_release_version(response)?;
     let cli_path = std::env::current_exe().ok();
     // 20 pauses of 50 ms (1 s) cover the 750 ms deferred restart plus a
@@ -193,6 +202,9 @@ pub fn split_cli_notice_after_apply(
         crate::VERSION,
         applied_version,
         || {
+            if let Some(dir) = data_dir_override.filter(|p| !p.as_os_str().is_empty()) {
+                return running_daemon_executable_in_dir(dir, name, api, process_executable);
+            }
             dirs::data_dir()
                 .and_then(|root| running_daemon_executable(&root, name, api, process_executable))
         },
@@ -324,6 +336,16 @@ pub async fn run(
     instance: Option<&str>,
     api: Option<&str>,
 ) -> Result<()> {
+    run_with_data_dir(None, check_only, force, instance, api).await
+}
+
+pub async fn run_with_data_dir(
+    data_dir_override: Option<&Path>,
+    check_only: bool,
+    force: bool,
+    instance: Option<&str>,
+    api: Option<&str>,
+) -> Result<()> {
     if !check_only {
         anyhow::bail!(
             "Standalone upgrade installation is disabled to avoid replacing a live daemon. \
@@ -335,7 +357,7 @@ pub async fn run(
     let current = crate::VERSION;
     eprintln!("Checking for updates...");
 
-    let observed = observe_selected_daemon(instance, api).await;
+    let observed = observe_selected_daemon(data_dir_override, instance, api).await;
     let monitor = UpgradeMonitor::new(REPO, "x0x", current)
         .map_err(|e| anyhow::anyhow!("failed to create upgrade monitor: {e}"))?;
 
@@ -390,19 +412,31 @@ struct ObservedDaemon {
     split: SplitView,
 }
 
-/// Daemon selected by `--name` / `--api`, as `run` observes it.
-async fn observe_selected_daemon(instance: Option<&str>, api: Option<&str>) -> ObservedDaemon {
+async fn observe_selected_daemon(
+    data_dir_override: Option<&Path>,
+    instance: Option<&str>,
+    api: Option<&str>,
+) -> ObservedDaemon {
     let cli_path = std::env::current_exe().ok();
+    let override_dir = data_dir_override.filter(|p| !p.as_os_str().is_empty());
     let data_root = dirs::data_dir();
-    let base_url = data_root
-        .as_ref()
-        .and_then(|root| DaemonClient::resolve_base_url(instance, api, root).ok());
+    let base_url = if let Some(dir) = override_dir {
+        x0x_client::rider::resolve_daemon_base_url_with(Some(dir), instance, api).ok()
+    } else {
+        data_root
+            .as_ref()
+            .and_then(|root| DaemonClient::resolve_base_url(instance, api, root).ok())
+    };
     let daemon_version = match base_url.as_deref() {
         Some(url) => running_daemon_version(url).await,
         None => None,
     };
-    let daemon_exe = data_root
-        .and_then(|root| running_daemon_executable(&root, instance, api, process_executable));
+    let daemon_exe = if let Some(dir) = override_dir {
+        running_daemon_executable_in_dir(dir, instance, api, process_executable)
+    } else {
+        data_root
+            .and_then(|root| running_daemon_executable(&root, instance, api, process_executable))
+    };
     let split = match cli_path.as_deref() {
         Some(path) => split_relation(path, daemon_exe.as_deref()),
         None => SplitView::Unknown,
@@ -414,6 +448,29 @@ async fn observe_selected_daemon(instance: Option<&str>, api: Option<&str>) -> O
         daemon_version,
         split,
     }
+}
+
+fn running_daemon_executable_in_dir(
+    dir: &Path,
+    name: Option<&str>,
+    api: Option<&str>,
+    exe_for_pid: impl Fn(u32, Option<&str>) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(api) = api {
+        let want = endpoint_key(api)?;
+        let text = std::fs::read_to_string(dir.join("api.port")).ok()?;
+        if endpoint_key(&text) != Some(want) {
+            return None;
+        }
+    }
+    let pid = read_instance_pid(dir)?;
+    if !lock_pid_is_current(process_start_time(pid), lock_modified(dir)) {
+        return None;
+    }
+    let exe = exe_for_pid(pid, name)?;
+    exe.file_name()
+        .is_some_and(|file| file == daemon_file_name())
+        .then_some(exe)
 }
 
 /// Executable of the daemon selected by `--name` or `--api`.

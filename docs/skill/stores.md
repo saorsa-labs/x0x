@@ -13,9 +13,9 @@ x0x store create shared-config team-config         # POST /stores {"name","topic
 x0x store delete team-config                       # DELETE /stores/<id> (local leave/remove)
 curl -X PUT "http://$API/stores/team-config/greeting" -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" -d '{"value":"'$(echo -n hello | base64 | tr -d '\n')'","content_type":"text/plain"}'
-# Join another agent's store (owner agent_id learned out-of-band):
+# Join a store (anchor expected_owner out-of-band; wait_ms<=30000 / --wait-ms -> {synced,timed_out}):
 curl -X POST "http://$API/stores/team-config/join" -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" -d '{"expected_owner":"<owner agent_id>"}'
+  -H "Content-Type: application/json" -d '{"expected_owner":"<owner agent_id>","wait_ms":10000}'
 ```
 
 **Group-scoped encrypted stores** use a separate route from ordinary `/stores` (which keep their creation policy). Callers use durable or session bearer and must be active members; rider tokens are denied by the ADR-0039 fence. `MlsEncrypted` groups (GSS or TreeKEM) get encrypted stores; `SignedPublic` groups get signed plaintext:
