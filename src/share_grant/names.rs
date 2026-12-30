@@ -408,10 +408,11 @@ where
     envelope.verify().map_err(|e| e.to_string())?;
     let owner = envelope.grant.owner;
     let outcome = store
-        .accept_reporting_with_class(
+        .accept_reporting_with_revocations(
             envelope.grant.clone(),
             super::unix_now_secs(),
             from_stranger,
+            revocations,
         )
         .await
         .map_err(|refusal| refusal.error.to_string())?;

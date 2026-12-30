@@ -794,6 +794,41 @@ pub struct GroupInfo {
     /// non-member stub, re-checked at event time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stub_delegated_authority: Option<StubDelegatedAuthority>,
+
+    /// Counts deep clones of this record in tests.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) clone_probe: CloneProbe,
+}
+
+/// Counts the clones of one record and of its clones. A record without a
+/// counter counts nothing.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct CloneProbe(Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>);
+
+#[cfg(test)]
+impl CloneProbe {
+    pub(crate) fn counting(counter: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        Self(Some(std::sync::Arc::clone(counter)))
+    }
+}
+
+#[cfg(test)]
+impl Clone for CloneProbe {
+    fn clone(&self) -> Self {
+        if let Some(counter) = &self.0 {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Self(self.0.clone())
+    }
+}
+
+#[cfg(test)]
+impl PartialEq for CloneProbe {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// Serde default for [`GroupInfo::secure_plane`]: groups persisted before the
@@ -1158,6 +1193,8 @@ impl GroupInfo {
             max_minted_delegation_expires_at: None,
             minted_delegations: BTreeMap::new(),
             stub_delegated_authority: None,
+            #[cfg(test)]
+            clone_probe: CloneProbe::default(),
         };
         info.recompute_state_hash();
         info
