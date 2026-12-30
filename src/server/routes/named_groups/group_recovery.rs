@@ -3573,15 +3573,15 @@ async fn record_recovery_list(
 /// owner v2 attestation served, the joiner's current verified advert sets
 /// the §5 bit, this node an uncontained active admin, and the group not
 /// Home-policy (Home activation is off). One signature per
-/// `(attempt_id, from_revision)`, drawn from the §11 responder signature
-/// budget like a request-path signature, at that path's per-requester
-/// rate — one signature per member per interval, the same rate tracked
-/// separately from the request path's `per_requester` map, whatever
-/// `attempt_id`s the fetch presents (#1651). An over-budget or
-/// over-rate join gets no carry ATA — the result is still sent without
-/// one, and the joiner falls back to the §2 stale-base pending path
-/// and `awaiting_attestation`. A cached `(attempt_id, from_revision)`
-/// serves again without a new signature.
+/// `(group, subject, base_state_hash, attempt_id, from_revision)` within
+/// the arming window, drawn from the §11 responder signature budget like a
+/// request-path signature, at that path's per-requester rate — one
+/// signature per member per interval, the same rate tracked separately
+/// from the request path's `per_requester` map, whatever `attempt_id`s the
+/// fetch presents (#1651). An over-budget or over-rate join gets no carry
+/// ATA — the result is still sent without one, and the joiner falls back
+/// to the §2 stale-base pending path and `awaiting_attestation`. A cached
+/// key within the arming window serves again without a new signature.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn join_carry_attestation(
     state: &Arc<AppState>,
@@ -3752,6 +3752,20 @@ fn parse_raw(hex_id: &str) -> Option<[u8; 32]> {
     Some(raw)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JoinCarryOutcome {
+    Applied,
+    Conflict,
+    NotApplied,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeptChainOutcome {
+    Handled,
+    Conflict,
+    NotApplicable,
+}
+
 /// The joiner's side of the join carry (§2): verify the ATA against this
 /// node's head, walk the served chain, arm the gate with reason
 /// `admin_attested_stale_base_gap`, and apply each attested link
@@ -3765,13 +3779,27 @@ pub(super) async fn apply_join_carry(
     terminal_event: &super::NamedGroupMetadataEvent,
     ata: &AdminTerminalAttestation,
 ) -> bool {
+    matches!(
+        apply_join_carry_inner(state, group_id, chain, terminal, terminal_event, ata).await,
+        JoinCarryOutcome::Applied
+    )
+}
+
+async fn apply_join_carry_inner(
+    state: &Arc<AppState>,
+    group_id: &str,
+    chain: &[RetainedCommit],
+    terminal: &GroupStateCommit,
+    terminal_event: &super::NamedGroupMetadataEvent,
+    ata: &AdminTerminalAttestation,
+) -> JoinCarryOutcome {
     let Some(group_key) = super::resolve_named_group_storage_key(state, group_id).await else {
-        return false;
+        return JoinCarryOutcome::NotApplied;
     };
     let lock = super::group_membership_lock(state, &group_key).await;
     let _membership_guard = lock.lock().await;
     let Some(current) = state.named_groups.read().await.get(&group_key).cloned() else {
-        return false;
+        return JoinCarryOutcome::NotApplied;
     };
     let local = local_hex(state);
     let stable = current.stable_group_id().to_string();
@@ -3785,10 +3813,10 @@ pub(super) async fn apply_join_carry(
             },
         )
         .await;
-        return false;
+        return JoinCarryOutcome::NotApplied;
     }
     if defer_for_host_commit(state, &stable, current.state_revision).await {
-        return false;
+        return JoinCarryOutcome::NotApplied;
     }
     let signer_revoked = match parse_raw(&ata.fields.attested_by) {
         Some(raw) => agent_revoked(state, &AgentId(raw)).await,
@@ -3803,12 +3831,12 @@ pub(super) async fn apply_join_carry(
         signer_revoked,
     ) {
         tracing::info!(group_id = %LogHexId::group(&group_key), reason = refusal.as_str(), "ADR 0109 S3: join-carry ATA refused");
-        return false;
+        return JoinCarryOutcome::NotApplied;
     }
     let pre_welcome = !current.has_active_member(&local)
         && !state.treekem_groups.read().await.contains_key(&group_key);
     if !pre_welcome {
-        return false;
+        return JoinCarryOutcome::NotApplied;
     }
     let base = x0x::groups::state_commit::AlternateChainBase {
         group_id: current.stable_group_id(),
@@ -3821,7 +3849,7 @@ pub(super) async fn apply_join_carry(
     if let Err(reason) = x0x::groups::state_commit::validate_alternate_chain(&base, chain, terminal)
     {
         tracing::info!(group_id = %LogHexId::group(&group_key), reason, "ADR 0109 S3: join-carry served chain does not walk from this head");
-        return false;
+        return JoinCarryOutcome::NotApplied;
     }
     let served: Vec<String> = chain
         .iter()
@@ -3848,23 +3876,14 @@ pub(super) async fn apply_join_carry(
                     },
                 )
                 .await;
-                return false;
+                return JoinCarryOutcome::NotApplied;
             }
         }
     };
     if !ata.agrees_with(&served) {
         // Two answers for one head that diverge: a conflict (§2).
-        set_view(
-            state,
-            &stable,
-            current.state_revision,
-            SubjectView::Reseat {
-                cause: "attestation_conflict",
-                recovery_ref: RecoveryRef::live_refs(&current).into_iter().next(),
-            },
-        )
-        .await;
-        return false;
+        show_conflict(state, &current).await;
+        return JoinCarryOutcome::Conflict;
     }
     // An owner-attested record keeps precedence; an armed record is never
     // re-armed by an ATA.
@@ -3880,7 +3899,7 @@ pub(super) async fn apply_join_carry(
         || armed_admin_ata(state, &current).await.is_some()
         || conflict_recorded(state, &stable).await
     {
-        return false;
+        return JoinCarryOutcome::NotApplied;
     }
     // The armed admin record lives in the S3 sidecar (`active_ata`), never
     // in `invite_lineage.anchored_gap_refusal` (David's ruling 3, 21 Oct
@@ -3912,12 +3931,12 @@ pub(super) async fn apply_join_carry(
             }
             Err(reason) => {
                 tracing::info!(group_id = %LogHexId::group(&group_key), reason, revision = link.commit.revision, "ADR 0109 S3: attested link refused");
-                return false;
+                return JoinCarryOutcome::NotApplied;
             }
         }
     }
     if applied_links == 0 {
-        return false;
+        return JoinCarryOutcome::NotApplied;
     }
     // Keep the served chain, the ATA and the terminal event beside the
     // record (§4). The event is what a later segment replays when this
@@ -3950,11 +3969,11 @@ pub(super) async fn apply_join_carry(
         SidecarWrite::Written => {}
         SidecarWrite::Declined => {
             tracing::info!(group_id = %LogHexId::group(&group_key), "ADR 0109 S3: a conflict or another armed ATA arrived first; join carry not applied");
-            return false;
+            return JoinCarryOutcome::NotApplied;
         }
         SidecarWrite::NotDurable => {
             tracing::warn!(group_id = %LogHexId::group(&group_key), "ADR 0109 S3: sidecar not durable; join carry not applied");
-            return false;
+            return JoinCarryOutcome::NotApplied;
         }
     }
     // §4 "Transactions": the sidecar (above, and the authoritative record
@@ -3975,7 +3994,7 @@ pub(super) async fn apply_join_carry(
     }
     if !finish_arm(state, &stable, write, ata).await {
         tracing::warn!(group_id = %LogHexId::group(&group_key), "ADR 0109 S3: attested links not durable");
-        return false;
+        return JoinCarryOutcome::NotApplied;
     }
     super::record_pending_join_commit_applied(
         state,
@@ -4001,7 +4020,7 @@ pub(super) async fn apply_join_carry(
         to = next.state_revision,
         "ADR 0109 S3: stale-base join catching up under an admin terminal attestation"
     );
-    true
+    JoinCarryOutcome::Applied
 }
 
 /// ADR 0109 §2 per-link signer eligibility, the one check that the join
@@ -4161,24 +4180,51 @@ pub(super) async fn keep_served_chain(
     .await;
 }
 
+/// Request a catch-up page from `ata`'s signer if `ata` remains armed
+/// with an eligible signer after terminal replay and convergence checks.
+async fn request_catchup_if_still_armed(
+    state: &Arc<AppState>,
+    group_key: &str,
+    ata: &AdminTerminalAttestation,
+) {
+    let Some(current) = state.named_groups.read().await.get(group_key).cloned() else {
+        return;
+    };
+    if conflict_recorded(state, current.stable_group_id()).await {
+        return;
+    }
+    let still_armed = armed_admin_ata(state, &current)
+        .await
+        .is_some_and(|active| {
+            active == *ata && s3::armed_gate_sequence(&active, &current).is_some()
+        });
+    if still_armed {
+        if let Some(raw) = parse_raw(&ata.fields.attested_by) {
+            let _ = super::request_treekem_catchup_page(state, group_key, &AgentId(raw)).await;
+        }
+    }
+}
+
 /// §2: a verified ATA from the request path for a pre-Welcome joiner that
 /// kept its served chain and terminal: apply the attested links under rule
-/// (b), then replay the kept terminal through the ordinary apply path.
-/// Returns whether the terminal was replayed.
+/// (b), then replay the kept terminal through the ordinary apply path once
+/// the segment reaches it. Returns whether the kept chain handled the ATA
+/// (or rejected it as a conflict) so `arm_from_response` does not fall
+/// through to arming on stale pre-segment state.
 async fn apply_kept_chain(
     state: &Arc<AppState>,
     group_key: &str,
     info: &GroupInfo,
     ata: &AdminTerminalAttestation,
-) -> bool {
+) -> KeptChainOutcome {
     let Some(body) = sidecar_snapshot(state, info.stable_group_id()).await else {
-        return false;
+        return KeptChainOutcome::NotApplicable;
     };
     let Some(event_json) = body.queued_terminal else {
-        return false;
+        return KeptChainOutcome::NotApplicable;
     };
     let Ok(event) = serde_json::from_slice::<super::NamedGroupMetadataEvent>(&event_json) else {
-        return false;
+        return KeptChainOutcome::NotApplicable;
     };
     let kept: Vec<RetainedCommit> = body
         .served_chain
@@ -4186,12 +4232,12 @@ async fn apply_kept_chain(
         .filter_map(|bytes| serde_json::from_slice(bytes).ok())
         .collect();
     if kept.is_empty() {
-        return false;
+        return KeptChainOutcome::NotApplicable;
     }
     // §2 "Segments": after an earlier segment the head is inside the kept
     // chain; only the links after it are still to apply.
     let Some(chain) = s3::kept_chain_remainder(kept, info.state_revision, &info.state_hash) else {
-        return false;
+        return KeptChainOutcome::NotApplicable;
     };
     let (Some(terminal), Some(actor)) = (
         super::named_group_metadata_event_commit(&event).cloned(),
@@ -4200,15 +4246,15 @@ async fn apply_kept_chain(
             _ => None,
         },
     ) else {
-        return false;
+        return KeptChainOutcome::NotApplicable;
     };
     if chain.is_empty() {
         // Every intervening link was applied by earlier segments; only the
         // queued terminal remains, so arm the final segment ATA and replay it.
-        if terminal.revision != info.state_revision.saturating_add(1)
+        if info.state_revision.checked_add(1) != Some(terminal.revision)
             || terminal.prev_state_hash.as_deref() != Some(info.state_hash.as_str())
         {
-            return false;
+            return KeptChainOutcome::NotApplicable;
         }
         let local = local_hex(state);
         let stable = info.stable_group_id().to_string();
@@ -4228,20 +4274,11 @@ async fn apply_kept_chain(
             .is_err()
             || !ata.signer_verified_on(info)
         {
-            return false;
+            return KeptChainOutcome::NotApplicable;
         }
         if !ata.agrees_with(std::slice::from_ref(&terminal.state_hash)) {
-            set_view(
-                state,
-                &stable,
-                info.state_revision,
-                SubjectView::Reseat {
-                    cause: "attestation_conflict",
-                    recovery_ref: RecoveryRef::live_refs(info).into_iter().next(),
-                },
-            )
-            .await;
-            return false;
+            show_conflict(state, info).await;
+            return KeptChainOutcome::Conflict;
         }
         let owner_armed = info
             .invite_lineage
@@ -4251,15 +4288,23 @@ async fn apply_kept_chain(
                 record.reason == s3::OWNER_ATTESTED_GAP_REASON
                     && info.state_revision < record.terminal_revision
             });
-        if owner_armed
-            || armed_admin_ata(state, info).await.is_some()
-            || conflict_recorded(state, &stable).await
-        {
-            return false;
+        if owner_armed || conflict_recorded(state, &stable).await {
+            return KeptChainOutcome::Handled;
         }
         if !arm_in_place(state, group_key, info, ata.clone()).await {
-            return false;
+            return KeptChainOutcome::Handled;
         }
+        set_view(
+            state,
+            &stable,
+            info.state_revision,
+            SubjectView::CatchingUp {
+                attested_by: ata.fields.attested_by.clone(),
+                verified: true,
+                segment_terminal: ata.fields.segment_terminal_revision,
+            },
+        )
+        .await;
         let _ = Box::pin(super::apply_named_group_metadata_event(
             state,
             event,
@@ -4269,14 +4314,17 @@ async fn apply_kept_chain(
         ))
         .await;
         retire_converged(state, group_key).await;
-        return true;
+        request_catchup_if_still_armed(state, group_key, ata).await;
+        return KeptChainOutcome::Handled;
     }
-    if !Box::pin(apply_join_carry(
+    match Box::pin(apply_join_carry_inner(
         state, group_key, &chain, &terminal, &event, ata,
     ))
     .await
     {
-        return false;
+        JoinCarryOutcome::Applied => {}
+        JoinCarryOutcome::Conflict => return KeptChainOutcome::Conflict,
+        JoinCarryOutcome::NotApplied => return KeptChainOutcome::NotApplicable,
     }
     if terminal.revision <= ata.fields.segment_terminal_revision {
         let _ = Box::pin(super::apply_named_group_metadata_event(
@@ -4289,7 +4337,8 @@ async fn apply_kept_chain(
         .await;
     }
     retire_converged(state, group_key).await;
-    true
+    request_catchup_if_still_armed(state, group_key, ata).await;
+    KeptChainOutcome::Handled
 }
 
 /// #1661: this node's own seal (`MemberAdded` or `JoinRequestApproved`
@@ -5915,7 +5964,12 @@ async fn arm_from_response(
     if pre_welcome && welcome_lost(state, &stable).await {
         return;
     }
-    if pre_welcome && apply_kept_chain(state, group_key, info, &ata).await {
+    if pre_welcome
+        && !matches!(
+            apply_kept_chain(state, group_key, info, &ata).await,
+            KeptChainOutcome::NotApplicable
+        )
+    {
         return;
     }
     let verified = ata.signer_verified_on(info);
@@ -16133,11 +16187,12 @@ mod tests {
 
         let terminal_links = links_after(&ahead, &joined);
         assert_eq!(terminal_links.len(), 1);
+        state
+            .named_group_test_recorders
+            .catchup_page_force_ok
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let ata_seg2 = sign_ata(&owner, &local, &at_seg1_end, &terminal_links)?;
-        assert!(
-            apply_kept_chain(&state, &key, &at_seg1_end, &ata_seg2).await,
-            "final segment with empty remainder must replay queued_terminal"
-        );
+        arm_from_response(&state, &key, &at_seg1_end, ata_seg2).await;
         let final_info = state
             .named_groups
             .read()
@@ -16148,6 +16203,475 @@ mod tests {
         assert_eq!(final_info.state_revision, terminal.revision);
         assert_eq!(final_info.state_hash, terminal.state_hash);
         assert!(final_info.has_active_member(&local));
+        assert!(
+            sidecar_snapshot(&state, &stable)
+                .await
+                .and_then(|body| body.active_ata)
+                .is_none(),
+            "converged final segment must retire active_ata"
+        );
+        assert!(
+            state
+                .named_group_test_recorders
+                .catchup_page_sends
+                .lock()
+                .expect("sends")
+                .is_empty(),
+            "converged final segment must not request an unnecessary catch-up page"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn arm_from_response_kept_chain_conflict_preserves_reseat_without_arming(
+    ) -> anyhow::Result<()> {
+        for empty_remainder in [true, false] {
+            let (state, _dir) = super::super::tests::secure_endpoint_test_state().await?;
+            let local = local_hex(&state);
+            let owner = x0x::identity::AgentKeypair::generate()?;
+            let owner_hex = hex::encode(owner.agent_id().as_bytes());
+            let mut base = GroupInfo::new(
+                format!("kept-chain-conflict-{empty_remainder}"),
+                String::new(),
+                owner.agent_id(),
+                if empty_remainder {
+                    "7409".repeat(16)
+                } else {
+                    "7509".repeat(16)
+                },
+            );
+            base.seal_commit(&owner, 1_000)?;
+            let key = base.mls_group_id.clone();
+            let stable = base.stable_group_id().to_string();
+            state
+                .named_groups
+                .write()
+                .await
+                .insert(key.clone(), base.clone());
+            assert!(matches!(
+                super::super::save_named_groups_checked(&state).await?,
+                super::super::AtomicWriteOutcome::Durable
+            ));
+
+            let mut ahead = base.clone();
+            ahead.name = "rename-1".to_string();
+            ahead.seal_commit(&owner, 2_000)?;
+            ahead.name = "rename-2".to_string();
+            ahead.seal_commit(&owner, 3_000)?;
+            let links = links_after(&base, &ahead);
+
+            let mut joined = ahead.clone();
+            joined.add_member(
+                local.clone(),
+                x0x::groups::GroupRole::Member,
+                Some(owner_hex.clone()),
+                None,
+            );
+            joined.seal_commit(&owner, 4_000)?;
+            let terminal = joined
+                .commit_log
+                .last()
+                .map(|entry| entry.commit.clone())
+                .ok_or_else(|| anyhow::anyhow!("terminal"))?;
+            let event = super::super::NamedGroupMetadataEvent::MemberAdded {
+                group_id: stable.clone(),
+                revision: terminal.revision,
+                actor: owner_hex.clone(),
+                agent_id: local.clone(),
+                display_name: None,
+                treekem_commit_b64: None,
+                treekem_welcome_b64: None,
+                welcome_ref: None,
+                treekem_epoch: None,
+                treekem_key_package_hash: None,
+                member_joined_recovery: None,
+                member_recovery_history: Vec::new(),
+                certificate_b64: None,
+                owner_mandate: None,
+                reseat_mandate: None,
+                roster_certificates_b64: Vec::new(),
+                commit: Some(terminal.clone()),
+            };
+
+            let (head, expected_active_ata) = if empty_remainder {
+                let ata_seg1 = sign_ata(&owner, &local, &base, &links)?;
+                assert!(apply_join_carry(&state, &key, &links, &terminal, &event, &ata_seg1).await);
+                retire_converged(&state, &key).await;
+                let at_seg1_end = state
+                    .named_groups
+                    .read()
+                    .await
+                    .get(&key)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("record after seg1"))?;
+                (at_seg1_end, Some(ata_seg1))
+            } else {
+                let served_json: Vec<Vec<u8>> = links
+                    .iter()
+                    .filter_map(|link| serde_json::to_vec(link).ok())
+                    .collect();
+                let terminal_json = serde_json::to_vec(&event)?;
+                assert!(
+                    update_sidecar(&state, &stable, |body| {
+                        body.served_chain = served_json;
+                        body.queued_terminal = Some(terminal_json);
+                    })
+                    .await
+                );
+                (base.clone(), None)
+            };
+
+            let mut forked = head.clone();
+            forked.name = "forked-branch".to_string();
+            forked.seal_commit(&owner, 4_500)?;
+            let forked_links = links_after(&head, &forked);
+            let conflicting_ata = sign_ata(&owner, &local, &head, &forked_links)?;
+
+            state
+                .named_group_test_recorders
+                .catchup_page_force_ok
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            arm_from_response(&state, &key, &head, conflicting_ata.clone()).await;
+
+            assert!(
+                matches!(
+                    view_of(&state, &stable).await,
+                    Some(SubjectView::Reseat {
+                        cause: "attestation_conflict",
+                        ..
+                    })
+                ),
+                "empty_remainder={empty_remainder}: conflict view must not be overwritten"
+            );
+            assert_eq!(
+                sidecar_snapshot(&state, &stable)
+                    .await
+                    .and_then(|body| body.active_ata),
+                expected_active_ata,
+                "empty_remainder={empty_remainder}: conflicting ATA must not be armed"
+            );
+            assert!(
+                state
+                    .named_group_test_recorders
+                    .catchup_page_sends
+                    .lock()
+                    .expect("sends")
+                    .is_empty(),
+                "empty_remainder={empty_remainder}: conflicting ATA must not request a catch-up page"
+            );
+            assert_eq!(
+                head_of(&state, &key).await.as_deref(),
+                Some(head.state_hash.as_str()),
+                "empty_remainder={empty_remainder}: head must not advance on conflict"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn arm_from_response_empty_remainder_non_retired_sets_catching_up_and_requests_page(
+    ) -> anyhow::Result<()> {
+        // Subcase 1: group advanced past `terminal.revision` before segment 2 was signed.
+        {
+            let (state, _dir) = super::super::tests::secure_endpoint_test_state().await?;
+            let local = local_hex(&state);
+            let owner = x0x::identity::AgentKeypair::generate()?;
+            let owner_hex = hex::encode(owner.agent_id().as_bytes());
+            let mut base = GroupInfo::new(
+                "kept-chain-past-terminal".to_string(),
+                String::new(),
+                owner.agent_id(),
+                "7609".repeat(16),
+            );
+            base.seal_commit(&owner, 1_000)?;
+            let key = base.mls_group_id.clone();
+            let stable = base.stable_group_id().to_string();
+            state
+                .named_groups
+                .write()
+                .await
+                .insert(key.clone(), base.clone());
+            assert!(matches!(
+                super::super::save_named_groups_checked(&state).await?,
+                super::super::AtomicWriteOutcome::Durable
+            ));
+
+            let mut ahead = base.clone();
+            ahead.name = "rename-1".to_string();
+            ahead.seal_commit(&owner, 2_000)?;
+            ahead.name = "rename-2".to_string();
+            ahead.seal_commit(&owner, 3_000)?;
+            let links = links_after(&base, &ahead);
+
+            let mut joined = ahead.clone();
+            joined.add_member(
+                local.clone(),
+                x0x::groups::GroupRole::Member,
+                Some(owner_hex.clone()),
+                None,
+            );
+            joined.seal_commit(&owner, 4_000)?;
+            let terminal = joined
+                .commit_log
+                .last()
+                .map(|entry| entry.commit.clone())
+                .ok_or_else(|| anyhow::anyhow!("terminal"))?;
+            let event = super::super::NamedGroupMetadataEvent::MemberAdded {
+                group_id: stable.clone(),
+                revision: terminal.revision,
+                actor: owner_hex.clone(),
+                agent_id: local.clone(),
+                display_name: None,
+                treekem_commit_b64: None,
+                treekem_welcome_b64: None,
+                welcome_ref: None,
+                treekem_epoch: None,
+                treekem_key_package_hash: None,
+                member_joined_recovery: None,
+                member_recovery_history: Vec::new(),
+                certificate_b64: None,
+                owner_mandate: None,
+                reseat_mandate: None,
+                roster_certificates_b64: Vec::new(),
+                commit: Some(terminal.clone()),
+            };
+
+            let mut post_join = joined.clone();
+            post_join.name = "post-join-rename".to_string();
+            post_join.seal_commit(&owner, 5_000)?;
+
+            let ata_seg1 = sign_ata(&owner, &local, &base, &links)?;
+            assert!(apply_join_carry(&state, &key, &links, &terminal, &event, &ata_seg1).await);
+            let at_seg1_end = state
+                .named_groups
+                .read()
+                .await
+                .get(&key)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("record after seg1"))?;
+            set_view(
+                &state,
+                &stable,
+                at_seg1_end.state_revision,
+                SubjectView::Awaiting {
+                    reason: "segment_exhausted".to_string(),
+                },
+            )
+            .await;
+
+            state
+                .named_group_test_recorders
+                .catchup_page_force_ok
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let seg2_links = links_after(&ahead, &post_join);
+            assert_eq!(seg2_links.len(), 2);
+            let ata_seg2 = sign_ata(&owner, &local, &at_seg1_end, &seg2_links)?;
+            arm_from_response(&state, &key, &at_seg1_end, ata_seg2.clone()).await;
+
+            assert_eq!(
+                head_of(&state, &key).await.as_deref(),
+                Some(terminal.state_hash.as_str()),
+                "queued terminal must still apply"
+            );
+            assert_eq!(
+                sidecar_snapshot(&state, &stable)
+                    .await
+                    .and_then(|body| body.active_ata),
+                Some(ata_seg2),
+                "ATA covering commits past terminal must stay armed"
+            );
+            assert_eq!(
+                view_of(&state, &stable).await,
+                Some(SubjectView::CatchingUp {
+                    attested_by: owner_hex.clone(),
+                    verified: true,
+                    segment_terminal: post_join.state_revision,
+                }),
+                "view must transition from segment_exhausted to verified CatchingUp"
+            );
+            let sends = state
+                .named_group_test_recorders
+                .catchup_page_sends
+                .lock()
+                .expect("sends")
+                .clone();
+            assert!(
+                sends
+                    .iter()
+                    .any(|(g, peer, _)| g == &key && peer == &owner_hex),
+                "non-retired segment must request a catch-up page from attester; sends={sends:?}"
+            );
+        }
+
+        // Subcase 2: queued terminal replay is refused (e.g. transient Welcome/payload failure),
+        // then an agreeing renewal ATA retries the replay and converges.
+        {
+            let (state, _dir) = super::super::tests::secure_endpoint_test_state().await?;
+            let local = local_hex(&state);
+            let owner = x0x::identity::AgentKeypair::generate()?;
+            let owner_hex = hex::encode(owner.agent_id().as_bytes());
+            let mut base = GroupInfo::new(
+                "kept-chain-refused-terminal".to_string(),
+                String::new(),
+                owner.agent_id(),
+                "7709".repeat(16),
+            );
+            base.seal_commit(&owner, 1_000)?;
+            let key = base.mls_group_id.clone();
+            let stable = base.stable_group_id().to_string();
+            state
+                .named_groups
+                .write()
+                .await
+                .insert(key.clone(), base.clone());
+            assert!(matches!(
+                super::super::save_named_groups_checked(&state).await?,
+                super::super::AtomicWriteOutcome::Durable
+            ));
+
+            let mut ahead = base.clone();
+            ahead.name = "rename-1".to_string();
+            ahead.seal_commit(&owner, 2_000)?;
+            let links = links_after(&base, &ahead);
+
+            let mut joined = ahead.clone();
+            joined.add_member(
+                local.clone(),
+                x0x::groups::GroupRole::Member,
+                Some(owner_hex.clone()),
+                None,
+            );
+            joined.seal_commit(&owner, 3_000)?;
+            let terminal = joined
+                .commit_log
+                .last()
+                .map(|entry| entry.commit.clone())
+                .ok_or_else(|| anyhow::anyhow!("terminal"))?;
+            let refused_event = super::super::NamedGroupMetadataEvent::MemberAdded {
+                group_id: stable.clone(),
+                revision: terminal.revision,
+                actor: "bb".repeat(32),
+                agent_id: local.clone(),
+                display_name: None,
+                treekem_commit_b64: None,
+                treekem_welcome_b64: None,
+                welcome_ref: None,
+                treekem_epoch: None,
+                treekem_key_package_hash: None,
+                member_joined_recovery: None,
+                member_recovery_history: Vec::new(),
+                certificate_b64: None,
+                owner_mandate: None,
+                reseat_mandate: None,
+                roster_certificates_b64: Vec::new(),
+                commit: Some(terminal.clone()),
+            };
+
+            let ata_seg1 = sign_ata(&owner, &local, &base, &links)?;
+            assert!(
+                apply_join_carry(&state, &key, &links, &terminal, &refused_event, &ata_seg1).await
+            );
+            let at_seg1_end = state
+                .named_groups
+                .read()
+                .await
+                .get(&key)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("record after seg1"))?;
+            set_view(
+                &state,
+                &stable,
+                at_seg1_end.state_revision,
+                SubjectView::Awaiting {
+                    reason: "segment_exhausted".to_string(),
+                },
+            )
+            .await;
+
+            state
+                .named_group_test_recorders
+                .catchup_page_force_ok
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let terminal_links = links_after(&ahead, &joined);
+            let ata_seg2 = sign_ata(&owner, &local, &at_seg1_end, &terminal_links)?;
+            arm_from_response(&state, &key, &at_seg1_end, ata_seg2.clone()).await;
+
+            assert_eq!(
+                head_of(&state, &key).await.as_deref(),
+                Some(at_seg1_end.state_hash.as_str()),
+                "refused terminal leaves head at segment-1 end"
+            );
+            assert_eq!(
+                sidecar_snapshot(&state, &stable)
+                    .await
+                    .and_then(|body| body.active_ata),
+                Some(ata_seg2),
+                "ATA stays armed when terminal replay is refused"
+            );
+            assert_eq!(
+                view_of(&state, &stable).await,
+                Some(SubjectView::CatchingUp {
+                    attested_by: owner_hex.clone(),
+                    verified: true,
+                    segment_terminal: terminal.revision,
+                }),
+                "refused replay must not leave view stuck in segment_exhausted"
+            );
+            let sends = state
+                .named_group_test_recorders
+                .catchup_page_sends
+                .lock()
+                .expect("sends")
+                .clone();
+            assert!(
+                sends
+                    .iter()
+                    .any(|(g, peer, _)| g == &key && peer == &owner_hex),
+                "refused replay must request a catch-up page from attester; sends={sends:?}"
+            );
+
+            // Agreeing renewal ATA retries replaying queued_terminal once the payload applies.
+            let good_event = super::super::NamedGroupMetadataEvent::MemberAdded {
+                group_id: stable.clone(),
+                revision: terminal.revision,
+                actor: owner_hex.clone(),
+                agent_id: local.clone(),
+                display_name: None,
+                treekem_commit_b64: None,
+                treekem_welcome_b64: None,
+                welcome_ref: None,
+                treekem_epoch: None,
+                treekem_key_package_hash: None,
+                member_joined_recovery: None,
+                member_recovery_history: Vec::new(),
+                certificate_b64: None,
+                owner_mandate: None,
+                reseat_mandate: None,
+                roster_certificates_b64: Vec::new(),
+                commit: Some(terminal.clone()),
+            };
+            let good_json = serde_json::to_vec(&good_event)?;
+            assert!(
+                update_sidecar(&state, &stable, |body| {
+                    body.queued_terminal = Some(good_json);
+                })
+                .await
+            );
+            let ata_seg2_renew = sign_ata(&owner, &local, &at_seg1_end, &terminal_links)?;
+            arm_from_response(&state, &key, &at_seg1_end, ata_seg2_renew).await;
+            assert_eq!(
+                head_of(&state, &key).await.as_deref(),
+                Some(terminal.state_hash.as_str()),
+                "agreeing renewal ATA must retry replaying queued_terminal"
+            );
+            assert!(
+                sidecar_snapshot(&state, &stable)
+                    .await
+                    .and_then(|body| body.active_ata)
+                    .is_none(),
+                "converged renewal ATA must retire"
+            );
+        }
         Ok(())
     }
 
@@ -16250,20 +16774,13 @@ mod tests {
             Some(links[1].commit.state_hash.as_str()),
             "segment 1 must advance head through the promotion prefix"
         );
-        let view = state
-            .group_recovery
-            .inner
-            .lock()
-            .await
-            .subjects
-            .get(&stable)
-            .map(|s| s.view.clone());
-        assert_ne!(
+        let view = view_of(&state, &stable).await;
+        assert_eq!(
             view,
             Some(SubjectView::Awaiting {
-                reason: "provisional_unverified".to_string(),
+                reason: "segment_exhausted".to_string(),
             }),
-            "non-final kept-chain segment must not overwrite verified provisional view"
+            "non-final kept-chain segment must enter segment_exhausted rather than provisional_unverified"
         );
         Ok(())
     }

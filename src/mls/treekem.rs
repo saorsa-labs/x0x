@@ -1093,12 +1093,18 @@ mod tests {
                 "batch={batch_remove}: blanked leaf must not report present"
             );
 
-            // Reusing the blanked leaf for Dave must not alias Carol to Dave's leaf.
+            let ghost_id = agent(99);
+            alice.agent_to_leaf.insert(ghost_id, bob_leaf);
+
             let dave_kp = TreeKemMlsGroup::prepare_member(dave_id, &seed(4))
                 .unwrap()
                 .key_package_bytes()
                 .to_vec();
-            alice.add_member(dave_id, &dave_kp).unwrap();
+            let added_dave = alice.add_member(dave_id, &dave_kp).unwrap();
+            assert!(
+                !alice.tracks_member(&ghost_id),
+                "batch={batch_remove}: add_member must evict stale entry targeting the reused leaf"
+            );
             assert!(
                 alice.remove_member(carol_id).is_err(),
                 "batch={batch_remove}: stale Carol entry must not remove Dave"
@@ -1108,7 +1114,6 @@ mod tests {
                 "batch={batch_remove}: Dave's leaf must stay live"
             );
 
-            // Committed KeyPackage must override a stale agent_to_leaf entry.
             let dave_leaf = alice.agent_to_leaf[&dave_id];
             alice.agent_to_leaf.insert(bob_id, dave_leaf);
             assert_eq!(
@@ -1116,7 +1121,48 @@ mod tests {
                 Some(false),
                 "batch={batch_remove}: committed KeyPackage absent from tree must report Some(false)"
             );
+            let _ = added_dave;
         }
+    }
+
+    #[test]
+    fn process_commit_evicts_stale_leaf_alias_on_added_leaf() {
+        let alice_id = agent(1);
+        let bob_id = agent(2);
+        let carol_id = agent(3);
+        let dave_id = agent(4);
+        let ghost_id = agent(99);
+
+        let mut alice =
+            TreeKemMlsGroup::create(b"commit-evict".to_vec(), alice_id, &seed(1)).unwrap();
+        let bob_prepared = TreeKemMlsGroup::prepare_member(bob_id, &seed(2)).unwrap();
+        let bob_kp = bob_prepared.key_package_bytes().to_vec();
+        let add_bob = alice.add_member(bob_id, &bob_kp).unwrap();
+        let mut bob = TreeKemMlsGroup::join_from_welcome(bob_prepared, &add_bob.welcome).unwrap();
+
+        let carol_kp = TreeKemMlsGroup::prepare_member(carol_id, &seed(3))
+            .unwrap()
+            .key_package_bytes()
+            .to_vec();
+        let add_carol = alice.add_member(carol_id, &carol_kp).unwrap();
+        let carol_leaf = alice.agent_to_leaf[&carol_id];
+        bob.process_commit(&add_carol.commit).unwrap();
+
+        let remove_carol = alice.remove_member(carol_id).unwrap();
+        bob.process_commit(&remove_carol).unwrap();
+
+        bob.agent_to_leaf.insert(ghost_id, carol_leaf);
+        let dave_kp = TreeKemMlsGroup::prepare_member(dave_id, &seed(4))
+            .unwrap()
+            .key_package_bytes()
+            .to_vec();
+        let add_dave = alice.add_member(dave_id, &dave_kp).unwrap();
+        assert_eq!(alice.agent_to_leaf[&dave_id], carol_leaf);
+        bob.process_commit(&add_dave.commit).unwrap();
+        assert!(
+            !bob.tracks_member(&ghost_id),
+            "process_commit must evict stale entries targeting an added leaf index"
+        );
     }
 
     #[test]
