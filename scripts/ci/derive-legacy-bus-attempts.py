@@ -27,6 +27,11 @@ KEY_CACHE_CONTROL_TOPIC = "saorsa-gossip/key-cache-control/v1"
 CONTROL = "87f4025bf2b9a4ad"
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 HEX16 = re.compile(r"[0-9a-f]{16}\Z")
+# crates.io 0.7.13 (XX-312 M1 sparse per-topic LRU tables, sg #171/#172):
+# production changes in crates/pubsub/src/ only swap LruCache::new for
+# LruCache::sparse (same caps, no preallocation); no outbound meter definition
+# or wire format changes. Its manifest moves only workspace pins and the lru
+# floor (0.18.3, the first with `sparse`).
 # crates.io 0.7.12 (ant-quic ~0.37.3 pin move, #2486): crates/pubsub/src/ is
 # byte-identical to 0.7.11; its manifest moves only workspace and ant-quic pins.
 # crates.io 0.7.11 (refused-topic PRUNE, #2487): the record_outbound meter is
@@ -113,9 +118,9 @@ HEX16 = re.compile(r"[0-9a-f]{16}\Z")
 # wire_bytes_for_peer and key_cache CONTROL_DOMAIN retain the reviewed
 # accounting semantics. Refused replays and claim changes can move attempt
 # counts without changing the meter.
-REGISTRY_PUBSUB_VERSION = "0.7.12"
+REGISTRY_PUBSUB_VERSION = "0.7.13"
 REGISTRY_PUBSUB_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
-REGISTRY_PUBSUB_SHA = "b9914913950f62ab19519bcc37ceac26acac06fe9d000d68ae30ec00191bbdb5"
+REGISTRY_PUBSUB_SHA = "82e08e56f50398acceb0ea16d1965114a6e640da8250dc739e4cd529b6521126"
 GIT_PUBSUB_VERSION = "0.5.85"
 GIT_PUBSUB_URL = "https://github.com/saorsa-labs/saorsa-gossip.git"
 # SG 997abc75: per-peer wire-byte accounting via wire_bytes_for_peer;
@@ -171,7 +176,7 @@ def validate_source_premise(cargo_bytes, rust_bytes):
     manifest = tomllib.loads(cargo_bytes.decode())
     pin = manifest.get("dependencies", {}).get("saorsa-gossip-pubsub")
     patch = manifest.get("patch", {}).get("crates-io", {}).get("saorsa-gossip-pubsub")
-    # Registry 0.7.12 is the current package; the historical git producers
+    # Registry 0.7.13 is the current package; the historical git producers
     # remain at 0.5.85 and require an exact reviewed patch revision.
     if patch is None:
         require(pin == f"={REGISTRY_PUBSUB_VERSION}", "WORKSPACE_PUBSUB_PIN_MISMATCH")
