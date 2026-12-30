@@ -117,10 +117,20 @@ async fn final_refusals_have_codes_and_passing_failures_do_not() {
         None,
     )
     .unwrap();
+    let set = tokio::sync::RwLock::new(set);
+    // The store's own check, for a revocation that lands after the handler's.
+    let refused = store
+        .accept_reporting_with_revocations(revoked.clone(), unix_now_secs(), false, Some(&set))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.into_receive_error(true).refusal,
+        Some(GrantRefusal::Revoked)
+    );
     assert_eq!(
         handle_share_grant_dm_checked(
             Some(&store),
-            Some(&tokio::sync::RwLock::new(set)),
+            Some(&set),
             typed(revoked.to_dm_payload().unwrap(), accept),
         )
         .await,

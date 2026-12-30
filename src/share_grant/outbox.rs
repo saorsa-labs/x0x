@@ -674,7 +674,7 @@ impl GrantRedeliveryOutbox {
                             "already queued, but not confirmed durable: {e}"
                         )),
                         held: true,
-                        full: false,
+                        refusal: None,
                     });
                 }
             }
@@ -697,7 +697,7 @@ impl GrantRedeliveryOutbox {
                          {e}; the change is in effect"
                     )),
                     held: true,
-                    full: false,
+                    refusal: None,
                 });
             }
             Err(e) => {

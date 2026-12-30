@@ -442,7 +442,12 @@ where
     let start_reached = grant.check_start(super::unix_now_secs()).is_ok();
     let owner = grant.owner;
     let outcome = store
-        .accept_reporting_with_class(grant.clone(), super::unix_now_secs(), from_stranger)
+        .accept_reporting_with_revocations(
+            grant.clone(),
+            super::unix_now_secs(),
+            from_stranger,
+            revocations,
+        )
         .await
         .map_err(|refusal| refusal.into_receive_error(start_reached))?;
     if let Some(link) = link {
