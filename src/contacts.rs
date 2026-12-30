@@ -277,6 +277,13 @@ pub struct CardAdmission {
     admitted_card_label: bool,
 }
 
+impl CardAdmission {
+    #[must_use]
+    pub(crate) fn agent_id(&self) -> AgentId {
+        self.allow.agent_id
+    }
+}
+
 /// When the card that last set a contact's card fields was created.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CardTimeRecord {
@@ -644,6 +651,7 @@ impl ContactStore {
         let may_label = is_newer && !self.local_labels.contains(&agent_id.0);
         if (may_label || contact.label.is_none()) && !card.display_name.trim().is_empty() {
             contact.label = Some(card.display_name.clone());
+            self.local_labels.remove(&agent_id.0);
             self.card_labels.insert(agent_id.0);
         }
         if (is_newer || contact.dm_capabilities.is_none()) && card.dm_capabilities.is_some() {

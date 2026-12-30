@@ -141,8 +141,11 @@ pub mod forward;
 /// SOCKS5 front-end over ForwardV2 (ADR-0074 §3 / #1389).
 pub mod socks;
 
-/// Contact store with trust levels for message filtering.
+/// Verified contact name cache, display-name sanitising, and conflict key
+/// normalization for automatic contact naming (x0x #2977).
 pub mod contact_names;
+
+/// Contact store with trust levels for message filtering.
 pub mod contacts;
 
 /// Trust evaluation for `(identity, machine)` pairs.
@@ -4908,6 +4911,7 @@ async fn apply_legacy_revocation_records(
         machine_cache,
         authenticated_bindings,
         None,
+        None,
     )
     .await;
 }
@@ -4928,6 +4932,7 @@ async fn apply_legacy_revocation_records_notifying(
     >,
     authenticated_bindings: Option<&dm_inbox::AuthenticatedMachineBindings>,
     discovery_events: Option<&tokio::sync::broadcast::Sender<DiscoveryCacheEvent>>,
+    contact_name_cache: Option<&contact_names::ContactNameCache>,
 ) {
     let owner_trust = &seen.owner_trust;
     let contact_store = &seen.contact_store;
@@ -4971,6 +4976,13 @@ async fn apply_legacy_revocation_records_notifying(
         persist_share_grant_revocations(revocation_set, identity_dir.as_deref()).await;
     }
     if !newly_inserted.is_empty() {
+        if let Some(name_cache) = contact_name_cache {
+            let subjects: Vec<revocation::RevokedSubject> = newly_inserted
+                .iter()
+                .map(|record| record.subject.clone())
+                .collect();
+            name_cache.purge_for_revoked_subjects(&subjects).await;
+        }
         let newly_revoked_machines: Vec<identity::MachineId> = newly_inserted
             .iter()
             .filter_map(|record| match record.subject {
@@ -5091,6 +5103,7 @@ async fn apply_legacy_revocation_records_notifying(
 }
 
 /// Apply one v2 revocation batch after subject certificates are known.
+#[allow(clippy::too_many_arguments)]
 async fn apply_v2_revocation_records(
     records: Vec<revocation::RevocationRecord>,
     subject_certs: std::collections::HashMap<identity::AgentId, Vec<identity::AgentCertificate>>,
@@ -5099,11 +5112,13 @@ async fn apply_v2_revocation_records(
     identity_dir: Option<std::path::PathBuf>,
     owner_trust: &owner_trust::OwnerTrust,
     authenticated_bindings: Option<&dm_inbox::AuthenticatedMachineBindings>,
+    contact_name_cache: Option<&contact_names::ContactNameCache>,
 ) {
     let mut inserted = false;
     let mut share_grant_inserted = false;
     let mut v1_inserted = false;
     let mut newly_revoked_machines = Vec::new();
+    let mut newly_inserted_subjects = Vec::new();
     {
         let _share_grant_barrier = owner_trust
             .share_grant_revocation_barrier(&records, revocation_set)
@@ -5136,6 +5151,7 @@ async fn apply_v2_revocation_records(
                     if let revocation::RevokedSubject::Machine(machine_id) = hook_record.subject {
                         newly_revoked_machines.push(machine_id);
                     }
+                    newly_inserted_subjects.push(hook_record.subject);
                 }
                 Ok(false) => {}
                 Err(e) => {
@@ -5143,6 +5159,11 @@ async fn apply_v2_revocation_records(
                 }
             }
         }
+    }
+    if let Some(name_cache) = contact_name_cache {
+        name_cache
+            .purge_for_revoked_subjects(&newly_inserted_subjects)
+            .await;
     }
     if let Some(bindings) = authenticated_bindings {
         record_revoked_machine_links_from_cache(&newly_revoked_machines, bindings, revocation_set)
@@ -5200,6 +5221,7 @@ struct LegacyCertRecovery {
         tokio::sync::RwLock<std::collections::HashMap<identity::MachineId, DiscoveredMachine>>,
     >,
     discovery_events: Option<std::sync::Arc<tokio::sync::broadcast::Sender<DiscoveryCacheEvent>>>,
+    contact_name_cache: Option<std::sync::Arc<contact_names::ContactNameCache>>,
 }
 
 struct V2CertRecovery {
@@ -5208,6 +5230,7 @@ struct V2CertRecovery {
     s4_intake: groups::eviction::RevocationIntake,
     identity_dir: Option<std::path::PathBuf>,
     owner_trust: owner_trust::OwnerTrust,
+    contact_name_cache: Option<std::sync::Arc<contact_names::ContactNameCache>>,
 }
 
 enum CertRecoveryApply {
@@ -5739,6 +5762,7 @@ fn spawn_cert_recovery_task(
                     &batch.machine_cache,
                     Some(&bindings),
                     batch.discovery_events.as_deref(),
+                    batch.contact_name_cache.as_deref(),
                 )
                 .await;
             }
@@ -5752,6 +5776,7 @@ fn spawn_cert_recovery_task(
                     batch.identity_dir,
                     &batch.owner_trust,
                     Some(&bindings),
+                    batch.contact_name_cache.as_deref(),
                 )
                 .await;
             }
@@ -6141,6 +6166,141 @@ fn prioritize_discovery_addresses(addresses: &mut [std::net::SocketAddr]) {
     addresses.sort_by_key(|addr| is_publicly_advertisable(*addr));
 }
 
+struct ContactNameFeed<'a> {
+    contact_store: &'a tokio::sync::RwLock<contacts::ContactStore>,
+    revocation_set: &'a tokio::sync::RwLock<revocation::RevocationSet>,
+    name_cache: &'a contact_names::ContactNameCache,
+    owner_trust: &'a owner_trust::OwnerTrust,
+    announced_bindings: &'a dm_inbox::AuthenticatedMachineBindings,
+    authenticated_bindings: &'a dm_inbox::AuthenticatedMachineBindings,
+    own_agent_id: identity::AgentId,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_contact_name_guarded(
+    contact_store: &tokio::sync::RwLock<contacts::ContactStore>,
+    revocation_set: &tokio::sync::RwLock<revocation::RevocationSet>,
+    name_cache: &contact_names::ContactNameCache,
+    agent_id: identity::AgentId,
+    announce_machine: identity::MachineId,
+    verified_name: &str,
+    observed_at: u64,
+    announced_at: u64,
+) {
+    // Re-check contact membership while holding `contact_store.read()` across
+    // the leaf in-memory cache mutation so a concurrent delete/revoke/undo
+    // cannot race and leave an orphan entry on disk.
+    let changed = {
+        let contacts = contact_store.read().await;
+        if contacts.contains(&agent_id) && !contacts.is_revoked(&agent_id) {
+            if verified_name.is_empty() {
+                name_cache
+                    .clear_advertised_name_in_memory(&agent_id, announced_at)
+                    .await
+            } else {
+                name_cache
+                    .record_advertised_name_in_memory(
+                        agent_id,
+                        verified_name,
+                        announce_machine,
+                        observed_at,
+                        announced_at,
+                    )
+                    .await
+            }
+        } else {
+            false
+        }
+    };
+    // Close the revocation TOCTOU window without nesting `contact_store` and
+    // `revocation_set`: if a network revocation landed before this read, purge
+    // the entry in memory under `revocation_set.read()`; if it lands after, its
+    // own post-lock purge runs after our in-memory insert above.
+    let purged_revoked = if !verified_name.is_empty() {
+        let rev = revocation_set.read().await;
+        let agent_rev = rev.is_agent_revoked(&agent_id);
+        let machine_or_binding_rev = rev.is_machine_revoked(&announce_machine)
+            || rev.is_binding_revoked(&agent_id, &announce_machine);
+        if agent_rev || machine_or_binding_rev {
+            name_cache
+                .purge_revoked_in_memory(
+                    &agent_id,
+                    &announce_machine,
+                    agent_rev,
+                    machine_or_binding_rev,
+                )
+                .await
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if purged_revoked {
+        name_cache.flush().await;
+    } else if changed {
+        name_cache.persist_if_dirty().await;
+    }
+}
+
+async fn feed_contact_name_from_upsert(
+    feed: &ContactNameFeed<'_>,
+    agent_id: identity::AgentId,
+    announce_machine: identity::MachineId,
+    raw_self_name: Option<String>,
+    observed_at: u64,
+    announced_at: u64,
+) {
+    let Some(raw_name) = raw_self_name else {
+        // Legacy announce (None): no name information, keep cached name.
+        return;
+    };
+    if agent_id == feed.own_agent_id || announce_machine.0 == [0u8; 32] {
+        return;
+    }
+    let eligible_contact = {
+        let contacts = feed.contact_store.read().await;
+        contacts.contains(&agent_id) && !contacts.is_revoked(&agent_id)
+    };
+    if !eligible_contact {
+        return;
+    }
+    if !raw_name.is_empty() {
+        let rev = feed.revocation_set.read().await;
+        if rev.is_agent_revoked(&agent_id)
+            || rev.is_machine_revoked(&announce_machine)
+            || rev.is_binding_revoked(&agent_id, &announce_machine)
+        {
+            return;
+        }
+    }
+    let confirmed = feed
+        .owner_trust
+        .authority_confirms_with(&agent_id, &announce_machine, true)
+        .await;
+    let announced = feed.announced_bindings.read().await.peek(&agent_id);
+    let attested = feed.authenticated_bindings.read().await.peek(&agent_id);
+    let auth = identity_authority::authority_machine(announced, attested);
+    let authority_machine =
+        identity_authority::authorized_machine(Some(announce_machine), confirmed, auth);
+    let Some(verified) =
+        names::verified_announce_self_name(announce_machine, authority_machine, Some(raw_name))
+    else {
+        return;
+    };
+    apply_contact_name_guarded(
+        feed.contact_store,
+        feed.revocation_set,
+        feed.name_cache,
+        agent_id,
+        announce_machine,
+        &verified,
+        observed_at,
+        announced_at,
+    )
+    .await;
+}
+
 /// Merge a freshly-discovered agent announcement into the cache.
 ///
 /// Per-field precedence is keyed on `announced_at` (the signed announcement's
@@ -6169,59 +6329,6 @@ fn prioritize_discovery_addresses(addresses: &mut [std::net::SocketAddr]) {
 ///   to observe an entry that has genuinely aged past its window (a `max` clamp
 ///   would let a once-fresh entry mask a later stale observation and never
 ///   expire — see `test_ttl_expiry_removes_from_presence`).
-struct ContactNameFeed<'a> {
-    contact_store: &'a tokio::sync::RwLock<contacts::ContactStore>,
-    name_cache: &'a contact_names::ContactNameCache,
-    owner_trust: &'a owner_trust::OwnerTrust,
-    announced_bindings: &'a dm_inbox::AuthenticatedMachineBindings,
-    authenticated_bindings: &'a dm_inbox::AuthenticatedMachineBindings,
-    own_agent_id: identity::AgentId,
-}
-
-async fn feed_contact_name_from_upsert(
-    feed: &ContactNameFeed<'_>,
-    agent_id: identity::AgentId,
-    announce_machine: identity::MachineId,
-    raw_self_name: Option<String>,
-    observed_at: u64,
-) {
-    let Some(raw_name) = raw_self_name else {
-        // Legacy announce (None): no name information, keep cached name.
-        return;
-    };
-    if agent_id == feed.own_agent_id || announce_machine.0 == [0u8; 32] {
-        return;
-    }
-    let eligible_contact = {
-        let contacts = feed.contact_store.read().await;
-        contacts.contains(&agent_id) && !contacts.is_revoked(&agent_id)
-    };
-    if !eligible_contact {
-        return;
-    }
-    let confirmed = feed
-        .owner_trust
-        .authority_confirms_with(&agent_id, &announce_machine, true)
-        .await;
-    let announced = feed.announced_bindings.read().await.peek(&agent_id);
-    let attested = feed.authenticated_bindings.read().await.peek(&agent_id);
-    let auth = identity_authority::authority_machine(announced, attested);
-    let authority_machine =
-        identity_authority::authorized_machine(Some(announce_machine), confirmed, auth);
-    let Some(verified) =
-        names::verified_announce_self_name(announce_machine, authority_machine, Some(raw_name))
-    else {
-        return;
-    };
-    if verified.is_empty() {
-        feed.name_cache.clear_advertised_name(&agent_id).await;
-    } else {
-        feed.name_cache
-            .record_advertised_name(agent_id, &verified, announce_machine, observed_at)
-            .await;
-    }
-}
-
 #[cfg(test)]
 async fn upsert_discovered_agent(
     cache: &std::sync::Arc<
@@ -6247,6 +6354,7 @@ async fn upsert_discovered_agent_notifying(
     let raw_incoming_self_name = incoming.self_name.clone();
     let incoming_machine_id = incoming.machine_id;
     let incoming_observed_at = incoming.last_seen;
+    let incoming_announced_at = incoming.announced_at;
     let agent_id = incoming.agent_id;
     let (changed, name_accepted) = {
         let mut cache = cache.write().await;
@@ -6308,7 +6416,35 @@ async fn upsert_discovered_agent_notifying(
                     }
                     existing.reachable_via = incoming.reachable_via;
                     existing.relay_candidates = incoming.relay_candidates;
+                    // ADR-0038 / review finding 5 + round-2 freshness: promote
+                    // certificate evidence, COUPLED to the digest the latest
+                    // announce committed to.
+                    //  - incoming carries a resolved certificate → promote it
+                    //    (it verified against this beat's digest) and record
+                    //    that digest;
+                    //  - incoming is cert-less but announces a digest that
+                    //    DIFFERS from the one the cached cert arrived under →
+                    //    the cached cert predates this announce (re-issue or
+                    //    re-key) → DROP it; evidence reads a retryable
+                    //    NoCertificate until the fetch lands instead of
+                    //    trusting stale material;
+                    //  - same digest, or a legacy digest-less record → keep
+                    //    (monotone; never demote on missing information);
+                    //  - an EQUAL-`announced_at` beat committing to the
+                    //    ANONYMOUS digest → keep as well (#1643, a narrow
+                    //    exception to ADR 0115 §1's equal-or-newer replace
+                    //    rule): a one-second timestamp proves no order, so the
+                    //    beat may be a pre-consent build racing the
+                    //    disclosure, and no blob ever fetches for the
+                    //    anonymous digest — a drop has no repair path, it
+                    //    only deletes the disclosed evidence. An explicit
+                    //    post-consent anonymous announce in the same second
+                    //    is unordered the same way; the next strictly fresher
+                    //    anonymous beat withdraws the certificate.
                     if let Some(cert) = incoming.agent_certificate.take() {
+                        // E2d: only a CHANGE lands — every announce re-carries
+                        // the same certificate, and replaying an identical one
+                        // must not re-fire the hydration bridge.
                         let landed = existing.agent_certificate.as_ref() != Some(&cert);
                         existing.cert_not_after = cert.not_after();
                         existing.agent_certificate = Some(cert.clone());
@@ -6338,6 +6474,8 @@ async fn upsert_discovered_agent_notifying(
                             existing.cert_digest = Some(digest);
                         }
                     }
+                    // LWW the agent public key — a v2 announcement always
+                    // carries it; a legacy/rendezvous entry may not (#204).
                     if !incoming.agent_public_key.is_empty() {
                         existing.agent_public_key = incoming.agent_public_key;
                     }
@@ -6346,6 +6484,11 @@ async fn upsert_discovered_agent_notifying(
             }
             None => {
                 name_accepted = true;
+                // ADR-0038 round-2 (review finding 7): hard entry cap so Sybil
+                // announcements cannot grow the live cache (and thus every
+                // seal's evidence pass) without bound. At the cap, evict the
+                // stalest entry (lowest last_seen) — TTL pruning still runs,
+                // this is the belt to its braces.
                 if cache.len() >= DISCOVERY_CACHE_MAX_ENTRIES {
                     if let Some(stalest) = cache
                         .iter()
@@ -6357,9 +6500,8 @@ async fn upsert_discovered_agent_notifying(
                         evicted_agent = Some(stalest);
                     }
                 }
-                if incoming.self_name.as_deref() == Some("") {
-                    incoming.self_name = None;
-                }
+                // E2d: a certificate arriving with a COLD entry lands too —
+                // capture it before the record is moved into the map.
                 let landed_cert = incoming.agent_certificate.clone();
                 let landed_agent = incoming.agent_id;
                 cache.insert(incoming.agent_id, incoming);
@@ -6372,6 +6514,8 @@ async fn upsert_discovered_agent_notifying(
         let snapshot = (entry_moved && discovery_events.is_some())
             .then(|| cache.get(&agent_id).cloned())
             .flatten();
+        // Send under the cache lock: a removal that follows this upsert must also
+        // follow it in the event stream.
         if let Some(tx) = discovery_events {
             if let Some(stalest) = evicted_agent {
                 let _ = tx.send(DiscoveryCacheEvent::AgentRemoved {
@@ -6393,6 +6537,7 @@ async fn upsert_discovered_agent_notifying(
                 incoming_machine_id,
                 raw_incoming_self_name,
                 incoming_observed_at,
+                incoming_announced_at,
             )
             .await;
         }
@@ -12281,6 +12426,7 @@ impl Agent {
     fn contact_name_feed(&self) -> ContactNameFeed<'_> {
         ContactNameFeed {
             contact_store: &self.contact_store,
+            revocation_set: &self.revocation_set,
             name_cache: &self.contact_name_cache,
             owner_trust: &self.owner_trust,
             announced_bindings: &self.announced_machine_bindings,
@@ -12315,15 +12461,33 @@ impl Agent {
         if raw_name.is_empty() || seen.machine_id.0 == [0u8; 32] {
             return;
         }
+        {
+            let rev = self.revocation_set.read().await;
+            if rev.is_agent_revoked(agent_id)
+                || rev.is_machine_revoked(&seen.machine_id)
+                || rev.is_binding_revoked(agent_id, &seen.machine_id)
+            {
+                return;
+            }
+        }
         let authority_machine = self
             .authorized_routing_machine_with(agent_id, Some(seen.machine_id), true)
             .await;
         if let Some(verified) =
             names::verified_announce_self_name(seen.machine_id, authority_machine, Some(raw_name))
+                .filter(|v| !v.is_empty())
         {
-            self.contact_name_cache
-                .record_advertised_name(*agent_id, &verified, seen.machine_id, seen.last_seen)
-                .await;
+            apply_contact_name_guarded(
+                &self.contact_store,
+                &self.revocation_set,
+                &self.contact_name_cache,
+                *agent_id,
+                seen.machine_id,
+                &verified,
+                seen.last_seen,
+                seen.announced_at,
+            )
+            .await;
         }
     }
 
@@ -20460,6 +20624,7 @@ impl Agent {
                                     discovery_cache: cache.clone(),
                                     machine_cache: machine_cache.clone(),
                                     discovery_events: Some(discovery_events.clone()),
+                                    contact_name_cache: Some(contact_name_cache.clone()),
                                 })),
                             );
                         } else {
@@ -20474,6 +20639,7 @@ impl Agent {
                                 &machine_cache,
                                 Some(&authenticated_machine_bindings),
                                 Some(&discovery_events),
+                                Some(&contact_name_cache),
                             )
                             .await;
                         }
@@ -20615,6 +20781,7 @@ impl Agent {
                                     s4_intake: s4_intake_for_listener.clone(),
                                     identity_dir: identity_dir_for_listener.clone(),
                                     owner_trust: owner_trust_for_listener.clone(),
+                                    contact_name_cache: Some(contact_name_cache.clone()),
                                 })),
                             );
                         } else {
@@ -20626,6 +20793,7 @@ impl Agent {
                                 identity_dir_for_listener.clone(),
                                 &owner_trust_for_listener,
                                 Some(&authenticated_machine_bindings),
+                                Some(&contact_name_cache),
                             )
                             .await;
                         }
@@ -21181,6 +21349,7 @@ impl Agent {
                 ) {
                     let name_feed = ContactNameFeed {
                         contact_store: &contact_store,
+                        revocation_set: &revocation_set,
                         name_cache: &contact_name_cache,
                         owner_trust: &owner_trust_for_listener,
                         announced_bindings: &announced_machine_bindings,
@@ -24024,15 +24193,9 @@ impl Agent {
             }
         };
         if inserted {
-            match &record.subject {
-                revocation::RevokedSubject::Agent(agent_id) => {
-                    self.contact_name_cache.remove(agent_id).await;
-                }
-                revocation::RevokedSubject::AgentMachineBinding(binding) => {
-                    self.contact_name_cache.remove(&binding.agent).await;
-                }
-                _ => {}
-            }
+            self.contact_name_cache
+                .purge_for_revoked_subjects(std::slice::from_ref(&record.subject))
+                .await;
         }
         if let Some(machine_id) = newly_revoked_machine {
             record_revoked_machine_links_from_cache(
@@ -29833,8 +29996,15 @@ impl Agent {
         self.record_pinned_pairing(agent_id, machine_id, seeded_at)
             .await;
         let feed = self.contact_name_feed();
-        feed_contact_name_from_upsert(&feed, agent_id, machine_id, raw_self_name, observed_at)
-            .await;
+        feed_contact_name_from_upsert(
+            &feed,
+            agent_id,
+            machine_id,
+            raw_self_name,
+            observed_at,
+            seeded_at,
+        )
+        .await;
     }
 
     /// Test-only: mark `agent_id` as a `Trusted` contact so
@@ -33927,12 +34097,21 @@ impl AgentBuilder {
                 .unwrap_or_else(|| std::path::PathBuf::from("."))
                 .join("contacts.json")
         });
+        let mut contact_store_inner = contacts::ContactStore::new(contacts_path.clone());
+        contact_store_inner.set_change_notify(std::sync::Arc::clone(&stream_reauth));
+        let eligible_contacts: std::collections::HashSet<identity::AgentId> = contact_store_inner
+            .list()
+            .into_iter()
+            .filter(|c| !contact_store_inner.is_revoked(&c.agent_id))
+            .map(|c| c.agent_id)
+            .collect();
         let contact_name_cache_path = contact_names::cache_path_for_contacts(&contacts_path);
         let contact_name_cache = std::sync::Arc::new(contact_names::ContactNameCache::load(
             contact_name_cache_path,
         ));
-        let mut contact_store_inner = contacts::ContactStore::new(contacts_path);
-        contact_store_inner.set_change_notify(std::sync::Arc::clone(&stream_reauth));
+        contact_name_cache
+            .reconcile_contacts(&eligible_contacts, &revocation_set)
+            .await;
         let contact_store = std::sync::Arc::new(tokio::sync::RwLock::new(contact_store_inner));
         // ADR 0115 D214: quarantine pre-upgrade issuer
         // revocations and bundle tombstones before anything reads them.
@@ -54502,6 +54681,7 @@ mod tests {
                 discovery_cache: std::sync::Arc::clone(&agent.identity_discovery_cache),
                 machine_cache: std::sync::Arc::clone(&agent.machine_discovery_cache),
                 discovery_events: None,
+                contact_name_cache: None,
             })),
         );
         track_cert_recovery(
@@ -54517,6 +54697,7 @@ mod tests {
                 s4_intake: groups::eviction::RevocationIntake::new(),
                 identity_dir,
                 owner_trust: agent.owner_trust.clone(),
+                contact_name_cache: None,
             })),
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -54622,6 +54803,7 @@ mod tests {
                     s4_intake: groups::eviction::RevocationIntake::new(),
                     identity_dir: None,
                     owner_trust: owner.clone(),
+                    contact_name_cache: None,
                 })),
             );
         }
@@ -54726,6 +54908,7 @@ mod tests {
                         s4_intake: groups::eviction::RevocationIntake::new(),
                         identity_dir: None,
                         owner_trust: rig.owner.clone(),
+                        contact_name_cache: None,
                     })),
                 );
             }
@@ -54772,6 +54955,7 @@ mod tests {
                 s4_intake: groups::eviction::RevocationIntake::new(),
                 identity_dir: None,
                 owner_trust: rig.owner.clone(),
+                contact_name_cache: None,
             })),
         );
         let kept_hashes = |registry: &std::sync::Arc<std::sync::Mutex<TrackedTasks>>| {
@@ -54810,6 +54994,7 @@ mod tests {
                 s4_intake: groups::eviction::RevocationIntake::new(),
                 identity_dir: None,
                 owner_trust: rig.owner.clone(),
+                contact_name_cache: None,
             })),
         );
         assert_eq!(
@@ -54839,6 +55024,7 @@ mod tests {
                     s4_intake: groups::eviction::RevocationIntake::new(),
                     identity_dir: None,
                     owner_trust: rig.owner.clone(),
+                    contact_name_cache: None,
                 })),
             );
         }
@@ -54876,6 +55062,7 @@ mod tests {
                 s4_intake: groups::eviction::RevocationIntake::new(),
                 identity_dir: None,
                 owner_trust: rig.owner.clone(),
+                contact_name_cache: None,
             })),
         );
         let (records, found_n, _, _, certs) =
@@ -54915,6 +55102,7 @@ mod tests {
                 s4_intake: groups::eviction::RevocationIntake::new(),
                 identity_dir: None,
                 owner_trust: fat.owner.clone(),
+                contact_name_cache: None,
             })),
         );
         let (fat_records, fat_subjects, _, fat_bytes, fat_certs) =
@@ -54958,6 +55146,7 @@ mod tests {
                 s4_intake: groups::eviction::RevocationIntake::new(),
                 identity_dir: None,
                 owner_trust: matching_fat.owner.clone(),
+                contact_name_cache: None,
             })),
         );
         let (matching_records, matching_subjects, _, matching_bytes, matching_certs) =
@@ -55134,6 +55323,7 @@ mod tests {
                     s4_intake: groups::eviction::RevocationIntake::new(),
                     identity_dir: None,
                     owner_trust: owner_trust.clone(),
+                    contact_name_cache: None,
                 })),
             );
         }
@@ -55150,6 +55340,7 @@ mod tests {
                 s4_intake: groups::eviction::RevocationIntake::new(),
                 identity_dir: None,
                 owner_trust,
+                contact_name_cache: None,
             })),
         );
         let view = tracked_recovery_waiter_view_for_testing(&registry);
@@ -55253,6 +55444,7 @@ mod tests {
                     s4_intake: groups::eviction::RevocationIntake::new(),
                     identity_dir: None,
                     owner_trust: owner_trust.clone(),
+                    contact_name_cache: None,
                 })),
             );
         }
@@ -55271,6 +55463,7 @@ mod tests {
                 s4_intake: groups::eviction::RevocationIntake::new(),
                 identity_dir: None,
                 owner_trust: owner_trust.clone(),
+                contact_name_cache: None,
             })),
         );
         let mut found_b = std::collections::HashMap::new();
@@ -55288,6 +55481,7 @@ mod tests {
                 s4_intake: groups::eviction::RevocationIntake::new(),
                 identity_dir: None,
                 owner_trust: owner_trust.clone(),
+                contact_name_cache: None,
             })),
         );
         let view = tracked_recovery_waiter_view_for_testing(&registry);
@@ -55324,6 +55518,7 @@ mod tests {
             None,
             &owner_trust,
             None,
+            None,
         )
         .await;
         {
@@ -55343,6 +55538,7 @@ mod tests {
             &groups::eviction::RevocationIntake::new(),
             None,
             &owner_trust,
+            None,
             None,
         )
         .await;
@@ -58137,6 +58333,7 @@ mod tests {
             Some(dir.path().to_path_buf()),
             &owner_trust,
             None,
+            None,
         )
         .await;
         assert!(set.read().await.contains_hash(&record.record_hash()));
@@ -58396,6 +58593,7 @@ mod tests {
                     s4_intake: groups::eviction::RevocationIntake::new(),
                     identity_dir: None,
                     owner_trust: owner_trust.clone(),
+                    contact_name_cache: None,
                 })),
             );
         }
@@ -58412,6 +58610,7 @@ mod tests {
                 s4_intake: groups::eviction::RevocationIntake::new(),
                 identity_dir: None,
                 owner_trust: owner_trust.clone(),
+                contact_name_cache: None,
             })),
         );
         let mut found_a = std::collections::HashMap::new();
@@ -58429,6 +58628,7 @@ mod tests {
                 s4_intake: groups::eviction::RevocationIntake::new(),
                 identity_dir: None,
                 owner_trust,
+                contact_name_cache: None,
             })),
         );
         let view = tracked_recovery_waiter_view_for_testing(&registry);
@@ -58559,6 +58759,7 @@ mod tests {
                         s4_intake: groups::eviction::RevocationIntake::new(),
                         identity_dir: None,
                         owner_trust: owner_trust.clone(),
+                        contact_name_cache: None,
                     })),
                 );
             };
@@ -58854,6 +59055,7 @@ mod tests {
                     s4_intake: groups::eviction::RevocationIntake::new(),
                     identity_dir: None,
                     owner_trust: owner_trust.clone(),
+                    contact_name_cache: None,
                 })),
             );
         };
@@ -58871,6 +59073,7 @@ mod tests {
                     s4_intake: groups::eviction::RevocationIntake::new(),
                     identity_dir: None,
                     owner_trust: owner_trust.clone(),
+                    contact_name_cache: None,
                 })),
             );
         }
@@ -59161,6 +59364,7 @@ mod tests {
                     s4_intake: groups::eviction::RevocationIntake::new(),
                     identity_dir: None,
                     owner_trust: owner_trust.clone(),
+                    contact_name_cache: None,
                 })),
             );
         }
@@ -59177,6 +59381,7 @@ mod tests {
                 s4_intake: groups::eviction::RevocationIntake::new(),
                 identity_dir: None,
                 owner_trust: owner_trust.clone(),
+                contact_name_cache: None,
             })),
         );
         let mut found_x = std::collections::HashMap::new();
@@ -59194,6 +59399,7 @@ mod tests {
                 s4_intake: groups::eviction::RevocationIntake::new(),
                 identity_dir: None,
                 owner_trust: owner_trust.clone(),
+                contact_name_cache: None,
             })),
         );
         let view = tracked_recovery_waiter_view_for_testing(&registry);
@@ -59306,6 +59512,7 @@ mod tests {
                 discovery_cache: std::sync::Arc::clone(&agent.identity_discovery_cache),
                 machine_cache: std::sync::Arc::clone(&agent.machine_discovery_cache),
                 discovery_events: None,
+                contact_name_cache: None,
             })),
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -59438,6 +59645,7 @@ mod tests {
                 discovery_cache: std::sync::Arc::clone(&agent.identity_discovery_cache),
                 machine_cache: std::sync::Arc::clone(&agent.machine_discovery_cache),
                 discovery_events: None,
+                contact_name_cache: None,
             })),
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -59468,6 +59676,7 @@ mod tests {
                 s4_intake: groups::eviction::RevocationIntake::new(),
                 identity_dir,
                 owner_trust: agent.owner_trust.clone(),
+                contact_name_cache: None,
             })),
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -59579,6 +59788,7 @@ mod tests {
                 discovery_cache: std::sync::Arc::clone(&agent.identity_discovery_cache),
                 machine_cache: std::sync::Arc::clone(&agent.machine_discovery_cache),
                 discovery_events: None,
+                contact_name_cache: None,
             })),
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -59611,6 +59821,7 @@ mod tests {
                 s4_intake: groups::eviction::RevocationIntake::new(),
                 identity_dir,
                 owner_trust: agent.owner_trust.clone(),
+                contact_name_cache: None,
             })),
         );
         let later = subjects[8].digest;
@@ -69107,5 +69318,342 @@ mod announce_blob_consent_tests {
         );
 
         agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn received_revocations_purge_contact_name_cache() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let owner = identity::UserKeypair::generate().expect("owner");
+        let agent = Agent::builder()
+            .with_identity_dir(dir.path())
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .with_peer_cache_disabled()
+            .build()
+            .await
+            .expect("agent builds");
+
+        let now = Agent::unix_timestamp_secs();
+        let peer_agent_kp = identity::AgentKeypair::generate().expect("peer agent");
+        let peer_agent_id = peer_agent_kp.agent_id();
+        let peer_machine_kp = identity::MachineKeypair::generate().expect("peer machine");
+        let peer_machine_id = peer_machine_kp.machine_id();
+
+        let moved_agent_kp = identity::AgentKeypair::generate().expect("moved agent");
+        let moved_agent_id = moved_agent_kp.agent_id();
+        let moved_cert =
+            identity::AgentCertificate::issue(&owner, &moved_agent_kp).expect("moved cert");
+        let old_machine = identity::MachineKeypair::generate()
+            .expect("old machine")
+            .machine_id();
+        let new_machine = identity::MachineKeypair::generate()
+            .expect("new machine")
+            .machine_id();
+
+        let box_agent_id = identity::AgentKeypair::generate()
+            .expect("box agent")
+            .agent_id();
+        let revoked_box_kp = identity::MachineKeypair::generate().expect("revoked box");
+        let revoked_box_id = revoked_box_kp.machine_id();
+
+        {
+            let mut store = agent.contact_store.write().await;
+            store.set_trust(&peer_agent_id, contacts::TrustLevel::Known);
+            store.set_trust(&moved_agent_id, contacts::TrustLevel::Known);
+            store.set_trust(&box_agent_id, contacts::TrustLevel::Known);
+        }
+
+        agent
+            .contact_name_cache
+            .record_advertised_name(peer_agent_id, "PeerOne", peer_machine_id, now, now)
+            .await;
+        agent
+            .contact_name_cache
+            .record_advertised_name(moved_agent_id, "MovedPeer", new_machine, now, now)
+            .await;
+        agent
+            .contact_name_cache
+            .record_own_machine_hint(moved_agent_id, new_machine, Some(now + 3600), now)
+            .await;
+        agent
+            .contact_name_cache
+            .record_advertised_name(box_agent_id, "OnBadBox", revoked_box_id, now, now)
+            .await;
+        agent.contact_name_cache.flush().await;
+
+        // 1. Peer-received legacy Agent + Machine revocations purge both from memory & disk.
+        let agent_rev = revocation::RevocationRecord::sign(
+            revocation::RevokedSubject::Agent(peer_agent_id),
+            peer_agent_kp.public_key(),
+            peer_agent_kp.secret_key(),
+            now,
+            Some("compromised".to_string()),
+        )
+        .expect("sign agent rev");
+        let machine_rev = revocation::RevocationRecord::sign(
+            revocation::RevokedSubject::Machine(revoked_box_id),
+            revoked_box_kp.public_key(),
+            revoked_box_kp.secret_key(),
+            now,
+            Some("stolen".to_string()),
+        )
+        .expect("sign machine rev");
+        let seen = agent.revocation_seen_sources();
+        apply_legacy_revocation_records_notifying(
+            vec![agent_rev, machine_rev],
+            std::collections::HashMap::new(),
+            &agent.revocation_set,
+            &agent.s4_revocation_intake,
+            Some(dir.path().to_path_buf()),
+            &seen,
+            &agent.identity_discovery_cache,
+            &agent.machine_discovery_cache,
+            Some(&agent.authenticated_machine_bindings),
+            Some(&agent.discovery_event_tx),
+            Some(&agent.contact_name_cache),
+        )
+        .await;
+
+        assert!(agent.contact_name_cache.get(&peer_agent_id).await.is_none());
+        assert!(agent.contact_name_cache.get(&box_agent_id).await.is_none());
+        let reloaded =
+            contact_names::ContactNameCache::load(agent.contact_name_cache.path().to_path_buf());
+        assert!(reloaded.get(&peer_agent_id).await.is_none());
+        assert!(reloaded.get(&box_agent_id).await.is_none());
+
+        // 2. Peer-received v2 binding revocation for old_machine preserves new_machine entry.
+        let old_binding_rev = revocation::RevocationRecord::sign(
+            revocation::RevokedSubject::AgentMachineBinding(revocation::AgentMachineBinding {
+                agent: moved_agent_id,
+                machine: old_machine,
+                move_epoch: 1,
+            }),
+            owner.public_key(),
+            owner.secret_key(),
+            now,
+            Some("old binding".to_string()),
+        )
+        .expect("sign old binding rev");
+        let mut certs = std::collections::HashMap::new();
+        certs.insert(moved_agent_id, vec![moved_cert.clone()]);
+        apply_v2_revocation_records(
+            vec![old_binding_rev],
+            certs.clone(),
+            &agent.revocation_set,
+            &agent.s4_revocation_intake,
+            Some(dir.path().to_path_buf()),
+            &agent.owner_trust,
+            Some(&agent.authenticated_machine_bindings),
+            Some(&agent.contact_name_cache),
+        )
+        .await;
+        let still_present = agent
+            .contact_name_cache
+            .get(&moved_agent_id)
+            .await
+            .expect("revoking old machine binding must keep new machine name/hint");
+        assert_eq!(still_present.advertised.unwrap().name, "MovedPeer");
+        assert_eq!(still_present.own_machine.unwrap().machine_id, new_machine);
+
+        // 3. Peer-received v2 binding revocation for matching new_machine purges both name & hint.
+        let new_binding_rev = revocation::RevocationRecord::sign(
+            revocation::RevokedSubject::AgentMachineBinding(revocation::AgentMachineBinding {
+                agent: moved_agent_id,
+                machine: new_machine,
+                move_epoch: 2,
+            }),
+            owner.public_key(),
+            owner.secret_key(),
+            now,
+            Some("new binding".to_string()),
+        )
+        .expect("sign new binding rev");
+        apply_v2_revocation_records(
+            vec![new_binding_rev],
+            certs,
+            &agent.revocation_set,
+            &agent.s4_revocation_intake,
+            Some(dir.path().to_path_buf()),
+            &agent.owner_trust,
+            Some(&agent.authenticated_machine_bindings),
+            Some(&agent.contact_name_cache),
+        )
+        .await;
+        assert!(agent
+            .contact_name_cache
+            .get(&moved_agent_id)
+            .await
+            .is_none());
+        let reloaded_after =
+            contact_names::ContactNameCache::load(agent.contact_name_cache.path().to_path_buf());
+        assert!(reloaded_after.get(&moved_agent_id).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn listener_feed_wiring_sets_clears_orders_and_reconciles_on_load() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent = Agent::builder()
+            .with_identity_dir(dir.path())
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .with_peer_cache_disabled()
+            .build()
+            .await
+            .expect("agent builds");
+
+        let now = Agent::unix_timestamp_secs();
+        let peer_kp = identity::AgentKeypair::generate().expect("peer");
+        let peer_id = peer_kp.agent_id();
+        let peer_machine = identity::MachineKeypair::generate()
+            .expect("peer machine")
+            .machine_id();
+        {
+            let mut store = agent.contact_store.write().await;
+            store.set_trust(&peer_id, contacts::TrustLevel::Known);
+        }
+
+        // Exercise the exact listener path: cache_verified_announcement_notifying with ContactNameFeed.
+        let mut ann = discovered_agent_fixture(0, now, &[], None);
+        ann.agent_id = peer_id;
+        ann.machine_id = peer_machine;
+        ann.self_name = Some("ListenerName".to_string());
+        ann.announced_at = now;
+        ann.last_seen = now;
+        let feed = agent.contact_name_feed();
+        cache_verified_announcement_notifying(
+            &agent.machine_discovery_cache,
+            &agent.announced_machine_bindings,
+            Some(&agent.announce_blob_cache),
+            &agent.identity_discovery_cache,
+            &agent.verified_cert_tx,
+            Some(&agent.discovery_event_tx),
+            Some(&feed),
+            ann.clone(),
+        )
+        .await;
+        assert_eq!(
+            agent
+                .contact_name_cache
+                .get(&peer_id)
+                .await
+                .unwrap()
+                .advertised
+                .unwrap()
+                .name,
+            "ListenerName"
+        );
+
+        // Concurrent/out-of-order older feed cannot overwrite the newer name.
+        feed_contact_name_from_upsert(
+            &feed,
+            peer_id,
+            peer_machine,
+            Some("StaleOld".to_string()),
+            now + 1,
+            now.saturating_sub(1),
+        )
+        .await;
+        assert_eq!(
+            agent
+                .contact_name_cache
+                .get(&peer_id)
+                .await
+                .unwrap()
+                .advertised
+                .unwrap()
+                .name,
+            "ListenerName"
+        );
+
+        // Explicit clear via listener path removes name; older name cannot resurrect it.
+        let mut clear_ann = ann.clone();
+        clear_ann.self_name = Some(String::new());
+        clear_ann.announced_at = now + 1;
+        clear_ann.last_seen = now + 1;
+        cache_verified_announcement_notifying(
+            &agent.machine_discovery_cache,
+            &agent.announced_machine_bindings,
+            Some(&agent.announce_blob_cache),
+            &agent.identity_discovery_cache,
+            &agent.verified_cert_tx,
+            Some(&agent.discovery_event_tx),
+            Some(&feed),
+            clear_ann,
+        )
+        .await;
+        assert!(agent.contact_name_cache.get(&peer_id).await.is_none());
+        feed_contact_name_from_upsert(
+            &feed,
+            peer_id,
+            peer_machine,
+            Some("ResurrectAttempt".to_string()),
+            now + 2,
+            now,
+        )
+        .await;
+        assert!(agent.contact_name_cache.get(&peer_id).await.is_none());
+
+        // Network-revoked agent cannot be re-fed into the cache.
+        let rev = revocation::RevocationRecord::sign(
+            revocation::RevokedSubject::Agent(peer_id),
+            peer_kp.public_key(),
+            peer_kp.secret_key(),
+            now + 2,
+            Some("revoked".to_string()),
+        )
+        .expect("sign rev");
+        agent
+            .revocation_set
+            .write()
+            .await
+            .verify_and_insert(rev, None)
+            .expect("insert rev");
+        let mut post_rev_ann = ann;
+        post_rev_ann.self_name = Some("PostRevoke".to_string());
+        post_rev_ann.announced_at = now + 3;
+        post_rev_ann.last_seen = now + 3;
+        cache_verified_announcement_notifying(
+            &agent.machine_discovery_cache,
+            &agent.announced_machine_bindings,
+            Some(&agent.announce_blob_cache),
+            &agent.identity_discovery_cache,
+            &agent.verified_cert_tx,
+            Some(&agent.discovery_event_tx),
+            Some(&feed),
+            post_rev_ann,
+        )
+        .await;
+        assert!(agent.contact_name_cache.get(&peer_id).await.is_none());
+
+        // Startup reconciliation removes orphan entries on disk for non-contacts.
+        let orphan = identity::AgentKeypair::generate()
+            .expect("orphan")
+            .agent_id();
+        agent
+            .contact_name_cache
+            .record_advertised_name(orphan, "OrphanPeer", peer_machine, now, now)
+            .await;
+        agent.contact_name_cache.flush().await;
+        drop(agent);
+
+        let restarted = Agent::builder()
+            .with_identity_dir(dir.path())
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .with_peer_cache_disabled()
+            .build()
+            .await
+            .expect("restarted agent builds");
+        assert!(
+            restarted.contact_name_cache.get(&orphan).await.is_none(),
+            "startup load must reconcile and purge orphan entries"
+        );
+        let on_disk = contact_names::ContactNameCache::load(
+            restarted.contact_name_cache.path().to_path_buf(),
+        );
+        assert!(on_disk.get(&orphan).await.is_none());
     }
 }

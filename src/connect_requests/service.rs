@@ -670,9 +670,18 @@ impl Agent {
     }
 
     async fn undo_connect_admission(&self, admission: crate::contacts::CardAdmission) {
-        let undone = self.contact_store.write().await.undo_admission(admission);
+        let agent_id = admission.agent_id();
+        let (undone, still_contact) = {
+            let mut store = self.contact_store.write().await;
+            let undone = store.undo_admission(admission);
+            let still_contact = store.contains(&agent_id) && !store.is_revoked(&agent_id);
+            (undone, still_contact)
+        };
         if let Err(error) = undone {
             tracing::warn!(%error, "cannot save the undone contact of a failed accept");
+        }
+        if !still_contact {
+            self.contact_name_cache.remove(&agent_id).await;
         }
     }
 

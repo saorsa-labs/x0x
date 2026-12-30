@@ -817,7 +817,8 @@ async fn own_machine_rules_restart_hint_definite_negative_busy_and_foreign_user_
     let now = unix_now();
     let now_ms = now.saturating_mul(1_000);
 
-    // 1. Certified, enrolled own daemon agent prefers MachineNames.display_name when set.
+    // 1. Certified, enrolled own daemon agent prefers MachineNames.display_name
+    //    when HarnessDirectory identifies it as the daemon agent.
     let own_kp = AgentKeypair::generate().unwrap();
     let own_machine = machine_id();
     let own_cert = AgentCertificate::issue_with_expiry(&owner, &own_kp, Some(now + 3600)).unwrap();
@@ -831,6 +832,26 @@ async fn own_machine_rules_restart_hint_definite_negative_busy_and_foreign_user_
     .await;
     daemon
         .state
+        .owner_sync
+        .as_ref()
+        .unwrap()
+        .store()
+        .mint(
+            SyncKind::HarnessDirectory,
+            &hex::encode(own_machine.0),
+            &SyncValue::HarnessDirectory {
+                machine_id: hex::encode(own_machine.0),
+                daemon_agent_id: hex::encode(own_kp.agent_id().0),
+                group_id: "harness-suite".to_string(),
+                entries: Vec::new(),
+            },
+            &owner,
+            daemon.state.agent.machine_id(),
+        )
+        .await
+        .unwrap();
+    daemon
+        .state
         .contacts
         .write()
         .await
@@ -842,6 +863,35 @@ async fn own_machine_rules_restart_hint_definite_negative_busy_and_foreign_user_
         None,
         now,
         Some(own_cert),
+    )
+    .await;
+
+    // 1b. Without HarnessDirectory, a lone own agent uses machine_name (not display_name).
+    let unknown_role_kp = AgentKeypair::generate().unwrap();
+    let unknown_role_machine = machine_id();
+    let unknown_role_cert =
+        AgentCertificate::issue_with_expiry(&owner, &unknown_role_kp, Some(now + 3600)).unwrap();
+    enroll_own_machine(
+        &daemon,
+        &owner,
+        unknown_role_machine,
+        Some("worker-box"),
+        Some("Worker Daemon"),
+    )
+    .await;
+    daemon
+        .state
+        .contacts
+        .write()
+        .await
+        .set_trust(&unknown_role_kp.agent_id(), TrustLevel::Known);
+    announce_verified(
+        &daemon,
+        unknown_role_kp.agent_id(),
+        unknown_role_machine,
+        None,
+        now,
+        Some(unknown_role_cert),
     )
     .await;
 
@@ -906,6 +956,9 @@ async fn own_machine_rules_restart_hint_definite_negative_busy_and_foreign_user_
     let own_row = find_contact(&contacts, &own_kp.agent_id());
     assert_eq!(own_row["display_name"], "Studio Daemon");
     assert_eq!(own_row["name_source"], "own_machine");
+    let unknown_role_row = find_contact(&contacts, &unknown_role_kp.agent_id());
+    assert_eq!(unknown_role_row["display_name"], "worker-box");
+    assert_eq!(unknown_role_row["name_source"], "own_machine");
     assert_eq!(
         find_contact(&contacts, &fake_own.agent_id())["name_source"],
         "hex"
@@ -958,7 +1011,14 @@ async fn own_machine_rules_restart_hint_definite_negative_busy_and_foreign_user_
     assert_eq!(row_absent["display_name"], "Studio Daemon");
     assert_eq!(row_absent["name_source"], "own_machine");
 
-    // 5. Paired DefiniteNegative: agent moved to another machine in loaded evidence -> hint REJECTED.
+    // 5. Paired DefiniteNegative: agent moved to another machine in loaded evidence ->
+    //    hint REJECTED and dropped from cache without touching any cached advertised name.
+    restarted
+        .state
+        .agent
+        .contact_name_cache()
+        .record_advertised_name(own_kp.agent_id(), "KeepMyAdv", own_machine, now, now)
+        .await;
     let other_machine_kp = MachineKeypair::generate().unwrap();
     let moved_cert = AgentCertificate::issue(&owner, &own_kp).unwrap();
     let mut moved_rec =
@@ -968,19 +1028,43 @@ async fn own_machine_rules_restart_hint_definite_negative_busy_and_foreign_user_
         .ingest(moved_rec, crate::peer_evidence::IngestSource::Hello, now_ms)
         .unwrap();
     let contacts_moved = get_contacts(&restarted).await;
-    assert_eq!(
-        find_contact(&contacts_moved, &own_kp.agent_id())["name_source"],
-        "hex"
-    );
-
-    // 6. Expired hint cert -> rejected.
-    restarted
+    let moved_row = find_contact(&contacts_moved, &own_kp.agent_id());
+    assert_eq!(moved_row["display_name"], "KeepMyAdv");
+    assert_eq!(moved_row["name_source"], "advertised");
+    let cached_after_defneg = restarted
         .state
         .agent
         .contact_name_cache()
-        .record_own_machine_hint(own_kp.agent_id(), own_machine, Some(1), now)
-        .await;
-    // Also check a fresh contact with expired hint and no evidence record.
+        .get(&own_kp.agent_id())
+        .await
+        .expect("advertised entry must remain after hint drop");
+    assert!(
+        cached_after_defneg.own_machine.is_none(),
+        "DefiniteNegative must drop the own_machine hint"
+    );
+    assert_eq!(
+        cached_after_defneg.advertised.unwrap().name,
+        "KeepMyAdv",
+        "dropping the own_machine hint must not touch the advertised name"
+    );
+    let on_disk_after_defneg = crate::contact_names::ContactNameCache::load(
+        restarted
+            .state
+            .agent
+            .contact_name_cache()
+            .path()
+            .to_path_buf(),
+    )
+    .get(&own_kp.agent_id())
+    .await
+    .expect("advertised entry must remain on disk after hint drop");
+    assert!(
+        on_disk_after_defneg.own_machine.is_none(),
+        "DefiniteNegative must persist the hint drop to disk"
+    );
+    assert_eq!(on_disk_after_defneg.advertised.unwrap().name, "KeepMyAdv");
+
+    // 6. Expired hint cert -> rejected and dropped without touching advertised name.
     let expired_hint_peer = agent_id();
     restarted
         .state
@@ -992,13 +1076,31 @@ async fn own_machine_rules_restart_hint_definite_negative_busy_and_foreign_user_
         .state
         .agent
         .contact_name_cache()
+        .record_advertised_name(expired_hint_peer, "ExpAdv", own_machine, now, now)
+        .await;
+    restarted
+        .state
+        .agent
+        .contact_name_cache()
         .record_own_machine_hint(expired_hint_peer, own_machine, Some(1), now)
         .await;
     let contacts_exp = get_contacts(&restarted).await;
     assert_eq!(
         find_contact(&contacts_exp, &expired_hint_peer)["name_source"],
-        "hex"
+        "advertised"
     );
+    let cached_after_exp = restarted
+        .state
+        .agent
+        .contact_name_cache()
+        .get(&expired_hint_peer)
+        .await
+        .expect("advertised entry must survive expired hint drop");
+    assert!(
+        cached_after_exp.own_machine.is_none(),
+        "expired own_machine hint must be dropped"
+    );
+    assert_eq!(cached_after_exp.advertised.unwrap().name, "ExpAdv");
 
     // 7. Revoked binding rejects hint.
     let rev_bind_kp = AgentKeypair::generate().unwrap();
@@ -1409,4 +1511,146 @@ async fn sanitises_user_labels_and_falls_through_when_empty_without_rewriting_st
     let fallback_row = find_contact(&contacts, &empty_after_clean);
     assert_eq!(fallback_row["display_name"], "Fallback Adv");
     assert_eq!(fallback_row["name_source"], "advertised");
+}
+
+#[tokio::test]
+async fn naming_evidence_busy_does_not_alter_dm_standing_or_dm_allowed() {
+    let (daemon, _owner) = owned_daemon().await;
+    let now = unix_now();
+    let now_ms = now.saturating_mul(1_000);
+
+    // Install a loading (Busy) evidence runtime so naming probes hit Busy.
+    let policy = Arc::new(crate::peer_evidence::RuntimePolicy::new(
+        daemon.state.agent.agent_id(),
+        daemon.state.agent.owner_trust().clone(),
+        daemon.state.agent.revocation_set(),
+    ));
+    policy.set_groups(Arc::new(|_| Some(true)));
+    let evidence_store = Arc::new(
+        crate::peer_evidence::PeerEvidenceStore::open(
+            daemon.dir.path(),
+            crate::peer_evidence::EvidenceConfig::default(),
+            policy,
+            now_ms,
+        )
+        .unwrap(),
+    );
+    let (runtime, _keep_loading) =
+        crate::peer_evidence::EvidenceRuntime::loading_store_for_test(evidence_store);
+    daemon.state.agent.owner_trust().install_evidence(&runtime);
+
+    // Add multiple Blocked contacts with no live binding (dm_standing returns
+    // Blocked without reading evidence, then naming probes evidence -> Busy)
+    // and multiple Trusted contacts with live bindings (dm_standing returns
+    // Trusted without reading evidence). Regardless of HashMap iteration order,
+    // Blocked contacts precede Trusted contacts and must never poison their
+    // dm_standing or dm_allowed.
+    let mut blocked_ids = Vec::new();
+    for _ in 0..8 {
+        let id = agent_id();
+        daemon
+            .state
+            .contacts
+            .write()
+            .await
+            .set_trust(&id, TrustLevel::Blocked);
+        blocked_ids.push(id);
+    }
+
+    let mut trusted_ids = Vec::new();
+    for _ in 0..8 {
+        let id = agent_id();
+        let m = machine_id();
+        daemon
+            .state
+            .contacts
+            .write()
+            .await
+            .set_trust(&id, TrustLevel::Trusted);
+        announce_verified(&daemon, id, m, Some("TrustedPeer"), now, None).await;
+        trusted_ids.push(id);
+    }
+
+    let contacts = get_contacts(&daemon).await;
+    for id in &blocked_ids {
+        let row = find_contact(&contacts, id);
+        assert_eq!(row["dm_standing"], "blocked");
+        assert_eq!(row["dm_allowed"], false);
+    }
+    for id in &trusted_ids {
+        let row = find_contact(&contacts, id);
+        assert_eq!(
+            row["dm_standing"], "trusted",
+            "naming Busy on a blocked contact must not flip later Trusted contact to evidence_busy"
+        );
+        assert_eq!(row["dm_allowed"], true);
+    }
+}
+
+#[tokio::test]
+async fn definite_negative_dropped_hint_does_not_revive_after_restart() {
+    let (daemon, owner) = owned_daemon().await;
+    let now = unix_now();
+
+    let own_kp = AgentKeypair::generate().unwrap();
+    let own_machine = machine_id();
+    let own_cert = AgentCertificate::issue_with_expiry(&owner, &own_kp, Some(now + 3600)).unwrap();
+    enroll_own_machine(&daemon, &owner, own_machine, Some("studio-box"), None).await;
+    daemon
+        .state
+        .contacts
+        .write()
+        .await
+        .set_trust(&own_kp.agent_id(), TrustLevel::Known);
+    announce_verified(
+        &daemon,
+        own_kp.agent_id(),
+        own_machine,
+        None,
+        now,
+        Some(own_cert),
+    )
+    .await;
+    assert_eq!(
+        find_contact(&get_contacts(&daemon).await, &own_kp.agent_id())["name_source"],
+        "own_machine"
+    );
+
+    // Move own_kp onto an unenrolled machine -> live DefiniteNegative drops the hint immediately.
+    let other_machine_kp = MachineKeypair::generate().unwrap();
+    let moved_cert = AgentCertificate::issue(&owner, &own_kp).unwrap();
+    announce_verified(
+        &daemon,
+        own_kp.agent_id(),
+        other_machine_kp.machine_id(),
+        None,
+        now + 1,
+        Some(moved_cert),
+    )
+    .await;
+
+    // GET /contacts drops the persisted hint immediately.
+    assert_eq!(
+        find_contact(&get_contacts(&daemon).await, &own_kp.agent_id())["name_source"],
+        "hex"
+    );
+    assert!(
+        daemon
+            .state
+            .agent
+            .contact_name_cache()
+            .get(&own_kp.agent_id())
+            .await
+            .is_none(),
+        "DefiniteNegative must drop the own_machine hint from cache"
+    );
+
+    // Restart with empty discovery and no evidence (Absent): the dropped hint must NOT revive.
+    let dir = daemon.dir;
+    drop(daemon.state);
+    let restarted = restart_owned_daemon(dir).await;
+    assert_eq!(
+        find_contact(&get_contacts(&restarted).await, &own_kp.agent_id())["name_source"],
+        "hex"
+    );
 }
