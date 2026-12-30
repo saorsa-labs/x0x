@@ -2,7 +2,7 @@
 
 use crate::config::Scenario;
 use crate::json::{obj, Json};
-use crate::report::Report;
+use crate::report::{Report, PEAK_LOADS};
 use std::fmt::Write;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,6 +11,8 @@ pub enum Verdict {
     Fail,
     /// The gate starts at a later step, or this run does not exercise it.
     NotApplicable,
+    /// The gate applies, but the run it compares with, or every sample, is missing.
+    NotRun,
 }
 
 impl Verdict {
@@ -19,6 +21,7 @@ impl Verdict {
             Self::Pass => "PASS",
             Self::Fail => "FAIL",
             Self::NotApplicable => "n/a",
+            Self::NotRun => "not run",
         }
     }
 }
@@ -31,9 +34,6 @@ pub struct Row {
     pub at_most: bool,
     pub verdict: Verdict,
 }
-
-/// Sampling noise allowed before a step counts as a bandwidth regression.
-const REGRESSION_SLACK: f64 = 1.02;
 
 struct Table<'a> {
     r: &'a Report,
@@ -57,6 +57,28 @@ impl Table<'_> {
         });
     }
 
+    /// A row against another run. Without that run the gate is open, not passed.
+    fn compare(&mut self, gate: &'static str, value: Option<f64>, limit: f64, on: bool) {
+        self.row(gate, value, limit, true, on);
+        if let (true, None, Some(row)) = (on, value, self.rows.last_mut()) {
+            row.verdict = Verdict::NotRun;
+        }
+    }
+
+    /// Delivery after the healing window. A fleet that did not heal in time fails it.
+    fn healed(&mut self, gate: &'static str, key: &str) {
+        let on = self.r.shocked;
+        self.row(gate, self.r.get(key), 0.9999, false, on);
+        let late = self.r.get("topology.heal_s").is_none_or(|s| s > 60.0);
+        if let (true, Some(row)) = (on, self.rows.last_mut()) {
+            if late {
+                row.verdict = Verdict::Fail;
+            } else if row.value.is_none() {
+                row.verdict = Verdict::NotRun;
+            }
+        }
+    }
+
     fn max(&mut self, gate: &'static str, key: &str, limit: f64, on: bool) {
         self.row(gate, self.r.get(key), limit, true, on);
     }
@@ -76,7 +98,7 @@ fn full_ceiling(n: usize) -> f64 {
 }
 
 /// `previous` is the prior rollout step at the same N, loss and seed; `at_1k` is the
-/// same step at N = 1k. Gates that need them are n/a without them.
+/// same step at N = 1k. Gates that need them show `not run` without them.
 pub fn evaluate(r: &Report, previous: Option<&Report>, at_1k: Option<&Report>) -> Vec<Row> {
     let step = r.step();
     let churn = r.churned();
@@ -115,11 +137,31 @@ pub fn evaluate(r: &Report, previous: Option<&Report>, at_1k: Option<&Report>) -
     t.min("DM delivery, clean", "dm.delivery", 1.0, clean);
     t.min("App delivery <= 30 s, churn", "app.delivery", 0.9999, churn);
     t.min("DM delivery <= 30 s, churn", "dm.delivery", 0.9999, churn);
+    t.healed(
+        "App delivery after the healing window",
+        "app.delivery_after_healing",
+    );
     t.min(
-        "Revocation delivery <= 30 s",
+        "App delivery <= 30 s, legacy nodes",
+        "app.delivery_legacy",
+        0.9999,
+        r.cfg.legacy_fraction > 0.0,
+    );
+    t.min(
+        "Revocation delivery, clean",
+        "revocation.delivery",
+        1.0,
+        clean,
+    );
+    t.min(
+        "Revocation delivery <= 30 s, churn",
         "revocation.delivery",
         0.9999,
-        true,
+        churn,
+    );
+    t.healed(
+        "Revocation delivery after the healing window",
+        "revocation.delivery_after_healing",
     );
     t.max(
         "App latency p95, Full (ms)",
@@ -145,7 +187,12 @@ pub fn evaluate(r: &Report, previous: Option<&Report>, at_1k: Option<&Report>) -
         2_000.0,
         true,
     );
-    let copies = if churn { 2.0 } else { 1.5 };
+    // Only the N = 100k column of SIM-PLAN relaxes this limit, and only under churn.
+    let copies = if churn && r.cfg.n >= 100_000 {
+        2.0
+    } else {
+        1.5
+    };
     t.max(
         "True copies per message, Full",
         "copies.app_full",
@@ -194,6 +241,17 @@ pub fn evaluate(r: &Report, previous: Option<&Report>, at_1k: Option<&Report>) -
         60_000.0,
         churn,
     );
+    for (gate, key) in [
+        "Peak 60 s uplink load, Full",
+        "Peak 60 s uplink load, Leaf",
+        "Peak 60 s verify load, Full",
+        "Peak 60 s verify load, Leaf",
+    ]
+    .into_iter()
+    .zip(PEAK_LOADS)
+    {
+        t.max(gate, key, 1.0, true);
+    }
     t.max(
         "Plane A connections, Full (max)",
         "conn.a_full_max",
@@ -219,10 +277,16 @@ pub fn evaluate(r: &Report, previous: Option<&Report>, at_1k: Option<&Report>) -
         s2,
     );
     t.max(
-        "Partitions before the shock (max)",
+        "Partitions outside the healing window (max)",
         "topology.partitions_max",
         0.0,
         true,
+    );
+    t.max(
+        "Leaves without a live relay outside the healing window (max)",
+        "topology.orphan_leaves_max",
+        0.0,
+        s2,
     );
     t.max(
         "Heal after 30% Full crash (s)",
@@ -243,38 +307,26 @@ pub fn evaluate(r: &Report, previous: Option<&Report>, at_1k: Option<&Report>) -
         0.99,
         s3,
     );
+    t.min(
+        "Revocations held by a live anchor",
+        "dht.anchor_revocations",
+        1.0,
+        s3 && r.cfg.n >= 100_000,
+    );
     let staged = s1 && !s4;
     for (gate, key) in [
         ("Leaf idle vs previous step (ratio)", "leaf.idle_all"),
-        ("Full idle vs previous step (ratio)", "full.idle_all"),
+        ("Full idle vs previous step (ratio)", "all_full.idle_all"),
     ] {
         let ratio = previous.and_then(|p| Some(r.get(key)? / p.get(key)?));
-        t.row(
-            gate,
-            ratio,
-            REGRESSION_SLACK,
-            true,
-            staged && ratio.is_some(),
-        );
+        t.compare(gate, ratio, 1.0, staged);
     }
     let ratio = |key: &str| at_1k.and_then(|b| Some(r.get(key)? / b.get(key)?));
     let big = s4 && r.cfg.n >= 100_000;
     let leaf = ratio("leaf.idle_plan").map(|v| (v - 1.0).abs());
-    t.row(
-        "Leaf idle, deviation from N=1k",
-        leaf,
-        0.10,
-        true,
-        big && leaf.is_some(),
-    );
-    let full = ratio("full.idle_excl_service");
-    t.row(
-        "Full idle vs N=1k (ratio)",
-        full,
-        2.0,
-        true,
-        big && full.is_some(),
-    );
+    t.compare("Leaf idle, deviation from N=1k", leaf, 0.10, big);
+    let full = ratio("all_full.idle_excl_service");
+    t.compare("Full idle vs N=1k (ratio)", full, 2.0, big);
     t.rows
 }
 
@@ -301,6 +353,16 @@ pub fn markdown(r: &Report, rows: &[Row]) -> String {
         r.trace_hash,
         r.events
     );
+    if r.saturated() {
+        s.push_str("**Saturated:** a node was offered more work in a minute than it can do.\n\n");
+    }
+    let warm = c.window_us().0 as f64 / 1e6;
+    if let Some(gap) = r.get("sampling.max_gap_s").filter(|g| *g >= warm) {
+        let _ = writeln!(
+            s,
+            "**Sparse sampling:** {gap:.0} s between samples of a topic; warmup is {warm} s.\n"
+        );
+    }
     s.push_str("| Gate | Value | Limit | Result |\n|---|---|---|---|\n");
     for row in rows {
         let _ = writeln!(
@@ -434,10 +496,92 @@ mod tests {
             verdict(&evaluate(&same, Some(&prev), None), gate),
             Verdict::Pass
         );
+        assert_eq!(verdict(&evaluate(&same, None, None), gate), Verdict::NotRun);
+    }
+
+    #[test]
+    fn full_regression_gate_covers_fleets_of_relay_fulls_only() {
+        let at = |step, idle| {
+            let v = [("relay_full.idle_all", idle), ("all_full.idle_all", idle)];
+            report(step, 1_000, Faults::Churn, &v)
+        };
+        let (prev, now) = (at(Scenario::Step1, 100.0), at(Scenario::Step2, 101.0));
         assert_eq!(
-            verdict(&evaluate(&same, None, None), gate),
-            Verdict::NotApplicable
+            verdict(
+                &evaluate(&now, Some(&prev), None),
+                "Full idle vs previous step (ratio)"
+            ),
+            Verdict::Fail
         );
+    }
+
+    #[test]
+    fn full_copies_limit_relaxes_only_at_100k_under_churn() {
+        let gate = "True copies per message, Full";
+        let at = |n, faults| {
+            let r = report(Scenario::Step2, n, faults, &[("copies.app_full", 1.8)]);
+            verdict(&evaluate(&r, None, None), gate)
+        };
+        assert_eq!(at(10_000, Faults::Churn), Verdict::Fail);
+        assert_eq!(at(100_000, Faults::Churn), Verdict::Pass);
+        assert_eq!(at(100_000, Faults::Clean), Verdict::Fail);
+    }
+
+    #[test]
+    fn clean_revocation_delivery_must_be_complete() {
+        let v = [("revocation.delivery", 0.99995)];
+        let at = |f| evaluate(&report(Scenario::Step2, 100, f, &v), None, None);
+        assert_eq!(
+            verdict(&at(Faults::Clean), "Revocation delivery, clean"),
+            Verdict::Fail
+        );
+        assert_eq!(
+            verdict(&at(Faults::Churn), "Revocation delivery <= 30 s, churn"),
+            Verdict::Pass
+        );
+    }
+
+    #[test]
+    fn overload_fails_whatever_the_delivery() {
+        let gate = "Peak 60 s uplink load, Full";
+        let at = |load| {
+            let v = [("peak.full.uplink_load", load), ("app.delivery", 1.0)];
+            let r = report(Scenario::Step2, 1_000, Faults::Churn, &v);
+            let rows = evaluate(&r, None, None);
+            assert_eq!(markdown(&r, &rows).contains("Saturated"), load > 1.0);
+            verdict(&rows, gate)
+        };
+        assert_eq!(at(0.99), Verdict::Pass);
+        assert_eq!(at(1.01), Verdict::Fail);
+    }
+
+    #[test]
+    fn delivery_after_healing_needs_samples_and_a_healed_overlay() {
+        let gate = "App delivery after the healing window";
+        let at = |heal, delivery: Option<f64>| {
+            let mut v = vec![("topology.heal_s", heal)];
+            v.extend(delivery.map(|d| ("app.delivery_after_healing", d)));
+            let r = report(Scenario::Step2, 100, Faults::Shock, &v);
+            verdict(&evaluate(&r, None, None), gate)
+        };
+        assert_eq!(at(20.0, Some(1.0)), Verdict::Pass);
+        assert_eq!(at(20.0, Some(0.99)), Verdict::Fail);
+        assert_eq!(at(20.0, None), Verdict::NotRun);
+        assert_eq!(at(61.0, Some(1.0)), Verdict::Fail);
+        let unhealed = report(Scenario::Step2, 100, Faults::Shock, &[]);
+        let rows = evaluate(&unhealed, None, None);
+        assert_eq!(verdict(&rows, gate), Verdict::Fail);
+    }
+
+    #[test]
+    fn legacy_delivery_is_gated_only_in_a_mixed_fleet() {
+        let gate = "App delivery <= 30 s, legacy nodes";
+        let v = [("app.delivery_legacy", 0.9)];
+        let mut r = report(Scenario::Step2, 100, Faults::Churn, &v);
+        let rows = evaluate(&r, None, None);
+        assert_eq!(verdict(&rows, gate), Verdict::NotApplicable);
+        r.cfg.legacy_fraction = 0.3;
+        assert_eq!(verdict(&evaluate(&r, None, None), gate), Verdict::Fail);
     }
 
     #[test]

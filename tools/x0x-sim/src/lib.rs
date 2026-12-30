@@ -12,9 +12,11 @@ pub mod gates;
 pub mod gossip;
 pub mod json;
 pub mod metrics;
+pub mod queue;
 pub mod report;
 pub mod rng;
 pub mod sim;
+pub mod upload;
 
 /// Runs one configuration to completion.
 pub fn simulate(cfg: config::Config) -> report::Report {

@@ -104,6 +104,8 @@ fn sampled_floods_keep_byte_totals_close_to_a_full_run() {
         let mut c = quick(Scenario::Baseline, 100);
         c.faults = Faults::Clean;
         c.event_budget = budget;
+        // Revocation floods are never sampled and would hide the reduction.
+        c.work.revocations = 0;
         let r = simulate(c);
         (
             get(&r, "leaf.tx.identity"),
@@ -111,7 +113,7 @@ fn sampled_floods_keep_byte_totals_close_to_a_full_run() {
         )
     };
     let (exact, all) = leaf(1e9);
-    let (estimate, few) = leaf(3e6);
+    let (estimate, few) = leaf(6e5);
     assert!(few < all / 2.0);
     assert!(
         (estimate / exact - 1.0).abs() < 0.15,
@@ -139,10 +141,180 @@ fn accept_changes_nothing_and_send_shrinks_frames() {
 
 #[test]
 fn single_sig_send_starves_legacy_nodes_in_a_mixed_fleet() {
-    let mut c = quick(Scenario::Step2, 100);
-    c.single_sig = SingleSig::Send;
+    let run = |mode| {
+        let mut c = quick(Scenario::Step2, 100);
+        c.single_sig = mode;
+        c.legacy_fraction = 0.3;
+        simulate(c)
+    };
+    let (off, send) = (run(SingleSig::Off), run(SingleSig::Send));
+    assert_eq!(get(&off, "single_sig_unservable"), 0.0);
+    assert!(get(&send, "single_sig_unservable") > 0.0);
+    // The legacy nodes never strip a frame themselves, so signed copies still travel.
+    assert!(get(&send, "app.delivery_legacy") > 0.5);
+}
+
+#[test]
+fn legacy_leaves_keep_their_links_and_floods_in_a_bounded_fleet() {
+    let mut c = quick(Scenario::Step2, 200);
+    c.faults = Faults::Clean;
+    c.loss = 0.0;
+    c.legacy_fraction = 0.4;
+    let r = simulate(c);
+    let (old, new) = (
+        get(&r, "legacy_leaf.tx.identity"),
+        get(&r, "leaf.tx.identity"),
+    );
+    assert!(old > 2.0 * new, "{old} vs {new}");
+    assert_eq!(get(&r, "app.delivery"), 1.0);
+    assert!(get(&r, "conn.a_full_max") <= 12.0);
+}
+
+/// Runs one configuration per seed at each sampled fraction of background floods.
+fn at_fractions(base: &Config, seeds: u64, fractions: &[f64]) -> Vec<Vec<Report>> {
+    std::thread::scope(|scope| {
+        let jobs: Vec<Vec<_>> = fractions
+            .iter()
+            .map(|&p| {
+                (1..=seeds)
+                    .map(|seed| {
+                        let mut c = base.clone();
+                        c.seed = seed;
+                        c.sample_fraction = Some(p);
+                        scope.spawn(move || simulate(c))
+                    })
+                    .collect()
+            })
+            .collect();
+        jobs.into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|j| j.join().expect("simulated"))
+                    .collect()
+            })
+            .collect()
+    })
+}
+
+fn mean(runs: &[Report], key: &str) -> f64 {
+    runs.iter().map(|r| get(r, key)).sum::<f64>() / runs.len() as f64
+}
+
+/// Waking results with the same seeds must agree whatever part of the background floods
+/// is simulated: revocation topics and lifecycle draws never depend on it.
+fn assert_waking_invariant(base: &Config, seeds: u64) {
+    let runs = at_fractions(base, seeds, &[1.0, 0.1, 0.01]);
+    let name = base.scenario.name();
+    for sampled in &runs[1..] {
+        for (a, b) in runs[0].iter().zip(sampled) {
+            // The lifecycle is the same event for event.
+            for key in ["conn.d_full_mean", "conn.a_full_mean"] {
+                assert_eq!(a.get(key), b.get(key), "{name} {key}");
+            }
+            let wakes = |r: &Report| {
+                get(r, "revocation.waking_samples") + get(r, "revocation.waking_ended_before_60s")
+            };
+            let (x, y) = (wakes(a), wakes(b));
+            assert!((x - y).abs() <= 0.02 * x + 3.0, "{name} wakes {x} {y}");
+        }
+        for (key, slack_ms) in [
+            ("revocation.waking_p50_ms", 500.0),
+            ("revocation.waking_p95_ms", 4_000.0),
+            ("revocation.waking_p99_ms", 8_000.0),
+        ] {
+            let (a, b) = (mean(&runs[0], key), mean(sampled, key));
+            println!("{name} N={} {key}: exact {a:.0} sampled {b:.0}", base.n);
+            assert!((a - b).abs() <= 0.25 * a + slack_ms, "{name} {key} {a} {b}");
+        }
+    }
+}
+
+#[test]
+fn waking_revocation_does_not_depend_on_flood_sampling() {
+    for s in [Scenario::P0p1, Scenario::Step2] {
+        let mut c = quick(s, 1_000);
+        c.faults = Faults::Churn;
+        c.work.revocations = 12;
+        assert_waking_invariant(&c, 2);
+    }
+}
+
+#[test]
+fn waking_revocation_in_a_mixed_fleet_does_not_depend_on_flood_sampling() {
+    let mut c = quick(Scenario::Step2, 300);
+    c.faults = Faults::Churn;
     c.legacy_fraction = 0.3;
-    assert!(get(&simulate(c), "single_sig_unservable") > 0.0);
+    c.work.revocations = 12;
+    assert_waking_invariant(&c, 4);
+}
+
+#[test]
+fn sampled_floods_keep_the_latency_of_a_full_run() {
+    let mut c = quick(Scenario::Baseline, 150);
+    c.minutes = 40;
+    let runs = at_fractions(&c, 6, &[1.0, 0.1]);
+    for key in ["app.latency_leaf_p95_ms", "app.latency_full_p95_ms"] {
+        let (a, b) = (mean(&runs[0], key), mean(&runs[1], key));
+        println!("{key}: exact {a} sampled {b}");
+        assert!((b / a - 1.0).abs() < 0.20, "{key} {a} {b}");
+    }
+}
+
+#[test]
+fn sampled_overload_still_breaks_delivery() {
+    let mut c = quick(Scenario::Step2, 200);
+    c.event_budget = 1e6;
+    c.work.caps_request_per_node = 20_000.0;
+    let r = simulate(c);
+    assert!(get(&r, "all_full.uplink_load") > 1.0);
+    assert!(get(&r, "peak.full.uplink_load") > 1.0);
+    assert!(r.saturated());
+    assert!(get(&r, "app.delivery") < 0.9);
+}
+
+#[test]
+fn delivery_after_the_healing_window_is_reported() {
+    let mut c = quick(Scenario::Step2, 200);
+    c.minutes = 40;
+    c.work.app_messages = 120;
+    c.faults = Faults::Shock;
+    let r = simulate(c.clone());
+    for key in [
+        "app.delivery_healing",
+        "app.delivery_after_healing",
+        "dm.delivery_before",
+        "dm.delivery_healing",
+        "dm.delivery_after_healing",
+        "app.latency_healing_p95_ms",
+    ] {
+        assert!(get(&r, key) > 0.5, "{key}");
+    }
+    c.faults = Faults::Churn;
+    assert!(simulate(c).get("app.delivery_after_healing").is_none());
+}
+
+#[test]
+fn cost_per_leaf_does_not_drop_because_leases_move_in_a_crash() {
+    let cost = |faults| {
+        let mut c = quick(Scenario::Step4, 300);
+        c.minutes = 40;
+        c.faults = faults;
+        get(&simulate(c), "full.cost_per_leaf")
+    };
+    let ratio = cost(Faults::Shock) / cost(Faults::Churn);
+    assert!((0.9..1.25).contains(&ratio), "{ratio}");
+}
+
+#[test]
+fn one_dht_key_per_subject_halves_the_refresh_cost() {
+    let dht = |split| {
+        let mut c = quick(Scenario::Step4, 200);
+        c.faults = Faults::Clean;
+        c.split_subjects = split;
+        get(&simulate(c), "leaf.tx.dht")
+    };
+    let ratio = dht(true) / dht(false);
+    assert!((1.7..2.1).contains(&ratio), "{ratio}");
 }
 
 #[test]
@@ -165,5 +337,46 @@ fn ring_closest_matches_a_full_sort() {
         all.sort_unstable();
         let want: Vec<u32> = all.iter().take(20).map(|x| x.1).collect();
         assert_eq!(ring.closest(key, 20), want);
+    }
+}
+
+#[test]
+fn t1_leaves_degrade_in_lockstep_rounds_and_never_without_a_cap() {
+    let mut c = Config::t1(false);
+    let capped = simulate(c.clone());
+    c.leaf_cap_bytes_per_s = 0.0;
+    let open = simulate(c);
+    assert_eq!(get(&open, "leaf.degraded_forwards"), 0.0);
+    assert!(get(&capped, "leaf.degraded_forwards") > 0.0);
+    // Two 600 s rounds of four heartbeat topics from the 44 other nodes.
+    assert_eq!(get(&capped, "leaf.unique_messages"), 352.0);
+}
+
+#[test]
+fn an_empty_store_publishes_no_snapshot() {
+    let mut c = quick(Scenario::Baseline, 60);
+    c.work.revocations = 0;
+    let r = simulate(c.clone());
+    assert_eq!(get(&r, "leaf.app_tx.revocation"), 0.0);
+    c.work.revoked_before = true;
+    assert!(get(&simulate(c), "leaf.app_tx.revocation") > 0.0);
+}
+
+#[test]
+fn step4_retires_presence_beacons() {
+    let presence = |s| get(&simulate(quick(s, 80)), "leaf.tx.presence");
+    assert!(presence(Scenario::Step3) > 100.0);
+    assert_eq!(presence(Scenario::Step4), 0.0);
+}
+
+#[test]
+fn udp_bytes_exceed_application_bytes() {
+    let r = simulate(quick(Scenario::Step2, 80));
+    for node in ["leaf", "full"] {
+        for dir in ["tx", "rx"] {
+            let app = get(&r, &format!("{node}.app_{dir}.total"));
+            let udp = get(&r, &format!("{node}.{dir}.total"));
+            assert!(app > 0.0 && udp > 1.03 * app, "{node} {dir} {udp} {app}");
+        }
     }
 }

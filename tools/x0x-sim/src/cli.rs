@@ -1,6 +1,7 @@
 //! Command line: `run`, `sweep`, `calibrate` and `partitions`.
 
 use crate::config::{Config, Faults, Scenario, SingleSig};
+use crate::frames::MS;
 use crate::gates::{self, Verdict};
 use crate::json::{obj, Json};
 use crate::metrics::{CLASS_NAMES, IDLE_CLASSES};
@@ -18,7 +19,7 @@ x0x-sim <command> [options]
 
   run         one simulation; writes metrics.json and gates.md
   sweep       scenarios x N x loss x seeds; writes summary.md and summary.json
-  calibrate   N=45 live-network profile against measured values
+  calibrate   N=45 profiles against measured values: T1 clean, T1 netem, live network
   partitions  overlay connectivity and 30% crash healing across many seeds
 
 Common options
@@ -34,8 +35,14 @@ Common options
   --budget E       event budget for background floods (default 60e6)
   --jobs J         parallel simulations in sweep and partitions
   --out DIR        output directory
-  --calibrate FILE measured values for `calibrate` (and for `run`)
+  --profile P      calibrate only t1-base45, t1-netem45 or xx315 (default all)
+  --calibrate FILE other measured values for the chosen --profile (default xx315)
+  --leaf-cap B     Leaf upload cap in B/s, 0 for none (default 125000; xx315 250000)
+  --ihave-flush-ms M  longest IHAVE flush delay on Normal topics (default 100)
   --dht-via-relay  what-if: Leaves publish DHT records through their relay
+  --split-subjects sensitivity: agent and machine records have separate DHT keys
+  --app-messages K probes per run on the application topic (default 120)
+  --soak           workload of a fresh test fleet, to compare with the T1 soak
   --retire-cards   what-if: Step 4 also retires x0x.discovery.groups
 ";
 
@@ -56,6 +63,12 @@ struct Args {
     targets: Option<PathBuf>,
     dht_via_relay: bool,
     retire_cards: bool,
+    split_subjects: bool,
+    soak: bool,
+    app_messages: Option<usize>,
+    profile: Option<String>,
+    leaf_cap: Option<f64>,
+    ihave_flush_ms: Option<u64>,
 }
 
 fn list<T, E: ToString>(v: &str, f: impl Fn(&str) -> Result<T, E>) -> Result<Vec<T>, String> {
@@ -98,12 +111,26 @@ impl Args {
             targets: None,
             dht_via_relay: false,
             retire_cards: false,
+            split_subjects: false,
+            soak: false,
+            app_messages: None,
+            profile: None,
+            leaf_cap: None,
+            ihave_flush_ms: None,
         };
         let mut it = argv.iter();
         while let Some(key) = it.next() {
             match key.as_str() {
                 "--dht-via-relay" => {
                     a.dht_via_relay = true;
+                    continue;
+                }
+                "--soak" => {
+                    a.soak = true;
+                    continue;
+                }
+                "--split-subjects" => {
+                    a.split_subjects = true;
                     continue;
                 }
                 "--retire-cards" => {
@@ -126,6 +153,10 @@ impl Args {
                 "--seeds" => a.seeds = Some(int()?.max(1)),
                 "--minutes" => a.minutes = Some(int()?),
                 "--budget" => a.budget = Some(v.parse().map_err(|_| "bad --budget")?),
+                "--app-messages" => a.app_messages = Some(int()? as usize),
+                "--profile" => a.profile = Some(v.clone()),
+                "--leaf-cap" => a.leaf_cap = Some(v.parse().map_err(|_| "bad --leaf-cap")?),
+                "--ihave-flush-ms" => a.ihave_flush_ms = Some(int()?.max(1)),
                 "--jobs" => a.jobs = int()?.max(1) as usize,
                 "--out" => a.out = PathBuf::from(v),
                 "--calibrate" => a.targets = Some(PathBuf::from(v)),
@@ -143,6 +174,19 @@ impl Args {
         c.legacy_fraction = self.legacy;
         c.dht_via_relay = self.dht_via_relay;
         c.retire_cards = self.retire_cards;
+        c.split_subjects = self.split_subjects;
+        if self.soak {
+            c.use_soak_workload();
+        }
+        if let Some(k) = self.app_messages {
+            c.work.app_messages = k;
+        }
+        if let Some(b) = self.leaf_cap {
+            c.leaf_cap_bytes_per_s = b;
+        }
+        if let Some(ms) = self.ihave_flush_ms {
+            c.ihave_flush = ms * MS;
+        }
         if let Some(f) = self.full {
             c.full_fraction = f;
         }
@@ -244,32 +288,45 @@ fn run(a: &Args) -> Result<(), String> {
 }
 
 fn calibration(a: &Args) -> Result<(), String> {
-    let text = match &a.targets {
-        Some(p) => std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?,
-        None => include_str!("../calibration/xx315.json").to_string(),
+    let wanted = match (&a.profile, &a.targets) {
+        (Some(p), _) => Some(p.as_str()),
+        (None, Some(_)) => Some("xx315"),
+        (None, None) => None,
     };
-    let targets = Json::parse(&text)?;
-    let mut configs = Vec::new();
-    for i in 0..a.seeds.unwrap_or(5) {
-        let mut c = Config::calibration();
-        a.apply(&mut c)?;
-        c.seed = a.seed + i;
-        configs.push(c);
+    let mut profiles = calibrate::PROFILES.to_vec();
+    profiles.retain(|p| wanted.is_none_or(|w| w == p.0));
+    if profiles.is_empty() {
+        return Err(format!("unknown profile {}", wanted.unwrap_or_default()));
     }
-    let reports = run_all(configs, a.jobs);
-    let lines = calibrate::compare(&reports, &targets)?;
-    let table = calibrate::markdown(&lines);
-    write(&a.out.join("calibration.md"), &table)?;
-    let runs = Json::Arr(reports.iter().map(Report::json).collect());
-    let j = obj(vec![("lines", calibrate::json(&lines)), ("runs", runs)]);
-    write(&a.out.join("calibration.json"), &j.render())?;
-    println!("\n{table}");
-    let missed = lines.iter().filter(|l| l.within() == Some(false)).count();
-    println!(
-        "{} of {} metrics within ±20%",
-        lines.len() - missed,
-        lines.len()
-    );
+    for (name, config, text) in profiles {
+        let text = match &a.targets {
+            Some(p) => std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?,
+            None => text.to_string(),
+        };
+        let targets = Json::parse(&text)?;
+        let mut configs = Vec::new();
+        for i in 0..a.seeds.unwrap_or(5) {
+            let mut c = config();
+            a.apply(&mut c)?;
+            c.seed = a.seed + i;
+            configs.push(c);
+        }
+        let reports = run_all(configs, a.jobs);
+        let result = calibrate::compare(&reports, &targets)?;
+        let table = calibrate::markdown(&result);
+        write(&a.out.join(format!("calibration-{name}.md")), &table)?;
+        let runs = Json::Arr(reports.iter().map(Report::json).collect());
+        let j = obj(vec![("lines", calibrate::json(&result)), ("runs", runs)]);
+        let file = a.out.join(format!("calibration-{name}.json"));
+        write(&file, &j.render())?;
+        println!("\n## {name}\n\n{table}");
+        for (label, all) in [("emergent", false), ("all", true)] {
+            let lines = result.lines.iter();
+            let of: Vec<_> = lines.filter(|l| all || l.basis == "emergent").collect();
+            let hit = of.iter().filter(|l| l.within() == Some(true)).count();
+            println!("{name}: {hit} of {} {label} metrics within ±20%", of.len());
+        }
+    }
     Ok(())
 }
 
@@ -331,13 +388,28 @@ fn sweep(a: &Args) -> Result<(), String> {
     Ok(())
 }
 
-const COLUMNS: [(&str, &str); 15] = [
+const COLUMNS: [(&str, &str); 30] = [
     ("Leaf idle", "leaf.idle_plan"),
+    ("Leaf idle TX", "leaf.tx.idle_plan"),
+    ("Leaf idle RX", "leaf.rx.idle_plan"),
+    ("Leaf injected rev", "leaf.injected"),
     ("Leaf idle + groups/cards", "leaf.idle_all"),
     ("Full idle excl.", "full.idle_excl_service"),
     ("Full idle + groups/cards", "full.idle_all"),
+    ("Full idle TX", "all_full.tx.idle_plan"),
+    ("Full idle RX", "all_full.rx.idle_plan"),
+    ("Full uplink load", "all_full.uplink_load"),
+    ("Full verify load", "all_full.verify_load"),
+    ("Full peak uplink", "peak.full.uplink_load"),
+    ("Full peak verify", "peak.full.verify_load"),
+    ("Full peak uplink backlog ms", "peak.full.uplink_backlog_ms"),
+    ("Leaf peak uplink", "peak.leaf.uplink_load"),
+    ("Leaf peak uplink backlog ms", "peak.leaf.uplink_backlog_ms"),
     ("Per leaf", "full.cost_per_leaf"),
     ("App delivery", "app.delivery"),
+    ("App healing", "app.delivery_healing"),
+    ("App after healing", "app.delivery_after_healing"),
+    ("DM delivery", "dm.delivery"),
     ("Leaf p95 ms", "app.latency_leaf_p95_ms"),
     ("Copies Full", "copies.app_full"),
     ("Copies Leaf", "copies.app_leaf"),
@@ -355,8 +427,8 @@ fn summary(reports: &[Report], rows: &[Vec<gates::Row>]) -> String {
     for (name, _) in COLUMNS {
         let _ = write!(s, " {name} |");
     }
-    s.push_str(" Gates failed |\n|---|---|---|");
-    s.push_str(&"---|".repeat(COLUMNS.len() + 1));
+    s.push_str(" Saturated seeds | Gates failed / open |\n|---|---|---|");
+    s.push_str(&"---|".repeat(COLUMNS.len() + 2));
     s.push('\n');
     let key = |r: &Report| (r.cfg.scenario, r.cfg.n, r.cfg.loss.to_bits());
     let mut groups: Vec<_> = reports.iter().map(key).collect();
@@ -377,7 +449,12 @@ fn summary(reports: &[Report], rows: &[Vec<gates::Row>]) -> String {
             let _ = write!(s, " {} |", gates::format_value(mean));
         }
         let mut failed: Vec<(&str, usize)> = Vec::new();
+        let mut open = 0;
         for &i in &runs {
+            open += rows[i]
+                .iter()
+                .filter(|r| r.verdict == Verdict::NotRun)
+                .count();
             for row in rows[i].iter().filter(|r| r.verdict == Verdict::Fail) {
                 match failed.iter_mut().find(|f| f.0 == row.gate) {
                     Some(f) => f.1 += 1,
@@ -385,7 +462,9 @@ fn summary(reports: &[Report], rows: &[Vec<gates::Row>]) -> String {
                 }
             }
         }
-        let _ = writeln!(s, " {} |", failed.len());
+        let hot = runs.iter().filter(|&&i| reports[i].saturated()).count();
+        let open = open / runs.len();
+        let _ = writeln!(s, " {hot} of {} | {} / {open} |", runs.len(), failed.len());
         if !failed.is_empty() {
             let _ = writeln!(failures, "\n**{} N={} loss={loss}%**\n", g.0.name(), g.1);
             for (gate, k) in failed {
@@ -449,21 +528,24 @@ fn partitions(a: &Args) -> Result<(), String> {
     }
     let reports = run_all(configs, a.jobs);
     let mut md = String::from(
-        "| N | Seeds | Seeds with a partition | Unhealed | Worst heal s |\n|---|---|---|---|---|\n",
+        "| N | Seeds | Seeds with a partition | Seeds with an orphan Leaf | Unhealed | Worst heal s |\n\
+         |---|---|---|---|---|---|\n",
     );
     let mut sizes: Vec<usize> = reports.iter().map(|r| r.cfg.n).collect();
     sizes.dedup();
     for n in sizes {
         let of: Vec<&Report> = reports.iter().filter(|r| r.cfg.n == n).collect();
-        let split = of
-            .iter()
-            .filter(|r| r.get("topology.partitions_max").unwrap_or(0.0) > 0.0)
-            .count();
+        let hit = |key: &str| {
+            let seen = of.iter().filter(|r| r.get(key).unwrap_or(0.0) > 0.0);
+            seen.count()
+        };
+        let split = hit("topology.partitions_max");
+        let orphans = hit("topology.orphan_leaves_max");
         let heal: Vec<f64> = of.iter().filter_map(|r| r.get("topology.heal_s")).collect();
         let worst = heal.iter().copied().fold(0.0, f64::max);
         let _ = writeln!(
             md,
-            "| {n} | {} | {split} | {} | {worst} |",
+            "| {n} | {} | {split} | {orphans} | {} | {worst} |",
             of.len(),
             of.len() - heal.len()
         );

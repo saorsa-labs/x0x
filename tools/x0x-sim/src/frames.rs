@@ -27,8 +27,10 @@ pub const SGPX_HINT: u64 = 112;
 pub const CONTROL_OP: u64 = 75;
 /// `[M]` 28,284,876 B / 37,731 anti-entropy messages on M5.
 pub const ANTI_ENTROPY: u64 = 750;
-/// `[A]` SWIM ping or ack; shuffle entry without a hint.
-pub const SWIM_MSG: u64 = 60;
+/// `[M]` SWIM ping or ack: T1 Leaves send 1,950 B of membership traffic per minute at
+/// about six messages per second. The datagram overhead comes on top.
+pub const SWIM_MSG: u64 = 5;
+/// `[A]` Shuffle entry without a hint.
 pub const SHUFFLE_ENTRY: u64 = 34;
 /// `[A]` Small request or reply: lease, sync, pull, ack.
 pub const SMALL_RPC: u64 = 100;
@@ -40,6 +42,15 @@ pub const APP_INNER: u64 = 4_500;
 /// `[A]` Datagram payload and per-datagram QUIC header + AEAD overhead.
 pub const DATAGRAM: u64 = 1_200;
 pub const DATAGRAM_OVERHEAD: u64 = 40;
+/// `[A]` QUIC acknowledges every second datagram with a packet of its own.
+pub const ACK_BYTES: f64 = 45.0 / 2.0;
+/// `[M]` One presence beacon: T1 sends 237,248 B to 44 peers per round. `[C]` Every 60 s
+/// to every peer; Step 4 retires it.
+pub const BEACON: u64 = 5_392;
+/// `[M]` Signed `KEY_CACHE_CONTROL` frame, and how many a node returns per gossip payload
+/// it receives: 85 for 375 in T1 base45, 185 for 1,131 in netem45, mean of the two ratios.
+pub const KEY_CACHE_CONTROL: u64 = 5_440;
+pub const KEY_CACHE_PER_PAYLOAD: f64 = 0.196;
 /// `[A]` QUIC handshake with ML-KEM-768 and mutual raw ML-DSA-65 keys: a padded
 /// two-datagram ClientHello plus client key+sig, against ciphertext plus server key+sig.
 pub const HANDSHAKE_CLIENT: u64 = 2_400 + OUTER_SIG;
@@ -55,12 +66,22 @@ pub const VERIFY_WORKERS: u64 = 2;
 /// `[C]` PlumTree constants.
 pub const GRAFT_PRIMARY: u64 = 80 * MS;
 pub const GRAFT_FALLBACK: u64 = 120 * MS;
-pub const COALESCE_NORMAL: u64 = 300 * MS;
+/// `IHAVE_FLUSH_INTERVAL_MS`. The crate uses it for sessions without Wave 2 control
+/// frames; `WAVE2_NORMAL_COALESCE_INTERVAL` is 300 ms. The team settled on 100 ms for the
+/// model, and `--ihave-flush-ms 300` measures the difference.
+pub const COALESCE_NORMAL: u64 = 100 * MS;
 pub const COALESCE_CRITICAL: u64 = 20 * MS;
 pub const MAINTAIN: u64 = 30 * SEC;
+/// `DUPLICATE_PRUNE_BACKOFF`: no graft of a pruned peer for this long.
+pub const PRUNE_BACKOFF: u64 = 10 * SEC;
+/// A duplicate triggers at most one wire PRUNE per peer in this time.
+pub const WIRE_PRUNE_EVERY: u64 = SEC;
 pub const D_LAZY: usize = 6;
-pub const FULL_EAGER_MIN: usize = 6;
-pub const FULL_EAGER_MAX: usize = 12;
+/// `[C]` x0x installs `FULL_EAGER_DEGREE_CEILING = 3` (`src/gossip/pubsub.rs`), below the
+/// 6 to 12 of saorsa-gossip-pubsub 0.7.12 and 0.7.13. The crate refills to `6.min(ceiling)`
+/// and refuses a GRAFT at the ceiling, so 3 is both bounds. v0.70.0 and v0.73.0 agree.
+/// Plane D leaf links are outside these three slots.
+pub const FULL_EAGER: usize = 3;
 /// `[M]` `egress_budget.leaf_max_eager_degree`.
 pub const LEAF_EAGER: usize = 2;
 pub const MAX_FALLBACK_PEERS: usize = 8;
@@ -81,7 +102,15 @@ pub const KEEPALIVE_S: f64 = 22.0;
 pub const SHUFFLE_S: f64 = 30.0;
 pub const SHUFFLE_PEERS: u64 = 7;
 pub const SWIM_PROBES_PER_S: f64 = 3.0;
+/// `[C]` Half of the 300 s default lease.
 pub const LEASE_RENEW_S: f64 = 150.0;
+/// `[A]` 20 Mbit/s physical uplink.
+pub const UPLINK_BYTES_PER_S: f64 = 2.5e6;
+/// `[C]` Lowest cap that `upload_cap.rs` gives a Leaf: the 1 Mbps floor of a shared site,
+/// which T1 ran at. A Leaf alone on its site gets 3 Mbps (375,000 B/s).
+pub const LEAF_CAP_BYTES_PER_S: f64 = 125_000.0;
+/// `[A]` Time to give up on a peer that does not answer a dial.
+pub const DIAL_TIMEOUT: u64 = 5 * SEC;
 
 pub const TOPICS: usize = 12;
 pub const IDENT: usize = 0;
@@ -96,6 +125,21 @@ pub const CARDS: usize = 8;
 pub const GROUP: usize = 9;
 pub const APP: usize = 10;
 pub const DM_BUS: usize = 11;
+
+pub const TOPIC_NAMES: [&str; TOPICS] = [
+    "identity",
+    "machine",
+    "caps",
+    "caps_request",
+    "caps_digest",
+    "revocation_v1",
+    "revocation_v2",
+    "revocation_v3",
+    "space_cards",
+    "group",
+    "app",
+    "dm_bus",
+];
 
 /// `[M]` Mean M5 eager frame per topic, outer signature included. `APP` is `[A]`;
 /// `DM_BUS` and `GROUP` average M5 and Studio1.

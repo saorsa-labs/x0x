@@ -31,7 +31,6 @@ pub enum Kind {
     Attached,
     Minute,
     Snapshot,
-    SnapshotDirect,
     AppPublish,
     Revoke,
     DmStart,

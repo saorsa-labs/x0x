@@ -1,14 +1,14 @@
 //! Workload schedules, revocation snapshots and sync, per-minute overlay costs,
 //! direct messages and the DHT.
 
-use crate::config::{is_discovery, is_revocation, Faults};
+use crate::config::{is_revocation, Config, Faults};
 use crate::dht::{ALPHA, K};
 use crate::engine::Kind;
 use crate::frames::*;
 use crate::gossip::Probe;
-use crate::metrics::{Class, Purpose};
-use crate::rng::mix;
-use crate::sim::{class_of, Sim, D_TARGET};
+use crate::metrics::{Class, Frame, Purpose};
+use crate::rng::{mix, Rng};
+use crate::sim::{class_of, Phase, Sim, BUDGET, D_TARGET, STANDBY};
 
 pub struct Dm {
     pub src: u32,
@@ -16,53 +16,96 @@ pub struct Dm {
     pub t0: u64,
     pub tries: u32,
     pub done: bool,
+    /// The recipient's record is known, or no lookup is needed.
+    pub found: bool,
 }
 
 const DIRECT_IDLE: u64 = 120 * SEC;
 /// Records per node: `IdentitySummary` and `MachineRecord`.
 const RECORDS: u32 = 2;
+/// A wake counts as unresolved after this long.
+const WAKE_LIMIT: u64 = 60 * SEC;
+/// Weight of the newest gap in the smoothed time between two samples of a topic.
+const GAP_WEIGHT: f64 = 0.125;
+
+/// Publishes per hour of the whole fleet and topic, as an estimate before the run.
+fn planned_rates(cfg: &Config) -> [f64; TOPICS] {
+    let n = cfg.n as f64;
+    let w = &cfg.work;
+    let beat = 3_600.0 / HEARTBEAT_S;
+    // Reconnects trigger identity re-announces; the 30 to 600 s backoff caps them at about
+    // 15 per hour.
+    let breaks = if cfg.faults != Faults::Clean || cfg.calibration {
+        w.link_breaks
+    } else {
+        0.0
+    };
+    let links = (n - 1.0).min(if cfg.policy().bounded { 5.0 } else { 50.0 });
+    let mut rates = [0.0; TOPICS];
+    rates[IDENT] = (beat + (breaks * links).min(15.0)) * n;
+    rates[MACHINE] = (beat + w.machine_extra_per_node) * n;
+    rates[CAPS] = (beat + w.caps_request_per_node) * n;
+    rates[CAPS_REQ] = w.caps_request_per_node * n;
+    rates[CAPS_DIGEST] = beat * n;
+    if cfg.policy().lookup {
+        rates = [0.0; TOPICS];
+    }
+    rates[CARDS] = w.cards_per_node * n;
+    rates[GROUP] = w.group_network;
+    rates[DM_BUS] = w.dm_bus_network;
+    rates
+}
 
 impl Sim {
     // ---- schedules ----
 
-    /// Chooses the fraction of background floods to simulate per topic. A sampled
-    /// flood carries weight `1/p`, so byte totals stay unbiased. Probes are never sampled.
+    /// Chooses the fraction of background floods to simulate per topic. A sampled flood
+    /// carries weight `1/p`, so byte totals stay unbiased. Probes and revocation topics are
+    /// never sampled.
     pub fn plan_sampling(&mut self) {
         let n = self.cfg.n as f64;
-        let hours = self.cfg.minutes as f64 / 60.0;
-        let w = &self.cfg.work;
-        let rates = [
-            24.0 * n,
-            (6.0 + w.machine_extra_per_node) * n,
-            (6.0 + w.caps_request_per_node) * n,
-            w.caps_request_per_node * n,
-            6.0 * n,
-            12.0 * n,
-            12.0 * n,
-            12.0 * n,
-            w.cards_per_node * n,
-            w.group_network,
-            0.0,
-            w.dm_bus_network,
-        ];
-        for (p, rate) in self.sample_p.iter_mut().zip(rates) {
-            let events = rate * hours * n * 14.0;
-            *p = (self.cfg.event_budget / 11.0 / events.max(1.0)).min(1.0);
+        let (warm, end) = (self.warm as f64, self.end as f64);
+        let rates = planned_rates(&self.cfg);
+        let active = rates.iter().filter(|r| **r > 0.0).count().max(1) as f64;
+        for (topic, rate) in rates.into_iter().enumerate() {
+            if rate <= 0.0 {
+                continue;
+            }
+            let per_us = rate / (3_600.0 * SEC as f64);
+            let events = per_us * end * n * 14.0;
+            // The queues need a sample of every topic before the measured window opens.
+            let floor = 1.0 / (0.8 * warm * per_us);
+            let p = (self.cfg.event_budget / active / events.max(1.0)).max(floor);
+            let p = self.cfg.sample_fraction.unwrap_or(p).min(1.0);
+            self.sample_p[topic] = p;
+            self.sample_gap[topic] = 1.0 / (per_us * p);
         }
     }
 
     /// Systematic sampling: returns the weight when this occurrence is simulated.
     fn sample(&mut self, topic: usize) -> Option<f64> {
-        self.sample_acc[topic] += self.sample_p[topic];
+        self.started[topic][0] += 1.0;
+        let p = self.sample_p[topic];
+        self.sample_acc[topic] += p;
         if self.sample_acc[topic] < 1.0 {
             return None;
         }
         self.sample_acc[topic] -= 1.0;
-        Some(1.0 / self.sample_p[topic])
+        let now = self.engine.now;
+        if self.sample_last[topic] != u64::MAX {
+            let seen = (now - self.sample_last[topic]) as f64;
+            let gap = &mut self.sample_gap[topic];
+            *gap += GAP_WEIGHT * (seen - *gap);
+        }
+        if p < 1.0 {
+            self.sample_gap_max = self.sample_gap_max.max(self.sample_gap[topic]);
+        }
+        self.sample_last[topic] = now;
+        Some(1.0 / p)
     }
 
     pub fn schedule_workload(&mut self) {
-        let warm = self.cfg.warmup_minutes * 60 * SEC;
+        let warm = self.warm;
         let last = self.end.saturating_sub(100 * SEC);
         self.engine.at(warm, Kind::WarmupEnd, 0, 0, 0);
         for m in 0..self.cfg.minutes {
@@ -70,9 +113,12 @@ impl Sim {
         }
         let hb = (HEARTBEAT_S * SEC as f64) as usize;
         for x in 0..self.cfg.n as u32 {
+            // Nodes that start together publish every heartbeat topic together.
+            let start = self.cfg.lockstep_s;
+            let start = start.map(|s| (self.rng.f64() * s * SEC as f64) as u64);
             if self.broadcasts() {
                 for topic in [IDENT, MACHINE, CAPS, CAPS_DIGEST] {
-                    let t = self.rng.below(hb) as u64;
+                    let t = start.unwrap_or_else(|| self.rng.below(hb) as u64);
                     self.engine.at(t, Kind::Publish, x, topic as u32, 0);
                 }
                 let fallback = (SNAPSHOT_FALLBACK_S * SEC as f64) as usize;
@@ -151,7 +197,8 @@ impl Sim {
     fn publish_later(&mut self, x: u32, topic: usize, mode: u32) {
         let rate = self.rate_per_hour(x, topic);
         if rate > 0.0 {
-            let t = self.engine.now + self.exp_us(3_600.0 / rate);
+            let wait = self.rng.exp(3_600.0 / rate) * SEC as f64;
+            let t = self.engine.now + wait as u64;
             self.engine.at(t, Kind::Publish, x, topic as u32, mode);
         }
     }
@@ -270,24 +317,26 @@ impl Sim {
         }
         node.snapshot_tokens -= 1;
         node.snapshot_sent.push((peer, now));
-        self.metrics.snapshot_rounds += 1.0;
-        // The flood below may be sampled away, so the target's copy travels on its own.
-        let t = now + self.rtt(x, peer) / 2;
-        self.engine.at(t, Kind::SnapshotDirect, x, peer, 0);
+        if !node.full {
+            self.metrics.snapshot_rounds += 1.0;
+        }
         self.publish_snapshot(x);
     }
 
-    fn publish_snapshot(&mut self, x: u32) {
+    /// Floods the revocation set of `x`. An empty store publishes nothing.
+    pub fn publish_snapshot(&mut self, x: u32) {
         let held = self.nodes[x as usize].revoked;
+        if held == 0 {
+            return;
+        }
         for topic in [REV1, REV2, REV3] {
-            if let Some(w) = self.sample(topic) {
-                self.start_flood(x, topic, w, Probe::Background, held, true);
-            }
+            self.start_flood(x, topic, 1.0, Probe::Background, held, true);
         }
     }
 
     pub fn on_revoke(&mut self, i: u32) {
-        let x = self.random_up();
+        let mut rng = Rng::new(mix(self.cfg.seed ^ 0x4e76_0000 ^ u64::from(i)));
+        let x = self.pick_up(&mut rng);
         let bit = 1u64 << i;
         self.issued |= bit;
         self.nodes[x as usize].revoked |= bit;
@@ -300,7 +349,10 @@ impl Sim {
         }
         if self.policy.dht {
             for a in self.anchors {
-                self.nodes[a as usize].revoked |= bit;
+                let anchor = &mut self.nodes[a as usize];
+                if anchor.up {
+                    anchor.revoked |= bit;
+                }
             }
         }
     }
@@ -323,26 +375,40 @@ impl Sim {
             .collect();
         let class = Class::Revocation;
         for (p, relayed) in peers {
-            let request = self.send(now, x, p, class, Purpose::Repair, SMALL_RPC, 1.0, relayed);
+            let request = self.send(
+                now,
+                x,
+                p,
+                class,
+                Purpose::Repair,
+                SMALL_RPC,
+                1.0,
+                relayed,
+                None,
+            );
             let Some(at) = request else { continue };
             let missing = self.nodes[p as usize].revoked & !self.nodes[x as usize].revoked;
-            let bytes =
-                SMALL_RPC + u64::from(missing.count_ones()) * (TOPIC_FRAME[REV3] - OUTER_SIG);
-            if let Some(t) = self.send(at, p, x, class, Purpose::Repair, bytes, 1.0, relayed) {
+            let bytes = SMALL_RPC
+                + u64::from(missing.count_ones()) * (self.cfg.topic_frame[REV3] - OUTER_SIG);
+            if let Some(t) = self.send(at, p, x, class, Purpose::Repair, bytes, 1.0, relayed, None)
+            {
                 self.engine.at(t, Kind::RevSyncDone, x, p, 0);
             }
         }
     }
 
     pub fn random_up(&mut self) -> u32 {
-        let settled = |s: &Self, x: u32| {
-            let n = &s.nodes[x as usize];
-            n.up && n.settled(s.engine.now)
-        };
+        let mut rng = self.rng.clone();
+        let x = self.pick_up(&mut rng);
+        self.rng = rng;
+        x
+    }
+
+    fn pick_up(&self, rng: &mut Rng) -> u32 {
         for _ in 0..1_000 {
-            let x = self.rng.below(self.cfg.n) as u32;
-            if settled(self, x) {
-                return x;
+            let x = rng.below(self.cfg.n);
+            if self.nodes[x].up && self.nodes[x].settled(self.engine.now) {
+                return x as u32;
             }
         }
         0
@@ -357,9 +423,12 @@ impl Sim {
 
     pub fn on_minute(&mut self) {
         let now = self.engine.now;
-        let minute = now / (60 * SEC);
         let faults = self.cfg.faults != Faults::Clean;
-        let measured = minute >= self.cfg.warmup_minutes;
+        let measured = now >= self.warm;
+        self.sample_load();
+        for s in &mut self.started {
+            *s = [0.0, s[0]];
+        }
         let mut seed_load = vec![0u32; self.seeds.len()];
         for x in 0..self.cfg.n as u32 {
             if !self.nodes[x as usize].up {
@@ -367,13 +436,17 @@ impl Sim {
             }
             self.overlay_minute(x);
             if let Some(s) = self.nodes[x as usize].seed_link {
+                if !self.nodes[s as usize].up {
+                    let i = self.life.below(self.seeds.len());
+                    self.nodes[x as usize].seed_link = Some(self.seeds[i]);
+                }
                 seed_load[s as usize] += 1;
             }
             if measured {
                 self.sample_connections(x);
             }
             let node = &self.nodes[x as usize];
-            if self.policy.bounded && node.full && node.links.len() < D_TARGET {
+            if self.bounded_full(x) && node.links.len() < D_TARGET {
                 self.dial_mesh(x);
             }
             if !faults && !self.cfg.calibration {
@@ -382,16 +455,16 @@ impl Sim {
             let p = self.cfg.work.link_breaks / 60.0;
             for i in 0..self.nodes[x as usize].links.len() {
                 let peer = self.nodes[x as usize].links[i].peer;
-                if peer > x && self.rng.chance(p) {
-                    let t = now + self.rng.below((60 * SEC) as usize) as u64;
+                if peer > x && self.life.chance(p) {
+                    let t = now + self.life.below((60 * SEC) as usize) as u64;
                     self.engine.at(t, Kind::Break, x, peer, 0);
                 }
             }
-            if self.policy.bounded {
+            if self.uses_relays(x) {
                 for i in 0..self.nodes[x as usize].relays.len() {
-                    if self.rng.chance(p) {
+                    if self.life.chance(p) {
                         let peer = self.nodes[x as usize].relays[i].peer;
-                        let t = now + self.rng.below((60 * SEC) as usize) as u64;
+                        let t = now + self.life.below((60 * SEC) as usize) as u64;
                         self.engine.at(t, Kind::Break, x, peer, 0);
                     }
                 }
@@ -399,10 +472,10 @@ impl Sim {
             if faults
                 && !self.cfg.calibration
                 && !self.nodes[x as usize].full
-                && self.rng.chance(0.05)
+                && self.life.chance(0.05)
             {
-                let t = now + self.rng.below((60 * SEC) as usize) as u64;
-                let ms = 3_000 + self.rng.below(12_000) as u32;
+                let t = now + self.life.below((60 * SEC) as usize) as u64;
+                let ms = 3_000 + self.life.below(12_000) as u32;
                 self.engine.at(t, Kind::Stall, x, ms, 0);
             }
         }
@@ -418,52 +491,91 @@ impl Sim {
         }
     }
 
-    /// Keepalives, SWIM, shuffles, anti-entropy, leases, redials and refused traffic.
-    /// These flows are steady and symmetric, so they are charged as rates.
+    /// Whether the 60 s message cache of a topic held anything in the last minute, as a
+    /// share. `[C]` A topic with an empty cache sends no anti-entropy digest.
+    fn cache_filled(&self, x: u32, topic: usize) -> f64 {
+        if self.sample_p[topic] < 1.0 {
+            // A sampled topic has too few receipts; its fleet-wide rate has not.
+            return 1.0 - (-self.started[topic][1]).exp();
+        }
+        let last = u64::from(self.nodes[x as usize].cached[topic]);
+        let now = self.engine.now / SEC + 1;
+        f64::from(u8::from(last != 0 && last + 60 > now))
+    }
+
+    /// Keepalives, SWIM, shuffles, beacons, anti-entropy, leases, redials and refused
+    /// traffic. These flows are steady and symmetric, so they are charged as rates.
     fn overlay_minute(&mut self, x: u32) {
+        let now = self.engine.now;
+        // The run can end inside this minute.
+        let part = ((self.end - now) as f64 / (60 * SEC) as f64).min(1.0);
         let node = &self.nodes[x as usize];
         let (full, old) = (node.full, node.old);
         let conns = (node.links.len()
-            + if self.policy.bounded {
+            + if self.policy.bounded && !old {
                 node.relays.len() + usize::from(node.seed_link.is_some())
             } else {
                 0
             }) as f64;
-        let leaves = if self.policy.bounded {
-            node.leaves.len() as f64
-        } else {
-            0.0
-        };
+        let attached = node.leaves.iter().filter(|l| self.uses_relays(l.peer));
+        let leaves = attached.count() as f64;
+        let active = node.leaves.iter().filter(|l| l.role != STANDBY).count() as f64;
         let leases = (node.leaves.len() + node.relays.len().min(2)) as f64;
-        let overlay_member = full || !self.policy.bounded;
-        let ping = (DATAGRAM_OVERHEAD + 1) as f64;
-        let keepalive = 60.0 / KEEPALIVE_S * ping;
-        let mut both = conns * keepalive;
+        let neighbours = self.mesh(x).len() as f64;
+        let overlay_member = full || old || !self.policy.bounded;
+        // Each message is one datagram that the other end acknowledges.
+        let packet = DATAGRAM_OVERHEAD as f64 + ACK_BYTES;
+        let keepalive = 60.0 / KEEPALIVE_S * (packet + 1.0);
+        let mut app = 0.0;
+        let mut wire = conns * keepalive;
         if overlay_member {
             // Probe out + ack back, and the same for the probes this node receives.
-            both += SWIM_PROBES_PER_S * 60.0 * 2.0 * (SWIM_MSG + DATAGRAM_OVERHEAD) as f64;
+            let probes = SWIM_PROBES_PER_S * 60.0 * 2.0;
             let hint = if self.policy.bounded { SGPX_HINT } else { 0 };
-            let shuffle = SHUFFLE_PEERS * (SHUFFLE_ENTRY + hint) + DATAGRAM_OVERHEAD;
-            both += 60.0 / SHUFFLE_S * 2.0 * shuffle as f64;
+            let shuffles = 60.0 / SHUFFLE_S * 2.0;
+            let entries = (SHUFFLE_PEERS * (SHUFFLE_ENTRY + hint)) as f64;
+            app = probes * SWIM_MSG as f64 + shuffles * entries;
+            wire += app + (probes + shuffles) * packet;
         }
-        let mut charges: Vec<(Class, Purpose, f64, f64)> =
-            vec![(Class::Overlay, Purpose::Payload, both, both)];
-        let service = leaves * keepalive;
-        let lease = leases * 60.0 / LEASE_RENEW_S * (SMALL_RPC + DATAGRAM_OVERHEAD) as f64;
-        for topic in 0..TOPICS {
-            let retired = self.policy.lookup && is_discovery(topic) && topic != REV3;
-            if retired || self.covered(x, topic) || self.mesh(x).is_empty() {
+        // Class, purpose, then application and wire bytes sent and received.
+        let mut charges: Vec<(Class, Purpose, [f64; 4])> =
+            vec![(Class::Overlay, Purpose::Payload, [app, wire, app, wire])];
+        let mut steady = |class, purpose, count: f64, bytes: u64| {
+            let app = count * bytes as f64;
+            let packets = count * bytes.div_ceil(DATAGRAM) as f64;
+            let wire = app + packets * packet;
+            charges.push((class, purpose, [app, wire, app, wire]));
+            wire
+        };
+        let lease = steady(
+            Class::Lease,
+            Purpose::Push,
+            leases * 60.0 / LEASE_RENEW_S,
+            SMALL_RPC,
+        );
+        let mut service = leaves * keepalive;
+        let mut beacons = 0.0;
+        // `[C]` Step 4 replaces beacons with lookups.
+        if !self.policy.lookup {
+            steady(Class::Presence, Purpose::Payload, neighbours, BEACON);
+            service += steady(Class::Presence, Purpose::Payload, leaves, BEACON);
+            beacons = (neighbours + leaves) * BEACON as f64;
+        }
+        let mut digests = [0.0; TOPICS];
+        for (topic, digest) in digests.iter_mut().enumerate() {
+            if self.covered(x, topic) || neighbours == 0.0 {
                 continue;
             }
-            if matches!(topic, APP | DM_BUS) && !self.cfg.calibration {
-                continue;
+            // Two rounds per minute.
+            let rounds = 2.0 * self.cache_filled(x, topic);
+            if rounds > 0.0 {
+                steady(class_of(topic), Purpose::Repair, rounds, ANTI_ENTROPY);
+                *digest = rounds * ANTI_ENTROPY as f64;
             }
-            let ae = 2.0 * (ANTI_ENTROPY + DATAGRAM_OVERHEAD) as f64;
-            charges.push((class_of(topic), Purpose::Repair, ae, ae));
         }
         // Dead peers in the discovery cache, redialled every 60 s; P0 #3 backs off to 1 h.
         let absent = self.cfg.work.absent_peers * self.cfg.n as f64 / 45.0;
-        let dials = if self.policy.bounded {
+        let dials = if self.policy.bounded && !old {
             0.0
         } else if self.fixed(x) {
             absent.min(50.0) / 60.0
@@ -471,9 +583,11 @@ impl Sim {
             absent.min(50.0)
         };
         if self.nodes[x as usize].links.len() < 50 || !self.fixed(x) {
-            self.metrics.redial_attempts += dials;
+            if !full {
+                self.metrics.redial_attempts += dials * part;
+            }
             let tx = dials * (DEAD_DIAL + 3 * DATAGRAM_OVERHEAD) as f64;
-            charges.push((Class::Overlay, Purpose::Payload, tx, 0.0));
+            charges.push((Class::Overlay, Purpose::Payload, [0.0, tx, 0.0, 0.0]));
         }
         if self.policy.dht && full && !old {
             // Hourly bucket refresh: log2(F) FIND_NODE, as client and as server.
@@ -481,7 +595,7 @@ impl Sim {
             let rpc =
                 (HANDSHAKE_CLIENT + HANDSHAKE_SERVER + SMALL_RPC + K as u64 * SGPX_HINT) as f64;
             let bytes = per_hour / 60.0 * rpc;
-            charges.push((Class::Dht, Purpose::Payload, bytes, bytes));
+            charges.push((Class::Dht, Purpose::Payload, [bytes; 4]));
         }
         // P1 #8 makes refusals sticky (`[A]` 10% left); the Step 1 role bit stops them.
         let refused = match (full, self.policy.suppress_app && !old, self.fixed(x)) {
@@ -490,24 +604,45 @@ impl Sim {
             _ => 1.0,
         };
         let refused = refused * self.cfg.work.refused_rx_per_s * 60.0;
-        charges.push((Class::Refused, Purpose::Payload, 0.0, refused));
+        charges.push((
+            Class::Refused,
+            Purpose::Payload,
+            [0.0, 0.0, refused, refused],
+        ));
+        let held = self.nodes[x as usize].leaves.len() as f64;
         let acc = &mut self.accounts[x as usize];
-        for (class, purpose, tx, rx) in charges {
-            acc.tx[class as usize][purpose as usize] += tx;
-            acc.rx[class as usize][purpose as usize] += rx;
+        acc.minutes += part;
+        acc.lease_minutes += held * part;
+        acc.active_lease_minutes += active * part;
+        acc.tx[Class::Overlay as usize][0] += leaves * keepalive * part;
+        acc.rx[Class::Overlay as usize][0] += leaves * keepalive * part;
+        let mut sent = leaves * keepalive;
+        for (class, purpose, [app_tx, tx, app_rx, rx]) in charges {
+            let (c, p) = (class as usize, purpose as usize);
+            acc.app_tx[c][p] += app_tx * part;
+            acc.tx[c][p] += tx * part;
+            acc.app_rx[c][p] += app_rx * part;
+            acc.rx[c][p] += rx * part;
+            sent += tx;
         }
-        for dir in [&mut acc.tx, &mut acc.rx] {
-            dir[Class::Overlay as usize][0] += service;
-            dir[Class::Lease as usize][Purpose::Push as usize] += lease;
+        for (topic, digest) in digests.into_iter().enumerate() {
+            acc.frames[topic][Frame::AntiEntropy as usize] += digest * part;
         }
         if full && self.policy.suppress_app {
-            acc.leaf_service += 2.0 * (service + lease);
+            acc.leaf_service += 2.0 * (service + lease) * part;
         }
+        let work = self.airtime(sent * part);
+        let node = &mut self.nodes[x as usize];
+        node.uplink.note(work);
+        node.cap.hold(now, beacons * part);
     }
 
     fn sample_connections(&mut self, x: u32) {
         let now = self.engine.now;
-        let bounded = self.policy.bounded;
+        if self.policy.bounded && self.nodes[x as usize].old {
+            return;
+        }
+        let held = self.mesh(x).len();
         let node = &mut self.nodes[x as usize];
         node.direct.retain(|&t| t > now);
         let direct = node.direct.len() as f64;
@@ -518,11 +653,6 @@ impl Sim {
             m.plane_c.add(f64::from(u8::from(node.seed_link.is_some())));
             m.plane_d.add(node.leaves.len() as f64);
         } else {
-            let held = if bounded {
-                node.relays.len()
-            } else {
-                node.links.len()
-            };
             m.plane_a_leaf.add(held as f64);
             m.plane_b_leaf.add(direct);
         }
@@ -538,6 +668,7 @@ impl Sim {
         node.direct.retain(|&t| t > now);
         if node.direct.len() >= max {
             node.direct.remove(0);
+            self.metrics.plane_b_evictions += 1;
         }
         node.direct.push(now + DIRECT_IDLE);
     }
@@ -556,6 +687,7 @@ impl Sim {
                 t0: now,
                 tries: 0,
                 done: false,
+                found: !self.policy.lookup,
             });
             self.dms.len() as u32 - 1
         } else {
@@ -564,11 +696,11 @@ impl Sim {
         let dm = &mut self.dms[id as usize];
         let (src, dst) = (dm.src, dm.dst);
         dm.tries += 1;
-        let tries = dm.tries;
+        let (tries, found) = (dm.tries, dm.found);
         if dm.done {
             return;
         }
-        if now > dm.t0 + 30 * SEC {
+        if now > dm.t0 + BUDGET {
             // A lost DM counts only when both ends stayed online for the 30 s budget.
             dm.done = true;
             let t0 = dm.t0;
@@ -577,7 +709,7 @@ impl Sim {
                 n.up && n.since <= t0
             };
             if online(src) && online(dst) {
-                self.metrics.dm_delivery.add(false);
+                self.note_dm(t0, false);
             }
             return;
         }
@@ -592,18 +724,25 @@ impl Sim {
             .find(|l| l.peer == dst)
             .map(|l| l.relayed);
         let mut start = now.max(self.nodes[src as usize].stall_until);
+        // Unacknowledged sends repeat with backoff inside the 30 s budget.
+        let backoff = (2 * SEC) << tries.min(3);
         let relayed = if let Some(relayed) = existing {
             relayed
         } else {
-            if self.policy.lookup && tries == 1 {
-                let found = self.dht_lookup(src, dst, Threat::None);
-                start += found.latency;
+            if !found {
+                let record = self.dht_lookup(src, dst, Threat::None);
+                start += record.latency;
                 // `dst` stands in for the contacted Fulls; the split is even.
-                let half = found.bytes / 2.0;
+                let half = record.bytes / 2.0;
                 self.charge_pair(src, dst, Class::Dm, Purpose::Payload, half, 1.0);
                 self.charge_pair(dst, src, Class::Dm, Purpose::Payload, half, 1.0);
+                if !record.ok {
+                    self.engine.at(start + backoff, Kind::DmStart, id, 0, 0);
+                    return;
+                }
+                self.dms[id as usize].found = true;
             }
-            let relayed = self.needs_relay(src, dst);
+            let relayed = !self.rng.chance(self.direct_odds(src, dst));
             self.handshake(src, dst, Class::Dm);
             self.open_direct(src);
             self.open_direct(dst);
@@ -612,46 +751,84 @@ impl Sim {
             relayed
         };
         let p = Purpose::Payload;
-        if let Some(at) = self.send(start, src, dst, Class::Dm, p, DM_FRAME, 1.0, relayed) {
+        if let Some(at) = self.send(start, src, dst, Class::Dm, p, DM_FRAME, 1.0, relayed, None) {
             self.engine.at(at, Kind::DmArrive, id, 0, 0);
         }
-        // Unacknowledged sends repeat with backoff inside the 30 s budget.
-        let retry = now.max(start) + ((2 * SEC) << tries.min(3));
-        self.engine.at(retry, Kind::DmStart, id, 0, 0);
+        self.engine
+            .at(now.max(start) + backoff, Kind::DmStart, id, 0, 0);
+    }
+
+    fn note_dm(&mut self, t0: u64, ok: bool) {
+        self.metrics.dm_delivery.add(ok);
+        let phase = match self.phase(t0) {
+            Phase::Before => &mut self.metrics.dm_delivery_before,
+            Phase::Healing => &mut self.metrics.dm_delivery_healing,
+            Phase::After => &mut self.metrics.dm_delivery_after,
+        };
+        phase.add(ok);
     }
 
     pub fn on_dm_arrive(&mut self, id: u32) {
         let now = self.engine.now;
         let dm = &mut self.dms[id as usize];
         let (src, dst, t0) = (dm.src, dm.dst, dm.t0);
-        if dm.done || !self.nodes[dst as usize].up || now > t0 + 30 * SEC {
+        if dm.done || !self.nodes[dst as usize].up || now > t0 + BUDGET {
             return;
         }
         dm.done = true;
-        self.metrics.dm_delivery.add(true);
+        self.note_dm(t0, true);
         self.metrics.dm_latency.add(now - t0);
         let p = Purpose::Payload;
         self.charge_pair(dst, src, Class::Dm, p, SMALL_RPC as f64, 1.0);
     }
 
-    /// Counts nodes that have been awake for 60 s and still miss a revocation.
+    /// Accounts for a wake that ends without the whole revocation set.
+    pub fn close_wake(&mut self, x: u32) {
+        let now = self.engine.now;
+        let node = &mut self.nodes[x as usize];
+        if node.wake_missing == 0 {
+            return;
+        }
+        node.wake_missing = 0;
+        if node.since + WAKE_LIMIT > now {
+            self.metrics.rev_waking_short += 1;
+            return;
+        }
+        // The real latency is longer; leaving it out would hide the slowest cases.
+        let waited = now - node.wake_start();
+        self.metrics.rev_waking.add(waited);
+        self.metrics.rev_waking_open += 1;
+    }
+
     pub fn finish_control(&mut self) {
-        self.metrics.rev_waking_open = self
-            .nodes
-            .iter()
-            .filter(|n| n.up && n.wake_missing != 0 && n.since + 60 * SEC <= self.end)
-            .count() as u64;
+        self.engine.now = self.end;
+        for x in 0..self.cfg.n as u32 {
+            if self.nodes[x as usize].up {
+                self.close_wake(x);
+            }
+        }
+        self.sample_load();
     }
 
     // ---- DHT ----
 
-    fn record_key(&self, x: u32, record: u32) -> u64 {
-        mix(0xd47 ^ (u64::from(x) << 8) ^ u64::from(record))
+    /// Keys per node: one `dht_key` holds both record kinds as subkeys.
+    fn record_keys(&self) -> u32 {
+        if self.cfg.split_subjects {
+            RECORDS
+        } else {
+            1
+        }
     }
 
-    /// One paced step of the hourly refresh: `RECORD_HAVE` for one record to one holder.
+    fn record_key(&self, x: u32, key: u32) -> u64 {
+        mix(0xd47 ^ (u64::from(x) << 8) ^ u64::from(key))
+    }
+
+    /// One paced step of the hourly refresh: `RECORD_HAVE` for one key to one holder.
     pub fn on_dht_refresh(&mut self, x: u32, step: u32) {
-        let steps = RECORDS * K as u32;
+        let steps = self.record_keys() * K as u32;
+        let have = RECORD_HAVE * u64::from(RECORDS / self.record_keys());
         let every = 3_600 * SEC / u64::from(steps);
         self.engine.at(
             self.engine.now + every,
@@ -673,13 +850,13 @@ impl Sim {
         let via = self.nodes[x as usize].relays.first().map(|l| l.peer);
         let dialer = match via {
             Some(r) if self.cfg.dht_via_relay && self.policy.bounded => {
-                self.charge_pair(x, r, Class::Dht, Purpose::Payload, RECORD_HAVE as f64, 1.0);
+                self.charge_pair(x, r, Class::Dht, Purpose::Payload, have as f64, 1.0);
                 self.charge_pair(r, x, Class::Dht, Purpose::Payload, SMALL_RPC as f64, 1.0);
                 r
             }
             _ => x,
         };
-        self.dht_rpc(dialer, h, RECORD_HAVE, SMALL_RPC);
+        self.dht_rpc(dialer, h, have, SMALL_RPC);
     }
 
     /// Charges one RPC, with a Plane B handshake when no link exists.
@@ -689,6 +866,9 @@ impl Sim {
         }
         if !self.mesh(from).iter().any(|l| l.peer == to) {
             self.handshake(from, to, Class::Dht);
+            if !self.nodes[to as usize].up {
+                return;
+            }
             self.open_direct(from);
             self.open_direct(to);
         }
@@ -704,21 +884,32 @@ impl Sim {
         if !self.rng.chance(0.25) {
             return;
         }
-        for (record, bytes) in [(0, IDENTITY_SUMMARY), (1, MACHINE_RECORD)] {
-            for h in self.ring.closest(self.record_key(x, record), K) {
+        for key in 0..self.record_keys() {
+            let bytes = match (self.cfg.split_subjects, key) {
+                (false, _) => IDENTITY_SUMMARY + MACHINE_RECORD,
+                (true, 0) => IDENTITY_SUMMARY,
+                (true, _) => MACHINE_RECORD,
+            };
+            for h in self.ring.closest(self.record_key(x, key), K) {
                 self.dht_rpc(x, h, bytes, SMALL_RPC);
             }
         }
     }
 
     pub fn on_dht_probe(&mut self, i: u32) {
-        // The lookup gates describe a churning fleet, not the minutes after a mass crash.
-        if self.engine.now >= self.shock_at {
-            return;
-        }
+        let holds_all = |a: &u32| {
+            let anchor = &self.nodes[*a as usize];
+            anchor.up && self.issued & !anchor.revoked == 0
+        };
+        let anchored = self.anchors.iter().any(holds_all);
         let q = self.random_up();
         let subject = self.rng.below(self.cfg.n) as u32;
         let clean = self.dht_lookup(q, subject, Threat::None);
+        if self.phase_now() == Phase::Healing {
+            self.metrics.dht_healing.add(clean.ok);
+            return;
+        }
+        self.metrics.dht_anchor_revocations.add(anchored);
         self.metrics.dht_clean.add(clean.ok);
         self.metrics.dht_fallback_clean.add(clean.fallback);
         if clean.ok {

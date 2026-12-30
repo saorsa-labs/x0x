@@ -1,6 +1,9 @@
 //! Scenario, fault and workload configuration.
 
-use crate::frames::{CAPS, CAPS_DIGEST, CAPS_REQ, IDENT, MACHINE, REV1, REV3};
+use crate::frames::{
+    CAPS, CAPS_DIGEST, CAPS_REQ, COALESCE_NORMAL, IDENT, LEAF_CAP_BYTES_PER_S, MACHINE, REV1, REV3,
+    SEC, TOPICS, TOPIC_FRAME, UPLINK_BYTES_PER_S,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Scenario {
@@ -94,12 +97,30 @@ pub struct Config {
     pub rtt_median_ms: f64,
     pub rtt_p95_ms: f64,
     pub leaf_inbound_max: usize,
+    pub uplink_bytes_per_s: f64,
+    /// Upload cap of every Leaf; 0 switches it off. Fulls have none.
+    pub leaf_cap_bytes_per_s: f64,
+    /// Longest wait of a Normal `IHAVE` for its flush, in microseconds.
+    pub ihave_flush: u64,
+    /// One host or LAN: every pair has the median RTT and connects directly.
+    pub lan: bool,
+    /// Every node starts within this many seconds, so all heartbeats stay in step.
+    pub lockstep_s: Option<f64>,
+    /// Measured window in seconds, instead of warmup to `minutes`.
+    pub window_s: Option<(u64, u64)>,
+    /// Bytes of one eager frame per topic, outer signature included.
+    pub topic_frame: [u64; TOPICS],
+    /// Tests only: simulate this fraction of background floods, whatever the budget.
+    pub sample_fraction: Option<f64>,
     /// Live-network profile: measured link breaks, group and DM workload, no probes.
     pub calibration: bool,
     /// What-if outside the approved design: Leaves publish DHT records through a relay.
     pub dht_via_relay: bool,
     /// What-if outside the approved design: also retire `x0x.discovery.groups`.
     pub retire_cards: bool,
+    /// Sensitivity: agent and machine records are different DHT subjects, so they live
+    /// on two holder sets. Section 3.1 of the lookup design puts both under one key.
+    pub split_subjects: bool,
     pub work: Workload,
 }
 
@@ -116,6 +137,8 @@ pub struct Workload {
     pub unnegotiated: f64,
     pub refused_rx_per_s: f64,
     pub revocations: usize,
+    /// Every node starts with one revocation, as on a network that has issued some.
+    pub revoked_before: bool,
     pub app_messages: usize,
     pub direct_messages: usize,
     pub dht_probes: usize,
@@ -138,9 +161,18 @@ impl Config {
             rtt_median_ms: 55.0,
             rtt_p95_ms: 180.0,
             leaf_inbound_max: 512,
+            uplink_bytes_per_s: UPLINK_BYTES_PER_S,
+            leaf_cap_bytes_per_s: LEAF_CAP_BYTES_PER_S,
+            ihave_flush: COALESCE_NORMAL,
+            lan: false,
+            lockstep_s: None,
+            window_s: None,
+            topic_frame: TOPIC_FRAME,
+            sample_fraction: None,
             calibration: false,
             dht_via_relay: false,
             retire_cards: false,
+            split_subjects: false,
             work: Workload {
                 caps_request_per_node: 17.7,
                 machine_extra_per_node: 4.3,
@@ -152,7 +184,10 @@ impl Config {
                 unnegotiated: 0.08,
                 refused_rx_per_s: 3_570.0,
                 revocations: 12,
-                app_messages: (30_000 / n.max(1)).clamp(10, 300),
+                revoked_before: false,
+                // The same at every N: eager sets refill every 30 s, so copies per message
+                // depend on the message rate.
+                app_messages: 120,
                 direct_messages: (n * 4).clamp(400, 20_000),
                 dht_probes: 2_000,
             },
@@ -171,13 +206,67 @@ impl Config {
         c.rtt_p95_ms = 310.0;
         c.minutes = 240;
         c.warmup_minutes = 30;
+        // `[M]` The cap that M5 reported.
+        c.leaf_cap_bytes_per_s = 250_000.0;
         c.work.link_breaks = 2.1;
+        c.work.revoked_before = true;
         c.work.dm_bus_network = 114.0;
         c.work.revocations = 0;
         c.work.app_messages = 0;
         c.work.direct_messages = 0;
         c.work.dht_probes = 0;
         c
+    }
+
+    /// The T1 soak: 2 seed Fulls and 43 Leaves on one host, started together, with a
+    /// 1 Mbps cap per Leaf. `netem` adds 20 ms of RTT and 2% loss.
+    pub fn t1(netem: bool) -> Self {
+        let mut c = Self::new(Scenario::Baseline, 45);
+        c.use_soak_workload();
+        c.faults = Faults::Clean;
+        c.full_fraction = 2.0 / 45.0;
+        c.lan = true;
+        // Loopback has no 20 Mbit/s uplink.
+        c.uplink_bytes_per_s = 1.25e9;
+        let (rtt, loss, start, window) = if netem {
+            (20.0, 0.02, 10.0, (300, 1_408))
+        } else {
+            (0.1, 0.0, 2.0, (300, 1_213))
+        };
+        (c.rtt_median_ms, c.rtt_p95_ms, c.loss) = (rtt, rtt, loss);
+        (c.lockstep_s, c.window_s) = (Some(start), Some(window));
+        c.minutes = window.1.div_ceil(60);
+        // `[M]` Mean eager frames of the base45 Leaves. A caps answer to a request is
+        // smaller than a full advert, so the live mean does not apply here.
+        c.topic_frame[MACHINE] = 19_901;
+        c.topic_frame[CAPS] = 17_845;
+        c.topic_frame[CAPS_DIGEST] = 13_362;
+        c.work.app_messages = 0;
+        c.work.direct_messages = 0;
+        c.work.dht_probes = 0;
+        c
+    }
+
+    /// The traffic of a fresh test fleet: heartbeats, re-announces and snapshots. Without
+    /// the requests, cards, groups and absent peers that only the live network has.
+    pub fn use_soak_workload(&mut self) {
+        let w = &mut self.work;
+        w.caps_request_per_node = 0.0;
+        w.machine_extra_per_node = 0.0;
+        w.cards_per_node = 0.0;
+        w.group_network = 0.0;
+        w.absent_peers = 0.0;
+        w.refused_rx_per_s = 0.0;
+        w.unnegotiated = 0.0;
+        w.revocations = 0;
+    }
+
+    /// Start and end of the measured window in microseconds.
+    pub fn window_us(&self) -> (u64, u64) {
+        let (from, to) = self
+            .window_s
+            .unwrap_or((self.warmup_minutes * 60, self.minutes * 60));
+        (from * SEC, to * SEC)
     }
 
     pub fn fulls(&self) -> usize {
