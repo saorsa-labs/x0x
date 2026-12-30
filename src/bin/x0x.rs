@@ -256,6 +256,11 @@ const COMMAND_HELP_GROUPS: &[HelpGroup] = &[
                 CommandSurface::Parked,
             ),
             (
+                "delete-transfer",
+                "Delete a file transfer record",
+                CommandSurface::Parked,
+            ),
+            (
                 "accept-file",
                 "Accept an incoming file transfer",
                 CommandSurface::Parked,
@@ -1114,6 +1119,14 @@ enum Commands {
     TransferStatus {
         /// Transfer ID.
         transfer_id: String,
+    },
+    /// Delete a file transfer record (and optionally its received file on disk).
+    DeleteTransfer {
+        /// Transfer ID.
+        transfer_id: String,
+        /// Also remove the received file from disk (completed receiving transfers only).
+        #[arg(long)]
+        delete_file: bool,
     },
     /// Accept an incoming file transfer.
     AcceptFile {
@@ -6302,6 +6315,10 @@ async fn run(
         Commands::TransferStatus { transfer_id } => {
             commands::files::transfer_status(&client, &transfer_id).await
         }
+        Commands::DeleteTransfer {
+            transfer_id,
+            delete_file,
+        } => commands::files::delete_transfer(&client, &transfer_id, delete_file).await,
         Commands::AcceptFile { transfer_id } => {
             commands::files::accept_file(&client, &transfer_id).await
         }
@@ -6926,6 +6943,10 @@ const TREE_SECTIONS: &[TreeSection] = &[
             TreeNode {
                 surface: CommandSurface::Parked,
                 lines: &["transfer-status    Check transfer progress"],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &["delete-transfer    Delete transfer record"],
             },
             TreeNode {
                 surface: CommandSurface::Parked,

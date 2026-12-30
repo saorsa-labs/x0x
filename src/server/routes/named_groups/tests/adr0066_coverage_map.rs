@@ -593,6 +593,7 @@ const ROUTE_CLASSIFICATION: &[(&str, RouteClass)] = &[
     ("POST /files/send", RouteClass::Covered(&[23])),
     ("GET /files/transfers", RouteClass::Covered(&[23])),
     ("GET /files/transfers/:id", RouteClass::Covered(&[23])),
+    ("DELETE /files/transfers/:id", RouteClass::Covered(&[23])),
     ("POST /files/accept/:id", RouteClass::Covered(&[23])),
     ("POST /files/reject/:id", RouteClass::Covered(&[23])),
     ("GET /files/requests", RouteClass::Covered(&[23])),

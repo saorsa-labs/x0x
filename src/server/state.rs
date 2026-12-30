@@ -1282,6 +1282,33 @@ pub(super) struct DelegationFloorsPersistenceState {
     pub(super) last_save_at: Option<std::time::Instant>,
 }
 
+/// Maximum number of deleted transfer IDs remembered in memory to block late
+/// duplicate offers from resurrecting a deleted transfer.
+const MAX_DELETED_TRANSFER_TOMBSTONES: usize = 4096;
+
+#[derive(Default)]
+struct DeletedTransferTombstones {
+    set: HashSet<String>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl DeletedTransferTombstones {
+    fn insert(&mut self, id_lower: String) {
+        if self.set.insert(id_lower.clone()) {
+            self.order.push_back(id_lower);
+            while self.order.len() > MAX_DELETED_TRANSFER_TOMBSTONES {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.set.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    fn contains(&self, id_lower: &str) -> bool {
+        self.set.contains(id_lower)
+    }
+}
+
 /// Transfer table that keeps the file correlation index in step.
 ///
 /// Every write guard refreshes the index when it is dropped, so inserts,
@@ -1293,6 +1320,8 @@ pub(in crate::server) struct FileTransferTable {
     index: x0x::files::FileCorrelationIndex,
     /// Transfers with a `file:progress` event already scheduled.
     progress_armed: StdMutex<HashSet<String>>,
+    /// Lowercase IDs of deleted transfers so late duplicate offers cannot resurrect them.
+    deleted_ids: StdMutex<DeletedTransferTombstones>,
 }
 
 impl FileTransferTable {
@@ -1301,7 +1330,22 @@ impl FileTransferTable {
             inner: RwLock::new(HashMap::new()),
             index: x0x::files::FileCorrelationIndex::default(),
             progress_armed: StdMutex::new(HashSet::new()),
+            deleted_ids: StdMutex::new(DeletedTransferTombstones::default()),
         }
+    }
+
+    pub(in crate::server) fn mark_deleted(&self, transfer_id: &str) {
+        self.deleted_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(transfer_id.to_ascii_lowercase());
+    }
+
+    pub(in crate::server) fn is_deleted(&self, transfer_id: &str) -> bool {
+        self.deleted_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&transfer_id.to_ascii_lowercase())
     }
 
     /// `false` when a progress event for this transfer is already scheduled.

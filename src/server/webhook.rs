@@ -4248,6 +4248,7 @@ mod harness_selector_tests {
                     "file:declined",
                     "file:failed",
                     "file:complete",
+                    "file:deleted",
                 ],
             ),
             ("kv", &["kv:changed", "kv:evicted"]),

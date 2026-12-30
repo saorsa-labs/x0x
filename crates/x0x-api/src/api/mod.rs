@@ -2453,6 +2453,15 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         retry_safe: true,
     },
     EndpointDef {
+        method: Method::Delete,
+        path: "/files/transfers/:id",
+        cli_name: "delete-transfer",
+        description: "Delete transfer record",
+        category: "files",
+        request: RequestSpec::Fields(&[RequestField::query("delete_file", false)]),
+        retry_safe: true,
+    },
+    EndpointDef {
         method: Method::Post,
         path: "/files/accept/:id",
         cli_name: "accept-file",
@@ -3173,6 +3182,10 @@ mod tests {
         let file_req_decline = find_endpoint(Method::Delete, "/files/requests/t1")
             .expect("DELETE /files/requests/:id");
         assert!(file_req_decline.retry_safe);
+
+        let file_transfer_delete = find_endpoint(Method::Delete, "/files/transfers/t1")
+            .expect("DELETE /files/transfers/:id");
+        assert!(file_transfer_delete.retry_safe);
 
         for pair_route in ["/auth/pair", "/auth/pair/claim", "/auth/pair/approve"] {
             let ep = find_endpoint(Method::Post, pair_route).expect("pairing route");

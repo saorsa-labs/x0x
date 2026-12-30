@@ -40954,6 +40954,7 @@ mod tests {
                 completed_at_unix_ms: None,
                 source_path: None,
                 output_path: None,
+                file_exists: None,
                 chunk_size: files::DEFAULT_CHUNK_SIZE,
                 total_chunks: 1,
                 accept_dispatched: false,

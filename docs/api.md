@@ -280,6 +280,7 @@ admin-equivalent for old groups but are not assignable.
 | POST | `/files/send` | `x0x send-file` | Start outgoing transfer |
 | GET | `/files/transfers` | `x0x transfers` | List transfers |
 | GET | `/files/transfers/:id` | `x0x transfer-status` | Inspect one transfer |
+| DELETE | `/files/transfers/:id` | `x0x delete-transfer` | Delete a transfer record (optional `?delete_file=true`) |
 | POST | `/files/accept/:id` | `x0x accept-file` | Accept incoming transfer |
 | POST | `/files/reject/:id` | `x0x reject-file` | Reject incoming transfer |
 

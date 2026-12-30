@@ -117,21 +117,22 @@ use routes::{
     enroll_device, evaluate_trust, exec_cancel, exec_diagnostics, exec_result, exec_run,
     exec_sessions, file_accept_handler, file_reject_handler, file_request_accept_handler,
     file_request_decline_handler, file_requests_handler, file_send_handler,
-    file_transfer_status_handler, file_transfers_handler, find_agent, forward_add, forward_list,
-    forward_remove, get_a2a_agent_card, get_agent_card, get_constitution, get_constitution_json,
-    get_group_card, get_group_join_status, get_group_public_messages, get_group_state,
-    get_group_state_commits, get_kv_value, get_mls_group, get_named_group, get_named_group_members,
-    get_onboard, get_profile, get_sync_devices, gossip_diagnostics, group_membership_lock,
-    groups_diagnostics, handle_control_blob_message, handle_file_message, health,
-    history_diagnostics, history_list, history_message, history_policy, history_purge,
-    history_retain, history_scopes, history_search, history_stats, identity_revocations,
-    identity_revoke, import_agent_card, import_group_card, ingest_public_message, introduction,
-    join_group_via_invite, join_kv_store, leave_group, list_contacts, list_discovery_subscriptions,
-    list_join_requests, list_kv_keys, list_kv_stores, list_machines, list_mls_groups,
-    list_named_groups, list_revocations, list_task_lists, list_tasks, listener_restart_context,
-    load_causal_approval_queue, load_named_groups_merged, load_predecessor_relay_outbox,
-    load_requester_offer_outbox, load_treekem_member_key_packages, machine_for_agent_handler,
-    machines_by_user_handler, migrate_unsplit_home_suite_store_if_needed, mls_decrypt, mls_encrypt,
+    file_transfer_delete_handler, file_transfer_status_handler, file_transfers_handler, find_agent,
+    forward_add, forward_list, forward_remove, get_a2a_agent_card, get_agent_card,
+    get_constitution, get_constitution_json, get_group_card, get_group_join_status,
+    get_group_public_messages, get_group_state, get_group_state_commits, get_kv_value,
+    get_mls_group, get_named_group, get_named_group_members, get_onboard, get_profile,
+    get_sync_devices, gossip_diagnostics, group_membership_lock, groups_diagnostics,
+    handle_control_blob_message, handle_file_message, health, history_diagnostics, history_list,
+    history_message, history_policy, history_purge, history_retain, history_scopes, history_search,
+    history_stats, identity_revocations, identity_revoke, import_agent_card, import_group_card,
+    ingest_public_message, introduction, join_group_via_invite, join_kv_store, leave_group,
+    list_contacts, list_discovery_subscriptions, list_join_requests, list_kv_keys, list_kv_stores,
+    list_machines, list_mls_groups, list_named_groups, list_revocations, list_task_lists,
+    list_tasks, listener_restart_context, load_causal_approval_queue, load_named_groups_merged,
+    load_predecessor_relay_outbox, load_requester_offer_outbox, load_treekem_member_key_packages,
+    machine_for_agent_handler, machines_by_user_handler,
+    migrate_unsplit_home_suite_store_if_needed, mls_decrypt, mls_encrypt,
     named_group_metadata_event_group_id, network_status, now_millis_u64, open_join_named_group,
     owner_agents, owner_agents_issue, owner_agents_revoke, owner_device_lose,
     owner_group_recovery_mandate, owner_machines, owner_riders_clear_vetoes, owner_riders_issue,
@@ -5419,7 +5420,10 @@ fn build_api_router(state: &Arc<AppState>) -> Router {
         .route("/reports/:id", get(report::get_report))
         .route("/files/send", post(file_send_handler))
         .route("/files/transfers", get(file_transfers_handler))
-        .route("/files/transfers/:id", get(file_transfer_status_handler))
+        .route(
+            "/files/transfers/:id",
+            get(file_transfer_status_handler).delete(file_transfer_delete_handler),
+        )
         .route("/files/accept/:id", post(file_accept_handler))
         .route("/files/reject/:id", post(file_reject_handler))
         .route("/files/requests", get(file_requests_handler))
