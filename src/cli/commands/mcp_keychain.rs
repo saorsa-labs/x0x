@@ -194,6 +194,18 @@ fn classify_linux_clear_result(
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn require_delete_backend(status: KeychainDeleteStatus) -> Result<(), String> {
+    match status {
+        KeychainDeleteStatus::Deleted
+        | KeychainDeleteStatus::NotFound
+        | KeychainDeleteStatus::NoUnlockedMatch => Ok(()),
+        KeychainDeleteStatus::BackendUnavailable => {
+            Err("OS keychain backend is unavailable; cannot delete secret".to_string())
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod platform {
     use std::io::Write;
@@ -255,8 +267,7 @@ mod platform {
     }
 
     pub(super) fn delete(service: &str, account: &str) -> Result<(), String> {
-        let _ = delete_if_available(service, account)?;
-        Ok(())
+        super::require_delete_backend(delete_if_available(service, account)?)
     }
 
     pub(super) fn delete_if_available(
@@ -356,8 +367,7 @@ mod platform {
     }
 
     pub(super) fn delete(service: &str, account: &str) -> Result<(), String> {
-        let _ = delete_if_available(service, account)?;
-        Ok(())
+        super::require_delete_backend(delete_if_available(service, account)?)
     }
 
     pub(super) fn delete_if_available(
@@ -525,6 +535,18 @@ mod tests {
         assert!(classify_linux_clear_result(Some(1), "", "secret service D-Bus error").is_err());
         assert!(classify_linux_clear_result(Some(2), "", "").is_err());
         assert!(classify_linux_clear_result(None, "", "").is_err());
+    }
+
+    #[test]
+    fn delete_requires_available_backend() {
+        assert!(require_delete_backend(KeychainDeleteStatus::BackendUnavailable).is_err());
+        for status in [
+            KeychainDeleteStatus::Deleted,
+            KeychainDeleteStatus::NotFound,
+            KeychainDeleteStatus::NoUnlockedMatch,
+        ] {
+            assert_eq!(require_delete_backend(status), Ok(()), "{status:?}");
+        }
     }
 
     #[test]
