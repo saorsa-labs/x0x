@@ -12911,7 +12911,7 @@ async fn log_treekem_membership_event(state: &AppState, event: &NamedGroupMetada
         return false;
     }
     #[cfg(test)]
-    tests::xx312_left_group_sweep::park_before_log_insert(group_id).await;
+    tests::xx312_left_group_sweep::park_before_log_insert(state).await;
     let mut logs = state.treekem_event_log.write().await;
     let log = logs.entry(group_id.to_string()).or_default();
     if let Some(key) = treekem_membership_event_key(event) {

@@ -2642,6 +2642,10 @@ pub(super) struct NamedGroupTestRecorders {
     /// under its publication permit (`gss_encrypt_after_hold_probe`).
     pub(super) gss_encrypt_hold_pause:
         StdMutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    /// XX-312 M3: a one-shot pause of a membership-log insert between its
+    /// withdrawn check and the insert (`park_before_log_insert`).
+    pub(super) membership_log_insert_pause:
+        StdMutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     /// #1663: tests that pin the #1578 keyless state machine (the hold,
     /// the head disclaimer and the open S4 row while the seat stays
     /// keyless) set this, so the automatic key republish — the keyless

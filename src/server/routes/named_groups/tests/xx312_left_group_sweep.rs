@@ -12,25 +12,17 @@ use super::*;
 
 const GROUPS_PER_PATH: usize = 100;
 
-struct InsertPark {
-    group_id: String,
-    reached: Arc<tokio::sync::Notify>,
-    resume: Arc<tokio::sync::Notify>,
-}
-
-static INSERT_PARK: std::sync::Mutex<Option<InsertPark>> = std::sync::Mutex::new(None);
-
 /// Parks the armed log insert between its withdrawn check and the insert.
-pub(in crate::server) async fn park_before_log_insert(group_id: &str) {
-    let armed = {
-        let mut slot = INSERT_PARK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        slot.take_if(|park| park.group_id == group_id)
-    };
-    if let Some(park) = armed {
-        park.reached.notify_one();
-        park.resume.notified().await;
+pub(in crate::server) async fn park_before_log_insert(state: &AppState) {
+    let armed = state
+        .named_group_test_recorders
+        .membership_log_insert_pause
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some((reached, resume)) = armed {
+        reached.notify_one();
+        resume.notified().await;
     }
 }
 
@@ -326,8 +318,15 @@ async fn many_groups_leave_nothing(path: LeavePath) -> Result<()> {
     }
     assert_eq!(state.treekem_event_log.read().await.len(), GROUPS_PER_PATH);
     assert_eq!(saved_logs(&state), GROUPS_PER_PATH);
-    for id in &ids {
-        leave_through(&state, id, path).await?;
+    {
+        // The local drop reads the process-global delete fault.
+        let _fault_test_lock = match path {
+            LeavePath::LocalDrop => Some(fault_test_lock().await),
+            LeavePath::Gss | LeavePath::TreeKem | LeavePath::RemovedSelf => None,
+        };
+        for id in &ids {
+            leave_through(&state, id, path).await?;
+        }
     }
     let left = clock_now();
     assert_leave_cleared(&state, "right after the leaves").await;
@@ -590,6 +589,7 @@ async fn xx312_m3_a_live_listener_keeps_its_public_messages() -> Result<()> {
 /// anything.
 #[tokio::test]
 async fn xx312_m3_a_leave_cut_after_the_durable_removal_is_still_cleaned() -> Result<()> {
+    let _fault_test_lock = fault_test_lock().await;
     let (state, _dir) = secure_endpoint_test_state().await?;
     let id = "a9".repeat(16);
     let info = seat_group(&state, &id, LeavePath::Gss).await;
@@ -616,16 +616,15 @@ async fn xx312_m3_a_concurrent_withdrawal_cannot_be_followed_by_a_log_entry() ->
     let (state, _dir) = secure_endpoint_test_state().await?;
     let id = "aa".repeat(16);
     let info = seat_group(&state, &id, LeavePath::Gss).await;
-    let stable = info.stable_group_id().to_string();
     let (reached, resume) = (
         Arc::new(tokio::sync::Notify::new()),
         Arc::new(tokio::sync::Notify::new()),
     );
-    *INSERT_PARK.lock().expect("park") = Some(InsertPark {
-        group_id: stable.clone(),
-        reached: Arc::clone(&reached),
-        resume: Arc::clone(&resume),
-    });
+    *state
+        .named_group_test_recorders
+        .membership_log_insert_pause
+        .lock()
+        .expect("log insert pause") = Some((Arc::clone(&reached), Arc::clone(&resume)));
     let late_add = cached_add(&state, &info, &"66".repeat(32));
     let insert = {
         let state = Arc::clone(&state);
