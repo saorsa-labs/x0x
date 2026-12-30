@@ -315,7 +315,7 @@ table (#446–#451). This reference documents **221 endpoints — exactly the se
 `/.well-known/agent-card.json`, the `/gui/` alias, and the four `/v1`
 inference gateway routes in
 [Local inference gateway](#local-inference-gateway-v1)). The registry in
-`src/api/mod.rs` is the authoritative list. `x0x routes` prints the copy of
+`crates/x0x-api/src/api/mod.rs` is the authoritative list. `x0x routes` prints the copy of
 that registry that is compiled into the CLI. It does not send a request to a
 daemon, so it shows the routes of the CLI build, not of a running `x0xd`.
 
