@@ -5109,7 +5109,7 @@ impl PubSubManager {
             self.plumtree
                 .initialize_topic_peers(topic, membership.into_pre_807_order())
                 .await;
-            self.apply_group_preference_locked(topic, None).await;
+            self.apply_group_preference_locked(topic, &[], &[]).await;
             return;
         }
         self.apply_topic_membership(topic, membership).await;
@@ -5274,32 +5274,30 @@ impl PubSubManager {
             self.plumtree
                 .set_topic_peers(topic_id, membership.into_pre_807_order())
                 .await;
-            self.apply_group_preference_locked(topic_id, None).await;
+            self.apply_group_preference_locked(topic_id, &[], &[]).await;
             return;
         }
         let owner = self.dm_inbox_owner_on_plane(topic_id, &membership.full);
+        let mut candidates = Vec::with_capacity(
+            membership.preferred_candidates.len() + usize::from(owner.is_some()),
+        );
+        if let Some(owner) = owner {
+            candidates.push(owner);
+        }
+        for peer in membership.preferred_candidates {
+            if !candidates.contains(&peer) {
+                candidates.push(peer);
+            }
+        }
         if self.group_topic_by_id.read().await.contains_key(&topic_id) {
-            let preferred = owner.or_else(|| membership.preferred());
-            // The singular SG wrapper replaces the entire persistent set.
-            // Preserve an existing roster preference through membership
-            // refresh, then atomically replace it with bootstrap + roster.
+            // Refresh membership without a preference so the stored roster
+            // preference survives until the group preference is applied.
             self.plumtree
-                .set_topic_peers(topic_id, membership.full)
+                .set_topic_peers(topic_id, membership.full.clone())
                 .await;
-            self.apply_group_preference_locked(topic_id, preferred)
+            self.apply_group_preference_locked(topic_id, &candidates, &membership.full)
                 .await;
         } else {
-            let mut candidates = Vec::with_capacity(
-                membership.preferred_candidates.len() + usize::from(owner.is_some()),
-            );
-            if let Some(owner) = owner {
-                candidates.push(owner);
-            }
-            for peer in membership.preferred_candidates {
-                if !candidates.contains(&peer) {
-                    candidates.push(peer);
-                }
-            }
             if candidates.is_empty() {
                 self.plumtree
                     .set_topic_peers_with_preferred_eager(topic_id, membership.full, None)
@@ -5347,29 +5345,76 @@ impl PubSubManager {
         }
     }
 
-    async fn apply_group_preference_locked(&self, topic_id: TopicId, bootstrap: Option<PeerId>) {
+    /// `bootstrap` is ranked. The first candidate that saorsa-gossip holds
+    /// eager shares the capped preference with the roster; if none is eligible
+    /// the primary keeps the preference.
+    async fn apply_group_preference_locked(
+        &self,
+        topic_id: TopicId,
+        bootstrap: &[PeerId],
+        members: &[PeerId],
+    ) {
         if !self.group_topic_by_id.read().await.contains_key(&topic_id) {
             return;
         }
         let cap = self.group_preferred_eager_cap();
         let connected = self.transport.connected_peer_ids().await;
         let roster = self.preferred_roster_peers(topic_id, &connected).await;
-        let mut preferred = Vec::with_capacity(cap);
-        if let Some(bootstrap) = bootstrap.filter(|peer| connected.contains(peer)) {
-            if preferred.len() < cap {
-                preferred.push(bootstrap);
+        let candidates: Vec<PeerId> = bootstrap
+            .iter()
+            .copied()
+            .filter(|peer| connected.contains(peer))
+            .collect();
+        let preference = |bootstrap: Option<PeerId>| {
+            let mut preferred = Vec::with_capacity(cap);
+            for peer in bootstrap.into_iter().chain(roster.iter().copied()) {
+                if preferred.len() >= cap {
+                    break;
+                }
+                if !preferred.contains(&peer) {
+                    preferred.push(peer);
+                }
             }
+            preferred
+        };
+        let primary = preference(candidates.first().copied());
+        self.plumtree
+            .set_topic_preferred_eager_set(topic_id, &primary)
+            .await;
+        if candidates.len() < 2 {
+            return;
         }
-        for peer in roster {
-            if preferred.len() >= cap {
-                break;
+        for (index, candidate) in candidates.iter().copied().enumerate() {
+            let preferred = preference(Some(candidate));
+            if index > 0 {
+                self.plumtree
+                    .set_topic_preferred_eager_set(topic_id, &preferred)
+                    .await;
             }
-            if !preferred.contains(&peer) {
-                preferred.push(peer);
+            // Only the singular call reports whether a peer is eager, and it
+            // overwrites the preferred set. Candidate and roster are seated
+            // first so that it causes no churn; the full set is then put back.
+            let is_eager = self
+                .plumtree
+                .set_topic_peers_with_preferred_eager(topic_id, members.to_vec(), Some(candidate))
+                .await;
+            if is_eager {
+                self.plumtree
+                    .set_topic_preferred_eager_set(topic_id, &preferred)
+                    .await;
+                if index > 0 {
+                    tracing::debug!(
+                        topic = ?topic_id,
+                        primary = ?(*candidates[0].as_bytes()),
+                        fallback = ?(*candidate.as_bytes()),
+                        "group topic primary Full/bootstrap peer stays lazy (cooling/eligibility); promoted fallback"
+                    );
+                }
+                return;
             }
         }
         self.plumtree
-            .set_topic_preferred_eager_set(topic_id, &preferred)
+            .set_topic_preferred_eager_set(topic_id, &primary)
             .await;
     }
 }
@@ -5407,10 +5452,6 @@ impl DmInboxOwnerRegistry {
 }
 
 impl TopicMembership {
-    fn preferred(&self) -> Option<PeerId> {
-        self.preferred_candidates.first().copied()
-    }
-
     fn into_pre_807_order(self) -> Vec<PeerId> {
         let mut peers = self.full;
         if let Some(preferred) = self.preferred_candidates.first().copied() {
@@ -12313,6 +12354,101 @@ mod tests {
             roles.iter().filter(|(_, role)| role == "eager").count(),
             2,
             "eager degree must remain filled by healthy peers when all relays are cooled: {roles:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn issue2456_group_topic_cooling_primary_falls_back_and_keeps_roster() {
+        let bystanders = [[1; 32], [2; 32], [3; 32], [4; 32], [5; 32], [6; 32]];
+        let primary = [7; 32];
+        let fallback = [8; 32];
+        let roster = [9; 32];
+        let mut initial_plane = bystanders.to_vec();
+        initial_plane.extend([primary, roster]);
+        let oracle = Arc::new(TestHealthOracle::default());
+        let manager = membership_manager_with_pinned(
+            2,
+            &[primary, fallback],
+            initial_plane.iter().copied().map(PeerId::new).collect(),
+            Arc::clone(&oracle),
+        )
+        .await;
+        let identity = group_identity_for_test(&manager);
+        let member = AgentId([0x39; 32]);
+        authorize_group_peer_for_test(&identity.bindings, member, MachineId(roster)).await;
+        let group_id = "ac".repeat(32);
+        let name = format!("x0x/group/{group_id}/kv/{}", "bd".repeat(32));
+        let topic = TopicId::from_entity(name.as_bytes());
+        manager
+            .replace_group_rosters(vec![(group_id, String::new(), vec![member])])
+            .await;
+        tokio::time::pause();
+        let _sub = manager.subscribe(name.clone()).await;
+        manager.refresh_topic_peers().await;
+        assert_eq!(role_for(&manager, topic, primary), "eager");
+        assert_eq!(role_for(&manager, topic, roster), "eager");
+
+        cool_peer_via_publish_timeouts(&manager, &oracle, &name, topic, primary).await;
+        manager.refresh_topic_peers().await;
+
+        let mut full_plane = initial_plane;
+        full_plane.push(fallback);
+        set_plane(&manager, full_plane.clone());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        manager.refresh_topic_peers().await;
+
+        let assert_fallback_seated = |stage: &str| {
+            let roles = plane_roles(&manager, topic, &full_plane);
+            assert_eq!(role_for(&manager, topic, primary), "cooled", "{stage}");
+            let eager: HashSet<[u8; 32]> = roles
+                .iter()
+                .filter(|(_, role)| role == "eager")
+                .map(|(peer, _)| *peer)
+                .collect();
+            assert_eq!(
+                eager,
+                HashSet::from([fallback, roster]),
+                "{stage}: {roles:?}"
+            );
+        };
+        assert_fallback_seated("after the primary cooled");
+
+        let before = manager.stage_stats().message_kinds;
+        manager.refresh_topic_peers().await;
+        manager.refresh_topic_peers().await;
+        assert_fallback_seated("after steady refreshes");
+        let after = manager.stage_stats().message_kinds;
+        assert_eq!(after.prune, before.prune, "steady refresh must not prune");
+        assert_eq!(after.graft, before.graft, "steady refresh must not graft");
+
+        recorded_eager(&manager);
+        manager
+            .publish(name.clone(), Bytes::from_static(b"group-after-cool"))
+            .await
+            .expect("group publish");
+        let sent: HashSet<[u8; 32]> = recorded_eager(&manager)
+            .into_iter()
+            .map(|(peer, _)| *peer.as_bytes())
+            .collect();
+        assert_eq!(sent, HashSet::from([fallback, roster]));
+
+        // The topic ceiling never drops below the stored preference count, so
+        // both seats survive a ceiling of 1 only if both peers are preferred.
+        manager.plumtree.set_eager_degree_ceiling(1).await;
+        assert_fallback_seated("with a configured ceiling of 1");
+        manager.plumtree.set_eager_degree_ceiling(2).await;
+
+        cool_peer_via_publish_timeouts(&manager, &oracle, &name, topic, fallback).await;
+        manager.refresh_topic_peers().await;
+        assert_eq!(role_for(&manager, topic, primary), "cooled");
+        assert_eq!(role_for(&manager, topic, fallback), "cooled");
+        assert_eq!(role_for(&manager, topic, roster), "eager");
+        let roles = plane_roles(&manager, topic, &full_plane);
+        assert_eq!(
+            roles.iter().filter(|(_, role)| role == "eager").count(),
+            2,
+            "healthy peers fill the eager degree when every relay is cooled: {roles:?}"
         );
     }
 
