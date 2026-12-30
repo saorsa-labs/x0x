@@ -87,8 +87,8 @@ pub(super) use files::{
     FILE_PROGRESS_EVENT,
 };
 pub(super) use grants::{
-    emit_grant_received, emit_grant_revoked, grants_issue, grants_list, grants_received,
-    grants_renew, grants_revoke,
+    emit_grant_received, emit_grant_refused, emit_grant_revoked, grants_issue, grants_list,
+    grants_received, grants_renew, grants_revoke,
 };
 pub(super) use groups::{
     add_mls_member, create_mls_group, create_mls_welcome, get_mls_group, list_mls_groups,

@@ -21,7 +21,9 @@
 //! only once the grant is persisted. A malformed, forged, expired or
 //! unrelated grant completes with `Err`: the ACK is withheld, nothing is
 //! stored, and the bytes never reach generic DM consumers (the typed route
-//! owns the prefix). A recipient that does not ACK is queued in the durable
+//! owns the prefix). The exception is a grant the recipient will never
+//! store, from a sender it accepts: that is answered with a typed refusal
+//! ([`refusal`]) and not retried. A recipient that does not ACK is queued in the durable
 //! owner-side redelivery outbox ([`outbox`], #926) and retried until it ACKs,
 //! the grant is revoked, or the entry expires.
 //!
@@ -30,7 +32,8 @@
 //! [`ShareGrantStore`] keeps two roles in one file (`share-grants.bin`,
 //! written durably — temp, fsync, rename, dir fsync — with mode 0600): **issued** grants (signed by this
 //! install's owner — the set enforcement reads) and **received** grants
-//! (this install is the grantee; informational).
+//! (this install is the grantee; informational). The `supersedes` links of
+//! renewals are in a second file ([`supersedes::SHARE_GRANT_LINKS_FILE`]).
 //!
 //! # Fallback
 //!
@@ -59,6 +62,10 @@ use crate::identity::{AgentId, MachineId, UserId, UserKeypair};
 use crate::owner_trust::OwnerTrust;
 use crate::revocation::RevocationSet;
 use crate::DiscoveredAgent;
+
+use refusal::GrantReceiveError;
+pub use refusal::{GrantRefusal, GrantSendError, RefusedGrantDelivery};
+use supersedes::SignedSupersedes;
 
 /// Versioned, NUL-terminated DM prefix of a share-grant delivery.
 pub const SHARE_GRANT_DM_PREFIX: &[u8] = b"x0x-sharegrant-v1\0";
@@ -294,12 +301,46 @@ pub(crate) struct WriteRefusal<E> {
     pub(crate) error: E,
     /// The refused change is held in memory (and in the file).
     pub(crate) held: bool,
+    /// Refused because the store is at a cap with nothing left to evict.
+    pub(crate) full: bool,
+}
+
+fn store_full(cap: &str) -> WriteRefusal<ShareGrantError> {
+    WriteRefusal {
+        error: ShareGrantError::Store(cap.into()),
+        held: false,
+        full: true,
+    }
+}
+
+impl WriteRefusal<ShareGrantError> {
+    /// `start_reached` is false for a grant that starts too far ahead of this
+    /// clock; a later delivery of it can still be accepted.
+    fn into_receive_error(self, start_reached: bool) -> GrantReceiveError {
+        let refusal = match &self.error {
+            _ if self.full => Some(GrantRefusal::RecipientStoreFull),
+            ShareGrantError::Conflict => Some(GrantRefusal::Conflict),
+            ShareGrantError::BadSignature(_) => Some(GrantRefusal::Invalid),
+            ShareGrantError::Invalid(_) if start_reached => Some(GrantRefusal::Invalid),
+            // `NotForUs` can change when this install gets its owner key,
+            // `Expired` is judged by this clock, and `Store` is local I/O.
+            _ => None,
+        };
+        GrantReceiveError {
+            reason: self.error.to_string(),
+            refusal,
+        }
+    }
 }
 
 impl<E> From<E> for WriteRefusal<E> {
     /// A refusal that left nothing behind.
     fn from(error: E) -> Self {
-        Self { error, held: false }
+        Self {
+            error,
+            held: false,
+            full: false,
+        }
     }
 }
 
@@ -680,6 +721,11 @@ struct StoreState {
 }
 
 impl StoreState {
+    /// The grant with this id, in either role.
+    fn held(&self, id: &[u8; 32]) -> Option<&ShareGrant> {
+        self.issued.get(id).or_else(|| self.received.get(id))
+    }
+
     fn role(&self, role: GrantRole) -> &BTreeMap<[u8; 32], ShareGrant> {
         match role {
             GrantRole::Issued => &self.issued,
@@ -727,6 +773,9 @@ pub struct ShareGrantStore {
     /// until a fresh `load` re-establishes ground truth. Mirrors
     /// `OwnerSyncStore`'s poison (review R5 finding 2).
     poisoned: std::sync::Mutex<Option<String>>,
+    /// The verified `supersedes` link of each held renewal, by the
+    /// renewal's grant id. Never held across an await.
+    links: std::sync::Mutex<BTreeMap<[u8; 32], SignedSupersedes>>,
     /// Stranger inbound typed-DM ShareGrant rate limiter (8/min burst 4 per
     /// sender, 64/min burst 16 global).
     stranger_dm_limiter: crate::dm_requests::DualTokenBucketLimiter,
@@ -745,6 +794,7 @@ impl ShareGrantStore {
             write_lock: tokio::sync::Mutex::new(()),
             load_error: None,
             poisoned: std::sync::Mutex::new(None),
+            links: std::sync::Mutex::new(BTreeMap::new()),
             stranger_dm_limiter:
                 crate::dm_requests::DualTokenBucketLimiter::stranger_share_grant_default(),
         }
@@ -849,6 +899,7 @@ impl ShareGrantStore {
                     }
                 }
                 store.state = Arc::new(std::sync::RwLock::new(state));
+                store.load_links().await;
             }
             Err(e) => {
                 tracing::warn!("share-grant store unreadable, holding no grants: {e}");
@@ -1060,6 +1111,127 @@ impl ShareGrantStore {
         })
     }
 
+    /// The grant that the held grant `grant_id` renews, if it says so.
+    #[must_use]
+    pub fn supersedes(&self, grant_id: &[u8; 32]) -> Option<[u8; 32]> {
+        self.supersedes_link(grant_id).map(|link| link.grant_id)
+    }
+
+    /// [`Self::supersedes`] with the owner's signature, for delivery.
+    pub(crate) fn supersedes_link(&self, grant_id: &[u8; 32]) -> Option<SignedSupersedes> {
+        self.lock_links().get(grant_id).cloned()
+    }
+
+    /// [`ShareGrant::to_view`], with `supersedes` (hex) on a renewal that
+    /// carries the link.
+    #[must_use]
+    pub fn grant_view(
+        &self,
+        grant: &ShareGrant,
+        now_unix: u64,
+        revoked: bool,
+    ) -> serde_json::Value {
+        let mut view = grant.to_view(now_unix, revoked);
+        if let Some(old) = self.supersedes(&grant.grant_id) {
+            view["supersedes"] = serde_json::json!(hex::encode(old));
+        }
+        view
+    }
+
+    fn lock_links(&self) -> std::sync::MutexGuard<'_, BTreeMap<[u8; 32], SignedSupersedes>> {
+        self.links
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Check a received link: the owner signed it for `grant`, and a named
+    /// grant that is held here has the same issuer and grantee. A named grant
+    /// that is not held (evicted, or never delivered) rests on the owner's
+    /// signature.
+    pub(crate) fn check_link(
+        &self,
+        grant: &ShareGrant,
+        link: &SignedSupersedes,
+    ) -> Result<(), ShareGrantError> {
+        link.verify(grant)?;
+        let state = self.read_state();
+        match state.held(&link.grant_id) {
+            Some(old) => supersedes::check_supersedes(grant, old),
+            None => Ok(()),
+        }
+    }
+
+    /// Keep the checked link of the held grant `grant_id`. The first link of
+    /// a grant wins. A failed write is logged and not returned: the link is
+    /// information, and it must not make a stored grant look refused.
+    pub(crate) async fn record_link(&self, grant_id: [u8; 32], link: SignedSupersedes) {
+        let _write = self.write_lock.lock().await;
+        let rows: Vec<([u8; 32], SignedSupersedes)> = {
+            let state = self.read_state();
+            let mut links = self.lock_links();
+            links.retain(|id, _| state.held(id).is_some());
+            if state.held(&grant_id).is_none() || links.contains_key(&grant_id) {
+                return;
+            }
+            links.insert(grant_id, link);
+            links.iter().map(|(id, l)| (*id, l.clone())).collect()
+        };
+        if let Err(e) = self.persist_links(&rows).await {
+            tracing::warn!("share-grant supersedes links not persisted: {e}");
+        }
+    }
+
+    fn links_path(&self) -> Option<PathBuf> {
+        self.path
+            .as_ref()
+            .map(|path| path.with_file_name(supersedes::SHARE_GRANT_LINKS_FILE))
+    }
+
+    async fn persist_links(&self, rows: &[([u8; 32], SignedSupersedes)]) -> Result<(), String> {
+        let Some(path) = self.links_path() else {
+            return Ok(());
+        };
+        let body = bincode::serialize(rows).map_err(|e| format!("encode: {e}"))?;
+        let bytes = [supersedes::LINKS_MAGIC.as_slice(), &body].concat();
+        crate::storage::write_private_bytes_durable_typed(&path, bytes)
+            .await
+            .map_err(|e| e.with_path(&path).to_string())
+    }
+
+    /// Load the links of the grants just loaded. An unreadable file loses
+    /// only the links, so it is logged and does not block the store.
+    async fn load_links(&self) {
+        let Some(path) = self.links_path() else {
+            return;
+        };
+        let bytes = match tokio::fs::read(&path).await {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                tracing::warn!("share-grant supersedes links not read: {e}");
+                return;
+            }
+        };
+        let rows = bytes
+            .strip_prefix(supersedes::LINKS_MAGIC.as_slice())
+            .and_then(|body| {
+                strict_decode::<Vec<([u8; 32], SignedSupersedes)>>(body, body.len() as u64).ok()
+            });
+        let Some(rows) = rows else {
+            tracing::warn!("share-grant supersedes links are malformed; loading grants without");
+            return;
+        };
+        let state = self.read_state();
+        *self.lock_links() = rows
+            .into_iter()
+            .filter(|(id, link)| {
+                state
+                    .held(id)
+                    .is_some_and(|grant| link.verify(grant).is_ok())
+            })
+            .collect();
+    }
+
     /// One issued grant by id.
     #[must_use]
     pub fn issued(&self, grant_id: &[u8; 32]) -> Option<ShareGrant> {
@@ -1249,6 +1421,7 @@ impl ShareGrantStore {
             return Err(WriteRefusal {
                 error: poisoned_by_earlier_write(&reason, held),
                 held,
+                full: false,
             });
         }
         {
@@ -1284,10 +1457,7 @@ impl ShareGrantStore {
                     .filter(|g| g.owner == grant.owner)
                     .count();
                 if owner_count >= MAX_RECEIVED_GRANTS_PER_OWNER {
-                    return Err(ShareGrantError::Store(
-                        "received grant cap per owner reached".into(),
-                    )
-                    .into());
+                    return Err(store_full("received grant cap per owner reached"));
                 }
                 if from_stranger {
                     held_state
@@ -1311,10 +1481,7 @@ impl ShareGrantStore {
                         }
                     }
                     if held_state.stranger_received_ids.len() >= MAX_STRANGER_RECEIVED_GRANTS {
-                        return Err(ShareGrantError::Store(
-                            "stranger received grant cap reached".into(),
-                        )
-                        .into());
+                        return Err(store_full("stranger received grant cap reached"));
                     }
                 }
                 if held_state.received.len() >= MAX_STORED_GRANTS {
@@ -1324,7 +1491,7 @@ impl ShareGrantStore {
                         .retain(|id| held_state.received.contains_key(id));
                 }
                 if held_state.received.len() >= MAX_STORED_GRANTS {
-                    return Err(ShareGrantError::Store("grant store is full".into()).into());
+                    return Err(store_full("grant store is full"));
                 }
                 held_state.received.insert(grant.grant_id, grant.clone());
                 if from_stranger {
@@ -1343,7 +1510,7 @@ impl ShareGrantStore {
                     map.retain(|_, g| now_unix < g.expiry);
                 }
                 if map.len() >= MAX_STORED_GRANTS {
-                    return Err(ShareGrantError::Store("grant store is full".into()).into());
+                    return Err(store_full("grant store is full"));
                 }
                 map.insert(grant.grant_id, grant.clone());
             }
@@ -1363,7 +1530,11 @@ impl ShareGrantStore {
                 );
                 let error = poisoned_by_this_write(&reason);
                 self.poison(reason);
-                return Err(WriteRefusal { error, held: true });
+                return Err(WriteRefusal {
+                    error,
+                    held: true,
+                    full: false,
+                });
             }
             Err(e) => {
                 // Roll back: a grant that is not durable must not be
@@ -1922,8 +2093,10 @@ impl ShareGrantDmGate {
 /// Handle one typed share-grant DM (the durable route's handler).
 ///
 /// Resolves the completion with `Inserted`/`Duplicate` only once the grant
-/// is verified and stored; every failure resolves `Err`, which withholds the
-/// v2 ACK. Returns the outcome for logging and tests.
+/// is verified and stored. A final refusal of a grant from an accepted
+/// sender resolves `Refused` (see [`refusal`]); every other failure resolves
+/// `Err`, which withholds the v2 ACK. Returns the outcome for logging and
+/// tests.
 pub async fn handle_share_grant_dm(
     store: Option<&ShareGrantStore>,
     typed: DmTypedPayload,
@@ -1931,9 +2104,9 @@ pub async fn handle_share_grant_dm(
     handle_share_grant_dm_checked(store, None, typed).await
 }
 
-/// [`handle_share_grant_dm`] that also refuses (ACK withheld, nothing
-/// stored) a grant already revoked in `revocations` — defence in depth for
-/// #983 post-merge P1: a delivery that races its own revocation is never
+/// [`handle_share_grant_dm`] that also refuses (nothing stored) a grant
+/// already revoked in `revocations` — defence in depth for #983 post-merge
+/// P1: a delivery that races its own revocation is never
 /// stored by a daemon that already knows the revocation. The daemon routes
 /// deliveries here.
 pub async fn handle_share_grant_dm_checked(
@@ -1958,9 +2131,11 @@ pub async fn handle_share_grant_dm_checked(
         Some(crate::trust::TrustDecision::Unknown | crate::trust::TrustDecision::AcceptWithFlag)
     );
     let result = match store {
-        None => Err("share grants are not enabled on this daemon".to_string()),
+        None => Err("share grants are not enabled on this daemon"
+            .to_string()
+            .into()),
         Some(store) if is_stranger && !store.admit_stranger_dm_grant(sender) => {
-            Err("share grant rate limit exceeded".to_string())
+            Err("share grant rate limit exceeded".to_string().into())
         }
         Some(store) => match ShareGrant::from_dm_payload(&payload) {
             Ok(grant) => {
@@ -1971,22 +2146,34 @@ pub async fn handle_share_grant_dm_checked(
                         .is_share_grant_revoked(&grant.grant_id, &grant.owner),
                     None => false,
                 };
+                let start_reached = grant.check_start(unix_now_secs()).is_ok();
                 if revoked {
-                    Err("share grant is revoked; not stored".to_string())
+                    Err(GrantReceiveError::refused(
+                        GrantRefusal::Revoked,
+                        "share grant is revoked; not stored",
+                    ))
                 } else {
                     store
                         .accept_reporting_with_class(grant, unix_now_secs(), is_stranger)
                         .await
                         .map_err(|refusal| {
                             held = refusal.held;
-                            refusal.error.to_string()
+                            refusal.into_receive_error(start_reached)
                         })
                 }
             }
-            Err(e) => Err(e.to_string()),
+            // Not a final refusal: a newer sender may use a capability this
+            // version cannot decode, and this install can still upgrade.
+            Err(e) => Err(e.to_string().into()),
         },
     };
+    let result = refusal::receive_completion(result, trust_decision);
     match &result {
+        Ok(DmTypedPayloadCompletion::Refused(code)) => tracing::info!(
+            sender = %hex::encode(sender.as_bytes()),
+            code,
+            "share grant refused for good; not stored, refusal ACK requested"
+        ),
         Ok(outcome) => tracing::info!(
             sender = %hex::encode(sender.as_bytes()),
             ?outcome,
@@ -2041,10 +2228,58 @@ pub struct GrantDelivery {
     /// outbox write is not confirmed durable).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Why the recipient refused the grant for good. Then `delivered` and
+    /// `queued` are both `false`, and nothing retries this delivery.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused: Option<GrantRefusal>,
     /// The envelope sent (or queued) for this recipient: `"v1"` (the plain
-    /// ADR-0070 grant) or `"v2"` (the ADR 0079 names-carrying envelope).
+    /// ADR-0070 grant), `"v2"` (the ADR 0079 names-carrying envelope) or
+    /// `"v3"` (a renewal with its `supersedes` link).
     pub envelope: &'static str,
 }
+
+/// What one recipient is sent: the optional sections around the unchanged
+/// v1 grant.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct GrantSections {
+    pub(crate) names: Option<names::SignedGrantNames>,
+    pub(crate) supersedes: Option<SignedSupersedes>,
+}
+
+impl GrantSections {
+    fn envelope(&self) -> &'static str {
+        match (&self.supersedes, &self.names) {
+            (Some(_), _) => "v3",
+            (None, Some(_)) => "v2",
+            (None, None) => "v1",
+        }
+    }
+
+    /// The DM payload and its logical request id. The same grant and
+    /// sections always give the same bytes, so every retry is the same
+    /// idempotent logical request.
+    fn request(&self, grant: &ShareGrant) -> Result<(Vec<u8>, [u8; 16]), ShareGrantError> {
+        match (&self.supersedes, &self.names) {
+            (Some(link), names) => {
+                let envelope = supersedes::ShareGrantV3 {
+                    grant: grant.clone(),
+                    names: names.clone(),
+                    supersedes: link.clone(),
+                };
+                Ok(with_request_id(envelope.to_dm_payload()?))
+            }
+            (None, Some(names)) => names::grant_delivery_request_v2(
+                &names::ShareGrantV2::from_parts(grant.clone(), names.clone()),
+            ),
+            (None, None) => grant_delivery_request(grant),
+        }
+    }
+}
+
+/// How long the other sends of a grant may still finish once one recipient
+/// has refused it. Then they go to the redelivery outbox, so the caller
+/// learns of the refusal without waiting for an offline recipient.
+pub const GRANT_REFUSAL_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The exact typed-DM payload and logical request id a grant is delivered
 /// with. The request id is derived from the payload, so the first delivery
@@ -2054,10 +2289,15 @@ pub struct GrantDelivery {
 /// # Errors
 /// The grant cannot be encoded ([`ShareGrant::to_dm_payload`]).
 pub fn grant_delivery_request(grant: &ShareGrant) -> Result<(Vec<u8>, [u8; 16]), ShareGrantError> {
-    let payload = grant.to_dm_payload()?;
+    Ok(with_request_id(grant.to_dm_payload()?))
+}
+
+/// `payload` with its logical request id, which is derived from the bytes so
+/// that every retry is the same logical request.
+fn with_request_id(payload: Vec<u8>) -> (Vec<u8>, [u8; 16]) {
     let mut request_id = [0u8; 16];
     request_id.copy_from_slice(&blake3::hash(&payload).as_bytes()[..16]);
-    Ok((payload, request_id))
+    (payload, request_id)
 }
 
 /// Deliver `grant` to each recipient concurrently through `send` (which
@@ -2076,7 +2316,7 @@ pub fn grant_delivery_request(grant: &ShareGrant) -> Result<(Vec<u8>, [u8; 16]),
 /// A failed recipient is queued with the clock read at QUEUE time (`now`),
 /// not before the send, and only if the grant is not revoked by then (see
 /// [`outbox::GrantRedeliveryOutbox::enqueue`]; #983 post-merge P1).
-pub async fn deliver_grant_via<F, Fut>(
+pub async fn deliver_grant_via<F, Fut, E>(
     grant: &ShareGrant,
     recipients: &[AgentId],
     outbox: Option<&outbox::GrantRedeliveryOutbox>,
@@ -2086,7 +2326,8 @@ pub async fn deliver_grant_via<F, Fut>(
 ) -> Vec<GrantDelivery>
 where
     F: Fn(AgentId, Vec<u8>, [u8; 16]) -> Fut,
-    Fut: std::future::Future<Output = Result<(), String>>,
+    Fut: std::future::Future<Output = Result<(), E>>,
+    E: Into<GrantSendError>,
 {
     let classified: Vec<(AgentId, bool)> = recipients.iter().map(|a| (*a, false)).collect();
     deliver_grant_via_classified(grant, None, &classified, outbox, revocations, now, send).await
@@ -2118,7 +2359,7 @@ pub fn choose_grant_envelopes(
 /// every other recipient gets the plain v1 payload. A failed v2 recipient
 /// is queued WITH its names attachment, so the outbox retry resends the
 /// same bytes.
-pub async fn deliver_grant_via_classified<F, Fut>(
+pub async fn deliver_grant_via_classified<F, Fut, E>(
     grant: &ShareGrant,
     envelope: Option<&names::ShareGrantV2>,
     recipients: &[(AgentId, bool)],
@@ -2129,33 +2370,70 @@ pub async fn deliver_grant_via_classified<F, Fut>(
 ) -> Vec<GrantDelivery>
 where
     F: Fn(AgentId, Vec<u8>, [u8; 16]) -> Fut,
-    Fut: std::future::Future<Output = Result<(), String>>,
+    Fut: std::future::Future<Output = Result<(), E>>,
+    E: Into<GrantSendError>,
 {
-    /// One recipient's resolved payload: the typed DM bytes and the logical
-    /// request id, or why they could not be built.
-    type ResolvedRequest = Result<(Vec<u8>, [u8; 16]), String>;
-    let v1 = grant_delivery_request(grant);
-    let v2 = envelope.map(names::grant_delivery_request_v2);
     let attachment = envelope.map(names::ShareGrantV2::attachment);
-    // Resolve each recipient's payload up front; a recipient whose build
-    // failed (or that was flagged v2 with no envelope) gets an error entry
-    // and no send.
-    let mut resolved: Vec<(AgentId, &'static str, ResolvedRequest)> =
-        Vec::with_capacity(recipients.len());
-    for (recipient, use_v2) in recipients {
-        let (envelope_kind, request) = if *use_v2 {
-            match &v2 {
-                Some(request) => ("v2", request.clone().map_err(|e| e.to_string())),
-                None => (
-                    "v2",
-                    Err("v2 recipient without a names envelope".to_string()),
-                ),
-            }
-        } else {
-            ("v1", v1.clone().map_err(|e| e.to_string()))
-        };
-        resolved.push((*recipient, envelope_kind, request));
+    let unbuildable = |use_v2: bool| use_v2 && attachment.is_none();
+    let plan = recipients
+        .iter()
+        .filter(|(_, use_v2)| !unbuildable(*use_v2))
+        .map(|(recipient, use_v2)| {
+            let sections = GrantSections {
+                names: attachment.clone().filter(|_| *use_v2),
+                supersedes: None,
+            };
+            (*recipient, sections)
+        })
+        .collect();
+    let mut out = deliver_grant_sections(grant, plan, outbox, revocations, now, send).await;
+    for (index, (recipient, use_v2)) in recipients.iter().enumerate() {
+        if unbuildable(*use_v2) {
+            let row = GrantDelivery {
+                agent: hex::encode(recipient.as_bytes()),
+                delivered: false,
+                queued: false,
+                error: Some("v2 recipient without a names envelope".to_string()),
+                refused: None,
+                envelope: "v2",
+            };
+            out.insert(index, row);
+        }
     }
+    out
+}
+
+/// The delivery behind [`deliver_grant_via`]: send each recipient the grant
+/// with its sections, queue what failed, and never queue what a recipient
+/// refused. With an outbox, a refusal ends the wait for the other sends after
+/// [`GRANT_REFUSAL_GRACE`]; a send cut off then is queued, as one cut off by
+/// [`outbox::GRANT_SEND_DEADLINE`] is.
+async fn deliver_grant_sections<F, Fut, E>(
+    grant: &ShareGrant,
+    plan: Vec<(AgentId, GrantSections)>,
+    outbox: Option<&outbox::GrantRedeliveryOutbox>,
+    revocations: &RwLock<RevocationSet>,
+    now: impl Fn() -> u64,
+    send: F,
+) -> Vec<GrantDelivery>
+where
+    F: Fn(AgentId, Vec<u8>, [u8; 16]) -> Fut,
+    Fut: std::future::Future<Output = Result<(), E>>,
+    E: Into<GrantSendError>,
+{
+    use futures::StreamExt;
+
+    let mut out: Vec<GrantDelivery> = plan
+        .iter()
+        .map(|(recipient, sections)| GrantDelivery {
+            agent: hex::encode(recipient.as_bytes()),
+            delivered: false,
+            queued: false,
+            error: None,
+            refused: None,
+            envelope: sections.envelope(),
+        })
+        .collect();
     let permit = match outbox {
         Some(outbox) => Some(outbox.send_permit().await),
         None => None,
@@ -2165,63 +2443,72 @@ where
         .await
         .is_share_grant_revoked(&grant.grant_id, &grant.owner)
     {
-        return resolved
-            .into_iter()
-            .map(|(a, envelope_kind, _)| GrantDelivery {
-                agent: hex::encode(a.as_bytes()),
-                delivered: false,
-                queued: false,
-                error: Some("grant is revoked; not delivered".to_string()),
-                envelope: envelope_kind,
-            })
-            .collect();
+        for row in &mut out {
+            row.error = Some("grant is revoked; not delivered".to_string());
+        }
+        return out;
     }
-    let sends = resolved
-        .into_iter()
-        .map(|(recipient, envelope_kind, request)| {
-            let built = request.is_ok();
-            let fut = request.map(|(payload, request_id)| send(recipient, payload, request_id));
-            async move {
-                let outcome = match fut {
-                    Ok(fut) => outbox::bounded_send(fut).await,
-                    Err(e) => Err(e),
-                };
-                (recipient, envelope_kind, built, outcome)
+    let mut unsettled: BTreeSet<usize> = BTreeSet::new();
+    let mut sends = futures::stream::FuturesUnordered::new();
+    for (index, (recipient, sections)) in plan.iter().enumerate() {
+        match sections.request(grant) {
+            Ok((payload, request_id)) => {
+                unsettled.insert(index);
+                let sent = outbox::bounded_send(send(*recipient, payload, request_id));
+                sends.push(async move { (index, sent.await) });
             }
-        });
-    let results = futures::future::join_all(sends).await;
+            // Never sent, and a queued retry could not build it either.
+            Err(e) => out[index].error = Some(e.to_string()),
+        }
+    }
+    let mut give_up_at = None;
+    loop {
+        let next = match give_up_at {
+            Some(at) => tokio::time::timeout_at(at, sends.next())
+                .await
+                .ok()
+                .flatten(),
+            None => sends.next().await,
+        };
+        let Some((index, outcome)) = next else {
+            break;
+        };
+        match outcome {
+            Ok(()) => {
+                unsettled.remove(&index);
+                out[index].delivered = true;
+            }
+            Err(error) => {
+                out[index].error = Some(error.to_string());
+                if let GrantSendError::Refused(refusal) = error {
+                    unsettled.remove(&index);
+                    out[index].refused = Some(refusal);
+                    if outbox.is_some() && give_up_at.is_none() {
+                        give_up_at = Some(tokio::time::Instant::now() + GRANT_REFUSAL_GRACE);
+                    }
+                }
+            }
+        }
+    }
+    drop(sends);
     // Release before queueing: `enqueue` takes the gate again, and a
     // revocation queued for it in between must be allowed to run first.
     drop(permit);
-    let mut out = Vec::with_capacity(recipients.len());
-    for (recipient, envelope_kind, built, result) in results {
-        let mut delivery = GrantDelivery {
-            agent: hex::encode(recipient.as_bytes()),
-            delivered: result.is_ok(),
-            queued: false,
-            error: result.err(),
-            envelope: envelope_kind,
-        };
-        // A payload that failed to build was never sent and cannot be
-        // retried as recorded: a queued v2 row without its envelope would
-        // resend as v1. Report the error and queue nothing.
-        if !delivery.delivered && built {
-            delivery.queued = queue_failed_delivery(
-                grant,
-                if envelope_kind == "v2" {
-                    attachment.as_ref()
-                } else {
-                    None
-                },
-                recipient,
-                outbox,
-                revocations,
-                now(),
-                &mut delivery.error,
-            )
-            .await;
-        }
-        out.push(delivery);
+    for index in unsettled {
+        let (recipient, sections) = &plan[index];
+        out[index].error.get_or_insert_with(|| {
+            "no answer yet; another recipient refused the grant".to_string()
+        });
+        out[index].queued = queue_failed_delivery(
+            grant,
+            sections,
+            *recipient,
+            outbox,
+            revocations,
+            now(),
+            &mut out[index].error,
+        )
+        .await;
     }
     out
 }
@@ -2230,7 +2517,7 @@ where
 /// is appended to `error` so the owner sees why it will not be retried.
 async fn queue_failed_delivery(
     grant: &ShareGrant,
-    names: Option<&names::SignedGrantNames>,
+    sections: &GrantSections,
     recipient: AgentId,
     outbox: Option<&outbox::GrantRedeliveryOutbox>,
     revocations: &RwLock<RevocationSet>,
@@ -2241,7 +2528,7 @@ async fn queue_failed_delivery(
         return false;
     };
     match outbox
-        .enqueue_reporting(grant, names, recipient, now_unix, revocations)
+        .enqueue_reporting(grant, sections, recipient, now_unix, revocations)
         .await
     {
         Ok(_) => true,
@@ -2345,6 +2632,26 @@ impl crate::Agent {
         not_before: u64,
         expiry: u64,
     ) -> Result<ShareGrant, ShareGrantError> {
+        self.issue_share_grant_superseding(grantee, agents, caps, not_before, expiry, None)
+            .await
+    }
+
+    /// [`Self::issue_share_grant`], and record that the new grant renews
+    /// `supersedes`. The link is information only: the named grant is not
+    /// changed and stays valid to its own expiry.
+    ///
+    /// # Errors
+    /// As [`Self::issue_share_grant`], and `Invalid` when `supersedes` is not
+    /// a grant this install issued to the same grantee, or is revoked.
+    pub async fn issue_share_grant_superseding(
+        &self,
+        grantee: Grantee,
+        agents: Vec<AgentId>,
+        caps: Vec<ShareCap>,
+        not_before: u64,
+        expiry: u64,
+        supersedes: Option<[u8; 32]>,
+    ) -> Result<ShareGrant, ShareGrantError> {
         let owner_key = self.identity.user_keypair().ok_or_else(|| {
             ShareGrantError::Invalid("share grants need an owner identity (user key)".into())
         })?;
@@ -2352,6 +2659,22 @@ impl crate::Agent {
             .share_grant_store()
             .ok_or_else(|| ShareGrantError::Store("no grant store installed".into()))?;
         let owner = owner_key.user_id();
+        let superseded = match supersedes {
+            Some(id) => {
+                let old = store.issued(&id).ok_or_else(|| {
+                    ShareGrantError::Invalid(
+                        "supersedes: this install issued no grant with this id".into(),
+                    )
+                })?;
+                if self.is_share_grant_revoked(&old).await {
+                    return Err(ShareGrantError::Invalid(
+                        "supersedes: the named grant is revoked".into(),
+                    ));
+                }
+                Some(old)
+            }
+            None => None,
+        };
         {
             let revoked = self.revocation_set.read().await;
             if revoked.revocation_resync_required() {
@@ -2381,7 +2704,17 @@ impl crate::Agent {
         let grant = ShareGrant::sign(
             owner_key, grant_id, grantee, agents, caps, not_before, expiry,
         )?;
+        let link = match &superseded {
+            Some(old) => {
+                supersedes::check_supersedes(&grant, old)?;
+                Some(SignedSupersedes::sign(owner_key, &grant, old.grant_id)?)
+            }
+            None => None,
+        };
         store.accept(grant.clone(), unix_now_secs()).await?;
+        if let Some(link) = link {
+            store.record_link(grant.grant_id, link).await;
+        }
         Ok(grant)
     }
 
@@ -2390,8 +2723,9 @@ impl crate::Agent {
     /// for `ttl_secs` (at most [`MAX_SHARE_GRANT_LIFETIME_SECS`]), and
     /// store it as issued. The old grant is not changed and runs to its
     /// own expiry, so when the renewal is delivered before that expiry the
-    /// grantee has no gap. On the wire a renewal is an ordinary grant, so
-    /// older peers accept it.
+    /// grantee has no gap. The new grant carries a `supersedes` link to the
+    /// old one ([`supersedes`]); a peer that does not know the link gets an
+    /// ordinary grant.
     ///
     /// The caller delivers the returned grant, as for
     /// [`Self::issue_share_grant`].
@@ -2421,12 +2755,13 @@ impl crate::Agent {
                 "a revoked grant cannot be renewed".into(),
             ));
         }
-        self.issue_share_grant(
+        self.issue_share_grant_superseding(
             old.grantee,
             old.agents,
             old.caps.into_iter().collect(),
             now_unix,
             now_unix.saturating_add(ttl_secs),
+            Some(old.grant_id),
         )
         .await
     }
@@ -2701,19 +3036,39 @@ impl crate::Agent {
     /// bit 14 (`share_grant_names_v1`) is sent the v2 payload built from
     /// `envelope`; every other recipient — shared-agent daemons, `extra`
     /// recipients, grantees with no (or a bit-less) verified advert — gets
-    /// the unchanged v1 payload, so old peers never see the new prefix.
+    /// the unchanged v1 payload, so old peers never see the new prefix. When
+    /// the grant is a renewal with a `supersedes` link, each recipient whose
+    /// advert sets bit 33 gets the v3 envelope with the link.
     pub async fn deliver_share_grant_with_names(
         &self,
         grant: &ShareGrant,
         recipients: &[GrantRecipient],
         envelope: Option<&names::ShareGrantV2>,
     ) -> Vec<GrantDelivery> {
-        let classified = self.grant_envelope_choice(recipients, envelope.is_some());
+        let link = self
+            .share_grant_store()
+            .and_then(|store| store.supersedes_link(&grant.grant_id));
+        let attachment = envelope.map(names::ShareGrantV2::attachment);
+        let capability_store = self.capability_store();
+        let plan = self
+            .grant_envelope_choice(recipients, envelope.is_some())
+            .into_iter()
+            .map(|(recipient, with_names)| {
+                let takes_link = capability_store.verified_registry_supports(
+                    &recipient,
+                    crate::dm::CapabilityRegistry::SHARE_GRANT_SUPERSEDES_V1,
+                ) == Some(true);
+                let sections = GrantSections {
+                    names: attachment.clone().filter(|_| with_names),
+                    supersedes: link.clone().filter(|_| takes_link),
+                };
+                (recipient, sections)
+            })
+            .collect();
         let outbox = self.share_grant_outbox();
-        deliver_grant_via_classified(
+        deliver_grant_sections(
             grant,
-            envelope,
-            &classified,
+            plan,
             outbox.as_deref(),
             &self.revocation_set,
             unix_now_secs,
@@ -2741,14 +3096,15 @@ impl crate::Agent {
         })
     }
 
-    /// One durable typed-DM grant send; `Ok` only on the durable v2 ACK.
+    /// One durable typed-DM grant send; `Ok` only on the durable v2 ACK. A
+    /// refusal ACK is the final [`GrantSendError::Refused`].
     async fn send_share_grant_dm(
         &self,
         recipient: AgentId,
         payload: Vec<u8>,
         request_id: [u8; 16],
         max_retries: u8,
-    ) -> Result<(), String> {
+    ) -> Result<(), GrantSendError> {
         let config = crate::dm::DmSendConfig {
             require_durable_app_ack: true,
             prefer_raw_quic_if_connected: false,
@@ -2759,7 +3115,7 @@ impl crate::Agent {
         self.send_direct_with_config(&recipient, payload, config)
             .await
             .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(GrantSendError::from)
     }
 
     /// Install the owner-side grant redelivery outbox (#926; the daemon does
@@ -3017,6 +3373,8 @@ pub async fn record_local_share_grant_revocation(
 pub mod data_read;
 pub mod names;
 pub mod outbox;
+pub mod refusal;
+pub mod supersedes;
 
 #[cfg(test)]
 mod tests;

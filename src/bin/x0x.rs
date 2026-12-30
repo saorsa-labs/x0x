@@ -1695,6 +1695,7 @@ enum GrantSub {
     Issue {
         /// Grant JSON, e.g. '{"grantee_user":"<hex>","agents":["<hex>"],
         /// "caps":["dm",{"connect":{"ports":[22]}}],"ttl_secs":86400}'.
+        /// Optional "supersedes":"<grant id>" names the grant this one renews.
         #[arg(value_name = "GRANT_JSON")]
         grant: String,
         /// ADR 0079: withhold the owner and machine names from this grant
@@ -1770,7 +1771,8 @@ enum GrantSub {
     },
     /// Renew an issued grant: sign a new grant with the same grantee,
     /// agents and caps, valid from now (default and maximum 90 days), and
-    /// deliver it. The old grant stays valid to its own expiry.
+    /// deliver it. The new grant names the old one in `supersedes`; the old
+    /// grant stays valid to its own expiry.
     Renew {
         /// Grant id (64 hex chars) from `list`.
         id: String,

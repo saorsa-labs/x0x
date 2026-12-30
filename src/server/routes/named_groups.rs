@@ -81149,7 +81149,7 @@ pub(in crate::server) mod tests {
 
     /// R17/R19: the certificate must belong to the running identity, not
     /// overwrite discovery while its anonymous startup announce is in flight.
-    async fn networked_owner_test_state(
+    pub(in crate::server) async fn networked_owner_test_state(
         plane: &str,
         owner_seed: &[u8; 32],
     ) -> Result<(Arc<AppState>, tempfile::TempDir)> {
@@ -81220,7 +81220,7 @@ pub(in crate::server) mod tests {
     /// HISTORY handle — required for v2 durable-ACK DMs (the strict
     /// send mode the requester offer outbox uses). Same shape as
     /// `networked_test_state` plus `with_history`.
-    async fn networked_test_state_with_history(
+    pub(in crate::server) async fn networked_test_state_with_history(
         plane: &str,
     ) -> Result<(Arc<AppState>, tempfile::TempDir)> {
         let dir = tempfile::tempdir()?;
@@ -81297,7 +81297,7 @@ pub(in crate::server) mod tests {
         Ok(())
     }
 
-    async fn wait_connected(alice: &Agent, bob: &Agent) -> Result<()> {
+    pub(in crate::server) async fn wait_connected(alice: &Agent, bob: &Agent) -> Result<()> {
         let bob_addr = bound_loopback(bob.bound_addr().await.context("bob bound")?);
         let alice_network = alice.network().context("alice network")?;
         alice_network

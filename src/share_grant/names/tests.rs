@@ -574,7 +574,7 @@ async fn classified_delivery_sends_v2_to_flagged_recipients_and_retries_same_byt
     let report = outbox
         .step(now + 60, &revocations, |recipient, payload, _id| {
             sent.lock().expect("lock").push((recipient, payload));
-            async move { Ok(()) }
+            async move { Ok::<(), String>(()) }
         })
         .await;
     assert_eq!(report.delivered, 1, "{report:?}");
@@ -603,7 +603,7 @@ async fn a_v2_flag_without_an_envelope_fails_only_that_recipient() {
         || 1_900_000_000,
         |recipient, _payload, _id| async move {
             assert_ne!(recipient, grantee, "nothing must be sent to the v2 flag");
-            Ok(())
+            Ok::<(), String>(())
         },
     )
     .await;

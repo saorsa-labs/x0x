@@ -2878,6 +2878,7 @@ Notable codes:
 | 409 | `recipient_ack_semantics_unavailable` | The send required ADR 0030 durable application-ACK semantics and the recipient advertises no current v2 capability. A peer you hold **any** contact card for lands here rather than on the 404 — including one whose advert has not converged yet, since that peer is known and may simply need upgrading. Returned after one forced targeted capability refresh, so it is fast and deterministic rather than a timeout. The daemon keeps non-blocked contacts' signed adverts across a restart (`<data_dir>/capability-adverts.bin`, at most 256) and verifies each entry again at startup; a restart alone does not cause this code while the stored advert's signed 900 s lifetime has not expired. The caller retries, surfaces "peer needs upgrade", or resends with `require_durable_app_ack: false` — the daemon never downgrades silently. A v0.68 or later recipient also causes this code when the payload is for a typed route that cannot give a durable ACK (reason `typed_route_not_durable`, #2618); earlier recipients sent no answer, and the send ended in 504. |
 | 409 | `recipient_capability_pending` | The payload carries a durable obligation (a share grant, a predecessor relay or a requester offer) or an owner-to-rider DM (`target_sub_agent_id` / `owner_rider_dm_v1`) and the recipient has no current verified capability advert (#1158). Nothing was sent. The daemon asked the recipient for a targeted advert refresh. Retry (queued sends retry automatically until `deliver_until_ms` or the advert arrives); the send goes when the advert arrives. Ordinary DMs never get this code. Rust callers get `DmError::RecipientCapabilityPending { capability }`. |
 | 409 | `recipient_capability_unavailable` | As `recipient_capability_pending`, but no verified advert arrived within one advert period (600 s). Nothing was sent. A later advert from the recipient lets a retry go. Rust callers get `DmError::RecipientCapabilityUnavailable { capability }`. |
+| 409 | `recipient_refused_payload` | The recipient accepts you, but its handler for this typed payload refused it for good. Ordinary text messages never get this. |
 | 409 | `idempotency_conflict` | The recipient already holds this `logical_id` bound to different bytes. **Retrying cannot succeed.** Either resend the original bytes under this id, or pick a new `logical_id`. |
 | 413 | `payload_too_large` | The payload exceeds the cap for this recipient. Nothing was sent or queued. The body adds `max_payload_bytes` (the effective cap) and `limit_source`; see [Payload size limits](#direct-message-payload-size-limits). Send larger content with [`POST /files/send`](#file-transfers) or `x0x send-file`. |
 | 504 | `timeout` | The send timed out before receiving the required ACK or before completing within the overall send budget. The DM may or may not have arrived. `DmError::Timeout` carries a typed `reason` (`TimeoutReason`) and this send's own `stages` (`Option<DurableSendStages>`), and the 504 JSON body keeps `error: "timeout"` while adding `reason` with one of four values: `deadline` when the outer overall send budget fired first (covering the raw-QUIC path, known-recipient redial, relay fallback, or stacked waits), or, for an inner attempt timeout, chosen in this precedence order: `advert_expired` (the recipient's capability advert was expired and not replaced by a fresh advert during refresh, or only retained peer evidence was available), then `ack_timeout` (the envelope was published and the ACK wait ran, `ack_wait_ms > 0`, with or without a live direct path; or nothing was published but a live direct path existed), then `no_live_path` (nothing was published to the gossip inbox and no live direct QUIC connection existed to the recipient agent or resolved machine). Before #2378 a gossip-only send that published and waited the full window reported `no_live_path`. When `DmError::Timeout` carries stage timings (every inner timeout and every strict outer-deadline timeout), the body also includes `strict_gate_ms`, `publish_ms`, `ack_wait_ms`, `elapsed_ms`, and `budget_stage` from this send itself rather than a shared slot. Durable 200 and 504 also include recipient ACK-publish diagnostics `last_ack_publish_ms` and `ack_publish_route_failed` (same fields on `GET /diagnostics/dm`). These are diagnostics, not a latency SLA. A durable 504 also has `outcome: "ack_unknown"` and `logical_id` (the caller's token, or the daemon's `auto:` id); query [`GET /direct/receipts/:logical_id`](#durable-send-receipts-1109) to learn whether the ACK arrived late (#1109). It also has `agent_id` (the recipient, 64 hex) and, when the gossip-inbox ACK wait ran (`ack_wait_ms > 0`) and `reason` is not `deadline`, `ack_window_ms` (the configured ACK window: every attempt's timeout plus the backoff between attempts, `24000` by default), `attempts` (`2` by default) and `path: "gossip_inbox"` (#2378). |
@@ -5422,7 +5423,41 @@ a typed `403`.
   recipient gets v1. The issuing daemon's own machine is always named from
   the local profile `machine_name`, never from a synced record.
 
+- `supersedes` (optional, 64-hex grant id): the grant that this one renews. It
+  must be a grant this install issued to the same grantee and has not revoked,
+  else `400` and nothing is issued. It is information only: the named grant is
+  not changed and stays valid to its own expiry. `POST /grants/:id/renew` sets
+  it for you. An older daemon refuses the unknown field with `400`.
+
 An install with no owner identity (user key) answers `409`.
+
+**Result of the delivery.** `POST /grants` and `POST /grants/:id/renew` answer:
+
+| Status | Meaning |
+|---|---|
+| `200`, a `delivery` entry with `delivered: true` | That recipient stored the grant. |
+| `200`, an entry with `queued: true` | Delivery is still pending: the recipient has not answered. The redelivery outbox keeps trying. A recipient that does not answer holds the response for at most 30 s. |
+| `409`, `ok: false` | At least one recipient refused the grant for good. `error` is the code of the first refusal, `detail` is text, and `grant`, `delivery` and the other fields are present as in a `200`. The refusing entry has `refused: "<code>"`, `delivered: false` and `queued: false`, and nothing retries it. |
+
+After a refusal the daemon waits at most 2 s for the other recipients, then
+queues them (`queued: true`) and answers. The refused grant is still issued, and
+other recipients can hold it: revoke `grant.grant_id` if you do not want it, and
+do not repeat the `POST`, because each one issues a new grant.
+
+| Refusal code | Meaning |
+|---|---|
+| `recipient_store_full` | The recipient holds the maximum number of grants that are still in force (32 for each issuer, 1024 in all). Revoke grants it no longer needs, or wait until some expire. |
+| `grant_revoked` | The recipient knows this grant is revoked. |
+| `grant_conflict` | The recipient holds a different grant with this id. |
+| `grant_invalid` | The grant breaks a grant rule, or its signature does not verify. |
+| `supersedes_invalid` | The recipient holds the grant that `supersedes` names, and it has another issuer or grantee. |
+
+Treat a code you do not know as final too. A recipient sends a refusal only to a
+sender it accepts (same owner, a `Trusted` contact, a pinned contact on its
+pinned machine, or the holder of a `dm` grant). Any other sender, a `Known`
+contact included, gets no answer, so its delivery stays `queued: true` as if the
+recipient were offline. The same is true for a recipient or an issuer that runs
+an older version, and for a recipient with `silent_reject` set.
 
 The `POST /grants` response also includes:
 
@@ -5441,10 +5476,13 @@ The `POST /grants` response also includes:
   requests in `dm_requests.db` released and delivered for senders newly admitted
   by an active `dm` grant covering this daemon (durable owner token only).
 
-Each `delivery` entry in the response reports `envelope`: `"v1"` or `"v2"`
-(which payload that recipient was sent, or queued with — a failed v2
+Each `delivery` entry in the response reports `envelope`: `"v1"`, `"v2"` or
+`"v3"` (which payload that recipient was sent, or queued with — a failed v2
 recipient is queued with its signed names, and every outbox retry resends
-the same v2 bytes).
+the same bytes). `"v3"` is a grant with `supersedes`, sent only to a recipient
+whose current verified advert sets bit 33 (`share_grant_supersedes_v1`); it
+carries the names too when that recipient would get v2. Any other recipient
+gets the same grant without the link.
 
 A `delivery` entry with `delivered: false` and `queued: true` gives the hold
 reason in `error`. Two reasons mean the daemon did not send the grant yet,
@@ -5460,7 +5498,7 @@ In both cases the grant stays in the redelivery outbox. The daemon sends it
 when the recipient's verified advert arrives, and otherwise checks again on
 the outbox backoff. `recipient_upgrade_required: <bit>` is different: the
 recipient's current advert lacks the bit, so the recipient must upgrade.
-`<bit>` is `share_grant_v1` or `share_grant_names_v1`.
+`<bit>` is `share_grant_v1`, `share_grant_names_v1` or `share_grant_supersedes_v1`.
 
 `x0x grant issue` takes one required positional `<GRANT_JSON>` argument: this
 body as a literal, `@path`, a bare path, or `-` for stdin, plus the optional
@@ -5489,7 +5527,7 @@ body as a literal, `@path`, a bare path, or `-` for stdin, plus the optional
 | GET | `/grants/data/:agent/:group/:store/:key` | `x0x grant data get <agent> <group> <store> <key>` | Read one value of a store on a granted agent the same way. Returns `key`, `value` (base64), `content_type` and `updated_at`; 404 when the key is not in the store; 413 when the value is over 30 720 bytes, the read limit (a store value can be up to 64 KiB, but a read reply must fit one 48 KiB DM), or its content type is over 128 bytes; other statuses as above |
 | PUT | `/grants/data/:agent/:group/:store/:key` | `x0x grant data put <agent> <group> <store> <key> <value> [--content-type T]` | Set one value of a store on a granted agent through a received `rw` `ShareCap::Data` grant (#1094 D2). Body: `value` (base64), optional `content_type` (default `application/octet-stream`). The granted agent applies it as its own write to the store. Returns `published` (`false`: saved on the granted agent, not yet published). 403 when its grant is not `rw` for that store; 409 when the store or group refuses the write (`error` names a fixed reason: `store_policy`, `immutable_key`, `waiting_for_eligible_admin_revocation`, `group_admin_revoked` or `refused`); 413 when the value is over 28 416 bytes, the write limit (a write must fit one 48 KiB DM), or the content type is over 128 bytes, and nothing is sent; 424 when the agent does not advertise `data_write_v1`; 503 when it does not hold the store open; 504 when no reply comes within 15 s. Durable owner token |
 | DELETE | `/grants/data/:agent/:group/:store/:key` | `x0x grant data rm <agent> <group> <store> <key>` | Remove one key of a store on a granted agent the same way; statuses as for `PUT` |
-| POST | `/grants/:id/renew` | `x0x grant renew <id> [--ttl-secs N] [--deliver-to <agent>]... [--no-names]` | Renew an issued share grant: sign a new grant with the same grantee, agents and caps, valid from now (at most 90 days), and deliver it |
+| POST | `/grants/:id/renew` | `x0x grant renew <id> [--ttl-secs N] [--deliver-to <agent>]... [--no-names]` | Renew an issued share grant: sign a new grant with the same grantee, agents and caps, valid from now (at most 90 days), that names the old one in `supersedes`, and deliver it. The old grant stays valid to its own expiry |
 
 **`ShareCap::Data` invalidation push (`grant.data_changed`).** Reading or writing `/grants/data/:agent/:group/:store[/:key]` also asks the granted agent for a watch on the store. The response carries `"watch_registered": true` when that agent will push changes, and `false` when it has no room (64 watchers per store, 256 stores), when it cannot save the watch to disk (a new watch, or one from a new machine, is then not kept), when another request of the same grantee ended or moved the watch meanwhile, or when this daemon did not ask, because it would not accept the notices (see below); the field is absent when the agent runs a version before v0.67, or did not grant the request. While the watch holds, each change to the store on the granted agent (`put`, `delete`, quota eviction, or a merged peer update, including this grantee's own writes) pushes a notice with only `grant_id`, `group_id`, `store_id` and `revision`. Changes within 200 ms are merged, with at most one push per store per second. `revision` increases but is not consecutive, and stays increasing over restarts of the granted agent. It restarts lower only if the granted agent loses its watch file or gets an older copy back.
 
@@ -5523,10 +5561,14 @@ default; unknown fields are refused):
 
 The renewal is a NEW grant (new `grant_id`) with the same grantee, agents
 and caps, valid from now. The response is the `POST /grants` response plus
-`renews` (the old grant id). The old grant is not changed and stays valid to
-its own expiry, so a renewal that is delivered before that expiry leaves the
-grantee no gap. On the wire a renewal is an ordinary grant, so older peers
-accept it. `404` when this install did not issue the grant; `400` when the
+`renews` (the old grant id). The renewal also carries `supersedes` (the same
+id): it is in the grant object here, in `GET /grants`, and in
+`GET /grants/received` on a grantee that took the link. The field is absent on
+a grant that renews nothing, or that came from an older issuer. The old grant
+is not changed and stays valid to its own expiry, so a renewal that is
+delivered before that expiry leaves the grantee no gap. An older peer gets the
+renewal as an ordinary grant, without the link. Statuses as for `POST /grants`,
+and also `404` when this install did not issue the grant; `400` when the
 grant is revoked. A renewal after the old expiry also works, but the grantee
 has no grant between the two windows. Revoking access after a renewal needs
 `DELETE` of each grant that is still active.
@@ -5791,7 +5833,7 @@ command is needed.
 | `kv:changed`, `kv:evicted`, `task:changed` | Delivered only when every identifier passes the check below |
 | `group.join_status`, `group.keys_ready`, `group.epoch_changed`, `group.join_request_outcome`, `group.member_changed`, `group.updated` | Filtered and redacted as on `GET /events`; see [Group lifecycle events](#group-lifecycle-events) |
 | `rider:refreshed`, `rider:refresh_vetoed`, `rider:token_reuse_revoked` | Withheld |
-| `grant.issued`, `grant.renewed`, `grant.received`, `grant.revoked` | Withheld |
+| `grant.issued`, `grant.renewed`, `grant.received`, `grant.refused`, `grant.revoked` | Withheld |
 | `names.suggestion_received`, `names.changed` | Withheld |
 | `key_move.*` | Withheld |
 
@@ -6026,6 +6068,7 @@ structured push.
 | `GET /events` | `presence.agent_discovered` / `presence.machine_discovered` / `presence.machine_removed` / `presence.online` / `presence.offline` | Reactive discovery and presence transitions (`presence` webhook selector). `presence.agent_discovered` and `presence.machine_discovered` carry the `DiscoveredAgentEntry` / `DiscoveredMachineEntry` objects on initial discovery or externally visible field updates; `presence.online` carries `{"agent_id","machine_id","reachable","addresses","self_name"}` and `presence.offline` carries `{"agent_id","reason":"ttl_expired"\|"revoked"\|"evicted"}`. `presence.machine_removed` carries `{"machine_id","reason":"ttl_expired"\|"revoked"\|"evicted"}` when a machine leaves the live set of `GET /machines/discovered`, so drop that machine from your view; `revoked` also covers a machine removed with its revoked agent |
 | `GET /events` | `system.revocation_status` | `{"type":"system.revocation_status","data":{"revocation_resync_required":true,"message":"..."}}` (and `{"revocation_resync_required":false}` on recovery) — pushed immediately when a revocation carrier enters or leaves resync hold, and on `/events` connect or `system` webhook startup when already held. Only the durable owner token receives it on `/events` |
 | `GET /events` | `group.secure_message` | `{"group_id","msg_id":"<64-hex>","sender":"<daemon agent id>","sub_agent_id"?,"sent_at_ms","secret_epoch","direction":"inbound"\|"outbound","stored"}` in `data` — an encrypted group message was sent with `POST /groups/:id/secure/send` or received. It never has the text, the ciphertext or the mentions. When `stored` is `true` the row is already readable: `GET /history/message/:msg_id`. `stored` is `false` when history is off or the write failed. No webhook selector |
+| `GET /events` | `grant.refused` | `{"grant_id","recipient","reason"}` in `data` — a recipient refused a grant that this owner issued for good: once for each refusal in a `POST /grants` or `POST /grants/:id/renew` response, and once when a queued delivery is refused later and dropped. `reason` is a refusal code of [`POST /grants`](#share-grants-adr-0070-2). Durable owner token only. No webhook selector |
 | `GET /events` | `grant.issued` / `grant.renewed` / `grant.received` / `grant.revoked` | The first three carry the grant object of `GET /grants` in `data`; `grant.renewed` adds `renews` (the old grant id), and `grant.received` adds `sender` and `role` (`"received"`, or `"issued"` when this owner signed the grant on another install). `grant.revoked` carries `grant_id`, `owner`, `role`, `revoked_at` and covers local and gossiped revocations of grants this install issued or received. Durable owner token only. No webhook selector; `identity` gets the revocation as `identity.revoked` |
 | `GET /events` | `names.suggestion_received` | `{"label","user_id","owner_name","machines":[{"machine_id","machine_name"}],"suggested_at"}` in `data` — a grant carried name defaults that wait for `x0x names accept`. The names are text from another owner. A repeated grant with the same names sends nothing. Durable owner token only |
 | `GET /events` | `names.changed` | `{"kinds":["owners"\|"pins"\|"suggestions"\|"conflicts",...]}` in `data` — the local name store changed; re-read `GET /names`. Durable owner token only |

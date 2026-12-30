@@ -603,13 +603,19 @@ impl CapabilityStore {
         required: (u64, &'static str),
         now: Instant,
     ) -> Result<(), crate::dm::DmError> {
-        use crate::dm::{DmError, WithoutAdvert};
+        use crate::dm::{CapabilityRegistry, DmError, WithoutAdvert};
         let (bit, capability) = required;
-        let rule = crate::dm::CapabilityRegistry::without_advert(bit);
-        // A poisoned lock cannot track a wait, so it sends an obligation.
+        let rule = CapabilityRegistry::without_advert(bit);
+        // A poisoned lock cannot track a wait, so it sends an obligation that
+        // shipped before bits failed closed, and holds a newer one.
         let untracked = match rule {
-            WithoutAdvert::Send | WithoutAdvert::HeldObligation => Ok(()),
-            WithoutAdvert::Pending => Err(DmError::RecipientCapabilityPending { capability }),
+            WithoutAdvert::Send => Ok(()),
+            WithoutAdvert::HeldObligation if bit < CapabilityRegistry::FIRST_FAIL_CLOSED_BIT => {
+                Ok(())
+            }
+            WithoutAdvert::HeldObligation | WithoutAdvert::Pending => {
+                Err(DmError::RecipientCapabilityPending { capability })
+            }
             WithoutAdvert::Unavailable => {
                 Err(DmError::RecipientCapabilityUnavailable { capability })
             }
@@ -2496,9 +2502,9 @@ mod s5_bit2_tests {
         use crate::dm::WithoutAdvert;
         for index in 0..64 {
             let expected = match index {
-                0 | 1 | 14 => WithoutAdvert::HeldObligation,
+                0 | 1 | 14 | 33 => WithoutAdvert::HeldObligation,
                 28 | 29 => WithoutAdvert::Pending,
-                25..=27 | 30.. => WithoutAdvert::Unavailable,
+                25..=27 | 30..=32 | 34.. => WithoutAdvert::Unavailable,
                 _ => WithoutAdvert::Send,
             };
             assert_eq!(
@@ -2521,7 +2527,16 @@ mod s5_bit2_tests {
             let _guard = poisoned.inner.lock().expect("lock for deliberate poison");
             panic!("deliberate poison");
         });
-        for index in [32, 33, 63] {
+        let supersedes = (CapabilityRegistry::SHARE_GRANT_SUPERSEDES_V1, "held_v1");
+        for store in [&CapabilityStore::new(), &poisoned] {
+            assert!(matches!(
+                store.require_capability_at(&recipient, supersedes, now),
+                Err(DmError::RecipientCapabilityPending {
+                    capability: "held_v1"
+                })
+            ));
+        }
+        for index in [34, 35, 63] {
             let required = (1_u64 << index, "future_v1");
             let store = CapabilityStore::new();
             let unavailable = |store: &CapabilityStore, at| {

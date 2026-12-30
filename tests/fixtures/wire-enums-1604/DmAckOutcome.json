@@ -40,6 +40,17 @@
       "wire": {
         "postcard": "030163"
       }
+    },
+    {
+      "input": {
+        "PayloadRefused": {
+          "code": "f"
+        }
+      },
+      "variant": "PayloadRefused",
+      "wire": {
+        "postcard": "040166"
+      }
     }
   ],
   "type": "DmAckOutcome"

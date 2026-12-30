@@ -1059,6 +1059,7 @@ pub(crate) fn classify_dm_bus_payload_kind(payload: &[u8]) -> DmBusPayloadKind {
         || payload.starts_with(crate::exec::protocol::EXEC_DM_PREFIX)
         || payload.starts_with(crate::share_grant::SHARE_GRANT_DM_PREFIX)
         || payload.starts_with(crate::share_grant::names::SHARE_GRANT_V2_DM_PREFIX)
+        || payload.starts_with(crate::share_grant::supersedes::SHARE_GRANT_V3_DM_PREFIX)
         || payload.starts_with(crate::revocation_push::GRANT_REVOCATION_PUSH_PREFIX)
         || payload.starts_with(crate::share_grant::data_read::DATA_READ_REQUEST_DM_PREFIX)
         || payload.starts_with(crate::share_grant::data_read::DATA_WRITE_REQUEST_DM_PREFIX)
@@ -1398,6 +1399,9 @@ impl DurableSendOutcome {
                 Self::Refused("409:recipient_ack_semantics_unavailable")
             }
             DmError::IdempotencyConflict(_) => Self::Refused("409:idempotency_conflict"),
+            DmError::RecipientRefusedPayload { .. } => {
+                Self::Refused("409:recipient_refused_payload")
+            }
             DmError::RecipientUpgradeRequired { .. } => {
                 Self::Refused("409:recipient_upgrade_required")
             }

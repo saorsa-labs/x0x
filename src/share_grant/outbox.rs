@@ -7,7 +7,7 @@
 //! *obligation*: it is written to `share-grant-outbox.bin` before the
 //! `POST /grants` response returns, and a background worker retries it on
 //! bounded backoff (and promptly when the recipient's machine connects again)
-//! until the recipient's durable v2 ACK arrives.
+//! until the recipient's durable v2 ACK or its final refusal arrives.
 //!
 //! # Why an owner-side outbox and not the grantee-attached fetch
 //!
@@ -24,6 +24,8 @@
 //!
 //! An entry `(grant_id, recipient)` is dropped when:
 //! - the recipient's durable v2 ACK arrives (the grant is stored there);
+//! - the recipient refuses the grant for good ([`super::refusal`]): the pass
+//!   reports it in [`OutboxStepReport::refused`] and nothing retries it;
 //! - the grant is revoked — [`crate::Agent::revoke_share_grant`] removes it at
 //!   once, and every worker pass re-checks the revocation set before sending,
 //!   which also covers revocations gossiped from another owner install and a
@@ -122,7 +124,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
-use super::{Grantee, ShareGrant, ShareGrantError, WriteRefusal};
+use super::{GrantSendError, Grantee, ShareGrant, ShareGrantError, WriteRefusal};
 use crate::identity::{AgentId, UserId};
 use crate::revocation::RevocationSet;
 
@@ -130,6 +132,7 @@ use crate::revocation::RevocationSet;
 pub const SHARE_GRANT_OUTBOX_FILE: &str = "share-grant-outbox.bin";
 
 const OUTBOX_MAGIC: &[u8; 4] = b"X0GO";
+const OUTBOX_MAGIC_V2: &[u8; 4] = b"X0G2";
 
 /// Hard bound on queued deliveries across all recipients.
 pub const MAX_OUTBOX_ENTRIES: usize = 1024;
@@ -186,11 +189,40 @@ pub struct PendingGrantDelivery {
     /// delivery, recorded so every retry resends the SAME v2 bytes. `None`
     /// means the entry is (and resends) a plain v1 delivery.
     pub names: Option<super::names::SignedGrantNames>,
+    /// The `supersedes` link of a failed v3 delivery, resent like `names`.
+    /// Not part of the entry's own encoding: `OutboxFileV2` writes it next
+    /// to the entries.
+    #[serde(skip)]
+    pub supersedes: Option<super::supersedes::SignedSupersedes>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct OutboxFile {
     entries: Vec<PendingGrantDelivery>,
+}
+
+/// The file (magic [`OUTBOX_MAGIC_V2`]) of an outbox that holds a link. An
+/// outbox without one keeps the [`OUTBOX_MAGIC`] format, which older daemons
+/// read; an older daemon refuses this one and leaves it as it is.
+#[derive(Debug, Serialize, Deserialize)]
+struct OutboxFileV2 {
+    entries: Vec<PendingGrantDelivery>,
+    /// Index into `entries`, and the link of that entry.
+    links: Vec<(u32, super::supersedes::SignedSupersedes)>,
+}
+
+impl OutboxFileV2 {
+    fn into_file(self) -> Result<OutboxFile, String> {
+        let mut entries = self.entries;
+        for (index, link) in self.links {
+            let entry = usize::try_from(index)
+                .ok()
+                .and_then(|index| entries.get_mut(index))
+                .ok_or("a supersedes link names no entry")?;
+            entry.supersedes = Some(link);
+        }
+        Ok(OutboxFile { entries })
+    }
 }
 
 /// The pre-ADR-0079 on-disk entry (no `names` field). The store is strict
@@ -226,6 +258,7 @@ impl From<OutboxFileLegacyV1> for OutboxFile {
                     next_attempt_at: e.next_attempt_at,
                     attempts: e.attempts,
                     names: None,
+                    supersedes: None,
                 })
                 .collect(),
         }
@@ -261,7 +294,7 @@ pub enum OutboxError {
 }
 
 /// What one worker pass did.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct OutboxStepReport {
     /// Entries whose recipient ACKed (dropped).
     pub delivered: usize,
@@ -269,6 +302,8 @@ pub struct OutboxStepReport {
     pub failed: usize,
     /// Entries dropped as revoked or past their deadline, never sent.
     pub dropped: usize,
+    /// Entries whose recipient refused the grant for good (dropped).
+    pub refused: Vec<super::RefusedGrantDelivery>,
 }
 
 /// `OUTBOX_RETRY_BASE_SECS << min(attempts, 6)`, clamped to
@@ -346,6 +381,11 @@ impl GrantRedeliveryOutbox {
                             .map_err(|_| current_err)
                     })
                     .map_err(|e| format!("decode {}: {e}", path.display()))
+            } else if let Some(body) = bytes.strip_prefix(OUTBOX_MAGIC_V2.as_slice()) {
+                super::strict_decode::<OutboxFileV2>(body, body.len() as u64)
+                    .map_err(|e| e.to_string())
+                    .and_then(OutboxFileV2::into_file)
+                    .map_err(|e| format!("decode {}: {e}", path.display()))
             } else {
                 Err(format!("{} missing X0GO magic", path.display()))
             };
@@ -403,6 +443,11 @@ impl GrantRedeliveryOutbox {
                         .verify()
                 {
                     return Err(format!("{}: names attachment: {e}", path.display()));
+                }
+            }
+            if let Some(link) = &entry.supersedes {
+                if let Err(e) = link.verify(&entry.grant) {
+                    return Err(format!("{}: supersedes link: {e}", path.display()));
                 }
             }
             if entry.deadline > entry.grant.expiry {
@@ -537,25 +582,26 @@ impl GrantRedeliveryOutbox {
         now_unix: u64,
         revocations: &RwLock<RevocationSet>,
     ) -> Result<bool, OutboxError> {
-        self.enqueue_reporting(grant, None, recipient, now_unix, revocations)
+        let plain = super::GrantSections::default();
+        self.enqueue_reporting(grant, &plain, recipient, now_unix, revocations)
             .await
             .map_err(|refusal| refusal.error)
     }
 
     /// [`Self::enqueue`], and on refusal also whether the entry is still
     /// queued in memory (#1322 review P3), so the caller never describes a
-    /// queued entry as absent. `names` is the ADR 0079 attachment of a
-    /// failed v2 delivery; the retry then resends the same v2 bytes.
+    /// queued entry as absent. `sections` are those of the failed
+    /// delivery, so the retry resends the same bytes.
     pub(crate) async fn enqueue_reporting(
         &self,
         grant: &ShareGrant,
-        names: Option<&super::names::SignedGrantNames>,
+        sections: &super::GrantSections,
         recipient: AgentId,
         now_unix: u64,
         revocations: &RwLock<RevocationSet>,
     ) -> Result<bool, WriteRefusal<OutboxError>> {
         self.queueable(grant)?;
-        if let Some(names) = names {
+        if let Some(names) = &sections.names {
             super::names::ShareGrantV2::from_parts(grant.clone(), names.clone())
                 .verify()
                 .map_err(|e| OutboxError::NotQueueable(format!("names attachment: {e}")))?;
@@ -606,7 +652,8 @@ impl GrantRedeliveryOutbox {
                         deadline,
                         next_attempt_at: now_unix.saturating_add(retry_delay_secs(0)),
                         attempts: 0,
-                        names: names.cloned(),
+                        names: sections.names.clone(),
+                        supersedes: sections.supersedes.clone(),
                     },
                 );
                 false
@@ -627,6 +674,7 @@ impl GrantRedeliveryOutbox {
                             "already queued, but not confirmed durable: {e}"
                         )),
                         held: true,
+                        full: false,
                     });
                 }
             }
@@ -649,6 +697,7 @@ impl GrantRedeliveryOutbox {
                          {e}; the change is in effect"
                     )),
                     held: true,
+                    full: false,
                 });
             }
             Err(e) => {
@@ -721,10 +770,11 @@ impl GrantRedeliveryOutbox {
     ///    request_id)`, which must return `Ok` only on the recipient's
     ///    durable v2 ACK. `payload`/`request_id` are exactly those of the
     ///    original delivery ([`super::grant_delivery_request`]).
-    /// 3. Drop ACKed entries; reschedule the rest on bounded backoff.
+    /// 3. Drop ACKed and refused entries; reschedule the rest on bounded
+    ///    backoff.
     ///
     /// A zero clock (failed read) does nothing: deadlines cannot be judged.
-    pub async fn step<F, Fut>(
+    pub async fn step<F, Fut, E>(
         &self,
         now_unix: u64,
         revocations: &RwLock<RevocationSet>,
@@ -732,7 +782,8 @@ impl GrantRedeliveryOutbox {
     ) -> OutboxStepReport
     where
         F: Fn(AgentId, Vec<u8>, [u8; 16]) -> Fut,
-        Fut: Future<Output = Result<(), String>>,
+        Fut: Future<Output = Result<(), E>>,
+        E: Into<GrantSendError>,
     {
         let mut report = OutboxStepReport::default();
         if now_unix == 0 {
@@ -800,19 +851,17 @@ impl GrantRedeliveryOutbox {
             return report;
         }
         let sends = due.into_iter().map(|entry| {
-            // ADR 0079: a queued v2 delivery resends the SAME v2 bytes.
-            let request = match &entry.names {
-                Some(names) => super::names::grant_delivery_request_v2(
-                    &super::names::ShareGrantV2::from_parts(entry.grant.clone(), names.clone()),
-                ),
-                None => super::grant_delivery_request(&entry.grant),
-            };
+            let request = super::GrantSections {
+                names: entry.names.clone(),
+                supersedes: entry.supersedes.clone(),
+            }
+            .request(&entry.grant);
             let fut =
                 request.map(|(payload, request_id)| send(entry.recipient, payload, request_id));
             async move {
                 let outcome = match fut {
                     Ok(fut) => bounded_send(fut).await,
-                    Err(e) => Err(e.to_string()),
+                    Err(e) => Err(GrantSendError::Failed(e.to_string())),
                 };
                 (entry, outcome)
             }
@@ -834,7 +883,21 @@ impl GrantRedeliveryOutbox {
                             "queued share grant delivered (durable ACK)"
                         );
                     }
-                    Err(reason) => {
+                    Err(GrantSendError::Refused(refusal)) => {
+                        entries.remove(&key);
+                        tracing::warn!(
+                            grant = %entry.grant.id_hex(),
+                            recipient = %hex::encode(entry.recipient.as_bytes()),
+                            %refusal,
+                            "queued share grant refused by its recipient; not retried"
+                        );
+                        report.refused.push(super::RefusedGrantDelivery {
+                            grant_id: entry.grant.grant_id,
+                            recipient: entry.recipient,
+                            refusal,
+                        });
+                    }
+                    Err(GrantSendError::Failed(reason)) => {
                         report.failed += 1;
                         // Removed meanwhile (revoked) ⇒ stays removed.
                         if let Some(held) = entries.get_mut(&key) {
@@ -878,17 +941,23 @@ impl GrantRedeliveryOutbox {
                 std::io::Error::other(format!("outbox not writable (unreadable file): {e}")),
             ));
         }
-        let file = OutboxFile {
-            entries: self.pending(),
+        let entries = self.pending();
+        let links: Vec<_> = (0u32..)
+            .zip(&entries)
+            .filter_map(|(index, e)| Some((index, e.supersedes.clone()?)))
+            .collect();
+        let (magic, encoded) = if links.is_empty() {
+            (OUTBOX_MAGIC, bincode::serialize(&OutboxFile { entries }))
+        } else {
+            let file = OutboxFileV2 { entries, links };
+            (OUTBOX_MAGIC_V2, bincode::serialize(&file))
         };
-        let body = bincode::serialize(&file).map_err(|e| {
+        let body = encoded.map_err(|e| {
             crate::storage::DurableWriteError::BeforeRename(std::io::Error::other(format!(
                 "encode: {e}"
             )))
         })?;
-        let mut bytes = Vec::with_capacity(OUTBOX_MAGIC.len() + body.len());
-        bytes.extend_from_slice(OUTBOX_MAGIC);
-        bytes.extend_from_slice(&body);
+        let bytes = [magic.as_slice(), &body].concat();
         crate::storage::write_private_bytes_durable_typed(path, bytes)
             .await
             .map_err(|e| e.with_path(path))
@@ -897,15 +966,16 @@ impl GrantRedeliveryOutbox {
 
 /// Run one grant send under [`GRANT_SEND_DEADLINE`]; a timeout is a failed
 /// send.
-pub(crate) async fn bounded_send<Fut>(send: Fut) -> Result<(), String>
+pub(crate) async fn bounded_send<Fut, E>(send: Fut) -> Result<(), GrantSendError>
 where
-    Fut: Future<Output = Result<(), String>>,
+    Fut: Future<Output = Result<(), E>>,
+    E: Into<GrantSendError>,
 {
     match tokio::time::timeout(GRANT_SEND_DEADLINE, send).await {
-        Ok(outcome) => outcome,
-        Err(_) => Err(format!(
+        Ok(outcome) => outcome.map_err(Into::into),
+        Err(_) => Err(GrantSendError::Failed(format!(
             "grant send timed out after {}s",
             GRANT_SEND_DEADLINE.as_secs()
-        )),
+        ))),
     }
 }
