@@ -435,6 +435,10 @@ async fn expired_tombstones_are_removed_after_48h_freeing_memory_and_disk_while_
             "idle membership lock for expired tombstone must be pruned"
         );
         assert!(
+            !locks.contains_key(&expired_alias),
+            "idle membership lock created for non-canonical expired alias must be pruned"
+        );
+        assert!(
             locks.contains_key(&held_lock_id),
             "held membership lock must remain until released"
         );
@@ -1119,6 +1123,137 @@ async fn legacy_restarted_downgrade_quarantine_placeholder_with_backup_survives_
 }
 
 #[tokio::test]
+async fn healthy_bystander_in_1604_backup_still_expires_after_becoming_commitless_tombstone(
+) -> Result<()> {
+    let (state, _dir) = secure_endpoint_test_state().await?;
+    let owner_kp = state.agent.identity().agent_keypair();
+    let now_ms = now_millis_u64();
+    let old_ts = now_ms - 72 * HOUR_MS;
+    let default_policy = x0x::groups::GroupPolicy::default();
+
+    let mut unsupported =
+        build_multi_commit_group(owner_kp, "m7-bystander-1604-unsupported", old_ts, 1)?;
+    unsupported.updated_at = old_ts;
+    let unsupported_id = unsupported.stable_group_id().to_string();
+
+    let mut healthy_bystander = GroupInfo::with_policy(
+        "Healthy Bystander".to_string(),
+        "desc".to_string(),
+        owner_kp.agent_id(),
+        hex::encode(blake3::hash(b"m7-healthy-bystander-in-1604-bak").as_bytes()),
+        default_policy.clone(),
+    );
+    healthy_bystander.migrate_from_v1();
+    healthy_bystander.updated_at = old_ts;
+    let healthy_bystander_id = healthy_bystander.stable_group_id().to_string();
+
+    let mut commits_bystander = GroupInfo::with_policy(
+        "Commits Bystander".to_string(),
+        "desc".to_string(),
+        owner_kp.agent_id(),
+        hex::encode(blake3::hash(b"m7-commits-bystander-in-1604-bak").as_bytes()),
+        default_policy.clone(),
+    );
+    commits_bystander.migrate_from_v1();
+    commits_bystander.seal_commit(owner_kp, old_ts)?;
+    commits_bystander.withdrawn = true;
+    commits_bystander.shared_secret = None;
+    commits_bystander.updated_at = now_ms - 49 * HOUR_MS;
+    let commits_bystander_id = commits_bystander.stable_group_id().to_string();
+
+    let mut unsupported_json = serde_json::to_value(&unsupported)?;
+    unsupported_json["policy"]["read_access"] = "future_read_mode_v99".into();
+    let backup_bytes = serde_json::to_vec(&serde_json::json!({
+        unsupported_id.clone(): unsupported_json,
+        healthy_bystander_id.clone(): serde_json::to_value(&healthy_bystander)?,
+        commits_bystander_id.clone(): serde_json::to_value(&commits_bystander)?,
+    }))?;
+    let backup_path = unsupported_backup_path(&state.named_groups_path, &backup_bytes);
+    tokio::fs::write(&backup_path, &backup_bytes).await?;
+
+    let mut resaved_placeholder = legacy_safe_placeholder(&unsupported);
+    resaved_placeholder.withdrawn = true;
+    resaved_placeholder.downgrade_quarantined = false;
+    resaved_placeholder.migrate_from_v1();
+
+    let mut healthy_later_tombstone = healthy_bystander.clone();
+    healthy_later_tombstone.withdrawn = true;
+    healthy_later_tombstone.shared_secret = None;
+    healthy_later_tombstone.updated_at = now_ms - 49 * HOUR_MS;
+    assert!(
+        is_post_migrate_legacy_downgrade_quarantine_candidate(
+            &healthy_later_tombstone,
+            &default_policy,
+        ),
+        "healthy bystander must match post-migration candidate shape once it becomes a commitless tombstone"
+    );
+
+    let mut commits_later_tombstone = commits_bystander.clone();
+    commits_later_tombstone.compact_withdrawn_tombstone();
+    assert!(
+        is_post_migrate_legacy_downgrade_quarantine_candidate(
+            &commits_later_tombstone,
+            &default_policy,
+        ),
+        "withdrawn bystander compacted from pre-withdrawal commits must match post-migration candidate shape"
+    );
+
+    let saved = serde_json::json!({
+        unsupported_id.clone(): serde_json::to_value(&resaved_placeholder)?,
+        healthy_bystander_id.clone(): serde_json::to_value(&healthy_later_tombstone)?,
+        commits_bystander_id.clone(): serde_json::to_value(&commits_later_tombstone)?,
+    });
+    tokio::fs::write(&state.named_groups_path, serde_json::to_vec(&saved)?).await?;
+
+    let loaded =
+        load_named_groups_merged(&state.named_groups_path, &state.home_suite_groups_path).await?;
+    assert!(
+        loaded[&unsupported_id].downgrade_quarantined,
+        "actual unsupported group from #1604 backup must still be backfilled"
+    );
+    assert!(
+        !loaded[&healthy_bystander_id].downgrade_quarantined,
+        "healthy creator-only default-policy bystander in #1604 backup must not be marked downgrade_quarantined"
+    );
+    assert!(
+        !loaded[&commits_bystander_id].downgrade_quarantined,
+        "withdrawn bystander with commits in #1604 backup must not be marked downgrade_quarantined"
+    );
+
+    {
+        let mut groups = state.named_groups.write().await;
+        *groups = loaded;
+    }
+    assert_eq!(
+        expire_withdrawn_group_tombstones_at(&state, now_ms).await,
+        2,
+        "both bystander tombstones must expire after 48h while the real #1604 placeholder survives"
+    );
+    assert!(state
+        .named_groups
+        .read()
+        .await
+        .contains_key(&unsupported_id));
+    assert!(!state
+        .named_groups
+        .read()
+        .await
+        .contains_key(&healthy_bystander_id));
+    assert!(!state
+        .named_groups
+        .read()
+        .await
+        .contains_key(&commits_bystander_id));
+
+    let on_disk =
+        load_named_groups_merged(&state.named_groups_path, &state.home_suite_groups_path).await?;
+    assert!(on_disk.contains_key(&unsupported_id));
+    assert!(!on_disk.contains_key(&healthy_bystander_id));
+    assert!(!on_disk.contains_key(&commits_bystander_id));
+    Ok(())
+}
+
+#[tokio::test]
 async fn tombstone_expiry_removes_treekem_journals_before_persisting_absence() -> Result<()> {
     let (state, _dir) = secure_endpoint_test_state().await?;
     let owner_kp = state.agent.identity().agent_keypair();
@@ -1551,5 +1686,66 @@ async fn tombstone_expiry_waits_for_inflight_home_pointer_commit_before_locking_
             .is_some_and(|info| info.withdrawn),
         "retired Home tombstone must remain in memory"
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tombstone_expiry_inserts_locks_and_prunes_missing_non_canonical_alias_lock() -> Result<()>
+{
+    let (state, _dir) = secure_endpoint_test_state().await?;
+    let owner_kp = state.agent.identity().agent_keypair();
+    let now_ms = now_millis_u64();
+
+    let mut expired =
+        build_multi_commit_group(owner_kp, "m7-alias-lock-expire", now_ms - 55 * HOUR_MS, 1)?;
+    expired.seal_withdrawal(owner_kp, now_ms - 49 * HOUR_MS)?;
+    let stable_id = expired.stable_group_id().to_string();
+    let alias_id = format!("alias-{stable_id}");
+
+    let outcome = persist_named_groups_mutation(&state, |groups| {
+        groups.insert(stable_id.clone(), expired.clone());
+        groups.insert(alias_id.clone(), expired.clone());
+        true
+    })
+    .await?;
+    assert_eq!(outcome, AtomicWriteOutcome::Durable);
+
+    {
+        let locks = state.group_membership_locks.read().await;
+        assert!(!locks.contains_key(&stable_id));
+        assert!(!locks.contains_key(&alias_id));
+    }
+
+    let gss_guard = state.gss_publication_gate.write().await;
+    let expiry_state = Arc::clone(&state);
+    let expiry_task =
+        tokio::spawn(
+            async move { expire_withdrawn_group_tombstones_at(&expiry_state, now_ms).await },
+        );
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while state.named_groups_persistence_lock.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("expiry should park in persist_named_groups_mutation");
+
+    let alias_lock = group_membership_lock(&state, &alias_id).await;
+    assert!(
+        alias_lock.try_lock().is_err(),
+        "expiry must insert and hold missing non-canonical alias lock during expiry"
+    );
+    drop(alias_lock);
+    drop(gss_guard);
+
+    let expired_count = tokio::time::timeout(std::time::Duration::from_secs(5), expiry_task)
+        .await
+        .expect("expiry completes after releasing gss_publication_gate")?;
+    assert_eq!(expired_count, 1);
+
+    let locks = state.group_membership_locks.read().await;
+    assert!(!locks.contains_key(&stable_id));
+    assert!(!locks.contains_key(&alias_id));
     Ok(())
 }

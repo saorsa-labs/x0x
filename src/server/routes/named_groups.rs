@@ -35627,9 +35627,15 @@ pub(in crate::server) async fn expire_withdrawn_group_tombstones_at(
                 continue;
             }
             let aliases = candidates.entry(stable.to_string()).or_default();
-            aliases.insert(stable.to_string());
-            aliases.insert(key.clone());
-            aliases.insert(info.mls_group_id.clone());
+            if !stable.is_empty() {
+                aliases.insert(stable.to_string());
+            }
+            if !key.is_empty() {
+                aliases.insert(key.clone());
+            }
+            if !info.mls_group_id.is_empty() {
+                aliases.insert(info.mls_group_id.clone());
+            }
         }
         candidates
     };
@@ -35662,21 +35668,19 @@ pub(in crate::server) async fn expire_withdrawn_group_tombstones_at(
             .into_iter()
             .map(|(stable, aliases)| {
                 let mut entries = Vec::with_capacity(aliases.len());
-                if !locks.contains_key(&stable) {
-                    created_lock_keys.insert(stable.clone());
-                }
-                let primary = Arc::clone(
-                    locks
-                        .entry(stable.clone())
-                        .or_insert_with(|| Arc::new(Mutex::new(()))),
-                );
-                entries.push(primary);
                 for alias in aliases {
-                    if alias != stable {
-                        if let Some(lock) = locks.get(&alias) {
-                            entries.push(Arc::clone(lock));
-                        }
+                    if alias.is_empty() {
+                        continue;
                     }
+                    if !locks.contains_key(&alias) {
+                        created_lock_keys.insert(alias.clone());
+                    }
+                    let lock = Arc::clone(
+                        locks
+                            .entry(alias)
+                            .or_insert_with(|| Arc::new(Mutex::new(()))),
+                    );
+                    entries.push(lock);
                 }
                 (stable, entries)
             })
@@ -35739,9 +35743,15 @@ pub(in crate::server) async fn expire_withdrawn_group_tombstones_at(
                         continue;
                     }
                     let aliases = by_stable.entry(stable.to_string()).or_default();
-                    aliases.insert(stable.to_string());
-                    aliases.insert(key.clone());
-                    aliases.insert(info.mls_group_id.clone());
+                    if !stable.is_empty() {
+                        aliases.insert(stable.to_string());
+                    }
+                    if !key.is_empty() {
+                        aliases.insert(key.clone());
+                    }
+                    if !info.mls_group_id.is_empty() {
+                        aliases.insert(info.mls_group_id.clone());
+                    }
                 }
                 by_stable
             };
@@ -35848,10 +35858,16 @@ pub(in crate::server) async fn expire_withdrawn_group_tombstones_at(
     let mut removed_aliases: HashSet<String> = HashSet::new();
     let mut seen_stables: HashSet<String> = HashSet::new();
     for (key, info) in &removed_entries {
-        removed_aliases.insert(key.clone());
-        removed_aliases.insert(info.mls_group_id.clone());
+        if !key.is_empty() {
+            removed_aliases.insert(key.clone());
+        }
+        if !info.mls_group_id.is_empty() {
+            removed_aliases.insert(info.mls_group_id.clone());
+        }
         let stable = info.stable_group_id().to_string();
-        removed_aliases.insert(stable.clone());
+        if !stable.is_empty() {
+            removed_aliases.insert(stable.clone());
+        }
         if seen_stables.insert(stable) {
             remove_directory_cache_entries_for_group_info(state, info).await;
         }
@@ -52294,17 +52310,18 @@ pub(in crate::server) fn merge_home_suite_groups(
 /// durable, content-addressed backup (`<file>.unsupported-1604-<blake3>.bak`) for
 /// a later upgrade. If the backup fails, or a placeholder still holds an
 /// `Unknown`, startup fails loudly rather than lose data or fail open.
+fn saved_group_holds_unknown(info: &x0x::groups::GroupInfo) -> bool {
+    crate::wire_compat::reject_unknown("SavedGroupInfo", info).is_err()
+}
+
 async fn quarantine_unsupported_saved_groups(
     groups: &mut HashMap<String, x0x::groups::GroupInfo>,
     named_groups_path: &FsPath,
     sidecar_path: &FsPath,
 ) -> Result<()> {
-    let holds_unknown = |info: &x0x::groups::GroupInfo| {
-        crate::wire_compat::reject_unknown("SavedGroupInfo", info).is_err()
-    };
     let affected: std::collections::HashSet<String> = groups
         .values()
-        .filter(|info| holds_unknown(info))
+        .filter(|info| saved_group_holds_unknown(info))
         .map(|info| info.stable_group_id().to_string())
         .collect();
     if affected.is_empty() {
@@ -52349,7 +52366,7 @@ async fn quarantine_unsupported_saved_groups(
         // downgrade-quarantined so 48-hour tombstone expiry never deletes it.
         placeholder.withdrawn = true;
         placeholder.downgrade_quarantined = true;
-        if holds_unknown(&placeholder) {
+        if saved_group_holds_unknown(&placeholder) {
             anyhow::bail!(
                 "saved named group {key} holds a value this x0xd build cannot represent; \
                  upgrade x0xd (the saved bytes are kept in *.unsupported-1604-*.bak)"
@@ -52473,7 +52490,6 @@ fn is_post_migrate_legacy_downgrade_quarantine_candidate(
 async fn collect_unsupported_1604_backup_group_ids(
     named_groups_path: &FsPath,
     sidecar_path: &FsPath,
-    default_policy: &x0x::groups::GroupPolicy,
 ) -> HashSet<String> {
     let mut dir_prefixes: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
     for store_path in [named_groups_path, sidecar_path] {
@@ -52512,20 +52528,15 @@ async fn collect_unsupported_1604_backup_group_ids(
                 continue;
             };
             for (key, value) in map {
-                // Skip bystander entries that were already unmarked commitless
-                // post-migration placeholders before #1604 quarantine ran.
                 if let Ok(parsed) = serde_json::from_value::<x0x::groups::GroupInfo>(value.clone())
                 {
-                    if crate::wire_compat::reject_unknown("SavedGroupInfo", &parsed).is_ok()
-                        && is_post_migrate_legacy_downgrade_quarantine_candidate(
-                            &parsed,
-                            default_policy,
-                        )
-                    {
+                    if !saved_group_holds_unknown(&parsed) {
                         continue;
                     }
                 }
-                backup_ids.insert(key);
+                if !key.is_empty() {
+                    backup_ids.insert(key);
+                }
                 if let Some(stable) = value
                     .get("genesis")
                     .and_then(|genesis| genesis.get("group_id"))
@@ -52555,7 +52566,7 @@ async fn collect_unsupported_1604_backup_group_ids(
 /// - Placeholders that restarted and re-saved on v0.49.0–v0.73.0 after
 ///   `migrate_from_v1` populated the synthetic creator-only roster and
 ///   `gss:epoch=N` binding are matched only when a `*.unsupported-1604-*.bak`
-///   backup beside the store names the group.
+///   backup beside the store holds an unsupported entry for the group.
 async fn backfill_legacy_downgrade_quarantine_markers(
     groups: &mut HashMap<String, x0x::groups::GroupInfo>,
     raw_legacy_placeholders: &HashSet<String>,
@@ -52583,8 +52594,7 @@ async fn backfill_legacy_downgrade_quarantine_markers(
         return;
     }
     let backup_ids =
-        collect_unsupported_1604_backup_group_ids(named_groups_path, sidecar_path, &default_policy)
-            .await;
+        collect_unsupported_1604_backup_group_ids(named_groups_path, sidecar_path).await;
     if backup_ids.is_empty() {
         return;
     }
