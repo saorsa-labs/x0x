@@ -129,6 +129,7 @@ async fn issue731_dropped_subscription_cache_is_not_served_to_iwant() {
     let author = SigningContext::from_keypair(&AgentKeypair::generate().expect("author"));
     let inner = signed_inner_v2(&author, topic, &Bytes::from_static(b"foreign"));
     let foreign_id = [0x5a; 32];
+    let before = super::tests::eager_outbound_attempt_msgs(&manager);
     manager
         .handle_incoming(
             PeerId::new([3; 32]),
@@ -136,6 +137,8 @@ async fn issue731_dropped_subscription_cache_is_not_served_to_iwant() {
             outer_v2_frame(topic_id, inner, foreign_id),
         )
         .await;
+    let forwarded = (super::tests::eager_outbound_attempt_msgs(&manager) - before) as usize;
+    super::tests::await_eager_settled_for_msg(&manager, foreign_id, forwarded).await;
     manager
         .publish(topic.to_string(), Bytes::from_static(b"own message"))
         .await
