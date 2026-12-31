@@ -5844,7 +5844,124 @@ upgrade helper auto-respawns the previous binary on a failed health check.
 |---|---|---|---|
 | GET | `/ws` | — | General-purpose WebSocket session |
 | GET | `/ws/direct` | — | WebSocket session that auto-receives direct messages |
+| GET | `/ws/webrtc` | `x0x ws webrtc <PEER> [--type data]` | Owner-only raw binary `WebRtcV1` data lane to one peer (no call; not WebRTC signalling) |
 | GET | `/ws/sessions` | `x0x ws sessions` | Inspect active WebSocket sessions |
+
+#### Raw binary data lane (`GET /ws/webrtc`)
+
+**This is not WebRTC signalling:** there is no SDP, ICE, or browser integration.
+`GET /ws/webrtc?peer=<agent_id>[&type=data]` bridges opaque binary frames
+directly to and from one remote peer over the existing `WebRtcV1` `data` lane
+(`0x24`, `u32-BE length ‖ payload`), without a call. Audio, video, screen, and
+RTCP stay behind an accepted call on `GET /calls/:id/media`.
+
+- **Parameters:** `peer` is required (64 hex digits, a remote agent ID — never
+  this agent). `type` is optional and defaults to `data`; `data` is the only
+  accepted value (`audio`, `video`, `screen`, and `rtcp` return `400`).
+- **Authentication:** send the durable owner API token in `Authorization: Bearer`.
+  Session and rider tokens get `403`. `?token=` never authenticates (`401`
+  alone; ignored if a valid Bearer header is also present). If `Origin` is
+  present, it must be a literal loopback IP (`http://127.0.0.1:<port>` or
+  `[::1]`); foreign or `null` origins get `403 origin_not_allowed`.
+- **Methods:** `OPTIONS` runs CORS preflight; `HEAD` enters the handler and
+  returns `403`/`400`/`405`/`501` with an empty body; other methods get `405`
+  with an `Allow` header (`401` first if unauthenticated, `403` for riders).
+- **Frames:** binary only, 1 byte to 1 MiB (1,048,576 bytes). One WebSocket
+  message is one lane frame with no added header. Empty binary closes `1007`,
+  text closes `1003`, and messages over 1 MiB close `1002`.
+- **Delivery contract:**
+  - The daemon never drops a frame to make room. When a queue is full it stops
+    reading and lets TCP / QUIC slow the sender down.
+  - Frames are in order while one peer stream lives. When a stream is replaced,
+    frames can **repeat, arrive out of order, or be lost**. At most the last
+    256 frames or 256 KiB are replayed (or one larger frame).
+  - There is no delivery receipt. Applications that need exact delivery must
+    number and acknowledge their own frames.
+  - Frames sent before the peer attaches can be lost with no error. Each side
+    must **repeat** a small hello (for example every second) until the other
+    side answers, and send bulk data only after that.
+  - After a reconnect, a client can receive replayed frames from the previous
+    session.
+  - **Client close:** the daemon stops peer-to-client delivery (discarding
+    unwritten inbound frames) and drains client frames it already read for at
+    most 30 s, then releases the lane and permit and echoes the client's Close
+    code. Frames still unsent when the 30 s cap expires are lost. Close is not a
+    delivery receipt: wait for peer acknowledgement before closing if delivery
+    matters. Bad client messages (`1002`, `1003`, `1007`) follow the same drain
+    rule, so the close code can arrive up to 30 s later.
+  - **Daemon close** (`1001`, `1008`, `1011`, `1013`): ends at once (including
+    any active drain), discarding up to 3 client frames and any queued peer
+    frames.
+  - **Slow consumers:** a WebSocket write taking 3 s closes `1013` before the
+    peer's 5 s stream-replacement bound triggers silent loss. A client that
+    keeps reading continuously below ~32 KB/s behind a full queue can still
+    lose frames silently.
+- **Sessions, limits, and interactions:** one session per peer machine (`409
+  media_busy`), 16 concurrent sessions per daemon (`429 session_limit`), no idle
+  timeout. Worst-case memory across 16 sessions is about 224 MiB (up to 464 MiB
+  with hostile trusted peers). Sessions are not listed in `GET /ws/sessions` and
+  payloads never enter DM history. The route shares `StreamType::Data` (`0x24`)
+  with `GET /calls/:id/media?type=data`: a second attach in either order gets
+  `409 media_busy`, and a call's `type=data` socket on one peer connects to a
+  `/ws/webrtc` session on the other (the call side still drops oldest frames
+  when full).
+- **Client advice:**
+  - WebSocket pings wait behind unread data while the peer is slow; use a long
+    ping timeout or none.
+  - Because the daemon drains buffered frames for up to 30 s on client Close, a
+    client that sends Close may wait up to 30 s for the echoed Close reply; set
+    your WebSocket library's close-handshake timeout accordingly.
+  - After a daemon restart, a trusted peer can be admitted via stored evidence
+    before its network announcement arrives; sends retry until it announces or
+    close with `1013`.
+  - After a clean close received by the client, the lane and permit are already
+    free and an immediate reconnect succeeds. After an abrupt disconnect, a
+    quick reconnect can get `409 media_busy` briefly; retry.
+
+| Status | `reason` | Meaning |
+|---|---|---|
+| 101 | — | Upgraded; the local lane is reserved (does not prove the peer is attached or reachable) |
+| 400 | — | Missing or invalid `peer`, `peer` is this agent, `type` is not `data`, or invalid upgrade headers |
+| 401 | — | No valid bearer token (middleware) |
+| 403 | — | Session or rider token |
+| 403 | `origin_not_allowed` | `Origin` is not a literal loopback IP |
+| 403 | `revoked`, `not_verified`, `untrusted`, `not_in_connect_acl` | Peer fails the media gates |
+| 405 | — | Unsupported HTTP method (with `Allow` header; `HEAD` enters the handler) |
+| 409 | `media_busy` | Data lane with this peer machine is already held (by `/ws/webrtc`, a call `type=data`, or a co-resident agent) |
+| 426 | — | Connection cannot be upgraded |
+| 429 | `session_limit` | 16 concurrent `/ws/webrtc` sessions are already open |
+| 501 | `voice_not_built` | Daemon built without the `voice` feature |
+| 503 | — | Lane setup failed, or daemon is shutting down |
+
+| Bound | Value | Result |
+|---|---|---|
+| Client to peer, no furthest-offset progress | 30 s | `1013` "peer not reachable" |
+| Client to peer, one frame in total | 11 min | `1013` "peer not reachable" |
+| Client to peer, drain after client close or write error | 30 s | Remaining frames lost |
+| Peer to client, one WebSocket write | 3 s | `1013` "slow consumer" |
+| Sessions | 1 per peer machine; 16 per daemon | `409 media_busy`; `429 session_limit` |
+
+| Close code | Meaning |
+|---|---|
+| 1001 | Daemon shutting down |
+| 1002 | Message unreadable or larger than 1 MiB |
+| 1003 | Message was not binary |
+| 1007 | Binary frame was empty |
+| 1008 | Peer no longer passes the media gates (checked on revocation and every second) |
+| 1011 | Media link closed |
+| 1013 | Peer not reachable (outbound stall/ceiling) or slow consumer (client write bound) |
+
+CLI helper: `x0x ws webrtc <PEER> [--type data]` prints the URL without opening
+a socket or printing the API token (`https://` becomes `wss://`):
+
+```text
+WebSocket URL: ws://<host>/ws/webrtc?peer=<PEER>&type=data
+Authorization: Bearer <api-token>
+```
+
+```json
+{"ok":true,"url":"ws://<host>/ws/webrtc?peer=<PEER>&type=data","protocol":"ws"}
+```
 
 `/ws` and `/ws/direct` accept the durable API token or a session token. A
 rider bearer token gets `403` before the upgrade, with
@@ -6308,7 +6425,11 @@ parameter.
   carry media at the same time. The media wire names a type but no call, so one
   type can be open only once for each peer machine. A second attach gets
   `409 media_busy`. Both sides must attach with the same `type`; a stream for a
-  type that is not open is reset.
+  type that is not open is reset. The `data` lane (`0x24`) is shared with
+  `GET /ws/webrtc`: holding it on either route makes the other return
+  `409 media_busy`, and a call's `type=data` socket on one peer will connect to
+  a `/ws/webrtc` session on the other (the call side still drops its oldest
+  frames when its queue is full).
 - **Audio-only calls:** `video` and `screen` can be opened on any accepted call,
   so an application can add them during the call. Nothing is captured or shown
   unless an application on that side opens the type.

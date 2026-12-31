@@ -663,6 +663,11 @@ const DISPATCH_EXEMPT: &[(&str, &str, &str)] = &[
     ),
     (
         "GET",
+        "/ws/webrtc",
+        "cli/commands/ws.rs::webrtc (URL printer)",
+    ),
+    (
+        "GET",
         "/calls/:id/media",
         "cli/commands/call.rs::media (URL printer)",
     ),
@@ -872,6 +877,7 @@ const SERVER_SOURCES: &[&str] = &[
     "src/server/routes/names.rs",
     "src/server/routes/calls.rs",
     "src/server/routes/call_media.rs",
+    "src/server/routes/ws_webrtc.rs",
     "src/server/routes/connect.rs",
     "src/server/routes/contact_requests.rs",
     "src/server/routes/contacts.rs",

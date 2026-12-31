@@ -3998,6 +3998,14 @@ enum WsSub {
         #[arg(long)]
         include_typing: bool,
     },
+    /// Print the WebSocket URL for an owner-only raw binary WebRtcV1 data lane.
+    Webrtc {
+        /// Target peer agent ID (64 hex digits).
+        peer: String,
+        /// Lane type (only `data` is accepted).
+        #[arg(long = "type", value_name = "TYPE", default_value = "data", value_parser = ["data"])]
+        media_type: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -6501,6 +6509,9 @@ async fn run(
                 include_protocol,
                 include_typing,
             }) => commands::ws::direct(&client, backfill, include_protocol, include_typing).await,
+            Some(WsSub::Webrtc { peer, media_type }) => {
+                commands::ws::webrtc(&client, &peer, &media_type).await
+            }
         },
         Commands::Stop { .. } => commands::lifecycle::stop(&client).await,
         Commands::Report {
@@ -8006,6 +8017,32 @@ mod tests {
                 assert!(parse(lane).is_ok(), "{lane}");
             }
             assert!(parse("signaling").is_err());
+        });
+    }
+
+    #[test]
+    fn ws_webrtc_type_is_validated() {
+        with_cli_stack(|| {
+            let peer = "aa".repeat(32);
+            let default_parsed = Cli::try_parse_from(["x0x", "ws", "webrtc", &peer])
+                .expect("default type=data parses");
+            assert!(matches!(
+                default_parsed.command,
+                Commands::Ws {
+                    sub: Some(WsSub::Webrtc {
+                        peer: ref got_peer,
+                        ref media_type,
+                    })
+                } if got_peer == &peer && media_type == "data"
+            ));
+            let explicit = Cli::try_parse_from(["x0x", "ws", "webrtc", &peer, "--type", "data"]);
+            assert!(explicit.is_ok(), "--type data must parse");
+            for refused in ["audio", "video", "screen", "rtcp", "signaling"] {
+                assert!(
+                    Cli::try_parse_from(["x0x", "ws", "webrtc", &peer, "--type", refused]).is_err(),
+                    "--type {refused} must be refused"
+                );
+            }
         });
     }
 

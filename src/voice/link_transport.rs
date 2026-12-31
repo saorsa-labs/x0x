@@ -31,7 +31,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use ant_quic::LinkConn as _;
@@ -166,7 +166,73 @@ const WRITE_CHUNK: usize = 16 * 1024;
 /// the advert DM churn replaced the connection underneath the lane). A
 /// write exceeding this bound is treated as a dead lane: evicted and
 /// reopened once.
-const RELIABLE_WRITE_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const RELIABLE_WRITE_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Crate-private write-progress signal for a reliable outbound lane.
+///
+/// Tracks the furthest byte offset accepted by the local QUIC stack across
+/// all attempts for the current frame. The offset is the cumulative bytes
+/// accepted in one `write_queued` call, replay prefix included. A retry with
+/// a longer replay prefix can therefore advance the furthest offset while the
+/// new frame itself has gone back; that advance is bounded by the replay
+/// prefix plus the frame (about 2 MiB) and by the caller's per-frame ceiling.
+///
+/// `advance` never awaits and is safe to call while holding the `lanes` lock.
+#[derive(Debug)]
+pub(crate) struct WriteProgress {
+    furthest: AtomicUsize,
+    tx: tokio::sync::watch::Sender<usize>,
+}
+
+/// Per-frame watcher returned by [`WriteProgress::restart`].
+#[derive(Debug)]
+pub(crate) struct WriteProgressWatcher {
+    rx: tokio::sync::watch::Receiver<usize>,
+}
+
+impl WriteProgress {
+    pub(crate) fn new() -> Self {
+        let (tx, _rx) = tokio::sync::watch::channel(0);
+        Self {
+            furthest: AtomicUsize::new(0),
+            tx,
+        }
+    }
+
+    /// Reset progress for a new frame and return a fresh watcher subscribed
+    /// after the reset, so no stale notification from an earlier frame fires.
+    pub(crate) fn restart(&self) -> WriteProgressWatcher {
+        self.furthest.store(0, Ordering::Release);
+        let _ = self.tx.send_replace(0);
+        WriteProgressWatcher {
+            rx: self.tx.subscribe(),
+        }
+    }
+
+    /// Record cumulative bytes accepted in the current `write_queued` attempt.
+    /// Notifies watchers only when `offset` strictly exceeds the furthest
+    /// offset seen since the last [`Self::restart`].
+    pub(crate) fn advance(&self, offset: usize) {
+        let prev = self.furthest.fetch_max(offset, Ordering::AcqRel);
+        if offset > prev {
+            let _ = self.tx.send_replace(offset);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn furthest(&self) -> usize {
+        self.furthest.load(Ordering::Acquire)
+    }
+}
+
+impl WriteProgressWatcher {
+    /// Resolves when the furthest accepted byte offset advances.
+    pub(crate) async fn wait_advance(&mut self) {
+        if self.rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
 
 /// Replay window ceiling per lane: the most recent frames written to the
 /// live stream are retained so an eviction can re-send them (#277).
@@ -280,11 +346,18 @@ impl<S: AsyncWrite + Unpin> OutboundStream<S> {
         &mut self,
         queue: &mut VecDeque<ReplayFrame>,
         retain: bool,
+        progress: Option<&WriteProgress>,
     ) -> Result<(), String> {
+        let mut offset = 0usize;
         while let Some(frame) = queue.front().cloned() {
             for chunk in frame.chunks(WRITE_CHUNK) {
                 match tokio::time::timeout(RELIABLE_WRITE_BOUND, self.io.write_all(chunk)).await {
-                    Ok(Ok(())) => {}
+                    Ok(Ok(())) => {
+                        offset = offset.saturating_add(chunk.len());
+                        if let Some(progress) = progress {
+                            progress.advance(offset);
+                        }
+                    }
                     Ok(Err(e)) => return Err(e.to_string()),
                     Err(_) => {
                         return Err("write exceeded bound — connection likely replaced".to_owned())
@@ -393,6 +466,7 @@ impl<S: AsyncWrite + Unpin> OutboundLane<S> {
         frame: ReplayFrame,
         kind: FrameKind,
         resent: &AtomicU64,
+        progress: Option<&WriteProgress>,
         mut open: F,
     ) -> Result<(), LinkTransportError>
     where
@@ -431,7 +505,7 @@ impl<S: AsyncWrite + Unpin> OutboundLane<S> {
             let replayed = requeue_salvaged(std::mem::take(&mut self.salvaged), &mut queue);
             resent.fetch_add(replayed, Ordering::Relaxed);
             let retain = kind == FrameKind::Independent;
-            let Err(error) = stream.write_queued(&mut queue, retain).await else {
+            let Err(error) = stream.write_queued(&mut queue, retain, progress).await else {
                 return Ok(());
             };
             // `frame` is last in the queue, so it is always still there.
@@ -632,6 +706,9 @@ pub struct X0xLinkTransport {
     /// stream died (issue #277). Non-zero means the replay buffer
     /// prevented data loss that would previously have been silent.
     replay_frames_resent: Arc<AtomicU64>,
+    /// Optional crate-private write-progress hook for `/ws/webrtc`.
+    /// Call media leaves this `None`.
+    write_progress: Option<Arc<WriteProgress>>,
 }
 
 impl X0xLinkTransport {
@@ -660,6 +737,7 @@ impl X0xLinkTransport {
             datagram_frames_received: Arc::new(AtomicU64::new(0)),
             datagram_rate_limited: Arc::new(AtomicU64::new(0)),
             replay_frames_resent: Arc::new(AtomicU64::new(0)),
+            write_progress: None,
         }
     }
 
@@ -698,6 +776,13 @@ impl X0xLinkTransport {
     #[must_use]
     pub fn with_lane(mut self, lane: StreamType) -> Self {
         self.lane_types = vec![lane];
+        self
+    }
+
+    /// Attach a crate-private write-progress hook for reliable lane writes.
+    #[must_use]
+    pub(crate) fn with_write_progress(mut self, progress: Arc<WriteProgress>) -> Self {
+        self.write_progress = Some(progress);
         self
     }
 
@@ -1154,6 +1239,7 @@ impl X0xLinkTransport {
                 frame,
                 FrameKind::of(stream_type, data),
                 &self.replay_frames_resent,
+                self.write_progress.as_deref(),
                 || self.open_lane_stream(stream_type),
             )
             .await
@@ -1732,7 +1818,7 @@ mod tests {
             tag: u8,
             kind: FrameKind,
         ) -> Result<(), LinkTransportError> {
-            lane.send(rframe(tag), kind, &self.resent, || async {
+            lane.send(rframe(tag), kind, &self.resent, None, || async {
                 let (ours, theirs) = tokio::io::duplex(64 * 1024);
                 self.streams.lock().expect("streams").push(theirs);
                 self.opened_at.lock().expect("opens").push(Instant::now());
@@ -1856,13 +1942,87 @@ mod tests {
                 theirs.read_exact(&mut chunk).await.expect("chunk");
             }
         };
-        let (sent, ()) = tokio::join!(stream.write_queued(&mut queue, false), peer);
+        let (sent, ()) = tokio::join!(stream.write_queued(&mut queue, false, None), peer);
         sent.expect("slow progress is still progress");
         assert!(stream.window.is_empty());
 
         queue.push_back(Arc::from(vec![7u8; 2 * WRITE_CHUNK]));
-        let stalled = stream.write_queued(&mut queue, false).await;
+        let stalled = stream.write_queued(&mut queue, false, None).await;
         assert!(stalled.is_err(), "a stalled peer is a dead lane");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn write_queued_reports_rising_offsets_and_resets_on_retry() {
+        let progress = WriteProgress::new();
+        let mut watcher = progress.restart();
+
+        // Attempt 1 writes 2 chunks then fails when the peer drops the stream.
+        let (ours1, mut theirs1) = tokio::io::duplex(WRITE_CHUNK / 2);
+        let mut stream1 = OutboundStream::new(ours1);
+        let frame: ReplayFrame = Arc::from(vec![9u8; 4 * WRITE_CHUNK]);
+        let mut queue1 = VecDeque::from([Arc::clone(&frame)]);
+        let peer1 = async {
+            let mut buf = vec![0u8; WRITE_CHUNK];
+            for step in 1..=2 {
+                theirs1.read_exact(&mut buf).await.expect("chunk");
+                watcher.wait_advance().await;
+                assert_eq!(progress.furthest(), step * WRITE_CHUNK);
+            }
+            drop(theirs1);
+        };
+        let (res1, ()) = tokio::join!(
+            stream1.write_queued(&mut queue1, false, Some(&progress)),
+            peer1
+        );
+        assert!(res1.is_err(), "dropped peer fails attempt 1");
+        assert_eq!(progress.furthest(), 2 * WRITE_CHUNK);
+
+        // Attempt 2 starts from offset 0: chunks 1..=2 do not exceed furthest
+        // (2 * WRITE_CHUNK) and must not wake the watcher; chunks 3..=4 do.
+        let (ours2, mut theirs2) = tokio::io::duplex(WRITE_CHUNK / 2);
+        let mut stream2 = OutboundStream::new(ours2);
+        let mut queue2 = VecDeque::from([frame]);
+        let peer2 = async {
+            let mut buf = vec![0u8; WRITE_CHUNK];
+            for _ in 0..2 {
+                theirs2.read_exact(&mut buf).await.expect("replayed chunk");
+            }
+            assert!(
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(100),
+                    watcher.wait_advance(),
+                )
+                .await
+                .is_err(),
+                "retry chunks at or below furthest offset must not count as progress"
+            );
+            assert_eq!(progress.furthest(), 2 * WRITE_CHUNK);
+
+            for step in 3..=4 {
+                theirs2.read_exact(&mut buf).await.expect("new chunk");
+                watcher.wait_advance().await;
+                assert_eq!(progress.furthest(), step * WRITE_CHUNK);
+            }
+        };
+        let (res2, ()) = tokio::join!(
+            stream2.write_queued(&mut queue2, false, Some(&progress)),
+            peer2
+        );
+        res2.expect("attempt 2 completes");
+        assert_eq!(progress.furthest(), 4 * WRITE_CHUNK);
+
+        // Restart clears furthest and yields a fresh watcher with no stale wake.
+        let mut next_watcher = progress.restart();
+        assert_eq!(progress.furthest(), 0);
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                next_watcher.wait_advance(),
+            )
+            .await
+            .is_err(),
+            "restart must not leave a stale notification"
+        );
     }
 
     #[test]
@@ -1896,6 +2056,7 @@ mod tests {
                     rframe(1),
                     FrameKind::Independent,
                     &AtomicU64::new(0),
+                    None,
                     || async {
                         opens.fetch_add(1, Ordering::Relaxed);
                         Ok(None)

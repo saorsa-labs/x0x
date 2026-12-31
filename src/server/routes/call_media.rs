@@ -4,14 +4,14 @@
 //! `call_gate_*` checks and was answered can carry media, and the peer comes
 //! from the call record. One binary message is one media frame.
 
-use super::super::auth::is_allowed_loopback_origin;
 use super::super::rider_auth::ActorContext;
 use super::super::state::AppState;
 use super::super::{api_error, api_error_with_reason};
+use super::media_ws::check_loopback_origin;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Extension, Path, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use std::sync::Arc;
@@ -40,17 +40,8 @@ pub(in crate::server) async fn call_media(
         )
         .into_response();
     }
-    if !headers
-        .get_all(header::ORIGIN)
-        .iter()
-        .all(is_allowed_loopback_origin)
-    {
-        return api_error_with_reason(
-            StatusCode::FORBIDDEN,
-            "origin is not a loopback address",
-            "origin_not_allowed",
-        )
-        .into_response();
+    if let Some(resp) = check_loopback_origin(&headers) {
+        return resp;
     }
     attach(state, id, params.r#type, ws).await
 }
@@ -75,9 +66,12 @@ use bridge::attach;
 
 #[cfg(feature = "voice")]
 mod bridge {
-    use super::super::super::ws::WS_UPGRADE_HANDOFF;
     use super::super::calls::{
         broadcast_call_events, call_error_response, now_ms, refusal_response,
+    };
+    use super::super::media_ws::{
+        handoff_ws_session, peer_refused, Closed, CLIENT_GONE, CLOSE_SEND_BOUND, EMPTY_FRAME,
+        LINK_CLOSED, NOT_BINARY, PEER_REFUSED, SEND_RETRY_PAUSE, SHUTTING_DOWN, UNREADABLE,
     };
     use super::*;
     use crate::calls::CallError;
@@ -93,8 +87,6 @@ mod bridge {
     use saorsa_webrtc_core::link_transport::{LinkTransport, StreamType};
     use std::collections::VecDeque;
     use std::future::Future;
-    use std::time::Duration;
-    use tokio::sync::broadcast::error::RecvError;
     use tokio::sync::Notify;
     use tokio_util::sync::CancellationToken;
 
@@ -107,27 +99,7 @@ mod bridge {
     /// Payload bytes one direction may queue.
     const MAX_QUEUED_BYTES: usize = 4 * 1024 * 1024;
 
-    /// Pause after a failed link send. The link refuses sends while its lane
-    /// backs off from a peer that has not attached.
-    const SEND_RETRY_PAUSE: Duration = Duration::from_millis(500);
-
-    /// How often a live session re-runs the media gate. Revocations also
-    /// trigger it at once; the timer covers trust, ACL and expiry changes.
-    const REGATE_INTERVAL: Duration = Duration::from_secs(1);
-
-    /// Bound on telling the client why the session closed.
-    const CLOSE_SEND_BOUND: Duration = Duration::from_secs(1);
-
-    type Closed = (u16, &'static str);
-
     const CALL_ENDED: Closed = (close_code::NORMAL, "call ended");
-    const CLIENT_GONE: Closed = (close_code::NORMAL, "client closed");
-    const UNREADABLE: Closed = (close_code::PROTOCOL, "message is unreadable or too large");
-    const PEER_REFUSED: Closed = (close_code::POLICY, "peer no longer permitted");
-    const SHUTTING_DOWN: Closed = (close_code::AWAY, "daemon shutting down");
-    const LINK_CLOSED: Closed = (close_code::ERROR, "media link closed");
-    const NOT_BINARY: Closed = (close_code::UNSUPPORTED, "media frames must be binary");
-    const EMPTY_FRAME: Closed = (close_code::INVALID, "media frame is empty");
     const FRAME_TOO_LARGE: Closed = (close_code::SIZE, "media frame is too large");
     const BAD_AUDIO: Closed = (close_code::INVALID, "audio frame header is invalid");
     const BAD_VIDEO: Closed = (close_code::INVALID, "video frame header is invalid");
@@ -192,29 +164,25 @@ mod bridge {
 
         // The upgrade callback must not own `AppState` (see
         // `ws::detach_ws_session`), so a drained task owns the session.
-        let (socket_tx, socket_rx) = tokio::sync::oneshot::channel();
-        let (link_tx, link_rx) = tokio::sync::oneshot::channel::<X0xLinkTransport>();
-        let session_state = Arc::clone(&state);
-        let _ = state.spawn_detached(async move {
-            let Ok(mut link) = link_rx.await else {
-                return;
-            };
-            if let Ok(Ok(socket)) = tokio::time::timeout(WS_UPGRADE_HANDOFF, socket_rx).await {
-                run_session(&session_state, socket, &link, lane, &id, peer, ended).await;
+        match handoff_ws_session(
+            &state,
+            ws,
+            MAX_FRAME_BYTES,
+            link,
+            move |session_state, socket, mut link| async move {
+                if let Some(socket) = socket {
+                    run_session(&session_state, socket, &link, lane, &id, peer, ended).await;
+                }
+                let _ = link.stop().await;
+            },
+        ) {
+            Ok(resp) => resp,
+            Err(mut link) => {
+                let _ = link.stop().await;
+                api_error(StatusCode::SERVICE_UNAVAILABLE, "daemon is shutting down")
+                    .into_response()
             }
-            let _ = link.stop().await;
-        });
-        // A refused task drops `link_rx`, which hands the link back.
-        if let Err(mut link) = link_tx.send(link) {
-            let _ = link.stop().await;
-            return api_error(StatusCode::SERVICE_UNAVAILABLE, "daemon is shutting down")
-                .into_response();
         }
-        ws.max_message_size(MAX_FRAME_BYTES)
-            .max_frame_size(MAX_FRAME_BYTES)
-            .on_upgrade(move |socket| async move {
-                let _ = socket_tx.send(socket);
-            })
     }
 
     async fn run_session(
@@ -232,7 +200,15 @@ mod bridge {
                 biased;
                 () = ended.cancelled() => CALL_ENDED,
                 () = state.shutdown_started.cancelled() => SHUTTING_DOWN,
-                () = peer_refused(&state.agent, &peer) => PEER_REFUSED,
+                refusal = peer_refused(&state.agent, &peer) => {
+                    tracing::warn!(
+                        target: "x0x::calls",
+                        peer = %hex::encode(peer.as_bytes()),
+                        reason = ?refusal,
+                        "call media peer no longer passes the gate"
+                    );
+                    PEER_REFUSED
+                }
             }
         };
         let (code, reason) = run_bridge(
@@ -255,30 +231,6 @@ mod bridge {
     async fn mark_media_flowing(state: &AppState, id: &str) {
         let event = state.calls.lock().await.media_flowing(id, now_ms());
         broadcast_call_events(state, event.into_iter().collect());
-    }
-
-    /// Resolves when `peer` stops passing the media gate.
-    async fn peer_refused(agent: &crate::Agent, peer: &AgentId) {
-        let mut revocations = agent.subscribe_revocation_events();
-        let mut timer = tokio::time::interval(REGATE_INTERVAL);
-        let mut events_open = true;
-        loop {
-            tokio::select! {
-                event = revocations.recv(), if events_open => {
-                    events_open = !matches!(event, Err(RecvError::Closed));
-                }
-                _ = timer.tick() => {}
-            }
-            if let Err(refusal) = agent.call_media_gate(peer).await {
-                tracing::warn!(
-                    target: "x0x::calls",
-                    peer = %hex::encode(peer.as_bytes()),
-                    reason = ?refusal,
-                    "call media peer no longer passes the gate"
-                );
-                return;
-            }
-        }
     }
 
     /// Why a client frame cannot go on `lane`, if it cannot.
@@ -520,6 +472,7 @@ mod bridge {
         use async_trait::async_trait;
         use saorsa_webrtc_core::link_transport::{LinkTransportError, PeerConnection};
         use std::net::SocketAddr;
+        use std::time::Duration;
         use tokio::sync::mpsc;
         use tokio_tungstenite::tungstenite;
 
@@ -1103,18 +1056,23 @@ mod bridge {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::calls::MediaKinds;
     use crate::identity::{AgentId, MachineId};
+    use axum::http::header;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
     use tokio_tungstenite::tungstenite::handshake::client::Request as WsRequest;
     use tower::ServiceExt as _;
 
-    pub(super) const PEER: AgentId = AgentId([0x5A; 32]);
+    pub(in crate::server::routes) const PEER: AgentId = AgentId([0x5A; 32]);
 
     /// Trust `peer` and announce it on `machine`, so it passes the gates.
-    async fn make_reachable(state: &AppState, peer: AgentId, machine: u8) {
+    pub(in crate::server::routes) async fn make_reachable(
+        state: &AppState,
+        peer: AgentId,
+        machine: u8,
+    ) {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
@@ -1159,7 +1117,7 @@ mod tests {
     }
 
     /// Offline daemon state holding one incoming call from a trusted peer.
-    pub(super) async fn state_with_call(
+    pub(in crate::server::routes) async fn state_with_call(
         accepted: bool,
     ) -> (Arc<AppState>, tempfile::TempDir, String) {
         let (state, dir) = crate::server::routes::named_groups::tests::secure_endpoint_test_state()
@@ -1213,7 +1171,7 @@ mod tests {
     }
 
     #[cfg_attr(not(feature = "voice"), allow(dead_code))]
-    pub(super) fn lane_ws_request(
+    pub(in crate::server::routes) fn lane_ws_request(
         state: &AppState,
         addr: std::net::SocketAddr,
         id: &str,
