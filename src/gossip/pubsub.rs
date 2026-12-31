@@ -14,7 +14,7 @@ use super::config::LeafBytePolicy;
 use super::egress::{EgressMeter, PubSubTransport};
 use super::group_delivery::{
     store_topic_group_id, Classified, GroupAdmission, GroupDelivery, GroupDeliveryPolicy,
-    GroupDeliveryStats, GroupGossipRoster, GroupStoreDelivery,
+    GroupDeliveryStats, GroupGossipRoster, GroupStoreDelivery, PushAdmission,
 };
 use super::participation::{
     classify_outbound_relay_json, leaf_refuses_unsubscribed_passthrough, AutoPromoteTransition,
@@ -2226,6 +2226,9 @@ impl PubSubManager {
 
     /// Replace committed group rosters, each with its delivery policy.
     pub async fn replace_group_rosters_with_policy(&self, rosters: Vec<GroupGossipRoster>) {
+        // Held to the end, so that admissions and eager preferences always come
+        // from the same call.
+        let _writer_guard = self.group_preference_apply_locks.roster_update.lock().await;
         let next = rosters
             .iter()
             .map(|roster| {
@@ -2244,7 +2247,6 @@ impl PubSubManager {
             next.values()
                 .map(|r| TopicId::from_entity(r.metadata_topic.as_bytes())),
         );
-        let _writer_guard = self.group_preference_apply_locks.roster_update.lock().await;
         let mut current = self.group_rosters.write().await;
         if *current == next {
             return;
@@ -2484,8 +2486,17 @@ impl PubSubManager {
     #[doc(hidden)]
     #[must_use]
     pub fn admits_leaf_push(&self, topic_id: &[u8; 32], sender: &AgentId) -> bool {
+        self.leaf_push_admission(topic_id, sender) == PushAdmission::Admitted
+    }
+
+    /// [`Self::admits_leaf_push`], with a pending topic told apart.
+    pub(crate) fn leaf_push_admission(
+        &self,
+        topic_id: &[u8; 32],
+        sender: &AgentId,
+    ) -> PushAdmission {
         self.group_delivery
-            .admits_leaf_push(&TopicId::new(*topic_id), sender)
+            .leaf_push_admission(&TopicId::new(*topic_id), sender)
     }
 
     /// Whether `sender` may have this node publish on `topic`. Counts a refusal.
@@ -3744,6 +3755,19 @@ impl PubSubManager {
         decoded: &PubSubMessage,
         encoded: Bytes,
     ) -> crate::error::NetworkResult<()> {
+        self.inject_verified(topic_id_bytes, decoded, encoded, None)
+            .await
+    }
+
+    /// `lightpush_requester` is the sender of a LightPush request, who need not
+    /// be the author of the envelope.
+    pub(crate) async fn inject_verified(
+        &self,
+        topic_id_bytes: &[u8; 32],
+        decoded: &PubSubMessage,
+        encoded: Bytes,
+        lightpush_requester: Option<&AgentId>,
+    ) -> crate::error::NetworkResult<()> {
         if !decoded.verified {
             return Err(NetworkError::ConnectionFailed(
                 "carrier envelope not verified".to_string(),
@@ -3780,10 +3804,16 @@ impl PubSubManager {
         }
 
         let topic_id = TopicId::new(*topic_id_bytes);
-        if !self
-            .group_delivery
-            .observe_frame(decoded.topic.as_bytes(), topic_id)
-        {
+        let fits = match lightpush_requester {
+            Some(requester) => {
+                self.group_delivery
+                    .observe_lightpush(&decoded.topic, topic_id, requester)
+            }
+            None => self
+                .group_delivery
+                .observe_frame(decoded.topic.as_bytes(), topic_id),
+        };
+        if !fits {
             return Err(NetworkError::ConnectionFailed(
                 "group store topic table is full".to_string(),
             ));

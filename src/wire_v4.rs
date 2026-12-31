@@ -23,6 +23,7 @@ use ant_quic::MlDsaPublicKey;
 use flate2::{read::DeflateDecoder, write::DeflateEncoder, Compression};
 use serde::{Deserialize, Serialize};
 
+use crate::gossip::group_delivery::PushAdmission;
 use crate::identity::{AgentId, AgentKeypair};
 
 /// Wire prefix for a single-origin Pure-PQC V4 envelope (capability bit 25).
@@ -943,8 +944,9 @@ pub struct WireV4IngestOutcome {
     pub deduplicated: usize,
     /// Number of verified items dropped by apply-time revocation/block policy.
     pub revoked: usize,
-    /// Number of verified items not yet delivered (no local subscriber or
-    /// withheld pending revocation resync), left out of dedupe for retry.
+    /// Number of verified items not yet delivered (no local subscriber,
+    /// withheld pending revocation resync, or on a group store topic whose
+    /// roster has not arrived), left out of dedupe for retry.
     pub undelivered: usize,
     /// Whether the inbound frame was a `V4BatchEnvelope` (`X0XV4B`).
     pub from_batch: bool,
@@ -1289,9 +1291,16 @@ impl crate::Agent {
         let mut revoked = candidate.revoked;
         let mut undelivered = 0usize;
         for delivery in candidate.deliveries {
-            if !pubsub.admits_leaf_push(&delivery.topic_id, &sender) {
-                revoked += 1;
-                continue;
+            match pubsub.leaf_push_admission(&delivery.topic_id, &sender) {
+                PushAdmission::Admitted => {}
+                PushAdmission::Refused => {
+                    revoked += 1;
+                    continue;
+                }
+                PushAdmission::Pending => {
+                    undelivered += 1;
+                    continue;
+                }
             }
             let topic_id = saorsa_gossip_types::TopicId::new(delivery.topic_id);
             match pubsub
@@ -2047,8 +2056,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_v4_item_on_a_restricted_group_topic_needs_a_roster_sender() {
-        use crate::dm_inbox::DmTypedPayload;
+    async fn a_v4_item_on_a_group_topic_waits_for_the_roster_and_then_needs_a_member() {
+        use crate::dm_inbox::{DmTypedPayload, DmTypedPayloadCompletion};
         use crate::gossip::{GossipConfig, GroupDelivery, GroupGossipRoster};
         use crate::identity::MachineId;
 
@@ -2079,8 +2088,64 @@ mod tests {
             AgentKeypair::generate().expect("member"),
             AgentKeypair::generate().expect("stranger"),
         );
+        for sender in [&member, &stranger] {
+            agent
+                .identity_discovery_cache
+                .write()
+                .await
+                .insert(sender.agent_id(), discovered(sender, now));
+        }
         let group = "ab".repeat(32);
-        let topic = format!("x0x/group/{group}/kv/01");
+        let store = format!("x0x/group/{group}/kv/01");
+        let open = "some/open/topic".to_string();
+        let id =
+            |name: &str| *saorsa_gossip_types::TopicId::from_entity(name.as_bytes()).as_bytes();
+        let pubsub = agent.pubsub().expect("gossip");
+        let mut store_sub = pubsub.subscribe(store.clone()).await;
+        let _open_sub = pubsub.subscribe(open.clone()).await;
+
+        let batch = |sender: &AgentKeypair, payload: &[u8]| {
+            let item = |topic: &str| V4BatchInputItem {
+                topic_id: id(topic),
+                item_created_at_secs: now,
+                payload,
+            };
+            V4BatchEnvelope::seal(sender, now, &[item(&open), item(&store)])
+                .expect("seal")
+                .encode()
+                .expect("encode")
+        };
+        let receiver = WireV4Receiver::default();
+        let receive = async |sender: &AgentKeypair, payload: &[u8]| {
+            let (completion, completed) = tokio::sync::oneshot::channel();
+            let typed = DmTypedPayload {
+                sender: sender.agent_id(),
+                machine_id: MachineId([0x10; 32]),
+                payload: payload.to_vec(),
+                verified: true,
+                trust_decision: None,
+                received_at_unix_ms: now * 1000,
+                request_id: [0x22; 16],
+                completion: Some(completion),
+            };
+            let outcome = agent
+                .handle_wire_v4_typed_delivery(&receiver, typed)
+                .await
+                .expect("verified");
+            let counts = (
+                outcome.deliveries.len(),
+                outcome.deduplicated,
+                outcome.revoked,
+                outcome.undelivered,
+            );
+            (counts, completed.await.expect("completion"))
+        };
+
+        let from_member = batch(&member, b"from member");
+        let (counts, completion) = receive(&member, &from_member).await;
+        assert_eq!(counts, (1, 0, 0, 1), "the store item waits");
+        assert!(completion.is_err(), "no ACK, so the sender retries");
+
         agent
             .replace_group_rosters_with_policy(vec![GroupGossipRoster {
                 stable_group_id: group,
@@ -2089,46 +2154,16 @@ mod tests {
                 restricted: true,
             }])
             .await;
-        let _subscription = agent
-            .pubsub()
-            .expect("gossip")
-            .subscribe(topic.clone())
-            .await;
-        let topic_id = saorsa_gossip_types::TopicId::from_entity(topic.as_bytes());
-        let receiver = WireV4Receiver::default();
-        for (sender, delivered, refused) in [(&stranger, 0, 1), (&member, 1, 0)] {
-            agent
-                .identity_discovery_cache
-                .write()
-                .await
-                .insert(sender.agent_id(), discovered(sender, now));
-            let payload = V4Envelope::seal(sender, *topic_id.as_bytes(), now, b"sealed")
-                .expect("seal")
-                .encode()
-                .expect("encode");
-            let outcome = agent
-                .handle_wire_v4_typed_delivery(
-                    &receiver,
-                    DmTypedPayload {
-                        sender: sender.agent_id(),
-                        machine_id: MachineId([0x10; 32]),
-                        payload,
-                        verified: true,
-                        trust_decision: None,
-                        received_at_unix_ms: now * 1000,
-                        request_id: [0x22; 16],
-                        completion: None,
-                    },
-                )
-                .await
-                .expect("verified");
-            assert_eq!(
-                (outcome.deliveries.len(), outcome.revoked),
-                (delivered, refused)
-            );
-        }
+        let (counts, completion) = receive(&member, &from_member).await;
+        assert_eq!(counts, (1, 1, 0, 0), "the retry delivers the store item");
+        assert_eq!(completion, Ok(DmTypedPayloadCompletion::Inserted));
+        let received = store_sub.recv().await.expect("store item");
+        assert_eq!(received.payload.as_ref(), b"from member");
+
+        let (counts, _) = receive(&stranger, &batch(&stranger, b"from stranger")).await;
+        assert_eq!(counts, (1, 0, 1, 0), "a non-member is refused for good");
         let stats = agent.gossip_group_delivery_stats().expect("gossip");
-        assert_eq!(stats.leaf_push_refused, 1);
+        assert_eq!(stats.leaf_push_refused, 2);
     }
 
     #[tokio::test]

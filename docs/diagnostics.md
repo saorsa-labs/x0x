@@ -490,7 +490,7 @@ journal before the trip fires.
 | `prunes_sent` | PRUNEs sent to peers whose `EAGER` frame was refused. |
 | `would_refuse_frames` | `observe` only: inbound frames that `roster` would refuse. SG hop-local control batches are not counted. |
 | `leaf_ids_withheld` | Topic ids left out of the last Leaf Filter subscription plan. A current count. |
-| `leaf_push_refused` | Leaf Filter pushes and `X0XV4E`/`X0XV4B` items refused from non-members. |
+| `leaf_push_refused` | Leaf Filter pushes and `X0XV4E`/`X0XV4B` items refused, from non-members or on a topic that is `pending`. |
 | `lightpush_refused` | LightPush requests refused from non-members. |
 | `members_without_binding` | Distinct members of non-public groups with no verified machine. A current count. |
 

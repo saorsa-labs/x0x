@@ -24,7 +24,7 @@ tokio::task_local! {
 /// Who may receive the store topics of a non-public group.
 ///
 /// TOML: `[gossip] group_delivery`. Read at start only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GroupDelivery {
     /// Any connected peer. No accounting.
@@ -37,24 +37,6 @@ pub enum GroupDelivery {
 }
 
 impl GroupDelivery {
-    /// The TOML / diagnostics spelling of this mode.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Open => "open",
-            Self::Observe => "observe",
-            Self::Roster => "roster",
-        }
-    }
-
-    /// Parse the TOML spelling. `None` for a value this build does not know.
-    #[must_use]
-    pub fn from_config_value(value: &str) -> Option<Self> {
-        [Self::Open, Self::Observe, Self::Roster]
-            .into_iter()
-            .find(|mode| mode.as_str() == value)
-    }
-
     const fn from_u8(raw: u8) -> Self {
         match raw {
             0 => Self::Open,
@@ -64,21 +46,11 @@ impl GroupDelivery {
     }
 }
 
-/// An unknown string falls back to the default, so a downgrade from a release
-/// with a further mode still starts. The daemon's config check reports it.
-impl<'de> Deserialize<'de> for GroupDelivery {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = String::deserialize(deserializer)?;
-        Ok(Self::from_config_value(&value).unwrap_or_default())
-    }
-}
-
 /// One committed group roster and whether its store topics are restricted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupGossipRoster {
     /// Stable group id, as it appears in `x0x/group/<gid>/kv/<store>`.
     pub stable_group_id: String,
-    /// The group's metadata topic name.
     pub metadata_topic: String,
     pub active_agents: Vec<AgentId>,
     /// Whether store topics may reach roster machines only.
@@ -105,7 +77,8 @@ pub struct GroupDeliveryStats {
     pub would_refuse_frames: u64,
     /// Topic ids left out of the last Leaf Filter subscription plan.
     pub leaf_ids_withheld: u64,
-    /// Leaf Filter pushes and wire v4 items refused from non-members.
+    /// Leaf Filter pushes and wire v4 items refused, from non-members or on a
+    /// pending topic.
     pub leaf_push_refused: u64,
     /// LightPush requests refused from non-members.
     pub lightpush_refused: u64,
@@ -153,6 +126,11 @@ fn frame_group_id(name: &[u8]) -> Option<&str> {
 
 fn foreign_frame() -> Option<(TopicId, PeerId)> {
     FOREIGN_FRAME.try_with(|frame| *frame).ok()
+}
+
+/// Whether the frame in dispatch is foreign and names `topic`.
+fn is_foreign_frame_for(topic: &TopicId) -> bool {
+    foreign_frame().is_some_and(|(foreign, _)| foreign == *topic)
 }
 
 /// The resolved roster of one group.
@@ -233,13 +211,25 @@ impl Table {
         }
     }
 
-    fn admits_agent(&self, topic: &TopicId, agent: &AgentId) -> bool {
+    fn push_admission(&self, topic: &TopicId, agent: &AgentId) -> PushAdmission {
         self.touch(topic);
         match self.rule(topic) {
-            Rule::Open => true,
-            Rule::Pending => false,
-            Rule::Restricted(group) => group.agents.contains(agent),
+            Rule::Open => PushAdmission::Admitted,
+            Rule::Pending => PushAdmission::Pending,
+            Rule::Restricted(group) if group.agents.contains(agent) => PushAdmission::Admitted,
+            Rule::Restricted(_) => PushAdmission::Refused,
         }
+    }
+
+    /// `topic` is the id of `name`. A topic that the table does not hold gets
+    /// its group's rule.
+    fn admits_lightpush(&self, name: &str, topic: &TopicId, sender: &AgentId) -> bool {
+        if self.topics.contains_key(topic) {
+            return self.push_admission(topic, sender) == PushAdmission::Admitted;
+        }
+        store_topic_group_id(name)
+            .and_then(|group_id| self.restricted(group_id))
+            .is_none_or(|group| group.agents.contains(sender))
     }
 }
 
@@ -252,6 +242,16 @@ pub(crate) enum Classified {
     NewlyLimited,
     /// `roster` mode only: a restricted topic that did not fit in the table.
     TableFull,
+}
+
+/// Whether an agent may push a frame on a topic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PushAdmission {
+    Admitted,
+    Refused,
+    /// The topic's group is not on the roster feed yet, so the sender may still
+    /// turn out to be a member.
+    Pending,
 }
 
 type ReapplyHook = Box<dyn Fn(TopicId) + Send + Sync>;
@@ -372,7 +372,7 @@ impl GroupDeliveryPolicy {
     /// [`Self::note_observed`] for a validator, which cannot await. `false`
     /// means the frame must be dropped. A foreign frame records nothing.
     pub(crate) fn observe_frame(&self, name: &[u8], topic: TopicId) -> bool {
-        if foreign_frame().is_some_and(|(foreign, _)| foreign == topic) {
+        if is_foreign_frame_for(&topic) {
             return true;
         }
         match self.note_observed(name, topic) {
@@ -474,9 +474,11 @@ impl GroupDeliveryPolicy {
         self.admits(topic, peer)
     }
 
-    /// Whether the Leaf Filter protocol must not carry `topic`.
+    /// Whether the Leaf Filter protocol must not carry `topic`. A foreign
+    /// frame's topic has no entry, so the table alone would call it open.
     pub(crate) fn withholds_from_leaf_filter(&self, topic: &TopicId) -> bool {
-        self.enforces() && !matches!(self.read().rule(topic), Rule::Open)
+        self.enforces()
+            && (is_foreign_frame_for(topic) || !matches!(self.read().rule(topic), Rule::Open))
     }
 
     pub(crate) fn without_withheld(&self, topics: Vec<[u8; 32]>) -> Vec<[u8; 32]> {
@@ -490,31 +492,35 @@ impl GroupDeliveryPolicy {
         kept
     }
 
-    pub(crate) fn admits_leaf_push(&self, topic: &TopicId, sender: &AgentId) -> bool {
-        let admitted = !self.enforces() || self.read().admits_agent(topic, sender);
-        if !admitted {
+    /// Counts every answer other than [`PushAdmission::Admitted`].
+    pub(crate) fn leaf_push_admission(&self, topic: &TopicId, sender: &AgentId) -> PushAdmission {
+        if !self.enforces() {
+            return PushAdmission::Admitted;
+        }
+        let admission = self.read().push_admission(topic, sender);
+        if admission != PushAdmission::Admitted {
             self.leaf_push_refused.fetch_add(1, Ordering::Relaxed);
         }
-        admitted
+        admission
     }
 
-    /// `topic` is the id of `name`. A topic that the table does not hold gets
-    /// its group's rule and no entry.
+    /// `topic` is the id of `name`. Records no topic.
     pub(crate) fn admits_lightpush(&self, name: &str, topic: &TopicId, sender: &AgentId) -> bool {
-        let admitted = !self.enforces() || {
-            let table = self.read();
-            if table.topics.contains_key(topic) {
-                table.admits_agent(topic, sender)
-            } else {
-                store_topic_group_id(name)
-                    .and_then(|group_id| table.restricted(group_id))
-                    .is_none_or(|group| group.agents.contains(sender))
-            }
-        };
+        let admitted = !self.enforces() || self.read().admits_lightpush(name, topic, sender);
         if !admitted {
             self.lightpush_refused.fetch_add(1, Ordering::Relaxed);
         }
         admitted
+    }
+
+    /// [`Self::observe_frame`] for a LightPush from `sender`. `observe` mode
+    /// delivers a non-member's request and records nothing for it: see
+    /// [`Self::is_foreign`].
+    pub(crate) fn observe_lightpush(&self, name: &str, topic: TopicId, sender: &AgentId) -> bool {
+        if !self.enforces() && !self.read().admits_lightpush(name, &topic, sender) {
+            return true;
+        }
+        self.observe_frame(name.as_bytes(), topic)
     }
 
     /// Install the resolved rosters. Returns the known topics whose rule changed.
@@ -733,6 +739,44 @@ mod tests {
     }
 
     #[test]
+    fn a_full_table_changes_no_delivery_in_observe_mode() {
+        let policy = GroupDeliveryPolicy::new(GroupDelivery::Observe);
+        policy.replace_groups(groups(true, &[1]));
+        let name = |n: usize| format!("x0x/group/abababab/kv/{n}");
+        for n in 0..OBSERVED_TOPIC_CAP {
+            assert!(policy.observe_frame(name(n).as_bytes(), topic(&name(n))));
+        }
+        let full = policy.stats().restricted_topics;
+        assert_eq!(full, OBSERVED_TOPIC_CAP as u64);
+        let extra = name(OBSERVED_TOPIC_CAP);
+        let id = topic(&extra);
+        assert!(policy.observe_frame(extra.as_bytes(), id));
+        for sender in [1, 9] {
+            assert!(policy.observe_lightpush(&extra, id, &AgentId([sender; 32])));
+        }
+        assert!(policy.admits(&id, &peer(9)));
+        assert_eq!(policy.stats().restricted_topics, full);
+    }
+
+    #[tokio::test]
+    async fn a_foreign_frame_is_withheld_from_the_leaf_filter_in_roster_only() {
+        let id = topic("x0x/group/abababab/kv/01");
+        let other = topic("some/open/topic");
+        for (mode, withheld) in [
+            (GroupDelivery::Observe, false),
+            (GroupDelivery::Roster, true),
+        ] {
+            let policy = GroupDeliveryPolicy::new(mode);
+            let seen = policy
+                .as_foreign(id, peer(9), async {
+                    [id, other].map(|topic| policy.withholds_from_leaf_filter(&topic))
+                })
+                .await;
+            assert_eq!(seen, [withheld, false], "{mode:?}");
+        }
+    }
+
+    #[test]
     fn observe_counts_without_refusing_and_open_records_nothing() {
         let name = "x0x/group/abababab/kv/01";
         let id = topic(name);
@@ -746,7 +790,10 @@ mod tests {
             policy.replace_groups(groups);
             assert!(policy.admits_inbound(&id, &peer(1)));
             assert!(policy.admits_inbound(&id, &peer(9)));
-            assert!(policy.admits_leaf_push(&id, &AgentId([9; 32])));
+            assert_eq!(
+                policy.leaf_push_admission(&id, &AgentId([9; 32])),
+                PushAdmission::Admitted
+            );
             assert!(policy.admits_lightpush(name, &id, &AgentId([9; 32])));
             assert!(!policy.withholds_from_leaf_filter(&id));
             let stats = policy.stats();
@@ -787,16 +834,18 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_mode_falls_back_to_the_default() {
+    fn only_the_three_modes_parse() {
         for (text, expected) in [
             ("open", GroupDelivery::Open),
             ("observe", GroupDelivery::Observe),
             ("roster", GroupDelivery::Roster),
-            ("sealed", GroupDelivery::Observe),
         ] {
             let parsed: GroupDelivery = serde_json::from_value(text.into()).expect("mode");
             assert_eq!(parsed, expected, "{text}");
             assert_eq!(GroupDelivery::from_u8(expected as u8), expected);
+        }
+        for text in ["sealed", "Roster", ""] {
+            assert!(serde_json::from_value::<GroupDelivery>(text.into()).is_err());
         }
     }
 }

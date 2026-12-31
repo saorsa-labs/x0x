@@ -90,7 +90,7 @@ Replicated KV stores (`src/kv/store.rs`) enforce per-store `AccessPolicy`:
 
 ### Group store delivery
 
-`[gossip] group_delivery` sets who may receive a group's store topics: `x0x/group/<gid>/kv/<store>` and its `/state-sync` side topic. `x0xd` reads it at start only.
+`[gossip] group_delivery` sets who may receive a group's store topics: `x0x/group/<gid>/kv/<store>` and its `/state-sync` side topic. `x0xd` reads it at start only, and does not start when the value is not one of these modes.
 
 | Mode | Effect |
 |---|---|

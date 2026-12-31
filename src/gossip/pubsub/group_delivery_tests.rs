@@ -691,6 +691,33 @@ async fn the_push_tap_skips_group_topics_in_roster_mode() {
     }
 }
 
+#[tokio::test]
+async fn a_foreign_frame_never_reaches_the_push_tap_in_roster_mode() {
+    for (delivery, tapped) in [(Observe, true), (Roster, false)] {
+        let node = Node::new(Full, delivery, &[]).await;
+        node.feed(&[node.agent()], true).await;
+        let (tx, mut rx) = mpsc::channel(4);
+        node.manager
+            .install_leaf_push_tap(tx, Arc::default(), Arc::new(AtomicBool::new(true)));
+        let store = store();
+        let inner = test_support::signed_inner_v2(
+            &test_support::signing_context(),
+            &store,
+            &Bytes::from_static(b"x"),
+        );
+        node.manager
+            .group_delivery
+            .as_foreign(id(&store), peer(9), async {
+                node.manager
+                    .relay_fanout
+                    .verdict_for_test(&id(&store), &inner)
+            })
+            .await;
+        assert_eq!(rx.try_recv().is_ok(), tapped, "{delivery:?}");
+        assert_eq!(node.stats().restricted_topics, 0, "{delivery:?}");
+    }
+}
+
 /// `frame` as a key-cache v3 frame that names its signer by reference.
 fn as_v3(frame: &[u8]) -> Bytes {
     let message: saorsa_gossip_pubsub::GossipMessage =
@@ -771,4 +798,38 @@ async fn a_refused_frame_makes_no_mesh_neighbour() {
         .lock()
         .expect("mesh peers")
         .contains(&peer(9)));
+}
+
+#[tokio::test]
+async fn overlapping_roster_replacements_apply_one_after_the_other() {
+    let node = Node::new(Leaf, Roster, &[]).await;
+    let store = store();
+    let (first, second) = (AgentId([40; 32]), AgentId([41; 32]));
+    node.bind(first, machine(70)).await;
+    node.bind(second, machine(71)).await;
+    node.subscribe(&store).await;
+    let admitted = || [70, 71].map(|n| node.admits(&store, peer(n)));
+
+    let entered = Arc::new(tokio::sync::Barrier::new(2));
+    let release = Arc::new(tokio::sync::Barrier::new(2));
+    let set_pause = |pause| {
+        *node.manager.roster_after_swap_pause.lock().expect("pause") = pause;
+    };
+    set_pause(Some((Arc::clone(&entered), Arc::clone(&release))));
+    let (earlier, later) = ([node.agent(), first], [node.agent(), second]);
+    let mut earlier = Box::pin(node.feed(&earlier, true));
+    tokio::select! {
+        () = &mut earlier => panic!("the first call pauses after its swap"),
+        _ = entered.wait() => {}
+    }
+    set_pause(None);
+
+    let mut later = Box::pin(node.feed(&later, true));
+    assert!(futures::poll!(&mut later).is_pending());
+    assert_eq!(admitted(), [true, false], "the second call waits");
+
+    tokio::join!(earlier, later, release.wait());
+    assert_eq!(admitted(), [false, true]);
+    let rosters = node.manager.group_rosters.read().await;
+    assert_eq!(rosters[&group()].active_agents, [node.agent(), second]);
 }
