@@ -2766,62 +2766,6 @@ mod tests {
                 }
             });
         }
-        #[cfg(windows)]
-        {
-            let Ok(x0x_api::local_endpoint::LocalEndpoint::Pipe(pipe_name)) =
-                x0x_api::local_endpoint::local_api_endpoint(daemon_dir)
-            else {
-                panic!("expected Windows pipe endpoint");
-            };
-            let mut server =
-                x0x_api::local_endpoint::with_api_pipe_security_attributes(|sa| unsafe {
-                    tokio::net::windows::named_pipe::ServerOptions::new()
-                        .first_pipe_instance(true)
-                        .reject_remote_clients(true)
-                        .create_with_security_attributes_raw(&pipe_name, sa)
-                })
-                .unwrap();
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = &mut rx => break,
-                        accepted = listener.accept() => {
-                            if let Ok((stream, _)) = accepted {
-                                let svc = hyper_util::service::TowerToHyperService::new(tcp_app.clone());
-                                tokio::spawn(async move {
-                                    let _ = hyper::server::conn::http1::Builder::new()
-                                        .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
-                                        .await;
-                                });
-                            }
-                        }
-                        res = server.connect() => {
-                            if res.is_err() {
-                                break;
-                            }
-                            let connected = server;
-                            server = match x0x_api::local_endpoint::with_api_pipe_security_attributes(
-                                |sa| unsafe {
-                                    tokio::net::windows::named_pipe::ServerOptions::new()
-                                        .reject_remote_clients(true)
-                                        .create_with_security_attributes_raw(&pipe_name, sa)
-                                },
-                            ) {
-                                Ok(next) => next,
-                                Err(_) => break,
-                            };
-                            let svc = hyper_util::service::TowerToHyperService::new(app.clone());
-                            tokio::spawn(async move {
-                                let _ = hyper::server::conn::http1::Builder::new()
-                                    .serve_connection(hyper_util::rt::TokioIo::new(connected), svc)
-                                    .await;
-                            });
-                        }
-                    }
-                }
-            });
-        }
         (format!("http://{addr}"), tx)
     }
 
