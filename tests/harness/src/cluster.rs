@@ -59,28 +59,98 @@ pub struct AgentInstance {
     directory: FixtureDirectory,
 }
 
+/// Per-file byte offsets for reading daemon logs appended after a checkpoint.
+/// Tracking each file independently avoids shifting stdout offsets when
+/// `daemon.stderr.log` (or another log file) is non-empty.
+#[derive(Debug, Clone)]
+pub struct LogCursor {
+    offsets: Vec<(PathBuf, usize)>,
+}
+
+impl LogCursor {
+    pub fn from_paths(paths: Vec<PathBuf>) -> Self {
+        let offsets = paths
+            .into_iter()
+            .map(|path| {
+                let len = std::fs::metadata(&path)
+                    .map(|m| m.len() as usize)
+                    .unwrap_or(0);
+                (path, len)
+            })
+            .collect();
+        Self { offsets }
+    }
+
+    pub fn read_chunks(&self) -> Vec<(PathBuf, String)> {
+        self.offsets
+            .iter()
+            .filter_map(|(path, offset)| {
+                let bytes = std::fs::read(path).ok()?;
+                let start = (*offset).min(bytes.len());
+                Some((
+                    path.clone(),
+                    String::from_utf8_lossy(&bytes[start..]).into_owned(),
+                ))
+            })
+            .collect()
+    }
+}
+
 #[allow(dead_code)]
 impl AgentInstance {
     pub fn data_dir(&self) -> &std::path::Path {
         &self.data_dir
     }
 
-    pub fn read_logs(&self) -> String {
-        let mut out = String::new();
-        for file in ["daemon.stdout.log", "daemon.stderr.log"] {
-            if let Ok(text) = std::fs::read_to_string(self.data_dir.join(file)) {
-                out.push_str(&text);
-            }
-        }
+    fn log_paths(&self) -> Vec<PathBuf> {
+        let mut paths = vec![
+            self.data_dir.join("daemon.stdout.log"),
+            self.data_dir.join("daemon.stderr.log"),
+        ];
         if let Ok(dir) = std::env::var("X0X_TEST_LOG_DIR") {
             let dir = dir.trim();
             if !dir.is_empty() {
                 for suffix in ["start", "restart", "restart-newport"] {
-                    let path =
-                        std::path::Path::new(dir).join(format!("{}.{suffix}.log", self.name));
-                    if let Ok(text) = std::fs::read_to_string(path) {
-                        out.push_str(&text);
+                    paths.push(
+                        std::path::Path::new(dir).join(format!("{}.{suffix}.log", self.name)),
+                    );
+                }
+            }
+        }
+        paths
+    }
+
+    pub fn log_cursor(&self) -> LogCursor {
+        LogCursor::from_paths(self.log_paths())
+    }
+
+    pub fn read_log_chunks_since(&self, cursor: &LogCursor) -> Vec<(PathBuf, String)> {
+        cursor.read_chunks()
+    }
+
+    pub fn read_logs_since(&self, cursor: &LogCursor) -> String {
+        let mut out = String::new();
+        for (_, chunk) in self.read_log_chunks_since(cursor) {
+            if !chunk.is_empty() {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(&chunk);
+            }
+        }
+        out
+    }
+
+    pub fn read_logs(&self) -> String {
+        let mut out = String::new();
+        for path in self.log_paths() {
+            if let Ok(bytes) = std::fs::read(&path) {
+                let text = String::from_utf8_lossy(&bytes);
+                if !text.is_empty() {
+                    if !out.is_empty() && !out.ends_with('\n') {
+                        out.push('\n');
                     }
+                    out.push_str(&text);
                 }
             }
         }
@@ -213,7 +283,20 @@ impl AgentInstance {
 
         let (stdout, stderr) = match test_log_stdio(&self.name, "restart-newport") {
             Some(pair) => pair,
-            None => (Stdio::null(), Stdio::null()),
+            None => {
+                let open_append = |file: &str| {
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(self.data_dir.join(file))
+                        .map(Stdio::from)
+                        .unwrap_or_else(|_| Stdio::null())
+                };
+                (
+                    open_append("daemon.stdout.log"),
+                    open_append("daemon.stderr.log"),
+                )
+            }
         };
         let mut command = Command::new(&self.binary);
         command

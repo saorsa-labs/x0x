@@ -1159,18 +1159,78 @@ fn extract_log_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     }
 }
 
-fn find_reconnect_finished_line(
-    logs: &str,
+fn is_reconnect_attempt_line(line: &str, peer_prefix: &str) -> bool {
+    line.contains("proactive reconnect attempt")
+        && extract_log_field(line, "peer_id_prefix") == Some(peer_prefix)
+}
+
+fn is_reconnect_finished_line(line: &str, peer_prefix: &str) -> bool {
+    line.contains("proactive reconnect sequence finished")
+        && extract_log_field(line, "peer_id_prefix") == Some(peer_prefix)
+}
+
+fn find_reconnect_attempt_line(
+    chunks: &[(std::path::PathBuf, String)],
     peer_prefix: &str,
-    after_offset: usize,
 ) -> Option<String> {
-    let tail = logs.get(after_offset..).unwrap_or("");
-    tail.lines()
-        .find(|line| {
-            line.contains("proactive reconnect sequence finished")
-                && extract_log_field(line, "peer_id_prefix") == Some(peer_prefix)
+    chunks.iter().find_map(|(_, text)| {
+        text.lines()
+            .find(|line| is_reconnect_attempt_line(line, peer_prefix))
+            .map(ToString::to_string)
+    })
+}
+
+fn find_reconnect_finished_after_attempt(
+    chunks: &[(std::path::PathBuf, String)],
+    peer_prefix: &str,
+) -> Option<String> {
+    chunks.iter().find_map(|(_, text)| {
+        let mut lines = text.lines();
+        lines.find(|line| is_reconnect_attempt_line(line, peer_prefix))?;
+        lines
+            .find(|line| is_reconnect_finished_line(line, peer_prefix))
+            .map(ToString::to_string)
+    })
+}
+
+async fn format_alice_diagnostics(
+    alice: &cluster::AgentInstance,
+    cursor: &cluster::LogCursor,
+    chunks: &[(std::path::PathBuf, String)],
+) -> String {
+    let peers = alice
+        .get("/peers")
+        .await
+        .json::<serde_json::Value>()
+        .await
+        .map(|v| v.to_string())
+        .unwrap_or_else(|e| format!("<peers error: {e}>"));
+    let since = alice.read_logs_since(cursor);
+    let chunk_summary = chunks
+        .iter()
+        .map(|(path, text)| {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("<unknown>");
+            format!("{name}:+{}B", text.len())
         })
-        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if !since.is_empty() {
+        format!("peers={peers}; chunks=[{chunk_summary}]; logs_since_cursor:\n{since}")
+    } else {
+        let full = alice.read_logs();
+        let mut tail_start = full.len().saturating_sub(2000);
+        while tail_start < full.len() && !full.is_char_boundary(tail_start) {
+            tail_start += 1;
+        }
+        let tail = &full[tail_start..];
+        format!(
+            "peers={peers}; chunks=[{chunk_summary}]; logs_since_cursor=<empty>; full_log_len={}; full_log_tail:\n{tail}",
+            full.len()
+        )
+    }
 }
 
 async fn wait_discovered_agent(
@@ -1199,22 +1259,45 @@ async fn wait_peer_connected(node: &cluster::AgentInstance, peer_id: &str, what:
     .await;
 }
 
+async fn wait_reconnect_attempt(
+    alice: &cluster::AgentInstance,
+    bob_peer_prefix: &str,
+    cursor: &cluster::LogCursor,
+) -> String {
+    poll_condition(
+        &alice.name,
+        &format!("proactive reconnect attempt for {bob_peer_prefix}"),
+        120,
+        || async {
+            let chunks = alice.read_log_chunks_since(cursor);
+            match find_reconnect_attempt_line(&chunks, bob_peer_prefix) {
+                Some(line) => Ok(line),
+                None => Err(format!(
+                    "no attempt line for {bob_peer_prefix} yet; {}",
+                    format_alice_diagnostics(alice, cursor, &chunks).await
+                )),
+            }
+        },
+    )
+    .await
+}
+
 async fn wait_reconnect_finished(
     alice: &cluster::AgentInstance,
     bob_peer_prefix: &str,
-    after_offset: usize,
+    cursor: &cluster::LogCursor,
 ) -> String {
     poll_condition(
         &alice.name,
         &format!("proactive reconnect sequence finished for {bob_peer_prefix}"),
         120,
         || async {
-            let logs = alice.read_logs();
-            match find_reconnect_finished_line(&logs, bob_peer_prefix, after_offset) {
+            let chunks = alice.read_log_chunks_since(cursor);
+            match find_reconnect_finished_after_attempt(&chunks, bob_peer_prefix) {
                 Some(line) => Ok(line),
                 None => Err(format!(
-                    "no finished line for {bob_peer_prefix} yet (log len {})",
-                    logs.len()
+                    "no finished line after attempt for {bob_peer_prefix} yet; {}",
+                    format_alice_diagnostics(alice, cursor, &chunks).await
                 )),
             }
         },
@@ -1284,8 +1367,9 @@ async fn three_node_task_list_partner_recovers_as_crdt_partner_not_isolated() {
     let charlie_peer = node_peer_id(&trio.charlie).await;
     wait_discovered_agent(&trio.alice, &bob_agent, "alice has bob identity row").await;
     wait_peer_connected(&trio.alice, &charlie_peer, "alice linked to charlie").await;
+    wait_peer_connected(&trio.alice, &bob_peer, "alice linked to bob").await;
 
-    let log_offset = trio.alice.read_logs().len();
+    let log_cursor = trio.alice.log_cursor();
     trio.bob.stop();
 
     assert!(
@@ -1300,27 +1384,35 @@ async fn three_node_task_list_partner_recovers_as_crdt_partner_not_isolated() {
         "alice adds T2 while bob offline"
     );
 
+    // Keep Bob down until Alice has passed the attempt-0 gate and started
+    // dialing so an immediate cached-peer reconnect cannot supersede during
+    // the initial wait before the gate.
+    let _attempt = wait_reconnect_attempt(&trio.alice, bob_prefix, &log_cursor).await;
     let _new_port = trio.bob.restart_on_new_quic_port_no_bootstrap().await;
-    let finished = wait_reconnect_finished(&trio.alice, bob_prefix, log_offset).await;
+    let finished = wait_reconnect_finished(&trio.alice, bob_prefix, &log_cursor).await;
+    let diag = trio.alice.read_logs_since(&log_cursor);
     assert_eq!(
         extract_log_field(&finished, "class"),
         Some("crdt_partner"),
-        "expected class=crdt_partner in: {finished}"
+        "expected class=crdt_partner in: {finished}\nalice logs:\n{diag}"
     );
     assert_eq!(
         extract_log_field(&finished, "isolated"),
         Some("false"),
-        "expected isolated=false in: {finished}"
+        "expected isolated=false in: {finished}\nalice logs:\n{diag}"
     );
     assert_eq!(
         extract_log_field(&finished, "would_skip"),
         Some("false"),
-        "expected would_skip=false in: {finished}"
+        "expected would_skip=false in: {finished}\nalice logs:\n{diag}"
     );
     let dials: u32 = extract_log_field(&finished, "dials")
         .and_then(|d| d.parse().ok())
         .unwrap_or(0);
-    assert!(dials >= 1, "expected dials>=1 in: {finished}");
+    assert!(
+        dials >= 1,
+        "expected dials>=1 in: {finished}\nalice logs:\n{diag}"
+    );
 
     poll_until(
         &trio.bob,
@@ -1394,8 +1486,9 @@ async fn three_node_kv_readonly_partner_recovers_as_crdt_partner_not_isolated() 
     let charlie_peer = node_peer_id(&trio.charlie).await;
     wait_discovered_agent(&trio.alice, &bob_agent, "alice has bob identity row").await;
     wait_peer_connected(&trio.alice, &charlie_peer, "alice linked to charlie").await;
+    wait_peer_connected(&trio.alice, &bob_peer, "alice linked to bob").await;
 
-    let log_offset = trio.alice.read_logs().len();
+    let log_cursor = trio.alice.log_cursor();
     trio.bob.stop();
 
     assert!(
@@ -1410,27 +1503,32 @@ async fn three_node_kv_readonly_partner_recovers_as_crdt_partner_not_isolated() 
         "alice writes k2 while bob offline"
     );
 
+    let _attempt = wait_reconnect_attempt(&trio.alice, bob_prefix, &log_cursor).await;
     let _new_port = trio.bob.restart_on_new_quic_port_no_bootstrap().await;
-    let finished = wait_reconnect_finished(&trio.alice, bob_prefix, log_offset).await;
+    let finished = wait_reconnect_finished(&trio.alice, bob_prefix, &log_cursor).await;
+    let diag = trio.alice.read_logs_since(&log_cursor);
     assert_eq!(
         extract_log_field(&finished, "class"),
         Some("crdt_partner"),
-        "expected class=crdt_partner in: {finished}"
+        "expected class=crdt_partner in: {finished}\nalice logs:\n{diag}"
     );
     assert_eq!(
         extract_log_field(&finished, "isolated"),
         Some("false"),
-        "expected isolated=false in: {finished}"
+        "expected isolated=false in: {finished}\nalice logs:\n{diag}"
     );
     assert_eq!(
         extract_log_field(&finished, "would_skip"),
         Some("false"),
-        "expected would_skip=false in: {finished}"
+        "expected would_skip=false in: {finished}\nalice logs:\n{diag}"
     );
     let dials: u32 = extract_log_field(&finished, "dials")
         .and_then(|d| d.parse().ok())
         .unwrap_or(0);
-    assert!(dials >= 1, "expected dials>=1 in: {finished}");
+    assert!(
+        dials >= 1,
+        "expected dials>=1 in: {finished}\nalice logs:\n{diag}"
+    );
 
     poll_until(
         &trio.bob,
@@ -1522,7 +1620,7 @@ async fn three_node_survivor_restart_never_classes_partner_as_other() {
     )
     .await;
 
-    let log_offset = trio.alice.read_logs().len();
+    let log_cursor = trio.alice.log_cursor();
     trio.bob.stop();
 
     assert!(
@@ -1537,17 +1635,31 @@ async fn three_node_survivor_restart_never_classes_partner_as_other() {
         "alice adds T2 while bob offline"
     );
 
+    let _attempt = wait_reconnect_attempt(&trio.alice, bob_prefix, &log_cursor).await;
     let _new_port = trio.bob.restart_on_new_quic_port_no_bootstrap().await;
-    let finished = wait_reconnect_finished(&trio.alice, bob_prefix, log_offset).await;
+    let finished = wait_reconnect_finished(&trio.alice, bob_prefix, &log_cursor).await;
+    let diag = trio.alice.read_logs_since(&log_cursor);
     let class = extract_log_field(&finished, "class");
     assert!(
         matches!(class, Some("crdt_partner" | "unknown")),
-        "survivor restart must classify partner as crdt_partner or unknown, never other: {finished}"
+        "survivor restart must classify partner as crdt_partner or unknown, never other: {finished}\nalice logs:\n{diag}"
+    );
+    assert_eq!(
+        extract_log_field(&finished, "isolated"),
+        Some("false"),
+        "expected isolated=false in: {finished}\nalice logs:\n{diag}"
     );
     assert_eq!(
         extract_log_field(&finished, "would_skip"),
         Some("false"),
-        "expected would_skip=false in: {finished}"
+        "expected would_skip=false in: {finished}\nalice logs:\n{diag}"
+    );
+    let dials: u32 = extract_log_field(&finished, "dials")
+        .and_then(|d| d.parse().ok())
+        .unwrap_or(0);
+    assert!(
+        dials >= 1,
+        "expected dials>=1 in: {finished}\nalice logs:\n{diag}"
     );
 
     poll_until(
@@ -1649,24 +1761,65 @@ async fn three_node_group_member_after_alice_restart_classifies_as_group_partner
     )
     .await;
 
-    let log_offset = trio.alice.read_logs().len();
+    let log_cursor = trio.alice.log_cursor();
     trio.bob.stop();
+    let _attempt = wait_reconnect_attempt(&trio.alice, bob_prefix, &log_cursor).await;
     let _new_port = trio.bob.restart_on_new_quic_port_no_bootstrap().await;
 
-    let finished = wait_reconnect_finished(&trio.alice, bob_prefix, log_offset).await;
+    let finished = wait_reconnect_finished(&trio.alice, bob_prefix, &log_cursor).await;
+    let diag = trio.alice.read_logs_since(&log_cursor);
     assert_eq!(
         extract_log_field(&finished, "class"),
         Some("group_partner"),
-        "expected class=group_partner in: {finished}"
+        "expected class=group_partner in: {finished}\nalice logs:\n{diag}"
     );
     assert_eq!(
         extract_log_field(&finished, "isolated"),
         Some("false"),
-        "expected isolated=false in: {finished}"
+        "expected isolated=false in: {finished}\nalice logs:\n{diag}"
     );
     assert_eq!(
         extract_log_field(&finished, "would_skip"),
         Some("false"),
-        "expected would_skip=false in: {finished}"
+        "expected would_skip=false in: {finished}\nalice logs:\n{diag}"
     );
+    let dials: u32 = extract_log_field(&finished, "dials")
+        .and_then(|d| d.parse().ok())
+        .unwrap_or(0);
+    assert!(
+        dials >= 1,
+        "expected dials>=1 in: {finished}\nalice logs:\n{diag}"
+    );
+}
+
+#[test]
+fn reconnect_log_matching_requires_attempt_and_survives_non_empty_stderr() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let stdout = dir.path().join("daemon.stdout.log");
+    let stderr = dir.path().join("daemon.stderr.log");
+    std::fs::write(&stdout, "old stdout line\n").expect("write stdout");
+    std::fs::write(&stderr, "x".repeat(512)).expect("write stderr");
+
+    let cursor = cluster::LogCursor::from_paths(vec![stdout.clone(), stderr.clone()]);
+
+    let appended = concat!(
+        "06:32:10.000Z INFO x0x::connect: proactive reconnect sequence finished peer_id_prefix=5af533d6 class=\"crdt_partner\" outcome=\"superseded\" dials=0 would_skip=false\n",
+        "06:32:11.000Z INFO x0x::connect: proactive reconnect attempt peer_id_prefix=5af533d6 attempt=1 max_attempts=5 candidate_addrs=1\n",
+        "06:32:12.000Z INFO x0x::connect: proactive reconnect sequence finished peer_id_prefix=5af533d6 class=\"crdt_partner\" outcome=\"superseded\" dials=1 would_skip=false isolated=false\n",
+    );
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&stdout)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, appended.as_bytes()))
+        .expect("append stdout");
+
+    let chunks = cursor.read_chunks();
+    let attempt = find_reconnect_attempt_line(&chunks, "5af533d6")
+        .expect("attempt line visible despite larger stderr");
+    assert!(attempt.contains("attempt=1"), "got: {attempt}");
+
+    let finished = find_reconnect_finished_after_attempt(&chunks, "5af533d6")
+        .expect("finished line after attempt visible");
+    assert_eq!(extract_log_field(&finished, "isolated"), Some("false"));
+    assert_eq!(extract_log_field(&finished, "dials"), Some("1"));
 }
