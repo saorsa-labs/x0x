@@ -1273,20 +1273,23 @@ mod windows_tests {
         );
 
         // Hold a single connected instance with no second instance so a client gets ERROR_PIPE_BUSY.
+        let busy_dir = tempfile::tempdir().expect("busy tempdir");
+        let busy_canonical = std::fs::canonicalize(busy_dir.path()).expect("busy canon");
+        let busy_pipe_name = windows_api_pipe_name(&busy_canonical);
         let busy_srv = ServerOptions::new()
             .first_pipe_instance(true)
             .reject_remote_clients(true)
-            .create(&pipe_name)
+            .create(&busy_pipe_name)
             .expect("create busy pipe");
         let _holder = tokio::net::windows::named_pipe::ClientOptions::new()
             .read(true)
             .write(true)
-            .open(&pipe_name)
+            .open(&busy_pipe_name)
             .expect("occupy single instance");
         let http2 = reqwest::Client::builder().build().expect("http2");
         let t_busy = Transport::local(
             http2,
-            dir.path().to_path_buf(),
+            busy_dir.path().to_path_buf(),
             Duration::from_millis(80),
             Some(Duration::from_millis(80)),
         );
@@ -1344,14 +1347,19 @@ mod windows_tests {
         assert_eq!(resp.bytes().await.expect("bytes").len(), 128 * 1024);
         let _ = server_task.await;
 
-        // 2. SSE streaming and drop cancellation over the named pipe.
+        // 2. SSE streaming and drop cancellation over a fresh named pipe so the
+        // asynchronously-aborted hyper connection task from the large-body sub-test
+        // cannot hold the previous pipe instance open.
+        let sse_dir = tempfile::tempdir().expect("sse tempdir");
+        let sse_canonical = std::fs::canonicalize(sse_dir.path()).expect("sse canon");
+        let sse_pipe_name = windows_api_pipe_name(&sse_canonical);
         let sse_closed = Arc::new(Notify::new());
         let sse_closed_bg = Arc::clone(&sse_closed);
         let sse_server = x0x_api::local_endpoint::with_api_pipe_security_attributes(|sa| unsafe {
             ServerOptions::new()
                 .first_pipe_instance(true)
                 .reject_remote_clients(true)
-                .create_with_security_attributes_raw(&pipe_name, sa)
+                .create_with_security_attributes_raw(&sse_pipe_name, sa)
         })
         .expect("create sse pipe");
         let sse_task = tokio::spawn(async move {
@@ -1370,8 +1378,17 @@ mod windows_tests {
                 sse_closed_bg.notify_one();
             }
         });
-        let req = t.http().get(format!("{LOCAL_PLACEHOLDER_BASE_URL}/events"));
-        let mut resp = t
+        let http_sse = reqwest::Client::builder().build().expect("sse http");
+        let t_sse = Transport::local(
+            http_sse,
+            sse_dir.path().to_path_buf(),
+            Duration::from_secs(5),
+            Some(Duration::from_secs(5)),
+        );
+        let req = t_sse
+            .http()
+            .get(format!("{LOCAL_PLACEHOLDER_BASE_URL}/events"));
+        let mut resp = t_sse
             .send_head_timeout("http://127.0.0.1:12700", req, Some(Duration::from_secs(5)))
             .await
             .expect("sse resp");

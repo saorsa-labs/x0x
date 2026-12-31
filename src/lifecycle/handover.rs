@@ -53,7 +53,20 @@ fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> std::io::Result<Str
             "not a regular file",
         ));
     }
-    let file = std::fs::File::open(path)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
     let mut buf = Vec::new();
     file.take(max_bytes + 1).read_to_end(&mut buf)?;
     if buf.len() as u64 > max_bytes {
@@ -80,10 +93,13 @@ pub(crate) async fn request_stop(instance_dir: &Path) -> Result<StopOutcome> {
     {
         request_stop_unix_with(
             instance_dir,
-            InstanceLock::is_held,
-            live_instance_x0xd_pid,
-            read_lock_holder_pid,
-            send_sigterm,
+            UnixHandoverOps {
+                is_lock_held: InstanceLock::is_held,
+                find_live_x0xd_pid: live_instance_x0xd_pid,
+                read_holder_pid: read_lock_holder_pid,
+                pid_owner_uid: process_owner_uid,
+                kill_pid: send_sigterm,
+            },
         )
         .await
     }
@@ -152,25 +168,32 @@ async fn try_local_api_shutdown(instance_dir: &Path, env_token: Option<&str>) ->
 }
 
 #[cfg(unix)]
-async fn request_stop_unix_with<L, P, R, K>(
-    instance_dir: &Path,
+struct UnixHandoverOps<L, P, R, U, K> {
     is_lock_held: L,
     find_live_x0xd_pid: P,
     read_holder_pid: R,
+    pid_owner_uid: U,
     kill_pid: K,
+}
+
+#[cfg(unix)]
+async fn request_stop_unix_with<L, P, R, U, K>(
+    instance_dir: &Path,
+    ops: UnixHandoverOps<L, P, R, U, K>,
 ) -> Result<StopOutcome>
 where
     L: Fn(&Path) -> std::io::Result<bool>,
     P: Fn(&Path) -> Option<u32>,
     R: Fn(&Path) -> Option<u32>,
+    U: Fn(u32) -> Option<u32>,
     K: Fn(u32) -> std::io::Result<()>,
 {
-    let lock_held = is_lock_held(instance_dir)
+    let lock_held = (ops.is_lock_held)(instance_dir)
         .with_context(|| format!("cannot inspect instance lock in {}", instance_dir.display()))?;
     if !lock_held {
         return Ok(StopOutcome::NotRunning);
     }
-    let initial_pid = read_holder_pid(instance_dir);
+    let initial_pid = (ops.read_holder_pid)(instance_dir);
 
     let env_token = std::env::var("X0X_API_TOKEN").ok();
     if try_local_api_shutdown(instance_dir, env_token.as_deref())
@@ -185,7 +208,7 @@ where
 
     // If the daemon already released the lock after receiving `/shutdown`,
     // treat the stop as done without falling through to SIGTERM.
-    let still_held = is_lock_held(instance_dir)
+    let still_held = (ops.is_lock_held)(instance_dir)
         .with_context(|| format!("cannot inspect instance lock in {}", instance_dir.display()))?;
     if !still_held {
         return Ok(StopOutcome::Asked(StopAsked {
@@ -194,18 +217,11 @@ where
         }));
     }
 
-    unix_handover(
-        instance_dir,
-        initial_pid,
-        is_lock_held,
-        find_live_x0xd_pid,
-        read_holder_pid,
-        kill_pid,
-    )
+    unix_handover(instance_dir, initial_pid, ops)
 }
 
 #[cfg(unix)]
-fn verify_unix_handover_dir_and_lock(instance_dir: &Path) -> Result<()> {
+fn verify_unix_handover_dir_and_lock(instance_dir: &Path) -> Result<(std::path::PathBuf, u32)> {
     use std::os::unix::fs::MetadataExt;
     use x0x_api::local_endpoint::current_euid;
 
@@ -252,7 +268,84 @@ fn verify_unix_handover_dir_and_lock(instance_dir: &Path) -> Result<()> {
             dir_meta.uid()
         );
     }
-    Ok(())
+    Ok((canonical_dir, lock_uid))
+}
+
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn parse_proc_status_uid(status: &str) -> Option<u32> {
+    let mut state_ok = true;
+    let mut uids: Option<[u32; 4]> = None;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("State:") {
+            if rest.trim_start().starts_with('Z') {
+                state_ok = false;
+            }
+        } else if let Some(rest) = line.strip_prefix("Uid:") {
+            let mut parts = rest.split_whitespace();
+            let real: u32 = parts.next()?.parse().ok()?;
+            let effective: u32 = parts.next()?.parse().ok()?;
+            let saved: u32 = parts.next()?.parse().ok()?;
+            let fs: u32 = parts.next()?.parse().ok()?;
+            if parts.next().is_some() {
+                return None;
+            }
+            uids = Some([real, effective, saved, fs]);
+        }
+    }
+    if !state_ok {
+        return None;
+    }
+    let [real, effective, saved, fs] = uids?;
+    (real == effective && effective == saved && saved == fs).then_some(effective)
+}
+
+/// Return the Unix owner UID of live process `pid` when all of its credential
+/// UIDs agree on a single user, or `None` if the process is gone, a zombie,
+/// unreadable, or has mismatched credential UIDs.
+#[cfg(unix)]
+fn process_owner_uid(pid: u32) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        if pid == 0 {
+            return None;
+        }
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        parse_proc_status_uid(&status)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let raw_pid = libc::pid_t::try_from(pid).ok().filter(|&p| p > 0)?;
+        // SAFETY: proc_bsdinfo holds integers and fixed byte arrays; zero is a
+        // valid value for each field.
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = libc::c_int::try_from(std::mem::size_of_val(&info)).ok()?;
+        // SAFETY: proc_pidinfo writes at most `size` bytes into the owned,
+        // sized `info` buffer and reads only the arguments passed.
+        let received = unsafe {
+            libc::proc_pidinfo(
+                raw_pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&mut info as *mut libc::proc_bsdinfo).cast(),
+                size,
+            )
+        };
+        if received != size || info.pbi_pid != pid || info.pbi_status == libc::SZOMB {
+            return None;
+        }
+        if info.pbi_uid == info.pbi_ruid && info.pbi_uid == info.pbi_svuid {
+            Some(info.pbi_uid)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        None
+    }
 }
 
 #[cfg(unix)]
@@ -261,7 +354,8 @@ fn send_sigterm(pid: u32) -> std::io::Result<()> {
         .ok()
         .filter(|&p| p > 0)
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid pid"))?;
-    // SAFETY: `pid` was just confirmed as the live `x0xd` holding `instance.lock`.
+    // SAFETY: `pid` was just confirmed as the live `x0xd` holding `instance.lock`
+    // and owned by the instance lock owner.
     let rc = unsafe { libc::kill(raw_pid, libc::SIGTERM) };
     if rc == 0 {
         return Ok(());
@@ -274,24 +368,27 @@ fn send_sigterm(pid: u32) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-fn unix_handover<L, P, R, K>(
+fn unix_handover<L, P, R, U, K>(
     instance_dir: &Path,
     initial_pid: Option<u32>,
-    is_lock_held: L,
-    find_live_x0xd_pid: P,
-    read_holder_pid: R,
-    kill_pid: K,
+    ops: UnixHandoverOps<L, P, R, U, K>,
 ) -> Result<StopOutcome>
 where
     L: Fn(&Path) -> std::io::Result<bool>,
     P: Fn(&Path) -> Option<u32>,
     R: Fn(&Path) -> Option<u32>,
+    U: Fn(u32) -> Option<u32>,
     K: Fn(u32) -> std::io::Result<()>,
 {
-    verify_unix_handover_dir_and_lock(instance_dir)?;
+    let (canonical_dir, lock_uid) = verify_unix_handover_dir_and_lock(instance_dir)?;
+    let lock_path = canonical_dir.join("instance.lock");
 
-    let still_held = is_lock_held(instance_dir)
-        .with_context(|| format!("cannot inspect instance lock in {}", instance_dir.display()))?;
+    let still_held = (ops.is_lock_held)(&canonical_dir).with_context(|| {
+        format!(
+            "cannot inspect instance lock in {}",
+            canonical_dir.display()
+        )
+    })?;
     if !still_held {
         return Ok(StopOutcome::Asked(StopAsked {
             initial_pid,
@@ -299,7 +396,7 @@ where
         }));
     }
 
-    if let Some(pid) = find_live_x0xd_pid(instance_dir) {
+    if let Some(pid) = (ops.find_live_x0xd_pid)(&canonical_dir) {
         // If a different pid now holds the lock than when we started, the
         // original daemon already exited (for example a supervisor respawned it);
         // never signal the replacement process.
@@ -311,9 +408,12 @@ where
                 }));
             }
         }
-        // Re-check lock and recorded pid immediately before signalling.
-        let held_now = is_lock_held(instance_dir).with_context(|| {
-            format!("cannot inspect instance lock in {}", instance_dir.display())
+        // Re-check lock, recorded pid, and process owner immediately before signalling.
+        let held_now = (ops.is_lock_held)(&canonical_dir).with_context(|| {
+            format!(
+                "cannot inspect instance lock in {}",
+                canonical_dir.display()
+            )
         })?;
         if !held_now {
             return Ok(StopOutcome::Asked(StopAsked {
@@ -321,23 +421,45 @@ where
                 method: StopMethod::LocalApi,
             }));
         }
-        if let Some(current_pid) = read_holder_pid(instance_dir) {
-            if current_pid != pid {
+        match (ops.read_holder_pid)(&canonical_dir) {
+            Some(current_pid) if current_pid == pid => {}
+            Some(_) => {
                 return Ok(StopOutcome::Asked(StopAsked {
                     initial_pid: initial_pid.or(Some(pid)),
                     method: StopMethod::LocalApi,
                 }));
             }
+            None => {
+                bail!(
+                    "cannot stop daemon holding {} (recorded pid {pid} disappeared before signalling); stop that process manually",
+                    lock_path.display()
+                );
+            }
         }
-        kill_pid(pid).with_context(|| format!("failed to send SIGTERM to x0xd (pid {pid})"))?;
+        match (ops.pid_owner_uid)(pid) {
+            Some(target_uid) if target_uid == lock_uid => {}
+            Some(target_uid) => {
+                bail!(
+                    "refusing to signal pid {pid} for {}: process is owned by uid {target_uid}, expected instance lock owner uid {lock_uid}",
+                    lock_path.display()
+                );
+            }
+            None => {
+                bail!(
+                    "refusing to signal pid {pid} for {}: cannot verify process owner uid matches instance lock owner uid {lock_uid}",
+                    lock_path.display()
+                );
+            }
+        }
+        (ops.kill_pid)(pid)
+            .with_context(|| format!("failed to send SIGTERM to x0xd (pid {pid})"))?;
         return Ok(StopOutcome::Asked(StopAsked {
             initial_pid: Some(pid),
             method: StopMethod::Sigterm,
         }));
     }
 
-    let lock_path = instance_dir.join("instance.lock");
-    match initial_pid.or_else(|| read_holder_pid(instance_dir)) {
+    match initial_pid.or_else(|| (ops.read_holder_pid)(&canonical_dir)) {
         Some(pid) => bail!(
             "cannot stop daemon holding {} (recorded pid {pid} is not a live x0xd process on this host, or is an embedded daemon); stop that process manually",
             lock_path.display()
@@ -1343,20 +1465,27 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unix_handover_signals_lock_holder_and_needs_lock() {
+        use std::os::unix::fs::MetadataExt;
+
         let dir = private_tempdir();
-        std::fs::write(dir.path().join("instance.lock"), "4242\n").expect("lock file");
+        let lock_path = dir.path().join("instance.lock");
+        std::fs::write(&lock_path, "4242\n").expect("lock file");
+        let lock_uid = std::fs::metadata(&lock_path).expect("lock meta").uid();
         let signalled = Arc::new(AtomicU32::new(0));
         let s = Arc::clone(&signalled);
 
         let outcome = unix_handover(
             dir.path(),
             Some(4242),
-            |_| Ok(true),
-            |_| Some(4242),
-            |_| Some(4242),
-            move |pid| {
-                s.store(pid, Ordering::SeqCst);
-                Ok(())
+            UnixHandoverOps {
+                is_lock_held: |_| Ok(true),
+                find_live_x0xd_pid: |_| Some(4242),
+                read_holder_pid: |_| Some(4242),
+                pid_owner_uid: |_| Some(lock_uid),
+                kill_pid: move |pid| {
+                    s.store(pid, Ordering::SeqCst);
+                    Ok(())
+                },
             },
         )
         .expect("handover succeeds");
@@ -1375,12 +1504,15 @@ mod tests {
         let outcome = unix_handover(
             dir.path(),
             Some(4242),
-            |_| Ok(false),
-            |_| Some(4242),
-            |_| Some(4242),
-            move |pid| {
-                s2.store(pid, Ordering::SeqCst);
-                Ok(())
+            UnixHandoverOps {
+                is_lock_held: |_| Ok(false),
+                find_live_x0xd_pid: |_| Some(4242),
+                read_holder_pid: |_| Some(4242),
+                pid_owner_uid: |_| Some(lock_uid),
+                kill_pid: move |pid| {
+                    s2.store(pid, Ordering::SeqCst);
+                    Ok(())
+                },
             },
         )
         .expect("lock already free");
@@ -1391,10 +1523,13 @@ mod tests {
         let outcome = unix_handover(
             dir.path(),
             Some(4242),
-            |_| Ok(true),
-            |_| Some(7777),
-            |_| Some(7777),
-            |_| panic!("must not signal replacement process"),
+            UnixHandoverOps {
+                is_lock_held: |_| Ok(true),
+                find_live_x0xd_pid: |_| Some(7777),
+                read_holder_pid: |_| Some(7777),
+                pid_owner_uid: |_| Some(lock_uid),
+                kill_pid: |_| panic!("must not signal replacement process"),
+            },
         )
         .expect("replacement process counts as original daemon gone");
         assert_eq!(
@@ -1409,10 +1544,13 @@ mod tests {
         let err = unix_handover(
             dir.path(),
             Some(9999),
-            |_| Ok(true),
-            |_| None,
-            |_| Some(9999),
-            |_| panic!("must not signal"),
+            UnixHandoverOps {
+                is_lock_held: |_| Ok(true),
+                find_live_x0xd_pid: |_| None,
+                read_holder_pid: |_| Some(9999),
+                pid_owner_uid: |_| Some(lock_uid),
+                kill_pid: |_| panic!("must not signal"),
+            },
         )
         .expect_err("must fail without live x0xd pid");
         assert!(err.to_string().contains("instance.lock"), "{err}");
@@ -1420,7 +1558,172 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn unix_handover_refuses_mismatched_or_unverifiable_target_uid() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = private_tempdir();
+        let lock_path = dir.path().join("instance.lock");
+        std::fs::write(&lock_path, "4242\n").expect("lock file");
+        let lock_uid = std::fs::metadata(&lock_path).expect("lock meta").uid();
+
+        let err = unix_handover(
+            dir.path(),
+            Some(4242),
+            UnixHandoverOps {
+                is_lock_held: |_| Ok(true),
+                find_live_x0xd_pid: |_| Some(4242),
+                read_holder_pid: |_| Some(4242),
+                pid_owner_uid: |_| Some(lock_uid.wrapping_add(1)),
+                kill_pid: |_| panic!("must not signal process owned by another uid"),
+            },
+        )
+        .expect_err("mismatched process uid must be refused");
+        assert!(err.to_string().contains("owned by uid"), "{err}");
+
+        let err = unix_handover(
+            dir.path(),
+            Some(4242),
+            UnixHandoverOps {
+                is_lock_held: |_| Ok(true),
+                find_live_x0xd_pid: |_| Some(4242),
+                read_holder_pid: |_| Some(4242),
+                pid_owner_uid: |_| None,
+                kill_pid: |_| panic!("must not signal process with unverifiable uid"),
+            },
+        )
+        .expect_err("unverifiable process uid must be refused");
+        assert!(
+            err.to_string().contains("cannot verify process owner uid"),
+            "{err}"
+        );
+
+        let signalled = Arc::new(AtomicU32::new(0));
+        let s = Arc::clone(&signalled);
+        let outcome = unix_handover(
+            dir.path(),
+            Some(4242),
+            UnixHandoverOps {
+                is_lock_held: |_| Ok(true),
+                find_live_x0xd_pid: |_| Some(4242),
+                read_holder_pid: |_| Some(4242),
+                pid_owner_uid: |_| Some(lock_uid),
+                kill_pid: move |pid| {
+                    s.store(pid, Ordering::SeqCst);
+                    Ok(())
+                },
+            },
+        )
+        .expect("matching process uid succeeds");
+        assert_eq!(signalled.load(Ordering::SeqCst), 4242);
+        assert_eq!(
+            outcome,
+            StopOutcome::Asked(StopAsked {
+                initial_pid: Some(4242),
+                method: StopMethod::Sigterm,
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_handover_refuses_when_recorded_holder_pid_disappears_before_signalling() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = private_tempdir();
+        let lock_path = dir.path().join("instance.lock");
+        std::fs::write(&lock_path, "4242\n").expect("lock file");
+        let lock_uid = std::fs::metadata(&lock_path).expect("lock meta").uid();
+
+        let err = unix_handover(
+            dir.path(),
+            Some(4242),
+            UnixHandoverOps {
+                is_lock_held: |_| Ok(true),
+                find_live_x0xd_pid: |_| Some(4242),
+                read_holder_pid: |_| None,
+                pid_owner_uid: |_| Some(lock_uid),
+                kill_pid: |_| panic!("must not signal when recorded pid disappeared"),
+            },
+        )
+        .expect_err("disappeared holder pid must refuse to signal");
+        assert!(
+            err.to_string().contains("disappeared before signalling"),
+            "{err}"
+        );
+
+        let lock_path_bg = lock_path.clone();
+        let err = unix_handover(
+            dir.path(),
+            Some(4242),
+            UnixHandoverOps {
+                is_lock_held: |_| Ok(true),
+                find_live_x0xd_pid: move |_| {
+                    std::fs::write(&lock_path_bg, "").expect("clear lock pid");
+                    Some(4242)
+                },
+                read_holder_pid: read_lock_holder_pid,
+                pid_owner_uid: |_| Some(lock_uid),
+                kill_pid: |_| panic!("must not signal after lock pid cleared"),
+            },
+        )
+        .expect_err("cleared instance.lock must refuse to signal");
+        assert!(
+            err.to_string().contains("disappeared before signalling"),
+            "{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_proc_status_uid_accepts_uniform_uid_and_rejects_mismatched_or_zombie() {
+        assert_eq!(
+            parse_proc_status_uid(
+                "Name:\tx0xd\nState:\tS (sleeping)\nUid:\t1000\t1000\t1000\t1000\n"
+            ),
+            Some(1000)
+        );
+        assert_eq!(
+            parse_proc_status_uid("Name:\tx0xd\nState:\tS (sleeping)\nUid:\t0\t0\t0\t0\n"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_proc_status_uid("State:\tS (sleeping)\nUid:\t1000\t0\t0\t0\n"),
+            None
+        );
+        assert_eq!(
+            parse_proc_status_uid("State:\tS (sleeping)\nUid:\t0\t1000\t0\t1000\n"),
+            None
+        );
+        assert_eq!(
+            parse_proc_status_uid("State:\tZ (zombie)\nUid:\t1000\t1000\t1000\t1000\n"),
+            None
+        );
+        assert_eq!(
+            parse_proc_status_uid("State:\tS (sleeping)\nUid:\t1000\t1000\t1000\n"),
+            None
+        );
+        assert_eq!(
+            parse_proc_status_uid("State:\tS (sleeping)\nUid:\t1000\t1000\t1000\t1000\t1000\n"),
+            None
+        );
+        assert_eq!(parse_proc_status_uid("Name:\tx0xd\n"), None);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn process_owner_uid_matches_current_process_and_rejects_zero() {
+        assert_eq!(
+            process_owner_uid(std::process::id()),
+            Some(x0x_api::local_endpoint::current_euid())
+        );
+        assert_eq!(process_owner_uid(0), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn unix_handover_refuses_symlink_and_non_regular_lock() {
+        let euid = x0x_api::local_endpoint::current_euid();
+
         // Symlink instance.lock refused before signalling.
         let dir = private_tempdir();
         let target = dir.path().join("other.lock");
@@ -1430,10 +1733,13 @@ mod tests {
         let err = unix_handover(
             dir.path(),
             Some(4242),
-            |_| Ok(true),
-            |_| Some(4242),
-            |_| Some(4242),
-            |_| panic!("must not signal via symlink lock"),
+            UnixHandoverOps {
+                is_lock_held: |_| Ok(true),
+                find_live_x0xd_pid: |_| Some(4242),
+                read_holder_pid: |_| Some(4242),
+                pid_owner_uid: |_| Some(euid),
+                kill_pid: |_| panic!("must not signal via symlink lock"),
+            },
         )
         .expect_err("symlink instance.lock must be refused");
         assert!(err.to_string().contains("not a regular file"), "{err}");
@@ -1444,10 +1750,13 @@ mod tests {
         let err = unix_handover(
             dir2.path(),
             Some(4242),
-            |_| Ok(true),
-            |_| Some(4242),
-            |_| Some(4242),
-            |_| panic!("must not signal via non-regular lock"),
+            UnixHandoverOps {
+                is_lock_held: |_| Ok(true),
+                find_live_x0xd_pid: |_| Some(4242),
+                read_holder_pid: |_| Some(4242),
+                pid_owner_uid: |_| Some(euid),
+                kill_pid: |_| panic!("must not signal via non-regular lock"),
+            },
         )
         .expect_err("directory instance.lock must be refused");
         assert!(err.to_string().contains("not a regular file"), "{err}");
@@ -1515,10 +1824,13 @@ mod tests {
 
             let outcome = request_stop_unix_with(
                 dir.path(),
-                InstanceLock::is_held,
-                |_| Some(child_pid),
-                read_lock_holder_pid,
-                send_sigterm,
+                UnixHandoverOps {
+                    is_lock_held: InstanceLock::is_held,
+                    find_live_x0xd_pid: |_| Some(child_pid),
+                    read_holder_pid: read_lock_holder_pid,
+                    pid_owner_uid: process_owner_uid,
+                    kill_pid: send_sigterm,
+                },
             )
             .await
             .expect("group-writable dir must still fall back to SIGTERM");
@@ -1586,10 +1898,13 @@ mod tests {
 
             let outcome = request_stop_unix_with(
                 dir.path(),
-                InstanceLock::is_held,
-                |_| Some(child_pid),
-                read_lock_holder_pid,
-                send_sigterm,
+                UnixHandoverOps {
+                    is_lock_held: InstanceLock::is_held,
+                    find_live_x0xd_pid: |_| Some(child_pid),
+                    read_holder_pid: read_lock_holder_pid,
+                    pid_owner_uid: process_owner_uid,
+                    kill_pid: send_sigterm,
+                },
             )
             .await
             .expect("request_stop must fall back to SIGTERM");
@@ -1659,12 +1974,15 @@ mod tests {
         let s = Arc::clone(&signalled);
         let outcome = request_stop_unix_with(
             dir.path(),
-            InstanceLock::is_held,
-            |_| Some(self_pid),
-            read_lock_holder_pid,
-            move |pid| {
-                s.store(pid, Ordering::SeqCst);
-                Ok(())
+            UnixHandoverOps {
+                is_lock_held: InstanceLock::is_held,
+                find_live_x0xd_pid: |_| Some(self_pid),
+                read_holder_pid: read_lock_holder_pid,
+                pid_owner_uid: process_owner_uid,
+                kill_pid: move |pid| {
+                    s.store(pid, Ordering::SeqCst);
+                    Ok(())
+                },
             },
         )
         .await
@@ -1720,12 +2038,15 @@ mod tests {
         let s2 = Arc::clone(&signalled2);
         let outcome2 = request_stop_unix_with(
             &long_dir,
-            InstanceLock::is_held,
-            |_| Some(self_pid),
-            read_lock_holder_pid,
-            move |pid| {
-                s2.store(pid, Ordering::SeqCst);
-                Ok(())
+            UnixHandoverOps {
+                is_lock_held: InstanceLock::is_held,
+                find_live_x0xd_pid: |_| Some(self_pid),
+                read_holder_pid: read_lock_holder_pid,
+                pid_owner_uid: process_owner_uid,
+                kill_pid: move |pid| {
+                    s2.store(pid, Ordering::SeqCst);
+                    Ok(())
+                },
             },
         )
         .await
@@ -1743,6 +2064,70 @@ mod tests {
             "TCP trap must never receive a connection on long-path fallback"
         );
         trap2_task.abort();
+
+        // Case 3: refused socket (regular file at api.sock) => falls back to verified SIGTERM, zero TCP.
+        let refused_dir = private_tempdir();
+        let trap3 = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("trap3");
+        let trap3_addr = trap3.local_addr().expect("addr3");
+        let trap3_hit = Arc::new(AtomicBool::new(false));
+        let trap3_hit_bg = Arc::clone(&trap3_hit);
+        let trap3_task = tokio::spawn(async move {
+            if trap3.accept().await.is_ok() {
+                trap3_hit_bg.store(true, Ordering::SeqCst);
+            }
+        });
+        std::fs::write(refused_dir.path().join("api.sock"), "not-a-socket").expect("fake sock");
+        std::fs::write(
+            refused_dir.path().join("api.port"),
+            format!("{trap3_addr}\n"),
+        )
+        .expect("port");
+        std::fs::write(refused_dir.path().join("api-token"), "secret\n").expect("tok");
+        let _lock3 = InstanceLock::acquire(refused_dir.path()).expect("lock3");
+
+        let refused_err = try_local_api_shutdown(refused_dir.path(), None)
+            .await
+            .expect_err("non-socket api.sock must fail with Refused");
+        assert!(
+            matches!(
+                x0x_client::local_socket_error_in(&refused_err),
+                Some(LocalSocketError::Refused { .. })
+            ),
+            "expected Refused, got {refused_err:#}"
+        );
+
+        let signalled3 = Arc::new(AtomicU32::new(0));
+        let s3 = Arc::clone(&signalled3);
+        let outcome3 = request_stop_unix_with(
+            refused_dir.path(),
+            UnixHandoverOps {
+                is_lock_held: InstanceLock::is_held,
+                find_live_x0xd_pid: |_| Some(self_pid),
+                read_holder_pid: read_lock_holder_pid,
+                pid_owner_uid: process_owner_uid,
+                kill_pid: move |pid| {
+                    s3.store(pid, Ordering::SeqCst);
+                    Ok(())
+                },
+            },
+        )
+        .await
+        .expect("refused socket must fall back to verified SIGTERM");
+        assert_eq!(signalled3.load(Ordering::SeqCst), self_pid);
+        assert_eq!(
+            outcome3,
+            StopOutcome::Asked(StopAsked {
+                initial_pid: Some(self_pid),
+                method: StopMethod::Sigterm,
+            })
+        );
+        assert!(
+            !trap3_hit.load(Ordering::SeqCst),
+            "TCP trap must never receive a connection on refused-socket fallback"
+        );
+        trap3_task.abort();
     }
 
     #[tokio::test(start_paused = true)]

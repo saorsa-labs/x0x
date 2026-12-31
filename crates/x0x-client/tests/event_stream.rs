@@ -416,26 +416,38 @@ async fn reconnect_follows_a_restarted_daemon_to_its_new_port() {
     };
 
     #[cfg(windows)]
-    let srv2 = {
-        let mut server2 = x0x_api::local_endpoint::with_api_pipe_security_attributes(|sa| unsafe {
-            tokio::net::windows::named_pipe::ServerOptions::new()
-                .first_pipe_instance(true)
-                .reject_remote_clients(true)
-                .create_with_security_attributes_raw(&pipe_name, sa)
-        })
-        .unwrap();
-        tokio::spawn(async move {
-            server2.connect().await.unwrap();
-            let mut buf = [0u8; 4096];
-            let n = server2.read(&mut buf).await.unwrap_or(0);
-            let _ = seen_tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
-            let _ = server2
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
-                .await;
-            let _ = server2.flush().await;
-            std::future::pending::<()>().await;
-        })
-    };
+    let srv2 = tokio::spawn(async move {
+        // Recreating with `first_pipe_instance(true)` returns ERROR_ACCESS_DENIED (5)
+        // until the client stream observes EOF and drops its old NamedPipeClient handle.
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut server2 = loop {
+            match x0x_api::local_endpoint::with_api_pipe_security_attributes(|sa| unsafe {
+                tokio::net::windows::named_pipe::ServerOptions::new()
+                    .first_pipe_instance(true)
+                    .reject_remote_clients(true)
+                    .create_with_security_attributes_raw(&pipe_name, sa)
+            }) {
+                Ok(server) => break server,
+                Err(err)
+                    if err.raw_os_error() == Some(ERROR_ACCESS_DENIED)
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(err) => panic!("recreate pipe {pipe_name}: {err}"),
+            }
+        };
+        server2.connect().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let n = server2.read(&mut buf).await.unwrap_or(0);
+        let _ = seen_tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+        let _ = server2
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+            .await;
+        let _ = server2.flush().await;
+        std::future::pending::<()>().await;
+    });
 
     assert_eq!(
         next(&mut stream).await,
