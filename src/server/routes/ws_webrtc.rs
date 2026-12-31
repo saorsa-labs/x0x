@@ -189,13 +189,8 @@ mod bridge {
             ws,
             max_bytes,
             (link, progress, permit),
-            move |session_state, socket, (mut link, progress, permit)| async move {
-                if let Some(socket) = socket {
-                    run_session(&session_state, socket, &mut link, &progress, permit, peer).await;
-                } else {
-                    let _ = link.stop().await;
-                    drop(permit);
-                }
+            move |session_state, socket, resources| {
+                run_or_cleanup_session(session_state, socket, resources, peer)
             },
         ) {
             Ok(resp) => resp,
@@ -205,6 +200,22 @@ mod bridge {
                 api_error(StatusCode::SERVICE_UNAVAILABLE, "daemon is shutting down")
                     .into_response()
             }
+        }
+    }
+
+    type SessionResources = (X0xLinkTransport, Arc<WriteProgress>, OwnedSemaphorePermit);
+
+    async fn run_or_cleanup_session(
+        session_state: Arc<AppState>,
+        socket: Option<WebSocket>,
+        (mut link, progress, permit): SessionResources,
+        peer: AgentId,
+    ) {
+        if let Some(socket) = socket {
+            run_session(&session_state, socket, &mut link, &progress, permit, peer).await;
+        } else {
+            let _ = link.stop().await;
+            drop(permit);
         }
     }
 
@@ -483,6 +494,7 @@ mod bridge {
         use super::super::super::call_media::tests::{
             lane_ws_request, make_reachable, state_with_call, PEER,
         };
+        use super::super::super::media_ws::spawn_ws_handoff;
         use super::super::tests::{json_response, serve, ws_request, ws_request_no_type, WAIT};
         use super::*;
         use crate::identity::MachineId;
@@ -509,11 +521,9 @@ mod bridge {
             RefuseAlways,
             HangForever,
             HoldFirst(tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>),
-            SlowProgress {
+            DrivenProgress {
                 progress: Arc<WriteProgress>,
-                step_interval: Duration,
-                steps: usize,
-                step_bytes: usize,
+                steps: tokio::sync::Mutex<mpsc::UnboundedReceiver<usize>>,
             },
             ResetLoop {
                 progress: Arc<WriteProgress>,
@@ -601,15 +611,10 @@ mod bridge {
                             let _ = waiter.await;
                         }
                     }
-                    SendMode::SlowProgress {
-                        progress,
-                        step_interval,
-                        steps,
-                        step_bytes,
-                    } => {
-                        for step in 1..=*steps {
-                            tokio::time::sleep(*step_interval).await;
-                            progress.advance(step * *step_bytes);
+                    SendMode::DrivenProgress { progress, steps } => {
+                        let mut rx = steps.lock().await;
+                        while let Some(offset) = rx.recv().await {
+                            progress.advance(offset);
                         }
                     }
                     SendMode::ResetLoop {
@@ -719,7 +724,6 @@ mod bridge {
             hex::encode(id.as_bytes())
         }
 
-        // Test 3: 400 JSON validation for bad query params & omitted type defaults to data.
         #[tokio::test]
         async fn ws_webrtc_rejects_bad_query_with_json_400() {
             let (state, _dir, _id) = state_with_call(true).await;
@@ -753,7 +757,6 @@ mod bridge {
                 );
             }
 
-            // Omitted `type` defaults to `data` and upgrades cleanly.
             let addr = serve(Arc::clone(&state)).await;
             let (mut ws, _) =
                 tokio_tungstenite::connect_async(ws_request_no_type(&state, addr, &peer))
@@ -763,7 +766,6 @@ mod bridge {
             assert_eq!(close_code_of(&mut ws).await, close_code::NORMAL);
         }
 
-        // Test 4: plain GET returns JSON upgrade rejection for durable, 403 for session.
         #[tokio::test]
         async fn ws_webrtc_plain_get_returns_json_upgrade_error_or_403_for_session() {
             let (state, _dir, _id) = state_with_call(true).await;
@@ -782,13 +784,11 @@ mod bridge {
             assert_eq!(status, StatusCode::FORBIDDEN);
         }
 
-        // Test 5: 403 with reason for untrusted & unknown peers; no lane or permit held.
         #[tokio::test]
         async fn ws_webrtc_refuses_untrusted_and_unknown_peer_without_holding_resources() {
             let (state, _dir, _id) = state_with_call(true).await;
             let addr = serve(Arc::clone(&state)).await;
 
-            // Announced but untrusted peer.
             let untrusted = AgentId([0x61; 32]);
             let now = crate::server::routes::calls::now_ms() / 1000;
             state
@@ -825,14 +825,12 @@ mod bridge {
                 "{body}"
             );
 
-            // Completely unknown peer.
             let unknown = AgentId([0x63; 32]);
             let (status, body) =
                 refused(ws_request(&state, addr, &peer_hex(unknown), "data")).await;
             assert_eq!(status, 403, "{body}");
             assert_eq!(body["reason"], "not_verified", "{body}");
 
-            // Neither failure may hold a permit or a lane.
             assert_eq!(state.ws_webrtc_sessions.available_permits(), MAX_SESSIONS);
             state
                 .agent
@@ -840,7 +838,6 @@ mod bridge {
                 .expect("stream acceptor must be free after gate refusals");
         }
 
-        // Test 6: second attach and co-resident agent get 409 media_busy.
         #[tokio::test]
         async fn ws_webrtc_second_attach_and_coresident_get_409_media_busy() {
             let (state, _dir, _id) = state_with_call(true).await;
@@ -866,7 +863,6 @@ mod bridge {
             assert_eq!(close_code_of(&mut ws).await, close_code::NORMAL);
         }
 
-        // Test 7: lane scoping with call media in both orders.
         #[tokio::test]
         async fn ws_webrtc_shares_only_data_lane_with_calls() {
             let (state, _dir, call_id) = state_with_call(true).await;
@@ -889,7 +885,6 @@ mod bridge {
                 let _ = axum::serve(listener, router).await;
             });
 
-            // Open call audio, video, screen and rtcp sockets first.
             let mut call_sockets = Vec::new();
             for lane in ["audio", "video", "screen", "rtcp"] {
                 let (ws, _) =
@@ -899,18 +894,15 @@ mod bridge {
                 call_sockets.push(ws);
             }
 
-            // /ws/webrtc must attach alongside those four lanes.
             let (mut webrtc_ws, _) =
                 tokio_tungstenite::connect_async(ws_request(&state, addr, &peer_hex(PEER), "data"))
                     .await
                     .expect("/ws/webrtc attaches while call non-data lanes are open");
 
-            // Call `type=data` must now get 409 media_busy.
             let (status, body) = refused(lane_ws_request(&state, addr, &call_id, "data")).await;
             assert_eq!(status, 409);
             assert_eq!(body["reason"], "media_busy");
 
-            // Close /ws/webrtc; reverse order: call `type=data` attaches, then /ws/webrtc gets 409.
             send_normal_close(&mut webrtc_ws).await;
             assert_eq!(close_code_of(&mut webrtc_ws).await, close_code::NORMAL);
 
@@ -928,7 +920,6 @@ mod bridge {
             }
         }
 
-        // Test 8: 1-byte and 1-MiB frames cross both ways unchanged and in order.
         #[tokio::test]
         async fn ws_webrtc_frames_1b_and_1mib_cross_both_ways_in_order() {
             let max_bytes = max_frame_bytes(StreamType::Data) as usize;
@@ -986,7 +977,6 @@ mod bridge {
             assert_eq!(outcome, BridgeOutcome::ClientClose);
         }
 
-        // Test 9: empty 1007, text 1003, over 1 MiB 1002 as seen by a real WS client.
         #[tokio::test]
         async fn ws_webrtc_invalid_client_frames_return_documented_close_codes() {
             let (state, _dir, _id) = state_with_call(true).await;
@@ -1026,8 +1016,6 @@ mod bridge {
             }
         }
 
-        // Test 10: send 3 frames + Close while first send is held; release -> all 3
-        // arrive in order and the client receives its Close echoed after them.
         #[tokio::test]
         async fn ws_webrtc_client_close_drains_buffered_frames_and_echoes_close() {
             let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1096,7 +1084,6 @@ mod bridge {
             .await
             .expect("close");
 
-            // While the first send is held, no frames have completed yet.
             assert!(sent.try_recv().is_err());
 
             release_tx.send(()).expect("release link");
@@ -1120,10 +1107,8 @@ mod bridge {
             );
         }
 
-        // Test 11: drain cap at 30 s; shutdown and gate loss preempt immediately.
         #[tokio::test(start_paused = true)]
         async fn ws_webrtc_drain_bounds_cap_and_preempt_on_shutdown_or_gate_loss() {
-            // 11a: link that never accepts ends the drain at 30 s.
             let (link, _sent, _inbound_tx) = FakeLink::new(SendMode::HangForever);
             let progress = WriteProgress::new();
             let (client_tx, client_rx) =
@@ -1155,7 +1140,6 @@ mod bridge {
                 .expect("drain expires at 30 s");
             assert_eq!(outcome, BridgeOutcome::ClientClose);
 
-            // 11b & 11c: shutdown and gate loss end an active drain immediately.
             for expected in [SHUTTING_DOWN, PEER_REFUSED] {
                 let (link, _sent, _inbound_tx) = FakeLink::new(SendMode::HangForever);
                 let progress = WriteProgress::new();
@@ -1191,11 +1175,8 @@ mod bridge {
             }
         }
 
-        // Test 12: refused frame retries unchanged in order; persistent refusal or hung
-        // send closes 1013 at 30 s; no send after cancellation.
         #[tokio::test(start_paused = true)]
         async fn ws_webrtc_outbound_retries_and_closes_1013_on_stall() {
-            // 12a: 3 refusals then accept -> frame 1 unchanged, frame 2 in order.
             let (link, mut sent, _inbound_tx) =
                 FakeLink::new(SendMode::RefuseFirst(AtomicUsize::new(3)));
             let progress = WriteProgress::new();
@@ -1228,7 +1209,6 @@ mod bridge {
             assert_eq!(sent.recv().await, Some((StreamType::Data, vec![10, 20])));
             assert_eq!(sent.recv().await, Some((StreamType::Data, vec![30, 40])));
 
-            // 12b: always-refusing link closes 1013 at 30 s.
             let (link, _sent, _inbound_tx) = FakeLink::new(SendMode::RefuseAlways);
             let progress = WriteProgress::new();
             let (client_tx, client_rx) =
@@ -1254,7 +1234,6 @@ mod bridge {
                 .expect("refusing link stalls at 30 s");
             assert_eq!(outcome, BridgeOutcome::Close(STALLED_PEER));
 
-            // 12c: hung send closes 1013 at 30 s and NEVER sends again even with a second frame.
             let (link, _sent, _inbound_tx) = FakeLink::new(SendMode::HangForever);
             let progress = WriteProgress::new();
             let (client_tx, client_rx) =
@@ -1289,17 +1268,13 @@ mod bridge {
             );
         }
 
-        // Test 13: slow link progress every 20 s for 5 min succeeds; same-offset reset
-        // closes at 30 s; endless slow progress hits 11 min ceiling.
         #[tokio::test(start_paused = true)]
         async fn ws_webrtc_slow_link_progress_reset_and_ceiling() {
-            // 13a: progress every 20 s for 5 min (15 steps = 300 s) keeps session alive.
             let progress = Arc::new(WriteProgress::new());
-            let (link, mut sent, _inbound_tx) = FakeLink::new(SendMode::SlowProgress {
+            let (step_tx, step_rx) = mpsc::unbounded_channel();
+            let (link, mut sent, _inbound_tx) = FakeLink::new(SendMode::DrivenProgress {
                 progress: Arc::clone(&progress),
-                step_interval: Duration::from_secs(20),
-                steps: 15,
-                step_bytes: 16 * 1024,
+                steps: tokio::sync::Mutex::new(step_rx),
             });
             let (client_tx, client_rx) =
                 futures::channel::mpsc::unbounded::<Result<Message, axum::Error>>();
@@ -1316,7 +1291,17 @@ mod bridge {
                 std::future::pending(),
             );
             tokio::pin!(bridge);
-            let received = tokio::time::timeout(Duration::from_secs(305), async {
+            for step in 1..=15 {
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(20), &mut bridge)
+                        .await
+                        .is_err(),
+                    "slow link ended early at step {step}"
+                );
+                step_tx.send(step * 16 * 1024).expect("step");
+            }
+            drop(step_tx);
+            let received = tokio::time::timeout(Duration::from_secs(1), async {
                 tokio::select! {
                     outcome = &mut bridge => panic!("slow link ended early: {outcome:?}"),
                     frame = sent.recv() => frame,
@@ -1333,7 +1318,6 @@ mod bridge {
                 .expect("clean close after slow link");
             assert_eq!(outcome, BridgeOutcome::ClientClose);
 
-            // 13b: peer resetting at the same offset each retry closes at 30 s.
             let progress = Arc::new(WriteProgress::new());
             let (link, _sent, _inbound_tx) = FakeLink::new(SendMode::ResetLoop {
                 progress: Arc::clone(&progress),
@@ -1362,13 +1346,11 @@ mod bridge {
                 .expect("reset loop stalls at 30 s");
             assert_eq!(outcome, BridgeOutcome::Close(STALLED_PEER));
 
-            // 13c: endless slow progress closes at the 11 min ceiling.
             let progress = Arc::new(WriteProgress::new());
-            let (link, _sent, _inbound_tx) = FakeLink::new(SendMode::SlowProgress {
+            let (step_tx, step_rx) = mpsc::unbounded_channel();
+            let (link, _sent, _inbound_tx) = FakeLink::new(SendMode::DrivenProgress {
                 progress: Arc::clone(&progress),
-                step_interval: Duration::from_secs(20),
-                steps: 100, // 2000 s > 11 min
-                step_bytes: 16 * 1024,
+                steps: tokio::sync::Mutex::new(step_rx),
             });
             let (client_tx, client_rx) =
                 futures::channel::mpsc::unbounded::<Result<Message, axum::Error>>();
@@ -1385,8 +1367,17 @@ mod bridge {
                 std::future::pending(),
             );
             tokio::pin!(bridge);
+            for step in 1..=32 {
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(20), &mut bridge)
+                        .await
+                        .is_err(),
+                    "ceiling fired early at step {step}"
+                );
+                step_tx.send(step * 16 * 1024).expect("step");
+            }
             assert!(
-                tokio::time::timeout(Duration::from_secs(11 * 60 - 1), &mut bridge)
+                tokio::time::timeout(Duration::from_secs(19), &mut bridge)
                     .await
                     .is_err(),
                 "ceiling must not fire before 11 min"
@@ -1395,10 +1386,9 @@ mod bridge {
                 .await
                 .expect("ceiling fires at 11 min");
             assert_eq!(outcome, BridgeOutcome::Close(STALLED_PEER));
+            drop(step_tx);
         }
 
-        // Test 15: slow consumer closes 1013 at 3 s; outbound still moves before 3 s;
-        // CLIENT_WRITE_BOUND < RELIABLE_WRITE_BOUND.
         #[tokio::test(start_paused = true)]
         async fn ws_webrtc_slow_consumer_closes_1013_at_3s_below_reliable_bound() {
             assert!(
@@ -1413,11 +1403,9 @@ mod bridge {
                 futures::channel::mpsc::unbounded::<Result<Message, axum::Error>>();
             let mut sink = StalledSink;
 
-            // Trigger an inbound write that stalls on StalledSink.
             inbound_tx
                 .send((StreamType::Data, vec![0xEE; 16]))
                 .expect("inbound");
-            // While the inbound write is stalled (< 3 s), outbound frames still move.
             client_tx
                 .unbounded_send(Ok(Message::Binary(vec![0x11, 0x22])))
                 .expect("outbound");
@@ -1449,7 +1437,6 @@ mod bridge {
             assert_eq!(outcome, BridgeOutcome::Close(SLOW_CONSUMER));
         }
 
-        // Test 16: after a clean close, next attach gets 101 immediately with no retry.
         #[tokio::test]
         async fn ws_webrtc_clean_close_frees_lane_before_close_reply() {
             let (state, _dir, _id) = state_with_call(true).await;
@@ -1463,7 +1450,6 @@ mod bridge {
             send_normal_close(&mut ws1).await;
             assert_eq!(close_code_of(&mut ws1).await, close_code::NORMAL);
 
-            // Immediate reattach with zero sleep and zero retry.
             let (mut ws2, _) =
                 tokio_tungstenite::connect_async(ws_request(&state, addr, &peer, "data"))
                     .await
@@ -1472,11 +1458,8 @@ mod bridge {
             assert_eq!(close_code_of(&mut ws2).await, close_code::NORMAL);
         }
 
-        // Test 17: shutdown before start -> 503; during handoff -> lane freed inside grace;
-        // in live session -> 1001.
         #[tokio::test]
         async fn ws_webrtc_shutdown_before_start_during_handoff_and_live() {
-            // 17a: shutdown before task starts -> 503, lane & permit freed.
             {
                 let (state, _dir, _id) = state_with_call(true).await;
                 let addr = serve(Arc::clone(&state)).await;
@@ -1491,44 +1474,51 @@ mod bridge {
                     .expect("lane must be free after 503");
             }
 
-            // 17b: shutdown during upgrade handoff releases lane & permit inside grace.
             {
                 let (state, _dir, _id) = state_with_call(true).await;
                 let permit = Arc::clone(&state.ws_webrtc_sessions)
                     .try_acquire_owned()
                     .expect("permit");
+                let progress = Arc::new(WriteProgress::new());
                 let mut link = X0xLinkTransport::new(Arc::clone(&state.agent), PEER)
-                    .with_lane(StreamType::Data);
+                    .with_lane(StreamType::Data)
+                    .with_write_progress(Arc::clone(&progress));
                 link.start_lane().await.expect("start lane");
 
-                // Simulate a detached handoff task waiting for a socket that never arrives.
-                let (_socket_tx, socket_rx) =
-                    tokio::sync::oneshot::channel::<axum::extract::ws::WebSocket>();
-                let done = Arc::new(Notify::new());
-                let done_tx = Arc::clone(&done);
-                let session_state = Arc::clone(&state);
-                assert!(state.spawn_detached(async move {
-                    let socket = tokio::select! {
-                        biased;
-                        () = session_state.shutdown_started.cancelled() => None,
-                        res = tokio::time::timeout(
-                            crate::server::ws::WS_UPGRADE_HANDOFF,
-                            socket_rx,
-                        ) => match res {
-                            Ok(Ok(s)) => Some(s),
-                            _ => None,
-                        },
-                    };
-                    assert!(socket.is_none());
-                    let _ = link.stop().await;
-                    drop(permit);
-                    done_tx.notify_one();
-                }));
+                let _socket_tx = spawn_ws_handoff(
+                    &state,
+                    (link, progress, permit),
+                    |session_state, socket, resources| {
+                        run_or_cleanup_session(session_state, socket, resources, PEER)
+                    },
+                )
+                .ok()
+                .expect("spawn handoff");
+
+                assert_eq!(
+                    state.ws_webrtc_sessions.available_permits(),
+                    MAX_SESSIONS - 1
+                );
+                assert!(state
+                    .agent
+                    .register_stream_acceptor(crate::streams::StreamProtocol::WebRtcV1)
+                    .is_err());
 
                 state.shutdown_started.cancel();
-                tokio::time::timeout(Duration::from_secs(2), done.notified())
-                    .await
-                    .expect("handoff stops inside 2 s grace");
+                let handles = state
+                    .detached_tasks
+                    .lock()
+                    .expect("tasks")
+                    .take()
+                    .expect("detached tasks");
+                assert_eq!(handles.len(), 1);
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    for handle in handles {
+                        handle.await.expect("handoff task joined");
+                    }
+                })
+                .await
+                .expect("handoff stops inside 2 s grace");
                 assert_eq!(state.ws_webrtc_sessions.available_permits(), MAX_SESSIONS);
                 state
                     .agent
@@ -1536,7 +1526,53 @@ mod bridge {
                     .expect("lane freed during handoff shutdown");
             }
 
-            // 17c: shutdown in a live session closes with 1001.
+            {
+                let (state, _dir, _id) = state_with_call(true).await;
+                let permit = Arc::clone(&state.ws_webrtc_sessions)
+                    .try_acquire_owned()
+                    .expect("permit");
+                let progress = Arc::new(WriteProgress::new());
+                let mut link = X0xLinkTransport::new(Arc::clone(&state.agent), PEER)
+                    .with_lane(StreamType::Data)
+                    .with_write_progress(Arc::clone(&progress));
+                link.start_lane().await.expect("start lane");
+
+                let socket_tx = spawn_ws_handoff(
+                    &state,
+                    (link, progress, permit),
+                    |session_state, socket, resources| {
+                        run_or_cleanup_session(session_state, socket, resources, PEER)
+                    },
+                )
+                .ok()
+                .expect("spawn handoff");
+
+                assert_eq!(
+                    state.ws_webrtc_sessions.available_permits(),
+                    MAX_SESSIONS - 1
+                );
+                drop(socket_tx);
+                let handles = state
+                    .detached_tasks
+                    .lock()
+                    .expect("tasks")
+                    .take()
+                    .expect("detached tasks");
+                assert_eq!(handles.len(), 1);
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    for handle in handles {
+                        handle.await.expect("handoff task joined");
+                    }
+                })
+                .await
+                .expect("abandoned handoff cleans up promptly");
+                assert_eq!(state.ws_webrtc_sessions.available_permits(), MAX_SESSIONS);
+                state
+                    .agent
+                    .register_stream_acceptor(crate::streams::StreamProtocol::WebRtcV1)
+                    .expect("lane freed when no socket arrives");
+            }
+
             {
                 let (state, _dir, _id) = state_with_call(true).await;
                 let addr = serve(Arc::clone(&state)).await;
@@ -1553,7 +1589,6 @@ mod bridge {
             }
         }
 
-        // Test 18: losing trust closes with 1008 and blocks reattach with 403.
         #[tokio::test]
         async fn ws_webrtc_losing_trust_closes_1008_and_blocks_reattach() {
             let (state, _dir, _id) = state_with_call(true).await;
@@ -1576,7 +1611,6 @@ mod bridge {
             assert_eq!(status, 403);
         }
 
-        // Test 19: 16-permit session limit returns 429 session_limit; succeeds after release.
         #[tokio::test]
         async fn ws_webrtc_enforces_16_session_limit() {
             let (state, _dir, _id) = state_with_call(true).await;
@@ -1710,7 +1744,7 @@ mod tests {
         (status, body)
     }
 
-    // Test 1: Auth — plain #[tokio::test] so tests/api_coverage.rs recognizes the marker.
+    // Plain #[tokio::test] so tests/api_coverage.rs recognizes the marker.
     #[tokio::test]
     async fn ws_webrtc_requires_the_durable_owner_token() {
         let (state, _dir, _id) = state_with_call(true).await;
@@ -1718,7 +1752,6 @@ mod tests {
         let uri = format!("/ws/webrtc?peer={peer}&type=data");
         let session = state.sessions.issue();
 
-        // Issue a full-scope rider token to verify every scope is still refused (403).
         let now = super::super::calls::now_ms() / 1000;
         let rider = {
             let mut store = state.rider_tokens.lock().await;
@@ -1743,7 +1776,6 @@ mod tests {
             tok
         };
 
-        // No token, wrong token, and query-only tokens get 401.
         assert_eq!(
             json_response(&state, Method::GET, &uri, None, None).await.0,
             StatusCode::UNAUTHORIZED
@@ -1779,7 +1811,6 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
 
-        // Session token and full-scope rider token get 403.
         assert_eq!(
             json_response(&state, Method::GET, &uri, Some(&session), None)
                 .await
@@ -1801,7 +1832,6 @@ mod tests {
             StatusCode::FORBIDDEN
         );
 
-        // Durable bearer (alone, and alongside an ignored ?token=) reaches the handler.
         let durable_status = json_response(&state, Method::GET, &uri, Some(&state.api_token), None)
             .await
             .0;
@@ -1821,7 +1851,6 @@ mod tests {
         assert_ne!(with_query_tok, StatusCode::FORBIDDEN);
     }
 
-    // Test 2: Origin check refuses foreign and `null` origins; loopback passes.
     #[tokio::test]
     async fn ws_webrtc_refuses_foreign_origin() {
         let (state, _dir, _id) = state_with_call(true).await;
@@ -1840,7 +1869,6 @@ mod tests {
         }
     }
 
-    // Test 20: Without the voice feature, durable gets 501 (with or without peer) and session 403.
     #[cfg(not(feature = "voice"))]
     #[tokio::test]
     async fn ws_webrtc_is_501_without_the_voice_feature() {

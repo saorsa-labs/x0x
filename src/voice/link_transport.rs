@@ -178,8 +178,6 @@ pub(crate) const RELIABLE_WRITE_BOUND: std::time::Duration = std::time::Duration
 /// prefix plus the frame (about 2 MiB) and by the caller's per-frame ceiling.
 ///
 /// `advance` never awaits and is safe to call while holding the `lanes` lock.
-/// Callers that do not attach a progress handle (such as call media) incur no
-/// watch traffic or behaviour change.
 #[derive(Debug)]
 pub(crate) struct WriteProgress {
     furthest: AtomicUsize,

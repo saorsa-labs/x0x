@@ -80,20 +80,17 @@ mod voice_helpers {
         }
     }
 
-    /// Hand an upgraded WebSocket to a drained task owning `resource` so axum's
-    /// untracked upgrade callback never owns `AppState` or live media state.
+    /// Spawn the drained handoff task that owns `resource` until the upgraded
+    /// socket arrives, `shutdown_started` fires, or [`WS_UPGRADE_HANDOFF`]
+    /// elapses.
     ///
-    /// Returns `Err(resource)` when `spawn_detached` refuses the task because
-    /// the daemon is shutting down. Inside the task, `run` receives `None` when
-    /// shutdown or [`WS_UPGRADE_HANDOFF`] ends the wait before the socket
-    /// arrives, so the caller always releases `resource`.
-    pub fn handoff_ws_session<T, F, Fut>(
+    /// Returns the socket sender on success, or `Err(resource)` when
+    /// `spawn_detached` refuses the task because the daemon is shutting down.
+    pub fn spawn_ws_handoff<T, F, Fut>(
         state: &Arc<AppState>,
-        ws: WebSocketUpgrade,
-        max_frame_bytes: usize,
         resource: T,
         run: F,
-    ) -> Result<Response, T>
+    ) -> Result<tokio::sync::oneshot::Sender<WebSocket>, T>
     where
         T: Send + 'static,
         F: FnOnce(Arc<AppState>, Option<WebSocket>, T) -> Fut + Send + 'static,
@@ -117,6 +114,29 @@ mod voice_helpers {
             run(session_state, socket, resource).await;
         });
         res_tx.send(resource)?;
+        Ok(socket_tx)
+    }
+
+    /// Hand an upgraded WebSocket to a drained task owning `resource` so axum's
+    /// untracked upgrade callback never owns `AppState` or live media state.
+    ///
+    /// Returns `Err(resource)` when `spawn_detached` refuses the task because
+    /// the daemon is shutting down. Inside the task, `run` receives `None` when
+    /// shutdown or [`WS_UPGRADE_HANDOFF`] ends the wait before the socket
+    /// arrives, so the caller always releases `resource`.
+    pub fn handoff_ws_session<T, F, Fut>(
+        state: &Arc<AppState>,
+        ws: WebSocketUpgrade,
+        max_frame_bytes: usize,
+        resource: T,
+        run: F,
+    ) -> Result<Response, T>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<AppState>, Option<WebSocket>, T) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let socket_tx = spawn_ws_handoff(state, resource, run)?;
         Ok(ws
             .max_message_size(max_frame_bytes)
             .max_frame_size(max_frame_bytes)
