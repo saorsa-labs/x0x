@@ -1,0 +1,24 @@
+[package]
+name = "x0x-sim"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Deterministic discrete-event simulator for the XX-317 scale programme (dev only)"
+
+[dependencies]
+
+[profile.release]
+debug = 0
+lto = "fat"
+codegen-units = 1
+
+# Keeps this crate out of the root workspace, as fuzz/ does.
+[workspace]
+members = ["."]
+
+# `harness = false` lets a studio1 job pass simulator arguments through
+# `cargo test`, because x0x-studio-cargo has no `run` subcommand.
+[[test]]
+name = "studio"
+path = "tests/studio.rs"
+harness = false
