@@ -191,6 +191,9 @@ pub struct ConfigFindings {
     pub ignored_keys: Vec<String>,
     /// Root-owned keys placed under a sub-section (0.35.1 cleanup).
     pub misplacements: Vec<SectionMisplacement>,
+    /// A `gossip.group_delivery` value this build does not know. It runs as
+    /// the default mode.
+    pub unknown_group_delivery: Option<String>,
 }
 
 impl ConfigFindings {
@@ -200,6 +203,7 @@ impl ConfigFindings {
         self.misplaced_plane_keys.is_empty()
             && self.ignored_keys.is_empty()
             && self.misplacements.is_empty()
+            && self.unknown_group_delivery.is_none()
     }
 
     /// The fatal error for misplaced plane keys, or `None` when there are none.
@@ -236,6 +240,12 @@ impl ConfigFindings {
             lines.push(format!(
                 "config key `{key}` is not a recognised setting and is ignored — \
                  check its name and section against `DaemonConfig` (src/server/state.rs)"
+            ));
+        }
+        if let Some(value) = &self.unknown_group_delivery {
+            lines.push(format!(
+                "[gossip] group_delivery = \"{value}\" is not a known mode; using \"{}\"",
+                crate::gossip::GroupDelivery::default().as_str()
             ));
         }
         lines
@@ -286,6 +296,12 @@ pub fn analyze(content: &str) -> Result<(DaemonConfig, ConfigFindings), toml::de
             misplaced_plane_keys,
             ignored_keys,
             misplacements,
+            unknown_group_delivery: root
+                .get("gossip")
+                .and_then(|gossip| gossip.get("group_delivery"))
+                .and_then(toml::Value::as_str)
+                .filter(|value| crate::gossip::GroupDelivery::from_config_value(value).is_none())
+                .map(str::to_string),
         },
     ))
 }
@@ -378,6 +394,30 @@ pub fn resolve_show_parked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unknown_group_delivery_mode_warns_and_runs_as_observe() {
+        for (value, mode, warns) in [
+            ("roster", crate::gossip::GroupDelivery::Roster, false),
+            ("sealed", crate::gossip::GroupDelivery::Observe, true),
+        ] {
+            let (config, findings) =
+                analyze(&format!("[gossip]\ngroup_delivery = \"{value}\"\n")).unwrap();
+            assert_eq!(config.gossip.group_delivery, mode);
+            assert_eq!(findings.is_clean(), !warns);
+            let warned = findings
+                .warning_lines()
+                .iter()
+                .any(|line| line.contains("group_delivery") && line.contains(value));
+            assert_eq!(warned, warns, "{value}");
+        }
+        let (config, findings) = analyze("[gossip]\n").unwrap();
+        assert!(findings.is_clean());
+        assert_eq!(
+            config.gossip.group_delivery,
+            crate::gossip::GroupDelivery::Observe
+        );
+    }
 
     #[test]
     fn plane_key_under_a_section_is_fatal_at_any_depth() {

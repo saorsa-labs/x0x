@@ -9622,6 +9622,13 @@ pub(in crate::server) async fn store_named_group_info(
     true
 }
 
+/// Whether a group's store topics are for its roster only under
+/// `[gossip] group_delivery = "roster"`.
+fn restricts_store_delivery(policy: &x0x::groups::GroupPolicy) -> bool {
+    !x0x::groups::may_publish_to_public_shards(policy.discoverability)
+        && policy.confidentiality != x0x::groups::GroupConfidentiality::SignedPublic
+}
+
 /// Snapshot the committed roster without retaining a group lock across the
 /// direct-connection and gossip awaits.
 pub(in crate::server) async fn refresh_group_rosters_for_gossip(state: &AppState) {
@@ -9666,11 +9673,12 @@ pub(in crate::server) async fn refresh_group_rosters_for_gossip(state: &AppState
                         Some(AgentId(bytes))
                     })
                     .collect();
-                (
-                    group.stable_group_id().to_string(),
-                    group.metadata_topic.clone(),
-                    agents,
-                )
+                x0x::gossip::GroupGossipRoster {
+                    stable_group_id: group.stable_group_id().to_string(),
+                    metadata_topic: group.metadata_topic.clone(),
+                    active_agents: agents,
+                    restricted: restricts_store_delivery(&group.policy),
+                }
             });
             by_group.insert(group.stable_group_id().to_string(), roster);
         }
@@ -9686,7 +9694,7 @@ pub(in crate::server) async fn refresh_group_rosters_for_gossip(state: &AppState
         published.clone_from(&by_group);
         by_group.into_values().flatten().collect()
     };
-    state.agent.replace_group_rosters_for_gossip(rosters).await;
+    state.agent.replace_group_rosters_with_policy(rosters).await;
 }
 
 /// Apply one shared-roster mutation as a persistence transaction.
@@ -64323,6 +64331,7 @@ pub(in crate::server) mod tests {
     mod issue2507_secure_send_single_row;
     mod issue2508_invite_public_meta;
     mod issue2580_state_only_gap_catchup;
+    mod issue2872_store_delivery;
     mod issue492_queue_admission;
     mod issue506_public_broadcast_control;
     mod issue646_base_roster_fetch;

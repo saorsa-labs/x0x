@@ -1289,6 +1289,10 @@ impl crate::Agent {
         let mut revoked = candidate.revoked;
         let mut undelivered = 0usize;
         for delivery in candidate.deliveries {
+            if !pubsub.admits_leaf_push(&delivery.topic_id, &sender) {
+                revoked += 1;
+                continue;
+            }
             let topic_id = saorsa_gossip_types::TopicId::new(delivery.topic_id);
             match pubsub
                 .deliver_terminal_local(
@@ -2019,6 +2023,114 @@ mod tests {
             .is_ok());
     }
 
+    fn discovered(keypair: &AgentKeypair, now: u64) -> crate::DiscoveredAgent {
+        crate::DiscoveredAgent {
+            agent_id: keypair.agent_id(),
+            machine_id: crate::identity::MachineId([0x10; 32]),
+            user_id: None,
+            addresses: Vec::new(),
+            announced_at: now,
+            last_seen: now,
+            machine_public_key: Vec::new(),
+            nat_type: None,
+            can_receive_direct: None,
+            is_relay: None,
+            is_coordinator: None,
+            reachable_via: Vec::new(),
+            relay_candidates: Vec::new(),
+            cert_not_after: None,
+            agent_certificate: None,
+            cert_digest: None,
+            agent_public_key: keypair.public_key().as_bytes().to_vec(),
+            self_name: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_v4_item_on_a_restricted_group_topic_needs_a_roster_sender() {
+        use crate::dm_inbox::DmTypedPayload;
+        use crate::gossip::{GossipConfig, GroupDelivery, GroupGossipRoster};
+        use crate::identity::MachineId;
+
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let agent = crate::Agent::builder()
+            .with_identity_dir(dir.path())
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .with_user_key_path(dir.path().join("user.key"))
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .with_peer_cache_dir(dir.path().join("peers"))
+            .with_gossip_config(GossipConfig {
+                group_delivery: GroupDelivery::Roster,
+                ..GossipConfig::default()
+            })
+            .with_network_config(crate::network::NetworkConfig {
+                bind_addr: Some("127.0.0.1:0".parse().expect("loopback")),
+                bootstrap_nodes: Vec::new(),
+                port_mapping_enabled: false,
+                mdns_enabled: false,
+                ..crate::network::NetworkConfig::default()
+            })
+            .build()
+            .await
+            .expect("agent");
+        let now = crate::Agent::unix_timestamp_secs();
+        let (member, stranger) = (
+            AgentKeypair::generate().expect("member"),
+            AgentKeypair::generate().expect("stranger"),
+        );
+        let group = "ab".repeat(32);
+        let topic = format!("x0x/group/{group}/kv/01");
+        agent
+            .replace_group_rosters_with_policy(vec![GroupGossipRoster {
+                stable_group_id: group,
+                metadata_topic: String::new(),
+                active_agents: vec![member.agent_id()],
+                restricted: true,
+            }])
+            .await;
+        let _subscription = agent
+            .pubsub()
+            .expect("gossip")
+            .subscribe(topic.clone())
+            .await;
+        let topic_id = saorsa_gossip_types::TopicId::from_entity(topic.as_bytes());
+        let receiver = WireV4Receiver::default();
+        for (sender, delivered, refused) in [(&stranger, 0, 1), (&member, 1, 0)] {
+            agent
+                .identity_discovery_cache
+                .write()
+                .await
+                .insert(sender.agent_id(), discovered(sender, now));
+            let payload = V4Envelope::seal(sender, *topic_id.as_bytes(), now, b"sealed")
+                .expect("seal")
+                .encode()
+                .expect("encode");
+            let outcome = agent
+                .handle_wire_v4_typed_delivery(
+                    &receiver,
+                    DmTypedPayload {
+                        sender: sender.agent_id(),
+                        machine_id: MachineId([0x10; 32]),
+                        payload,
+                        verified: true,
+                        trust_decision: None,
+                        received_at_unix_ms: now * 1000,
+                        request_id: [0x22; 16],
+                        completion: None,
+                    },
+                )
+                .await
+                .expect("verified");
+            assert_eq!(
+                (outcome.deliveries.len(), outcome.revoked),
+                (delivered, refused)
+            );
+        }
+        let stats = agent.gossip_group_delivery_stats().expect("gossip");
+        assert_eq!(stats.leaf_push_refused, 1);
+    }
+
     #[tokio::test]
     async fn handle_wire_v4_typed_delivery_enforces_durable_ack_dedupe_resync_and_self_send() {
         use std::time::Duration;
@@ -2029,7 +2141,7 @@ mod tests {
         use crate::identity::MachineId;
         use crate::network::NetworkConfig;
         use crate::revocation::{RevocationSet, REVOCATION_CARRIER_V1};
-        use crate::{Agent, DiscoveredAgent};
+        use crate::Agent;
 
         let dir = tempfile::tempdir().expect("tmpdir");
         let agent = Agent::builder()
@@ -2075,29 +2187,11 @@ mod tests {
         let bob = AgentKeypair::generate().expect("bob");
         let now = Agent::unix_timestamp_secs();
         for kp in [&alice, &bob] {
-            agent.identity_discovery_cache.write().await.insert(
-                kp.agent_id(),
-                DiscoveredAgent {
-                    agent_id: kp.agent_id(),
-                    machine_id: MachineId([0x10; 32]),
-                    user_id: None,
-                    addresses: Vec::new(),
-                    announced_at: now,
-                    last_seen: now,
-                    machine_public_key: Vec::new(),
-                    nat_type: None,
-                    can_receive_direct: None,
-                    is_relay: None,
-                    is_coordinator: None,
-                    reachable_via: Vec::new(),
-                    relay_candidates: Vec::new(),
-                    cert_not_after: None,
-                    agent_certificate: None,
-                    cert_digest: None,
-                    agent_public_key: kp.public_key().as_bytes().to_vec(),
-                    self_name: None,
-                },
-            );
+            agent
+                .identity_discovery_cache
+                .write()
+                .await
+                .insert(kp.agent_id(), discovered(kp, now));
         }
 
         let make_typed = |sender: AgentId, verified: bool, payload: Vec<u8>| {

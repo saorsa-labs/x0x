@@ -1365,6 +1365,7 @@ pub(in crate::server) async fn gossip_diagnostics(
                 // #2487: sg refused-topic PRUNE (bus on skip nodes, unsubscribed
                 // topics on a Leaf).
                 "refused_topic": state.agent.gossip_refused_topic_stats().unwrap_or_default(),
+                "group_delivery": state.agent.gossip_group_delivery_stats().unwrap_or_default(),
                 "recv_pump": recv_pump,
                 "discovery_cache_entries": {
                     "agents": agents,
@@ -1392,16 +1393,27 @@ pub(in crate::server) async fn gossip_diagnostics(
 pub(in crate::server) async fn state_sync_diagnostics(
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    let stores = state.kv_stores.read().await;
-    let snapshots: std::collections::BTreeMap<_, _> = stores
+    let snapshots: std::collections::BTreeMap<_, _> = state
+        .kv_stores
+        .read()
+        .await
         .iter()
         .map(|(topic, handle)| (topic.clone(), handle.state_sync_snapshot()))
         .collect();
+    let pubsub = state.agent.pubsub();
+    let mut stores = std::collections::BTreeMap::new();
+    for (topic, snapshot) in snapshots {
+        let mut store = serde_json::json!(snapshot);
+        if let Some(pubsub) = &pubsub {
+            store["delivery"] = serde_json::json!(pubsub.group_store_delivery(&topic).await);
+        }
+        stores.insert(topic, store);
+    }
     Json(serde_json::json!({
         "ok": true,
         "scope": "local_open_stores",
         "reset": "store_close_or_process_restart",
-        "stores": snapshots,
+        "stores": stores,
     }))
 }
 
@@ -1601,6 +1613,7 @@ mod participation_diagnostics_tests {
         assert_eq!(
             keys,
             [
+                "delivery",
                 "digest_beacon_divergences",
                 "digest_beacon_wakes_deferred",
                 "digest_beacons_sent",
@@ -1625,8 +1638,18 @@ mod participation_diagnostics_tests {
         assert!(counters
             .as_object()
             .unwrap()
-            .values()
-            .all(|value| value.is_u64()));
+            .iter()
+            .all(|(key, value)| key == "delivery" || value.is_u64()));
+        assert_eq!(
+            counters["delivery"],
+            serde_json::json!({
+                "state": "open",
+                "path": "not_applicable",
+                "roster_members": 0,
+                "admitted_connected": 0,
+                "without_binding": 0,
+            })
+        );
     }
 
     /// The C0 soak needs the subscription-aware relay meter, not the older

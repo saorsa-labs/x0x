@@ -12149,6 +12149,29 @@ impl Agent {
         runtime.pubsub().replace_group_rosters(rosters).await;
     }
 
+    /// Replace the committed group rosters, each with its delivery policy.
+    ///
+    /// Under `[gossip] group_delivery = "roster"`, the store topics of a
+    /// restricted group reach only the verified machines of its active members.
+    /// [`Self::replace_group_rosters_for_gossip`] treats every group as
+    /// restricted. Each call replaces the whole feed.
+    pub async fn replace_group_rosters_with_policy(&self, rosters: Vec<gossip::GroupGossipRoster>) {
+        if let Some(runtime) = self.gossip_runtime.as_ref() {
+            runtime
+                .pubsub()
+                .replace_group_rosters_with_policy(rosters)
+                .await;
+        }
+    }
+
+    /// Group store delivery counters. `None` without a gossip runtime.
+    #[must_use]
+    pub fn gossip_group_delivery_stats(&self) -> Option<gossip::GroupDeliveryStats> {
+        self.gossip_runtime
+            .as_ref()
+            .map(|rt| rt.pubsub().group_delivery_stats())
+    }
+
     /// #908/R17 Home blocker: the live pub/sub handle for seal-time
     /// warranted certificate fetches (None when gossip is disabled -
     /// callers treat that as unobtainable evidence, fail closed).
@@ -34719,6 +34742,7 @@ impl AgentBuilder {
                 std::sync::Arc::clone(&revocation_set),
                 std::sync::Arc::clone(&move_state),
             );
+            runtime.pubsub().set_group_authority(owner_trust.clone());
         }
 
         // Create presence wrapper if network exists
