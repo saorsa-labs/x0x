@@ -17,9 +17,13 @@ use crate as x0x;
 
 use super::super::state::AppState;
 use super::super::{api_error, not_found, parse_agent_id_hex};
+use crate::contact_names::{
+    conflict_comparison_key, format_own_machine_with_short_id, sanitize_contact_display_name,
+    CachedOwnMachineHint,
+};
 use crate::contacts::{DmAllowError, IdentityType, TrustLevel};
 use crate::dm_admission::DmAcceptReason;
-use crate::owner_trust::NonblockingEval;
+use crate::owner_trust::{NonblockingEval, OwnMachineOutcome};
 use crate::trust::TrustDecision;
 
 /// Re-evaluate attribution after a contact add, change, or delete.
@@ -123,6 +127,7 @@ pub(in crate::server) async fn seed_contact_machine(
             contacts.add_machine(&agent_id, x0x::contacts::MachineRecord::new(machine, None));
         }
     }
+    state.agent.seed_contact_name(&agent_id).await;
 }
 
 /// Make `agent_id` a contact because this daemon sent it a direct message
@@ -255,12 +260,24 @@ pub(in crate::server) async fn prune_announce_contacts_once(state: &AppState) {
             return;
         }
     };
-    let (removed, remaining) = {
+    let (removed, remaining, pruned_ids) = {
         let mut store = state.contacts.write().await;
         let removed = store.prune(&candidates, None);
+        let pruned_ids: Vec<_> = candidates
+            .iter()
+            .copied()
+            .filter(|id| !store.contains(id))
+            .collect();
         store.mark_announce_prune_done();
-        (removed, store.len())
+        (removed, store.len(), pruned_ids)
     };
+    if !pruned_ids.is_empty() {
+        state
+            .agent
+            .contact_name_cache()
+            .remove_many(&pruned_ids)
+            .await;
+    }
     tracing::info!(
         removed,
         kept_with_revoked_machine = listed_count - unrevoked_count,
@@ -328,13 +345,25 @@ pub(in crate::server) async fn prune_contacts(
                 .into_response();
         }
     };
-    let (removed, remaining) = if dry_run {
-        (0, state.contacts.read().await.len())
+    let (removed, remaining, pruned_ids) = if dry_run {
+        (0, state.contacts.read().await.len(), Vec::new())
     } else {
         let mut store = state.contacts.write().await;
         let removed = store.prune(&candidates, req.older_than_secs);
-        (removed, store.len())
+        let pruned_ids: Vec<_> = candidates
+            .iter()
+            .copied()
+            .filter(|id| !store.contains(id))
+            .collect();
+        (removed, store.len(), pruned_ids)
     };
+    if !pruned_ids.is_empty() {
+        state
+            .agent
+            .contact_name_cache()
+            .remove_many(&pruned_ids)
+            .await;
+    }
     if removed > 0 {
         tracing::info!(
             removed,
@@ -396,59 +425,679 @@ pub(in crate::server) struct QuickTrustRequest {
     level: String,
 }
 
-/// GET /contacts — list all contacts with trust levels.
+struct ContactSnapshot {
+    contact: x0x::contacts::Contact,
+    is_local_label: bool,
+    is_card_label: bool,
+    is_revoked: bool,
+}
+
+struct OwnMachineSyncSnapshot {
+    machine_names:
+        std::collections::HashMap<x0x::identity::MachineId, (Option<String>, Option<String>)>,
+    daemon_agents_by_machine:
+        std::collections::HashMap<x0x::identity::MachineId, x0x::identity::AgentId>,
+    rider_agents: std::collections::HashSet<x0x::identity::AgentId>,
+    home_primary_agent: Option<x0x::identity::AgentId>,
+    enrolled_local_names: Vec<String>,
+}
+
+fn parse_hex_32(hex_str: &str) -> Option<[u8; 32]> {
+    let bytes = hex::decode(hex_str).ok()?;
+    bytes.try_into().ok()
+}
+
+async fn snapshot_own_machine_sync(
+    local_owner: Option<x0x::identity::UserId>,
+    devices: Option<&std::sync::Arc<x0x::owner_sync::OwnerSyncStore>>,
+    revocation_set: &tokio::sync::RwLock<x0x::revocation::RevocationSet>,
+) -> OwnMachineSyncSnapshot {
+    let mut snap = OwnMachineSyncSnapshot {
+        machine_names: std::collections::HashMap::new(),
+        daemon_agents_by_machine: std::collections::HashMap::new(),
+        rider_agents: std::collections::HashSet::new(),
+        home_primary_agent: None,
+        enrolled_local_names: Vec::new(),
+    };
+    let (Some(owner), Some(devices)) = (local_owner, devices) else {
+        return snap;
+    };
+    let records = devices.records_snapshot().await;
+    for record in records {
+        if !matches!(
+            record.value,
+            x0x::owner_sync::SyncValue::MachineNames { .. }
+                | x0x::owner_sync::SyncValue::HarnessDirectory { .. }
+                | x0x::owner_sync::SyncValue::IssuanceMode {
+                    mode: x0x::profile::CertMode::Rider,
+                    ..
+                }
+                | x0x::owner_sync::SyncValue::HomePointer { .. }
+        ) {
+            continue;
+        }
+        if record.verify_owner(&owner).is_err() {
+            continue;
+        }
+        match &record.value {
+            x0x::owner_sync::SyncValue::MachineNames {
+                display_name,
+                machine_name,
+            } => {
+                if let Some(bytes) = parse_hex_32(&record.key) {
+                    snap.machine_names.insert(
+                        x0x::identity::MachineId(bytes),
+                        (display_name.clone(), machine_name.clone()),
+                    );
+                }
+            }
+            x0x::owner_sync::SyncValue::HarnessDirectory {
+                machine_id,
+                daemon_agent_id,
+                entries,
+                ..
+            } => {
+                if let (Some(m_bytes), Some(d_bytes)) =
+                    (parse_hex_32(machine_id), parse_hex_32(daemon_agent_id))
+                {
+                    snap.daemon_agents_by_machine.insert(
+                        x0x::identity::MachineId(m_bytes),
+                        x0x::identity::AgentId(d_bytes),
+                    );
+                }
+                for entry in entries {
+                    if let Some(sub_bytes) = parse_hex_32(&entry.sub_agent_id) {
+                        snap.rider_agents.insert(x0x::identity::AgentId(sub_bytes));
+                    }
+                }
+            }
+            x0x::owner_sync::SyncValue::IssuanceMode {
+                agent_id,
+                mode: x0x::profile::CertMode::Rider,
+                ..
+            } => {
+                if let Some(bytes) = parse_hex_32(agent_id) {
+                    snap.rider_agents.insert(x0x::identity::AgentId(bytes));
+                }
+            }
+            x0x::owner_sync::SyncValue::HomePointer { primary_agent, .. } => {
+                if let Some(bytes) = parse_hex_32(primary_agent) {
+                    snap.home_primary_agent = Some(x0x::identity::AgentId(bytes));
+                }
+            }
+            _ => {}
+        }
+    }
+    let revoked_machines: std::collections::HashSet<x0x::identity::MachineId> = {
+        let rev = revocation_set.read().await;
+        snap.machine_names
+            .keys()
+            .copied()
+            .filter(|m| rev.is_machine_revoked(m))
+            .collect()
+    };
+    for (&machine_id, (disp, mach)) in &snap.machine_names {
+        if revoked_machines.contains(&machine_id) || !devices.is_enrolled(&machine_id, &owner).await
+        {
+            continue;
+        }
+        if let Some(clean) = mach.as_deref().and_then(sanitize_contact_display_name) {
+            snap.enrolled_local_names.push(clean);
+        }
+        if let Some(clean) = disp.as_deref().and_then(sanitize_contact_display_name) {
+            snap.enrolled_local_names.push(clean);
+        }
+    }
+    snap
+}
+
+async fn snapshot_group_display_names(
+    state: &AppState,
+) -> std::collections::HashMap<String, String> {
+    let local_agent_hex = hex::encode(state.agent.agent_id().0);
+    let mut qualifying: Vec<(String, Vec<(String, String)>)> = {
+        let groups = state.named_groups.read().await;
+        groups
+            .values()
+            .filter(|g| !g.withdrawn)
+            .filter(|g| {
+                g.members_v2
+                    .get(&local_agent_hex)
+                    .is_some_and(|m| m.state == x0x::groups::GroupMemberState::Active)
+            })
+            .map(|g| {
+                let names = g
+                    .members_v2
+                    .values()
+                    .filter(|m| m.state == x0x::groups::GroupMemberState::Active)
+                    .filter_map(|m| {
+                        let clean = m
+                            .display_name
+                            .as_deref()
+                            .and_then(sanitize_contact_display_name)?;
+                        Some((m.agent_id.to_ascii_lowercase(), clean))
+                    })
+                    .collect();
+                (g.stable_group_id().to_string(), names)
+            })
+            .collect()
+    };
+    qualifying.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut map = std::collections::HashMap::new();
+    for (_, members) in qualifying {
+        for (agent_hex, name) in members {
+            map.entry(agent_hex).or_insert(name);
+        }
+    }
+    map
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn validate_own_machine_hint(
+    state: &AppState,
+    agent_id: &x0x::identity::AgentId,
+    contact_revoked: bool,
+    hint: &CachedOwnMachineHint,
+    local_owner: Option<x0x::identity::UserId>,
+    devices: Option<&std::sync::Arc<x0x::owner_sync::OwnerSyncStore>>,
+    own_sync: &OwnMachineSyncSnapshot,
+    seen: Option<&x0x::DiscoveredAgent>,
+    now: u64,
+) -> bool {
+    if contact_revoked {
+        return false;
+    }
+    let (Some(owner), Some(devices)) = (local_owner, devices) else {
+        return false;
+    };
+    if x0x::identity::is_expired(hint.cert_not_after, now) {
+        state
+            .agent
+            .contact_name_cache()
+            .clear_own_machine_hint(agent_id)
+            .await;
+        return false;
+    }
+    if !own_sync.machine_names.contains_key(&hint.machine_id) {
+        return false;
+    }
+    let (resync_required, subject_revoked) = {
+        let rev = state.agent.revocation_set();
+        let rev = rev.read().await;
+        (
+            rev.revocation_resync_required(),
+            rev.is_agent_revoked(agent_id)
+                || rev.is_machine_revoked(&hint.machine_id)
+                || rev.is_binding_revoked(agent_id, &hint.machine_id),
+        )
+    };
+    if subject_revoked {
+        state
+            .agent
+            .contact_name_cache()
+            .clear_own_machine_hint(agent_id)
+            .await;
+        return false;
+    }
+    if resync_required {
+        return false;
+    }
+    if state
+        .agent
+        .owner_trust()
+        .authority_binds_other_machine(agent_id, &hint.machine_id)
+        .await
+    {
+        state
+            .agent
+            .contact_name_cache()
+            .clear_own_machine_hint(agent_id)
+            .await;
+        return false;
+    }
+    if let Some(cert) = seen.and_then(|s| s.agent_certificate.as_ref()) {
+        if !x0x::owner_trust::certificate_chains_to_owner(&owner, agent_id, cert, false, now) {
+            state
+                .agent
+                .contact_name_cache()
+                .clear_own_machine_hint(agent_id)
+                .await;
+            return false;
+        }
+    }
+    devices.is_enrolled(&hint.machine_id, &owner).await
+}
+
+async fn clear_hint_unless_resync_only(
+    state: &AppState,
+    agent_id: &x0x::identity::AgentId,
+    hint: &CachedOwnMachineHint,
+) {
+    let (resync_required, subject_revoked) = {
+        let rev = state.agent.revocation_set();
+        let rev = rev.read().await;
+        (
+            rev.revocation_resync_required(),
+            rev.is_agent_revoked(agent_id)
+                || rev.is_machine_revoked(&hint.machine_id)
+                || rev.is_binding_revoked(agent_id, &hint.machine_id),
+        )
+    };
+    if subject_revoked || !resync_required {
+        state
+            .agent
+            .contact_name_cache()
+            .clear_own_machine_hint(agent_id)
+            .await;
+    }
+}
+
+async fn record_own_machine_hint_checked(
+    state: &AppState,
+    agent_id: x0x::identity::AgentId,
+    machine_id: x0x::identity::MachineId,
+    cert_not_after: Option<u64>,
+    now: u64,
+) {
+    let cache = state.agent.contact_name_cache();
+    let changed = {
+        let contacts = state.contacts.read().await;
+        if contacts.contains(&agent_id) && !contacts.is_revoked(&agent_id) {
+            cache
+                .record_own_machine_hint_in_memory(agent_id, machine_id, cert_not_after, now)
+                .await
+        } else {
+            false
+        }
+    };
+    let purged_revoked = {
+        let rev = state.agent.revocation_set();
+        let rev = rev.read().await;
+        let agent_rev = rev.is_agent_revoked(&agent_id);
+        let machine_or_binding_rev =
+            rev.is_machine_revoked(&machine_id) || rev.is_binding_revoked(&agent_id, &machine_id);
+        if agent_rev || machine_or_binding_rev {
+            cache
+                .purge_revoked_in_memory(&agent_id, &machine_id, agent_rev, machine_or_binding_rev)
+                .await
+        } else {
+            false
+        }
+    };
+    if purged_revoked {
+        cache.flush().await;
+    } else if changed {
+        cache.persist_if_dirty().await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_own_machine_for_contact(
+    state: &AppState,
+    agent_id: &x0x::identity::AgentId,
+    contact_revoked: bool,
+    hint: Option<&CachedOwnMachineHint>,
+    local_owner: Option<x0x::identity::UserId>,
+    devices: Option<&std::sync::Arc<x0x::owner_sync::OwnerSyncStore>>,
+    own_sync: &OwnMachineSyncSnapshot,
+    seen: Option<&x0x::DiscoveredAgent>,
+    naming_evidence_busy: &mut bool,
+    now: u64,
+) -> Option<x0x::identity::MachineId> {
+    if contact_revoked || local_owner.is_none() || devices.is_none() {
+        return None;
+    }
+    let owner_trust = state.agent.owner_trust();
+    let discovery = state.agent.identity_discovery_cache();
+    let revocations = state.agent.revocation_set();
+
+    let live_machine = if *naming_evidence_busy {
+        let bound = state
+            .agent
+            .authenticated_machine_bindings()
+            .read()
+            .await
+            .peek(agent_id)
+            .map(|b| b.machine_id);
+        match bound {
+            Some(m) => NonblockingEval::Done(Some(m)),
+            None => NonblockingEval::Busy,
+        }
+    } else {
+        owner_trust.try_authority_machine(agent_id).await
+    };
+
+    match live_machine {
+        NonblockingEval::Done(Some(machine_id)) => {
+            if *naming_evidence_busy {
+                if let Some(h) = hint {
+                    if h.machine_id != machine_id {
+                        state
+                            .agent
+                            .contact_name_cache()
+                            .clear_own_machine_hint(agent_id)
+                            .await;
+                    } else if validate_own_machine_hint(
+                        state,
+                        agent_id,
+                        contact_revoked,
+                        h,
+                        local_owner,
+                        devices,
+                        own_sync,
+                        seen,
+                        now,
+                    )
+                    .await
+                    {
+                        return Some(machine_id);
+                    }
+                }
+                return None;
+            }
+            match owner_trust
+                .own_machine_trust_eval(
+                    discovery.as_ref(),
+                    revocations.as_ref(),
+                    agent_id,
+                    &machine_id,
+                )
+                .await
+            {
+                OwnMachineOutcome::Trusted { cert_not_after } => {
+                    record_own_machine_hint_checked(
+                        state,
+                        *agent_id,
+                        machine_id,
+                        cert_not_after,
+                        now,
+                    )
+                    .await;
+                    Some(machine_id)
+                }
+                OwnMachineOutcome::DefiniteNegative => {
+                    if let Some(h) = hint {
+                        if h.machine_id != machine_id {
+                            state
+                                .agent
+                                .contact_name_cache()
+                                .clear_own_machine_hint(agent_id)
+                                .await;
+                        } else {
+                            clear_hint_unless_resync_only(state, agent_id, h).await;
+                        }
+                    }
+                    None
+                }
+                OwnMachineOutcome::Absent => {
+                    if let Some(h) = hint {
+                        if h.machine_id != machine_id {
+                            state
+                                .agent
+                                .contact_name_cache()
+                                .clear_own_machine_hint(agent_id)
+                                .await;
+                        } else if validate_own_machine_hint(
+                            state,
+                            agent_id,
+                            contact_revoked,
+                            h,
+                            local_owner,
+                            devices,
+                            own_sync,
+                            seen,
+                            now,
+                        )
+                        .await
+                        {
+                            return Some(machine_id);
+                        }
+                    }
+                    None
+                }
+                OwnMachineOutcome::Busy => {
+                    *naming_evidence_busy = true;
+                    if let Some(h) = hint {
+                        if h.machine_id != machine_id {
+                            state
+                                .agent
+                                .contact_name_cache()
+                                .clear_own_machine_hint(agent_id)
+                                .await;
+                        } else if validate_own_machine_hint(
+                            state,
+                            agent_id,
+                            contact_revoked,
+                            h,
+                            local_owner,
+                            devices,
+                            own_sync,
+                            seen,
+                            now,
+                        )
+                        .await
+                        {
+                            return Some(machine_id);
+                        }
+                    }
+                    None
+                }
+            }
+        }
+        NonblockingEval::Done(None) => {
+            let h = hint?;
+            if *naming_evidence_busy {
+                return validate_own_machine_hint(
+                    state,
+                    agent_id,
+                    contact_revoked,
+                    h,
+                    local_owner,
+                    devices,
+                    own_sync,
+                    seen,
+                    now,
+                )
+                .await
+                .then_some(h.machine_id);
+            }
+            match owner_trust
+                .own_machine_trust_eval(
+                    discovery.as_ref(),
+                    revocations.as_ref(),
+                    agent_id,
+                    &h.machine_id,
+                )
+                .await
+            {
+                OwnMachineOutcome::Trusted { cert_not_after } => {
+                    record_own_machine_hint_checked(
+                        state,
+                        *agent_id,
+                        h.machine_id,
+                        cert_not_after,
+                        now,
+                    )
+                    .await;
+                    Some(h.machine_id)
+                }
+                OwnMachineOutcome::DefiniteNegative => {
+                    clear_hint_unless_resync_only(state, agent_id, h).await;
+                    None
+                }
+                OwnMachineOutcome::Absent => validate_own_machine_hint(
+                    state,
+                    agent_id,
+                    contact_revoked,
+                    h,
+                    local_owner,
+                    devices,
+                    own_sync,
+                    seen,
+                    now,
+                )
+                .await
+                .then_some(h.machine_id),
+                OwnMachineOutcome::Busy => {
+                    *naming_evidence_busy = true;
+                    validate_own_machine_hint(
+                        state,
+                        agent_id,
+                        contact_revoked,
+                        h,
+                        local_owner,
+                        devices,
+                        own_sync,
+                        seen,
+                        now,
+                    )
+                    .await
+                    .then_some(h.machine_id)
+                }
+            }
+        }
+        NonblockingEval::Busy => {
+            *naming_evidence_busy = true;
+            let h = hint?;
+            validate_own_machine_hint(
+                state,
+                agent_id,
+                contact_revoked,
+                h,
+                local_owner,
+                devices,
+                own_sync,
+                seen,
+                now,
+            )
+            .await
+            .then_some(h.machine_id)
+        }
+    }
+}
+
+/// GET /contacts — list all contacts with trust levels and derived display names.
 pub(in crate::server) async fn list_contacts(
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    let contacts: Vec<x0x::contacts::Contact> = state
-        .contacts
-        .read()
-        .await
-        .list()
-        .into_iter()
-        .cloned()
-        .collect();
-    let mut entries = Vec::with_capacity(contacts.len());
-    let mut evidence_busy = false;
+    let contacts: Vec<ContactSnapshot> = {
+        let store = state.contacts.read().await;
+        store
+            .list()
+            .into_iter()
+            .map(|c| ContactSnapshot {
+                is_local_label: store.is_local_label(&c.agent_id),
+                is_card_label: store.is_card_label(&c.agent_id),
+                is_revoked: store.is_revoked(&c.agent_id),
+                contact: c.clone(),
+            })
+            .collect()
+    };
+    let agent_ids: Vec<x0x::identity::AgentId> =
+        contacts.iter().map(|c| c.contact.agent_id).collect();
     let discovery_snapshot: std::collections::HashMap<
         x0x::identity::AgentId,
         x0x::DiscoveredAgent,
     > = {
         let cache = state.agent.identity_discovery_cache();
         let cache = cache.read().await;
-        contacts
+        agent_ids
             .iter()
-            .filter_map(|c| {
-                cache
-                    .get(&c.agent_id)
-                    .cloned()
-                    .map(|seen| (c.agent_id, seen))
-            })
+            .filter_map(|id| cache.get(id).cloned().map(|seen| (*id, seen)))
             .collect()
     };
+    let name_cache_snapshot = state
+        .agent
+        .contact_name_cache()
+        .snapshot_for(&agent_ids)
+        .await;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let revoked_agents: std::collections::HashSet<x0x::identity::AgentId> = {
-        let revocations = state.agent.revocation_set();
+    let revocations = state.agent.revocation_set();
+    let (revoked_agents, revoked_cached_advertised) = {
         let set = revocations.read().await;
-        contacts
-            .iter()
-            .filter(|c| set.is_agent_revoked(&c.agent_id))
-            .map(|c| c.agent_id)
-            .collect()
+        let mut rev_agents = std::collections::HashSet::new();
+        let mut rev_adv = std::collections::HashSet::new();
+        for snap in &contacts {
+            let id = snap.contact.agent_id;
+            let agent_rev = snap.is_revoked || set.is_agent_revoked(&id);
+            if set.is_agent_revoked(&id) {
+                rev_agents.insert(id);
+            }
+            if let Some(adv) = name_cache_snapshot
+                .get(&id)
+                .and_then(|e| e.advertised.as_ref())
+            {
+                if agent_rev
+                    || set.is_machine_revoked(&adv.machine_id)
+                    || set.is_binding_revoked(&id, &adv.machine_id)
+                {
+                    rev_adv.insert(id);
+                }
+            }
+        }
+        (rev_agents, rev_adv)
     };
-    for c in contacts {
+    let local_owner = state.agent.user_id();
+    let devices = state.agent.owner_trust().device_store();
+    let own_sync =
+        snapshot_own_machine_sync(local_owner, devices.as_ref(), revocations.as_ref()).await;
+    let group_names = snapshot_group_display_names(&state).await;
+    let (profile_display_name, profile_human_name, profile_machine_name) = {
+        let profile = state.profile.read().await;
+        (
+            profile.display_name.clone(),
+            profile.human_name.clone(),
+            profile.machine_name.clone(),
+        )
+    };
+    let owner_petnames: Vec<(String, x0x::identity::UserId)> = state
+        .names
+        .snapshot()
+        .await
+        .map(|(owners, _)| {
+            owners
+                .into_iter()
+                .map(|(label, b)| (label, b.user_id))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    struct PendingEntry {
+        snap: ContactSnapshot,
+        agent_hex: String,
+        standing: DmStanding,
+        self_name: Option<String>,
+        user_id: Option<String>,
+        machine_id: Option<String>,
+        owner_label: Option<String>,
+        name_qualifier: Option<String>,
+        verified_owner: Option<x0x::identity::UserId>,
+        proven_own_machine: Option<x0x::identity::MachineId>,
+    }
+
+    let mut dm_evidence_busy = false;
+    let mut naming_evidence_busy = false;
+    let mut pending = Vec::with_capacity(contacts.len());
+    let mut own_agents_per_machine: std::collections::HashMap<x0x::identity::MachineId, usize> =
+        std::collections::HashMap::new();
+
+    for snap in contacts {
+        let id = snap.contact.agent_id;
         // One busy read can take the whole evidence budget, so the rest of
-        // the list must not each wait for it again.
-        let standing = if evidence_busy {
+        // the list must not each wait for it again. Naming uses a separate
+        // flag so a naming probe never alters existing dm_standing / dm_allowed.
+        let standing = if dm_evidence_busy {
             DmStanding::EvidenceBusy
         } else {
-            dm_standing(&state, &c.agent_id).await
+            dm_standing(&state, &id).await
         };
-        evidence_busy |= standing == DmStanding::EvidenceBusy;
-        let seen = discovery_snapshot.get(&c.agent_id);
+        dm_evidence_busy |= standing == DmStanding::EvidenceBusy;
+        naming_evidence_busy |= dm_evidence_busy;
+
+        let seen = discovery_snapshot.get(&id);
         let self_name = seen
             .and_then(|s| s.self_name.clone())
             .filter(|s| !s.trim().is_empty());
@@ -462,9 +1111,9 @@ pub(in crate::server) async fn list_contacts(
             (Some(uid), Some(cert))
                 if x0x::owner_trust::certificate_chains_to_owner(
                     &uid,
-                    &c.agent_id,
+                    &id,
                     cert,
-                    revoked_agents.contains(&c.agent_id),
+                    revoked_agents.contains(&id),
                     now,
                 ) =>
             {
@@ -472,21 +1121,252 @@ pub(in crate::server) async fn list_contacts(
             }
             _ => None,
         };
-        entries.push(ContactEntry {
-            agent_id: hex::encode(c.agent_id.0),
-            trust_level: c.trust_level.to_string(),
-            identity_type: c.identity_type.to_string(),
-            label: c.label,
-            added_at: c.added_at,
-            last_seen: c.last_seen,
-            dm_allowed: standing.allows_dm(),
-            dm_standing: standing,
+        let hint = name_cache_snapshot
+            .get(&id)
+            .and_then(|entry| entry.own_machine.as_ref());
+        let proven_own_machine = resolve_own_machine_for_contact(
+            &state,
+            &id,
+            snap.is_revoked,
+            hint,
+            local_owner,
+            devices.as_ref(),
+            &own_sync,
+            seen,
+            &mut naming_evidence_busy,
+            now,
+        )
+        .await;
+        if let Some(m) = proven_own_machine {
+            *own_agents_per_machine.entry(m).or_insert(0) += 1;
+        }
+        let verified_owner = if proven_own_machine.is_some() {
+            local_owner
+        } else {
+            seen.and_then(|s| s.agent_certificate.as_ref())
+                .and_then(|cert| {
+                    let uid = cert.user_id().ok()?;
+                    if user_id_raw.is_some_and(|announced| announced != uid) {
+                        return None;
+                    }
+                    let rev = snap.is_revoked || revoked_agents.contains(&id);
+                    x0x::owner_trust::certificate_chains_to_owner(&uid, &id, cert, rev, now)
+                        .then_some(uid)
+                })
+        };
+        let name_qualifier = owner_label
+            .as_deref()
+            .and_then(sanitize_contact_display_name);
+
+        pending.push(PendingEntry {
+            agent_hex: hex::encode(id.0),
+            snap,
+            standing,
             self_name,
             user_id,
             machine_id,
             owner_label,
+            name_qualifier,
+            verified_owner,
+            proven_own_machine,
         });
     }
+
+    struct ResolvedEntry {
+        pending: PendingEntry,
+        display_name: String,
+        name_source: NameSource,
+        conflict_key: Option<String>,
+    }
+
+    let mut resolved = Vec::with_capacity(pending.len());
+    for item in pending {
+        let id = item.snap.contact.agent_id;
+        let short_hex = &item.agent_hex[..8];
+        let raw_label = item.snap.contact.label.as_deref();
+
+        // Precedence (Decision 2):
+        // 0a. user_label -> 0b. legacy_label -> 1. advertised ->
+        // 2. own_machine -> 3a. card -> 3b. group -> 4. hex
+        let (display_name, name_source) = if let Some(clean) = item
+            .snap
+            .is_local_label
+            .then_some(raw_label)
+            .flatten()
+            .and_then(sanitize_contact_display_name)
+        {
+            (clean, NameSource::UserLabel)
+        } else if let Some(clean) = (!item.snap.is_local_label && !item.snap.is_card_label)
+            .then_some(raw_label)
+            .flatten()
+            .and_then(sanitize_contact_display_name)
+        {
+            (clean, NameSource::LegacyLabel)
+        } else if let Some(clean) = (!revoked_cached_advertised.contains(&id))
+            .then(|| {
+                name_cache_snapshot
+                    .get(&id)
+                    .and_then(|e| e.advertised.as_ref())
+                    .and_then(|adv| sanitize_contact_display_name(&adv.name))
+            })
+            .flatten()
+        {
+            (clean, NameSource::Advertised)
+        } else if let Some(name) = item.proven_own_machine.and_then(|machine_id| {
+            let (disp, mach) = own_sync.machine_names.get(&machine_id)?;
+            let count = own_agents_per_machine
+                .get(&machine_id)
+                .copied()
+                .unwrap_or(1);
+            let is_daemon = match own_sync.daemon_agents_by_machine.get(&machine_id) {
+                Some(daemon_id) => *daemon_id == id,
+                None if own_sync.rider_agents.contains(&id) => false,
+                None if own_sync.home_primary_agent == Some(id) => true,
+                None => false,
+            };
+            if is_daemon {
+                if let Some(clean_disp) = disp.as_deref().and_then(sanitize_contact_display_name) {
+                    return Some(clean_disp);
+                }
+            }
+            let clean_mach = mach.as_deref().and_then(sanitize_contact_display_name)?;
+            if count > 1 {
+                Some(format_own_machine_with_short_id(&clean_mach, short_hex))
+            } else {
+                Some(clean_mach)
+            }
+        }) {
+            (name, NameSource::OwnMachine)
+        } else if let Some(clean) = item
+            .snap
+            .is_card_label
+            .then_some(raw_label)
+            .flatten()
+            .and_then(sanitize_contact_display_name)
+        {
+            (clean, NameSource::Card)
+        } else if let Some(group_name) = group_names.get(&item.agent_hex).cloned() {
+            (group_name, NameSource::Group)
+        } else {
+            (short_hex.to_string(), NameSource::Hex)
+        };
+
+        let conflict_key = conflict_comparison_key(&display_name);
+        resolved.push(ResolvedEntry {
+            pending: item,
+            display_name,
+            name_source,
+            conflict_key,
+        });
+    }
+
+    // Local names that claimed contact names must not impersonate.
+    let mut local_name_keys: std::collections::HashMap<String, Vec<Option<x0x::identity::UserId>>> =
+        std::collections::HashMap::new();
+    for raw in [
+        profile_display_name.as_deref(),
+        profile_human_name.as_deref(),
+        profile_machine_name.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(clean) = sanitize_contact_display_name(raw) {
+            if let Some(key) = conflict_comparison_key(&clean) {
+                local_name_keys.entry(key).or_default().push(local_owner);
+            }
+        }
+    }
+    for name in &own_sync.enrolled_local_names {
+        if let Some(key) = conflict_comparison_key(name) {
+            local_name_keys.entry(key).or_default().push(local_owner);
+        }
+    }
+    for (petname, uid) in &owner_petnames {
+        if let Some(clean) = sanitize_contact_display_name(petname) {
+            if let Some(key) = conflict_comparison_key(&clean) {
+                local_name_keys.entry(key).or_default().push(Some(*uid));
+            }
+        }
+    }
+
+    let mut contacts_by_key: std::collections::HashMap<&str, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (idx, row) in resolved.iter().enumerate() {
+        if row.pending.snap.contact.trust_level == TrustLevel::Blocked {
+            continue;
+        }
+        if !matches!(
+            row.name_source,
+            NameSource::UserLabel | NameSource::OwnMachine
+        ) && !row.name_source.is_claimed()
+        {
+            continue;
+        }
+        if let Some(key) = row.conflict_key.as_deref() {
+            contacts_by_key.entry(key).or_default().push(idx);
+        }
+    }
+
+    let mut entries = Vec::with_capacity(resolved.len());
+    for (i, row) in resolved.iter().enumerate() {
+        let name_conflict = if !row.name_source.is_claimed() {
+            false
+        } else if let Some(key_i) = row.conflict_key.as_deref() {
+            let clashes_local = local_name_keys.get(key_i).is_some_and(|owners| {
+                owners.iter().any(|owner_opt| {
+                    !(owner_opt.is_some() && *owner_opt == row.pending.verified_owner)
+                })
+            });
+            if clashes_local {
+                true
+            } else {
+                contacts_by_key.get(key_i).is_some_and(|indices| {
+                    indices.iter().any(|&j| {
+                        if i == j {
+                            return false;
+                        }
+                        let other = &resolved[j];
+                        let same_verified_owner = matches!(
+                            (row.pending.verified_owner, other.pending.verified_owner),
+                            (Some(a), Some(b)) if a == b
+                        );
+                        let same_own_machine = matches!(
+                            (
+                                row.pending.proven_own_machine,
+                                other.pending.proven_own_machine
+                            ),
+                            (Some(a), Some(b)) if a == b
+                        );
+                        !same_verified_owner && !same_own_machine
+                    })
+                })
+            }
+        } else {
+            false
+        };
+
+        let c = &row.pending.snap.contact;
+        entries.push(ContactEntry {
+            agent_id: row.pending.agent_hex.clone(),
+            trust_level: c.trust_level.to_string(),
+            identity_type: c.identity_type.to_string(),
+            label: c.label.clone(),
+            added_at: c.added_at,
+            last_seen: c.last_seen,
+            dm_allowed: row.pending.standing.allows_dm(),
+            dm_standing: row.pending.standing,
+            self_name: row.pending.self_name.clone(),
+            user_id: row.pending.user_id.clone(),
+            machine_id: row.pending.machine_id.clone(),
+            owner_label: row.pending.owner_label.clone(),
+            display_name: row.display_name.clone(),
+            name_source: row.name_source,
+            name_conflict,
+            name_qualifier: row.pending.name_qualifier.clone(),
+        });
+    }
+
     Json(serde_json::json!({ "ok": true, "contacts": entries }))
 }
 
@@ -677,6 +1557,7 @@ pub(in crate::server) async fn delete_contact(
     }
     let removed = state.contacts.write().await.remove(&agent_id);
     if removed.is_some() {
+        state.agent.contact_name_cache().remove(&agent_id).await;
         sync_contact_relationship(&state, agent_id).await;
         (StatusCode::OK, Json(serde_json::json!({ "ok": true })))
     } else {
@@ -752,6 +1633,7 @@ pub(in crate::server) async fn revoke_contact(
     let mut store = state.contacts.write().await;
     store.revoke(&agent_id, &req.reason);
     drop(store);
+    state.agent.contact_name_cache().remove(&agent_id).await;
     seed_contact_machine(&state, agent_id).await;
     sync_contact_relationship(&state, agent_id).await;
     (StatusCode::OK, Json(serde_json::json!({ "ok": true })))
@@ -801,6 +1683,35 @@ pub(in crate::server) struct ContactEntry {
     machine_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     owner_label: Option<String>,
+    display_name: String,
+    name_source: NameSource,
+    name_conflict: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name_qualifier: Option<String>,
+}
+
+/// Source that supplied `display_name` on `GET /contacts` (#2977).
+///
+/// Documented as an open enum: clients should handle unknown values gracefully.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::server) enum NameSource {
+    UserLabel,
+    LegacyLabel,
+    Advertised,
+    OwnMachine,
+    Card,
+    Group,
+    Hex,
+}
+
+impl NameSource {
+    const fn is_claimed(self) -> bool {
+        matches!(
+            self,
+            Self::Advertised | Self::Card | Self::Group | Self::LegacyLabel
+        )
+    }
 }
 
 /// Why direct messages from a contact are, or are not, delivered.

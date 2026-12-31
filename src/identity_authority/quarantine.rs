@@ -197,6 +197,7 @@ impl QuarantineState {
     /// revocation's subject is pushed to `evict`, and to `reblock` when the
     /// quarantine had unblocked it; the caller applies both after it
     /// releases the stores (each lock alone).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn tick(
         &mut self,
         now: u64,
@@ -205,6 +206,7 @@ impl QuarantineState {
         moves: &mut MoveState,
         reblock: &mut Vec<AgentId>,
         evict: &mut Vec<AgentId>,
+        confirmed_subjects: &mut Vec<RevokedSubject>,
     ) -> TickOutcome {
         let mut outcome = TickOutcome::default();
         let mut pending_records = Vec::new();
@@ -233,6 +235,7 @@ impl QuarantineState {
                 self.lapsed.push(quarantined.record.record_hash());
                 continue;
             }
+            confirmed_subjects.push(quarantined.record.subject.clone());
             match quarantined.record.subject {
                 RevokedSubject::Agent(agent) => {
                     outcome.v1_changed = true;
@@ -263,7 +266,20 @@ impl QuarantineState {
             }
             outcome.state_changed = true;
             match moves.ingest_bundle(&agent, &chained, revoked) {
-                Ok(_) => outcome.bundles_changed = true,
+                Ok(_) => {
+                    outcome.bundles_changed = true;
+                    if let MoveRecord::ActivationBundle {
+                        retired_bindings, ..
+                    } = &chained.record
+                    {
+                        confirmed_subjects.extend(
+                            retired_bindings
+                                .iter()
+                                .cloned()
+                                .map(RevokedSubject::AgentMachineBinding),
+                        );
+                    }
+                }
                 Err(_) => self.lapsed.push(chained.record_hash()),
             }
         }
@@ -369,6 +385,7 @@ pub(crate) struct TickInputs {
     pub(crate) revoked: std::sync::Arc<tokio::sync::RwLock<RevocationSet>>,
     pub(crate) moves: std::sync::Arc<tokio::sync::RwLock<MoveState>>,
     pub(crate) contacts: std::sync::Arc<tokio::sync::RwLock<ContactStore>>,
+    pub(crate) contact_name_cache: std::sync::Arc<crate::contact_names::ContactNameCache>,
     /// Authenticated bindings. A reblock clears attribution protection.
     pub(crate) authenticated: crate::dm_inbox::AuthenticatedMachineBindings,
     /// The revocation stores' directory (`None` uses the default, as the
@@ -420,7 +437,7 @@ pub(crate) async fn run_once(inputs: &TickInputs, now: u64) -> bool {
             subjects,
         )
     };
-    let (mut reblock, mut evict) = (Vec::new(), Vec::new());
+    let (mut reblock, mut evict, mut confirmed_subjects) = (Vec::new(), Vec::new(), Vec::new());
     let pending = {
         let mut quarantine = inputs.quarantine.lock().await;
         let Some(state) = quarantine.state_mut() else {
@@ -436,6 +453,7 @@ pub(crate) async fn run_once(inputs: &TickInputs, now: u64) -> bool {
                 &mut moves,
                 &mut reblock,
                 &mut evict,
+                &mut confirmed_subjects,
             )
         };
         let pending = state.is_pending();
@@ -447,6 +465,12 @@ pub(crate) async fn run_once(inputs: &TickInputs, now: u64) -> bool {
         }
         pending
     };
+    if !confirmed_subjects.is_empty() {
+        inputs
+            .contact_name_cache
+            .purge_for_revoked_subjects(&confirmed_subjects)
+            .await;
+    }
     apply_reblock(&inputs.contacts, &inputs.authenticated, &reblock).await;
     for agent in &evict {
         let removed = inputs.discovery.write().await.remove(agent);
@@ -773,7 +797,7 @@ mod tests {
         let mut certs = std::collections::HashMap::new();
         certs.insert(confirmed.agent_id(), vec![confirmed_cert.clone()]);
         certs.insert(moved.agent_id(), vec![moved_cert.clone()]);
-        let (mut reblock, mut evict) = (Vec::new(), Vec::new());
+        let (mut reblock, mut evict, mut confirmed_subjects) = (Vec::new(), Vec::new(), Vec::new());
         let outcome = state.tick(
             start + 60,
             &certs,
@@ -781,10 +805,21 @@ mod tests {
             &mut moves,
             &mut reblock,
             &mut evict,
+            &mut confirmed_subjects,
         );
         assert!(outcome.state_changed && outcome.v1_changed && outcome.bundles_changed);
         assert_eq!(evict, vec![confirmed.agent_id()]);
         assert_eq!(reblock, vec![confirmed.agent_id()], "it had been blocked");
+        assert!(confirmed_subjects.contains(&RevokedSubject::Agent(confirmed.agent_id())));
+        assert!(
+            confirmed_subjects.contains(&RevokedSubject::AgentMachineBinding(
+                crate::revocation::AgentMachineBinding {
+                    agent: moved.agent_id(),
+                    machine: moved_from,
+                    move_epoch: 1,
+                }
+            ))
+        );
         assert!(revoked.is_agent_revoked(&confirmed.agent_id()));
         assert!(revoked.is_binding_revoked(&moved.agent_id(), &moved_from));
         assert_eq!(state.records.len(), 1);
@@ -800,6 +835,7 @@ mod tests {
             &mut moves,
             &mut Vec::new(),
             &mut Vec::new(),
+            &mut Vec::new(),
         );
         assert!(!revoked.is_agent_revoked(&unconfirmed.agent_id()));
 
@@ -810,6 +846,7 @@ mod tests {
             &std::collections::HashMap::new(),
             &mut revoked,
             &mut moves,
+            &mut Vec::new(),
             &mut Vec::new(),
             &mut Vec::new(),
         );

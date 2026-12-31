@@ -7122,7 +7122,7 @@ mod tests {
     /// recorded synchronously before detached forward tasks are spawned, so a
     /// delta taken after `handle_incoming` / publish returns is the settle
     /// target for the test recorder — not a guessed minimum.
-    fn eager_outbound_attempt_msgs(manager: &PubSubManager) -> u64 {
+    pub(super) fn eager_outbound_attempt_msgs(manager: &PubSubManager) -> u64 {
         manager
             .stage_stats()
             .outbound_by_kind
@@ -7176,7 +7176,7 @@ mod tests {
     /// `msg_id` has hit the test recorder (complete per-message recipient set).
     /// `attempted == 0` settles immediately as the legitimate empty forward set
     /// (e.g. D=1 inbound from the sole selected peer).
-    async fn await_eager_settled_for_msg(
+    pub(super) async fn await_eager_settled_for_msg(
         manager: &PubSubManager,
         msg_id: [u8; 32],
         attempted: usize,
@@ -7616,6 +7616,7 @@ mod tests {
             .await;
         let forwarded = manager.stage_stats().outbound_by_kind["eager"].clone();
         assert!(forwarded.msgs > 0, "the message must be forwarded");
+        await_eager_settled_for_msg(&manager, id, forwarded.msgs as usize).await;
         let snap = manager.participation_snapshot();
         assert_eq!(
             (snap.epidemic_forward_msgs, snap.epidemic_forward_bytes),
