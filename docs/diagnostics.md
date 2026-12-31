@@ -475,6 +475,47 @@ Every missed probe also emits a `WARN` (`x0x::api_watchdog` target) with the
 miss count and probe outcome, so a developing wedge is visible in the
 journal before the trip fires.
 
+## Group delivery counters (#2872)
+
+`GET /diagnostics/gossip` carries a `group_delivery` object. `mode` is the
+`[gossip] group_delivery` value in force (`open`, `observe` or `roster`; see
+[security.md](security.md#group-store-delivery)). Every other field is a `u64`.
+
+| Field | Meaning |
+|---|---|
+| `restricted_topics` | Known store topics of non-public groups. A current count. |
+| `pending_topics` | Known store topics whose group is not on the roster feed. A current count. |
+| `refused_inbound` | Inbound frames and control operations refused from peers outside the roster. |
+| `blocked_outbound` | Sends to peers outside the roster that were blocked, when planned or just before the transport. One frame can count more than once. |
+| `prunes_sent` | PRUNEs sent to peers whose `EAGER` frame was refused. |
+| `would_refuse_frames` | `observe` only: inbound frames that `roster` would refuse. SG hop-local control batches are not counted. |
+| `leaf_ids_withheld` | Topic ids left out of the last Leaf Filter subscription plan. A current count. |
+| `leaf_push_refused` | Leaf Filter pushes and `X0XV4E`/`X0XV4B` items refused, from non-members or on a topic that is `pending`. |
+| `lightpush_refused` | LightPush requests refused from non-members. |
+| `members_without_binding` | Distinct members of non-public groups with no verified machine. A current count. |
+
+In `open` mode x0xd keeps no table, so these values stay 0. The `wave2`
+object has the saorsa-gossip counters behind three of them
+(`peer_filter_inbound_dropped`, `peer_filter_outbound_blocked` and
+`peer_filter_prune_sent`) and `peer_filter_evicted`, the peers removed from a
+topic after a policy change.
+
+`GET /diagnostics/state-sync` gives each open store a `delivery` object:
+
+| Field | Meaning |
+|---|---|
+| `state` | `open`, `restricted` (a non-public group) or `pending` (the group is not on the roster feed). |
+| `path` | `direct`: a connected peer is an admitted member machine. `no_path`: there are other members and none is connected. `not_applicable`: every other case. |
+| `roster_members` | Active members other than this agent. |
+| `admitted_connected` | Connected peers that the roster admits. |
+| `without_binding` | Members with no verified machine. |
+
+`observe` fills in the same values and does not enforce them.
+
+A member that runs v0.73.0 or earlier and has no direct connection to this node
+shows as `no_path`. There is no separate value for it: these releases advertise
+nothing that tells them apart from an unreachable member.
+
 ## Refused-topic counters (#2487)
 
 `GET /diagnostics/gossip` carries a `refused_topic` object. It holds the

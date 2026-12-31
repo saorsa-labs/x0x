@@ -746,8 +746,10 @@ pub(super) fn requires_durable_owner(method: &Method, path: &str) -> bool {
         // The result of a detached exec request carries remote output.
         // A media attach carries the owner's live microphone audio.
         Method::GET => {
-            matches!(path, "/history/policy" | "/diagnostics/webhooks")
-                || is_exec_result_path(path)
+            matches!(
+                path,
+                "/history/policy" | "/diagnostics/webhooks" | "/ws/webrtc"
+            ) || is_exec_result_path(path)
                 || is_call_media_path(path)
         }
         _ => false,

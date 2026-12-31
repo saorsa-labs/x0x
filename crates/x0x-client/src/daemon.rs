@@ -3,6 +3,7 @@ pub use crate::events::{
     DirectSendDeliveredEvent, DirectSendExpiredEvent, SystemNetworkResumeEvent,
 };
 pub use crate::http::{build_http_client, is_loopback_url, read_api_token_in, DIRECT_SEND_TIMEOUT};
+use crate::local_transport::{Transport, TransportError};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -148,7 +149,8 @@ pub enum OutputFormat {
 
 /// HTTP client for talking to a running x0xd daemon.
 pub struct DaemonClient {
-    client: reqwest::Client,
+    transport: Transport,
+    upgrade_transport: Transport,
     base_url: String,
     format: OutputFormat,
     /// API bearer token for authentication.
@@ -163,7 +165,7 @@ pub struct DaemonClient {
 impl std::fmt::Debug for DaemonClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DaemonClient")
-            .field("client", &self.client)
+            .field("transport", &self.transport)
             .field("base_url", &self.base_url)
             .field("format", &self.format)
             .field("api_token", &self.api_token.as_ref().map(|_| "<hidden>"))
@@ -321,14 +323,37 @@ impl DaemonClient {
             reqwest::Client::builder().timeout(DEFAULT_REQUEST_TIMEOUT),
         )
         .context("failed to create HTTP client")?;
+        let upgrade_client = build_http_client(
+            &base_url,
+            reqwest::Client::builder().connect_timeout(Duration::from_secs(30)),
+        )
+        .context("failed to create upgrade HTTP client")?;
+
+        let local_dir = api_override.is_none().then(|| instance_dir.to_path_buf());
+        let (transport, upgrade_transport) = match local_dir.clone() {
+            Some(dir) => (
+                Transport::local(
+                    client,
+                    dir.clone(),
+                    DEFAULT_REQUEST_TIMEOUT,
+                    Some(DEFAULT_REQUEST_TIMEOUT),
+                ),
+                Transport::local(upgrade_client, dir, Duration::from_secs(30), None),
+            ),
+            None => (
+                Transport::tcp(client, Some(DEFAULT_REQUEST_TIMEOUT)),
+                Transport::tcp(upgrade_client, None),
+            ),
+        };
 
         Ok(Self {
-            client,
+            transport,
+            upgrade_transport,
             base_url,
             format,
             api_token,
             dump: false,
-            instance_dir: api_override.is_none().then(|| instance_dir.to_path_buf()),
+            instance_dir: local_dir,
         })
     }
 
@@ -347,9 +372,15 @@ impl DaemonClient {
             reqwest::Client::builder().timeout(Duration::from_secs(30)),
         )
         .context("failed to create HTTP client")?;
+        let upgrade_client = build_http_client(
+            &base_url,
+            reqwest::Client::builder().connect_timeout(Duration::from_secs(30)),
+        )
+        .context("failed to create upgrade HTTP client")?;
 
         Ok(Self {
-            client,
+            transport: Transport::tcp(client, Some(DEFAULT_REQUEST_TIMEOUT)),
+            upgrade_transport: Transport::tcp(upgrade_client, None),
             base_url,
             format,
             api_token: None,
@@ -443,19 +474,38 @@ impl DaemonClient {
         headers
     }
 
+    fn request_base_url(&self) -> &str {
+        self.transport.request_base_url(&self.base_url)
+    }
+
+    async fn send_request(
+        &self,
+        req: reqwest::RequestBuilder,
+        context_msg: &'static str,
+    ) -> Result<reqwest::Response> {
+        self.transport
+            .send(&self.base_url, req)
+            .await
+            .map_err(|err| match err {
+                TransportError::LocalSocket(lse) => anyhow::Error::new(lse),
+                TransportError::Reqwest(re) => anyhow::Error::new(re).context(context_msg),
+                other => anyhow::Error::new(other).context(context_msg),
+            })
+    }
+
     /// Check if daemon is reachable. Returns an error with a helpful message if not.
     pub async fn ensure_running(&self) -> Result<()> {
         if self.dump {
             return Ok(());
         }
-        let resp = self
-            .client
-            .get(format!("{}/health", self.base_url))
-            .timeout(Duration::from_secs(2))
-            .send()
-            .await;
-        match resp {
+        let req = self
+            .transport
+            .http()
+            .get(format!("{}/health", self.request_base_url()))
+            .timeout(Duration::from_secs(2));
+        match self.transport.send(&self.base_url, req).await {
             Ok(r) if r.status().is_success() => Ok(()),
+            Err(TransportError::LocalSocket(err)) => Err(anyhow::Error::new(err)),
             _ => anyhow::bail!("Daemon is not running. Start it with: x0x start"),
         }
     }
@@ -466,16 +516,15 @@ impl DaemonClient {
             return self.emit_dump("GET", path, None);
         }
         let resp = self
-            .get_request(path)
-            .send()
-            .await
-            .context("request failed — is x0xd running?")?;
+            .send_request(self.get_request(path), "request failed — is x0xd running?")
+            .await?;
         self.handle_response(resp).await
     }
 
     fn get_request(&self, path: &str) -> reqwest::RequestBuilder {
-        self.client
-            .get(format!("{}{}", self.base_url, path))
+        self.transport
+            .http()
+            .get(format!("{}{}", self.request_base_url(), path))
             .headers(self.auth_headers())
     }
 
@@ -491,14 +540,15 @@ impl DaemonClient {
         if self.dump {
             return self.emit_dump("GET", path, None);
         }
-        let resp = self
-            .client
-            .get(format!("{}{}", self.base_url, path))
+        let req = self
+            .transport
+            .http()
+            .get(format!("{}{}", self.request_base_url(), path))
             .headers(self.auth_headers())
-            .timeout(timeout)
-            .send()
-            .await
-            .context("request failed — is x0xd running?")?;
+            .timeout(timeout);
+        let resp = self
+            .send_request(req, "request failed — is x0xd running?")
+            .await?;
         self.handle_response(resp).await
     }
 
@@ -510,14 +560,13 @@ impl DaemonClient {
             );
             return self.emit_dump("GET", path, Some(serde_json::Value::Object(body)));
         }
-        let resp = self
-            .client
-            .get(format!("{}{}", self.base_url, path))
+        let req = self
+            .transport
+            .http()
+            .get(format!("{}{}", self.request_base_url(), path))
             .headers(self.auth_headers())
-            .query(query)
-            .send()
-            .await
-            .context("request failed")?;
+            .query(query);
+        let resp = self.send_request(req, "request failed").await?;
         self.handle_response(resp).await
     }
 
@@ -534,15 +583,14 @@ impl DaemonClient {
             );
             return self.emit_dump("GET", path, Some(serde_json::Value::Object(body)));
         }
-        let resp = self
-            .client
-            .get(format!("{}{}", self.base_url, path))
+        let req = self
+            .transport
+            .http()
+            .get(format!("{}{}", self.request_base_url(), path))
             .headers(self.auth_headers())
             .query(query)
-            .timeout(timeout)
-            .send()
-            .await
-            .context("request failed")?;
+            .timeout(timeout);
+        let resp = self.send_request(req, "request failed").await?;
         self.handle_response(resp).await
     }
 
@@ -558,12 +606,8 @@ impl DaemonClient {
             );
             return self.emit_dump("DELETE", path, Some(serde_json::Value::Object(body)));
         }
-        let resp = self
-            .delete_request(path)
-            .query(query)
-            .send()
-            .await
-            .context("request failed")?;
+        let req = self.delete_request(path).query(query);
+        let resp = self.send_request(req, "request failed").await?;
         self.handle_response(resp).await
     }
 
@@ -578,10 +622,8 @@ impl DaemonClient {
             return self.emit_dump("POST", path, Some(value));
         }
         let resp = self
-            .post_request(path, body)
-            .send()
-            .await
-            .context("request failed")?;
+            .send_request(self.post_request(path, body), "request failed")
+            .await?;
         self.handle_response(resp).await
     }
 
@@ -599,10 +641,8 @@ impl DaemonClient {
             return Ok((200, self.emit_dump("POST", path, Some(value))?));
         }
         let resp = self
-            .post_request(path, body)
-            .send()
-            .await
-            .context("request failed")?;
+            .send_request(self.post_request(path, body), "request failed")
+            .await?;
         let status = resp.status().as_u16();
         let text = resp.text().await.context("failed to read response body")?;
         let parsed = if text.trim().is_empty() {
@@ -626,10 +666,11 @@ impl DaemonClient {
             return self.emit_dump("POST", path, Some(value));
         }
         let resp = self
-            .post_request_with_timeout(path, body, timeout)
-            .send()
-            .await
-            .context("request failed")?;
+            .send_request(
+                self.post_request_with_timeout(path, body, timeout),
+                "request failed",
+            )
+            .await?;
         self.handle_response(resp).await
     }
 
@@ -643,8 +684,9 @@ impl DaemonClient {
         body: &T,
         timeout: Duration,
     ) -> reqwest::RequestBuilder {
-        self.client
-            .post(format!("{}{}", self.base_url, path))
+        self.transport
+            .http()
+            .post(format!("{}{}", self.request_base_url(), path))
             .headers(self.auth_headers())
             .timeout(timeout)
             .json(body)
@@ -654,30 +696,38 @@ impl DaemonClient {
         if self.dump {
             return self.emit_dump("POST", path, None);
         }
-        let resp = self
-            .post_empty_request(path)?
-            .send()
-            .await
-            .context("request failed")?;
+        let endpoint = path.split_once('?').map_or(path, |(endpoint, _)| endpoint);
+        let req = self.post_empty_request(path)?;
+        let resp = if endpoint == "/upgrade/apply" {
+            self.upgrade_transport
+                .send_without_total_timeout(&self.base_url, req)
+                .await
+                .map_err(|err| match err {
+                    TransportError::LocalSocket(lse) => anyhow::Error::new(lse),
+                    TransportError::Reqwest(re) => anyhow::Error::new(re).context("request failed"),
+                    other => anyhow::Error::new(other).context("request failed"),
+                })?
+        } else {
+            self.send_request(req, "request failed").await?
+        };
         self.handle_response(resp).await
     }
 
     fn post_empty_request(&self, path: &str) -> Result<reqwest::RequestBuilder> {
         let endpoint = path.split_once('?').map_or(path, |(endpoint, _)| endpoint);
+        let req_base = self.request_base_url();
         let request = if endpoint == "/upgrade/apply" {
             // Staging can exceed an hour. A separate client has no total
             // request timeout; clearing a Request timeout would still inherit
             // the normal client's 30-second default. Connection setup remains
             // bounded. The server owns eligibility, holds and cancellation.
-            build_http_client(
-                &self.base_url,
-                reqwest::Client::builder().connect_timeout(Duration::from_secs(30)),
-            )
-            .context("failed to create upgrade HTTP client")?
-            .post(format!("{}{}", self.base_url, path))
+            self.upgrade_transport
+                .http()
+                .post(format!("{req_base}{path}"))
         } else {
-            self.client
-                .post(format!("{}{}", self.base_url, path))
+            self.transport
+                .http()
+                .post(format!("{req_base}{path}"))
                 .timeout(post_timeout(path))
         };
         Ok(request.headers(self.auth_headers()))
@@ -693,14 +743,13 @@ impl DaemonClient {
             let value = serde_json::to_value(body).context("dump: serialize body")?;
             return self.emit_dump("PATCH", path, Some(value));
         }
-        let resp = self
-            .client
-            .patch(format!("{}{}", self.base_url, path))
+        let req = self
+            .transport
+            .http()
+            .patch(format!("{}{}", self.request_base_url(), path))
             .headers(self.auth_headers())
-            .json(body)
-            .send()
-            .await
-            .context("request failed")?;
+            .json(body);
+        let resp = self.send_request(req, "request failed").await?;
         self.handle_response(resp).await
     }
 
@@ -714,14 +763,13 @@ impl DaemonClient {
             let value = serde_json::to_value(body).context("dump: serialize body")?;
             return self.emit_dump("PUT", path, Some(value));
         }
-        let resp = self
-            .client
-            .put(format!("{}{}", self.base_url, path))
+        let req = self
+            .transport
+            .http()
+            .put(format!("{}{}", self.request_base_url(), path))
             .headers(self.auth_headers())
-            .json(body)
-            .send()
-            .await
-            .context("request failed")?;
+            .json(body);
+        let resp = self.send_request(req, "request failed").await?;
         self.handle_response(resp).await
     }
     /// Send a DELETE request with a JSON body.
@@ -738,12 +786,8 @@ impl DaemonClient {
             let value = serde_json::to_value(body).context("dump: serialize body")?;
             return self.emit_dump("DELETE", path, Some(value));
         }
-        let resp = self
-            .delete_request(path)
-            .json(body)
-            .send()
-            .await
-            .context("request failed")?;
+        let req = self.delete_request(path).json(body);
+        let resp = self.send_request(req, "request failed").await?;
         self.handle_response(resp).await
     }
 
@@ -753,16 +797,15 @@ impl DaemonClient {
             return self.emit_dump("DELETE", path, None);
         }
         let resp = self
-            .delete_request(path)
-            .send()
-            .await
-            .context("request failed")?;
+            .send_request(self.delete_request(path), "request failed")
+            .await?;
         self.handle_response(resp).await
     }
 
     fn delete_request(&self, path: &str) -> reqwest::RequestBuilder {
-        self.client
-            .delete(format!("{}{}", self.base_url, path))
+        self.transport
+            .http()
+            .delete(format!("{}{}", self.request_base_url(), path))
             .headers(self.auth_headers())
             .timeout(delete_timeout(path))
     }
@@ -775,14 +818,13 @@ impl DaemonClient {
             let _ = self.emit_dump("GET", path, None)?;
             anyhow::bail!("--dump-request: streaming stopped after request dump");
         }
-        let resp = self
-            .client
-            .get(format!("{}{}", self.base_url, path))
+        let req = self
+            .transport
+            .http()
+            .get(format!("{}{}", self.request_base_url(), path))
             .headers(self.auth_headers())
-            .timeout(Duration::from_secs(86400)) // 24h for streaming
-            .send()
-            .await
-            .context("request failed")?;
+            .timeout(Duration::from_secs(86400)); // 24h for streaming
+        let resp = self.send_request(req, "request failed").await?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body: serde_json::Value = resp.json().await.unwrap_or_default();
@@ -841,9 +883,12 @@ impl DaemonClient {
             let _ = self.emit_dump("GET", &path, None)?;
             anyhow::bail!("--dump-request: streaming stopped after request dump");
         }
-        let port_file = self.instance_dir.as_ref().map(|dir| dir.join("api.port"));
-        let source =
-            DaemonSource::new(self.base_url.clone(), port_file, path, self.auth_headers())?;
+        let source = DaemonSource::new(
+            self.base_url.clone(),
+            self.instance_dir.clone(),
+            path,
+            self.auth_headers(),
+        )?;
         EventStream::connect(source).await
     }
 
@@ -853,13 +898,14 @@ impl DaemonClient {
         if self.dump {
             return self.emit_dump("GET", path, None);
         }
+        let req = self
+            .transport
+            .http()
+            .get(format!("{}{}", self.request_base_url(), path))
+            .headers(self.auth_headers());
         let resp = self
-            .client
-            .get(format!("{}{}", self.base_url, path))
-            .headers(self.auth_headers())
-            .send()
-            .await
-            .context("request failed — is x0xd running?")?;
+            .send_request(req, "request failed — is x0xd running?")
+            .await?;
         let status = resp.status();
         let text = resp.text().await.context("failed to read response body")?;
         let body: serde_json::Value = if text.trim().is_empty() {
@@ -931,16 +977,16 @@ impl DaemonClient {
             x0x_api::api::Method::Delete => reqwest::Method::DELETE,
         };
         let mut request = self
-            .client
-            .request(method, format!("{}{}", self.base_url, op.path))
+            .transport
+            .http()
+            .request(method, format!("{}{}", self.request_base_url(), op.path))
             .headers(self.auth_headers());
         if let Some(body) = body {
             request = request.json(body);
         }
-        let resp = request
-            .send()
-            .await
-            .context("request failed — is x0xd running?")?;
+        let resp = self
+            .send_request(request, "request failed — is x0xd running?")
+            .await?;
         let status = resp.status();
         response_body(resp, Some(op))
             .await
@@ -1576,7 +1622,8 @@ mod tests {
     fn daemon_client_debug_redacts_api_token() {
         let secret = "super-secret-daemon-token-98765";
         let client_with_token = DaemonClient {
-            client: reqwest::Client::new(),
+            transport: Transport::tcp(reqwest::Client::new(), Some(DEFAULT_REQUEST_TIMEOUT)),
+            upgrade_transport: Transport::tcp(reqwest::Client::new(), None),
             base_url: "http://127.0.0.1:18100".to_string(),
             format: OutputFormat::Json,
             api_token: Some(secret.to_string()),
@@ -1594,7 +1641,8 @@ mod tests {
         );
 
         let client_without_token = DaemonClient {
-            client: reqwest::Client::new(),
+            transport: Transport::tcp(reqwest::Client::new(), Some(DEFAULT_REQUEST_TIMEOUT)),
+            upgrade_transport: Transport::tcp(reqwest::Client::new(), None),
             base_url: "http://127.0.0.1:18100".to_string(),
             format: OutputFormat::Text,
             api_token: None,
@@ -2113,11 +2161,13 @@ mod tests {
     /// `POST /direct/send` gets the longer timeout.
     #[test]
     fn issue2376_direct_send_post_uses_its_own_timeout() {
+        let http = reqwest::Client::builder()
+            .timeout(DEFAULT_REQUEST_TIMEOUT)
+            .build()
+            .expect("client");
         let client = DaemonClient {
-            client: reqwest::Client::builder()
-                .timeout(DEFAULT_REQUEST_TIMEOUT)
-                .build()
-                .expect("client"),
+            transport: Transport::tcp(http.clone(), Some(DEFAULT_REQUEST_TIMEOUT)),
+            upgrade_transport: Transport::tcp(http, None),
             base_url: "http://127.0.0.1:1".into(),
             format: OutputFormat::Json,
             api_token: None,
@@ -2161,7 +2211,8 @@ mod tests {
     #[tokio::test]
     async fn direct_send_202_queued_is_returned_as_non_error() {
         let client = DaemonClient {
-            client: reqwest::Client::new(),
+            transport: Transport::tcp(reqwest::Client::new(), Some(DEFAULT_REQUEST_TIMEOUT)),
+            upgrade_transport: Transport::tcp(reqwest::Client::new(), None),
             base_url: "http://127.0.0.1:1".into(),
             format: OutputFormat::Json,
             api_token: None,
@@ -2186,11 +2237,13 @@ mod tests {
 
     #[test]
     fn file_control_posts_use_direct_send_timeout() {
+        let http = reqwest::Client::builder()
+            .timeout(DEFAULT_REQUEST_TIMEOUT)
+            .build()
+            .expect("client");
         let client = DaemonClient {
-            client: reqwest::Client::builder()
-                .timeout(DEFAULT_REQUEST_TIMEOUT)
-                .build()
-                .expect("client"),
+            transport: Transport::tcp(http.clone(), Some(DEFAULT_REQUEST_TIMEOUT)),
+            upgrade_transport: Transport::tcp(http, None),
             base_url: "http://127.0.0.1:1".into(),
             format: OutputFormat::Json,
             api_token: None,

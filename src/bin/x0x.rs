@@ -601,7 +601,7 @@ fn preprocess_cli_args(
     before_help = render_root_before_help(false),
 )]
 struct Cli {
-    /// Named instance to target (reads port + token from that instance's data dir).
+    /// Named instance to target (connects over that instance's local socket/pipe with its token).
     //
     // The clap field id MUST stay distinct from any subcommand's `name`
     // argument: a shared id collides under `global = true` and the
@@ -612,12 +612,12 @@ struct Cli {
     #[arg(long = "name", global = true)]
     instance: Option<String>,
 
-    /// Daemon API address override, `host:port` or a full URL (default: auto-detect).
+    /// Daemon TCP API address override, `host:port` or a full URL (bypasses local socket/pipe).
     /// Never reads the local `api-token` file; set `X0X_API_TOKEN` for authenticated requests.
     #[arg(long, global = true, alias = "api-url")]
     api: Option<String>,
 
-    /// Daemon data directory override (`api.port`, `api-token`,
+    /// Daemon data directory override (`api.sock`/pipe, `api.port`, `api-token`,
     /// `named_groups.json`, `harnesses/`, `aliases.json`). Overrides the
     /// platform default for daemon discovery and takes precedence over
     /// `X0X_HOME` and the platform default for local data paths, without
@@ -4002,6 +4002,14 @@ enum WsSub {
         #[arg(long)]
         include_typing: bool,
     },
+    /// Print the WebSocket URL for an owner-only raw binary WebRtcV1 data lane.
+    Webrtc {
+        /// Target peer agent ID (64 hex digits).
+        peer: String,
+        /// Lane type (only `data` is accepted).
+        #[arg(long = "type", value_name = "TYPE", default_value = "data", value_parser = ["data"])]
+        media_type: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -4190,7 +4198,23 @@ async fn run_cli() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            let msg = format!("{e:#}");
+            let msg = if let Some(lse) = x0x_client::local_socket_error_in(&e) {
+                let older_ver = match lse {
+                    x0x_client::LocalSocketError::Missing { data_dir, .. }
+                        if data_dir.join("api.port").is_file() =>
+                    {
+                        commands::lifecycle::older_installed_x0xd_version().await
+                    }
+                    _ => None,
+                };
+                lse.format_for_cli(
+                    cli.instance.as_deref(),
+                    cli.data_dir_override.is_some(),
+                    older_ver.as_deref(),
+                )
+            } else {
+                format!("{e:#}")
+            };
             if msg.contains("not running") {
                 x0x::cli::print_error(&msg);
                 ExitCode::from(2)
@@ -6505,6 +6529,9 @@ async fn run(
                 include_protocol,
                 include_typing,
             }) => commands::ws::direct(&client, backfill, include_protocol, include_typing).await,
+            Some(WsSub::Webrtc { peer, media_type }) => {
+                commands::ws::webrtc(&client, &peer, &media_type).await
+            }
         },
         Commands::Stop { .. } => commands::lifecycle::stop(&client).await,
         Commands::Report {
@@ -7547,8 +7574,26 @@ impl UninstallHost for RealUninstallHost {
     }
 
     async fn stop_instance(&self, instance: Option<&str>) -> anyhow::Result<()> {
-        let client = DaemonClient::new(instance, None, OutputFormat::Text)?;
-        commands::lifecycle::stop(&client).await
+        let instance_dir = x0x_api::daemon_paths::resolve_daemon_data_dir_with(
+            dirs::config_dir().as_deref(),
+            dirs::data_dir().as_deref(),
+            instance,
+            |text| {
+                let parsed = toml::from_str::<toml::Table>(text).ok();
+                let instance_name = parsed
+                    .as_ref()
+                    .and_then(|t| t.get("instance_name"))
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned);
+                let data_dir = parsed
+                    .as_ref()
+                    .and_then(|t| t.get("data_dir"))
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned);
+                (instance_name, data_dir)
+            },
+        );
+        commands::lifecycle::stop_instance_dir(&instance_dir).await
     }
 
     fn remove_harness_hooks(&self) -> anyhow::Result<()> {
@@ -7889,10 +7934,25 @@ async fn purge(instance: Option<&str>) -> anyhow::Result<()> {
             None => eprintln!("Stopping daemon..."),
         }
         let args = commands::purge::stop_command_args(target.as_deref());
-        let _ = tokio::process::Command::new(&x0x_path)
+        match tokio::process::Command::new(&x0x_path)
             .args(&args)
             .output()
-            .await;
+            .await
+        {
+            Ok(out) if out.status.success() || out.status.code() == Some(2) => {}
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                eprintln!(
+                    "  Warning: `x0x {}` exited with {}: {}",
+                    args.join(" "),
+                    out.status,
+                    stderr.trim()
+                );
+            }
+            Err(error) => {
+                eprintln!("  Warning: failed to run `x0x {}`: {error}", args.join(" "));
+            }
+        }
     }
 
     if instance.is_none() {
@@ -8010,6 +8070,32 @@ mod tests {
                 assert!(parse(lane).is_ok(), "{lane}");
             }
             assert!(parse("signaling").is_err());
+        });
+    }
+
+    #[test]
+    fn ws_webrtc_type_is_validated() {
+        with_cli_stack(|| {
+            let peer = "aa".repeat(32);
+            let default_parsed = Cli::try_parse_from(["x0x", "ws", "webrtc", &peer])
+                .expect("default type=data parses");
+            assert!(matches!(
+                default_parsed.command,
+                Commands::Ws {
+                    sub: Some(WsSub::Webrtc {
+                        peer: ref got_peer,
+                        ref media_type,
+                    })
+                } if got_peer == &peer && media_type == "data"
+            ));
+            let explicit = Cli::try_parse_from(["x0x", "ws", "webrtc", &peer, "--type", "data"]);
+            assert!(explicit.is_ok(), "--type data must parse");
+            for refused in ["audio", "video", "screen", "rtcp", "signaling"] {
+                assert!(
+                    Cli::try_parse_from(["x0x", "ws", "webrtc", &peer, "--type", refused]).is_err(),
+                    "--type {refused} must be refused"
+                );
+            }
         });
     }
 

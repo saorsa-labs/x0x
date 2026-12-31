@@ -366,9 +366,21 @@ mod tests {
 
     #[tokio::test]
     async fn onboard_run_writes_card_into_instance_data_dir_by_default() {
+        #[cfg(unix)]
+        let dir = tempfile::Builder::new()
+            .prefix("x0x")
+            .tempdir_in("/tmp")
+            .unwrap_or_else(|_| tempfile::tempdir().unwrap());
+        #[cfg(not(unix))]
         let dir = tempfile::tempdir().unwrap();
         let instance_dir = dir.path().join("x0x");
         std::fs::create_dir_all(&instance_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&instance_dir, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
         let captured = std::sync::Arc::new(tokio::sync::Mutex::new(None::<String>));
         let cap = std::sync::Arc::clone(&captured);
         let body = serde_json::json!({
@@ -392,18 +404,64 @@ mod tests {
                         .unwrap()
                 }
             });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        tokio::spawn(async move {
-            axum::serve(listener, app.into_make_service())
-                .with_graceful_shutdown(async {
-                    rx.await.ok();
+        #[cfg(unix)]
+        let _server = {
+            use std::os::unix::fs::PermissionsExt;
+            let sock = instance_dir.join("api.sock");
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let svc = hyper_util::service::TowerToHyperService::new(app.clone());
+                    tokio::spawn(async move {
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                            .await;
+                    });
+                }
+            })
+        };
+        #[cfg(windows)]
+        let _server = {
+            let Ok(x0x_api::local_endpoint::LocalEndpoint::Pipe(pipe_name)) =
+                x0x_api::local_endpoint::local_api_endpoint(&instance_dir)
+            else {
+                panic!("expected Windows pipe endpoint");
+            };
+            let mut server =
+                x0x_api::local_endpoint::with_api_pipe_security_attributes(|sa| unsafe {
+                    tokio::net::windows::named_pipe::ServerOptions::new()
+                        .first_pipe_instance(true)
+                        .reject_remote_clients(true)
+                        .create_with_security_attributes_raw(&pipe_name, sa)
                 })
-                .await
-                .ok();
-        });
-        std::fs::write(instance_dir.join("api.port"), addr.to_string()).unwrap();
+                .unwrap();
+            tokio::spawn(async move {
+                loop {
+                    if server.connect().await.is_err() {
+                        break;
+                    }
+                    let connected = server;
+                    server = match x0x_api::local_endpoint::with_api_pipe_security_attributes(
+                        |sa| unsafe {
+                            tokio::net::windows::named_pipe::ServerOptions::new()
+                                .reject_remote_clients(true)
+                                .create_with_security_attributes_raw(&pipe_name, sa)
+                        },
+                    ) {
+                        Ok(next) => next,
+                        Err(_) => break,
+                    };
+                    let svc = hyper_util::service::TowerToHyperService::new(app.clone());
+                    tokio::spawn(async move {
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(hyper_util::rt::TokioIo::new(connected), svc)
+                            .await;
+                    });
+                }
+            })
+        };
+        std::fs::write(instance_dir.join("api.port"), "127.0.0.1:12700").unwrap();
         let client =
             DaemonClient::new_in(None, None, Some("tok"), dir.path(), OutputFormat::Text).unwrap();
 
@@ -419,7 +477,7 @@ mod tests {
         );
         let uri = captured.lock().await.clone().expect("request captured");
         assert_eq!(uri, "/onboard?card=file&card_file=x0x-invite-card.txt");
-        drop(tx);
+        _server.abort();
     }
 
     const SAMPLE_ID: &str = "ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12";

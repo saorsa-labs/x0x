@@ -4,12 +4,14 @@ x0x is designed as an open platform. Any local application — native, web, or s
 
 ## Discovery
 
-x0xd writes two files on startup that local apps need:
+x0xd exposes its local API on both a per-instance local socket/pipe (used by `x0x`, `x0x mcp`, and `x0x-client`) and loopback TCP (used by browsers and scripts):
 
-| File | Contents | Purpose |
+| File / Endpoint | Contents | Purpose |
 |------|----------|---------|
-| `<data_dir>/api.port` | `127.0.0.1:12700` | API address |
-| `<data_dir>/api-token` | 64-char hex string | Bearer token |
+| `<data_dir>/api.sock` | Unix domain socket (`0600`, macOS/Linux) | Primary local API transport for CLI and local clients |
+| `\\.\pipe\x0x-api-<32 hex>` | Windows named pipe (owner-only DACL) | Primary local API transport on Windows |
+| `<data_dir>/api.port` | `127.0.0.1:12700` | Loopback TCP API address (still supported for browsers and scripts) |
+| `<data_dir>/api-token` | 64-char hex string (`0600`) | Bearer token (required on both the socket/pipe and TCP) |
 
 **Data directory locations:**
 
@@ -48,14 +50,18 @@ message over REST, delivery on the WebSocket event stream — see
 ### curl
 
 ```bash
-# Read the connection details
-API=$(cat ~/Library/Application\ Support/x0x/api.port)
-TOKEN=$(cat ~/Library/Application\ Support/x0x/api-token)
+# Read the connection details (macOS; use ~/.local/share/x0x on Linux)
+DATA_DIR="$HOME/Library/Application Support/x0x"
+API=$(cat "$DATA_DIR/api.port")
+TOKEN=$(cat "$DATA_DIR/api-token")
 
-# Health check (no auth required)
+# Preferred on Unix: talk over the 0600 Unix socket (token still required)
+curl --unix-socket "$DATA_DIR/api.sock" -H "Authorization: Bearer $TOKEN" http://127.0.0.1/agent
+
+# Loopback TCP remains supported for browsers and scripts
 curl http://$API/health
 
-# Get agent identity
+# Get agent identity over TCP
 curl -H "Authorization: Bearer $TOKEN" http://$API/agent
 
 # List contacts
@@ -237,7 +243,7 @@ compiled into the CLI. It does not send a request to a daemon. Key categories:
 | Contacts | `/contacts`, `/contacts/trust` | Contact management, trust levels |
 | Discovery | `/agents/discovered`, `/agents/find/:id` | Find agents on the network |
 | Files | `/files/send`, `/files/accept/:id` | File transfers between agents |
-| WebSocket | `/ws`, `/ws/direct` | Real-time events and direct messages |
+| WebSocket | `/ws`, `/ws/direct`, `/ws/webrtc` | Real-time events, direct messages, and owner-only raw binary `WebRtcV1` data lanes |
 
 Full API reference: [api-reference.md](api-reference.md)
 

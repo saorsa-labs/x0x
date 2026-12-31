@@ -2,10 +2,11 @@
 
 Complete REST and WebSocket reference for the `x0xd` daemon and the matching `x0x` CLI.
 
-- Default daemon base URL: `http://127.0.0.1:12700`
-- Override from the CLI with: `x0x --api 127.0.0.1:12700 ...`
-- Named instances use their own auto-discovered local API port: `x0x --name alice ...`
-- Override the daemon data directory from the CLI with: `x0x --data-dir /path/to/data ...` (global flag; takes precedence over `--name` for the data directory path, selects `api.port` and `api-token` ahead of the platform default without moving identity files under `X0X_HOME`, and takes precedence `--data-dir` > `X0X_HOME` > platform default for local data paths `harnesses/`, `named_groups.json`, and `aliases.json`; supervisor, home-directory, machine-wide, and destructive commands — `start`, `stop --for-good`, `restart`, `autostart`, `instances`, `purge`, `uninstall`, `owner unlink`, `identity rebuild-revocation-store`, `service`, `ai`, `plugin`, and `voice` — refuse `--data-dir`; static read-only inspection commands such as `routes` and `tree` do not access a data directory)
+- Local CLI, `x0x mcp`, `x0x harness`, and `x0x_client::Client` (`Instance::Default` / `Instance::Named`) transport: per-instance `0600` Unix domain socket (`<data_dir>/api.sock`) on macOS/Linux, or owner-DACL named pipe (`\\.\pipe\x0x-api-<32 hex>`) on Windows. Requests over the local socket/pipe still require the bearer token as defence in depth and count as loopback for `/health` detail, `POST /agent/user-id`, and browser pairing.
+- Loopback HTTP TCP listener (for browsers, scripts, and explicit `--api`): default `http://127.0.0.1:12700`, written to `<data_dir>/api.port`.
+- Override from the CLI to use TCP explicitly with: `x0x --api 127.0.0.1:12700 ...` (never reads the local `api-token` file; pass `X0X_API_TOKEN`)
+- Named instances use their own derived local socket/pipe (and `api.port`): `x0x --name alice ...`
+- Override the daemon data directory from the CLI with: `x0x --data-dir /path/to/data ...` (global flag; takes precedence over `--name` for the data directory path, selects `api.sock`/pipe, `api.port`, and `api-token` ahead of the platform default without moving identity files under `X0X_HOME`, and takes precedence `--data-dir` > `X0X_HOME` > platform default for local data paths `harnesses/`, `named_groups.json`, and `aliases.json`; supervisor, home-directory, machine-wide, and destructive commands — `start`, `stop --for-good`, `restart`, `autostart`, `instances`, `purge`, `uninstall`, `owner unlink`, `identity rebuild-revocation-store`, `service`, `ai`, `plugin`, and `voice` — refuse `--data-dir`; static read-only inspection commands such as `routes` and `tree` do not access a data directory). Ordinary CLI commands do not read `data_dir` from `config.toml`; pass `--data-dir` when using a custom configured directory (stop/restart handover resolves it automatically).
 
 ## Response shape
 
@@ -5868,7 +5869,124 @@ upgrade helper auto-respawns the previous binary on a failed health check.
 |---|---|---|---|
 | GET | `/ws` | — | General-purpose WebSocket session |
 | GET | `/ws/direct` | — | WebSocket session that auto-receives direct messages |
+| GET | `/ws/webrtc` | `x0x ws webrtc <PEER> [--type data]` | Owner-only raw binary `WebRtcV1` data lane to one peer (no call; not WebRTC signalling) |
 | GET | `/ws/sessions` | `x0x ws sessions` | Inspect active WebSocket sessions |
+
+#### Raw binary data lane (`GET /ws/webrtc`)
+
+**This is not WebRTC signalling:** there is no SDP, ICE, or browser integration.
+`GET /ws/webrtc?peer=<agent_id>[&type=data]` bridges opaque binary frames
+directly to and from one remote peer over the existing `WebRtcV1` `data` lane
+(`0x24`, `u32-BE length ‖ payload`), without a call. Audio, video, screen, and
+RTCP stay behind an accepted call on `GET /calls/:id/media`.
+
+- **Parameters:** `peer` is required (64 hex digits, a remote agent ID — never
+  this agent). `type` is optional and defaults to `data`; `data` is the only
+  accepted value (`audio`, `video`, `screen`, and `rtcp` return `400`).
+- **Authentication:** send the durable owner API token in `Authorization: Bearer`.
+  Session and rider tokens get `403`. `?token=` never authenticates (`401`
+  alone; ignored if a valid Bearer header is also present). If `Origin` is
+  present, it must be a literal loopback IP (`http://127.0.0.1:<port>` or
+  `[::1]`); foreign or `null` origins get `403 origin_not_allowed`.
+- **Methods:** `OPTIONS` runs CORS preflight; `HEAD` enters the handler and
+  returns `403`/`400`/`405`/`501` with an empty body; other methods get `405`
+  with an `Allow` header (`401` first if unauthenticated, `403` for riders).
+- **Frames:** binary only, 1 byte to 1 MiB (1,048,576 bytes). One WebSocket
+  message is one lane frame with no added header. Empty binary closes `1007`,
+  text closes `1003`, and messages over 1 MiB close `1002`.
+- **Delivery contract:**
+  - The daemon never drops a frame to make room. When a queue is full it stops
+    reading and lets TCP / QUIC slow the sender down.
+  - Frames are in order while one peer stream lives. When a stream is replaced,
+    frames can **repeat, arrive out of order, or be lost**. At most the last
+    256 frames or 256 KiB are replayed (or one larger frame).
+  - There is no delivery receipt. Applications that need exact delivery must
+    number and acknowledge their own frames.
+  - Frames sent before the peer attaches can be lost with no error. Each side
+    must **repeat** a small hello (for example every second) until the other
+    side answers, and send bulk data only after that.
+  - After a reconnect, a client can receive replayed frames from the previous
+    session.
+  - **Client close:** the daemon stops peer-to-client delivery (discarding
+    unwritten inbound frames) and drains client frames it already read for at
+    most 30 s, then releases the lane and permit and echoes the client's Close
+    code. Frames still unsent when the 30 s cap expires are lost. Close is not a
+    delivery receipt: wait for peer acknowledgement before closing if delivery
+    matters. Bad client messages (`1002`, `1003`, `1007`) follow the same drain
+    rule, so the close code can arrive up to 30 s later.
+  - **Daemon close** (`1001`, `1008`, `1011`, `1013`): ends at once (including
+    any active drain), discarding up to 3 client frames and any queued peer
+    frames.
+  - **Slow consumers:** a WebSocket write taking 3 s closes `1013` before the
+    peer's 5 s stream-replacement bound triggers silent loss. A client that
+    keeps reading continuously below ~32 KB/s behind a full queue can still
+    lose frames silently.
+- **Sessions, limits, and interactions:** one session per peer machine (`409
+  media_busy`), 16 concurrent sessions per daemon (`429 session_limit`), no idle
+  timeout. Worst-case memory across 16 sessions is about 224 MiB (up to 464 MiB
+  with hostile trusted peers). Sessions are not listed in `GET /ws/sessions` and
+  payloads never enter DM history. The route shares `StreamType::Data` (`0x24`)
+  with `GET /calls/:id/media?type=data`: a second attach in either order gets
+  `409 media_busy`, and a call's `type=data` socket on one peer connects to a
+  `/ws/webrtc` session on the other (the call side still drops oldest frames
+  when full).
+- **Client advice:**
+  - WebSocket pings wait behind unread data while the peer is slow; use a long
+    ping timeout or none.
+  - Because the daemon drains buffered frames for up to 30 s on client Close, a
+    client that sends Close may wait up to 30 s for the echoed Close reply; set
+    your WebSocket library's close-handshake timeout accordingly.
+  - After a daemon restart, a trusted peer can be admitted via stored evidence
+    before its network announcement arrives; sends retry until it announces or
+    close with `1013`.
+  - After a clean close received by the client, the lane and permit are already
+    free and an immediate reconnect succeeds. After an abrupt disconnect, a
+    quick reconnect can get `409 media_busy` briefly; retry.
+
+| Status | `reason` | Meaning |
+|---|---|---|
+| 101 | — | Upgraded; the local lane is reserved (does not prove the peer is attached or reachable) |
+| 400 | — | Missing or invalid `peer`, `peer` is this agent, `type` is not `data`, or invalid upgrade headers |
+| 401 | — | No valid bearer token (middleware) |
+| 403 | — | Session or rider token |
+| 403 | `origin_not_allowed` | `Origin` is not a literal loopback IP |
+| 403 | `revoked`, `not_verified`, `untrusted`, `not_in_connect_acl` | Peer fails the media gates |
+| 405 | — | Unsupported HTTP method (with `Allow` header; `HEAD` enters the handler) |
+| 409 | `media_busy` | Data lane with this peer machine is already held (by `/ws/webrtc`, a call `type=data`, or a co-resident agent) |
+| 426 | — | Connection cannot be upgraded |
+| 429 | `session_limit` | 16 concurrent `/ws/webrtc` sessions are already open |
+| 501 | `voice_not_built` | Daemon built without the `voice` feature |
+| 503 | — | Lane setup failed, or daemon is shutting down |
+
+| Bound | Value | Result |
+|---|---|---|
+| Client to peer, no furthest-offset progress | 30 s | `1013` "peer not reachable" |
+| Client to peer, one frame in total | 11 min | `1013` "peer not reachable" |
+| Client to peer, drain after client close or write error | 30 s | Remaining frames lost |
+| Peer to client, one WebSocket write | 3 s | `1013` "slow consumer" |
+| Sessions | 1 per peer machine; 16 per daemon | `409 media_busy`; `429 session_limit` |
+
+| Close code | Meaning |
+|---|---|
+| 1001 | Daemon shutting down |
+| 1002 | Message unreadable or larger than 1 MiB |
+| 1003 | Message was not binary |
+| 1007 | Binary frame was empty |
+| 1008 | Peer no longer passes the media gates (checked on revocation and every second) |
+| 1011 | Media link closed |
+| 1013 | Peer not reachable (outbound stall/ceiling) or slow consumer (client write bound) |
+
+CLI helper: `x0x ws webrtc <PEER> [--type data]` prints the URL without opening
+a socket or printing the API token (`https://` becomes `wss://`):
+
+```text
+WebSocket URL: ws://<host>/ws/webrtc?peer=<PEER>&type=data
+Authorization: Bearer <api-token>
+```
+
+```json
+{"ok":true,"url":"ws://<host>/ws/webrtc?peer=<PEER>&type=data","protocol":"ws"}
+```
 
 `/ws` and `/ws/direct` accept the durable API token or a session token. A
 rider bearer token gets `403` before the upgrade, with
@@ -6332,7 +6450,11 @@ parameter.
   carry media at the same time. The media wire names a type but no call, so one
   type can be open only once for each peer machine. A second attach gets
   `409 media_busy`. Both sides must attach with the same `type`; a stream for a
-  type that is not open is reset.
+  type that is not open is reset. The `data` lane (`0x24`) is shared with
+  `GET /ws/webrtc`: holding it on either route makes the other return
+  `409 media_busy`, and a call's `type=data` socket on one peer will connect to
+  a `/ws/webrtc` session on the other (the call side still drops its oldest
+  frames when its queue is full).
 - **Audio-only calls:** `video` and `screen` can be opened on any accepted call,
   so an application can add them during the call. Nothing is captured or shown
   unless an application on that side opens the type.
@@ -6617,11 +6739,11 @@ All diagnostics endpoints require the normal local daemon bearer token and retur
 |---|---|---|---|
 | GET | `/diagnostics/connectivity` | `x0x diagnostics connectivity` | ant-quic NodeStatus snapshot (UPnP/PCP/NAT-PMP port mapping, NAT, relay, mDNS, per-peer transport with a [60 s loss window](#packet-loss-window), and additive `migration` counters for `AQPM` v1 + `0x50C6` relay-to-direct migration) |
 | GET | `/diagnostics/ack` | `x0x diagnostics ack` | ACK-v2 per-stage latency buckets and outcome counters |
-| GET | `/diagnostics/gossip` | `x0x diagnostics gossip` | PubSub drop-detection counters (publish/deliver deltas), with the per-topic and per-peer collections [paged](#paging-of-get-diagnosticsgossip), plus Leaf/Full participation (`participation.mode`, `passthrough_refresh_runs`, C0 `relay_bytes` = non-subscribed forward excluding own publishes, `epidemic_forward_bytes` / `_msgs` = EAGER forwards of other nodes' messages, `own_publish_bytes` / `_msgs` = EAGER sends of this node's own messages on any topic, `repair_bytes` / `_msgs` = IHAVE, IWANT, anti-entropy, GRAFT, PRUNE and EAGER repair replies, `unsubscribed_refused_frames`; see [the C0 gate](380-c0-soak-gate.md) for the accuracy of the split), plus [experimental named egress meters](504-slice1-experimental.md) (`subscribed_topics`, `outbound_by_topic_named`, `egress_budget` — including live `leaf_egress_soft_bytes_per_sec` / `leaf_egress_hard_bytes_per_sec` / `leaf_egress_burst_bytes`, `auto_promoted_budget` (bool, true when auto-promotion installed the `256/512 KiB/s` `shed_normal` budget), effective `egress_budget.byte_policy`, the #1964 `egress_budget.sustained_hard_exceeded` warning object (null unless the hard budget stayed exceeded for `sustained_threshold_secs`), requested `byte_policy_requested`, and sg's `egress_budget.leaf_egress` snapshot with `shed_suppressed`), plus the first-class Leaf-egress summary (#945, ADR-0078 precondition) `leaf_egress` — `byte_policy` (the effective, sg-accepted policy), `applies_to_leaf`, `soft_exceeded` / `hard_exceeded` (EgressMeter exceed-sample counters), `subscribed_outbound_bytes_per_sec_60s`, `epidemic_forward_bytes` / `epidemic_forward_msgs` (the forward totals from `participation`), and `leaf_egress_snapshot` (the sg snapshot, with `by_topic_and_purpose` paged) — plus inbound attribution (`inbound_by_topic`, keys documented in [diagnostics.md](diagnostics.md#inbound-by-topic-counters-674)), plus `inbound_hop_local_control.{frames,bytes}` (SG hop-local control frames that `inbound_by_topic` skips) and `wave2` (saorsa-gossip Wave 2 counters, including `unsigned_control_batches_sent` / `_received`, `unsigned_control_bytes_sent` / `_received` and `v3_egress_skipped_legacy`; see [diagnostics.md](diagnostics.md#wave-2-counters-2487)), plus #2468 `wave2_negotiation` (`confirmed_wave2_sessions`, `connected_peers`, `confirmed_share`, `per_peer_available`) and `caps_churn` (`inbound` caps class, `outbound` per caps topic), plus [#1170 per-kind efficiency counters](diagnostics.md#per-kind-efficiency-counters-1170--track-e-m1) (`per_kind.current` and `per_kind.last_completed`, each with `since_ts`, `window_secs`, `kinds.<kind>.{bus_dispatched,bus_dropped,delivered,published}`, and `health.bus_pressure_kinds`; `last_completed` is null until the first rotation), plus [#288 soak instrumentation](diagnostics.md#soak-instrumentation-288): `uptime_secs`, `inner_envelope_verify.{count,failed,total_ns}`, `dispatcher.<lane>.over_100ms_count`, plus ADR 0115 `identity_authority` — `identity_announce_unauthenticated`, `activation_bundle_owner_unauthenticated`, `revocation_future_dropped`, `revocation_stranger_self_held` (#1863: held self-revocations of strangers, not published again) and `quarantine.{enabled,started_at,pending_records,pending_bundles,lapsed}`, plus #1964 `storm_control.machine_announce_v3.{forwarded,forwarded_content_change,deliver_only_rate_limited,deliver_only_not_newer,deliver_only_stale,dropped_forged,forwarded_undecodable,table_full}` (process-wide relay verdicts on `x0x.machine.announce.v3`), plus `participation.auto_promote_public` (bool, config), `participation.auto_promoted` (bool, true when currently auto-promoted), `participation.auto_promote_blocked_reason` (nullable string, `null` when not blocked; e.g. `"site_peer_lower_machine_id"` when a co-located site peer has a lower eligible `MachineId`, or a failure reason when the promoted `shed_normal` egress budget or community relay could not be installed), `participation.site_promoter_elected` (bool, true when elected as the sole auto-promoter for the local site), plus `leaf_protocol` — `capability_advertised` (bool), `active_leaf_subscribers` (usize), `attached_filter_relays` (usize), `suppressing_global_relay` (bool), `push_forwarded`, `push_send_failed`, `push_skipped_no_direct` (raw-QUIC-only pushes skipped because the Leaf had no live direct connection, #2487), `push_dropped_full`, `push_received`, `push_deduped`, `lightpush_admitted`, `lightpush_rejected`, plus [`bandwidth`](diagnostics.md#bandwidth-counters) (scheduled traffic by class, trigger and signer role) |
+| GET | `/diagnostics/gossip` | `x0x diagnostics gossip` | PubSub drop-detection counters (publish/deliver deltas), with the per-topic and per-peer collections [paged](#paging-of-get-diagnosticsgossip), plus Leaf/Full participation (`participation.mode`, `passthrough_refresh_runs`, C0 `relay_bytes` = non-subscribed forward excluding own publishes, `epidemic_forward_bytes` / `_msgs` = EAGER forwards of other nodes' messages, `own_publish_bytes` / `_msgs` = EAGER sends of this node's own messages on any topic, `repair_bytes` / `_msgs` = IHAVE, IWANT, anti-entropy, GRAFT, PRUNE and EAGER repair replies, `unsubscribed_refused_frames`; see [the C0 gate](380-c0-soak-gate.md) for the accuracy of the split), plus [experimental named egress meters](504-slice1-experimental.md) (`subscribed_topics`, `outbound_by_topic_named`, `egress_budget` — including live `leaf_egress_soft_bytes_per_sec` / `leaf_egress_hard_bytes_per_sec` / `leaf_egress_burst_bytes`, `auto_promoted_budget` (bool, true when auto-promotion installed the `256/512 KiB/s` `shed_normal` budget), effective `egress_budget.byte_policy`, the #1964 `egress_budget.sustained_hard_exceeded` warning object (null unless the hard budget stayed exceeded for `sustained_threshold_secs`), requested `byte_policy_requested`, and sg's `egress_budget.leaf_egress` snapshot with `shed_suppressed`), plus the first-class Leaf-egress summary (#945, ADR-0078 precondition) `leaf_egress` — `byte_policy` (the effective, sg-accepted policy), `applies_to_leaf`, `soft_exceeded` / `hard_exceeded` (EgressMeter exceed-sample counters), `subscribed_outbound_bytes_per_sec_60s`, `epidemic_forward_bytes` / `epidemic_forward_msgs` (the forward totals from `participation`), and `leaf_egress_snapshot` (the sg snapshot, with `by_topic_and_purpose` paged) — plus inbound attribution (`inbound_by_topic`, keys documented in [diagnostics.md](diagnostics.md#inbound-by-topic-counters-674)), plus `inbound_hop_local_control.{frames,bytes}` (SG hop-local control frames that `inbound_by_topic` skips) and `wave2` (saorsa-gossip Wave 2 counters, including `unsigned_control_batches_sent` / `_received`, `unsigned_control_bytes_sent` / `_received` and `v3_egress_skipped_legacy`; see [diagnostics.md](diagnostics.md#wave-2-counters-2487)), plus #2468 `wave2_negotiation` (`confirmed_wave2_sessions`, `connected_peers`, `confirmed_share`, `per_peer_available`) and `caps_churn` (`inbound` caps class, `outbound` per caps topic), plus [#1170 per-kind efficiency counters](diagnostics.md#per-kind-efficiency-counters-1170--track-e-m1) (`per_kind.current` and `per_kind.last_completed`, each with `since_ts`, `window_secs`, `kinds.<kind>.{bus_dispatched,bus_dropped,delivered,published}`, and `health.bus_pressure_kinds`; `last_completed` is null until the first rotation), plus [#288 soak instrumentation](diagnostics.md#soak-instrumentation-288): `uptime_secs`, `inner_envelope_verify.{count,failed,total_ns}`, `dispatcher.<lane>.over_100ms_count`, plus ADR 0115 `identity_authority` — `identity_announce_unauthenticated`, `activation_bundle_owner_unauthenticated`, `revocation_future_dropped`, `revocation_stranger_self_held` (#1863: held self-revocations of strangers, not published again) and `quarantine.{enabled,started_at,pending_records,pending_bundles,lapsed}`, plus #1964 `storm_control.machine_announce_v3.{forwarded,forwarded_content_change,deliver_only_rate_limited,deliver_only_not_newer,deliver_only_stale,dropped_forged,forwarded_undecodable,table_full}` (process-wide relay verdicts on `x0x.machine.announce.v3`), plus `participation.auto_promote_public` (bool, config), `participation.auto_promoted` (bool, true when currently auto-promoted), `participation.auto_promote_blocked_reason` (nullable string, `null` when not blocked; e.g. `"site_peer_lower_machine_id"` when a co-located site peer has a lower eligible `MachineId`, or a failure reason when the promoted `shed_normal` egress budget or community relay could not be installed), `participation.site_promoter_elected` (bool, true when elected as the sole auto-promoter for the local site), plus `leaf_protocol` — `capability_advertised` (bool), `active_leaf_subscribers` (usize), `attached_filter_relays` (usize), `suppressing_global_relay` (bool), `push_forwarded`, `push_send_failed`, `push_skipped_no_direct` (raw-QUIC-only pushes skipped because the Leaf had no live direct connection, #2487), `push_dropped_full`, `push_received`, `push_deduped`, `lightpush_admitted`, `lightpush_rejected`, plus [`bandwidth`](diagnostics.md#bandwidth-counters) (scheduled traffic by class, trigger and signer role), plus #2872 `group_delivery` (`mode` and the [roster delivery counters](diagnostics.md#group-delivery-counters-2872)) |
 | GET | `/diagnostics/transport` | `x0x diagnostics transport` | Transport connection accounting (zombie-connection hunt, #368) |
 | GET | `/diagnostics/dm` | `x0x diagnostics dm [--agent <id>]` | Bounded local per-peer digest observations plus direct-message send/receive counters, per-peer health, bounded per-recipient strict durable-send records (`durable_sends`, up to 32 recipients, each with `recipient`, `outcome`, stage timers, `budget_stage`, and, when known, `request_id` and the `/direct/send` `logical_id`), per-peer `gossip_ack_ms_recent` (total ACK wait per send of the last 16 successful durable gossip-inbox sends, telemetry only) and `gossip_ack_ms_p95` (#2378), the latest strict durable-send record of any kind including refusals (`last_durable_send`, with `recipient`, `outcome`, and stage timers), recipient ACK-publish diagnostics (`last_ack_publish_ms`, `stats.ack_publish_route_failed`), capability-advert freshness pre-check counter (`caps_advert_prefiltered_stale`, #674) |
 | GET | `/diagnostics/groups` | `x0x diagnostics groups` | Per-group ingest counters, listener state, and drop buckets |
-| GET | `/diagnostics/state-sync` | `x0x diagnostics state-sync` | Cumulative local counters for currently open KV stores. `stores` is keyed by local store topic and includes `requests_sent`, `request_seal_failed`, `requests_received`, `requests_answered`, `retained_pages_served`, `refused_store_full_serves` (retained-image serves refused because the holder's canonical image is already past the 16 MiB hard limit; #1970), `incoming_record_merges`, `refused_store_full_merges` (incoming group merges, delta or retained image, refused because the merged image would pass that limit; #1970), `incomplete_retained_images_pruned` (paged retained images discarded after the inflight TTL), `digest_beacons_sent` (post-convergence sealed-plane digest beacons published; #1117), `digest_beacon_divergences` (peer beacons that disagreed with local state and re-armed the bounded repair tail), `digest_beacon_wakes_deferred` (divergent peer beacons whose wake was deferred: by the gate — pair suppression, the per-author rate cap, or the per-group wake budget; #1601 — or by the image back-off for the beacon's author, including a second OR-Set-matching beacon in one back-off window; #1970, #2110; added to `digest_beacon_divergences` it gives the store's total divergence pressure), and fixed rejection buckets: `rejected_verify`, `rejected_unauthorized_request`, `rejected_unauthorized_control`, `rejected_authorization_version`, `rejected_cooldown`, `rejected_no_retained`, `rejected_other`. Verify includes malformed or unverifiable control messages of any kind; authorization-version failures may have an unknown message type. On mixed-version fleets, `rejected_verify` also rises about once per sealed sender per 30 s while an older peer skips the additive #1117 beacon variant. `incoming_record_merges` includes live main-topic records and receives on any local role, and is not tied to a state request. Counters reset on store close or process restart; snapshots are approximate and contain no keys or payloads. |
+| GET | `/diagnostics/state-sync` | `x0x diagnostics state-sync` | Cumulative local counters for currently open KV stores. `stores` is keyed by local store topic and includes `requests_sent`, `request_seal_failed`, `requests_received`, `requests_answered`, `retained_pages_served`, `refused_store_full_serves` (retained-image serves refused because the holder's canonical image is already past the 16 MiB hard limit; #1970), `incoming_record_merges`, `refused_store_full_merges` (incoming group merges, delta or retained image, refused because the merged image would pass that limit; #1970), `incomplete_retained_images_pruned` (paged retained images discarded after the inflight TTL), `digest_beacons_sent` (post-convergence sealed-plane digest beacons published; #1117), `digest_beacon_divergences` (peer beacons that disagreed with local state and re-armed the bounded repair tail), `digest_beacon_wakes_deferred` (divergent peer beacons whose wake was deferred: by the gate — pair suppression, the per-author rate cap, or the per-group wake budget; #1601 — or by the image back-off for the beacon's author, including a second OR-Set-matching beacon in one back-off window; #1970, #2110; added to `digest_beacon_divergences` it gives the store's total divergence pressure), and fixed rejection buckets: `rejected_verify`, `rejected_unauthorized_request`, `rejected_unauthorized_control`, `rejected_authorization_version`, `rejected_cooldown`, `rejected_no_retained`, `rejected_other`. Verify includes malformed or unverifiable control messages of any kind; authorization-version failures may have an unknown message type. On mixed-version fleets, `rejected_verify` also rises about once per sealed sender per 30 s while an older peer skips the additive #1117 beacon variant. `incoming_record_merges` includes live main-topic records and receives on any local role, and is not tied to a state request. Counters reset on store close or process restart; snapshots are approximate and contain no keys or payloads. Each store also has a `delivery` object (`state`, `path`, `roster_members`, `admitted_connected`, `without_binding`); see [diagnostics.md](diagnostics.md#group-delivery-counters-2872). |
 | GET | `/diagnostics/exec` | `x0x diagnostics exec` | Remote exec counters, warnings, active sessions, and ACL summary |
 | GET | `/diagnostics/connect` | `x0x diagnostics connect` | Connect-ACL policy summary and stream allow/deny counters |
 | GET | `/diagnostics/ws` | `x0x diagnostics ws` | WebSocket outbound-queue health: capacity and drop/slow-consumer-close counters |

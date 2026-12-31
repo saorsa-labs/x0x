@@ -216,18 +216,113 @@ async fn url_instance_with_token_none_never_reads_local_api_token_file() {
 
 #[tokio::test]
 async fn default_and_named_instances_read_port_and_token_from_data_dir() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[cfg(unix)]
+    let dir = tempfile::Builder::new()
+        .prefix("x0x")
+        .tempdir_in("/tmp")
+        .unwrap_or_else(|_| tempfile::tempdir().expect("tempdir"));
+    #[cfg(not(unix))]
     let dir = tempfile::tempdir().expect("tempdir");
-    let (base, rx, handle) =
-        spawn_one_shot_server("200 OK", "application/json", br#"{"ok":true}"#).await;
+    // TCP trap listener on api.port: Named instance must NOT touch it.
+    let trap = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("trap");
+    let trap_addr = trap.local_addr().expect("addr");
+    let base = format!("http://{trap_addr}");
+    let trap_hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let trap_hit_bg = std::sync::Arc::clone(&trap_hit);
+    let trap_task = tokio::spawn(async move {
+        if trap.accept().await.is_ok() {
+            trap_hit_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
 
     let alice_dir = dir.path().join("x0x-alice");
     std::fs::create_dir_all(&alice_dir).expect("mkdir");
-    std::fs::write(
-        alice_dir.join("api.port"),
-        format!("{}\n", base.trim_start_matches("http://")),
-    )
-    .expect("write port");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&alice_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700");
+    }
+    std::fs::write(alice_dir.join("api.port"), format!("{trap_addr}\n")).expect("write port");
     std::fs::write(alice_dir.join("api-token"), "alice-file-token\n").expect("write token");
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    #[cfg(unix)]
+    let handle = {
+        use std::os::unix::fs::PermissionsExt;
+        let sock_path = alice_dir.join("api.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind api.sock");
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod");
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.expect("read");
+            let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let headers: Vec<(String, String)> = raw
+                .split("\r\n")
+                .skip(1)
+                .take_while(|l| !l.is_empty())
+                .filter_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    Some((k.trim().to_ascii_lowercase(), v.trim().to_string()))
+                })
+                .collect();
+            let _ = tx.send(headers);
+            let body = br#"{"ok":true}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.expect("write head");
+            stream.write_all(body).await.expect("write body");
+            let _ = stream.shutdown().await;
+        })
+    };
+
+    #[cfg(windows)]
+    let handle = {
+        let Ok(x0x_client::LocalEndpoint::Pipe(pipe_name)) =
+            x0x_api::local_endpoint::local_api_endpoint(&alice_dir)
+        else {
+            panic!("expected Windows pipe endpoint");
+        };
+        let mut server = x0x_api::local_endpoint::with_api_pipe_security_attributes(|sa| unsafe {
+            tokio::net::windows::named_pipe::ServerOptions::new()
+                .first_pipe_instance(true)
+                .reject_remote_clients(true)
+                .create_with_security_attributes_raw(&pipe_name, sa)
+        })
+        .expect("create pipe");
+        tokio::spawn(async move {
+            server.connect().await.expect("accept pipe");
+            let mut buf = vec![0u8; 4096];
+            let n = server.read(&mut buf).await.expect("read");
+            let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let headers: Vec<(String, String)> = raw
+                .split("\r\n")
+                .skip(1)
+                .take_while(|l| !l.is_empty())
+                .filter_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    Some((k.trim().to_ascii_lowercase(), v.trim().to_string()))
+                })
+                .collect();
+            let _ = tx.send(headers);
+            let body = br#"{"ok":true}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            server.write_all(resp.as_bytes()).await.expect("write head");
+            server.write_all(body).await.expect("write body");
+            let _ = server.flush().await;
+        })
+    };
 
     let client = Client::for_instance_in(Instance::Named("alice"), dir.path()).expect("client");
     assert_eq!(client.base_url(), base);
@@ -237,9 +332,8 @@ async fn default_and_named_instances_read_port_and_token_from_data_dir() {
         .expect("get status");
     assert_eq!(resp.status, 200);
 
-    let captured = rx.await.expect("captured");
-    let auth = captured
-        .headers
+    let headers = rx.await.expect("captured");
+    let auth = headers
         .iter()
         .find(|(k, _)| k == "authorization")
         .map(|(_, v)| v.as_str());
@@ -252,6 +346,11 @@ async fn default_and_named_instances_read_port_and_token_from_data_dir() {
     } else {
         assert!(auth.is_some());
     }
+    assert!(
+        !trap_hit.load(std::sync::atomic::Ordering::SeqCst),
+        "Instance::Named must use the local socket/pipe, not TCP"
+    );
+    trap_task.abort();
     handle.await.expect("server");
 }
 

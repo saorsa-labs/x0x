@@ -2612,6 +2612,18 @@ pub const ENDPOINTS: &[EndpointDef] = &[
     },
     EndpointDef {
         method: Method::Get,
+        path: "/ws/webrtc",
+        cli_name: "ws webrtc",
+        description: "Owner-only raw binary WebRtcV1 data lane to one peer (no call; not WebRTC signalling)",
+        category: "websocket",
+        request: RequestSpec::Fields(&[
+            RequestField::query("peer", true),
+            RequestField::query("type", false),
+        ]),
+        retry_safe: true,
+    },
+    EndpointDef {
+        method: Method::Get,
         path: "/ws/sessions",
         cli_name: "ws sessions",
         description: "List WebSocket sessions",

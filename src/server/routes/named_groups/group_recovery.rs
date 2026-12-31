@@ -21070,16 +21070,15 @@ mod tests {
 
         let published = state.group_roster_gossip_lock.lock().await.clone();
         let agents_of = |stable: &str| {
-            published
-                .get(stable)
-                .cloned()
-                .flatten()
-                .map(|(published_stable, topic, agents)| {
-                    let mut agents: Vec<_> =
-                        agents.iter().map(|a| hex::encode(a.as_bytes())).collect();
-                    agents.sort();
-                    (published_stable, topic, agents)
-                })
+            published.get(stable).cloned().flatten().map(|roster| {
+                let mut agents: Vec<_> = roster
+                    .active_agents
+                    .iter()
+                    .map(|a| hex::encode(a.as_bytes()))
+                    .collect();
+                agents.sort();
+                (roster.stable_group_id, roster.metadata_topic, agents)
+            })
         };
         let sorted = |record: &GroupInfo| {
             let mut agents: Vec<_> = record

@@ -312,24 +312,154 @@ async fn a_cancelled_next_loses_nothing() {
 
 #[tokio::test]
 async fn reconnect_follows_a_restarted_daemon_to_its_new_port() {
-    let old = serve(vec![Script::Close(String::new())]).await;
-    let new = serve(vec![Script::Hold(String::new())]).await;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[cfg(unix)]
+    let data = tempfile::Builder::new()
+        .prefix("x0x")
+        .tempdir_in("/tmp")
+        .unwrap_or_else(|_| tempfile::tempdir().unwrap());
+    #[cfg(not(unix))]
     let data = tempfile::tempdir().unwrap();
     let instance = data.path().join("x0x");
     std::fs::create_dir(&instance).unwrap();
-    std::fs::write(instance.join("api.port"), old.addr.to_string()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&instance, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::write(instance.join("api.port"), "127.0.0.1:18001").unwrap();
+
+    #[cfg(unix)]
+    let (closed_rx, srv1, sock_path) = {
+        use std::os::unix::fs::PermissionsExt;
+        let sock_path = instance.join("api.sock");
+        let listener1 = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv1 = tokio::spawn(async move {
+            let (mut stream, _) = listener1.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            let _ = stream.shutdown().await;
+            drop(listener1);
+            let _ = closed_tx.send(());
+        });
+        (closed_rx, srv1, sock_path)
+    };
+
+    #[cfg(windows)]
+    let (closed_rx, srv1, pipe_name) = {
+        let Ok(x0x_client::LocalEndpoint::Pipe(pipe_name)) =
+            x0x_api::local_endpoint::local_api_endpoint(&instance)
+        else {
+            panic!("expected Windows pipe endpoint");
+        };
+        let mut server1 = x0x_api::local_endpoint::with_api_pipe_security_attributes(|sa| unsafe {
+            tokio::net::windows::named_pipe::ServerOptions::new()
+                .first_pipe_instance(true)
+                .reject_remote_clients(true)
+                .create_with_security_attributes_raw(&pipe_name, sa)
+        })
+        .unwrap();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv1 = tokio::spawn(async move {
+            server1.connect().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = server1.read(&mut buf).await;
+            let _ = server1
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            let _ = server1.flush().await;
+            drop(server1);
+            let _ = closed_tx.send(());
+        });
+        (closed_rx, srv1, pipe_name)
+    };
+
     let client =
         DaemonClient::new_in(None, None, Some("secret"), data.path(), OutputFormat::Json).unwrap();
     let mut stream = client
         .subscribe_events(EventStreamOptions::default())
         .await
         .unwrap();
-    std::fs::write(instance.join("api.port"), new.addr.to_string()).unwrap();
+    closed_rx.await.unwrap();
+    let _ = srv1.await;
+
+    // Second daemon instance: replaces socket/pipe and updates api.port (Host header).
+    std::fs::write(instance.join("api.port"), "127.0.0.1:18002").unwrap();
+    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<String>();
+
+    #[cfg(unix)]
+    let srv2 = {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::remove_file(&sock_path);
+        let listener2 = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener2.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let _ = seen_tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+                .await;
+            std::future::pending::<()>().await;
+        })
+    };
+
+    #[cfg(windows)]
+    let srv2 = tokio::spawn(async move {
+        // Recreating with `first_pipe_instance(true)` returns ERROR_ACCESS_DENIED (5)
+        // until the client stream observes EOF and drops its old NamedPipeClient handle.
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        let mut server2 = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match x0x_api::local_endpoint::with_api_pipe_security_attributes(|sa| unsafe {
+                    tokio::net::windows::named_pipe::ServerOptions::new()
+                        .first_pipe_instance(true)
+                        .reject_remote_clients(true)
+                        .create_with_security_attributes_raw(&pipe_name, sa)
+                }) {
+                    Ok(server) => return server,
+                    Err(err) if err.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
+                        tokio::task::yield_now().await;
+                    }
+                    Err(err) => panic!("recreate pipe {pipe_name}: {err}"),
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out recreating pipe {pipe_name}"));
+        server2.connect().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let n = server2.read(&mut buf).await.unwrap_or(0);
+        let _ = seen_tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+        let _ = server2
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+            .await;
+        let _ = server2.flush().await;
+        std::future::pending::<()>().await;
+    });
+
     assert_eq!(
         next(&mut stream).await,
         StreamItem::Resync(Resync::Reconnected)
     );
-    assert_eq!(new.paths(), ["/events"]);
+    let req2 = seen_rx.await.unwrap();
+    assert!(req2.starts_with("GET /events HTTP/1.1\r\n"), "{req2}");
+    assert!(
+        req2.to_ascii_lowercase().contains("host: 127.0.0.1:18002"),
+        "Host header must reflect updated api.port: {req2}"
+    );
+    srv2.abort();
 }
 
 #[tokio::test]

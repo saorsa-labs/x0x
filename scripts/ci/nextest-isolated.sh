@@ -57,4 +57,8 @@ esac
 case $(<"$scratch/binaries.json") in
   *h_s3_home_released*) bash scripts/ci/prepare-released-h-s3-home.sh ;;
 esac
+# group_roster_delivery_released (#2872) runs the published v0.73.0 daemon.
+case $(<"$scratch/binaries.json") in
+  *group_roster_delivery_released*) bash scripts/ci/prepare-v073-pinned.sh ;;
+esac
 X0X_CUSTODY_SCRATCH="$scratch" python3 scripts/ci/isolated-runtime.py python3 scripts/ci/nextest-reuse.py run "$scratch" "$@"

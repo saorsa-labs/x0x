@@ -6,6 +6,10 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::net::TcpListener;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
@@ -21,12 +25,18 @@ struct Computer {
 
 impl Computer {
     fn new() -> Self {
+        #[cfg(unix)]
+        let temp = tempfile::Builder::new()
+            .prefix("x0x")
+            .tempdir_in("/tmp")
+            .unwrap_or_else(|_| tempfile::tempdir().unwrap());
+        #[cfg(not(unix))]
         let temp = tempfile::tempdir().unwrap();
         let computer = Self {
-            home: temp.path().join("home"),
-            x0x_home: temp.path().join("x0x-home"),
-            xdg_data: temp.path().join("xdg-data"),
-            empty_bin: temp.path().join("bin"),
+            home: temp.path().join("h"),
+            x0x_home: temp.path().join("xh"),
+            xdg_data: temp.path().join("xd"),
+            empty_bin: temp.path().join("b"),
             _temp: temp,
         };
         for dir in [&computer.home, &computer.x0x_home, &computer.empty_bin] {
@@ -48,8 +58,8 @@ impl Computer {
             .expect("run x0x")
     }
 
-    /// Enrol `label` on disk and point the CLI at `daemon`.
-    fn enrol(&self, label: &str, daemon: &TcpListener) {
+    /// Enrol `label` on disk and point the CLI at `daemon` (plus Unix socket listeners on Unix).
+    fn enrol(&self, label: &str, daemon: &TcpListener) -> Vec<UnixListenerGuard> {
         let dir = self.x0x_home.join("harnesses").join(label);
         std::fs::create_dir_all(&dir).unwrap();
         let state = json!({
@@ -68,18 +78,47 @@ impl Computer {
         std::fs::write(dir.join("state.json"), state.to_string()).unwrap();
         std::fs::write(dir.join("rider.token"), "test-rider-token\n").unwrap();
         let addr = daemon.local_addr().unwrap();
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut guards = Vec::new();
         for root in [
             self.xdg_data.join("x0x"),
             self.home.join("Library/Application Support/x0x"),
         ] {
             std::fs::create_dir_all(&root).unwrap();
+            #[cfg(unix)]
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
             std::fs::write(root.join("api.port"), format!("{addr}\n")).unwrap();
+            #[cfg(unix)]
+            {
+                let sock = root.join("api.sock");
+                let _ = std::fs::remove_file(&sock);
+                let l = UnixListener::bind(&sock).unwrap();
+                std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+                l.set_nonblocking(true).unwrap();
+                guards.push(UnixListenerGuard(l));
+            }
+        }
+        guards
+    }
+}
+
+struct UnixListenerGuard(#[cfg(unix)] UnixListener);
+
+impl UnixListenerGuard {
+    fn contacted(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.0.accept().is_ok()
+        }
+        #[cfg(not(unix))]
+        {
+            false
         }
     }
 }
 
-fn contacted(daemon: &TcpListener) -> bool {
-    daemon.accept().is_ok()
+fn contacted_any(daemon: &TcpListener, sockets: &[UnixListenerGuard]) -> bool {
+    daemon.accept().is_ok() || sockets.iter().any(UnixListenerGuard::contacted)
 }
 
 fn assert_success(output: &Output) {
@@ -99,7 +138,7 @@ fn hook_mode_inbox_exits_zero_without_contacting_the_daemon() {
     let computer = Computer::new();
     let daemon = TcpListener::bind("127.0.0.1:0").unwrap();
     daemon.set_nonblocking(true).unwrap();
-    computer.enrol("claude", &daemon);
+    let sockets = computer.enrol("claude", &daemon);
 
     for hook in [
         vec!["--mode", "claude"],
@@ -114,7 +153,10 @@ fn hook_mode_inbox_exits_zero_without_contacting_the_daemon() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(stderr.lines().count(), 1, "{stderr}");
         assert!(stderr.contains("x0x harness setup"), "{stderr}");
-        assert!(!contacted(&daemon), "{hook:?} contacted the daemon");
+        assert!(
+            !contacted_any(&daemon, &sockets),
+            "{hook:?} contacted the daemon"
+        );
     }
     assert!(!computer
         .x0x_home
@@ -159,26 +201,115 @@ async fn plain_inbox_still_reads_and_acknowledges() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let computer = Computer::new();
-    computer.enrol("claude", &listener);
-    let server = tokio::spawn(async move {
-        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-        axum::serve(listener, app).await.unwrap();
-    });
+    let sockets = computer.enrol("claude", &listener);
+    let mut servers = Vec::new();
+    #[cfg(unix)]
+    {
+        for guard in sockets {
+            let app_clone = app.clone();
+            let tokio_unix = tokio::net::UnixListener::from_std(guard.0).unwrap();
+            servers.push(tokio::spawn(async move {
+                while let Ok((stream, _)) = tokio_unix.accept().await {
+                    let svc = hyper_util::service::TowerToHyperService::new(app_clone.clone());
+                    tokio::spawn(async move {
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                            .await;
+                    });
+                }
+            }));
+        }
+    }
+    #[cfg(windows)]
+    let win_data_dir = {
+        let _ = sockets;
+        // On Windows `--data-dir` overrides both rider state and daemon endpoint lookup,
+        // so point it at `x0x_home` where `enrol` wrote `harnesses/claude/` and seed `api.port`.
+        let dir = computer.x0x_home.clone();
+        std::fs::write(
+            dir.join("api.port"),
+            format!("{}\n", listener.local_addr().unwrap()),
+        )
+        .unwrap();
+        let Ok(x0x_api::local_endpoint::LocalEndpoint::Pipe(pipe_name)) =
+            x0x_api::local_endpoint::local_api_endpoint(&dir)
+        else {
+            panic!("expected Windows pipe endpoint");
+        };
+        let app_clone = app.clone();
+        let mut server = x0x_api::local_endpoint::with_api_pipe_security_attributes(|sa| unsafe {
+            tokio::net::windows::named_pipe::ServerOptions::new()
+                .first_pipe_instance(true)
+                .reject_remote_clients(true)
+                .create_with_security_attributes_raw(&pipe_name, sa)
+        })
+        .expect("create windows mock pipe");
+        servers.push(tokio::spawn(async move {
+            loop {
+                if server.connect().await.is_err() {
+                    break;
+                }
+                let connected = server;
+                server =
+                    match x0x_api::local_endpoint::with_api_pipe_security_attributes(|sa| unsafe {
+                        tokio::net::windows::named_pipe::ServerOptions::new()
+                            .reject_remote_clients(true)
+                            .create_with_security_attributes_raw(&pipe_name, sa)
+                    }) {
+                        Ok(next) => next,
+                        Err(_) => break,
+                    };
+                let svc = hyper_util::service::TowerToHyperService::new(app_clone.clone());
+                tokio::spawn(async move {
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(connected), svc)
+                        .await;
+                });
+            }
+        }));
+        dir
+    };
 
     tokio::task::spawn_blocking(move || {
+        #[cfg(unix)]
         let peek = computer.x0x(&["harness", "inbox", "--as", "claude", "--peek"]);
+        #[cfg(windows)]
+        let peek = {
+            let dir_str = win_data_dir.to_string_lossy().into_owned();
+            computer.x0x(&[
+                "--data-dir",
+                &dir_str,
+                "harness",
+                "inbox",
+                "--as",
+                "claude",
+                "--peek",
+            ])
+        };
         assert_success(&peek);
         assert!(String::from_utf8_lossy(&peek.stdout).contains("hello inbox"));
         assert!(acks.lock().unwrap().is_empty());
 
+        #[cfg(unix)]
         let read = computer.x0x(&["harness", "inbox", "--as", "claude"]);
+        #[cfg(windows)]
+        let read = {
+            let dir_str = win_data_dir.to_string_lossy().into_owned();
+            computer.x0x(&["--data-dir", &dir_str, "harness", "inbox", "--as", "claude"])
+        };
         assert_success(&read);
         assert!(String::from_utf8_lossy(&read.stdout).contains("hello inbox"));
         assert_eq!(*acks.lock().unwrap(), [json!({"up_to_id": 7})]);
     })
     .await
     .unwrap();
-    server.abort();
+    assert!(
+        listener.accept().is_err(),
+        "plain inbox must use local socket/pipe, not TCP"
+    );
+    for s in servers {
+        s.abort();
+    }
 }
 
 #[test]

@@ -4,7 +4,7 @@
 #[cfg(target_os = "macos")]
 use crate::cli::commands::owner_unlink::{register_launchd_hooks, LaunchdHooks};
 use crate::cli::commands::user_id::{register_daemon_probes, DaemonProbes};
-use crate::lifecycle::service;
+use crate::lifecycle::{handover, service};
 use crate::server::InstanceLock;
 
 pub(crate) fn register() {
@@ -12,6 +12,8 @@ pub(crate) fn register() {
         supervisor_would_respawn: service::supervisor_would_respawn,
         live_pid: service::live_instance_x0xd_pid,
         instance_lock_held: InstanceLock::is_held,
+        request_stop: handover::request_stop_boxed,
+        wait_stopped: handover::wait_stopped_boxed,
     });
     #[cfg(target_os = "macos")]
     register_launchd_hooks(LaunchdHooks {

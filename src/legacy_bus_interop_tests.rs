@@ -2305,6 +2305,14 @@ fn prepare_measurement() -> MeasurementPreparation {
 }
 
 fn reviewed_pubsub_producer(package: &toml::Value) -> bool {
+    // crates.io 0.7.16 (opt-in per-topic peer admission filter, sg #178/#180,
+    // x0x #2872): no-op when uninstalled; when installed, refused peers are
+    // skipped before transport send. `egress.rs`, `key_cache.rs`, outbound
+    // meter definitions, and wire format are unchanged.
+    // crates.io 0.7.15 (Wave-2 handshake recovery, sg #175; reconnect PRUNE
+    // backoff, sg #177/#179): handshake retries, coalesced legacy IHAVEs, and
+    // parked PRUNE backoff can move IHAVE/EAGER attempt counts; no outbound
+    // meter definition or wire format changes.
     // crates.io 0.7.14 (RTT-aware PlumTree GRAFT timers, sg #173/#176) makes
     // GRAFT timer delays depend on peer RTT (250 ms when the transport reports
     // none), so GRAFT and repair attempt counts can move; no outbound meter
@@ -2412,10 +2420,10 @@ fn reviewed_pubsub_producer(package: &toml::Value) -> bool {
     // byte-identical to 0.5.89, which changed only payload replay refusal
     // relative to 0.5.88. Refused replays and claim changes can move
     // attempt counts without changing the meter.
-    const REGISTRY_PUBSUB_VERSION: &str = "0.7.14";
+    const REGISTRY_PUBSUB_VERSION: &str = "0.7.16";
     const REGISTRY_PUBSUB_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
     const REGISTRY_PUBSUB_SHA: &str =
-        "b84931dfd931a89d9337bf1ce5505f615e02d9eb759d92d503866ccef1763543";
+        "7e06c3037d10d298ba4b65aa6273be4b82d1f918314aaf3e6b20734dcea6ef52";
     const GIT_PUBSUB_VERSION: &str = "0.5.85";
     // SG 997abc75 supplies the reviewed meter accounting. Its descendant
     // 9258cee9 adds local delivery, cold-relay ID offers, the ant-quic
@@ -2439,7 +2447,7 @@ fn reviewed_pubsub_producer(package: &toml::Value) -> bool {
 #[test]
 fn controlled_load_producer_allowlist_is_exact() {
     let registry: toml::Value = toml::from_str(
-        "version = '0.7.14'\nsource = 'registry+https://github.com/rust-lang/crates.io-index'\nchecksum = 'b84931dfd931a89d9337bf1ce5505f615e02d9eb759d92d503866ccef1763543'",
+        "version = '0.7.16'\nsource = 'registry+https://github.com/rust-lang/crates.io-index'\nchecksum = '7e06c3037d10d298ba4b65aa6273be4b82d1f918314aaf3e6b20734dcea6ef52'",
     )
     .expect("registry fixture");
     let git_accounting: toml::Value = toml::from_str(
@@ -2495,6 +2503,18 @@ fn controlled_load_producer_allowlist_is_exact() {
     )
     .expect("replaced registry fixture");
     assert!(!reviewed_pubsub_producer(&replaced_registry));
+    // 0.7.15 was the reviewed producer before 0.7.16 and is superseded.
+    let superseded_0715: toml::Value = toml::from_str(
+        "version = '0.7.15'\nsource = 'registry+https://github.com/rust-lang/crates.io-index'\nchecksum = '64c9feb00946e97a97fbae92ee84d2789fc9ae65699e31d78e5f50ba3c557291'",
+    )
+    .expect("0.7.15 registry fixture");
+    assert!(!reviewed_pubsub_producer(&superseded_0715));
+    // 0.7.14 was the reviewed producer before 0.7.15 and is superseded.
+    let superseded_0714: toml::Value = toml::from_str(
+        "version = '0.7.14'\nsource = 'registry+https://github.com/rust-lang/crates.io-index'\nchecksum = 'b84931dfd931a89d9337bf1ce5505f615e02d9eb759d92d503866ccef1763543'",
+    )
+    .expect("0.7.14 registry fixture");
+    assert!(!reviewed_pubsub_producer(&superseded_0714));
     // 0.7.13 was the reviewed producer before 0.7.14 and is superseded.
     let superseded_0713: toml::Value = toml::from_str(
         "version = '0.7.13'\nsource = 'registry+https://github.com/rust-lang/crates.io-index'\nchecksum = '82e08e56f50398acceb0ea16d1965114a6e640da8250dc739e4cd529b6521126'",
