@@ -18891,7 +18891,10 @@ impl Agent {
                 // attempt fails the fast path and takes the X0X-0031/0033
                 // send-readiness repair (fresh dial) instead of re-sending
                 // into the same dead connection until the caller's deadline.
-                if receive_ack_timeout.is_some() && network.is_connected(&ant_peer_id).await {
+                if receive_ack_timeout.is_some()
+                    && !network::is_plane_hello_required_error(&e)
+                    && network.is_connected(&ant_peer_id).await
+                {
                     match network.disconnect(&ant_peer_id).await {
                         Ok(()) => tracing::info!(
                             target: "x0x::direct",
@@ -23305,7 +23308,7 @@ impl Agent {
                         let d = tokio::select! {
                             biased;
                             () = s.cancelled() => return Err(a),
-                            d = timeout(CONNECT_TIMEOUT, n.connect_addr(a)) => d,
+                            d = timeout(CONNECT_TIMEOUT, n.connect_bootstrap_addr(a)) => d,
                         };
                         match d {
                             Ok(Ok(pid)) => Ok((a, pid)),
@@ -23349,7 +23352,7 @@ impl Agent {
                         let d = tokio::select! {
                             biased;
                             () = s.cancelled() => return Err(a),
-                            d = timeout(CONNECT_TIMEOUT, n.connect_addr(a)) => d,
+                            d = timeout(CONNECT_TIMEOUT, n.connect_bootstrap_addr(a)) => d,
                         };
                         match d {
                             Ok(Ok(pid)) => Ok((a, pid)),
@@ -23386,7 +23389,7 @@ impl Agent {
                 let d = tokio::select! {
                     biased;
                     () = stop.cancelled() => return Err(vec![a]),
-                    d = timeout(CONNECT_TIMEOUT, net.connect_addr(a)) => d,
+                    d = timeout(CONNECT_TIMEOUT, net.connect_bootstrap_addr(a)) => d,
                 };
                 match d {
                     Ok(Ok(pid)) => Ok((a, pid)),

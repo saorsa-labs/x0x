@@ -587,10 +587,29 @@ peers, who drop it harmlessly):
 
 Until cleared, a peer is excluded from eager sets, membership keepalives,
 and CRDT sync targets, and its inbound gossip frames are dropped — the
-handshake window carries no gossip in either direction. The DM bytes
-(0x10/0x11) deliberately bypass the gate: direct messaging is
-authenticated agent-to-agent traffic, and an agent deliberately bridging
-planes is operator behaviour, not a discovery bug.
+handshake window carries no gossip in either direction. By default the DM
+bytes (0x10/0x11) bypass the gate: direct messaging is authenticated
+agent-to-agent traffic, and an agent deliberately bridging planes is
+operator behaviour, not a discovery bug.
+
+Private planes can opt in to stricter admission controls at the top level
+of the config file (#2528):
+
+- `inbound_allowlist`: 64-character hex machine IDs allowed to connect
+  inbound (outbound dials are unaffected). Non-allowlisted inbound
+  connections are disconnected immediately in the accept loop without
+  emitting `PeerConnected`.
+- `pinned_bootstrap_peers`: 64-character hex machine IDs allowed when
+  dialling configured bootstrap seed addresses.
+- `require_plane_hello = true` (requires a non-empty `network_id`): peers
+  that do not present a matching plane hello within the 10 s window are
+  never promoted to legacy-cleared, receive a plain disconnect (no
+  permanent `PolicyRejection` ban), and cannot exchange direct messages
+  (`0x10`/`0x11`) in either direction until cleared.
+
+All three keys are plane keys and must appear at the top level of the
+config file; placing them under a sub-table fails startup and
+`x0xd --check`.
 
 ### Configuration
 
