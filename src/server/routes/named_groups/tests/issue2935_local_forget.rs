@@ -185,18 +185,112 @@ async fn complete_invite_rejoin(
 ) -> Result<()> {
     let link = mint_invite(authority, group_id, Some(local_hex(joiner))).await?;
     let body = redeem_invite(joiner, link).await?;
-    assert_eq!(
-        body["join_state"], "pending_authority_commit",
-        "join_group_via_invite: {body}"
-    );
-    let join_ev = stored_join_attempt_event(joiner, stable_id);
-    let applied =
-        apply_named_group_metadata_event(authority, join_ev, joiner.agent.agent_id(), true, None)
+    match body["join_state"].as_str() {
+        Some("pending_authority_commit") => {
+            let join_ev = stored_join_attempt_event(joiner, stable_id);
+            let applied = apply_named_group_metadata_event(
+                authority,
+                join_ev,
+                joiner.agent.agent_id(),
+                true,
+                None,
+            )
             .await;
-    assert!(applied.accepted, "authority must admit valid invite joiner");
-    let add_ev = staged_join_result_event(authority, stable_id, joiner).await;
-    deliver_join_result(joiner, authority, add_ev).await;
+            assert!(applied.accepted, "authority must admit valid invite joiner");
+            let add_ev = staged_join_result_event(authority, stable_id, joiner).await;
+            deliver_join_result(joiner, authority, add_ev).await;
+        }
+        Some("active") => {
+            // Non-TreeKEM `unban_group_member` restores the member to `Active` on
+            // the authority, so a fresh invite's signed base already seats the
+            // joiner and `join_group_via_invite` persists the active seat directly.
+            assert!(
+                authority
+                    .named_groups
+                    .read()
+                    .await
+                    .get(group_id)
+                    .is_some_and(|g| g.has_active_member(&local_hex(joiner))),
+                "active join_state requires authority roster to seat joiner: {body}"
+            );
+            assert!(
+                joiner
+                    .named_groups
+                    .read()
+                    .await
+                    .get(group_id)
+                    .is_some_and(|g| g.has_active_member(&local_hex(joiner))),
+                "join_group_via_invite returned active without seating joiner locally: {body}"
+            );
+            let on_disk =
+                load_named_groups_merged(&joiner.named_groups_path, &joiner.home_suite_groups_path)
+                    .await?;
+            assert!(
+                on_disk
+                    .get(group_id)
+                    .is_some_and(|g| g.has_active_member(&local_hex(joiner))),
+                "direct active invite rejoin must be durable on disk"
+            );
+        }
+        other => panic!("unexpected join_state {other:?} from join_group_via_invite: {body}"),
+    }
     Ok(())
+}
+
+async fn shutdown_test_state(state: &Arc<AppState>) {
+    state.shutdown_started.cancel();
+    let detached = {
+        let mut guard = state
+            .detached_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.take().unwrap_or_default()
+    };
+    for task in detached {
+        task.abort();
+        let _ = task.await;
+    }
+    let attempt_tasks: Vec<tokio::task::JoinHandle<()>> = {
+        let mut attempts = state
+            .pending_join_attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        attempts
+            .drain()
+            .flat_map(|(_, mut att)| {
+                att.polls
+                    .drain(..)
+                    .chain(att.tasks.drain(..))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    for task in attempt_tasks {
+        task.abort();
+        let _ = task.await;
+    }
+    let meta_tasks: Vec<_> = state
+        .group_metadata_tasks
+        .write()
+        .await
+        .drain()
+        .map(|(_, reg)| reg.handle)
+        .collect();
+    for task in meta_tasks {
+        task.abort();
+        let _ = task.await;
+    }
+    let pub_tasks: Vec<_> = state
+        .public_message_tasks
+        .write()
+        .await
+        .drain()
+        .map(|(_, handle)| handle)
+        .collect();
+    for task in pub_tasks {
+        task.abort();
+        let _ = task.await;
+    }
 }
 
 fn clear_network_recorders(state: &AppState) {
@@ -570,6 +664,7 @@ async fn active_seat_paths_remain_unchanged() -> Result<()> {
     )
     .await?;
     assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    shutdown_test_state(&state).await;
     Ok(())
 }
 
@@ -1411,6 +1506,9 @@ async fn fork_quarantine_non_member_forgets_with_durable_refuses_session_and_cle
     let live = rejoined.get(&gid).expect("rejoined group installed");
     assert!(live.has_active_member(&member_hex));
     assert!(!live.is_fork_quarantined());
+    drop(rejoined);
+    shutdown_test_state(&member_state).await;
+    shutdown_test_state(&auth_state).await;
     Ok(())
 }
 
@@ -1571,6 +1669,8 @@ async fn banned_space_stops_listeners_authority_still_refuses_and_post_unban_rej
     complete_invite_rejoin(&auth_state, &member_state, &gid, &stable).await?;
     assert!(auth_state.named_groups.read().await[&gid].has_active_member(&member_hex));
     assert!(member_state.named_groups.read().await[&gid].has_active_member(&member_hex));
+    shutdown_test_state(&member_state).await;
+    shutdown_test_state(&auth_state).await;
     Ok(())
 }
 
@@ -2418,7 +2518,7 @@ async fn restart_and_rejoin_keep_store_files_block_restore_while_unknown_and_reo
         .entries
         .push(store_entry.clone());
 
-    let task_topic = format!("x0x.group.{gid}.tasks.board");
+    let task_topic = format!("x0x.group.{gid}.symphony.board");
     let task_binding =
         crate::server::routes::tasks::group_task_list_binding(&state, &task_topic).await;
     let task_protector = task_binding
@@ -2547,6 +2647,7 @@ async fn race_with_inflight_apply_seating_member_active_transitions_to_leave_arm
         body.get("forgotten").is_none(),
         "once in-flight apply seated us Active, DELETE must take the active Leave arm: {body}"
     );
+    shutdown_test_state(&state).await;
     Ok(())
 }
 
@@ -2790,6 +2891,8 @@ async fn forget_versus_rejoin_under_another_alias_race() -> Result<()> {
                 "no membership lock may stay held after concurrent forget vs rejoin"
             );
         }
+        shutdown_test_state(&member_state).await;
+        shutdown_test_state(&auth_state).await;
     }
     Ok(())
 }
