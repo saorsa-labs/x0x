@@ -41,17 +41,19 @@ class FakeClock:
 class FakeDaemons:
     """Three daemons on one shared state. Stores and memberships replicate at once unless told otherwise."""
 
-    def __init__(self, new_routes=False, clock=None, replicate_after=0.0, seat_after=0.0, join_answer=None, renew_answer=None,
+    def __init__(self, new_routes=False, clock=None, replicate_after=0.0, seat_after=0.0, member_seat_after=0.0, join_answer=None, renew_answer=None,
                  lose_dms=False, answers=None):
         self.new_routes = new_routes
         self.clock = clock or FakeClock()
         self.replicate_after = replicate_after
         self.seat_after = seat_after
+        self.member_seat_after = member_seat_after
         self.join_answer, self.renew_answer = join_answer, renew_answer
         self.lose_dms, self.answers = lose_dms, answers or {}
         self.history = defaultdict(list)
         self.withdrawn = set()
-        self.group_names, self.seated_at = {}, {}
+        self.forgotten = set()
+        self.group_names, self.seated_at, self.member_seated_at = {}, {}, {}
         self.stores, self.joined, self.lists = {}, {}, set()
         self.members = defaultdict(set)
         self.calls = []
@@ -65,7 +67,7 @@ class FakeDaemons:
         self.calls.append((node, method, path, body, timeout))
         if path.startswith("/history/search?q="):
             return 200, {"ok": True, "records": self.search(node, path.split("=", 1)[1])}, 0.0
-        status, js = self.answers.get((method, path)) or self.answer(node, method, path.split("?")[0], body or {})
+        status, js = self.answers.get((method, path)) or self.answer(node, method, path.split("?")[0], body or {}, token=token)
         return status, js, 0.0
 
     def search(self, node, needle):
@@ -79,7 +81,7 @@ class FakeDaemons:
             self.history[receiver].append({**row, "direction": "Inbound"})
         return 200, {"ok": True}
 
-    def answer(self, node, method, path, body):
+    def answer(self, node, method, path, body, token="durable"):
         parts = path.strip("/").split("/")
         if method == "GET" and path in ("/stores", "/task-lists", "/groups"):
             return 200, {"ok": True}
@@ -88,7 +90,7 @@ class FakeDaemons:
         if parts[0] == "task-lists":
             return self.task_list(method, parts[1:], body)
         if parts[0] == "groups":
-            return self.group(node, method, parts[1:], body)
+            return self.group(node, method, parts[1:], body, token=token)
         if parts[0] == "mls":
             return self.mls(method, parts[1:])
         if path == "/direct/send":
@@ -162,12 +164,20 @@ class FakeDaemons:
 
     def seat(self, gid, node):
         self.members[gid].add(node)
+        self.forgotten.discard((node, gid))
         self.seated_at[(gid, node)] = self.clock.now + self.seat_after
+        self.member_seated_at[(gid, node)] = self.clock.now + self.seat_after + self.member_seat_after
 
     def members_seen_by_owner(self, gid):
         return [n for n in sorted(self.members[gid]) if self.seated_at.get((gid, n), 0.0) <= self.clock.now]
 
-    def group(self, node, method, parts, body):
+    def members_seen_by(self, node, gid):
+        if node == "a":
+            return self.members_seen_by_owner(gid)
+        return [n for n in sorted(self.members[gid])
+                if (self.member_seated_at if n == node else self.seated_at).get((gid, n), 0.0) <= self.clock.now]
+
+    def group(self, node, method, parts, body, token="durable"):
         if not parts:
             gid = self.new_id("group")
             self.members[gid].add(node)
@@ -183,9 +193,13 @@ class FakeDaemons:
             self.seat(gid, node)
             return 202, {"ok": True, "status": "requested"}
         if parts[-1] == "members" and method == "GET":
-            return 200, {"members": [{"agent_id": AGENTS[n], "state": "active"} for n in self.members_seen_by_owner(gid)]}
+            if (node, gid) in self.forgotten:
+                return 404, {"ok": False, "error": "group not found"}
+            return 200, {"members": [{"agent_id": AGENTS[n], "state": "active"} for n in self.members_seen_by(node, gid)]}
         if parts[-1] == "join-status":
-            return 200, {"membership_state": "active" if node in self.members[gid] else "none"}
+            if (node, gid) in self.forgotten:
+                return 404, {"ok": False, "error": "group not found"}
+            return 200, {"membership_state": "active" if node in self.members_seen_by(node, gid) else "none"}
         if parts[-1] == "withdraw":
             self.withdrawn.add(gid)
             self.members[gid].clear()
@@ -198,8 +212,15 @@ class FakeDaemons:
         if len(parts) == 1 and method == "DELETE":
             if gid in self.withdrawn:
                 return 409, {"ok": False, "error": "group is withdrawn"}
+            if (node, gid) in self.forgotten:
+                return 404, {"ok": False, "error": "group not found"}
             if node == "a" and len(self.members_seen_by_owner(gid)) > 1:
                 return 409, {"ok": False, "error": "last admin"}
+            if node != "a" and node not in self.members_seen_by(node, gid):
+                if token != "durable":
+                    return 403, {"ok": False, "error": "durable token required", "reason": "durable_token_required"}
+                self.forgotten.add((node, gid))
+                return 200, {"ok": True, "left": self.group_names.get(gid, gid), "local_only": True, "forgotten": True}
             self.members[gid].discard(node)
             return 200, {"ok": True}
         return 200, {"ok": True}
@@ -305,6 +326,43 @@ class FullCycle(SoakCase):
         self.assertEqual(list(left.values()), [set(), set()], left)
         for route in ("E2E invite join reaches owner", "E2E open-join reaches owner"):
             self.assertEqual(self.outcomes(route), ["pass"], route)
+
+    def test_a_lagging_member_replica_waits_for_its_own_seat_before_deleting(self):
+        daemons = FakeDaemons(seat_after=2.0, member_seat_after=10.0)
+        self.load(daemons).groups_flow()
+        self.assertEqual(self.outcomes("DELETE /groups/:id (member leaves)"), ["pass"] * 3)
+        self.assertEqual(self.outcomes("E2E group leave reaches owner"), ["pass"] * 3)
+        self.assertEqual(self.outcomes("DELETE /groups/:id (owner deletes)"), ["pass"] * 3)
+        self.assertEqual(daemons.forgotten, set())
+        self.assertEqual({gid: m for gid, m in daemons.members.items() if m}, {})
+
+    def test_member_leaves_never_deletes_before_the_members_own_seat_is_active(self):
+        daemons = FakeDaemons(member_seat_after=100.0)
+        soak = self.load(daemons)
+        _, created, _ = daemons.req("a", "POST", "/groups", {"name": "lagging"})
+        gid = created["group_id"]
+        daemons.seat(gid, "b")
+        soak.member_leaves(gid, "b", "a", "lagging")
+        self.assertEqual(self.outcomes("DELETE /groups/:id (member leaves)"), ["fail"])
+        self.assertEqual(self.outcomes("E2E group leave reaches owner"), ["skip"])
+        self.assertEqual([c for c in daemons.calls if c[0] == "b" and c[1] == "DELETE"], [])
+        self.assertEqual(daemons.forgotten, set())
+        st, js, _ = daemons.req("b", "DELETE", f"/groups/{gid}")
+        self.assertEqual((st, js.get("forgotten")), (200, True))
+        self.assertEqual(daemons.req("b", "DELETE", f"/groups/{gid}")[0], 404)
+        self.assertEqual(daemons.req("a", "DELETE", f"/groups/{gid}")[0], 409)
+
+    def test_member_leaves_fails_immediately_on_a_forgotten_response(self):
+        daemons = FakeDaemons(answers={("DELETE", "/groups/group-1"): (200, {"ok": True, "left": "g", "local_only": True, "forgotten": True})})
+        soak = self.load(daemons)
+        _, created, _ = daemons.req("a", "POST", "/groups", {"name": "g"})
+        gid = created["group_id"]
+        self.assertEqual(gid, "group-1")
+        daemons.seat(gid, "b")
+        soak.member_leaves(gid, "b", "a", "forgotten")
+        self.assertEqual(self.outcomes("DELETE /groups/:id (member leaves)"), ["fail"])
+        self.assertEqual(self.outcomes("E2E group leave reaches owner"), ["skip"])
+        self.assertEqual(len([c for c in daemons.calls if c[0] == "b" and c[1] == "DELETE" and c[2] == f"/groups/{gid}"]), 1)
 
     def test_grant_calls_outlast_the_daemons_own_30_s_deadline(self):
         daemons = self.run_cycles(new_routes=False, count=1)
