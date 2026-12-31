@@ -217,15 +217,16 @@ impl ConfigFindings {
         if self.misplaced_plane_keys.is_empty() {
             return None;
         }
+        let keys = self
+            .misplaced_plane_keys
+            .iter()
+            .map(|k| format!("`{k}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
         Some(format!(
-            "refusing to start: plane-isolation key(s) {} are not at the top level of the \
+            "refusing to start: plane-isolation key(s) {keys} are not at the top level of the \
              config, so they would be ignored and this daemon would join the default plane \
-             `{}`. Move `network_id` / `mdns_enabled` above the first `[section]` header.",
-            self.misplaced_plane_keys
-                .iter()
-                .map(|k| format!("`{k}`"))
-                .collect::<Vec<_>>()
-                .join(", "),
+             `{}`. Move {keys} above the first `[section]` header.",
             super::state::PROD_PLANE_ID
         ))
     }

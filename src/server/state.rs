@@ -533,7 +533,7 @@ pub struct DaemonConfig {
     /// Opt-in inbound machine ID allowlist (issue #2528, TOML: `inbound_allowlist`).
     ///
     /// Entries are 64-character hex-encoded machine IDs. When non-empty,
-    /// connections from peers outside this set are rejected and disconnected.
+    /// inbound connections from peers outside this set are rejected and disconnected.
     #[serde(default)]
     pub inbound_allowlist: Vec<String>,
 
