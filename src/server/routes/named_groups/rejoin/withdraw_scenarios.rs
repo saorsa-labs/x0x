@@ -100,13 +100,54 @@ async fn a_withdrawal_and_an_admission_in_flight_never_leave_a_seat() {
                         w.inject(&w.b, &w.a, go).await;
                     }
                     Order::BeforeLock => {
+                        let withdraw_seq = w.entry().await.last_seq;
                         let membership = group_membership_lock(&w.a.state, &w.group).await;
                         let guard = membership.lock().await;
-                        w.ask(&w.b, &w.a, &w.b, withdraw);
-                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        assert_eq!(w.a.state.rejoin.admit_lock_waiters(), 0, "{label}");
                         w.inject(&w.b, &w.a, go).await;
-                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        for _ in 0..50 {
+                            if w.a.state.rejoin.admit_lock_waiters() == 1 {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        assert_eq!(
+                            w.a.state.rejoin.admit_lock_waiters(),
+                            1,
+                            "{label}: admission must park on the membership lock before withdraw"
+                        );
+                        w.ask(&w.b, &w.a, &w.b, withdraw);
+                        for _ in 0..50 {
+                            if w.a
+                                .state
+                                .rejoin
+                                .highest_withdraw_seq(&w.group, &w.b.hex())
+                                .is_some_and(|seq| seq >= withdraw_seq)
+                            {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        assert!(
+                            w.a.state
+                                .rejoin
+                                .highest_withdraw_seq(&w.group, &w.b.hex())
+                                .is_some_and(|seq| seq >= withdraw_seq),
+                            "{label}: highest_withdraw_seq must be recorded while the lock is held"
+                        );
+                        assert_eq!(
+                            w.a.state.rejoin.admit_lock_waiters(),
+                            1,
+                            "{label}: admission must stay parked until lock release"
+                        );
                         drop(guard);
+                        for _ in 0..50 {
+                            if w.a.state.rejoin.admit_lock_waiters() == 0 {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        assert_eq!(w.a.state.rejoin.admit_lock_waiters(), 0, "{label}");
                     }
                     Order::AfterSeal => {
                         w.inject(&w.b, &w.a, go).await;

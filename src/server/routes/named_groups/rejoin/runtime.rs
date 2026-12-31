@@ -233,6 +233,25 @@ impl RejoinRuntime {
             .cloned()
             .unwrap_or_default()
     }
+
+    #[cfg(test)]
+    pub(super) fn on_next_gate_join_ordinary(
+        &self,
+        hook: impl FnOnce(&mut GroupInfo) + Send + 'static,
+    ) {
+        self.authority.on_next_gate_join_ordinary(hook);
+    }
+
+    #[cfg(test)]
+    pub(super) fn admit_lock_waiters(&self) -> usize {
+        self.authority.admit_lock_waiters()
+    }
+
+    #[cfg(test)]
+    pub(super) fn highest_withdraw_seq(&self, group_id: &str, member: &str) -> Option<u64> {
+        self.authority
+            .highest_withdraw_seq(group_id, member, self.clock().mono_ms)
+    }
 }
 
 pub(super) fn local_id(state: &AppState) -> String {
@@ -1266,18 +1285,11 @@ pub(in crate::server) async fn apply_leave_named_by_add(
         return false;
     };
     let (live, _) = live(state, &entry).await;
-    let event = Event::Ended {
-        admin: actor.to_string(),
-        seq: entry.last_seq,
-        leave_digest,
-    };
-    let mut step = machine::step(&entry, &event, &live, state.rejoin.clock());
+    // An add is not a W2 answer, so it must not record the actor as answered
+    // whether or not the actor is already in `entry.admins`.
+    let step = machine::ended_by_add(&entry, &leave_digest, &live, state.rejoin.clock());
     if step.effects.is_empty() {
         return false;
-    }
-    // An add is not a W2 answer, so it must not make later checks safe.
-    if let (Some(next), Some(before)) = (&mut step.entry, entry.admin(actor)) {
-        next.admin_mut(actor).answered = before.answered;
     }
     Transition::new(&entry, step, None)
         .finish(state)

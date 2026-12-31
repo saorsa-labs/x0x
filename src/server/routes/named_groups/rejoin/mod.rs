@@ -29,6 +29,8 @@ mod withdraw_scenarios;
 #[cfg(test)]
 pub(super) mod world;
 
+#[cfg(test)]
+pub(in crate::server) use authority::note_admit_lock_wait;
 pub(in crate::server) use authority::{
     admission_may_seal, covering_seq, gate_join, leave_may_apply, push_ended, receive_answer,
     receive_query, start_hold, HeadReporter, JoinGate, JoinSource, QuerySlot,

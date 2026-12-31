@@ -198,6 +198,9 @@ struct Admission {
     cancel: CancellationToken,
 }
 
+#[cfg(test)]
+type GateJoinHook = Box<dyn FnOnce(&mut GroupInfo) + Send>;
+
 #[derive(Default)]
 pub(super) struct AuthorityState {
     fence: StdMutex<WithdrawFence>,
@@ -209,12 +212,68 @@ pub(super) struct AuthorityState {
     queries: StdMutex<HashMap<AgentId, usize>>,
     pub(super) answers: StdMutex<AnswerBudget>,
     next_id: AtomicU64,
+    #[cfg(test)]
+    gate_join_hook: StdMutex<Option<GateJoinHook>>,
+    #[cfg(test)]
+    admit_lock_waiters: std::sync::atomic::AtomicUsize,
 }
 
 impl AuthorityState {
     fn next_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
+
+    #[cfg(test)]
+    pub(super) fn on_next_gate_join_ordinary(
+        &self,
+        hook: impl FnOnce(&mut GroupInfo) + Send + 'static,
+    ) {
+        *lock(&self.gate_join_hook) = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(super) fn admit_lock_waiters(&self) -> usize {
+        self.admit_lock_waiters.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(super) fn highest_withdraw_seq(
+        &self,
+        group_id: &str,
+        member: &str,
+        now_mono_ms: u64,
+    ) -> Option<u64> {
+        lock(&self.fence).highest(group_id, member, now_mono_ms)
+    }
+}
+
+#[cfg(test)]
+pub(in crate::server) struct AdmitLockWaitGuard {
+    state: Arc<AppState>,
+}
+
+#[cfg(test)]
+impl Drop for AdmitLockWaitGuard {
+    fn drop(&mut self) {
+        self.state
+            .rejoin
+            .authority
+            .admit_lock_waiters
+            .fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+pub(in crate::server) fn note_admit_lock_wait(state: &Arc<AppState>) -> Option<AdmitLockWaitGuard> {
+    ADMIT_PERMIT.try_with(|_| ()).ok()?;
+    state
+        .rejoin
+        .authority
+        .admit_lock_waiters
+        .fetch_add(1, Ordering::SeqCst);
+    Some(AdmitLockWaitGuard {
+        state: Arc::clone(state),
+    })
 }
 
 /// Holds one key of a set for as long as its task runs.
@@ -650,6 +709,27 @@ pub(in crate::server) enum JoinGate {
 /// Decide a join that carries `rejoin`. The caller holds the membership lock
 /// and has run its sender, revocation, ban and policy checks.
 pub(in crate::server) async fn gate_join(
+    state: &Arc<AppState>,
+    group_key: &str,
+    info: &GroupInfo,
+    member: AgentId,
+    rejoin: Option<&JoinRejoin>,
+    source: JoinSource,
+) -> JoinGate {
+    let gate = gate_join_inner(state, group_key, info, member, rejoin, source).await;
+    #[cfg(test)]
+    if gate == JoinGate::Ordinary {
+        let hook = lock(&state.rejoin.authority.gate_join_hook).take();
+        if let Some(hook) = hook {
+            if let Some(live) = state.named_groups.write().await.get_mut(group_key) {
+                hook(live);
+            }
+        }
+    }
+    gate
+}
+
+async fn gate_join_inner(
     state: &Arc<AppState>,
     group_key: &str,
     info: &GroupInfo,
@@ -1237,13 +1317,10 @@ async fn handle_withdraw(
     request: Removal,
 ) {
     let member = request.member_hex.clone();
-    // The fence rises under the membership lock, so a join seals either
-    // wholly before it or not at all.
+    // Raise the fence and cancel older admissions without waiting on the
+    // membership lock, so an admission already parked on that lock sees the
+    // withdrawal before sealing.
     let stable = {
-        let Some(membership) = group_membership_lock_for_known_group(state, group_id).await else {
-            return;
-        };
-        let _guard = membership.lock().await;
         let Some((_, info)) = live_record(state, group_id).await else {
             return;
         };
@@ -1271,8 +1348,17 @@ async fn handle_withdraw(
         return;
     };
     let check = catch_up_check(state, &stable, &member).await;
-    let Some((_, info)) = live_record(state, &stable).await else {
-        return;
+    // Wait for any admission that already passed `admission_may_seal` and holds
+    // the membership lock to finish persisting before deciding the removal.
+    let info = {
+        let Some(membership) = group_membership_lock_for_known_group(state, &stable).await else {
+            return;
+        };
+        let _guard = membership.lock().await;
+        let Some((_, info)) = live_record(state, &stable).await else {
+            return;
+        };
+        info
     };
     let action = request.decide(&info, check);
     if action.needs_go_ahead() {

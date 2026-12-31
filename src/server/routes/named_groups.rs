@@ -22085,7 +22085,12 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
         None
     };
     let _membership_guard = if let Some(ref arc) = membership_lock_arc {
-        Some(arc.lock().await)
+        #[cfg(test)]
+        let _admit_wait = rejoin::note_admit_lock_wait(state);
+        let guard = arc.lock().await;
+        #[cfg(test)]
+        drop(_admit_wait);
+        Some(guard)
     } else {
         None
     };
@@ -26114,6 +26119,30 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             .await
                 == rejoin::JoinGate::Stop
             {
+                return ApplyMetadataResult::REJECTED;
+            }
+            let Some(info) = state
+                .named_groups
+                .read()
+                .await
+                .get(&resolved_group_key)
+                .cloned()
+            else {
+                return ApplyMetadataResult::REJECTED;
+            };
+            if info.withdrawn
+                || info.is_fork_quarantined()
+                || info.is_banned(&member_agent_id)
+                || info.has_active_member(&member_agent_id)
+                || !info
+                    .caller_role(&inviter_agent_id)
+                    .is_some_and(|r| r.at_least(x0x::groups::GroupRole::Admin))
+            {
+                if info.is_banned(&member_agent_id) {
+                    state
+                        .groups_diagnostics
+                        .record_member_joined_rejected_banned(&resolved_group_key);
+                }
                 return ApplyMetadataResult::REJECTED;
             }
 
@@ -32720,7 +32749,11 @@ async fn handle_open_join_request(
         return;
     };
     let membership_lock = group_membership_lock(&state, &group_key).await;
+    #[cfg(test)]
+    let _admit_wait = rejoin::note_admit_lock_wait(&state);
     let _membership_guard = membership_lock.lock().await;
+    #[cfg(test)]
+    drop(_admit_wait);
 
     // Clone and drop the `named_groups` read guard BEFORE any `.await` so we
     // never hold the global RwLock across async sealing or persistence.
@@ -32761,6 +32794,18 @@ async fn handle_open_join_request(
     let Some(info) = state.named_groups.read().await.get(&group_key).cloned() else {
         return;
     };
+    if info.withdrawn
+        || info.home.is_some()
+        || info.is_fork_quarantined()
+        || info.policy.admission != x0x::groups::GroupAdmission::OpenJoin
+        || info.policy.confidentiality != x0x::groups::GroupConfidentiality::SignedPublic
+        || !info
+            .caller_role(&actor_hex)
+            .is_some_and(|r| r.at_least(x0x::groups::GroupRole::Admin))
+        || info.is_banned(&sender_hex)
+    {
+        return;
+    }
     if info.has_active_member(&sender_hex) {
         // Idempotent retry: kick delivery without re-persisting if an
         // obligation for this exact recipient and frontier is already queued.

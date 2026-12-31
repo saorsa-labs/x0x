@@ -1175,3 +1175,266 @@ async fn a_failed_stub_save_rolls_back_the_departure_entry() {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug)]
+enum PostGateMutation {
+    Ban,
+    Withdraw,
+    ForkQuarantine,
+}
+
+fn apply_post_gate_mutation(
+    info: &mut crate::groups::GroupInfo,
+    member_hex: &str,
+    actor_hex: &str,
+    mutation: PostGateMutation,
+) {
+    match mutation {
+        PostGateMutation::Ban => {
+            info.ban_member(member_hex, Some(actor_hex.to_string()));
+        }
+        PostGateMutation::Withdraw => {
+            info.withdrawn = true;
+        }
+        PostGateMutation::ForkQuarantine => {
+            info.fork_quarantine = Some(crate::groups::ForkQuarantine {
+                revision: info.state_revision,
+                state_hash: info.state_hash.clone(),
+                committed_by: actor_hex.to_string(),
+                observed_at_ms: 1_726_000_000_000,
+                snapshot: crate::groups::ForkSnapshot {
+                    terminal_commit: info.terminal_commit_header(),
+                    conflicting_commit: info.terminal_commit_header(),
+                    classification: None,
+                },
+                no_anchor: true,
+            });
+        }
+    }
+}
+
+/// Helium part 3: after `rejoin::gate_join` returns on `handle_open_join_request`,
+/// ban, withdrawal and fork quarantine on the freshly read record must prevent
+/// sealing.
+#[tokio::test(start_paused = true)]
+async fn open_join_rechecks_ban_withdrawal_and_quarantine_after_gate_join() {
+    for mutation in [
+        PostGateMutation::Ban,
+        PostGateMutation::Withdraw,
+        PostGateMutation::ForkQuarantine,
+    ] {
+        let w = World::new(Plane::Public).await;
+        w.isolate(&w.d);
+        let leave = w.leave().await;
+        w.deliver(&leave, &w.b, &w.a).await;
+        let head_before = w.head(&w.a).await;
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fired_hook = Arc::clone(&fired);
+        let b_hex = w.b.hex();
+        let a_hex = w.a.hex();
+        w.a.state.rejoin.on_next_gate_join_ordinary(move |live| {
+            fired_hook.store(true, Ordering::SeqCst);
+            apply_post_gate_mutation(live, &b_hex, &a_hex, mutation);
+        });
+
+        w.join(Via::Open).await;
+        wait(30).await;
+
+        assert!(
+            fired.load(Ordering::SeqCst),
+            "{mutation:?}: gate_join hook must have run on the permitted open-join"
+        );
+        assert!(
+            !w.lists_b(&w.a).await,
+            "{mutation:?}: open-join must refuse to seal after post-gate state change"
+        );
+        assert_eq!(
+            w.head(&w.a).await,
+            head_before,
+            "{mutation:?}: open-join must not advance the head"
+        );
+        let info = w.info(&w.a).await.unwrap();
+        match mutation {
+            PostGateMutation::Ban => assert!(info.is_banned(&w.b.hex())),
+            PostGateMutation::Withdraw => assert!(info.withdrawn),
+            PostGateMutation::ForkQuarantine => assert!(info.is_fork_quarantined()),
+        }
+    }
+}
+
+/// Helium part 3: after `rejoin::gate_join` returns on `MemberJoined` (`!listed`),
+/// the freshly read record must be re-checked for ban, withdrawal and fork
+/// quarantine before consuming the invite or sealing.
+#[tokio::test(start_paused = true)]
+async fn member_joined_unlisted_rechecks_ban_withdrawal_and_quarantine_after_gate_join() {
+    for plane in [Plane::Public, Plane::Gss] {
+        for mutation in [
+            PostGateMutation::Ban,
+            PostGateMutation::Withdraw,
+            PostGateMutation::ForkQuarantine,
+        ] {
+            let label = format!("{plane:?} {mutation:?}");
+            let w = World::new(plane).await;
+            w.isolate(&w.d);
+            let leave = w.leave().await;
+            w.deliver(&leave, &w.b, &w.a).await;
+            let head_before = w.head(&w.a).await;
+            let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let fired_hook = Arc::clone(&fired);
+            let b_hex = w.b.hex();
+            let a_hex = w.a.hex();
+            w.a.state.rejoin.on_next_gate_join_ordinary(move |live| {
+                fired_hook.store(true, Ordering::SeqCst);
+                apply_post_gate_mutation(live, &b_hex, &a_hex, mutation);
+            });
+
+            w.join(Via::Invite).await;
+            wait(30).await;
+
+            assert!(
+                fired.load(Ordering::SeqCst),
+                "{label}: gate_join hook must have run on the permitted MemberJoined"
+            );
+            assert!(
+                !w.lists_b(&w.a).await,
+                "{label}: MemberJoined must refuse to seal after post-gate state change"
+            );
+            assert_eq!(
+                w.head(&w.a).await,
+                head_before,
+                "{label}: MemberJoined must not advance the head"
+            );
+            assert_eq!(
+                w.invites_used().await,
+                0,
+                "{label}: refused MemberJoined must not consume the invite"
+            );
+            let info = w.info(&w.a).await.unwrap();
+            match mutation {
+                PostGateMutation::Ban => assert!(info.is_banned(&w.b.hex()), "{label}"),
+                PostGateMutation::Withdraw => assert!(info.withdrawn, "{label}"),
+                PostGateMutation::ForkQuarantine => assert!(info.is_fork_quarantined(), "{label}"),
+            }
+        }
+    }
+}
+
+/// Helium part 9: an add from an admin not tracked in `entry.admins` applies
+/// the leave it extends without marking that admin answered (an add is not a
+/// W2 answer, so hourly checks must never go to it).
+#[tokio::test(start_paused = true)]
+async fn an_add_from_an_untracked_admin_applies_the_leave_without_marking_it_answered() {
+    for start_acknowledged in [false, true] {
+        let label = format!("start_acknowledged {start_acknowledged}");
+        let w = World::new(Plane::Public).await;
+        let leave = if start_acknowledged {
+            let leave = w.leave().await;
+            w.join(Via::Invite).await;
+            wait(30).await;
+            w.assert_converged(&w.a, GroupRole::Admin).await;
+            w.isolate(&w.b);
+            leave
+        } else {
+            let link = w.invite().await;
+            let leave = w.leave().await;
+            w.isolate(&w.b);
+            let (status, body) = w.use_invite(link).await;
+            assert!(status.is_success(), "{label}: {status} {body}");
+            wait(1).await;
+            leave
+        };
+        let before = w.entry().await;
+        assert!(
+            before.admin(&w.d.hex()).is_none(),
+            "{label}: d must not be in entry.admins before the add"
+        );
+
+        // Untracked admin `d` applies `b`'s leave and seals a `MemberAdded`
+        // extending that leave.
+        w.deliver(&leave, &w.b, &w.d).await;
+        assert!(!w.lists_b(&w.d).await, "{label}");
+        handle_open_join_request(
+            Arc::clone(&w.d.state),
+            w.b.id(),
+            w.group.clone(),
+            None,
+            None,
+        )
+        .await;
+        assert!(w.lists_b(&w.d).await, "{label}: d sealed the add");
+        let d_head = w.head(&w.d).await;
+        let add_event = {
+            let logs = w.d.state.treekem_event_log.read().await;
+            logs.get(&w.group)
+                .into_iter()
+                .flatten()
+                .find(|event| {
+                    matches!(
+                        event,
+                        NamedGroupMetadataEvent::MemberAdded {
+                            agent_id,
+                            actor,
+                            commit: Some(c),
+                            ..
+                        } if agent_id == &w.b.hex()
+                            && actor == &w.d.hex()
+                            && c.state_hash == d_head.1
+                    )
+                })
+                .cloned()
+                .expect("d logged its MemberAdded")
+        };
+
+        Box::pin(apply_named_group_metadata_event_inner(
+            &w.b.state,
+            add_event,
+            w.d.id(),
+            true,
+            false,
+            None,
+        ))
+        .await;
+
+        assert_eq!(
+            w.head(&w.b).await,
+            d_head,
+            "{label}: b must apply its own leave and adopt d's add"
+        );
+        assert!(w.lists_b(&w.b).await, "{label}");
+        let after = w.entry().await;
+        assert_eq!(
+            (after.phase, after.acknowledged),
+            (Phase::Seated, true),
+            "{label}"
+        );
+        assert!(
+            after.admin(&w.d.hex()).is_none_or(|admin| !admin.answered),
+            "{label}: add from untracked admin must not mark it answered"
+        );
+        assert_eq!(
+            after.admin(&w.a.hex()).map(|admin| admin.answered),
+            before.admin(&w.a.hex()).map(|admin| admin.answered),
+            "{label}: tracked admin's answered flag must stay unchanged"
+        );
+
+        // Hourly maintenance must not send checks to untracked admin `d`.
+        w.join_up(&w.b, &w.d);
+        let d_id = w.d.id();
+        let before_to_d = w
+            .sent(&w.b, |m| is_join(m))
+            .into_iter()
+            .filter(|sent| sent.to == d_id)
+            .count();
+        driver::maintain(&w.b.state).await;
+        wait(120).await;
+        let after_to_d = w
+            .sent(&w.b, |m| is_join(m))
+            .into_iter()
+            .filter(|sent| sent.to == d_id)
+            .count();
+        assert_eq!(
+            after_to_d, before_to_d,
+            "{label}: no check may go to an admin that never answered over W2"
+        );
+    }
+}

@@ -605,6 +605,19 @@ fn back_to_joining(
     )
 }
 
+/// Apply a saved leave named as the parent of an incoming `MemberAdded`.
+/// Unlike `Event::Ended`, an add is not a W2 answer and never marks any admin
+/// answered or inserts an untracked admin into `entry.admins`.
+#[must_use]
+pub(in crate::server) fn ended_by_add(
+    entry: &DepartureEntry,
+    leave_digest: &str,
+    live: &Live,
+    now: Clock,
+) -> Step {
+    ended(entry, leave_digest, live, now)
+}
+
 fn ended(entry: &DepartureEntry, digest: &str, live: &Live, now: Clock) -> Step {
     let Some(rule) = entry.leave(digest).and_then(|leave| head_rule(live, leave)) else {
         return Step::ignored(entry);
