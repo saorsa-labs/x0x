@@ -1408,19 +1408,22 @@ async fn serve_with_options_inner(
     );
     let relay_forward_mode = config.network.resolved_relay_forward_mode();
     let keep_alive_policy = config.network.resolved_keep_alive_policy();
+    let (pinned_bootstrap_peers, inbound_allowlist) =
+        validate_plane_admission_config(&config, network_id.as_deref())?;
     let network_config = NetworkConfig {
         bind_addr: Some(bind_address),
         bootstrap_nodes: config.resolved_bootstrap_peers(),
         max_connections: 50,
         connection_timeout: std::time::Duration::from_secs(30),
         stats_interval: std::time::Duration::from_secs(60),
-        pinned_bootstrap_peers: std::collections::HashSet::new(),
-        inbound_allowlist: std::collections::HashSet::new(),
+        pinned_bootstrap_peers,
+        inbound_allowlist,
         max_peers_per_ip: 3,
         port_mapping_enabled: config.port_mapping_enabled && !cli_no_port_mapping,
         mdns_enabled: config.mdns_enabled,
         peer_relay: config.peer_relay.clone(),
         network_id,
+        require_plane_hello: config.require_plane_hello,
         observed_prefix_enabled: config.observed_prefix_enabled,
         relay_service_enabled,
         max_upload_mbps,
@@ -6901,6 +6904,37 @@ fn parse_machine_id_hex(hex_str: &str) -> Result<MachineId, String> {
     Ok(MachineId(arr))
 }
 
+fn parse_machine_id_set(
+    ids: &[String],
+    field: &str,
+) -> anyhow::Result<std::collections::HashSet<[u8; 32]>> {
+    let mut set = std::collections::HashSet::with_capacity(ids.len());
+    for raw in ids {
+        let machine_id = parse_machine_id_hex(raw)
+            .map_err(|e| anyhow::anyhow!("invalid {field} entry `{raw}`: {e}"))?;
+        set.insert(machine_id.0);
+    }
+    Ok(set)
+}
+
+fn validate_plane_admission_config(
+    config: &DaemonConfig,
+    network_id: Option<&str>,
+) -> anyhow::Result<(
+    std::collections::HashSet<[u8; 32]>,
+    std::collections::HashSet<[u8; 32]>,
+)> {
+    if config.require_plane_hello && network_id.is_none() {
+        return Err(anyhow::anyhow!(
+            "invalid configuration: `require_plane_hello = true` requires a non-empty `network_id`"
+        ));
+    }
+    let pinned_bootstrap_peers =
+        parse_machine_id_set(&config.pinned_bootstrap_peers, "pinned_bootstrap_peers")?;
+    let inbound_allowlist = parse_machine_id_set(&config.inbound_allowlist, "inbound_allowlist")?;
+    Ok((pinned_bootstrap_peers, inbound_allowlist))
+}
+
 /// #732 both-spellings resolution for a MUTABLE roster entry (the mut
 /// sibling of [`resolve_group_entry_locked`]): the exact map key first,
 /// else the entry whose STABLE id matches.
@@ -11563,5 +11597,52 @@ mod issue2414_tests {
             .shutdown_and_wait()
             .await
             .expect("clean shutdown after fallback startup");
+    }
+
+    #[test]
+    fn issue2528_validate_plane_admission_config_cases() {
+        let valid_a = "11".repeat(32);
+        let valid_b = "22".repeat(32);
+
+        let ok_cfg = DaemonConfig {
+            network_id: Some("x0x.private".to_string()),
+            inbound_allowlist: vec![valid_a.clone()],
+            pinned_bootstrap_peers: vec![valid_b.clone()],
+            require_plane_hello: true,
+            ..DaemonConfig::default()
+        };
+        let (pinned, allowlist) =
+            validate_plane_admission_config(&ok_cfg, ok_cfg.resolved_network_id().as_deref())
+                .expect("valid plane admission config passes");
+        assert!(pinned.contains(&[0x22u8; 32]));
+        assert!(allowlist.contains(&[0x11u8; 32]));
+
+        let empty_plane = DaemonConfig {
+            network_id: Some(String::new()),
+            require_plane_hello: true,
+            ..DaemonConfig::default()
+        };
+        let err = validate_plane_admission_config(
+            &empty_plane,
+            empty_plane.resolved_network_id().as_deref(),
+        )
+        .expect_err("require_plane_hello with empty network_id must fail closed");
+        assert!(err.to_string().contains("require_plane_hello"));
+
+        let bad_hex = DaemonConfig {
+            inbound_allowlist: vec!["not-hex".to_string()],
+            ..DaemonConfig::default()
+        };
+        let err = validate_plane_admission_config(&bad_hex, Some("x0x.private"))
+            .expect_err("malformed hex in inbound_allowlist must fail closed");
+        assert!(err.to_string().contains("inbound_allowlist"));
+
+        let short_hex = DaemonConfig {
+            pinned_bootstrap_peers: vec!["aa".repeat(16)],
+            ..DaemonConfig::default()
+        };
+        let err = validate_plane_admission_config(&short_hex, Some("x0x.private"))
+            .expect_err("wrong-length hex in pinned_bootstrap_peers must fail closed");
+        assert!(err.to_string().contains("pinned_bootstrap_peers"));
     }
 }

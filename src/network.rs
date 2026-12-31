@@ -1249,6 +1249,15 @@ pub struct NetworkConfig {
     /// `server::DaemonConfig::resolved_network_id`.
     #[serde(default)]
     pub network_id: Option<String>,
+    /// Opt-in strict plane-hello enforcement (issue #2528).
+    ///
+    /// Only effective when `network_id` is `Some(_)`. When `true`, peers that
+    /// fail to present a matching plane hello within [`PLANE_LEGACY_GRACE`]
+    /// are never promoted to [`PlanePeerState::LegacyCleared`], are
+    /// disconnected with [`DisconnectReason::PolicyRejection`], and cannot
+    /// send direct messages (`0x10`/`0x11`) until cleared.
+    #[serde(default)]
+    pub require_plane_hello: bool,
     /// Issue #120: opt-in surfacing of the transport-observed peer address
     /// as a coarse, masked origin token (`/24` v4, `/48` v6) on
     /// point-to-point DM surfaces only (DM-receive WS/SSE event + per-peer
@@ -1981,6 +1990,7 @@ impl Default for NetworkConfig {
             mdns_enabled: true,
             peer_relay: PeerRelayConfig::default(),
             network_id: None,
+            require_plane_hello: false,
             observed_prefix_enabled: false,
             relay_service_enabled: true,
             max_upload_mbps: None,
@@ -8124,8 +8134,15 @@ impl NetworkNode {
             *peer,
             current,
             || plane_recently_cleared(&self.plane_cleared_at, peer),
+            self.config.require_plane_hello,
             Instant::now(),
         )
+    }
+
+    fn strict_plane_gate_blocks_direct(&self, peer: &AntPeerId) -> bool {
+        self.config.require_plane_hello
+            && self.config.network_id.is_some()
+            && !self.plane_gate_allows(peer)
     }
 
     /// Peers for which ant-quic still has a routable transport winner.
@@ -8273,6 +8290,8 @@ impl NetworkNode {
         let node = Arc::clone(&self.node);
         let bandwidth = Arc::clone(&self.bandwidth);
         let upload_cap = Arc::clone(&self.upload_cap);
+        let gate_node = self.clone();
+        let require_plane_hello = self.config.require_plane_hello;
         let mut events = self.event_sender.subscribe();
 
         tokio::spawn(async move {
@@ -8291,16 +8310,66 @@ impl NetworkNode {
             loop {
                 let event = tokio::select! {
                     _ = rehello.tick() => {
-                        let pending: Vec<AntPeerId> = {
-                            let map = match plane_peers.lock() {
+                        let now = Instant::now();
+                        let (pending, expired): (Vec<AntPeerId>, Vec<AntPeerId>) = {
+                            let mut map = match plane_peers.lock() {
                                 Ok(m) => m,
                                 Err(poisoned) => poisoned.into_inner(),
                             };
-                            map.iter()
-                                .filter(|(_, s)| matches!(s, PlanePeerState::Pending { .. }))
-                                .map(|(p, _)| *p)
-                                .collect()
+                            let mut pending = Vec::new();
+                            let mut expired = Vec::new();
+                            for (peer, state) in map.iter() {
+                                if let PlanePeerState::Pending { since, .. } = *state {
+                                    if require_plane_hello
+                                        && now.duration_since(since) >= PLANE_LEGACY_GRACE
+                                    {
+                                        expired.push(*peer);
+                                    } else {
+                                        pending.push(*peer);
+                                    }
+                                }
+                            }
+                            for peer in &expired {
+                                map.remove(peer);
+                            }
+                            (pending, expired)
                         };
+                        if !expired.is_empty() {
+                            {
+                                let mut cleared = match plane_cleared_at.lock() {
+                                    Ok(m) => m,
+                                    Err(poisoned) => poisoned.into_inner(),
+                                };
+                                for peer in &expired {
+                                    cleared.remove(peer);
+                                }
+                            }
+                            for peer in expired {
+                                tracing::warn!(
+                                    target: "x0x::connect",
+                                    peer_id_prefix = %hex_prefix(&peer.0, 4),
+                                    plane = %plane_id,
+                                    "gossip-plane hello timed out under require_plane_hello: refusing peer (issue #2528)"
+                                );
+                                if let Some(cache) = &gate_node.bootstrap_cache {
+                                    cache.remove(&peer).await;
+                                }
+                                if let Err(e) = gate_node
+                                    .disconnect_with_reason(
+                                        &peer,
+                                        DisconnectReason::PolicyRejection,
+                                    )
+                                    .await
+                                {
+                                    tracing::debug!(
+                                        target: "x0x::connect",
+                                        peer_id_prefix = %hex_prefix(&peer.0, 4),
+                                        error = %e,
+                                        "peer disconnect after plane hello timeout failed"
+                                    );
+                                }
+                            }
+                        }
                         if !pending.is_empty() {
                             let frame = build_plane_hello_frame(&plane_id);
                             let node = node.read().await.as_ref().cloned();
@@ -9490,6 +9559,14 @@ impl NetworkNode {
 
                         // Handle direct messages separately (0x10)
                         if type_byte == DIRECT_MESSAGE_STREAM_TYPE {
+                            if plane_node.strict_plane_gate_blocks_direct(&peer_id) {
+                                tracing::debug!(
+                                    target: "x0x::connect",
+                                    peer_id_prefix = %hex_prefix(&peer_id.0, 4),
+                                    "dropping direct message from peer pending plane hello under require_plane_hello (issue #2528)"
+                                );
+                                continue;
+                            }
                             // Direct message: forward to direct channel (includes full payload with sender AgentId)
                             let payload = Bytes::copy_from_slice(&data[1..]);
 
@@ -9531,6 +9608,14 @@ impl NetworkNode {
                         // We pre-parse here so spawn_receiver remains the single
                         // wire-validation site; downstream sees a typed value.
                         if type_byte == RELAYED_DM_STREAM_TYPE {
+                            if plane_node.strict_plane_gate_blocks_direct(&peer_id) {
+                                tracing::debug!(
+                                    target: "x0x::connect",
+                                    peer_id_prefix = %hex_prefix(&peer_id.0, 4),
+                                    "dropping RelayedDm from peer pending plane hello under require_plane_hello (issue #2528)"
+                                );
+                                continue;
+                            }
                             if data.len() < 1 + 32 {
                                 warn!(
                                     "[1/6 network] dropping undersized RelayedDm frame: {} bytes from peer {:?}",
@@ -9847,11 +9932,24 @@ impl NetworkNode {
                             if link.current_connection_generation(&peer) != Some(generation) {
                                 continue;
                             }
+                            let allowlist_refused =
+                                !allowlist_permits_peer(&inbound_allowlist, &peer.0);
                             let refused = peer == link.peer_id()
                                 || reconnect_suppression_is_live(&reconnect_suppressions, peer.0)
                                 || seed_pin_mismatch_at(addr, peer.0)
-                                || (!inbound_allowlist.is_empty()
-                                    && !inbound_allowlist.contains(&peer.0));
+                                || allowlist_refused;
+                            if allowlist_refused {
+                                tracing::warn!(
+                                    "SECURITY: Disconnecting non-allowlisted peer {:?} from lifecycle watcher (lagged)",
+                                    peer
+                                );
+                                if let Err(e) = link.disconnect(&peer).await {
+                                    debug!(
+                                        "disconnect of non-allowlisted peer {:?} failed: {}",
+                                        peer, e
+                                    );
+                                }
+                            }
                             if !refused {
                                 linked_peers.insert_live(peer, |p| {
                                     link.current_connection_generation(p).is_some()
@@ -9907,10 +10005,23 @@ impl NetworkNode {
                 if !dial_pin_table().is_empty() {
                     note_session_address_in(&ledger, peer, generation, addr);
                 }
+                let allowlist_refused = !allowlist_permits_peer(&inbound_allowlist, &peer.0);
                 let refused = peer == link.peer_id()
                     || reconnect_suppression_is_live(&reconnect_suppressions, peer.0)
                     || seed_pin_mismatch_at(addr, peer.0)
-                    || (!inbound_allowlist.is_empty() && !inbound_allowlist.contains(&peer.0));
+                    || allowlist_refused;
+                if allowlist_refused {
+                    tracing::warn!(
+                        "SECURITY: Disconnecting non-allowlisted peer {:?} from lifecycle watcher",
+                        peer
+                    );
+                    if let Err(e) = link.disconnect(&peer).await {
+                        debug!(
+                            "disconnect of non-allowlisted peer {:?} failed: {}",
+                            peer, e
+                        );
+                    }
+                }
                 if !refused {
                     linked_peers
                         .insert_live(peer, |p| link.current_connection_generation(p).is_some());
@@ -9979,13 +10090,17 @@ impl NetworkNode {
                 match accepted {
                     Some(peer_conn) => {
                         // Reject peers not in inbound allowlist (when configured)
-                        if !inbound_allowlist.is_empty()
-                            && !inbound_allowlist.contains(&peer_conn.peer_id.0)
-                        {
+                        if !allowlist_permits_peer(&inbound_allowlist, &peer_conn.peer_id.0) {
                             tracing::warn!(
                                 "SECURITY: Rejecting inbound connection from non-allowlisted peer {:?}",
                                 peer_conn.peer_id
                             );
+                            if let Err(e) = node_ref.disconnect(&peer_conn.peer_id).await {
+                                debug!(
+                                    "disconnect of non-allowlisted inbound peer {:?} failed: {}",
+                                    peer_conn.peer_id, e
+                                );
+                            }
                             continue;
                         }
 
@@ -10887,11 +11002,19 @@ async fn plane_note_connected(
 ///   becomes `Cleared` after a recent hello match).
 /// - A `Pending` entry for `current` is promoted to
 ///   [`PlanePeerState::LegacyCleared`] when the whole grace has passed.
+fn allowlist_permits_peer(
+    allowlist: &std::collections::HashSet<[u8; 32]>,
+    peer_id: &[u8; 32],
+) -> bool {
+    allowlist.is_empty() || allowlist.contains(peer_id)
+}
+
 fn plane_gate_step(
     map: &mut HashMap<AntPeerId, PlanePeerState>,
     peer: AntPeerId,
     current: Option<u64>,
     recently_cleared: impl FnOnce() -> bool,
+    require_plane_hello: bool,
     now: Instant,
 ) -> bool {
     let entry = map.get(&peer).copied();
@@ -10904,12 +11027,12 @@ fn plane_gate_step(
     match entry {
         Some(PlanePeerState::LegacyCleared {
             generation: cleared,
-        }) if cleared == generation => true,
+        }) if cleared == generation => !require_plane_hello,
         Some(PlanePeerState::Pending {
             since,
             generation: pending,
         }) if pending == generation => {
-            if now.duration_since(since) >= PLANE_LEGACY_GRACE {
+            if !require_plane_hello && now.duration_since(since) >= PLANE_LEGACY_GRACE {
                 map.insert(peer, PlanePeerState::LegacyCleared { generation });
                 true
             } else {
@@ -13177,14 +13300,21 @@ mod tests {
         let mut map = HashMap::new();
 
         // No live generation: not allowed, nothing inserted.
-        assert!(!plane_gate_step(&mut map, peer, None, || false, now));
+        assert!(!plane_gate_step(&mut map, peer, None, || false, false, now));
         assert!(map.is_empty());
         // ... unless the peer's hello matched within the TTL.
-        assert!(plane_gate_step(&mut map, peer, None, || true, now));
+        assert!(plane_gate_step(&mut map, peer, None, || true, false, now));
         assert!(map.is_empty());
 
         // A first read on generation 1 starts its clock.
-        assert!(!plane_gate_step(&mut map, peer, Some(1), || false, now));
+        assert!(!plane_gate_step(
+            &mut map,
+            peer,
+            Some(1),
+            || false,
+            false,
+            now
+        ));
         assert_eq!(
             map.get(&peer),
             Some(&PlanePeerState::Pending {
@@ -13202,7 +13332,14 @@ mod tests {
                 generation: 1,
             },
         );
-        assert!(!plane_gate_step(&mut map, peer, Some(2), || false, now));
+        assert!(!plane_gate_step(
+            &mut map,
+            peer,
+            Some(2),
+            || false,
+            false,
+            now
+        ));
         assert_eq!(
             map.get(&peer),
             Some(&PlanePeerState::Pending {
@@ -13219,17 +13356,24 @@ mod tests {
                 generation: 2,
             },
         );
-        assert!(plane_gate_step(&mut map, peer, Some(2), never, now));
+        assert!(plane_gate_step(&mut map, peer, Some(2), never, false, now));
         assert_eq!(
             map.get(&peer),
             Some(&PlanePeerState::LegacyCleared { generation: 2 })
         );
-        assert!(plane_gate_step(&mut map, peer, Some(2), never, now));
+        assert!(plane_gate_step(&mut map, peer, Some(2), never, false, now));
 
         // A legacy admission does not carry over to generation 3, and it
         // does not hold while the peer is disconnected.
-        assert!(!plane_gate_step(&mut map, peer, None, || false, now));
-        assert!(!plane_gate_step(&mut map, peer, Some(3), || false, now));
+        assert!(!plane_gate_step(&mut map, peer, None, || false, false, now));
+        assert!(!plane_gate_step(
+            &mut map,
+            peer,
+            Some(3),
+            || false,
+            false,
+            now
+        ));
         assert_eq!(
             map.get(&peer),
             Some(&PlanePeerState::Pending {
@@ -13240,10 +13384,64 @@ mod tests {
 
         // A recent hello match clears a new generation at once, and a hello
         // match holds for the peer, with or without a live generation.
-        assert!(plane_gate_step(&mut map, peer, Some(4), || true, now));
+        assert!(plane_gate_step(
+            &mut map,
+            peer,
+            Some(4),
+            || true,
+            false,
+            now
+        ));
         assert_eq!(map.get(&peer), Some(&PlanePeerState::Cleared));
-        assert!(plane_gate_step(&mut map, peer, Some(5), never, now));
-        assert!(plane_gate_step(&mut map, peer, None, never, now));
+        assert!(plane_gate_step(&mut map, peer, Some(5), never, false, now));
+        assert!(plane_gate_step(&mut map, peer, None, never, false, now));
+    }
+
+    #[test]
+    fn issue2528_plane_gate_step_refuses_legacy_cleared_when_hello_required() {
+        let peer = test_ant_peer(9);
+        let now = Instant::now();
+        let old = now
+            .checked_sub(PLANE_LEGACY_GRACE + Duration::from_secs(1))
+            .expect("std Instant moves back 11 s");
+        let never = || -> bool { panic!("the hello cache is not needed here") };
+        let mut map = HashMap::new();
+
+        map.insert(
+            peer,
+            PlanePeerState::Pending {
+                since: old,
+                generation: 1,
+            },
+        );
+        assert!(!plane_gate_step(&mut map, peer, Some(1), never, true, now));
+        assert_eq!(
+            map.get(&peer),
+            Some(&PlanePeerState::Pending {
+                since: old,
+                generation: 1
+            })
+        );
+
+        map.insert(peer, PlanePeerState::LegacyCleared { generation: 1 });
+        assert!(!plane_gate_step(&mut map, peer, Some(1), never, true, now));
+
+        assert!(plane_gate_step(&mut map, peer, Some(2), || true, true, now));
+        assert_eq!(map.get(&peer), Some(&PlanePeerState::Cleared));
+        assert!(plane_gate_step(&mut map, peer, Some(2), never, true, now));
+    }
+
+    #[test]
+    fn issue2528_allowlist_permits_only_listed_peers_when_non_empty() {
+        let allowed = [0x11u8; 32];
+        let denied = [0x22u8; 32];
+        let empty = std::collections::HashSet::new();
+        assert!(allowlist_permits_peer(&empty, &allowed));
+        assert!(allowlist_permits_peer(&empty, &denied));
+
+        let allowlist = std::collections::HashSet::from([allowed]);
+        assert!(allowlist_permits_peer(&allowlist, &allowed));
+        assert!(!allowlist_permits_peer(&allowlist, &denied));
     }
 
     /// #1403 R2: the gate's drain of the lifecycle stream only removes
@@ -17652,6 +17850,7 @@ async fn test_mesh_connections_are_bidirectional() {
             mdns_enabled: true,
             peer_relay: PeerRelayConfig::default(),
             network_id: None,
+            require_plane_hello: false,
             observed_prefix_enabled: false,
             relay_service_enabled: true,
             max_upload_mbps: None,
