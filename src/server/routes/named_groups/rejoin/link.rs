@@ -15,8 +15,8 @@ use std::sync::Weak;
 
 type Filter = Arc<dyn Fn(&AgentId, &serde_json::Value) -> bool + Send + Sync>;
 
-#[derive(Default)]
 pub(in crate::server) struct TestLink {
+    started: tokio::time::Instant,
     peers: StdMutex<HashMap<AgentId, Weak<AppState>>>,
     /// Messages for which this returns `false` are lost.
     filter: StdMutex<Option<Filter>>,
@@ -34,6 +34,21 @@ pub(in crate::server) struct Sent {
 }
 
 impl TestLink {
+    pub(in crate::server) fn new(started: tokio::time::Instant) -> Self {
+        Self {
+            started,
+            peers: StdMutex::default(),
+            filter: StdMutex::default(),
+            sent: StdMutex::default(),
+            old: AtomicBool::new(false),
+        }
+    }
+
+    /// Tokio's clock, which the tests pause.
+    pub(in crate::server) fn now(&self) -> tokio::time::Instant {
+        self.started + self.started.elapsed()
+    }
+
     pub(in crate::server) fn connect(&self, peer: &Arc<AppState>) {
         lock(&self.peers).insert(peer.agent.agent_id(), Arc::downgrade(peer));
     }
@@ -124,7 +139,7 @@ impl TestLink {
             return None;
         }
         lock(&self.sent).push(Sent {
-            at: tokio::time::Instant::now(),
+            at: self.now(),
             to: *to,
             message: message.clone(),
         });

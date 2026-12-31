@@ -205,11 +205,12 @@ async fn a_long_hold_gets_every_status_answer() {
     w.join_up(&w.a, &w.d);
     let _log = w.hide_log(&w.d).await;
     // `d` is offline for each retry and back in time to block the round.
-    let asked = Arc::new(StdMutex::new(tokio::time::Instant::now()));
+    let asked = Arc::new(StdMutex::new(w.a.state.rejoin.link.now()));
     let seen = Arc::clone(&asked);
+    let clock = Arc::clone(&w.a.state.rejoin.link);
     w.a.state.rejoin.link.deliver_only(move |_, message| {
         if is_status(message) {
-            *seen.lock().unwrap() = tokio::time::Instant::now();
+            *seen.lock().unwrap() = clock.now();
         }
         true
     });

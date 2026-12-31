@@ -72,8 +72,9 @@ pub(super) fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl RejoinRuntime {
     #[must_use]
     pub(in crate::server) fn new(data_dir: &FsPath) -> Self {
+        let started = tokio::time::Instant::now();
         Self {
-            started: tokio::time::Instant::now(),
+            started,
             #[cfg(test)]
             started_wall_ms: now_millis_u64(),
             #[cfg(test)]
@@ -88,7 +89,7 @@ impl RejoinRuntime {
             answers_seen: StdMutex::default(),
             authority: AuthorityState::default(),
             #[cfg(test)]
-            link: Arc::default(),
+            link: Arc::new(super::link::TestLink::new(started)),
         }
     }
 

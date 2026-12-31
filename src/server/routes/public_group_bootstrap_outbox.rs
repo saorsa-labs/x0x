@@ -408,7 +408,7 @@ async fn deliver_public_group_bootstrap_bounded(
                 x0x::dm::DmReceipt {
                     request_id: public_group_bootstrap_request_id(obligation)
                         .map_err(x0x::dm::DmError::EnvelopeConstruction)?,
-                    accepted_at: std::time::Instant::now(),
+                    accepted_at: state.rejoin.link.now().into_std(),
                     retries_used: 0,
                     path: x0x::dm::DmPath::GossipInbox,
                 },

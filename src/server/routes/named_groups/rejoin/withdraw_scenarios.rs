@@ -136,11 +136,11 @@ async fn the_first_withdraw_waits_after_a_go_and_after_a_restart() {
         for restart in [false, true] {
             let label = format!("deadline {by_deadline} restart {restart}");
             let (mut w, _go) = go_held_back(Plane::Public, Via::Open).await;
-            let mut from = tokio::time::Instant::now();
+            let mut from = w.b.state.rejoin.link.now();
             give_up(&w, by_deadline).await;
             if restart {
                 wait(8).await;
-                from = tokio::time::Instant::now();
+                from = w.b.state.rejoin.link.now();
                 w.restart(w.b.id()).await;
             }
             let first = w.next_sent(&w.b, 0, 60, is_withdraw).await;
@@ -670,7 +670,7 @@ async fn a_clock_moved_back_does_not_shorten_the_wait_for_another_admin() {
         let (mut w, _go) = go_held_back(Plane::Public, Via::Open).await;
         w.stop_and_open(w.b.id()).await;
         w.set_clock_ahead(&w.b, moved_s);
-        let from = tokio::time::Instant::now();
+        let from = w.b.state.rejoin.link.now();
         let mut entry = w.entry().await;
         entry.deadline_ms = Some(w.b.state.rejoin.clock().wall_ms + 600_000);
         w.b.state.rejoin.save(&entry).await.unwrap();
