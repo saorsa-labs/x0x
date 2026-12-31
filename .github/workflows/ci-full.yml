@@ -882,6 +882,13 @@ jobs:
           bash scripts/ci/nextest-isolated.sh --locked --features jemalloc
           --test status_allocator -- --no-tests=fail
 
+      # All other --lib lanes run with --all-features (which enables voice),
+      # so this step exercises the no-voice 501 handlers.
+      - name: Check that media WebSocket routes return 501 without the voice feature
+        run: >-
+          bash scripts/ci/nextest-isolated.sh --locked --features jemalloc
+          --lib -- --no-tests=fail -E 'test(/without_the_voice_feature/)'
+
       - name: A0 idle-bandwidth baseline smoke
         timeout-minutes: 5
         run: >-

@@ -854,6 +854,11 @@ const COVERED: &[CoveredEndpoint] = &[
     // ── WebSocket ───────────────────────────────────────────────────────
     covered!(Get, "/ws", daemon_api_ws_connect),
     covered!(Get, "/ws/direct", ws_direct_endpoint),
+    covered!(
+        Get,
+        "/ws/webrtc",
+        ws_webrtc_requires_the_durable_owner_token
+    ),
     covered!(Get, "/ws/sessions", daemon_api_ws_sessions),
     covered!(Get, "/gui", gui_html_contains_brand),
     covered!(Post, "/gui/show", registry_lists_gui_show),
@@ -923,6 +928,10 @@ const COVERAGE_MARKER_SOURCES: &[(&str, &str)] = &[
     (
         "src/server/routes/call_media.rs",
         include_str!("../src/server/routes/call_media.rs"),
+    ),
+    (
+        "src/server/routes/ws_webrtc.rs",
+        include_str!("../src/server/routes/ws_webrtc.rs"),
     ),
     // #1354 slice 2: the problem-report route's coverage lives in the
     // report lib tests.

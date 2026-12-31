@@ -237,7 +237,7 @@ compiled into the CLI. It does not send a request to a daemon. Key categories:
 | Contacts | `/contacts`, `/contacts/trust` | Contact management, trust levels |
 | Discovery | `/agents/discovered`, `/agents/find/:id` | Find agents on the network |
 | Files | `/files/send`, `/files/accept/:id` | File transfers between agents |
-| WebSocket | `/ws`, `/ws/direct` | Real-time events and direct messages |
+| WebSocket | `/ws`, `/ws/direct`, `/ws/webrtc` | Real-time events, direct messages, and owner-only raw binary `WebRtcV1` data lanes |
 
 Full API reference: [api-reference.md](api-reference.md)
 
