@@ -79,11 +79,15 @@ async fn mint_rider_token(
 #[tokio::test]
 #[ignore = "starts two x0xd processes on isolated loopback"]
 async fn webrtc_binary_roundtrip() -> anyhow::Result<()> {
-    let mut pair = cluster::pair().await;
-    let aid = pair.alice.agent_id().await;
-    let rider_token = mint_rider_token(&mut pair.alice, &aid).await?;
+    // Mint the rider token (which restarts alice to enable cert_journal_path)
+    // before bob joins, so restarting alice does not sever the paired QUIC link
+    // or leave bob with a stale pre-restart connection.
+    let (mut alice, alice_bind) = cluster::solo().await;
+    let aid = alice.agent_id().await;
+    let rider_token = mint_rider_token(&mut alice, &aid).await?;
+    let bob = cluster::join_peer(&alice, alice_bind).await;
 
-    let (a, b) = (&pair.alice, &pair.bob);
+    let (a, b) = (&alice, &bob);
     for (local, remote) in [(a, b), (b, a)] {
         let card: Value = remote
             .get("/agent/card?include_local_addresses=true")
