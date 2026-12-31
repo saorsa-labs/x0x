@@ -1421,14 +1421,14 @@ async fn an_add_from_an_untracked_admin_applies_the_leave_without_marking_it_ans
         w.join_up(&w.b, &w.d);
         let d_id = w.d.id();
         let before_to_d = w
-            .sent(&w.b, |m| is_join(m))
+            .sent(&w.b, is_join)
             .into_iter()
             .filter(|sent| sent.to == d_id)
             .count();
         driver::maintain(&w.b.state).await;
         wait(120).await;
         let after_to_d = w
-            .sent(&w.b, |m| is_join(m))
+            .sent(&w.b, is_join)
             .into_iter()
             .filter(|sent| sent.to == d_id)
             .count();
