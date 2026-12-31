@@ -4895,6 +4895,10 @@ async fn serve_with_options_inner(
     ));
 
     let app = build_api_router(&state);
+    // Before either the local socket or TCP listener can serve a request.
+    // A `/health` success cannot precede this line, so a child log can show
+    // whether SIGTERM was registered first.
+    record_startup_diagnostic("http server accepting");
     if let Some(ref api) = local_api {
         api.publish_router(app.clone());
     }
@@ -4942,9 +4946,6 @@ async fn serve_with_options_inner(
         let mut guards = guards;
         let mut server_shutdown_rx = state.shutdown_notify.subscribe();
         let mut server = spawn_built(move || async move {
-            // Before the accept loop. A `/health` success cannot precede this
-            // line, so a child log can show whether SIGTERM was registered first.
-            record_startup_diagnostic("http server accepting");
             // Served with connect info so handlers can read the real peer
             // address (`ConnectInfo<SocketAddr>`) — the /health detail gate
             // decides loopback from it (David's 20 Oct 2026 ruling on
