@@ -111,7 +111,7 @@ Limits of `roster` mode:
 
 - It protects what this daemon sends. A member that runs an older release, or another mode, still sends the frames to any peer.
 - Members that have no direct connection, and no member connected to both, do not converge. `GET /diagnostics/state-sync` shows `delivery.path = "no_path"`.
-- A removed member keeps receiving until this node applies the removal. A newly bound machine is admitted within about one second.
+- A removed member keeps receiving until this node applies the removal. A newly bound machine is admitted, and a revoked or moved machine is cut off, within about one second after this node learns of the change.
 - Group metadata, chat, task-list, presence and direct-message traffic does not change.
 
 ## 5. Local Daemon Boundary

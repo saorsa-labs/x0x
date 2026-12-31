@@ -484,9 +484,9 @@ journal before the trip fires.
 | Field | Meaning |
 |---|---|
 | `restricted_topics` | Known store topics of non-public groups. A current count. |
-| `pending_topics` | Opened store topics whose group is not on the roster feed. A current count. |
+| `pending_topics` | Known store topics whose group is not on the roster feed. A current count. |
 | `refused_inbound` | Inbound frames and control operations refused from peers outside the roster. |
-| `blocked_outbound` | Sends stopped at the last check before the transport. |
+| `blocked_outbound` | Sends to peers outside the roster that were blocked, when planned or just before the transport. One frame can count more than once. |
 | `prunes_sent` | PRUNEs sent to peers whose `EAGER` frame was refused. |
 | `would_refuse_frames` | `observe` only: inbound frames that `roster` would refuse. SG hop-local control batches are not counted. |
 | `leaf_ids_withheld` | Topic ids left out of the last Leaf Filter subscription plan. A current count. |
@@ -511,6 +511,10 @@ topic after a policy change.
 | `without_binding` | Members with no verified machine. |
 
 `observe` fills in the same values and does not enforce them.
+
+A member that runs v0.73.0 or earlier and has no direct connection to this node
+shows as `no_path`. There is no separate value for it: these releases advertise
+nothing that tells them apart from an unreachable member.
 
 ## Refused-topic counters (#2487)
 
