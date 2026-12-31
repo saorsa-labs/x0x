@@ -11439,6 +11439,20 @@ impl saorsa_gossip_transport::GossipTransport for NetworkNode {
         .map(|(_, session)| session)
     }
 
+    fn peer_rtt(&self, peer: GossipPeerId) -> Option<Duration> {
+        let ant_peer = gossip_to_ant_peer_id(&peer);
+        let node_guard = self.node.try_read().ok()?;
+        let quic = node_guard.as_ref()?.quic()?;
+        let connection = quic
+            .inner_endpoint()
+            .get_quic_connection(&ant_peer)
+            .ok()??;
+        if connection.close_reason().is_some() {
+            return None;
+        }
+        Some(connection.rtt())
+    }
+
     async fn send_to_peer_guarded(
         &self,
         peer: GossipPeerId,
@@ -21405,5 +21419,101 @@ mod merge_peer_tests {
             alice.try_shutdown().await.unwrap();
             bob.try_shutdown().await.unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod peer_rtt_tests {
+    use super::*;
+    use saorsa_gossip_transport::GossipTransport;
+
+    async fn loopback_node() -> NetworkNode {
+        NetworkNode::new(
+            NetworkConfig {
+                bind_addr: Some("127.0.0.1:0".parse().expect("loopback")),
+                bootstrap_nodes: Vec::new(),
+                mdns_enabled: false,
+                port_mapping_enabled: false,
+                ..NetworkConfig::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("loopback node")
+    }
+
+    async fn sim_node(plane: &str, host: u8) -> (NetworkNode, SocketAddr) {
+        let addr = SocketAddr::from(([198, 18, 0, host], 5483));
+        let config = NetworkConfig {
+            bind_addr: Some(addr),
+            network_id: Some(plane.to_string()),
+            bootstrap_nodes: Vec::new(),
+            mdns_enabled: false,
+            port_mapping_enabled: false,
+            ..NetworkConfig::default()
+        };
+        let node = NetworkNode::new(config, None, None).await.unwrap();
+        (node, addr)
+    }
+
+    #[tokio::test]
+    async fn peer_rtt_reports_live_quic_srtt_and_clears_on_disconnect_and_lock_contention() {
+        let alice = loopback_node().await;
+        let bob = loopback_node().await;
+        let bob_peer = bob.peer_id();
+        let bob_gossip = ant_to_gossip_peer_id(&bob_peer);
+        let unknown_gossip = GossipPeerId::new([0xEE; 32]);
+
+        assert_eq!(GossipTransport::peer_rtt(&alice, unknown_gossip), None);
+        assert_eq!(GossipTransport::peer_rtt(&alice, bob_gossip), None);
+
+        let mut bob_addr = bob.bound_addr().await.expect("bob bound addr");
+        if bob_addr.ip().is_unspecified() {
+            bob_addr.set_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        }
+        alice.connect_addr(bob_addr).await.expect("connect bob");
+
+        let rtt = GossipTransport::peer_rtt(&alice, bob_gossip)
+            .expect("connected loopback QUIC peer must report RTT");
+        assert!(
+            rtt > Duration::ZERO && rtt < Duration::from_secs(5),
+            "expected finite positive loopback QUIC SRTT, got {rtt:?}"
+        );
+
+        // Synchronous try_read must return None rather than block when the node slot is locked.
+        {
+            let _write_guard = alice.node.write().await;
+            assert_eq!(GossipTransport::peer_rtt(&alice, bob_gossip), None);
+        }
+        assert!(GossipTransport::peer_rtt(&alice, bob_gossip).is_some());
+
+        alice.disconnect(&bob_peer).await.expect("disconnect bob");
+        assert_eq!(GossipTransport::peer_rtt(&alice, bob_gossip), None);
+
+        alice.try_shutdown().await.unwrap();
+        assert_eq!(GossipTransport::peer_rtt(&alice, bob_gossip), None);
+        bob.try_shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn peer_rtt_returns_none_for_sim_backend() {
+        let plane = "peer-rtt-sim-none";
+        let fabric = sim::SimFabric::new(316001);
+        sim::register(plane, &fabric);
+        let (alice, _) = sim_node(plane, 1).await;
+        let (bob, bob_addr) = sim_node(plane, 2).await;
+        let bob_peer = bob.peer_id();
+        let bob_gossip = ant_to_gossip_peer_id(&bob_peer);
+
+        alice
+            .connect_peer_with_addrs(bob_peer, vec![bob_addr])
+            .await
+            .expect("sim connect");
+        assert!(alice.is_connected(&bob_peer).await);
+        assert_eq!(GossipTransport::peer_rtt(&alice, bob_gossip), None);
+
+        alice.try_shutdown().await.unwrap();
+        bob.try_shutdown().await.unwrap();
     }
 }

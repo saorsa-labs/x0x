@@ -86,6 +86,7 @@ mod case_1581k;
 mod case_1623;
 mod case_1765;
 mod case_1776;
+mod case_2872;
 mod case_811;
 mod case_818;
 mod case_969;
@@ -2190,6 +2191,8 @@ pub(crate) struct Sim {
     logs: Arc<Mutex<Vec<CapturedLog>>>,
     /// Keys generated before any daemon started, not yet used by a node.
     keys: BTreeMap<String, (MachineKeypair, AgentKeypair)>,
+    /// `[gossip] group_delivery` per label; the default for any other label.
+    group_delivery: BTreeMap<String, crate::gossip::GroupDelivery>,
     root: tempfile::TempDir,
     // Last: the capture stays installed until every daemon has stopped.
     _log_guard: tracing::subscriber::DefaultGuard,
@@ -2446,6 +2449,7 @@ impl Sim {
             shim,
             logs,
             keys,
+            group_delivery: BTreeMap::new(),
             root: tempfile::tempdir()?,
             _log_guard: log_guard,
         };
@@ -2517,7 +2521,15 @@ impl Sim {
             ..DaemonConfig::default()
         };
         config.api_watchdog.enabled = false;
+        if let Some(mode) = self.group_delivery.get(label) {
+            config.gossip.group_delivery = *mode;
+        }
         Ok(config)
+    }
+
+    /// The delivery mode for `label`'s next start.
+    pub(crate) fn set_group_delivery(&mut self, label: &str, mode: crate::gossip::GroupDelivery) {
+        self.group_delivery.insert(label.to_string(), mode);
     }
 
     /// Write `provision` into the node's identity directory, then start its

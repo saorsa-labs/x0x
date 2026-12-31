@@ -1,7 +1,7 @@
 #![cfg(test)]
 //! In-process API contract sweep with an independent per-route auth table.
 //!
-//! Covers all 275 routes in `x0x_api::api::ENDPOINTS` plus the 6 non-registry
+//! Covers all 276 routes in `x0x_api::api::ENDPOINTS` plus the 6 non-registry
 //! routes (`/gui/`, `/.well-known/agent-card.json`, and `/v1/*`) through the
 //! real `build_api_router` via `tower::ServiceExt::oneshot`.
 
@@ -498,6 +498,7 @@ const AUTH_TABLE: &[RouteContract] = &[
     // ── WebSocket & GUI ─────────────────────────────────────────────────
     r(ApiMethod::Get, "/ws", OwnerAuth::SessionOrDurable, RiderAuth::Denied, QueryTokenRule::SessionAllowed, ResponseKind::WebSocket, SideEffect::Safe),
     r(ApiMethod::Get, "/ws/direct", OwnerAuth::SessionOrDurable, RiderAuth::Denied, QueryTokenRule::SessionAllowed, ResponseKind::WebSocket, SideEffect::Safe),
+    r(ApiMethod::Get, "/ws/webrtc", OwnerAuth::DurableMiddleware, RiderAuth::Denied, QueryTokenRule::Forbidden, ResponseKind::WebSocket, SideEffect::Safe),
     std_route(ApiMethod::Get, "/ws/sessions"),
     r(ApiMethod::Get, "/gui", OwnerAuth::GuiShell, RiderAuth::Denied, QueryTokenRule::SessionAllowed, ResponseKind::Html, SideEffect::Safe),
     r(ApiMethod::Post, "/gui/show", OwnerAuth::DurableMiddleware, RiderAuth::Scope(GUI_SHOW_SCOPE), QueryTokenRule::Forbidden, ResponseKind::Json, SideEffect::Safe),
@@ -1101,9 +1102,9 @@ fn auth_table_covers_registry_and_non_registry_routes_and_matches_middleware_pre
         registry_keys.union(&non_registry_keys).cloned().collect();
     assert_eq!(
         table_keys, expected_all,
-        "AUTH_TABLE must match ENDPOINTS (275) + non-registry (6) = 281 routes exactly"
+        "AUTH_TABLE must match ENDPOINTS (276) + non-registry (6) = 282 routes exactly"
     );
-    assert_eq!(AUTH_TABLE.len(), 281);
+    assert_eq!(AUTH_TABLE.len(), 282);
 
     let sessions = auth::SessionStore::new(
         auth::SESSION_TOKEN_TTL,

@@ -1190,6 +1190,15 @@ impl OwnerTrust {
         if let Some(binding) = bound {
             return NonblockingEval::Done(Some(binding.machine_id));
         }
+        self.try_evidence_machine(agent_id)
+    }
+
+    /// The evidence half of [`Self::try_authority_machine`], for a caller whose
+    /// bound machine is revoked or moved.
+    pub(crate) fn try_evidence_machine(
+        &self,
+        agent_id: &AgentId,
+    ) -> NonblockingEval<Option<MachineId>> {
         let Some(runtime) = self.evidence() else {
             return NonblockingEval::Done(None);
         };

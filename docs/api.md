@@ -310,6 +310,7 @@ admin-equivalent for old groups but are not assignable.
 |---|---|---|---|
 | GET | `/ws` | — | General-purpose WebSocket |
 | GET | `/ws/direct` | — | WebSocket session for direct messaging |
+| GET | `/ws/webrtc` | `x0x ws webrtc <PEER> [--type data]` | Owner-only raw binary `WebRtcV1` data lane to one peer (no call; not WebRTC signalling) |
 | GET | `/ws/sessions` | `x0x ws sessions` | List WebSocket sessions |
 | GET | `/gui` | `x0x gui` | Embedded HTML GUI |
 

@@ -27,6 +27,15 @@ KEY_CACHE_CONTROL_TOPIC = "saorsa-gossip/key-cache-control/v1"
 CONTROL = "87f4025bf2b9a4ad"
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 HEX16 = re.compile(r"[0-9a-f]{16}\Z")
+# crates.io 0.7.16 (opt-in per-topic peer admission filter, sg #178/#180,
+# x0x #2872): no-op when uninstalled; when installed, refused peers are skipped
+# before transport send. crates/pubsub/src/egress.rs, key_cache.rs, outbound
+# meter definitions, and wire format are unchanged. Its manifest moves only
+# workspace pins.
+# crates.io 0.7.15 (Wave-2 handshake recovery, sg #175; reconnect PRUNE
+# backoff, sg #177/#179): handshake retries, coalesced legacy IHAVEs, and
+# parked PRUNE backoff can move IHAVE/EAGER attempt counts; no outbound meter
+# definition or wire format changes. Its manifest moves only workspace pins.
 # crates.io 0.7.14 (RTT-aware PlumTree GRAFT timers, sg #173/#176): GRAFT timer
 # delays depend on peer RTT (250 ms when the transport reports none), so GRAFT
 # and repair attempt counts can move; no outbound meter definition or wire
@@ -122,9 +131,9 @@ HEX16 = re.compile(r"[0-9a-f]{16}\Z")
 # wire_bytes_for_peer and key_cache CONTROL_DOMAIN retain the reviewed
 # accounting semantics. Refused replays and claim changes can move attempt
 # counts without changing the meter.
-REGISTRY_PUBSUB_VERSION = "0.7.14"
+REGISTRY_PUBSUB_VERSION = "0.7.16"
 REGISTRY_PUBSUB_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
-REGISTRY_PUBSUB_SHA = "b84931dfd931a89d9337bf1ce5505f615e02d9eb759d92d503866ccef1763543"
+REGISTRY_PUBSUB_SHA = "7e06c3037d10d298ba4b65aa6273be4b82d1f918314aaf3e6b20734dcea6ef52"
 GIT_PUBSUB_VERSION = "0.5.85"
 GIT_PUBSUB_URL = "https://github.com/saorsa-labs/saorsa-gossip.git"
 # SG 997abc75: per-peer wire-byte accounting via wire_bytes_for_peer;
@@ -180,7 +189,7 @@ def validate_source_premise(cargo_bytes, rust_bytes):
     manifest = tomllib.loads(cargo_bytes.decode())
     pin = manifest.get("dependencies", {}).get("saorsa-gossip-pubsub")
     patch = manifest.get("patch", {}).get("crates-io", {}).get("saorsa-gossip-pubsub")
-    # Registry 0.7.14 is the current package; the historical git producers
+    # Registry 0.7.16 is the current package; the historical git producers
     # remain at 0.5.85 and require an exact reviewed patch revision.
     if patch is None:
         require(pin == f"={REGISTRY_PUBSUB_VERSION}", "WORKSPACE_PUBSUB_PIN_MISMATCH")

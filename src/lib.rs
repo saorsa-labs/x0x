@@ -12144,22 +12144,10 @@ impl Agent {
         &self,
         rosters: Vec<(String, String, Vec<identity::AgentId>)>,
     ) {
-        self.replace_group_rosters_for_gossip_with_held_back(rosters, false)
-            .await;
-    }
-
-    pub(crate) async fn replace_group_rosters_for_gossip_with_held_back(
-        &self,
-        rosters: Vec<(String, String, Vec<identity::AgentId>)>,
-        any_held_back_without_hint: bool,
-    ) {
         let Some(runtime) = self.gossip_runtime.as_ref() else {
             return;
         };
-        runtime
-            .pubsub()
-            .replace_group_rosters_with_held_back(rosters, any_held_back_without_hint)
-            .await;
+        runtime.pubsub().replace_group_rosters(rosters).await;
     }
 
     pub(crate) fn begin_crdt_rehydrate_readiness(
@@ -12168,6 +12156,39 @@ impl Agent {
         self.gossip_runtime
             .as_ref()
             .map(|rt| rt.pubsub().reconnect_partners().begin_rehydrate())
+    }
+
+    /// Replace the committed group rosters, each with its delivery policy.
+    ///
+    /// Under `[gossip] group_delivery = "roster"`, the store topics of a
+    /// restricted group reach only the verified machines of its active members.
+    /// [`Self::replace_group_rosters_for_gossip`] treats every group as
+    /// restricted. Each call replaces the whole feed.
+    pub async fn replace_group_rosters_with_policy(&self, rosters: Vec<gossip::GroupGossipRoster>) {
+        self.replace_group_rosters_with_policy_and_held_back(rosters, false)
+            .await;
+    }
+
+    pub(crate) async fn replace_group_rosters_with_policy_and_held_back(
+        &self,
+        rosters: Vec<gossip::GroupGossipRoster>,
+        any_held_back_without_hint: bool,
+    ) {
+        let Some(runtime) = self.gossip_runtime.as_ref() else {
+            return;
+        };
+        runtime
+            .pubsub()
+            .replace_group_rosters_with_policy_and_held_back(rosters, any_held_back_without_hint)
+            .await;
+    }
+
+    /// Group store delivery counters. `None` without a gossip runtime.
+    #[must_use]
+    pub fn gossip_group_delivery_stats(&self) -> Option<gossip::GroupDeliveryStats> {
+        self.gossip_runtime
+            .as_ref()
+            .map(|rt| rt.pubsub().group_delivery_stats())
     }
 
     /// #908/R17 Home blocker: the live pub/sub handle for seal-time
@@ -35057,6 +35078,7 @@ impl AgentBuilder {
                 std::sync::Arc::clone(&revocation_set),
                 std::sync::Arc::clone(&move_state),
             );
+            runtime.pubsub().set_group_authority(owner_trust.clone());
         }
 
         // Create presence wrapper if network exists
@@ -63821,14 +63843,14 @@ mod tests {
 
         // Held-back group with no hint -> Unknown(RostersUnpublished), then clears.
         alice
-            .replace_group_rosters_for_gossip_with_held_back(Vec::new(), true)
+            .replace_group_rosters_with_policy_and_held_back(Vec::new(), true)
             .await;
         assert_eq!(
             classify_reconnect_peer(alice_net.as_ref(), &ctx, stranger_peer, now_ms).unknown_reason,
             Some(ReconnectUnknownReason::RostersUnpublished)
         );
         alice
-            .replace_group_rosters_for_gossip_with_held_back(Vec::new(), false)
+            .replace_group_rosters_with_policy_and_held_back(Vec::new(), false)
             .await;
         assert_eq!(
             classify_reconnect_peer(alice_net.as_ref(), &ctx, stranger_peer, now_ms).class,

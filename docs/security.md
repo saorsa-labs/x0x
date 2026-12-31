@@ -36,7 +36,7 @@ Possession of a network connection, a topic subscription, or a display name neve
 | Surface | Authenticated | Not Authenticated / Visible to Relays |
 |---|---|---|
 | **QUIC transport (`ant-quic`)** | Peer `MachineId` via ML-DSA-65 raw public key handshake | Does not by itself prove which `AgentId` or `UserId` owns a message |
-| **Gossip pub/sub (`SignaturePolicy::RejectV1`)** | Author `AgentId` via ML-DSA-65 signature over topic and payload (`V2` / `V3` envelopes; `V1` unsigned frames are dropped) | Topic IDs, `AgentId`, packet sizes, and timing are visible to gossip relay peers |
+| **Gossip pub/sub (`SignaturePolicy::RejectV1`)** | Author `AgentId` via ML-DSA-65 signature over topic and payload (`V2` / `V3` envelopes; `V1` unsigned frames are dropped) | Topic IDs, `AgentId`, packet sizes, and timing are visible to gossip relay peers. With `[gossip] group_delivery = "roster"`, frames on the store topics of a non-public group go to verified machines of active members only (see [Group store delivery](#group-store-delivery)) |
 | **Gossip Direct Messages (`DmEnvelope`)** | End-to-end encrypted (`ML-KEM-768` + `ChaCha20-Poly1305`); author `AgentId` via ML-DSA-65 (`x0x-dm-v1`); origin `MachineId` when `DmOriginAttestation` (`x0x-dm-origin-v1`) verifies or matches `AuthenticatedMachineBindings` | Sender/recipient `AgentId`, `request_id`, timestamps, and envelope size are visible in the outer envelope; without an attestation or retained binding, `sender_machine_id` is an unauthenticated claim (`origin_authenticated = false`) |
 | **Raw-QUIC Direct Messages (`0x10`)** | Transport `MachineId` via QUIC handshake | The 32-byte `sender` `AgentId` prefix is verified only if it matches `discovery_cache`, `AuthenticatedMachineBindings`, or `EvidenceRuntime` (`verified = true`); otherwise `verified = false` |
 | **Owner binding (`UserId`)** | `AgentCertificate` ML-DSA-65 signature chaining `UserId` -> `AgentId` (and `OwnerEnrollment` for machines) | Display names, `human_name`, `machine_name`, and uncertified discovery hints carry no identity authority |
@@ -88,6 +88,32 @@ Replicated KV stores (`src/kv/store.rs`) enforce per-store `AccessPolicy`:
 - **`SelfKeyed`**: No central owner; each agent may write only under keys prefixed with its 64-hex `AgentId` within deterministic per-agent quotas.
 - **`Encrypted { group_id }`**: Only active members of the bound encrypted group may write, and all publications are sign-then-encrypt sealed records. Replicas without an attached secure context fail closed.
 
+### Group store delivery
+
+`[gossip] group_delivery` sets who may receive a group's store topics: `x0x/group/<gid>/kv/<store>` and its `/state-sync` side topic. `x0xd` reads it at start only, and does not start when the value is not one of these modes.
+
+| Mode | Effect |
+|---|---|
+| `open` | Any connected peer can receive the frames. This was the only behaviour up to v0.73.0 |
+| `observe` (default) | Delivery is the same as `open`. `x0xd` counts the frames that `roster` would refuse |
+| `roster` | For a non-public group, `x0xd` exchanges these topics only with verified machines of active members |
+
+A group is non-public when it is not in the public directory and its confidentiality is not `SignedPublic`. Public groups are not affected.
+
+In `roster` mode:
+
+- `x0xd` does not send `EAGER`, `IHAVE`, `IWANT`, `GRAFT` or anti-entropy frames for these topics to other peers, and it drops such frames from them. A peer that pushes an `EAGER` frame gets a `PRUNE`, which names the topic id that the peer sent.
+- `x0xd` leaves these topic ids out of its Leaf Filter subscriptions and pushes. It accepts Leaf Filter pushes, LightPush requests and `X0XV4E`/`X0XV4B` items for them from active members only.
+- A machine is admitted when an authenticated binding or a usable ADR 0089 evidence record ties it to an active member, and neither a revocation nor a key move forbids the pair. A QUIC connection alone does not admit a machine. An agent with several verified machines gets all of them admitted.
+- An open store whose group is not on the local roster feed (a group that this node left, for example) exchanges frames with nobody.
+
+Limits of `roster` mode:
+
+- It protects what this daemon sends. A member that runs an older release, or another mode, still sends the frames to any peer.
+- Members that have no direct connection, and no member connected to both, do not converge. `GET /diagnostics/state-sync` shows `delivery.path = "no_path"`.
+- A removed member keeps receiving until this node applies the removal. A newly bound machine is admitted, and a revoked or moved machine is cut off, within about one second after this node learns of the change.
+- Group metadata, chat, task-list, presence and direct-message traffic does not change.
+
 ## 5. Local Daemon Boundary
 
 The local control plane binds to `127.0.0.1:12700` by default over plain HTTP. If configured to bind a non-loopback address, the API relies solely on bearer tokens with no TLS and no auth rate-limiting, so remote access should be tunnelled (for example over SSH).
@@ -114,7 +140,7 @@ All inbound network payloads (DMs, group chat, KV values, task boards, and publi
 
 ## 6. Non-Goals and Known Limits
 
-- **No global traffic-analysis resistance**: Network observers, bootstrap nodes, and gossip relays can observe IP/UDP metadata, QUIC peer connections, topic subscriptions, message timing, and packet sizes.
+- **No global traffic-analysis resistance**: Network observers, bootstrap nodes, and gossip relays can observe IP/UDP metadata, QUIC peer connections, topic subscriptions, message timing, and packet sizes. `group_delivery = "roster"` hides only the frames and ids of a non-public group's store topics from peers outside the group. A network observer still sees the connections between members and their traffic volume.
 - **No defense against local root or host compromise**: Because keys, `api-token`, and local databases are stored without application-layer encryption at rest, a process running as the same local user or `root` can read keys and act as the daemon owner.
 - **No confidentiality on `SignedPublic` groups or plain KV policies**: `SignedPublic` groups and `Signed`, `Allowlisted`, `AppendOnly`, and `SelfKeyed` KV stores provide authenticity and write control only; any peer on the topic can read their data.
 - **Machine revocation vs. `agent.key` in TreeKEM**: Revoking a `MachineId` blocks transport, delivery, and requests from that device, but if the device still holds `agent.key`, it can derive per-group leaf secrets for groups where that `AgentId` remains seated. To cut off a lost or compromised device from TreeKEM content, revoke the `AgentId` or remove its group seat.
