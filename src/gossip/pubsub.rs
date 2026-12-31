@@ -16692,6 +16692,155 @@ mod publish_with_target_tests {
         assert!(delivered.verified);
     }
 
+    #[tokio::test]
+    async fn peer_rtt_reaches_plumtree_graft_timer_on_loopback() {
+        let node_a = loopback_node().await;
+        let node_b = loopback_node().await;
+        let mut addr_b = node_b.bound_addr().await.expect("node_b bound");
+        if addr_b.ip().is_unspecified() {
+            addr_b.set_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        }
+        let peer_b = PeerId::new(node_b.peer_id().0);
+
+        let runtime_a = crate::gossip::GossipRuntime::new(
+            GossipConfig::default(),
+            Arc::clone(&node_a),
+            test_support::signing_context(),
+        )
+        .await
+        .expect("runtime a");
+        let runtime_b = crate::gossip::GossipRuntime::new(
+            GossipConfig::default(),
+            Arc::clone(&node_b),
+            test_support::signing_context(),
+        )
+        .await
+        .expect("runtime b");
+        runtime_a.start().await.expect("start a");
+        runtime_b.start().await.expect("start b");
+
+        let topic = "x0x.test.peer-rtt.graft".to_string();
+        let topic_id = TopicId::from_entity(topic.as_bytes());
+        let mut sub_a = runtime_a.pubsub().subscribe(topic.clone()).await;
+        let _sub_b = runtime_b.pubsub().subscribe(topic.clone()).await;
+
+        node_a.connect_addr(addr_b).await.expect("loopback connect");
+        // Outlive saorsa-gossip's 1 Hz connected_peers_snapshot refresh so both
+        // sides admit the peer before exchanging a warm-up publish that drives
+        // Wave 2 capability confirmation.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+
+        runtime_b
+            .pubsub()
+            .publish(topic.clone(), Bytes::from_static(b"wave2-warmup"))
+            .await
+            .expect("warmup publish");
+        let _warmup = tokio::time::timeout(Duration::from_secs(4), sub_a.recv())
+            .await
+            .expect("peer A receives warmup")
+            .expect("sub A open");
+
+        let confirm_deadline = Instant::now() + Duration::from_secs(5);
+        while runtime_a.pubsub().confirmed_wave2_session_count() == 0 {
+            assert!(
+                Instant::now() < confirm_deadline,
+                "Wave 2 capability handshake did not confirm within 5s"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let measured_rtt = GossipTransport::peer_rtt(runtime_a.pubsub().transport.as_ref(), peer_b)
+            .expect("live loopback peer must report QUIC SRTT");
+        assert!(
+            measured_rtt > Duration::ZERO && measured_rtt < Duration::from_secs(5),
+            "expected finite positive loopback RTT, got {measured_rtt:?}"
+        );
+
+        let before_stats = runtime_a.pubsub().wave2_stats();
+
+        // Baseline (before peer_rtt wiring): transport reports None -> 250 ms default delay.
+        runtime_a
+            .pubsub()
+            .transport
+            .suppress_peer_rtt
+            .store(true, Ordering::Relaxed);
+        let t_without_rtt = Instant::now();
+        runtime_a
+            .pubsub()
+            .plumtree
+            .handle_ihave(peer_b, topic_id, vec![[0x41; 32]])
+            .await
+            .expect("handle_ihave baseline");
+        assert_eq!(
+            runtime_a.pubsub().wave2_stats().graft_timer_armed,
+            before_stats.graft_timer_armed + 1
+        );
+        let baseline_deadline = Instant::now() + Duration::from_secs(2);
+        while runtime_a.pubsub().wave2_stats().graft_timer_primary_fired
+            < before_stats.graft_timer_primary_fired + 1
+        {
+            assert!(
+                Instant::now() < baseline_deadline,
+                "baseline GRAFT timer did not fire within 2s"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let elapsed_without_rtt = t_without_rtt.elapsed();
+        assert!(
+            elapsed_without_rtt >= Duration::from_millis(240),
+            "baseline without peer_rtt should wait for 250 ms default, fired in {elapsed_without_rtt:?}"
+        );
+
+        // Live peer_rtt path: loopback SRTT clamps primary GRAFT delay to the 80 ms floor.
+        runtime_a
+            .pubsub()
+            .transport
+            .suppress_peer_rtt
+            .store(false, Ordering::Relaxed);
+        let t_with_rtt = Instant::now();
+        runtime_a
+            .pubsub()
+            .plumtree
+            .handle_ihave(peer_b, topic_id, vec![[0x42; 32]])
+            .await
+            .expect("handle_ihave with rtt");
+        assert_eq!(
+            runtime_a.pubsub().wave2_stats().graft_timer_armed,
+            before_stats.graft_timer_armed + 2
+        );
+        let rtt_deadline = Instant::now() + Duration::from_secs(2);
+        while runtime_a.pubsub().wave2_stats().graft_timer_primary_fired
+            < before_stats.graft_timer_primary_fired + 2
+        {
+            assert!(
+                Instant::now() < rtt_deadline,
+                "RTT-aware GRAFT timer did not fire within 2s"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let elapsed_with_rtt = t_with_rtt.elapsed();
+
+        eprintln!(
+            "peer_rtt loopback measurement: srtt={measured_rtt:?}, graft_without_rtt={elapsed_without_rtt:?}, graft_with_rtt={elapsed_with_rtt:?}"
+        );
+
+        assert!(
+            elapsed_with_rtt >= Duration::from_millis(75),
+            "RTT-aware GRAFT timer must respect 80 ms floor, fired in {elapsed_with_rtt:?}"
+        );
+        assert!(
+            elapsed_with_rtt < Duration::from_millis(220),
+            "RTT-aware GRAFT timer should fire well before 250 ms default (srtt={measured_rtt:?}), fired in {elapsed_with_rtt:?}"
+        );
+        assert!(
+            elapsed_with_rtt < elapsed_without_rtt,
+            "RTT-aware GRAFT timer ({elapsed_with_rtt:?}) must beat baseline ({elapsed_without_rtt:?})"
+        );
+
+        runtime_a.shutdown().await.expect("shutdown a");
+        runtime_b.shutdown().await.expect("shutdown b");
+    }
+
     #[test]
     fn estimate_local_publish_wire_bytes_scales_by_clamped_fanout() {
         assert_eq!(estimate_local_publish_wire_bytes(1024, 0, 2), 1024);
