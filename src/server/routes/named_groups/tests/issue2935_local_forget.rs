@@ -933,7 +933,7 @@ async fn recovery_sidecar_unlink_late_writers_and_uncommitted_trial_or_unconfirm
         );
         install_and_save(&state, &gid, info.clone()).await?;
         assert!(group_recovery::record_conflict_at_head_for_test(&state, &info).await?);
-        group_recovery::mark_revoke_pending_for_test(&state, &gid).await;
+        assert!(group_recovery::write_revoke_marker_for_test(&state, &gid).await);
         let grecov = group_recovery::sidecar_path_for_test(&state, &gid);
         let grevoke = group_recovery::revoke_marker_path_for_test(&state, &gid);
         assert!(grecov.exists());
@@ -1008,7 +1008,7 @@ async fn recovery_sidecar_unlink_late_writers_and_uncommitted_trial_or_unconfirm
         );
         install_and_save(&state, &gid, info.clone()).await?;
         assert!(group_recovery::record_conflict_at_head_for_test(&state, &info).await?);
-        group_recovery::mark_revoke_pending_for_test(&state, &gid).await;
+        assert!(group_recovery::write_revoke_marker_for_test(&state, &gid).await);
         tokio::fs::write(
             state
                 .data_dir
@@ -1386,13 +1386,13 @@ async fn stale_inputs_after_forget_do_not_resurrect_and_bootstrap_requires_activ
     assert!(!state.named_groups.read().await.contains_key(&gid));
 
     // 3. Bootstrap exception: non-member snapshot does NOT install; Active seat from trusted contact DOES install
-    let mut non_member_boot = info.clone();
-    non_member_boot.recompute_state_hash();
+    let non_member_snapshot =
+        signed_public_bootstrap_snapshot(info.clone()).expect("signed public snapshot");
     let boot_non_member = PublicGroupBootstrap {
         message_type:
             crate::server::routes::public_group_bootstrap_outbox::PUBLIC_GROUP_BOOTSTRAP_MESSAGE_TYPE
                 .to_string(),
-        group: Box::new(non_member_boot),
+        group: Box::new(non_member_snapshot),
     };
     state.contacts.write().await.add(x0x::contacts::Contact {
         agent_id: foreign.agent_id(),
@@ -1424,11 +1424,13 @@ async fn stale_inputs_after_forget_do_not_resurrect_and_bootstrap_requires_activ
         None,
     );
     active_boot_info.seal_commit(&foreign, 1_700_000_031_000)?;
+    let active_snapshot =
+        signed_public_bootstrap_snapshot(active_boot_info).expect("signed public snapshot");
     let boot_active = PublicGroupBootstrap {
         message_type:
             crate::server::routes::public_group_bootstrap_outbox::PUBLIC_GROUP_BOOTSTRAP_MESSAGE_TYPE
                 .to_string(),
-        group: Box::new(active_boot_info),
+        group: Box::new(active_snapshot),
     };
     let _ = crate::server::routes::public_group_bootstrap_outbox::admit_public_group_bootstrap(
         &state,
@@ -1880,7 +1882,7 @@ async fn restart_and_rejoin_keep_store_files_block_restore_while_unknown_and_reo
     info.secret_epoch = 1;
     install_and_save(&state, &gid, info.clone()).await?;
 
-    let kv_topic = format!("x0x/group/{gid}/kv/vault");
+    let (_, kv_topic) = x0x::kv::encrypted::group_store_identity(&gid, "vault");
     let kv_handle = state.agent.create_kv_store("vault", &kv_topic).await?;
     state
         .kv_stores
@@ -1890,8 +1892,12 @@ async fn restart_and_rejoin_keep_store_files_block_restore_while_unknown_and_reo
 
     let mut extra = serde_json::Map::new();
     extra.insert("stable_group_id".to_string(), serde_json::json!(gid));
+    extra.insert(
+        "expected_owner".to_string(),
+        serde_json::json!(hex::encode(foreign.agent_id().as_bytes())),
+    );
     extra.insert("policy".to_string(), serde_json::json!("encrypted"));
-    extra.insert("plane".to_string(), serde_json::json!("gss"));
+    extra.insert("secure_plane".to_string(), serde_json::json!("gss"));
     let store_entry = crate::server::crdt_subscriptions::CrdtSubscriptionEntry {
         kind: crate::server::crdt_subscriptions::KIND_KV_STORE.to_string(),
         id: kv_topic.clone(),

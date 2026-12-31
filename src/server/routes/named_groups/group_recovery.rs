@@ -9194,7 +9194,25 @@ pub(in crate::server) async fn open_reseat_journal_in_phase_for_test(
 
 #[cfg(test)]
 pub(in crate::server) fn set_restored_for_test(state: &AppState, restored: bool) {
-    let _ = state.group_recovery.restored.send(restored);
+    state.group_recovery.restored.send_replace(restored);
+}
+
+#[cfg(test)]
+pub(in crate::server) async fn write_revoke_marker_for_test(
+    state: &AppState,
+    stable: &str,
+) -> bool {
+    let written = mark_revoke_pending(&sidecar_dir(state), &sidecar_stem(stable)).await;
+    if written {
+        state
+            .group_recovery
+            .inner
+            .lock()
+            .await
+            .revoke_pending
+            .insert(stable.to_string());
+    }
+    written
 }
 
 #[cfg(test)]
