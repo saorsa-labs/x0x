@@ -254,24 +254,34 @@ pub(super) fn holds_group_key(info: &GroupInfo) -> bool {
                 == Some(format!("gss:epoch={}", info.secret_epoch).as_str()))
 }
 
-/// Undo a group key that came before the join result `add`.
+/// Undo a group key that came before the join result `add`, if the signed head
+/// proves the epoch of the add.
 ///
 /// Storing a key moves `security_binding` past the signed head, so an add
 /// sealed at the head's epoch would fail its state-hash check. The member asks
 /// for the key again once it is seated.
 pub(in crate::server) fn without_early_key(
-    mut info: GroupInfo,
+    info: GroupInfo,
     add: &crate::groups::GroupStateCommit,
 ) -> GroupInfo {
-    let epoch = crate::groups::crypto_exclusion::committed_secret_epoch(&info);
-    let binding = Some(crate::groups::owner_recovery::gss_binding(epoch));
-    if epoch == info.secret_epoch || add.security_binding != binding {
+    use crate::groups::crypto_exclusion::{committed_secret_epoch, gss_epoch_of};
+    let Some(epoch) = gss_epoch_of(add.security_binding.as_deref()) else {
+        return info;
+    };
+    if epoch >= info.secret_epoch {
         return info;
     }
-    info.secret_epoch = epoch;
-    info.security_binding = binding;
-    info.shared_secret = None;
-    info
+    let mut signed = info.clone();
+    signed.secret_epoch = epoch;
+    signed.security_binding = add.security_binding.clone();
+    signed.shared_secret = None;
+    // A stub made from an invite holds no commit for its head, only the hash.
+    // A stub whose seat was dropped no longer matches the hash.
+    if committed_secret_epoch(&info) == epoch || signed.state_hash_is_current() {
+        signed
+    } else {
+        info
+    }
 }
 
 pub(super) fn active_admins(info: &GroupInfo) -> Vec<String> {
