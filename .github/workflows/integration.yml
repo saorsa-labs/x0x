@@ -358,9 +358,13 @@ jobs:
     name: Integration (groups)
     if: *run-unless-member-draft
     runs-on: ubuntu-latest
-    # Preserve headroom for cold compilation and artifact finalization while
-    # retaining each test harness's existing runtime deadline.
-    timeout-minutes: 30
+    # Cold rust-cache on this job: the test build takes ~11-12 min and the
+    # issue #321 x0xd build ~8-9 min, so main runs finish at 22-30 min and
+    # slow runs pass 30 min with every step successful (31 Dec 2026: 4 of 25
+    # main runs cancelled at 30m0s). 45 min matches Integration (core) and
+    # leaves headroom. Test harness deadlines (X0X_RUNTIME_TIMEOUT_SECONDS)
+    # are unchanged.
+    timeout-minutes: 45
     env:
       X0X_RUNTIME_TIMEOUT_SECONDS: 1200
       X0X_RETAIN_FIXTURE_DIAGNOSTICS: '1'
