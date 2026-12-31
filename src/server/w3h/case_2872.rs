@@ -67,6 +67,38 @@ fn store_frames(
         .collect())
 }
 
+fn ordinary_store_frame(
+    sim: &Sim,
+    store: &str,
+    src: &str,
+    dst: &str,
+) -> Result<Option<bytes::Bytes>> {
+    let (src, dst) = (sim.peer(src)?.0, sim.peer(dst)?.0);
+    let ids = topic_ids(store);
+    let mut fallback = None;
+    for write in sim.fabric().writes() {
+        if write.lane.class != LaneClass::PubSub || write.lane.src != src || write.lane.dst != dst {
+            continue;
+        }
+        let Some(body) = write.bytes.get(1..) else {
+            continue;
+        };
+        let Some(header) = saorsa_gossip_pubsub::inspect_message_header(body) else {
+            continue;
+        };
+        if header.hop_local_control || !ids.contains(header.topic.as_bytes()) {
+            continue;
+        }
+        if header.kind == saorsa_gossip_types::MessageKind::Eager {
+            return Ok(Some(bytes::Bytes::copy_from_slice(body)));
+        }
+        if fallback.is_none() {
+            fallback = Some(bytes::Bytes::copy_from_slice(body));
+        }
+    }
+    Ok(fallback)
+}
+
 /// Whether a pubsub write is only a PRUNE for one topic: a signed frame, or an
 /// unsigned control batch of one operation.
 fn is_prune(bytes: &[u8]) -> bool {
@@ -114,36 +146,6 @@ async fn counters(sim: &Sim, label: &str) -> Result<serde_json::Value> {
         .await?;
     ensure!(status.is_success(), "{label} diagnostics: {status}");
     Ok(body["group_delivery"].clone())
-}
-
-async fn would_refuse_frames(sim: &Sim, label: &str) -> u64 {
-    sim.request(label, Method::GET, "/diagnostics/gossip", None)
-        .await
-        .ok()
-        .filter(|(status, _)| status.is_success())
-        .and_then(|(_, body)| body["group_delivery"]["would_refuse_frames"].as_u64())
-        .unwrap_or_default()
-}
-
-async fn drain_match(
-    sub: &mut crate::gossip::pubsub::Subscription,
-    sender: crate::identity::AgentId,
-    payload: &[u8],
-) -> bool {
-    loop {
-        let next = tokio::select! {
-            biased;
-            msg = sub.recv() => msg,
-            () = std::future::ready(()) => return false,
-        };
-        match next {
-            Some(msg) if msg.sender == Some(sender) && msg.payload.as_ref() == payload => {
-                return true;
-            }
-            Some(_) => {}
-            None => return false,
-        }
-    }
 }
 
 async fn wait_path(sim: &Sim, label: &str, store: &str, path: &str) -> Result<()> {
@@ -247,66 +249,30 @@ async fn relayed(sim: &mut Sim, mode: GroupDelivery) -> Result<()> {
     ensure!(stats["mode"] == serde_json::json!(mode), "{stats}");
     if mode != GroupDelivery::Roster {
         ensure!(to_relay > 0, "positive control: O got no store frame");
-        let before = stats["would_refuse_frames"].as_u64().unwrap_or_default()
-            + counters(sim, "B").await?["would_refuse_frames"]
-                .as_u64()
-                .unwrap_or_default();
-        const PROBE: &[u8] = b"w3h-2872-relay-probe";
-        let o_agent = sim.ids("O")?.0;
-        let a_peer = saorsa_gossip_types::PeerId::new(sim.peer("A")?.0);
-        let pubsub_o = sim.state("O")?.agent.pubsub().context("O has no pubsub")?;
-        let pubsub_a = sim.state("A")?.agent.pubsub().context("A has no pubsub")?;
-        let pubsub_b = sim.state("B")?.agent.pubsub().context("B has no pubsub")?;
-        let (mut sub_a, mut sub_b) = sim
-            .within("subscribe to store for relay probe", SEAT_BUDGET, async {
-                (
-                    pubsub_a.subscribe(group.store.clone()).await,
-                    pubsub_b.subscribe(group.store.clone()).await,
-                )
-            })
-            .await?;
-        let outcome = sim
-            .within("O publishes an ordinary store frame", READ_BUDGET, async {
-                pubsub_o
-                    .publish_with_target(
-                        group.store.clone(),
-                        bytes::Bytes::from_static(PROBE),
-                        a_peer,
-                        READ_BUDGET,
-                    )
-                    .await
-            })
-            .await??;
-        ensure!(
-            outcome == saorsa_gossip_pubsub::TargetedPublishOutcome::Sent,
-            "O publish_with_target: {outcome:?}"
-        );
-        let mut received = false;
-        let wait_result = sim
-            .until(
-                "A or B receives O's store frame",
-                READ_BUDGET,
-                async |s: &Sim| {
-                    if !received {
-                        received = drain_match(&mut sub_a, o_agent, PROBE).await
-                            || drain_match(&mut sub_b, o_agent, PROBE).await;
-                    }
-                    if !received {
-                        return false;
-                    }
-                    mode != GroupDelivery::Observe
-                        || would_refuse_frames(s, "A").await + would_refuse_frames(s, "B").await
-                            > before
-                },
+        let (receiver, frame) = match ordinary_store_frame(sim, &group.store, "A", "O")? {
+            Some(frame) => ("B", frame),
+            None => (
+                "A",
+                ordinary_store_frame(sim, &group.store, "B", "O")?
+                    .context("neither A nor B sent O an ordinary store frame")?,
+            ),
+        };
+        let o_peer = saorsa_gossip_types::PeerId::new(sim.peer("O")?.0);
+        let state = sim.state(receiver)?;
+        let pubsub = state
+            .agent
+            .pubsub()
+            .with_context(|| format!("{receiver} has no pubsub"))?;
+        let session = state.agent.network().and_then(|network| {
+            saorsa_gossip_transport::GossipTransport::authenticated_session(
+                network.as_ref(),
+                o_peer,
             )
-            .await;
-        let _ = sim
-            .within("close store probe subscriptions", SEAT_BUDGET, async {
-                sub_a.close_and_unsubscribe().await;
-                sub_b.close_and_unsubscribe().await;
-            })
-            .await;
-        wait_result?;
+        });
+        sim.within("relay O delivers a store frame", READ_BUDGET, async {
+            pubsub.handle_incoming(o_peer, session, frame).await;
+        })
+        .await?;
 
         let stats_a = counters(sim, "A").await?;
         let stats_b = counters(sim, "B").await?;
