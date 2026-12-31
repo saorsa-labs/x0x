@@ -5279,6 +5279,7 @@ impl KvStoreSync {
             // back on the 30 s cadence at its next tick.
             let requester_beacon_idle_backoff =
                 store_is_sealed || (is_plain_signed && local_is_owner);
+            let requester_send_immediate = is_plain_reconnect_topic && !local_is_owner;
             let requester_start_parked = !bootstrap_needed;
             let requester_parked_converged = Arc::clone(&self.parked_converged);
             let requester_initial_sync = Arc::clone(&self.initial_sync_tx);
@@ -5294,6 +5295,35 @@ impl KvStoreSync {
                 // cancelled, torn down) — the listener's verified
                 // full-replace adopt must never fire outside bootstrap.
                 let _guard = BootstrapGuard(Arc::clone(&requester_bootstrap_active));
+                // Plain non-owner joiners can converge initial keys via PlumTree
+                // IHAVE/GRAFT before the ~1 s slot-0 delay elapses; send one
+                // immediate StateRequest so the holder records the read-only
+                // partner before a fast disconnect.
+                if requester_send_immediate
+                    && !stopped.load(Ordering::Relaxed)
+                    && !requester_cancel.is_cancelled()
+                    && !bootstrap_cancel.is_cancelled()
+                {
+                    let request = KvSyncMessage::StateRequest {
+                        requester: local_peer_id,
+                    };
+                    if let Ok(serialized) = bincode::serialize(&request) {
+                        let wire = bytes::Bytes::from(serialized);
+                        let result = tokio::select! {
+                            biased;
+                            () = requester_cancel.cancelled() => return,
+                            () = bootstrap_cancel.cancelled() => return,
+                            result = requester_pubsub.publish(sync_topic.clone(), wire) => result,
+                        };
+                        if let Err(e) = result {
+                            tracing::debug!("KvStore initial state-request publish failed: {e}");
+                        } else {
+                            requester_counters
+                                .requests_sent
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
                 let mut schedule = RequestSlotScheduler::new(requester_public_changes)
                     .with_parked_converged(requester_parked_converged)
                     .with_initial_sync(requester_initial_sync);
@@ -20774,5 +20804,138 @@ mod tests {
         }
         assert_eq!(partners.topic_count_for_test(), 0);
         drop(plain_sync2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plain_readonly_kv_joiner_announces_partner_before_slot_zero_wait() {
+        let kp_owner = crate::identity::AgentKeypair::generate().expect("owner kp");
+        let kp_joiner = crate::identity::AgentKeypair::generate().expect("joiner kp");
+        let id_owner = kp_owner.agent_id();
+        let id_joiner = kp_joiner.agent_id();
+
+        let pubsub_owner = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_owner)),
+            )
+            .expect("pubsub_owner"),
+        );
+        let pubsub_joiner = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_joiner)),
+            )
+            .expect("pubsub_joiner"),
+        );
+
+        let topic = "kv-2595-readonly-immediate-partner".to_string();
+        let side = format!("{topic}{STATE_SYNC_TOPIC_SUFFIX}");
+        let topics = vec![topic.clone(), side.clone()];
+        let partitioned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bridge_cancel = tokio_util::sync::CancellationToken::new();
+        let mut handles = spawn_partition_bridge(
+            Arc::clone(&pubsub_owner),
+            Arc::clone(&pubsub_joiner),
+            &topics,
+            Arc::clone(&partitioned),
+            bridge_cancel.clone(),
+        )
+        .await;
+        handles.extend(
+            spawn_partition_bridge(
+                Arc::clone(&pubsub_joiner),
+                Arc::clone(&pubsub_owner),
+                &topics,
+                Arc::clone(&partitioned),
+                bridge_cancel.clone(),
+            )
+            .await,
+        );
+
+        let mut owner_store = KvStore::new(
+            store_id(255),
+            "plain-ro".to_string(),
+            id_owner,
+            AccessPolicy::Signed,
+        )
+        .expect("owner store");
+        owner_store
+            .put(
+                "k1".to_string(),
+                b"v1".to_vec(),
+                "text/plain".to_string(),
+                peer(1),
+            )
+            .expect("seed k1");
+        let owner = KvStoreSync::new(
+            owner_store,
+            Arc::clone(&pubsub_owner),
+            topic.clone(),
+            peer(1),
+            Some(id_owner),
+        )
+        .expect("owner sync");
+        let mut side_probe = pubsub_owner.subscribe(side).await;
+        owner.start().await.expect("start owner");
+
+        let joiner = KvStoreSync::new(
+            KvStore::new_replica(
+                store_id(255),
+                String::new(),
+                Some(id_owner),
+                crate::kv::store::AnchorChannel::RestParam,
+            ),
+            Arc::clone(&pubsub_joiner),
+            topic,
+            peer(2),
+            Some(id_joiner),
+        )
+        .expect("joiner sync");
+        joiner.start().await.expect("start joiner");
+
+        // OwnerAnnounce is published by the owner's responder loop strictly
+        // after recording the verified StateRequest sender, so observing it
+        // within 700 ms proves the read-only joiner announced itself before
+        // the 800-1200 ms slot-0 StateRequest delay.
+        tokio::time::timeout(Duration::from_millis(700), async {
+            loop {
+                let msg = side_probe.recv().await.expect("side probe open");
+                if matches!(
+                    bincode::deserialize::<KvSyncMessage>(&msg.payload),
+                    Ok(KvSyncMessage::OwnerAnnounce {
+                        owner: announced_owner,
+                        ..
+                    }) if announced_owner == id_owner
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("owner must observe read-only joiner before slot-0 StateRequest wait");
+
+        assert_eq!(
+            pubsub_owner
+                .reconnect_partners()
+                .try_crdt_partner_now(&[id_joiner]),
+            Ok((true, false)),
+            "owner must classify read-only joiner as crdt_partner immediately"
+        );
+        assert!(
+            owner.joined_peers().contains(&id_joiner),
+            "owner must record read-only joiner in joined_peers immediately"
+        );
+        assert_eq!(
+            owner.state_sync_snapshot().requests_sent,
+            0,
+            "non-empty plain Signed owner must still send zero startup StateRequests"
+        );
+
+        bridge_cancel.cancel();
+        for handle in handles {
+            handle.abort();
+        }
+        let _ = owner.stop().await;
+        let _ = joiner.stop().await;
     }
 }

@@ -2045,6 +2045,29 @@ impl TaskListSync {
             spawn(Box::pin(async move {
                 let _requester_reg = _requester_reg;
                 let _guard = BootstrapGuard(requester_bootstrap_active);
+                // Plain empty joiners can converge initial tasks via PlumTree
+                // IHAVE/GRAFT before the ~1 s slot-0 delay elapses; send one
+                // immediate StateRequest so holders record the partner before
+                // a fast disconnect.
+                if is_plain
+                    && !stopped.load(std::sync::atomic::Ordering::Relaxed)
+                    && !requester_cancel.is_cancelled()
+                {
+                    let request = TaskListSyncMessage::StateRequest {
+                        requester: local_peer_id,
+                    };
+                    if let Ok(serialized) = bincode::serialize(&request) {
+                        let wire = bytes::Bytes::from(serialized);
+                        let result = tokio::select! {
+                            biased;
+                            () = requester_cancel.cancelled() => return,
+                            result = requester_pubsub.publish(sync_topic.clone(), wire) => result,
+                        };
+                        if let Err(e) = result {
+                            tracing::debug!("TaskList initial state-request publish failed: {e}");
+                        }
+                    }
+                }
                 for (attempt, delay_secs) in state_request_delays().enumerate() {
                     tokio::select! {
                         biased;
