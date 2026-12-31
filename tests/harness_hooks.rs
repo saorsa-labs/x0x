@@ -223,7 +223,14 @@ async fn plain_inbox_still_reads_and_acknowledges() {
     #[cfg(windows)]
     let win_data_dir = {
         let _ = sockets;
-        let dir = computer.xdg_data.join("x0x");
+        // On Windows `--data-dir` overrides both rider state and daemon endpoint lookup,
+        // so point it at `x0x_home` where `enrol` wrote `harnesses/claude/` and seed `api.port`.
+        let dir = computer.x0x_home.clone();
+        std::fs::write(
+            dir.join("api.port"),
+            format!("{}\n", listener.local_addr().unwrap()),
+        )
+        .unwrap();
         let Ok(x0x_api::local_endpoint::LocalEndpoint::Pipe(pipe_name)) =
             x0x_api::local_endpoint::local_api_endpoint(&dir)
         else {

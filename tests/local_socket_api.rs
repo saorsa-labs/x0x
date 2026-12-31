@@ -140,7 +140,11 @@ async fn every_token_client_uses_socket_and_never_touches_tcp_trap() {
                     host,
                 });
                 if path.starts_with("/events") || path.starts_with("/rider/events") {
-                    let event_payload = r#"{"store_id":"s1","key":"k"}"#;
+                    let event_payload = if path.starts_with("/rider/events") {
+                        r#"{"store_id":"rider-s1","origins":["rider"],"lagged":false}"#
+                    } else {
+                        r#"{"store_id":"daemon-s1","origins":["local"],"lagged":false}"#
+                    };
                     let sse = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: kv:changed\ndata: {event_payload}\n\n"
                     );
@@ -183,10 +187,12 @@ async fn every_token_client_uses_socket_and_never_touches_tcp_trap() {
     assert!(
         matches!(
             dc_item,
-            StreamItem::Event {
+            Ok(StreamItem::Event {
                 event: DaemonEvent::KvChanged(ref ev),
                 ..
-            } if ev.key == "k"
+            }) if ev.store_id.as_deref() == Some("daemon-s1")
+                && ev.origins == ["local"]
+                && !ev.lagged
         ),
         "expected KvChanged event from /events, got: {dc_item:?}"
     );
@@ -228,10 +234,12 @@ async fn every_token_client_uses_socket_and_never_touches_tcp_trap() {
     assert!(
         matches!(
             rider_item,
-            StreamItem::Event {
+            Ok(StreamItem::Event {
                 event: DaemonEvent::KvChanged(ref ev),
                 ..
-            } if ev.key == "k"
+            }) if ev.store_id.as_deref() == Some("rider-s1")
+                && ev.origins == ["rider"]
+                && !ev.lagged
         ),
         "expected KvChanged event from /rider/events, got: {rider_item:?}"
     );
