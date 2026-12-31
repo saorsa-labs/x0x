@@ -1008,25 +1008,33 @@ mod windows_tests {
             .open(&api_name)
             .expect("open stale client");
 
-        let _ = tx1.send(true);
-        assert!(api1.drain().await);
-        drop(api1);
-
+        // On Windows, `first_pipe_instance(true)` refuses a second bind with
+        // `ERROR_ACCESS_DENIED` only while an old server instance still exists;
+        // a leftover client handle alone does not hold the pipe name after all
+        // server handles close. The bind retry path is therefore needed while
+        // the prior server instance is still shutting down during restart.
         let (_tx_probe, rx_probe) = watch::channel(false);
         assert!(
             LocalApi::bind(dir.path(), rx_probe).is_err(),
-            "single-shot bind must fail while stale client handle is open"
+            "single-shot bind must fail while prior server instance is alive"
         );
 
-        let drop_task = tokio::spawn(async move {
-            drop(stale_client);
+        let shutdown_task = tokio::spawn(async move {
+            let _ = tx1.send(true);
+            let drained = api1.drain().await;
+            drop(api1);
+            drained
         });
 
         let (tx2, rx2) = watch::channel(false);
         let mut api2 = LocalApi::bind_with_retry(dir.path(), rx2)
             .await
-            .expect("bind_with_retry must recover after stale client closes");
-        drop_task.await.expect("drop task");
+            .expect("bind_with_retry must recover once prior server instance closes");
+        assert!(
+            shutdown_task.await.expect("shutdown task"),
+            "prior server instance must drain cleanly"
+        );
+        drop(stale_client);
 
         let (_tx3, rx3) = watch::channel(false);
         assert!(
@@ -1054,6 +1062,7 @@ mod windows_tests {
     #[tokio::test]
     async fn windows_pipe_early_client_disconnects_do_not_exhaust_accept_loop() {
         let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("api.port"), "127.0.0.1:1\n").expect("port");
         let canonical = std::fs::canonicalize(dir.path()).expect("canon");
         let api_name = windows_api_pipe_name(&canonical);
 
