@@ -1080,6 +1080,27 @@ fn emit_member_diffs(
     }
 }
 
+pub(in crate::server) fn emit_group_forgotten(
+    state: &AppState,
+    stable_id: &str,
+    state_revision: u64,
+) {
+    if events_suppressed() {
+        return;
+    }
+    emit_broadcast(
+        state,
+        GROUP_UPDATED_EVENT,
+        serde_json::json!({
+            "group_id": stable_id,
+            "kind": "forgotten",
+            "forgotten": true,
+            "local_only": true,
+            "state_revision": state_revision,
+        }),
+    );
+}
+
 fn emit_group_update_diffs(
     state: &AppState,
     stable_id: &str,

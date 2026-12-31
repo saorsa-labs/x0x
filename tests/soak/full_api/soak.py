@@ -460,13 +460,24 @@ def dm_flow(k):
 
 def member_leaves(gid, member, owner, what):
     path, agent = f"/groups/{gid}", NODES[member].agent
-    def members(): return req(owner, "GET", path + "/members")[:2]
+    def members(node): return req(node, "GET", path + "/members")[:2]
     def seated(r): return r[0] == 200 and is_active_member(r[1], agent)
-    if seated(members()):
-        # The leave is refused until the member's own replica has seen its seat commit.
-        (st, js), left, dt = poll_until(lambda: req(member, "DELETE", path)[:2], lambda r: r[0] in (200, 204), REPLICATION_TIMEOUT_S, interval=1)
-        record("DELETE /groups/:id (member leaves)", left, member, st, "latency_s=%.1f %s" % (dt, short(js)), what)
-        (st, js), gone, dt = poll_until(members, lambda r: r[0] == 200 and not seated(r), REPLICATION_TIMEOUT_S)
+    if seated(members(owner)):
+        # A durable DELETE before the member's own replica holds an active seat forgets the
+        # local row (200 forgotten: true) without publishing a leave; wait for that seat first.
+        (st, js), own_seated, seat_dt = poll_until(lambda: members(member), seated, REPLICATION_TIMEOUT_S)
+        if not own_seated:
+            record("DELETE /groups/:id (member leaves)", False, member, st, "own seat not active after %.1fs %s" % (seat_dt, short(js)), what)
+            skip("E2E group leave reaches owner", owner, "member seat not active on own daemon; leave not sent")
+            return
+        st, js, dt = req(member, "DELETE", path)
+        forgotten = isinstance(js, dict) and bool(js.get("forgotten"))
+        left = st in (200, 204) and not forgotten
+        record("DELETE /groups/:id (member leaves)", left, member, st, "seat_wait_s=%.1f latency_s=%.1f %s" % (seat_dt, dt, short(js)), what)
+        if not left:
+            skip("E2E group leave reaches owner", owner, "member leave failed (%s); see DELETE /groups/:id (member leaves)" % ("forgotten" if forgotten else st))
+            return
+        (st, js), gone, dt = poll_until(lambda: members(owner), lambda r: r[0] == 200 and not seated(r), REPLICATION_TIMEOUT_S)
         record("E2E group leave reaches owner", gone, owner, st, "latency_s=%.1f %s" % (dt, short(js)), what)
 
 def leave_then_delete(gid, member, owner, what):
