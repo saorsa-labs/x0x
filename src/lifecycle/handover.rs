@@ -360,11 +360,13 @@ pub(crate) struct WindowsHandoverGateInput {
     pub(crate) port_raw: Option<String>,
     pub(crate) port_mtime: Option<SystemTime>,
     pub(crate) lock_mtime: Option<SystemTime>,
+    pub(crate) holder_pid_before: Option<u32>,
     pub(crate) health_status: Option<u16>,
     pub(crate) lock_held_after: bool,
     pub(crate) port_is_symlink_after: bool,
     pub(crate) port_mtime_after: Option<SystemTime>,
     pub(crate) lock_mtime_after: Option<SystemTime>,
+    pub(crate) holder_pid_after: Option<u32>,
     pub(crate) port_raw_after: Option<String>,
 }
 
@@ -394,22 +396,32 @@ pub(crate) fn evaluate_windows_handover_gates(
         return Err("api.port is missing or empty");
     };
     let addr = parse_loopback_socket_addr(raw).ok_or("api.port is not a loopback address")?;
-    match (input.port_mtime, input.lock_mtime) {
-        (Some(port_t), Some(lock_t)) if port_t >= lock_t => {}
+    let (port_mtime_before, lock_mtime_before) = match (input.port_mtime, input.lock_mtime) {
+        (Some(port_t), Some(lock_t)) if port_t >= lock_t => (port_t, lock_t),
         _ => return Err("api.port is older than instance.lock"),
-    }
+    };
     if input.health_status != Some(200) {
         return Err("tokenless GET /health did not return 200");
     }
     if !input.lock_held_after {
         return Err("instance lock was released before shutdown");
     }
+    if input.holder_pid_after != input.holder_pid_before {
+        return Err("instance lock holder pid changed before shutdown");
+    }
     if input.port_is_symlink_after {
         return Err("api.port became a symlink before shutdown");
     }
-    match (input.port_mtime_after, input.lock_mtime_after) {
-        (Some(port_t), Some(lock_t)) if port_t >= lock_t => {}
-        _ => return Err("api.port became older than instance.lock before shutdown"),
+    let (port_mtime_after, lock_mtime_after) =
+        match (input.port_mtime_after, input.lock_mtime_after) {
+            (Some(port_t), Some(lock_t)) if port_t >= lock_t => (port_t, lock_t),
+            _ => return Err("api.port became older than instance.lock before shutdown"),
+        };
+    if port_mtime_after != port_mtime_before {
+        return Err("api.port modification time changed before shutdown");
+    }
+    if lock_mtime_after != lock_mtime_before {
+        return Err("instance.lock modification time changed before shutdown");
     }
     if input.port_raw_after.as_deref().map(str::trim) != Some(raw) {
         return Err("api.port changed before shutdown");
@@ -467,13 +479,19 @@ where
         }));
     }
 
-    if let (Some(orig), Some(cur)) = (initial_pid, read_holder_pid(instance_dir)) {
+    let holder_pid_before = read_holder_pid(instance_dir);
+    if let (Some(orig), Some(cur)) = (initial_pid, holder_pid_before) {
         if cur != orig {
             return Ok(StopOutcome::Asked(StopAsked {
                 initial_pid: Some(orig),
                 method: StopMethod::LocalApi,
             }));
         }
+    }
+    if initial_pid.is_some() && holder_pid_before.is_none() {
+        return Err(fail_with_pid(
+            "instance lock holder pid became unreadable before shutdown",
+        ));
     }
 
     let pipe_missing_only = local_err.is_some_and(|err| {
@@ -545,7 +563,8 @@ where
             method: StopMethod::LocalApi,
         }));
     }
-    if let (Some(orig), Some(cur)) = (initial_pid, read_holder_pid(instance_dir)) {
+    let holder_pid_after = read_holder_pid(instance_dir);
+    if let (Some(orig), Some(cur)) = (initial_pid, holder_pid_after) {
         if cur != orig {
             return Ok(StopOutcome::Asked(StopAsked {
                 initial_pid: Some(orig),
@@ -576,11 +595,13 @@ where
         port_raw,
         port_mtime,
         lock_mtime,
+        holder_pid_before,
         health_status,
         lock_held_after,
         port_is_symlink_after,
         port_mtime_after,
         lock_mtime_after,
+        holder_pid_after,
         port_raw_after,
     };
     let addr = match evaluate_windows_handover_gates(&input) {
@@ -601,13 +622,14 @@ where
         }
     };
 
+    let asked_pid = initial_pid.or(holder_pid_before);
     let mut req = http.post(format!("http://{addr}/shutdown"));
     if let Some(tok) = token {
         req = req.bearer_auth(tok);
     }
     match req.send().await {
         Ok(resp) if resp.status().is_success() => Ok(StopOutcome::Asked(StopAsked {
-            initial_pid,
+            initial_pid: asked_pid,
             method: StopMethod::WindowsTcpHandover,
         })),
         Ok(resp) => Err(fail_with_pid(&format!(
@@ -615,13 +637,13 @@ where
             resp.status()
         ))),
         Err(err) if !err.is_connect() && !err.is_timeout() => Ok(StopOutcome::Asked(StopAsked {
-            initial_pid,
+            initial_pid: asked_pid,
             method: StopMethod::WindowsTcpHandover,
         })),
         Err(err) => {
             if matches!(is_lock_held(instance_dir), Ok(false)) {
                 return Ok(StopOutcome::Asked(StopAsked {
-                    initial_pid,
+                    initial_pid: asked_pid,
                     method: StopMethod::WindowsTcpHandover,
                 }));
             }
@@ -727,11 +749,13 @@ mod tests {
             port_raw: Some("127.0.0.1:12700\n".to_string()),
             port_mtime: Some(t1),
             lock_mtime: Some(t0),
+            holder_pid_before: Some(4242),
             health_status: Some(200),
             lock_held_after: true,
             port_is_symlink_after: false,
             port_mtime_after: Some(t1),
             lock_mtime_after: Some(t0),
+            holder_pid_after: Some(4242),
             port_raw_after: Some("127.0.0.1:12700\n".to_string()),
         };
 
@@ -778,6 +802,42 @@ mod tests {
         g.port_mtime_after = Some(t0);
         g.lock_mtime_after = Some(t1);
         assert!(evaluate_windows_handover_gates(&g).is_err());
+
+        // Changing either mtime while preserving port_mtime_after >= lock_mtime_after must fail.
+        let mut g = base.clone();
+        g.port_mtime_after = Some(t1 + Duration::from_secs(1));
+        assert!(evaluate_windows_handover_gates(&g).is_err());
+
+        let mut g = base.clone();
+        g.lock_mtime_after = Some(t0 + Duration::from_secs(1));
+        assert!(evaluate_windows_handover_gates(&g).is_err());
+
+        let mut g = base.clone();
+        g.port_mtime_after = Some(t1 + Duration::from_secs(10));
+        g.lock_mtime_after = Some(t0 + Duration::from_secs(10));
+        assert!(evaluate_windows_handover_gates(&g).is_err());
+
+        // Holder pid must not change between before and after /health, even if initially None.
+        let mut g = base.clone();
+        g.holder_pid_after = Some(9999);
+        assert!(evaluate_windows_handover_gates(&g).is_err());
+
+        let mut g = base.clone();
+        g.holder_pid_after = None;
+        assert!(evaluate_windows_handover_gates(&g).is_err());
+
+        let mut g = base.clone();
+        g.holder_pid_before = None;
+        g.holder_pid_after = Some(9999);
+        assert!(evaluate_windows_handover_gates(&g).is_err());
+
+        let mut g = base.clone();
+        g.holder_pid_before = None;
+        g.holder_pid_after = None;
+        assert_eq!(
+            evaluate_windows_handover_gates(&g).expect("unchanged None pids pass"),
+            "127.0.0.1:12700".parse().unwrap()
+        );
 
         let mut g = base.clone();
         g.port_raw_after = Some("127.0.0.1:12701".to_string());
@@ -1040,6 +1100,242 @@ mod tests {
                 )
             );
         }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn windows_handover_io_rejects_mtime_and_unknown_initial_pid_changes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        type RecordedRequest = (String, String, Option<String>);
+
+        #[derive(Clone, Copy)]
+        enum HealthMutation {
+            None,
+            BumpPortMtime,
+            BumpLockMtime,
+        }
+
+        let dir = private_tempdir();
+        let lock_path = dir.path().join("instance.lock");
+        let port_path = dir.path().join("api.port");
+        let token_path = dir.path().join("api-token");
+        std::fs::write(&lock_path, "4242\n").expect("lock");
+        std::fs::write(&token_path, "win-handover-secret\n").expect("token");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        std::fs::write(&port_path, format!("{addr}\n")).expect("port");
+        let t_lock = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t_port = t_lock + Duration::from_secs(10);
+        let set_mtime = |path: &Path, t: SystemTime| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .expect("open for mtime")
+                .set_modified(t)
+                .expect("set mtime");
+        };
+        set_mtime(&lock_path, t_lock);
+        set_mtime(&port_path, t_port);
+
+        let mutation = Arc::new(Mutex::new(HealthMutation::None));
+        let recorded: Arc<Mutex<Vec<RecordedRequest>>> = Arc::default();
+        let mutation_bg = Arc::clone(&mutation);
+        let recorded_bg = Arc::clone(&recorded);
+        let lock_path_bg = lock_path.clone();
+        let port_path_bg = port_path.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let mut lines = text.split("\r\n");
+                let req_line = lines.next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+                let mut auth = None;
+                for line in lines.take_while(|l| !l.is_empty()) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("authorization") {
+                            auth = Some(v.trim().to_string());
+                        }
+                    }
+                }
+                recorded_bg
+                    .lock()
+                    .unwrap()
+                    .push((method, path.clone(), auth));
+                if path == "/health" {
+                    let action = *mutation_bg.lock().unwrap();
+                    match action {
+                        HealthMutation::None => {}
+                        HealthMutation::BumpPortMtime => {
+                            std::fs::OpenOptions::new()
+                                .write(true)
+                                .open(&port_path_bg)
+                                .expect("open port")
+                                .set_modified(t_port + Duration::from_secs(5))
+                                .expect("bump port mtime");
+                        }
+                        HealthMutation::BumpLockMtime => {
+                            std::fs::OpenOptions::new()
+                                .write(true)
+                                .open(&lock_path_bg)
+                                .expect("open lock")
+                                .set_modified(t_lock + Duration::from_secs(2))
+                                .expect("bump lock mtime");
+                        }
+                    }
+                }
+                let body = r#"{"ok":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let missing_err: anyhow::Error = LocalSocketError::Missing {
+            endpoint: r"\\.\pipe\x0x-api-test".to_string(),
+            data_dir: dir.path().to_path_buf(),
+        }
+        .into();
+        let health_only: Vec<RecordedRequest> = vec![("GET".into(), "/health".into(), None)];
+
+        // 1. api.port mtime changes during /health while still >= lock mtime and same port text => rejected, no token sent.
+        *mutation.lock().unwrap() = HealthMutation::BumpPortMtime;
+        let err = windows_handover_with(
+            dir.path(),
+            Some(4242),
+            Some(&missing_err),
+            None,
+            |_| Ok(true),
+            |_| Some(4242),
+        )
+        .await
+        .expect_err("changed api.port mtime must fail Gate 6");
+        assert!(err.to_string().contains("modification time"), "{err}");
+        assert_eq!(*recorded.lock().unwrap(), health_only);
+        recorded.lock().unwrap().clear();
+        set_mtime(&port_path, t_port);
+
+        // 2. instance.lock mtime changes during /health while port mtime still >= lock mtime => rejected, no token sent.
+        *mutation.lock().unwrap() = HealthMutation::BumpLockMtime;
+        let err = windows_handover_with(
+            dir.path(),
+            Some(4242),
+            Some(&missing_err),
+            None,
+            |_| Ok(true),
+            |_| Some(4242),
+        )
+        .await
+        .expect_err("changed instance.lock mtime must fail Gate 6");
+        assert!(err.to_string().contains("modification time"), "{err}");
+        assert_eq!(*recorded.lock().unwrap(), health_only);
+        recorded.lock().unwrap().clear();
+        set_mtime(&lock_path, t_lock);
+        *mutation.lock().unwrap() = HealthMutation::None;
+
+        // 3. initial_pid is None and holder pid changes during /health => rejected, no token sent.
+        for (before, after) in [
+            (None, Some(9999)),
+            (Some(4242), Some(9999)),
+            (Some(4242), None),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let c = Arc::clone(&calls);
+            let err = windows_handover_with(
+                dir.path(),
+                None,
+                Some(&missing_err),
+                None,
+                |_| Ok(true),
+                move |_| {
+                    if c.fetch_add(1, Ordering::SeqCst) == 0 {
+                        before
+                    } else {
+                        after
+                    }
+                },
+            )
+            .await
+            .expect_err("holder pid change with unknown initial_pid must fail Gate 6");
+            assert!(
+                err.to_string().contains("holder pid"),
+                "before={before:?} after={after:?}: {err}"
+            );
+            assert_eq!(
+                *recorded.lock().unwrap(),
+                health_only,
+                "before={before:?} after={after:?}"
+            );
+            recorded.lock().unwrap().clear();
+        }
+
+        // 4. initial_pid is Some(4242), holder pid vanishes after /health => rejected, no token sent.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&calls);
+        let err = windows_handover_with(
+            dir.path(),
+            Some(4242),
+            Some(&missing_err),
+            None,
+            |_| Ok(true),
+            move |_| {
+                if c.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Some(4242)
+                } else {
+                    None
+                }
+            },
+        )
+        .await
+        .expect_err("holder pid vanishing during /health must fail Gate 6");
+        assert!(err.to_string().contains("holder pid"), "{err}");
+        assert_eq!(*recorded.lock().unwrap(), health_only);
+        recorded.lock().unwrap().clear();
+
+        // 5. initial_pid is None and holder pid stays None across /health => allowed when all other gates pass.
+        let outcome = windows_handover_with(
+            dir.path(),
+            None,
+            Some(&missing_err),
+            None,
+            |_| Ok(true),
+            |_| None,
+        )
+        .await
+        .expect("unchanged unknown holder pid passes when all gates hold");
+        assert_eq!(
+            outcome,
+            StopOutcome::Asked(StopAsked {
+                initial_pid: None,
+                method: StopMethod::WindowsTcpHandover,
+            })
+        );
+        let expected_both: Vec<RecordedRequest> = vec![
+            ("GET".into(), "/health".into(), None),
+            (
+                "POST".into(),
+                "/shutdown".into(),
+                Some("Bearer win-handover-secret".into()),
+            ),
+        ];
+        assert_eq!(*recorded.lock().unwrap(), expected_both);
 
         server.abort();
     }

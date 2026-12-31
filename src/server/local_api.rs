@@ -1440,6 +1440,11 @@ mod tests {
             .await
             .expect("hermetic serve");
 
+        assert!(
+            crate::server::InstanceLock::is_held(dir.path()).expect("lock check while serving"),
+            "instance lock must remain held while serving"
+        );
+
         // 1. Live socket is 0600 and api.port has the live TCP address.
         let sock_meta = std::fs::symlink_metadata(&sock).expect("api.sock exists");
         assert!(
@@ -1493,6 +1498,131 @@ mod tests {
         assert!(
             !crate::server::InstanceLock::is_held(dir.path()).expect("lock check"),
             "instance lock must be released after shutdown"
+        );
+    }
+
+    #[tokio::test]
+    async fn hermetic_serve_holds_locks_refuses_second_instance_and_stops_via_request_stop() {
+        use crate::cli::commands::user_id::{StopAsked, StopMethod, StopOutcome};
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+        let dir = short_tempdir();
+        let identity_dir = dir.path().join("id");
+        let sock = dir.path().join(LOCAL_API_SOCKET_NAME);
+        let port_file = dir.path().join("api.port");
+
+        let config = hermetic_local_serve_config(dir.path(), "local-api.holds-locks");
+        let handle = crate::server::serve_with_options(config, hermetic_local_serve_options())
+            .await
+            .expect("hermetic serve");
+
+        // 1. Both data_dir and identity_dir locks remain held while serving.
+        assert!(
+            crate::server::InstanceLock::is_held(dir.path()).expect("data_dir lock check"),
+            "data_dir instance lock must remain held while serving"
+        );
+        assert!(
+            crate::server::InstanceLock::is_held(&identity_dir).expect("identity_dir lock check"),
+            "identity_dir instance lock must remain held while serving"
+        );
+
+        let sock_meta = std::fs::symlink_metadata(&sock).expect("api.sock exists");
+        assert!(sock_meta.file_type().is_socket());
+        let sock_ino = sock_meta.ino();
+        let live_port = std::fs::read_to_string(&port_file).expect("api.port exists");
+        assert_eq!(live_port.trim(), handle.local_addr().to_string());
+
+        // 2. A second serve on the same data directory is refused.
+        let same_data_cfg = hermetic_local_serve_config(dir.path(), "local-api.holds-locks");
+        let same_data_err =
+            match crate::server::serve_with_options(same_data_cfg, hermetic_local_serve_options())
+                .await
+            {
+                Err(err) => err,
+                Ok(second) => {
+                    let _ = second.shutdown_and_wait().await;
+                    let _ = handle.shutdown_and_wait().await;
+                    panic!("second serve on same data_dir must be refused");
+                }
+            };
+        assert!(
+            same_data_err.to_string().contains("owns data dir"),
+            "expected data_dir lock refusal, got: {same_data_err:#}"
+        );
+
+        // 3. A second serve on a different data directory sharing the same identity directory is refused.
+        let other_dir = short_tempdir();
+        let mut same_id_cfg =
+            hermetic_local_serve_config(other_dir.path(), "local-api.holds-locks");
+        same_id_cfg.identity_dir = Some(identity_dir.clone());
+        let same_id_err =
+            match crate::server::serve_with_options(same_id_cfg, hermetic_local_serve_options())
+                .await
+            {
+                Err(err) => err,
+                Ok(second) => {
+                    let _ = second.shutdown_and_wait().await;
+                    let _ = handle.shutdown_and_wait().await;
+                    panic!("second serve on same identity_dir must be refused");
+                }
+            };
+        assert!(
+            same_id_err.to_string().contains("owns identity dir"),
+            "expected identity_dir lock refusal, got: {same_id_err:#}"
+        );
+
+        // 4. First daemon's api.sock and api.port survived both refused attempts.
+        let sock_meta_after = std::fs::symlink_metadata(&sock).expect("api.sock survived");
+        assert!(sock_meta_after.file_type().is_socket());
+        assert_eq!(
+            sock_meta_after.ino(),
+            sock_ino,
+            "first daemon's api.sock must survive refused attempts"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&port_file).expect("api.port survived"),
+            live_port,
+            "first daemon's api.port must survive refused attempts"
+        );
+        let client = x0x_client::DaemonClient::new_in_instance_dir(
+            None,
+            None,
+            None,
+            dir.path(),
+            x0x_client::OutputFormat::Json,
+        )
+        .expect("local DaemonClient");
+        assert_eq!(
+            client
+                .get("/status")
+                .await
+                .expect("first daemon still serves /status")["ok"],
+            true
+        );
+
+        // 5. Production request_stop returns Asked and stops the daemon cleanly.
+        let outcome = crate::lifecycle::handover::request_stop(dir.path())
+            .await
+            .expect("production request_stop must succeed");
+        assert_eq!(
+            outcome,
+            StopOutcome::Asked(StopAsked {
+                initial_pid: Some(std::process::id()),
+                method: StopMethod::LocalApi,
+            })
+        );
+        handle.wait().await.expect("daemon exited cleanly");
+
+        assert!(!port_file.exists(), "api.port must be removed on shutdown");
+        assert!(!sock.exists(), "api.sock must be removed on shutdown");
+        assert!(
+            !crate::server::InstanceLock::is_held(dir.path()).expect("data_dir lock after stop"),
+            "data_dir lock must be released after shutdown"
+        );
+        assert!(
+            !crate::server::InstanceLock::is_held(&identity_dir)
+                .expect("identity_dir lock after stop"),
+            "identity_dir lock must be released after shutdown"
         );
     }
 

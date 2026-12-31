@@ -4915,7 +4915,14 @@ async fn serve_with_options_inner(
         _identity_lock: Option<instance_lock::InstanceLock>,
         _instance_lock: instance_lock::InstanceLock,
     }
-    let mut guards = InstanceGuards {
+    impl Drop for InstanceGuards {
+        fn drop(&mut self) {
+            // Unlink `api.sock` while the locks are still held, and force
+            // Rust 2021 closures to capture the whole struct.
+            std::mem::drop(self.local_api.take());
+        }
+    }
+    let guards = InstanceGuards {
         local_api,
         _identity_lock: identity_lock,
         _instance_lock: instance_lock,
@@ -4928,6 +4935,7 @@ async fn serve_with_options_inner(
         // draining, so an embedded caller that drops and immediately
         // re-serves the same data/identity dirs is refused rather than
         // overlapping two servers on them.
+        let mut guards = guards;
         let mut server_shutdown_rx = state.shutdown_notify.subscribe();
         let mut server = spawn_built(move || async move {
             // Before the accept loop. A `/health` success cannot precede this
