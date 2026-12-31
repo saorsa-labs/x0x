@@ -32,6 +32,9 @@ use std::time::Duration;
 
 const STEP: Duration = Duration::from_secs(120);
 
+/// Three anti-entropy rounds are 30 s apart and take about 90 s.
+const DIGEST_ROUNDS: Duration = Duration::from_secs(240);
+
 struct Daemon {
     child: Child,
     api: String,
@@ -63,9 +66,17 @@ fn this_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_x0xd"))
 }
 
-async fn until<T>(what: &str, mut step: impl AsyncFnMut() -> Option<T>) -> T {
+async fn until<T>(what: &str, step: impl AsyncFnMut() -> Option<T>) -> T {
+    until_within(STEP, what, step).await
+}
+
+async fn until_within<T>(
+    limit: Duration,
+    what: &str,
+    mut step: impl AsyncFnMut() -> Option<T>,
+) -> T {
     let mut poll = tokio::time::interval(Duration::from_millis(200));
-    tokio::time::timeout(STEP, async {
+    tokio::time::timeout(limit, async {
         loop {
             poll.tick().await;
             if let Some(value) = step().await {
@@ -166,6 +177,14 @@ impl Daemon {
         response.json().await.ok().filter(|_| accepted)
     }
 
+    /// `pubsub_stages` with every row: this build pages its topic lists, and
+    /// v0.73.0 ignores `limit` and always returns all of them.
+    async fn pubsub_stages(&self) -> Option<Value> {
+        let mut body = self.get("/diagnostics/gossip?limit=500").await?;
+        assert_ne!(body["pubsub_stages_paging"]["truncated"], true);
+        Some(body["pubsub_stages"].take())
+    }
+
     async fn get(&self, path: &str) -> Option<Value> {
         Self::answer(self.client.get(format!("{}{path}", self.api))).await
     }
@@ -191,10 +210,8 @@ impl Daemon {
     /// Whether this v0.73.0 daemon has state for the store topic or its
     /// `/state-sync` topic.
     async fn has_store_topic(&self, store: &str) -> bool {
-        let body = self.get("/diagnostics/gossip").await.expect("diagnostics");
-        let topics = body["pubsub_stages"]["topic_caches"]
-            .as_array()
-            .expect("topic list");
+        let stages = self.pubsub_stages().await.expect("diagnostics");
+        let topics = stages["topic_caches"].as_array().expect("topic list");
         assert!(!topics.is_empty(), "the relay carries gossip");
         [store.to_string(), format!("{store}/state-sync")]
             .iter()
@@ -202,20 +219,20 @@ impl Daemon {
             .any(|id| topics.iter().any(|row| row["topic"] == id))
     }
 
-    /// Wait for a whole anti-entropy round of this daemon: its digest count
-    /// starts to rise twice.
-    async fn wait_digest_round(&self) {
-        let mut last = None;
-        let mut rising = true;
-        let mut rounds = 0;
-        until("an anti-entropy round", async || {
-            let body = self.get("/diagnostics/gossip").await?;
-            let kinds = &body["pubsub_stages"]["outbound_by_kind"];
-            let sent = kinds["anti_entropy"]["msgs"].as_u64()?;
-            let rises = last.replace(sent).is_some_and(|before| sent > before);
-            rounds += u32::from(rises && !rising);
-            rising = rises;
-            (rounds == 2).then_some(())
+    /// Wait until this daemon has run a whole anti-entropy round after the
+    /// call. saorsa-gossip runs one round at a time and sends at most one digest
+    /// for a topic in each, so the third digest for `store` from now on proves
+    /// that the round of the second one started after the call and has ended.
+    async fn wait_digest_round(&self, store: &str) {
+        let topic = TopicId::from_entity(store.as_bytes()).to_string();
+        let digests = async || {
+            let stages = self.pubsub_stages().await?;
+            let sent = &stages["outbound_by_topic"][&topic]["anti_entropy"]["msgs"];
+            Some(sent.as_u64().unwrap_or(0))
+        };
+        let before = until("the digest count", async || digests().await).await;
+        until_within(DIGEST_ROUNDS, "a whole anti-entropy round", async || {
+            (digests().await? >= before + 3).then_some(())
         })
         .await;
     }
@@ -270,8 +287,7 @@ async fn store_reaches_released_relay(mode: &str) -> bool {
         b.wait_value(&store, &key, &value).await;
     }
     let after_writes = relay.has_store_topic(&store).await;
-    a.wait_digest_round().await;
-    b.wait_digest_round().await;
+    tokio::join!(a.wait_digest_round(&store), b.wait_digest_round(&store));
     after_writes || relay.has_store_topic(&store).await
 }
 
