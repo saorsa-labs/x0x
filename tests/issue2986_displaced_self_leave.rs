@@ -208,6 +208,54 @@ async fn restart_daemon(
     .await
 }
 
+/// Restart with no way to reach a peer. An empty bootstrap list is not enough,
+/// because a daemon also dials the peer addresses it has saved.
+async fn restart_isolated(
+    client: &reqwest::Client,
+    daemon: Daemon,
+    quic_port: u16,
+    network_id: &str,
+) -> Daemon {
+    let Daemon {
+        handle,
+        data_dir,
+        identity_dir,
+        _dir,
+        ..
+    } = daemon;
+    handle
+        .shutdown_and_wait()
+        .await
+        .expect("daemon shutdown before isolated restart");
+    if let Err(error) = tokio::fs::remove_file(data_dir.join("peer-evidence.bin")).await {
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::NotFound,
+            "forget saved peer addresses: {error}"
+        );
+    }
+    start_with_dirs(
+        client,
+        _dir,
+        data_dir,
+        identity_dir,
+        quic_port,
+        network_id,
+        Vec::new(),
+    )
+    .await
+}
+
+async fn assert_no_peers(client: &reqwest::Client, daemon: &Daemon) {
+    let (st, body) = call(client, daemon, reqwest::Method::GET, "/peers", None).await;
+    assert_eq!(st, 200, "GET /peers failed: {body}");
+    assert_eq!(
+        body["peers"].as_array().map(Vec::len),
+        Some(0),
+        "the isolated daemon must have no peer: {body}"
+    );
+}
+
 async fn wait_peered(client: &reqwest::Client, daemon: &Daemon, min_peers: usize, label: &str) {
     wait_for(Duration::from_secs(30), label, || async {
         let (st, body) = call(client, daemon, reqwest::Method::GET, "/peers", None).await;
@@ -388,7 +436,7 @@ async fn issue2986_three_daemon_displaced_self_leave_converges_via_resend() {
 
     // Isolate A so its removal of C cannot reach B before B leaves.
     let iso_port = free_udp_port();
-    let a = restart_daemon(&client, a, iso_port, &plane, Vec::new()).await;
+    let a = restart_isolated(&client, a, iso_port, &plane).await;
 
     let (st, removed_c) = call(
         &client,
@@ -399,6 +447,7 @@ async fn issue2986_three_daemon_displaced_self_leave_converges_via_resend() {
     )
     .await;
     assert_eq!(st, 200, "isolated A remove C failed: {removed_c}");
+    assert_no_peers(&client, &a).await;
     assert_eq!(
         group_revision(&client, &a, &gid).await,
         Some(shared_rev + 1)
@@ -546,7 +595,7 @@ async fn issue2986_four_daemon_member_applying_leave_first_records_fork_quaranti
 
     // Isolate A so A's removal of C cannot reach B or D.
     let iso_port = free_udp_port();
-    let a = restart_daemon(&client, a, iso_port, &plane, Vec::new()).await;
+    let a = restart_isolated(&client, a, iso_port, &plane).await;
 
     let (st, removed_c) = call(
         &client,
@@ -557,6 +606,7 @@ async fn issue2986_four_daemon_member_applying_leave_first_records_fork_quaranti
     )
     .await;
     assert_eq!(st, 200, "isolated A remove C failed: {removed_c}");
+    assert_no_peers(&client, &a).await;
     assert_eq!(
         group_revision(&client, &a, &gid).await,
         Some(shared_rev + 1)
