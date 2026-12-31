@@ -1520,3 +1520,48 @@ pub(in crate::server) fn push_ended(
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::fixtures::{World, T0};
+    use super::*;
+
+    /// The lock is released between the decision and the apply, so the
+    /// permission must be able to end in that gap.
+    #[test]
+    fn a_leave_permit_ends_with_its_time_or_a_newer_statement() {
+        let w = World::new();
+        let held = w.leave_sealed_at(T0);
+        let permit = LeavePermit {
+            leave_digest: held.leave_digest.clone(),
+            expires_mono_ms: 10,
+            held: Some(HeldLeave {
+                digest: held.leave_digest.clone(),
+                committed_at: T0,
+            }),
+        };
+        let at = |mono_ms| Clock {
+            wall_ms: T0 + mono_ms,
+            mono_ms,
+        };
+        let member = w.member_id();
+        assert!(permit.is_live(&w.base, &member, at(10)));
+        assert!(!permit.is_live(&w.base, &member, at(11)));
+        let aged = Clock {
+            wall_ms: T0 + 60 * 60 * 1_000,
+            mono_ms: 10,
+        };
+        assert!(!permit.is_live(&w.base, &member, aged));
+
+        let statement = w.sign(
+            1,
+            vec![crate::groups::rejoin::LeaveRef {
+                leave_digest: held.leave_digest.clone(),
+                leave_revision: held.revision(),
+            }],
+        );
+        let mut rejoined = w.base.clone();
+        assert!(rejoined.store_member_rejoin(&statement, T0).is_held());
+        assert!(!permit.is_live(&rejoined, &member, at(10)));
+    }
+}

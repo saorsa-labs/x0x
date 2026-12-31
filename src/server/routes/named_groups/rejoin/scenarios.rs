@@ -845,3 +845,89 @@ async fn using_an_invite_again_after_an_interrupted_install_starts_a_new_attempt
     w.assert_converged(&w.a, GroupRole::Member).await;
     assert_eq!(w.invites_used().await, 1);
 }
+
+async fn join_state(w: &World) -> (StatusCode, Value) {
+    let response = get_group_join_status(
+        State(Arc::clone(&w.b.state)),
+        Path(w.group.clone()),
+        axum::extract::Query(HashMap::new()),
+    )
+    .await
+    .into_response();
+    read(response).await
+}
+
+async fn listed_groups(w: &World) -> usize {
+    let response = list_named_groups(State(Arc::clone(&w.b.state)))
+        .await
+        .into_response();
+    let (_, body) = read(response).await;
+    body["groups"].as_array().unwrap().len()
+}
+
+/// What the caller sees while the seat is lost and the attempt still runs.
+#[tokio::test(start_paused = true)]
+async fn the_api_reports_a_lost_seat_as_a_pending_join() {
+    for path in [Via::Open, Via::Invite] {
+        let w = World::new(Plane::Public).await;
+        w.isolate(&w.d);
+        let leave = w.leave().await;
+        let link = w.invite().await;
+        let (status, body) = match path {
+            Via::Open => w.open_join(&w.a).await,
+            Via::Invite => w.use_invite(link.clone()).await,
+        };
+        assert!(status.is_success(), "{status} {body}");
+        wait(60).await;
+        w.assert_converged(&w.a, GroupRole::Admin).await;
+        w.b.state
+            .rejoin
+            .link
+            .deliver_only(|_, message| answer(message) != Some("go"));
+        w.deliver(&leave, &w.b, &w.a).await;
+        wait(60).await;
+
+        assert_eq!(w.entry().await.phase, Phase::Joining, "{path:?}");
+        assert_eq!(listed_groups(&w).await, 1);
+        let (status, body) = join_state(&w).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["join_state"], "pending_authority_commit", "{body}");
+
+        let seq = w.entry().await.last_seq;
+        let (status, body) = match path {
+            Via::Open => w.open_join(&w.a).await,
+            Via::Invite => w.use_invite(link).await,
+        };
+        assert!(status.is_success(), "{status} {body}");
+        assert_eq!(w.entry().await.last_seq, seq, "the same join only resends");
+
+        assert_eq!(leave_status(&w).await, StatusCode::OK);
+        assert_eq!(listed_groups(&w).await, 0);
+        assert_eq!(leave_status(&w).await, StatusCode::NOT_FOUND);
+    }
+}
+
+/// A ban ends the attempt, and the member stays out.
+#[tokio::test(start_paused = true)]
+async fn a_banned_member_is_not_readmitted() {
+    let w = World::new(Plane::Public).await;
+    let _leave = w.leave().await;
+    w.rename(&w.a).await;
+    w.sync(&w.a, &w.d).await;
+    w.join(Via::Open).await;
+    wait(60).await;
+    w.assert_converged(&w.a, GroupRole::Admin).await;
+    let status = ban_group_member(
+        State(Arc::clone(&w.a.state)),
+        axum::extract::Extension(crate::server::rider_auth::ActorContext::Owner { durable: true }),
+        Path((w.group.clone(), w.b.hex())),
+    )
+    .await
+    .into_response()
+    .status();
+    assert_eq!(status, StatusCode::OK);
+    driver::maintain(&w.b.state).await;
+    wait(1_200).await;
+    assert!(!w.lists_b(&w.a).await);
+    assert!(w.info(&w.a).await.unwrap().is_banned(&w.b.hex()));
+}
