@@ -5285,16 +5285,17 @@ function makeEl(id=''){
   const prompts=[];
   let detailHidden=false;
   let navigated=null;
+  const GID='a1'.repeat(32);
   let mode='forget';
   const fetchImpl=async(url,opt)=>{
     const path=url.replace(/^http:\/\/127\.0\.0\.1:12700/,'');
     const method=(opt&&opt.method)||'GET';
     const auth=(opt&&opt.headers&&opt.headers.Authorization)||'';
     calls.push({method,path,auth});
-    if(method==='POST'&&path==='/groups/g1/requests'){
-      return {ok:true,status:201,statusText:'Created',json:async()=>({ok:true,request_id:'req-42',group_id:'g1'})};
+    if(method==='POST'&&path==='/groups/'+GID+'/requests'){
+      return {ok:true,status:201,statusText:'Created',json:async()=>({ok:true,request_id:'req-42',group_id:GID})};
     }
-    if(method==='DELETE'&&path==='/groups/g1/requests/req-42'){
+    if(method==='DELETE'&&path==='/groups/'+GID+'/requests/req-42'){
       return {ok:true,status:200,statusText:'OK',json:async()=>({ok:true})};
     }
     if(method==='DELETE'&&path.startsWith('/groups/')){
@@ -5316,39 +5317,44 @@ function makeEl(id=''){
     console,URL,URLSearchParams,Intl,TextDecoder,TextEncoder,
     setTimeout:()=>0,clearTimeout:()=>{},setInterval:()=>0,clearInterval:()=>{},
     location:{origin:'http://127.0.0.1:12700',href:'http://127.0.0.1:12700/gui',hash:'',search:'',pathname:'/gui'},
+    history:{replaceState(){}},
+    matchMedia:()=>({matches:false,addEventListener(){},removeEventListener(){}}),
+    addEventListener(){},
     document:{
       getElementById:getEl,querySelector:()=>null,querySelectorAll:()=>[],
       createElement:tag=>makeEl(tag),body:makeEl('body'),documentElement:makeEl('html'),
-      addEventListener(){},hidden:false,
+      addEventListener(){},hidden:false,visibilityState:'visible',
     },
-    window:{addEventListener(){},location:{origin:'http://127.0.0.1:12700',href:'http://127.0.0.1:12700/gui',hash:''}},
     navigator:{clipboard:{writeText:async()=>{}}},
     localStorage:storage,sessionStorage:storage,
     confirm:()=>true,
     prompt:(msg)=>{prompts.push(msg);return 'durable-tok';},
     fetch:fetchImpl,
+    WebSocket:function(){},
   });
-  ctx.window.document=ctx.document;
+  ctx.window=ctx;ctx.globalThis=ctx;
   vm.runInContext(script,ctx);
-  ctx.SESSION_TOKEN='session-tok';
+  const S=vm.runInContext('S',ctx);
+  const nagDiscover=vm.runInContext('nagDiscover',ctx);
+  vm.runInContext("SESSION_TOKEN='session-tok';sessionIssuedAt=Date.now();sessionClockKnown=true;",ctx);
   ctx.toast=(msg,type)=>toasts.push({msg,type});
   ctx.hideDetail=()=>{detailHidden=true;};
   ctx.navigate=(v)=>{navigated=v;};
   ctx.pollGroups=async()=>{};
   ctx.nagRenderDiscoverList=()=>{};
-  ctx.S.set('groups',[{group_id:'g1',name:'Space One'}]);
+  S.set('groups',[{group_id:GID,name:'Space One'}]);
 
   assert.equal(ctx.durableRequired({_http_status:403,reason:'durable_token_required',error:'nope'}),true);
   assert.equal(ctx.durableRequired({_http_status:403,reason:'seat_state_unknown',error:'unknown'}),false);
 
-  await ctx.nagRequestAccess('g1');
-  assert.equal(ctx.nagDiscover.reqStatus['g1'].requestId,'req-42','request_id stored');
-  await ctx.confirmCancelJoin('g1');
+  await ctx.nagRequestAccess(GID);
+  assert.equal(nagDiscover.reqStatus[GID].requestId,'req-42','request_id stored');
+  await ctx.confirmCancelJoin(GID);
   const seq=calls.map(c=>c.method+' '+c.path+' ['+c.auth+']');
-  assert.equal(seq[0],'POST /groups/g1/requests [Bearer session-tok]');
-  assert.equal(seq[1],'DELETE /groups/g1/requests/req-42 [Bearer session-tok]','cancel runs before forget');
-  assert.equal(seq[2],'DELETE /groups/g1 [Bearer session-tok]','first forget attempt uses session');
-  assert.equal(seq[3],'DELETE /groups/g1 [Bearer durable-tok]','retry uses entered durable token');
+  assert.equal(seq[0],'POST /groups/'+GID+'/requests [Bearer session-tok]');
+  assert.equal(seq[1],'DELETE /groups/'+GID+'/requests/req-42 [Bearer session-tok]','cancel runs before forget');
+  assert.equal(seq[2],'DELETE /groups/'+GID+' [Bearer session-tok]','first forget attempt uses session');
+  assert.equal(seq[3],'DELETE /groups/'+GID+' [Bearer durable-tok]','retry uses entered durable token');
   assert.equal(prompts.length,1,'token prompt appears once');
   assert.equal(detailHidden,true,'detail closed on success');
   assert.equal(navigated,'home','navigated home on success');
@@ -5356,13 +5362,13 @@ function makeEl(id=''){
 
   mode='pending_open';
   detailHidden=false;navigated=null;
-  await ctx.leaveSpace('g1');
+  await ctx.leaveSpace(GID);
   assert.equal(prompts.length,1,'no second token prompt');
   assert(toasts[toasts.length-1].msg.includes('admin can still approve'),'pending_request_open warning shown');
 
   mode='error';
   detailHidden=false;navigated=null;
-  await ctx.leaveSpace('g1');
+  await ctx.leaveSpace(GID);
   assert.equal(detailHidden,false,'detail stays open on error');
   assert.equal(navigated,null,'does not navigate on error');
   assert(toasts[toasts.length-1].msg.startsWith('Could not leave space:'),'error toast shown');
