@@ -9,6 +9,7 @@ pub(crate) mod join_seeds;
 pub mod participation;
 pub mod per_kind;
 pub mod pubsub;
+pub(crate) mod reconnect_partners;
 pub(crate) mod relay_fanout;
 pub mod runtime;
 pub(crate) mod stale_targets;

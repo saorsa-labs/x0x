@@ -24,6 +24,26 @@ fn b64(s: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(s)
 }
 
+/// Poll an async condition until it returns `Some(T)` or `deadline_secs` passes.
+async fn poll_condition<T, F, Fut>(who: &str, what: &str, deadline_secs: u64, mut check: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(deadline_secs);
+    loop {
+        match check().await {
+            Ok(val) => return val,
+            Err(last) => {
+                if tokio::time::Instant::now() > deadline {
+                    panic!("{who}: {what} not observed within {deadline_secs}s; last: {last}");
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
 /// Poll `path` on `node` until `pred(json)` is true or the deadline passes.
 async fn poll_until(
     node: &cluster::AgentInstance,
@@ -32,24 +52,15 @@ async fn poll_until(
     deadline_secs: u64,
     pred: impl Fn(&serde_json::Value) -> bool,
 ) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(deadline_secs);
-    let mut last = serde_json::Value::Null;
-    loop {
+    poll_condition(&node.name, what, deadline_secs, || async {
         let resp = node.get(path).await;
-        if let Ok(json) = resp.json::<serde_json::Value>().await {
-            if pred(&json) {
-                return;
-            }
-            last = json;
+        match resp.json::<serde_json::Value>().await {
+            Ok(json) if pred(&json) => Ok(()),
+            Ok(json) => Err(json.to_string()),
+            Err(e) => Err(e.to_string()),
         }
-        if tokio::time::Instant::now() > deadline {
-            panic!(
-                "{}: {what} not observed within {deadline_secs}s; last response: {last}",
-                node.name
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
+    })
+    .await;
 }
 
 fn tasks_contain(json: &serde_json::Value, title: &str) -> bool {
@@ -1131,4 +1142,531 @@ fn find_snapshot_for(dir: &std::path::Path, list_topic: &str) -> Option<std::pat
     hasher.update(list_topic.as_bytes());
     let candidate = dir.join(format!("{}.bin", hasher.finalize()));
     candidate.exists().then_some(candidate)
+}
+
+fn extract_log_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("{key}=");
+    let start = line.find(&needle)? + needle.len();
+    let rest = &line[start..];
+    if let Some(quoted) = rest.strip_prefix('"') {
+        let end = quoted.find('"')?;
+        Some(&quoted[..end])
+    } else {
+        let end = rest
+            .find(|c: char| c.is_whitespace() || c == ',' || c == '}')
+            .unwrap_or(rest.len());
+        Some(&rest[..end])
+    }
+}
+
+fn find_reconnect_finished_line(
+    logs: &str,
+    peer_prefix: &str,
+    after_offset: usize,
+) -> Option<String> {
+    let tail = logs.get(after_offset..).unwrap_or("");
+    tail.lines()
+        .find(|line| {
+            line.contains("proactive reconnect sequence finished")
+                && extract_log_field(line, "peer_id_prefix") == Some(peer_prefix)
+        })
+        .map(ToString::to_string)
+}
+
+async fn wait_discovered_agent(
+    observer: &cluster::AgentInstance,
+    target_agent_id: &str,
+    what: &str,
+) {
+    poll_until(
+        observer,
+        &format!("/agents/discovered/{target_agent_id}"),
+        what,
+        60,
+        |json| json["ok"].as_bool() == Some(true),
+    )
+    .await;
+}
+
+async fn wait_peer_connected(node: &cluster::AgentInstance, peer_id: &str, what: &str) {
+    poll_condition(&node.name, what, 60, || async {
+        if has_peer(node, peer_id).await {
+            Ok(())
+        } else {
+            Err(format!("peer {peer_id} not yet in /peers"))
+        }
+    })
+    .await;
+}
+
+async fn wait_reconnect_finished(
+    alice: &cluster::AgentInstance,
+    bob_peer_prefix: &str,
+    after_offset: usize,
+) -> String {
+    poll_condition(
+        &alice.name,
+        &format!("proactive reconnect sequence finished for {bob_peer_prefix}"),
+        120,
+        || async {
+            let logs = alice.read_logs();
+            match find_reconnect_finished_line(&logs, bob_peer_prefix, after_offset) {
+                Some(line) => Ok(line),
+                None => Err(format!(
+                    "no finished line for {bob_peer_prefix} yet (log len {})",
+                    logs.len()
+                )),
+            }
+        },
+    )
+    .await
+}
+
+/// Design §7.1 test 1: three-node task-list partner recovery with Charlie
+/// keeping Alice non-isolated. Asserts Bob's identity row is on Alice, then
+/// asserts `class=crdt_partner`, `isolated=false`, `dials>=1`, and T2 arrival.
+#[tokio::test]
+#[ignore = "boots real x0xd daemons; run via just test-recovery-e2e"]
+async fn three_node_task_list_partner_recovers_as_crdt_partner_not_isolated() {
+    let mut trio = cluster::trio_with_extra_config_and_env(
+        "mdns_enabled = true\n",
+        &[("RUST_LOG", "x0x::connect=info")],
+    )
+    .await;
+    let suffix = rand::random::<u32>();
+    let list_topic = format!("trio-task-partner-{suffix}");
+
+    assert!(
+        trio.alice
+            .post(
+                "/task-lists",
+                serde_json::json!({ "name": "trio-task", "topic": list_topic }),
+            )
+            .await
+            .status()
+            .is_success(),
+        "alice creates task list"
+    );
+    assert!(
+        trio.alice
+            .post(
+                &format!("/task-lists/{list_topic}/tasks"),
+                serde_json::json!({ "title": "T1-before-kill" }),
+            )
+            .await
+            .status()
+            .is_success(),
+        "alice adds T1"
+    );
+    assert!(
+        trio.bob
+            .post(
+                "/task-lists",
+                serde_json::json!({ "name": "trio-task", "topic": list_topic }),
+            )
+            .await
+            .status()
+            .is_success(),
+        "bob creates task-list replica"
+    );
+    poll_until(
+        &trio.bob,
+        &format!("/task-lists/{list_topic}/tasks"),
+        "bob converges T1 before kill",
+        120,
+        |json| tasks_contain(json, "T1-before-kill"),
+    )
+    .await;
+
+    let bob_agent = trio.bob.agent_id().await;
+    let bob_peer = node_peer_id(&trio.bob).await;
+    let bob_prefix = &bob_peer[..8];
+    let charlie_peer = node_peer_id(&trio.charlie).await;
+    wait_discovered_agent(&trio.alice, &bob_agent, "alice has bob identity row").await;
+    wait_peer_connected(&trio.alice, &charlie_peer, "alice linked to charlie").await;
+
+    let log_offset = trio.alice.read_logs().len();
+    trio.bob.stop();
+
+    assert!(
+        trio.alice
+            .post(
+                &format!("/task-lists/{list_topic}/tasks"),
+                serde_json::json!({ "title": "T2-offline" }),
+            )
+            .await
+            .status()
+            .is_success(),
+        "alice adds T2 while bob offline"
+    );
+
+    let _new_port = trio.bob.restart_on_new_quic_port_no_bootstrap().await;
+    let finished = wait_reconnect_finished(&trio.alice, bob_prefix, log_offset).await;
+    assert_eq!(
+        extract_log_field(&finished, "class"),
+        Some("crdt_partner"),
+        "expected class=crdt_partner in: {finished}"
+    );
+    assert_eq!(
+        extract_log_field(&finished, "isolated"),
+        Some("false"),
+        "expected isolated=false in: {finished}"
+    );
+    assert_eq!(
+        extract_log_field(&finished, "would_skip"),
+        Some("false"),
+        "expected would_skip=false in: {finished}"
+    );
+    let dials: u32 = extract_log_field(&finished, "dials")
+        .and_then(|d| d.parse().ok())
+        .unwrap_or(0);
+    assert!(dials >= 1, "expected dials>=1 in: {finished}");
+
+    poll_until(
+        &trio.bob,
+        &format!("/task-lists/{list_topic}/tasks"),
+        "bob receives T2 after proactive recovery",
+        120,
+        |json| tasks_contain(json, "T2-offline"),
+    )
+    .await;
+}
+
+/// Design §7.1 test 2: three-node read-only KV partner recovery (Bob joined
+/// anchored on Alice and never wrote). Charlie stays linked to Alice.
+#[tokio::test]
+#[ignore = "boots real x0xd daemons; run via just test-recovery-e2e"]
+async fn three_node_kv_readonly_partner_recovers_as_crdt_partner_not_isolated() {
+    let mut trio = cluster::trio_with_extra_config_and_env(
+        "mdns_enabled = true\n",
+        &[("RUST_LOG", "x0x::connect=info")],
+    )
+    .await;
+    let suffix = rand::random::<u32>();
+    let store_topic = format!("trio-kv-partner-{suffix}");
+    let alice_id = trio.alice.agent_id().await;
+
+    assert!(
+        trio.alice
+            .post(
+                "/stores",
+                serde_json::json!({ "name": "trio-kv", "topic": store_topic }),
+            )
+            .await
+            .status()
+            .is_success(),
+        "alice creates store"
+    );
+    assert!(
+        trio.alice
+            .put(
+                &format!("/stores/{store_topic}/k1"),
+                serde_json::json!({ "value": b64(b"v1") }),
+            )
+            .await
+            .status()
+            .is_success(),
+        "alice writes k1"
+    );
+    assert!(
+        trio.bob
+            .post(
+                &format!("/stores/{store_topic}/join"),
+                serde_json::json!({ "expected_owner": alice_id }),
+            )
+            .await
+            .status()
+            .is_success(),
+        "bob joins store read-only"
+    );
+    poll_until(
+        &trio.bob,
+        &format!("/stores/{store_topic}/k1"),
+        "bob converges k1 before kill",
+        120,
+        |json| json["value"] == b64(b"v1"),
+    )
+    .await;
+
+    let bob_agent = trio.bob.agent_id().await;
+    let bob_peer = node_peer_id(&trio.bob).await;
+    let bob_prefix = &bob_peer[..8];
+    let charlie_peer = node_peer_id(&trio.charlie).await;
+    wait_discovered_agent(&trio.alice, &bob_agent, "alice has bob identity row").await;
+    wait_peer_connected(&trio.alice, &charlie_peer, "alice linked to charlie").await;
+
+    let log_offset = trio.alice.read_logs().len();
+    trio.bob.stop();
+
+    assert!(
+        trio.alice
+            .put(
+                &format!("/stores/{store_topic}/k2"),
+                serde_json::json!({ "value": b64(b"v2-offline") }),
+            )
+            .await
+            .status()
+            .is_success(),
+        "alice writes k2 while bob offline"
+    );
+
+    let _new_port = trio.bob.restart_on_new_quic_port_no_bootstrap().await;
+    let finished = wait_reconnect_finished(&trio.alice, bob_prefix, log_offset).await;
+    assert_eq!(
+        extract_log_field(&finished, "class"),
+        Some("crdt_partner"),
+        "expected class=crdt_partner in: {finished}"
+    );
+    assert_eq!(
+        extract_log_field(&finished, "isolated"),
+        Some("false"),
+        "expected isolated=false in: {finished}"
+    );
+    assert_eq!(
+        extract_log_field(&finished, "would_skip"),
+        Some("false"),
+        "expected would_skip=false in: {finished}"
+    );
+    let dials: u32 = extract_log_field(&finished, "dials")
+        .and_then(|d| d.parse().ok())
+        .unwrap_or(0);
+    assert!(dials >= 1, "expected dials>=1 in: {finished}");
+
+    poll_until(
+        &trio.bob,
+        &format!("/stores/{store_topic}/k2"),
+        "bob receives k2 after proactive recovery",
+        120,
+        |json| json["value"] == b64(b"v2-offline"),
+    )
+    .await;
+}
+
+/// Design §7.1 test 3: survivor restart — Alice restarts with a non-empty list,
+/// then Bob restarts on a new port with no bootstrap. Class must be
+/// `crdt_partner` or `unknown`, never `other`.
+#[tokio::test]
+#[ignore = "boots real x0xd daemons; run via just test-recovery-e2e"]
+async fn three_node_survivor_restart_never_classes_partner_as_other() {
+    let mut trio = cluster::trio_with_extra_config_and_env(
+        "mdns_enabled = true\n",
+        &[("RUST_LOG", "x0x::connect=info")],
+    )
+    .await;
+    let suffix = rand::random::<u32>();
+    let list_topic = format!("trio-survivor-restart-{suffix}");
+
+    assert!(
+        trio.alice
+            .post(
+                "/task-lists",
+                serde_json::json!({ "name": "survivor-list", "topic": list_topic }),
+            )
+            .await
+            .status()
+            .is_success(),
+        "alice creates task list"
+    );
+    assert!(
+        trio.alice
+            .post(
+                &format!("/task-lists/{list_topic}/tasks"),
+                serde_json::json!({ "title": "T1-persisted" }),
+            )
+            .await
+            .status()
+            .is_success(),
+        "alice adds T1"
+    );
+    assert!(
+        trio.bob
+            .post(
+                "/task-lists",
+                serde_json::json!({ "name": "survivor-list", "topic": list_topic }),
+            )
+            .await
+            .status()
+            .is_success(),
+        "bob joins task list"
+    );
+    poll_until(
+        &trio.bob,
+        &format!("/task-lists/{list_topic}/tasks"),
+        "bob converges T1 before alice restarts",
+        120,
+        |json| tasks_contain(json, "T1-persisted"),
+    )
+    .await;
+
+    let bob_agent = trio.bob.agent_id().await;
+    let bob_peer = node_peer_id(&trio.bob).await;
+    let bob_prefix = &bob_peer[..8];
+    let charlie_peer = node_peer_id(&trio.charlie).await;
+
+    // Survivor (Alice) restarts with her persisted non-empty task list.
+    trio.alice.restart().await;
+    poll_until(
+        &trio.alice,
+        &format!("/task-lists/{list_topic}/tasks"),
+        "alice rehydrates persisted list after restart",
+        60,
+        |json| tasks_contain(json, "T1-persisted"),
+    )
+    .await;
+    wait_peer_connected(&trio.alice, &charlie_peer, "alice reconnected to charlie").await;
+    wait_peer_connected(&trio.alice, &bob_peer, "alice reconnected to bob").await;
+    wait_discovered_agent(
+        &trio.alice,
+        &bob_agent,
+        "alice rediscovered bob after restart",
+    )
+    .await;
+
+    let log_offset = trio.alice.read_logs().len();
+    trio.bob.stop();
+
+    assert!(
+        trio.alice
+            .post(
+                &format!("/task-lists/{list_topic}/tasks"),
+                serde_json::json!({ "title": "T2-after-survivor-restart" }),
+            )
+            .await
+            .status()
+            .is_success(),
+        "alice adds T2 while bob offline"
+    );
+
+    let _new_port = trio.bob.restart_on_new_quic_port_no_bootstrap().await;
+    let finished = wait_reconnect_finished(&trio.alice, bob_prefix, log_offset).await;
+    let class = extract_log_field(&finished, "class");
+    assert!(
+        matches!(class, Some("crdt_partner" | "unknown")),
+        "survivor restart must classify partner as crdt_partner or unknown, never other: {finished}"
+    );
+    assert_eq!(
+        extract_log_field(&finished, "would_skip"),
+        Some("false"),
+        "expected would_skip=false in: {finished}"
+    );
+
+    poll_until(
+        &trio.bob,
+        &format!("/task-lists/{list_topic}/tasks"),
+        "bob receives T2 after survivor restart",
+        120,
+        |json| tasks_contain(json, "T2-after-survivor-restart"),
+    )
+    .await;
+}
+
+/// Design §7.1 test 4: group member after an Alice restart classifies as
+/// `group_partner` with `isolated=false`.
+#[tokio::test]
+#[ignore = "boots real x0xd daemons; run via just test-recovery-e2e"]
+async fn three_node_group_member_after_alice_restart_classifies_as_group_partner() {
+    let mut trio = cluster::trio_with_extra_config_and_env(
+        "mdns_enabled = true\n",
+        &[("RUST_LOG", "x0x::connect=info")],
+    )
+    .await;
+    let suffix = rand::random::<u32>();
+
+    let created: serde_json::Value = trio
+        .alice
+        .post(
+            "/groups",
+            serde_json::json!({
+                "name": format!("trio-grp-{suffix}"),
+                "description": "reconnect group partner test"
+            }),
+        )
+        .await
+        .json()
+        .await
+        .expect("create group json");
+    assert_eq!(created["ok"], true, "create group: {created}");
+    let group_id = created["group_id"].as_str().expect("group_id").to_string();
+
+    let invite: serde_json::Value = trio
+        .alice
+        .post(&format!("/groups/{group_id}/invite"), serde_json::json!({}))
+        .await
+        .json()
+        .await
+        .expect("invite json");
+    assert_eq!(invite["ok"], true, "invite: {invite}");
+    let invite_link = invite["invite_link"]
+        .as_str()
+        .expect("invite_link")
+        .to_string();
+
+    let joined: serde_json::Value = trio
+        .bob
+        .post(
+            "/groups/join",
+            serde_json::json!({ "invite": invite_link, "display_name": "bob" }),
+        )
+        .await
+        .json()
+        .await
+        .expect("join json");
+    assert_eq!(joined["ok"], true, "join: {joined}");
+
+    let bob_agent = trio.bob.agent_id().await;
+    let bob_peer = node_peer_id(&trio.bob).await;
+    let bob_prefix = &bob_peer[..8];
+    let charlie_peer = node_peer_id(&trio.charlie).await;
+
+    poll_until(
+        &trio.alice,
+        &format!("/groups/{group_id}/members"),
+        "alice sees bob active in group",
+        60,
+        |json| {
+            json["members"].as_array().is_some_and(|ms| {
+                ms.iter().any(|m| {
+                    m["agent_id"]
+                        .as_str()
+                        .is_some_and(|a| a.eq_ignore_ascii_case(&bob_agent))
+                        && m["state"]
+                            .as_str()
+                            .is_some_and(|st| st.eq_ignore_ascii_case("active"))
+                })
+            })
+        },
+    )
+    .await;
+
+    // Restart Alice so her group roster comes from persisted storage.
+    trio.alice.restart().await;
+    wait_peer_connected(&trio.alice, &charlie_peer, "alice reconnected to charlie").await;
+    wait_peer_connected(&trio.alice, &bob_peer, "alice reconnected to bob").await;
+    wait_discovered_agent(
+        &trio.alice,
+        &bob_agent,
+        "alice rediscovered bob after restart",
+    )
+    .await;
+
+    let log_offset = trio.alice.read_logs().len();
+    trio.bob.stop();
+    let _new_port = trio.bob.restart_on_new_quic_port_no_bootstrap().await;
+
+    let finished = wait_reconnect_finished(&trio.alice, bob_prefix, log_offset).await;
+    assert_eq!(
+        extract_log_field(&finished, "class"),
+        Some("group_partner"),
+        "expected class=group_partner in: {finished}"
+    );
+    assert_eq!(
+        extract_log_field(&finished, "isolated"),
+        Some("false"),
+        "expected isolated=false in: {finished}"
+    );
+    assert_eq!(
+        extract_log_field(&finished, "would_skip"),
+        Some("false"),
+        "expected would_skip=false in: {finished}"
+    );
 }

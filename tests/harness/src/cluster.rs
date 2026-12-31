@@ -55,6 +55,7 @@ pub struct AgentInstance {
     data_dir: PathBuf,
     api_port: u16,
     bind_port: u16,
+    extra_env: Vec<(String, String)>,
     directory: FixtureDirectory,
 }
 
@@ -62,6 +63,28 @@ pub struct AgentInstance {
 impl AgentInstance {
     pub fn data_dir(&self) -> &std::path::Path {
         &self.data_dir
+    }
+
+    pub fn read_logs(&self) -> String {
+        let mut out = String::new();
+        for file in ["daemon.stdout.log", "daemon.stderr.log"] {
+            if let Ok(text) = std::fs::read_to_string(self.data_dir.join(file)) {
+                out.push_str(&text);
+            }
+        }
+        if let Ok(dir) = std::env::var("X0X_TEST_LOG_DIR") {
+            let dir = dir.trim();
+            if !dir.is_empty() {
+                for suffix in ["start", "restart", "restart-newport"] {
+                    let path =
+                        std::path::Path::new(dir).join(format!("{}.{suffix}.log", self.name));
+                    if let Ok(text) = std::fs::read_to_string(path) {
+                        out.push_str(&text);
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// PID of the daemon child process (black-hole / signal tests, #368).
@@ -114,7 +137,20 @@ impl AgentInstance {
         let reservations = self.prepare_start();
         let (stdout, stderr) = match test_log_stdio(&self.name, "restart") {
             Some(pair) => pair,
-            None => (Stdio::null(), Stdio::null()),
+            None => {
+                let open_append = |file: &str| {
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(self.data_dir.join(file))
+                        .map(Stdio::from)
+                        .unwrap_or_else(|_| Stdio::null())
+                };
+                (
+                    open_append("daemon.stdout.log"),
+                    open_append("daemon.stderr.log"),
+                )
+            }
         };
         let mut command = Command::new(&self.binary);
         command
@@ -126,6 +162,9 @@ impl AgentInstance {
             .env("X0X_TEST_ISOLATION", "1")
             .stdout(stdout)
             .stderr(stderr);
+        for (key, value) in &self.extra_env {
+            command.env(key, value);
+        }
         drop(reservations);
         self.process = OwnedChild::new(
             command
@@ -189,6 +228,9 @@ impl AgentInstance {
             .env("X0X_TEST_ISOLATION", "1")
             .stdout(stdout)
             .stderr(stderr);
+        for (key, value) in &self.extra_env {
+            command.env(key, value);
+        }
         drop(reservations);
         self.process = OwnedChild::new(
             command
@@ -531,7 +573,14 @@ pub async fn join_peer(anchor: &AgentInstance, anchor_bind: u16) -> AgentInstanc
 }
 
 pub async fn trio_with_extra_config(extra_config: &str) -> AgentCluster {
-    create_cluster_with_extra_config(extra_config).await
+    create_cluster_with_extra_config_and_env(extra_config, &[]).await
+}
+
+pub async fn trio_with_extra_config_and_env(
+    extra_config: &str,
+    env: &[(&str, &str)],
+) -> AgentCluster {
+    create_cluster_with_extra_config_and_env(extra_config, env).await
 }
 
 /// Start a fresh pair with the same extra TOML appended to each daemon's
@@ -694,6 +743,13 @@ fn with_private_plane(plane_id: &str, extra_config: &str) -> String {
 }
 
 async fn create_cluster_with_extra_config(extra_config: &str) -> AgentCluster {
+    create_cluster_with_extra_config_and_env(extra_config, &[]).await
+}
+
+async fn create_cluster_with_extra_config_and_env(
+    extra_config: &str,
+    env: &[(&str, &str)],
+) -> AgentCluster {
     let binary = find_x0xd_binary();
     let suffix = rand::random::<u16>();
     // One plane id shared by all three nodes (they must discover each other),
@@ -711,12 +767,13 @@ async fn create_cluster_with_extra_config(extra_config: &str) -> AgentCluster {
     // all three simultaneously causes connection races and mesh instability.
 
     eprintln!("[cluster] starting alice...");
-    let alice = start_instance(
+    let alice = start_instance_with_env(
         &binary,
         &format!("test-alice-{suffix}"),
         alice_ports,
         "",
         extra_config,
+        env,
     )
     .await;
 
@@ -727,12 +784,13 @@ async fn create_cluster_with_extra_config(extra_config: &str) -> AgentCluster {
     tokio::time::sleep(ROLLING_START_DELAY).await;
 
     eprintln!("[cluster] starting bob (bootstraps to alice)...");
-    let bob = start_instance(
+    let bob = start_instance_with_env(
         &binary,
         &format!("test-bob-{suffix}"),
         bob_ports,
         &format!("bootstrap_peers = [\"127.0.0.1:{alice_bind}\"]"),
         extra_config,
+        env,
     )
     .await;
 
@@ -743,12 +801,13 @@ async fn create_cluster_with_extra_config(extra_config: &str) -> AgentCluster {
     tokio::time::sleep(ROLLING_START_DELAY).await;
 
     eprintln!("[cluster] starting charlie (bootstraps to alice)...");
-    let charlie = start_instance(
+    let charlie = start_instance_with_env(
         &binary,
         &format!("test-charlie-{suffix}"),
         charlie_ports,
         &format!("bootstrap_peers = [\"127.0.0.1:{alice_bind}\"]"),
         extra_config,
+        env,
     )
     .await;
 
@@ -1265,6 +1324,10 @@ async fn start_instance_with_env(
         data_dir: config_dir.clone(),
         api_port,
         bind_port,
+        extra_env: env
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect(),
         directory,
     };
 
