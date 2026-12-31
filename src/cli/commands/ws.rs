@@ -91,6 +91,44 @@ pub async fn direct(
     Ok(())
 }
 
+/// `x0x ws webrtc <PEER> [--type data]` — prints the `GET /ws/webrtc` URL.
+///
+/// Opens no socket and never prints the API token. Does not validate `<PEER>`;
+/// the daemon rejects an invalid ID with `400`.
+pub async fn webrtc(client: &DaemonClient, peer: &str, media_type: &str) -> Result<()> {
+    client.ensure_running().await?;
+    let url = webrtc_url(client.base_url(), peer, media_type);
+    match client.format() {
+        crate::cli::OutputFormat::Json => {
+            print_value(client.format(), &webrtc_json_output(&url));
+        }
+        crate::cli::OutputFormat::Text => {
+            print!("{}", webrtc_text_output(&url));
+        }
+    }
+    Ok(())
+}
+
+fn webrtc_url(base: &str, peer: &str, media_type: &str) -> String {
+    let ws_base = base
+        .strip_prefix("http://")
+        .map(|rest| format!("ws://{rest}"))
+        .or_else(|| {
+            base.strip_prefix("https://")
+                .map(|rest| format!("wss://{rest}"))
+        })
+        .unwrap_or_else(|| base.to_string());
+    format!("{ws_base}/ws/webrtc?peer={peer}&type={media_type}")
+}
+
+fn webrtc_text_output(url: &str) -> String {
+    format!("WebSocket URL: {url}\nAuthorization: Bearer <api-token>\n")
+}
+
+fn webrtc_json_output(url: &str) -> serde_json::Value {
+    serde_json::json!({ "ok": true, "url": url, "protocol": "ws" })
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -105,5 +143,44 @@ mod tests {
         let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
         let result = sessions(&client).await;
         assert!(result.is_ok(), "sessions should succeed: {:?}", result);
+    }
+
+    #[test]
+    fn webrtc_url_formats_ws_and_wss() {
+        let peer = "aa".repeat(32);
+        let ws = webrtc_url("http://127.0.0.1:12700", &peer, "data");
+        assert_eq!(
+            ws,
+            format!("ws://127.0.0.1:12700/ws/webrtc?peer={peer}&type=data")
+        );
+        assert_eq!(
+            webrtc_text_output(&ws),
+            format!("WebSocket URL: {ws}\nAuthorization: Bearer <api-token>\n")
+        );
+        assert_eq!(
+            webrtc_json_output(&ws),
+            serde_json::json!({ "ok": true, "url": ws, "protocol": "ws" })
+        );
+
+        let wss = webrtc_url("https://127.0.0.1:12700", &peer, "data");
+        assert_eq!(
+            wss,
+            format!("wss://127.0.0.1:12700/ws/webrtc?peer={peer}&type=data")
+        );
+    }
+
+    #[tokio::test]
+    async fn webrtc_command_prints_url_in_text_and_json_modes() {
+        let (url, _shutdown) = start_mock_server(serde_json::json!({"ok": true})).await;
+        let peer = "bb".repeat(32);
+        for fmt in [
+            crate::cli::OutputFormat::Text,
+            crate::cli::OutputFormat::Json,
+        ] {
+            let client = DaemonClient::new(None, Some(&url), fmt).unwrap();
+            webrtc(&client, &peer, "data")
+                .await
+                .expect("webrtc URL printer succeeds");
+        }
     }
 }

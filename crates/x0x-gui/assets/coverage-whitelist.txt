@@ -28,6 +28,7 @@ GET /constitution
 # ── WebSocket endpoints — entered via /ws/direct, not via the api() helper ──
 GET /ws
 GET /ws/direct
+GET /ws/webrtc
 GET /ws/sessions
 
 # ── Direct messaging duplicates — GUI uses WebSocket for real-time ──

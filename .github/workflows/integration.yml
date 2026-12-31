@@ -772,6 +772,8 @@ jobs:
         run: bash scripts/ci/nextest-isolated.sh --all-features --test gui_smoke --
       - name: Run WebSocket tests
         run: bash scripts/ci/nextest-isolated.sh --all-features --test ws_integration -- -- --ignored
+      - name: Run WebRTC binary WebSocket tests (#2858)
+        run: bash scripts/ci/nextest-isolated.sh --all-features --test ws_webrtc -- --run-ignored ignored-only --no-tests=fail
       - name: Run KvStore first-join bootstrap tests (issue 96)
         run: bash scripts/ci/nextest-isolated.sh --all-features --test kv_first_join_bootstrap -- --test-threads 1 -- --ignored
       - name: Run local-topic routing tests (issue 89)

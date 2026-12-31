@@ -27,6 +27,7 @@ pub mod home;
 pub(in crate::server) mod identity;
 mod key_move;
 mod machines;
+mod media_ws;
 mod messaging;
 pub(crate) mod named_groups;
 pub(in crate::server) mod names;
@@ -49,6 +50,7 @@ mod upgrade;
 mod upgrade_records;
 #[cfg(test)]
 mod wire_golden_tests;
+pub(super) mod ws_webrtc;
 
 pub(super) use acl::{
     acl_connect_add, acl_connect_list, acl_connect_remove, acl_exec_add, acl_exec_list,
