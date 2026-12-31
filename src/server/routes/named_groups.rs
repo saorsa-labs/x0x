@@ -9633,7 +9633,7 @@ fn restricts_store_delivery(policy: &x0x::groups::GroupPolicy) -> bool {
 /// direct-connection and gossip awaits.
 pub(in crate::server) async fn refresh_group_rosters_for_gossip(state: &AppState) {
     let mut published = state.group_roster_gossip_lock.lock().await;
-    let rosters = {
+    let (rosters, any_held_back_without_hint) = {
         // The map write can precede an awaited disk save and be rolled back.
         // Serialize this snapshot with that transaction so SG never sees an
         // uncommitted admission or removal. Drop both guards before the
@@ -9686,15 +9686,26 @@ pub(in crate::server) async fn refresh_group_rosters_for_gossip(state: &AppState
         // ahead of its durable form, so any caller's refresh publishes the
         // hint last published for it, not its live roster. The first
         // refresh after the group commits publishes the new roster.
+        let mut any_held_back_without_hint = false;
         for (stable, roster) in &mut by_group {
             if group_recovery::is_held_back(state, stable) {
-                *roster = published.get(stable).cloned().flatten();
+                let hint = published.get(stable).cloned().flatten();
+                if roster.is_some() && hint.is_none() {
+                    any_held_back_without_hint = true;
+                }
+                *roster = hint;
             }
         }
         published.clone_from(&by_group);
-        by_group.into_values().flatten().collect()
+        (
+            by_group.into_values().flatten().collect::<Vec<_>>(),
+            any_held_back_without_hint,
+        )
     };
-    state.agent.replace_group_rosters_with_policy(rosters).await;
+    state
+        .agent
+        .replace_group_rosters_with_policy_and_held_back(rosters, any_held_back_without_hint)
+        .await;
 }
 
 /// Apply one shared-roster mutation as a persistence transaction.
