@@ -979,3 +979,41 @@ async fn withdraw_rechecks_authority_ban_and_newer_statement_after_awaits() {
         assert!(w.sent(&w.a, is_removed).is_empty());
     }
 }
+
+/// A backward wall-clock jump between queueing an active-member open-join
+/// bootstrap obligation and delivering it must not stall convergence.
+#[tokio::test(start_paused = true)]
+async fn open_join_converges_after_backward_clock_step_on_bootstrap_outbox() {
+    for old_binary in [false, true] {
+        let w = World::new(Plane::Public).await;
+        w.leave().await;
+        w.cut(&w.a, &w.d);
+        w.rename(&w.a).await;
+
+        let info = w.info(&w.a).await.unwrap();
+        let mut obligation = public_group_bootstrap_obligation_for_add(w.b.id(), &info)
+            .unwrap()
+            .unwrap();
+        obligation.set_next_attempt_at_ms_for_test(now_millis_u64() + 60_000);
+        let group_key = info.mls_group_id.clone();
+        assert!(matches!(
+            persist_named_group_info_with_bootstrap_obligation(
+                &w.a.state, &group_key, info, obligation,
+            )
+            .await,
+            Ok(AtomicWriteOutcome::Durable)
+        ));
+
+        if old_binary {
+            w.b.state.rejoin.link.act_as_old_peer();
+        }
+        w.join(Via::Open).await;
+        wait(30).await;
+        if old_binary {
+            assert!(w.lists_b(&w.a).await && w.lists_b(&w.b).await);
+            assert_eq!(w.head(&w.b).await, w.head(&w.a).await);
+        } else {
+            w.assert_converged(&w.a, GroupRole::Admin).await;
+        }
+    }
+}
