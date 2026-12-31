@@ -170,7 +170,7 @@ async fn over_cap_mint_is_v6_content_addressed_within_budget() -> Result<()> {
 /// The serve half (r4 blocker 1, D95 / A08:71): possession of a LIVE
 /// invite (hash of the raw secret) authorizes EXACTLY the root that
 /// invite signed at mint, for the requester it was addressed to, and a
-/// Banned or Removed requester gets nothing — "a pre-member gets no other
+/// Banned requester gets nothing — "a pre-member gets no other
 /// kind and no other root."
 #[tokio::test]
 async fn locate_served_base_roster_authorizes_and_content_addresses() -> Result<()> {
@@ -286,7 +286,7 @@ async fn locate_served_base_roster_authorizes_and_content_addresses() -> Result<
     .served()
     .is_some());
 
-    // A Banned (or Removed) requester gets nothing, whatever it holds.
+    // A Banned requester gets nothing, whatever it holds.
     let mut with_banned = info.clone();
     with_banned.add_member(
         requester.clone(),
@@ -1155,10 +1155,11 @@ async fn legacy_v4_link_without_new_field_still_joins_inline() -> Result<()> {
 
 /// r5 item 6: an AUTHORIZED request whose bound root is in neither the
 /// live roster nor the retained commit log is `Unavailable` (terminal),
-/// never the silent refusal; and a Removed requester is refused outright
-/// (r5 test gaps).
+/// never the silent refusal; under #3011 Option A a Removed requester
+/// holding a valid live invite is authorized and therefore also gets
+/// `Unavailable` for a pruned root.
 #[tokio::test]
-async fn pruned_root_is_unavailable_and_removed_requester_is_refused() -> Result<()> {
+async fn pruned_root_is_unavailable_including_for_removed_requester() -> Result<()> {
     let (authority, _dir) = daemon_state().await?;
     let group_id = "da".repeat(32);
     let mut info = seed_group_with_members(&authority, &group_id, 5).await;
@@ -1180,7 +1181,8 @@ async fn pruned_root_is_unavailable_and_removed_requester_is_refused() -> Result
         .is_unavailable(),
         "an authorized request for a pruned root is TERMINAL, not silent"
     );
-    // The same request with a Removed seat for the requester: refused.
+    // The same authorized request from a Removed requester now passes the
+    // seat-state gate and reports `Unavailable` for the pruned root.
     info.add_member(
         requester.clone(),
         x0x::groups::GroupRole::Member,
@@ -1197,8 +1199,134 @@ async fn pruned_root_is_unavailable_and_removed_requester_is_refused() -> Result
             &secret_hash,
             2_000
         )
+        .is_unavailable(),
+        "a Removed requester holding a valid live invite gets Unavailable for a pruned root"
+    );
+    Ok(())
+}
+
+/// #3011 Option A: past 20 members, a Removed requester holding a valid live
+/// unconsumed invite for the bound `base_roster_root` is served the sanitized
+/// projection (matching `<= 20` v4 parity); without a valid matching invite it
+/// is silently refused; a Banned requester stays unconditionally refused even
+/// with a valid live invite.
+#[tokio::test]
+async fn removed_requester_base_roster_fetch_requires_live_matching_invite() -> Result<()> {
+    let (authority, _dir) = daemon_state().await?;
+    let group_id = "dc".repeat(32);
+    let mut info = seed_group_with_members(&authority, &group_id, 25).await;
+    let requester = "8c".repeat(32);
+    info.add_member(
+        requester.clone(),
+        x0x::groups::GroupRole::Member,
+        None,
+        None,
+    );
+    info.members_v2.get_mut(&requester).expect("seat").state =
+        x0x::groups::GroupMemberState::Removed;
+
+    let live_projection = roster_projection_digest_only(&info.members_v2);
+    let live_root = roster_root_of_projection(&live_projection);
+    let secret = "ef".repeat(32);
+    let secret_hash = hex::encode(blake3::hash(&hex::decode(&secret)?).as_bytes());
+    info.record_issued_invite(secret.clone(), 1_000, 0, x0x::groups::GroupRole::Member);
+    info.bind_issued_invite_base_roster_root(&secret, Some(live_root.clone()));
+
+    let served = base_roster_fetch::locate_served_base_roster(
+        &info,
+        &requester,
+        &live_root,
+        &secret_hash,
+        2_000,
+    )
+    .served()
+    .expect("Removed requester with valid live invite must be served");
+    assert_eq!(served, live_projection);
+
+    let wrong_hash = hex::encode(blake3::hash(b"no-invite").as_bytes());
+    assert!(
+        base_roster_fetch::locate_served_base_roster(
+            &info,
+            &requester,
+            &live_root,
+            &wrong_hash,
+            2_000
+        )
         .is_refused(),
-        "a Removed requester is refused before anything else"
+        "Removed requester without a matching invite is silently refused"
+    );
+
+    let mut expired = info.clone();
+    expired
+        .issued_invites
+        .get_mut(&secret)
+        .expect("record")
+        .expires_at_secs = 1_500;
+    assert!(
+        base_roster_fetch::locate_served_base_roster(
+            &expired,
+            &requester,
+            &live_root,
+            &secret_hash,
+            2_000
+        )
+        .is_refused(),
+        "Removed requester with an expired invite is silently refused"
+    );
+
+    let mut consumed = info.clone();
+    consumed
+        .consume_issued_invite(
+            &secret,
+            &"22".repeat(32),
+            x0x::groups::GroupRole::Member,
+            2_000_000,
+            2_000_000,
+        )
+        .expect("consume");
+    assert!(
+        base_roster_fetch::locate_served_base_roster(
+            &consumed,
+            &requester,
+            &live_root,
+            &secret_hash,
+            2_000
+        )
+        .is_refused(),
+        "Removed requester with a consumed invite is silently refused"
+    );
+
+    let mut wrong_addressee = info.clone();
+    wrong_addressee
+        .issued_invites
+        .get_mut(&secret)
+        .expect("record")
+        .intended_joiner = Some("7d".repeat(32));
+    assert!(
+        base_roster_fetch::locate_served_base_roster(
+            &wrong_addressee,
+            &requester,
+            &live_root,
+            &secret_hash,
+            2_000
+        )
+        .is_refused(),
+        "Removed requester holding an invite addressed to someone else is silently refused"
+    );
+
+    let mut banned = info.clone();
+    banned.members_v2.get_mut(&requester).expect("seat").state =
+        x0x::groups::GroupMemberState::Banned;
+    assert!(
+        base_roster_fetch::locate_served_base_roster(
+            &banned,
+            &requester,
+            &live_root,
+            &secret_hash,
+            2_000
+        )
+        .is_refused(),
+        "Banned requester remains unconditionally refused even with a valid live invite"
     );
     Ok(())
 }

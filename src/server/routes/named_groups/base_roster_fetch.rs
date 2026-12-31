@@ -600,7 +600,7 @@ pub(in crate::server) async fn obtain_base_roster(
 /// authorized, but its root is unserveable — pruned from the commit log,
 /// or over the fetch entry cap — so no retry can succeed; r5 item 6).
 pub(in crate::server) enum BaseRosterServeDecision {
-    /// No live matching invite, wrong addressee, or a Banned/Removed
+    /// No live matching invite, wrong addressee, or a Banned
     /// requester: dropped silently, the joiner just retries blind.
     Refuse,
     /// Authorized, but the bound root cannot be served any more: answer
@@ -640,12 +640,11 @@ pub(in crate::server) fn locate_served_base_roster(
     now_secs: u64,
 ) -> BaseRosterServeDecision {
     use BaseRosterServeDecision::{Refuse, Serve, Unavailable};
-    if info.members_v2.get(requester_hex).is_some_and(|seat| {
-        matches!(
-            seat.state,
-            x0x::groups::GroupMemberState::Banned | x0x::groups::GroupMemberState::Removed
-        )
-    }) {
+    if info
+        .members_v2
+        .get(requester_hex)
+        .is_some_and(|seat| matches!(seat.state, x0x::groups::GroupMemberState::Banned))
+    {
         return Refuse;
     }
     let requested: [u8; 32] = match hex::decode(secret_hash)
