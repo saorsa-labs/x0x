@@ -7341,7 +7341,7 @@ impl NetworkNode {
     /// reconnect hooks are. It asks the transport about each linked peer: the
     /// `Closed` watchers can run before our own watcher sees the same event,
     /// so a count kept from events would still include the link just lost.
-    fn is_isolated(&self) -> bool {
+    pub(crate) fn is_isolated(&self) -> bool {
         // The node slot is only written at shutdown, when nothing may dial.
         let Ok(node) = self.node.try_read() else {
             return false;

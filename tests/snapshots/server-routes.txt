@@ -176,7 +176,7 @@ POST  /groups/join                                        group join            
 POST  /groups/:id/open-join                               group open-join           body: display_name            Request authority-committed membership in a discovered OpenJoin SignedPublic group
 GET  /groups/:id/join-status                             group join-status                                       Pending-join status with the typed terminal outcome (#477)
 PUT  /groups/:id/display-name                            group set-name            body: name                    Set display name in group
-DELETE  /groups/:id                                         group leave                                             Leave a group (sole-member leave deletes the group)
+DELETE  /groups/:id                                         group leave                                             Leave a group (sole-member leave deletes; non-member forgets locally with durable token)
 GET  /groups/:id/state                                   group state                                             Inspect the signed state-commit chain for a group
 GET  /groups/:id/state/commits                           group state-commits       query: from_revision,limit    Read retained state-commit history (members only, paged)
 POST  /groups/:id/state/seal                              group state-seal                                        Advance the state-commit chain and republish signed card

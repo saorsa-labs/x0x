@@ -570,6 +570,8 @@ pub struct TaskListSync {
     protector: std::sync::OnceLock<Arc<dyn TaskDeltaProtector>>,
 
     serve_gate: std::sync::OnceLock<StateServeGate>,
+
+    registration_id: std::sync::atomic::AtomicU64,
 }
 
 /// ADR-0068 D2: maximum inbound deltas one task list buffers while its group
@@ -1318,6 +1320,7 @@ impl TaskListSync {
             )),
             protector: std::sync::OnceLock::new(),
             serve_gate: std::sync::OnceLock::new(),
+            registration_id: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -1447,8 +1450,19 @@ impl TaskListSync {
             + Send
             + Sync,
     {
+        let is_plain = self.protector.get().is_none()
+            && self.ingest_gate.gate().is_none()
+            && self.serve_gate.get().is_none();
+        let had_content = self.task_list.read().await.task_count() > 0;
+        let reg_guard = is_plain.then(|| self.pubsub.reconnect_partners().register(had_content));
+        self.registration_id.store(
+            reg_guard.as_ref().map_or(0, |g| g.id()),
+            std::sync::atomic::Ordering::Release,
+        );
+
         let mut sub = self.pubsub.subscribe(self.topic.clone()).await;
         let task_list = Arc::clone(&self.task_list);
+        let listener_reg = reg_guard.clone();
         let listener_cancel = self.cancel.clone();
         let listener_unsubscribe = Arc::clone(&self.unsubscribe_on_cancel);
         let listener_sub_released = Arc::clone(&self.sub_loops_released);
@@ -1670,6 +1684,13 @@ impl TaskListSync {
                             }
                         }
                         if merged_ok {
+                            if msg.verified {
+                                if let Some(sender) = msg.sender {
+                                    if let Some(guard) = &listener_reg {
+                                        guard.record(sender);
+                                    }
+                                }
+                            }
                             listener_changes.note(crate::kv::KvChangeOrigin::Remote);
                             if let Some(ctx) = &listener_persist {
                                 if let Err(e) = persist_snapshot(&task_list, ctx).await {
@@ -1692,6 +1713,7 @@ impl TaskListSync {
 
         let mut ownership_sub = self.pubsub.subscribe(self.ownership_topic()).await;
         let ownership_list = Arc::clone(&self.task_list);
+        let ownership_reg = reg_guard.clone();
         let ownership_cancel = self.cancel.clone();
         let ownership_unsubscribe = Arc::clone(&self.unsubscribe_on_cancel);
         let ownership_sub_released = Arc::clone(&self.sub_loops_released);
@@ -1760,9 +1782,9 @@ impl TaskListSync {
                     }
                 }
                 let mut changed = false;
+                let mut authorized = true;
                 {
                     let mut list = ownership_list.write().await;
-                    let mut authorized = true;
                     let mut pinned_roster: Option<std::collections::HashSet<AgentId>> = None;
                     if let Some(gate) = ownership_gate.gate() {
                         let mut allowed = false;
@@ -1784,6 +1806,11 @@ impl TaskListSync {
                         changed = list.merge_remote_ownership_chains(frame_chains);
                     }
                 }
+                if authorized && msg.verified {
+                    if let Some(guard) = &ownership_reg {
+                        guard.record(sender_agent);
+                    }
+                }
                 if changed {
                     ownership_changes.note(crate::kv::KvChangeOrigin::Remote);
                     if let Some(ctx) = &ownership_persist {
@@ -1803,6 +1830,7 @@ impl TaskListSync {
 
         let mut sync_sub = self.pubsub.subscribe(self.state_sync_topic()).await;
         let responder_list = Arc::clone(&self.task_list);
+        let responder_reg = reg_guard.clone();
         let responder_pubsub = Arc::clone(&self.pubsub);
         let responder_topic = self.topic.clone();
         let responder_ownership_topic = self.ownership_topic();
@@ -1841,6 +1869,13 @@ impl TaskListSync {
                 ) else {
                     continue;
                 };
+                if msg.verified {
+                    if let Some(sender) = msg.sender {
+                        if let Some(guard) = &responder_reg {
+                            guard.record(sender);
+                        }
+                    }
+                }
                 match sync_msg {
                     TaskListSyncMessage::StateRequest { requester } => {
                         if requester == local_peer_id {
@@ -1998,6 +2033,7 @@ impl TaskListSync {
         // history. The tail is infinite (see `state_request_delays`).
         if self.task_list.read().await.task_count() == 0 {
             let requester_pubsub = Arc::clone(&self.pubsub);
+            let _requester_reg = reg_guard.clone();
             // Weak: the requester must not keep the list alive on its own.
             let requester_list = Arc::downgrade(&self.task_list);
             let sync_topic = self.state_sync_topic();
@@ -2007,7 +2043,31 @@ impl TaskListSync {
             let requester_bootstrap_active = Arc::clone(&bootstrap_active);
             bootstrap_active.store(true, std::sync::atomic::Ordering::Relaxed);
             spawn(Box::pin(async move {
+                let _requester_reg = _requester_reg;
                 let _guard = BootstrapGuard(requester_bootstrap_active);
+                // Plain empty joiners can converge initial tasks via PlumTree
+                // IHAVE/GRAFT before the ~1 s slot-0 delay elapses; send one
+                // immediate StateRequest so holders record the partner before
+                // a fast disconnect.
+                if is_plain
+                    && !stopped.load(std::sync::atomic::Ordering::Relaxed)
+                    && !requester_cancel.is_cancelled()
+                {
+                    let request = TaskListSyncMessage::StateRequest {
+                        requester: local_peer_id,
+                    };
+                    if let Ok(serialized) = bincode::serialize(&request) {
+                        let wire = bytes::Bytes::from(serialized);
+                        let result = tokio::select! {
+                            biased;
+                            () = requester_cancel.cancelled() => return,
+                            result = requester_pubsub.publish(sync_topic.clone(), wire) => result,
+                        };
+                        if let Err(e) = result {
+                            tracing::debug!("TaskList initial state-request publish failed: {e}");
+                        }
+                    }
+                }
                 for (attempt, delay_secs) in state_request_delays().enumerate() {
                     tokio::select! {
                         biased;
@@ -5421,5 +5481,115 @@ mod tests {
 
         sync_a.cancel_sync();
         sync_b.cancel_sync();
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn reconnect_partners_group_bound_never_register_and_plain_lifecycle() {
+        let kp = crate::identity::AgentKeypair::generate().expect("kp");
+        let pubsub = pubsub_signed_by(&kp).await;
+        let partners = pubsub.reconnect_partners();
+
+        // 1. TaskListSync with protector never registers.
+        let list_prot = TaskList::new(
+            TaskListId::from_topic("rp-prot"),
+            "Prot".to_string(),
+            peer(1),
+        );
+        let sync_prot = TaskListSync::new(
+            list_prot,
+            Arc::clone(&pubsub),
+            "rp-prot".to_string(),
+            peer(1),
+        )
+        .expect("sync_prot");
+        let info = gss_group(kp.agent_id());
+        sync_prot.install_protector(GssFixtureProtector::new(info, "rp-prot", &kp));
+        sync_prot.start().await.expect("start prot");
+        assert_eq!(partners.topic_count_for_test(), 0);
+        sync_prot.cancel_sync();
+
+        // 2. TaskListSync with ingest_gate never registers.
+        let list_gate = TaskList::new(
+            TaskListId::from_topic("rp-gate"),
+            "Gate".to_string(),
+            peer(1),
+        );
+        let sync_gate = TaskListSync::new(
+            list_gate,
+            Arc::clone(&pubsub),
+            "rp-gate".to_string(),
+            peer(1),
+        )
+        .expect("sync_gate");
+        sync_gate
+            .ingest_gate()
+            .install(Arc::new(ListenerGate::seating(kp.agent_id())));
+        sync_gate.start().await.expect("start gate");
+        assert_eq!(partners.topic_count_for_test(), 0);
+        sync_gate.cancel_sync();
+
+        // 3. TaskListSync with serve_gate (legacy space board) never registers.
+        let list_board = TaskList::new(
+            TaskListId::from_topic("rp-board"),
+            "Board".to_string(),
+            peer(1),
+        );
+        let sync_board = TaskListSync::new(
+            list_board,
+            Arc::clone(&pubsub),
+            "rp-board".to_string(),
+            peer(1),
+        )
+        .expect("sync_board");
+        sync_board.install_serve_gate(Arc::new(|_| Box::pin(async { true })));
+        sync_board.start().await.expect("start board");
+        assert_eq!(partners.topic_count_for_test(), 0);
+        sync_board.cancel_sync();
+
+        // 4. Plain TaskListSync registers; cancel_sync removes entry while handle lives;
+        //    reopening a new sync on the same topic survives old sync cancel/drop.
+        let list_a = TaskList::new(
+            TaskListId::from_topic("rp-plain"),
+            "Plain".to_string(),
+            peer(1),
+        );
+        let sync_a =
+            TaskListSync::new(list_a, Arc::clone(&pubsub), "rp-plain".to_string(), peer(1))
+                .expect("sync_a");
+        sync_a.start().await.expect("start plain a");
+        assert_eq!(partners.topic_count_for_test(), 1);
+
+        let list_b = TaskList::new(
+            TaskListId::from_topic("rp-plain"),
+            "Plain".to_string(),
+            peer(1),
+        );
+        let sync_b =
+            TaskListSync::new(list_b, Arc::clone(&pubsub), "rp-plain".to_string(), peer(1))
+                .expect("sync_b");
+        sync_b.start().await.expect("start plain b");
+        assert_eq!(partners.topic_count_for_test(), 2);
+
+        // Cancel sync_a while keeping handle alive: its entry disappears, sync_b stays.
+        sync_a.cancel_sync();
+        for _ in 0..40 {
+            if partners.topic_count_for_test() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(partners.topic_count_for_test(), 1);
+        drop(sync_a);
+        assert_eq!(partners.topic_count_for_test(), 1);
+
+        sync_b.cancel_sync();
+        for _ in 0..40 {
+            if partners.topic_count_for_test() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(partners.topic_count_for_test(), 0);
+        drop(sync_b);
     }
 }

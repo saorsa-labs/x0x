@@ -288,6 +288,93 @@ impl SeedIndex {
     }
 }
 
+const SEED_EVIDENCE_SEEN_CAP: usize = 64;
+
+#[derive(Debug)]
+struct SeedSeenLru {
+    cap: usize,
+    order: VecDeque<[u8; 32]>,
+    members: HashSet<[u8; 32]>,
+}
+
+impl SeedSeenLru {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            order: VecDeque::new(),
+            members: HashSet::new(),
+        }
+    }
+
+    fn insert(&mut self, peer: [u8; 32]) {
+        if self.members.contains(&peer) {
+            if let Some(pos) = self.order.iter().position(|p| *p == peer) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(peer);
+            return;
+        }
+        if self.order.len() >= self.cap {
+            if let Some(evicted) = self.order.pop_front() {
+                self.members.remove(&evicted);
+            }
+        }
+        self.order.push_back(peer);
+        self.members.insert(peer);
+    }
+
+    fn contains(&self, peer: &[u8; 32]) -> bool {
+        self.members.contains(peer)
+    }
+}
+
+/// Seed matching state for proactive reconnect classification (#2595).
+#[derive(Debug)]
+pub(crate) struct SeedEvidence {
+    index: SeedIndex,
+    seen: std::sync::Mutex<SeedSeenLru>,
+}
+
+impl SeedEvidence {
+    pub(crate) fn new(bootstrap_nodes: &[SocketAddr], pins: &'static [SeedPeerPin]) -> Self {
+        Self {
+            index: SeedIndex::new(bootstrap_nodes, pins),
+            seen: std::sync::Mutex::new(SeedSeenLru::new(SEED_EVIDENCE_SEEN_CAP)),
+        }
+    }
+
+    pub(crate) fn note_connected(&self, peer_id: &PeerId, address: SocketAddr) {
+        if self.index.is_seed_row(peer_id, &[address]) {
+            let mut seen = self
+                .seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            seen.insert(peer_id.0);
+        }
+    }
+
+    pub(crate) fn try_is_seen(&self, peer_id: &[u8; 32]) -> Result<bool, ()> {
+        let seen = self.seen.try_lock().map_err(|_| ())?;
+        Ok(seen.contains(peer_id))
+    }
+
+    pub(crate) fn is_seed_row(&self, peer_id: &PeerId, addresses: &[SocketAddr]) -> bool {
+        self.index.is_seed_row(peer_id, addresses)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lock_seen_for_test(&self) -> SeedSeenLockGuard<'_> {
+        SeedSeenLockGuard(
+            self.seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct SeedSeenLockGuard<'a>(#[allow(dead_code)] std::sync::MutexGuard<'a, SeedSeenLru>);
+
 /// One physical seed host to dial: its `:443` dual-stack addresses followed by
 /// any `:5483` fallback addresses on the same host, or one custom-port address.
 pub(crate) type SeedDialUnit = Vec<SocketAddr>;
@@ -2191,5 +2278,54 @@ mod tests {
         for (node, _) in others {
             let _ = node.shutdown().await;
         }
+    }
+
+    #[test]
+    fn seed_evidence_negatives_lock_contention_and_lru_cap_64() {
+        const PIN_PEER: [u8; 32] = [0xAA; 32];
+        const PIN_TABLE: &[SeedPeerPin] = &[SeedPeerPin {
+            addr: "203.0.113.10:5483",
+            expected_peer_ids: &[&PIN_PEER],
+        }];
+
+        let evidence = SeedEvidence::new(
+            &[sa("203.0.113.10:5483"), sa("198.51.100.20:5483")],
+            PIN_TABLE,
+        );
+
+        // Relay port on a seed IP is not a seed.
+        let relay_peer = PeerId([0x10; 32]);
+        evidence.note_connected(&relay_peer, sa("198.51.100.20:41234"));
+        assert_eq!(evidence.try_is_seen(&relay_peer.0), Ok(false));
+        assert!(!evidence.is_seed_row(&relay_peer, &[sa("198.51.100.20:41234")]));
+
+        // Pin mismatch on a pinned seed IP is rejected.
+        let impostor = PeerId([0x11; 32]);
+        evidence.note_connected(&impostor, sa("203.0.113.10:5483"));
+        assert_eq!(evidence.try_is_seen(&impostor.0), Ok(false));
+        assert!(!evidence.is_seed_row(&impostor, &[sa("203.0.113.10:5483")]));
+
+        // Matching pinned seed matches even with empty addresses.
+        assert!(evidence.is_seed_row(&PeerId(PIN_PEER), &[]));
+
+        // LRU cap 64: insert 64 unpinned seed peers, refresh peer 0, insert peer 64.
+        let peer_id = |i: u8| {
+            let mut b = [0u8; 32];
+            b[0] = i;
+            b[31] = 0x5E;
+            PeerId(b)
+        };
+        for i in 0u8..64 {
+            evidence.note_connected(&peer_id(i), sa("198.51.100.20:5483"));
+        }
+        evidence.note_connected(&peer_id(0), sa("198.51.100.20:5483"));
+        evidence.note_connected(&peer_id(64), sa("198.51.100.20:5483"));
+        assert_eq!(evidence.try_is_seen(&peer_id(0).0), Ok(true));
+        assert_eq!(evidence.try_is_seen(&peer_id(1).0), Ok(false));
+        assert_eq!(evidence.try_is_seen(&peer_id(64).0), Ok(true));
+
+        // Non-blocking lock check reports Err(()) under contention.
+        let _guard = evidence.lock_seen_for_test();
+        assert_eq!(evidence.try_is_seen(&peer_id(0).0), Err(()));
     }
 }

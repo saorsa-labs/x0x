@@ -3080,10 +3080,12 @@ async fn serve_with_options_inner(
     // wedged the daemon's OWN stores (restored from local snapshots, no
     // network needed) behind an unreachable bootstrap peer's full dial
     // schedule (~70s of "store not found").
+    let rehydrate_ready_guard = state.agent.begin_crdt_rehydrate_readiness();
     let crdt_rehydrate_state = Arc::clone(&state);
     bg_tasks.push((
         "crdt_rehydrate",
         spawn_built(move || async move {
+            let _ready_guard = rehydrate_ready_guard;
             crdt_subscriptions::rehydrate(crdt_rehydrate_state).await;
         }),
     ));
