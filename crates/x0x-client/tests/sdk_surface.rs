@@ -900,6 +900,7 @@ fn retry_safe_matches_endpoint_registry_and_fails_closed_for_unknown() {
         );
     }
     assert!(retry_safe(Method::Get, "/health"));
+    assert!(retry_safe(Method::Get, "/routes"));
     assert!(retry_safe(Method::Get, "/groups/abc123/members?limit=10"));
     assert!(retry_safe(Method::Delete, "/contacts/001122"));
     assert!(retry_safe(Method::Put, "/stores/s1/k1"));

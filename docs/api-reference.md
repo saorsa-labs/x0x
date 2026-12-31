@@ -352,10 +352,11 @@ table (#446–#451). This reference documents **221 endpoints — exactly the se
 `x0x routes` prints** (further served paths sit outside the registry:
 `/.well-known/agent-card.json`, the `/gui/` alias, and the four `/v1`
 inference gateway routes in
-[Local inference gateway](#local-inference-gateway-v1)). The registry in
-`crates/x0x-api/src/api/mod.rs` is the authoritative list. `x0x routes` prints the copy of
-that registry that is compiled into the CLI. It does not send a request to a
-daemon, so it shows the routes of the CLI build, not of a running `x0xd`.
+[Local inference gateway](#local-inference-gateway-v1)). The registry in `crates/x0x-api/src/api/mod.rs` is the authoritative list.
+`x0x routes` prints the copy of that registry compiled into the CLI without
+contacting a daemon, so it shows the routes of the CLI build, not of a
+running `x0xd`. Query `GET /routes` (or run `x0x diagnostics routes`) to
+inspect the routes and version served by the running daemon.
 
 ## System
 
@@ -363,6 +364,7 @@ daemon, so it shows the routes of the CLI build, not of a running `x0xd`.
 |---|---|---|---|
 | GET | `/health` | `x0x health` | Health probe with the M1 structured verdict (#1380); the node-specific detail (including `directory_card_refusals`) is gated to loopback/authenticated callers (see the privacy boundary below) |
 | GET | `/status` | `x0x status` | Runtime status, bound API address, connectivity, peers, warnings, `gui_idle_timeout_secs` (effective GUI session idle timeout), `show_parked` (launch-surface toggle from `show_parked` config / `X0X_SHOW_PARKED`), `allocator` (#1172) |
+| GET | `/routes` | `x0x diagnostics routes` | Full route table served by the running `x0xd` instance (`schema: "x0x-routes/v1"`), with daemon `version`, `route_count`, and per-route `auth`, `rider_auth`, `effect`, `reversible`, `since`, `category`, `cli_name`, `description`, and `in_registry`. Bearer-authenticated (durable or session token; riders denied) |
 | POST | `/shutdown` | `x0x stop` | Request graceful shutdown (`x0x stop` returns before `x0xd` exits; wait for the process to exit before starting or replacing the binary) |
 | POST | `/report` | `x0x report [--deliver-to <agent_id>]` | Authenticated (durable owner only). Builds a redacted problem-report bundle and stores it as `<data_dir>/reports/x0x-report-<unix-secs>.json` (mode 0600, directory 0700). Without `deliver_to` nothing is sent. One report per minute per daemon (`429` with `retry_after_secs`); the newest 10 bundles are kept and older ones deleted. `201` body: `path`, `file_name`, `schema`, `created_unix`, `size_bytes`, `log_lines`, `log_lines_dropped_for_size`, `older_reports_deleted`, `sent: false`, `delivery` (#1354 slices 2 and 3; see below). Optional JSON body `{"deliver_to": "<agent_id hex>"}` (CLI `--deliver-to`) also queues a sent copy to that owner device; `delivery` is then `{outcome: "queued", agent_id, logical_id, request_id, deliver_until_ms, size_bytes}`, else `null` |
 | POST | `/auth/session` | `x0x auth session` | Exchange the durable API token for a short-lived browser session token (WS1.6). Response: `session_token`, `expires_in`, `idle_timeout_secs`; a mint counts as user activity |
@@ -370,6 +372,57 @@ daemon, so it shows the routes of the CLI build, not of a running `x0xd`.
 | POST | `/auth/session/revoke` | `x0x auth revoke` | End the caller's own **session**: the bearer session token stops working at once and a pending GUI show bound to it is dropped. Ends every token of the session's lineage, so a refresh that raced the sign-out is ended too. Accepts any session token refresh accepts (live, or lapsed inside the idle timeout), or a token a refresh replaced while the session is live; the durable token gets `403`. Open SSE streams and WebSockets of the session close too (a WebSocket with close code `1008`, reason `session ended`); streams of an idle-expired session close within 30 s of the idle limit. Response: `{"revoked": bool}` |
 | GET | `/constitution` | `x0x constitution` | Display the x0x Constitution (Markdown) |
 | GET | `/constitution/json` | `x0x constitution --json` | Constitution with version metadata (JSON) |
+
+### `GET /routes` and route manifest metadata
+
+`GET /routes` (`x0x diagnostics routes`) returns the running daemon's version
+and every HTTP route wired in its router, so callers and assistants can check
+route availability against the live daemon rather than guessing from a CLI
+build. It requires an owner bearer token (durable API token or browser session
+token); rider tokens are denied (`403`), and unauthenticated requests receive
+`401`.
+
+```json
+{
+  "ok": true,
+  "version": "0.73.0",
+  "schema": "x0x-routes/v1",
+  "route_count": 283,
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/health",
+      "auth": "none",
+      "rider_auth": "exempt",
+      "effect": "read",
+      "reversible": true,
+      "since": "0.50.0",
+      "category": "status",
+      "cli_name": "health",
+      "description": "Health check",
+      "in_registry": true
+    }
+  ]
+}
+```
+
+- `in_registry`: `true` for CLI-mapped routes in `crates/x0x-api/src/api/mod.rs::ENDPOINTS`; `false` (with `cli_name: null`) for the six served non-registry routes (`/gui/`, `/.well-known/agent-card.json`, and `/v1/*`).
+- `auth`: owner authentication requirement derived from `src/server/auth.rs`:
+  - `"none"` — unauthenticated (`/health`, `/constitution*`, `/auth/pair`, `/auth/pair/claim`, and the static `/gui` shell on bare `GET`).
+  - `"bearer"` — durable API token or browser session token.
+  - `"durable_owner"` — requires the durable API token (enforced at the middleware or handler layer; session tokens get `403`).
+  - `"session_only"` — requires a browser session token (`/auth/session/refresh`, `/auth/session/revoke`; durable tokens get `403`).
+- `rider_auth`: rider admission derived from `src/server/rider_auth.rs` (`"exempt"`, `"denied"`, `"base"`, a scope name such as `"inbox:read"`, `"tasks:read|tasks:write"`, `"scratch:read_write"`, `"scratch_or_store:read"`, or `"scratch_or_store:write"`).
+- `effect` (also emitted in `docs/design/api-manifest.json`):
+  - `"read"` — no state change (most `GET`s, plus pure compute/verify `POST`s such as `/agent/sign`, `/agent/verify`, `/trust/evaluate`).
+  - `"write"` — changes local or group state that can be updated or superseded (create/update contacts, settings, stores, sessions).
+  - `"send"` — transmits a message, file, invite, grant, or other payload to another party; not recallable.
+  - `"destructive"` — deletes, revokes, leaves, purges, shuts down, or removes state or access.
+- `reversible` (also emitted in `docs/design/api-manifest.json`): `true` when the caller can restore the prior state through the API (all `"read"` routes are `true`); `false` for `"send"`, `"destructive"`, revocations, and one-way writes.
+- `since` (also emitted in `docs/design/api-manifest.json`): earliest release tag `vX.Y.Z` (from `v0.50.0` onward, excluding pre-release tags) whose registry or router contained `(method, path)`:
+  - `"0.50.0"` means `0.50.0` or earlier.
+  - `"unreleased"` marks routes added after the latest release tag before the workspace version is bumped.
+  - Recomputed from git tags with `python3 scripts/derive-route-since.py` (`--check` verifies `crates/x0x-api/src/api/mod.rs` against git tag history). Committed values are static so shallow CI checkouts never need git tags at build or test time.
 
 ### Example: health
 

@@ -1,7 +1,7 @@
 #![cfg(test)]
 //! In-process API contract sweep with an independent per-route auth table.
 //!
-//! Covers all 276 routes in `x0x_api::api::ENDPOINTS` plus the 6 non-registry
+//! Covers all 277 routes in `x0x_api::api::ENDPOINTS` plus the 6 non-registry
 //! routes (`/gui/`, `/.well-known/agent-card.json`, and `/v1/*`) through the
 //! real `build_api_router` via `tower::ServiceExt::oneshot`.
 
@@ -13,7 +13,7 @@ use axum::http::{header, HeaderMap, Method as HttpMethod, Request, StatusCode};
 use axum::Router;
 use tower::ServiceExt;
 use x0x_api::ai_openai::V1_ROUTES;
-use x0x_api::api::{Method as ApiMethod, ENDPOINTS};
+use x0x_api::api::{Method as ApiMethod, ENDPOINTS, NON_REGISTRY_ROUTES};
 
 use super::auth::{self, Grant};
 use super::build_api_router;
@@ -224,6 +224,7 @@ const AUTH_TABLE: &[RouteContract] = &[
     // ── Status ──────────────────────────────────────────────────────────
     r(ApiMethod::Get, "/health", OwnerAuth::Exempt, RiderAuth::Exempt, QueryTokenRule::Exempt, ResponseKind::Json, SideEffect::Safe),
     std_route(ApiMethod::Get, "/status"),
+    std_route(ApiMethod::Get, "/routes"),
     std_route(ApiMethod::Get, "/groups/:id/stores/:app/legacy-imports/:source_id"),
     r(ApiMethod::Post, "/shutdown", OwnerAuth::DurableMiddleware, RiderAuth::Denied, QueryTokenRule::Forbidden, ResponseKind::Json, SideEffect::Denylisted),
     dur_mw(ApiMethod::Post, "/report"),
@@ -1102,9 +1103,29 @@ fn auth_table_covers_registry_and_non_registry_routes_and_matches_middleware_pre
         registry_keys.union(&non_registry_keys).cloned().collect();
     assert_eq!(
         table_keys, expected_all,
-        "AUTH_TABLE must match ENDPOINTS (276) + non-registry (6) = 282 routes exactly"
+        "AUTH_TABLE must match ENDPOINTS (277) + non-registry (6) = 283 routes exactly"
     );
-    assert_eq!(AUTH_TABLE.len(), 282);
+    assert_eq!(AUTH_TABLE.len(), 283);
+
+    let non_registry_from_api: HashSet<(String, String)> = NON_REGISTRY_ROUTES
+        .iter()
+        .map(|nr| (nr.method.to_string(), nr.path.to_string()))
+        .collect();
+    assert_eq!(
+        non_registry_from_api, non_registry_keys,
+        "NON_REGISTRY_ROUTES must match the 6 served non-registry routes"
+    );
+
+    let served_data = super::routes::status::served_routes_data();
+    let served_keys: HashSet<(String, String)> = served_data
+        .routes
+        .iter()
+        .map(|r| (r.method.clone(), r.path.to_string()))
+        .collect();
+    assert_eq!(
+        served_keys, expected_all,
+        "GET /routes payload must cover the exact served route set"
+    );
 
     let sessions = auth::SessionStore::new(
         auth::SESSION_TOKEN_TTL,
@@ -1189,7 +1210,7 @@ fn auth_table_covers_registry_and_non_registry_routes_and_matches_middleware_pre
             entry.path
         );
 
-        // 2. Cross-check auth::requires_durable_owner
+        // 2. Cross-check auth::requires_durable_owner and production auth metadata
         let mw_durable = auth::requires_durable_owner(&method, &concrete);
         assert_eq!(
             mw_durable,
@@ -1197,6 +1218,34 @@ fn auth_table_covers_registry_and_non_registry_routes_and_matches_middleware_pre
             "{method} {} requires_durable_owner mismatch (table={:?}, predicate={mw_durable})",
             entry.path,
             entry.owner
+        );
+        let expected_auth_str = match entry.owner {
+            OwnerAuth::Exempt | OwnerAuth::GuiShell => "none",
+            OwnerAuth::SessionOrDurable => "bearer",
+            OwnerAuth::SessionOnly => "session_only",
+            OwnerAuth::DurableMiddleware | OwnerAuth::DurableHandler => "durable_owner",
+        };
+        assert_eq!(
+            auth::route_auth_requirement(&method, entry.path),
+            expected_auth_str,
+            "{method} {} route_auth_requirement mismatch",
+            entry.path
+        );
+        let expected_rider_str = match entry.rider {
+            RiderAuth::Exempt => "exempt",
+            RiderAuth::Denied => "denied",
+            RiderAuth::Base => "base",
+            RiderAuth::Scope(scope) => scope,
+            RiderAuth::TasksRead => "tasks:read|tasks:write",
+            RiderAuth::ScratchGroupOpen => SCRATCH_READ_WRITE_SCOPE,
+            RiderAuth::ScratchStoreRead => "scratch_or_store:read",
+            RiderAuth::ScratchStoreWrite => "scratch_or_store:write",
+        };
+        assert_eq!(
+            rider_auth::route_rider_access(&method, entry.path),
+            expected_rider_str,
+            "{method} {} route_rider_access mismatch",
+            entry.path
         );
 
         // 3. Cross-check rider_auth::rider_route_allowed & rider_scratch_route_allowed
@@ -2334,6 +2383,7 @@ async fn sweep_side_effect_denylist_redaction_and_cors() {
     for path in [
         "/health",
         "/status",
+        "/routes",
         "/agent",
         "/agent/user-id",
         "/agent/card",

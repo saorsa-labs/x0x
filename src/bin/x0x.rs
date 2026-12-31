@@ -2456,6 +2456,8 @@ enum DiagnosticsSub {
     Webhooks,
     /// Print durable-history writer/reaper counters (ADR-0023).
     History,
+    /// Print every HTTP route served by the running daemon with version and metadata.
+    Routes,
 }
 
 /// History sub-actions (`x0x history …`, ADR-0023).
@@ -5566,6 +5568,7 @@ async fn run(
             }
             DiagnosticsSub::Webhooks => commands::network::diagnostics_webhooks(&client).await,
             DiagnosticsSub::History => commands::history::diagnostics(&client).await,
+            DiagnosticsSub::Routes => commands::network::diagnostics_routes(&client).await,
         },
         Commands::History { sub } => match sub {
             HistorySub::List {

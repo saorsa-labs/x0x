@@ -47,6 +47,7 @@ POST /gui/show
 
 # ── Admin/daemon — intentionally absent from end-user GUI ──
 POST /shutdown
+GET /routes
 
 # ── ADR-0070 §3 ACL management — durable API token only; the GUI runs on a
 # session token, which these routes refuse by design. ──

@@ -180,7 +180,7 @@ pub(super) use rider::{
 pub(super) use rider_info::{rider_groups, rider_node};
 pub(super) use sidecar_quarantine::sidecar_quarantine_diagnostics;
 pub(super) use status::{
-    get_constitution, get_constitution_json, health, shutdown_handler, status,
+    get_constitution, get_constitution_json, health, list_routes, shutdown_handler, status,
 };
 pub(super) use stores::{
     apply_direct_kv_store_delta, create_group_kv_store, create_kv_store, delete_kv_store,

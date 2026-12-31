@@ -743,6 +743,92 @@ pub(in crate::server) async fn get_constitution_json() -> impl IntoResponse {
     }))
 }
 
+pub(in crate::server) const ROUTES_SCHEMA: &str = "x0x-routes/v1";
+
+#[derive(Debug, Serialize)]
+pub(in crate::server) struct ServedRouteInfo {
+    pub(in crate::server) method: String,
+    pub(in crate::server) path: &'static str,
+    pub(in crate::server) auth: &'static str,
+    pub(in crate::server) rider_auth: &'static str,
+    pub(in crate::server) effect: &'static str,
+    pub(in crate::server) reversible: bool,
+    pub(in crate::server) since: &'static str,
+    pub(in crate::server) category: &'static str,
+    pub(in crate::server) cli_name: Option<&'static str>,
+    pub(in crate::server) description: &'static str,
+    pub(in crate::server) in_registry: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub(in crate::server) struct RoutesData {
+    pub(in crate::server) version: &'static str,
+    pub(in crate::server) schema: &'static str,
+    pub(in crate::server) route_count: usize,
+    pub(in crate::server) routes: Vec<ServedRouteInfo>,
+}
+
+fn to_http_method(method: x0x::api::Method) -> axum::http::Method {
+    match method {
+        x0x::api::Method::Get => axum::http::Method::GET,
+        x0x::api::Method::Post => axum::http::Method::POST,
+        x0x::api::Method::Put => axum::http::Method::PUT,
+        x0x::api::Method::Patch => axum::http::Method::PATCH,
+        x0x::api::Method::Delete => axum::http::Method::DELETE,
+    }
+}
+
+pub(in crate::server) fn served_routes_data() -> RoutesData {
+    let mut routes =
+        Vec::with_capacity(x0x::api::ENDPOINTS.len() + x0x::api::NON_REGISTRY_ROUTES.len());
+    for ep in x0x::api::ENDPOINTS {
+        let http_method = to_http_method(ep.method);
+        routes.push(ServedRouteInfo {
+            method: ep.method.to_string(),
+            path: ep.path,
+            auth: super::super::auth::route_auth_requirement(&http_method, ep.path),
+            rider_auth: super::super::rider_auth::route_rider_access(&http_method, ep.path),
+            effect: ep.effect.as_str(),
+            reversible: ep.reversible,
+            since: ep.since,
+            category: ep.category,
+            cli_name: Some(ep.cli_name),
+            description: ep.description,
+            in_registry: true,
+        });
+    }
+    for nr in x0x::api::NON_REGISTRY_ROUTES {
+        let http_method = to_http_method(nr.method);
+        routes.push(ServedRouteInfo {
+            method: nr.method.to_string(),
+            path: nr.path,
+            auth: super::super::auth::route_auth_requirement(&http_method, nr.path),
+            rider_auth: super::super::rider_auth::route_rider_access(&http_method, nr.path),
+            effect: nr.effect.as_str(),
+            reversible: nr.reversible,
+            since: nr.since,
+            category: nr.category,
+            cli_name: None,
+            description: nr.description,
+            in_registry: false,
+        });
+    }
+    RoutesData {
+        version: x0x::VERSION,
+        schema: ROUTES_SCHEMA,
+        route_count: routes.len(),
+        routes,
+    }
+}
+
+/// GET /routes — returns the full route table served by this running daemon.
+pub(in crate::server) async fn list_routes() -> impl IntoResponse {
+    Json(ApiResponse {
+        ok: true,
+        data: served_routes_data(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1970,6 +2056,107 @@ mod tests {
             assert!(serialized.get("authority").is_some());
             assert!(serialized.get("shard_mismatch").is_some());
             assert!(serialized.get("quota_refused").is_some());
+        }
+
+        #[tokio::test]
+        async fn routes_endpoint_requires_bearer_and_returns_served_routes() {
+            let (state, _dir) = test_state().await;
+            let app = crate::server::build_api_router(&state);
+
+            let unauth = app
+                .clone()
+                .oneshot(
+                    Request::get("/routes")
+                        .body(Body::empty())
+                        .expect("empty body"),
+                )
+                .await
+                .expect("router answers");
+            assert_eq!(unauth.status(), axum::http::StatusCode::UNAUTHORIZED);
+
+            let authed = app
+                .clone()
+                .oneshot(
+                    Request::get("/routes")
+                        .header("authorization", format!("Bearer {}", state.api_token))
+                        .body(Body::empty())
+                        .expect("empty body"),
+                )
+                .await
+                .expect("router answers");
+            assert_eq!(authed.status(), axum::http::StatusCode::OK);
+            let bytes = to_bytes(authed.into_body(), 4 << 20)
+                .await
+                .expect("response body");
+            let payload: serde_json::Value =
+                serde_json::from_slice(&bytes).expect("valid JSON payload");
+
+            assert_eq!(payload["ok"], true);
+            assert_eq!(payload["version"], crate::VERSION);
+            assert_eq!(payload["schema"], super::super::ROUTES_SCHEMA);
+            let routes = payload["routes"].as_array().expect("routes array");
+            assert_eq!(payload["route_count"], routes.len());
+            assert_eq!(
+                routes.len(),
+                crate::api::ENDPOINTS.len() + crate::api::NON_REGISTRY_ROUTES.len()
+            );
+
+            let mut registry_count = 0usize;
+            let mut non_registry_count = 0usize;
+            for route in routes {
+                let auth = route["auth"].as_str().expect("auth string");
+                assert!(
+                    matches!(auth, "none" | "bearer" | "durable_owner" | "session_only"),
+                    "unexpected auth {auth:?} on {route}"
+                );
+                let effect = route["effect"].as_str().expect("effect string");
+                assert!(
+                    matches!(effect, "read" | "write" | "send" | "destructive"),
+                    "unexpected effect {effect:?} on {route}"
+                );
+                let reversible = route["reversible"].as_bool().expect("reversible bool");
+                if effect == "read" {
+                    assert!(reversible, "read route must be reversible: {route}");
+                }
+                let since = route["since"].as_str().expect("since string");
+                assert!(
+                    crate::api::is_valid_since(since),
+                    "invalid since {since:?} on {route}"
+                );
+                assert!(route["rider_auth"].as_str().is_some());
+                if route["in_registry"].as_bool().expect("in_registry bool") {
+                    registry_count += 1;
+                    assert!(route["cli_name"].as_str().is_some());
+                } else {
+                    non_registry_count += 1;
+                    assert!(route["cli_name"].is_null());
+                }
+            }
+            assert_eq!(registry_count, crate::api::ENDPOINTS.len());
+            assert_eq!(non_registry_count, crate::api::NON_REGISTRY_ROUTES.len());
+
+            let self_route = routes
+                .iter()
+                .find(|r| r["method"] == "GET" && r["path"] == "/routes")
+                .expect("GET /routes must list itself");
+            assert_eq!(self_route["auth"], "bearer");
+            assert_eq!(self_route["rider_auth"], "denied");
+            assert_eq!(self_route["effect"], "read");
+            assert_eq!(self_route["reversible"], true);
+            assert_eq!(self_route["cli_name"], "diagnostics routes");
+            assert_eq!(self_route["in_registry"], true);
+
+            let session_token = state.sessions.issue();
+            let session_resp = app
+                .oneshot(
+                    Request::get("/routes")
+                        .header("authorization", format!("Bearer {session_token}"))
+                        .body(Body::empty())
+                        .expect("empty body"),
+                )
+                .await
+                .expect("router answers");
+            assert_eq!(session_resp.status(), axum::http::StatusCode::OK);
         }
     }
 }

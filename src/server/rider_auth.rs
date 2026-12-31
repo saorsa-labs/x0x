@@ -510,6 +510,48 @@ pub(super) fn rider_store_route_allowed(
             .is_some_and(|(store_id, write)| granted_store(&store_id, stores, write).is_some())
 }
 
+pub(in crate::server) fn route_rider_access(
+    method: &axum::http::Method,
+    path_template: &str,
+) -> &'static str {
+    let concrete = super::auth::materialize_template_path(path_template);
+    if super::auth::is_exempt_from_bearer(method, &concrete) {
+        return "exempt";
+    }
+    if rider_route_allowed(method, &concrete, &[]) {
+        return "base";
+    }
+    let mut allowed_scopes: Vec<&'static str> = Vec::new();
+    for &scope in RIDER_SCOPES {
+        if rider_route_allowed(method, &concrete, &[scope.to_string()]) {
+            allowed_scopes.push(scope);
+        }
+    }
+    match allowed_scopes.as_slice() {
+        [scope] => return scope,
+        [TASKS_READ_SCOPE, TASKS_WRITE_SCOPE] | [TASKS_WRITE_SCOPE, TASKS_READ_SCOPE] => {
+            return "tasks:read|tasks:write";
+        }
+        _ => {}
+    }
+    if rider_scratch_route_allowed(
+        method,
+        &concrete,
+        &[SCRATCH_READ_WRITE_SCOPE.to_string()],
+        &[],
+    ) {
+        return SCRATCH_READ_WRITE_SCOPE;
+    }
+    if let Some((_, write)) = store_key_route(method, &concrete) {
+        return if write {
+            "scratch_or_store:write"
+        } else {
+            "scratch_or_store:read"
+        };
+    }
+    "denied"
+}
+
 /// `grants` with the derived store id that the `/stores/:id` routes take. A
 /// rider cannot list or open the store, so this is where it learns the id.
 pub(super) fn store_grants_json(grants: &[RiderStoreGrant]) -> Vec<serde_json::Value> {

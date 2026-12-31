@@ -1,30 +1,50 @@
 {
-  "endpoint_count": 276,
+  "endpoint_count": 277,
   "endpoints": [
     {
       "category": "status",
       "cli_name": "health",
       "description": "Health check",
+      "effect": "read",
       "method": "GET",
       "path": "/health",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "status",
       "cli_name": "status",
       "description": "Runtime status with uptime",
+      "effect": "read",
       "method": "GET",
       "path": "/status",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
+    },
+    {
+      "category": "status",
+      "cli_name": "diagnostics routes",
+      "description": "List every HTTP route served by this running daemon with version and metadata",
+      "effect": "read",
+      "method": "GET",
+      "path": "/routes",
+      "request": {
+        "kind": "none"
+      },
+      "reversible": true,
+      "since": "unreleased"
     },
     {
       "category": "stores",
       "cli_name": "group store legacy download",
       "description": "Download the exact reviewed legacy Wiki/Web snapshot without changing it",
+      "effect": "read",
       "method": "GET",
       "path": "/groups/:id/stores/:app/legacy-imports/:source_id",
       "request": {
@@ -37,22 +57,28 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "status",
       "cli_name": "stop",
       "description": "Gracefully stop the daemon",
+      "effect": "destructive",
       "method": "POST",
       "path": "/shutdown",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "status",
       "cli_name": "report",
       "description": "Authenticated (durable owner): build a redacted problem-report bundle and store it under the data directory's reports/ (#1354, #2157); one per minute; with deliver_to (an owner device) or opt-in deliver_to_maintainer, also queue a sent copy without log lines or file names on the durable direct-send outbox",
+      "effect": "send",
       "method": "POST",
       "path": "/report",
       "request": {
@@ -71,42 +97,54 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "status",
       "cli_name": "report list",
       "description": "List verified problem reports received over direct messaging (#2157)",
+      "effect": "read",
       "method": "GET",
       "path": "/reports",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.53.0"
     },
     {
       "category": "status",
       "cli_name": "report get",
       "description": "Inspect a single received problem report by report_id (#2157)",
+      "effect": "read",
       "method": "GET",
       "path": "/reports/:id",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.53.0"
     },
     {
       "category": "status",
       "cli_name": "auth session",
       "description": "Exchange the durable API token for a short-lived browser session token",
+      "effect": "write",
       "method": "POST",
       "path": "/auth/session",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "status",
       "cli_name": "auth refresh",
       "description": "Swap a session token, live or lapsed, for a fresh one; refused once the session is idle past its timeout",
+      "effect": "write",
       "method": "POST",
       "path": "/auth/session/refresh",
       "request": {
@@ -119,32 +157,41 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "status",
       "cli_name": "auth revoke",
       "description": "End the caller's own browser session (session token only)",
+      "effect": "destructive",
       "method": "POST",
       "path": "/auth/session/revoke",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "status",
       "cli_name": "auth pair",
       "description": "Start a six-digit browser pairing for a web app tab (no token; this computer only)",
+      "effect": "write",
       "method": "POST",
       "path": "/auth/pair",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.68.0"
     },
     {
       "category": "status",
       "cli_name": "auth pair-claim",
       "description": "Collect the browser session token for an approved pairing (no token; this computer only)",
+      "effect": "write",
       "method": "POST",
       "path": "/auth/pair/claim",
       "request": {
@@ -157,12 +204,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.68.0"
     },
     {
       "category": "status",
       "cli_name": "approve",
       "description": "Approve the six-digit pairing code shown in a web app tab (durable API token only)",
+      "effect": "write",
       "method": "POST",
       "path": "/auth/pair/approve",
       "request": {
@@ -175,22 +225,28 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.68.0"
     },
     {
       "category": "identity",
       "cli_name": "agent",
       "description": "Agent identity info",
+      "effect": "read",
       "method": "GET",
       "path": "/agent",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "identity",
       "cli_name": "announce",
       "description": "Announce identity to network",
+      "effect": "send",
       "method": "POST",
       "path": "/announce",
       "request": {
@@ -215,22 +271,28 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "identity",
       "cli_name": "agent user-id",
       "description": "Current agent user ID",
+      "effect": "read",
       "method": "GET",
       "path": "/agent/user-id",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "identity",
       "cli_name": "user-id create",
       "description": "Localhost-only, durable-token-only: create or import (from_seed) the owner user id and load the user key live; requires_restart says whether owner sync needs a restart; idempotent, returns an existing owner unchanged (#2416)",
+      "effect": "write",
       "method": "POST",
       "path": "/agent/user-id",
       "request": {
@@ -255,12 +317,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.68.0"
     },
     {
       "category": "identity",
       "cli_name": "agent card",
       "description": "Generate shareable identity card",
+      "effect": "read",
       "method": "GET",
       "path": "/agent/card",
       "request": {
@@ -303,12 +368,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "identity",
       "cli_name": "agent introduction",
       "description": "Introduction card with trust-scoped disclosure",
+      "effect": "read",
       "method": "GET",
       "path": "/introduction",
       "request": {
@@ -321,12 +389,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "identity",
       "cli_name": "onboard",
       "description": "Install-and-join recipe that teaches another agent to DM you",
+      "effect": "read",
       "method": "GET",
       "path": "/onboard",
       "request": {
@@ -351,12 +422,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "identity",
       "cli_name": "agent import",
       "description": "Import agent card to contacts",
+      "effect": "write",
       "method": "POST",
       "path": "/agent/card/import",
       "request": {
@@ -375,12 +449,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "identity",
       "cli_name": "agent sign",
       "description": "Detached ML-DSA-65 signature over a caller-supplied payload",
+      "effect": "read",
       "method": "POST",
       "path": "/agent/sign",
       "request": {
@@ -399,12 +476,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "identity",
       "cli_name": "agent verify",
       "description": "Verify a detached ML-DSA-65 signature against a caller-supplied public key",
+      "effect": "read",
       "method": "POST",
       "path": "/agent/verify",
       "request": {
@@ -441,12 +521,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "identity",
       "cli_name": "identity revoke",
       "description": "Revoke the daemon's own agent or machine, or an owner-authorized agent-machine binding",
+      "effect": "destructive",
       "method": "POST",
       "path": "/identity/revoke",
       "request": {
@@ -477,22 +560,28 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "identity",
       "cli_name": "identity revocations",
       "description": "List all revocation records held by this daemon",
+      "effect": "read",
       "method": "GET",
       "path": "/identity/revocations",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "identity",
       "cli_name": "move authorize",
       "description": "Owner-authorize an agent move (chain MoveAuthorization; source seals)",
+      "effect": "write",
       "method": "POST",
       "path": "/agent/move",
       "request": {
@@ -523,32 +612,41 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "identity",
       "cli_name": "move export",
       "description": "Source machine seals the export envelope + ExportReceipt",
+      "effect": "write",
       "method": "POST",
       "path": "/agent/move/export",
       "request": {
         "kind": "passthrough"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "identity",
       "cli_name": "move import",
       "description": "Target machine imports a transfer bundle (unwrap + store + receipt)",
+      "effect": "write",
       "method": "POST",
       "path": "/agent/move/import",
       "request": {
         "kind": "passthrough"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "identity",
       "cli_name": "move activate",
       "description": "Owner commits a move (ActivationBundle on the activation topic)",
+      "effect": "write",
       "method": "POST",
       "path": "/agent/move/activate",
       "request": {
@@ -567,12 +665,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "identity",
       "cli_name": "move abort",
       "description": "Owner rolls back a pre-activation move (epoch burned)",
+      "effect": "destructive",
       "method": "POST",
       "path": "/agent/move/abort",
       "request": {
@@ -597,12 +698,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "identity",
       "cli_name": "move retire",
       "description": "Source machine retires after activation (delete key + receipt)",
+      "effect": "destructive",
       "method": "POST",
       "path": "/agent/move/retire",
       "request": {
@@ -621,52 +725,67 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "identity",
       "cli_name": "move list",
       "description": "Move-log view + derived state (custodian, quiesce, placement)",
+      "effect": "read",
       "method": "GET",
       "path": "/agent/moves",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "identity",
       "cli_name": "owner placement",
       "description": "Derived placement ledger (lazy mint + ≥1-Roaming Home invariant)",
+      "effect": "read",
       "method": "GET",
       "path": "/owner/placement",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "identity",
       "cli_name": "owner agents placement",
       "description": "One agent's placement record + fold",
+      "effect": "read",
       "method": "GET",
       "path": "/owner/agents/:id/placement",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "identity",
       "cli_name": "profile",
       "description": "Daemon self-profile names (human/display/machine)",
+      "effect": "read",
       "method": "GET",
       "path": "/profile",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "identity",
       "cli_name": "profile set",
       "description": "Update stored self-profile names (partial update)",
+      "effect": "write",
       "method": "PUT",
       "path": "/profile",
       "request": {
@@ -691,22 +810,28 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "groups",
       "cli_name": "home",
       "description": "ADR-0038 Home space: group id, primary agent, members, warnings",
+      "effect": "read",
       "method": "GET",
       "path": "/home",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "groups",
       "cli_name": "home rename",
       "description": "Rename the Home space (admin-gated, sealed)",
+      "effect": "write",
       "method": "POST",
       "path": "/home/rename",
       "request": {
@@ -719,12 +844,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "groups",
       "cli_name": "home seat",
       "description": "Mint an addressed Home invite seating another of the owner's devices (#449)",
+      "effect": "send",
       "method": "POST",
       "path": "/home/seat",
       "request": {
@@ -737,32 +865,41 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "identity",
       "cli_name": "owner agents",
       "description": "Roster of agents certified by this install's owner (journal-backed; survives restarts)",
+      "effect": "read",
       "method": "GET",
       "path": "/owner/agents",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "identity",
       "cli_name": "owner machines",
       "description": "M1 machine census over owner-sync: enrolled devices + last-sync status + local version/policy digest (#1383)",
+      "effect": "read",
       "method": "GET",
       "path": "/owner/machines",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "identity",
       "cli_name": "owner lose-device",
       "description": "Lost-device action: binding tombstones for the owner's agents on that machine, revocation of agents pinned to it, removal from the device set (#1108)",
+      "effect": "destructive",
       "method": "POST",
       "path": "/owner/devices/:machine_id/lose",
       "request": {
@@ -781,12 +918,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "identity",
       "cli_name": "owner agents issue",
       "description": "Owner-sign an AgentCertificate over a harness-submitted agent public key (ADR-0039)",
+      "effect": "write",
       "method": "POST",
       "path": "/owner/agents/issue",
       "request": {
@@ -817,12 +957,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "identity",
       "cli_name": "owner agents revoke",
       "description": "ADR-0018 owner issuer-revocation of a registered sub-agent",
+      "effect": "destructive",
       "method": "DELETE",
       "path": "/owner/agents/:id",
       "request": {
@@ -835,12 +978,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "identity",
       "cli_name": "owner riders issue",
       "description": "Mint a scoped rider token for a registered rider-mode sub-agent (ADR-0039; scopes is a string list, default empty; defined scopes: gui:show, scratch:read, scratch:read_write, inbox:read, dm:read, dm:send, tasks:read, tasks:write, files:read, files:write, infer:use; stores is a list of {group, store, access: ro|rw} grants on existing group stores, default empty; the required harness-signed delegation is supplied via --delegation-payload-b64/--delegation-signature)",
+      "effect": "write",
       "method": "POST",
       "path": "/owner/riders",
       "request": {
@@ -889,52 +1035,67 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "identity",
       "cli_name": "owner riders",
       "description": "List rider-token records (no secrets; hashed identifiers only)",
+      "effect": "read",
       "method": "GET",
       "path": "/owner/riders",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "identity",
       "cli_name": "owner riders revoke",
       "description": "Revoke a rider token family; all tokens in the family fail on the next request",
+      "effect": "destructive",
       "method": "DELETE",
       "path": "/owner/riders/:id",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "identity",
       "cli_name": "owner riders clear-vetoes",
       "description": "Clear advisory peer-agent refresh vetoes on a rider token family (durable owner only)",
+      "effect": "destructive",
       "method": "DELETE",
       "path": "/owner/riders/:id/vetoes",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.62.0"
     },
     {
       "category": "identity",
       "cli_name": "harness list",
       "description": "List local harnesses registered with x0xd's bundled in-process wake supervisor (durable owner only)",
+      "effect": "read",
       "method": "GET",
       "path": "/owner/harnesses",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.62.0"
     },
     {
       "category": "identity",
       "cli_name": "harness enrol",
       "description": "Register or update a local harness in x0xd's bundled in-process wake supervisor (durable owner only)",
+      "effect": "write",
       "method": "POST",
       "path": "/owner/harnesses",
       "request": {
@@ -1037,32 +1198,41 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.62.0"
     },
     {
       "category": "identity",
       "cli_name": "harness remove",
       "description": "Unregister a local harness from x0xd's bundled in-process wake supervisor (durable owner only)",
+      "effect": "destructive",
       "method": "DELETE",
       "path": "/owner/harnesses/:label",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.62.0"
     },
     {
       "category": "identity",
       "cli_name": "harness who",
       "description": "Local and cross-machine same-owner harness directory for scoped riders (inbox:read)",
+      "effect": "read",
       "method": "GET",
       "path": "/rider/directory",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.62.0"
     },
     {
       "category": "identity",
       "cli_name": "harness inbox",
       "description": "Durable per-rider inbox within granted group and rider-DM scopes (inbox:read)",
+      "effect": "read",
       "method": "GET",
       "path": "/rider/inbox",
       "request": {
@@ -1093,12 +1263,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.62.0"
     },
     {
       "category": "identity",
       "cli_name": "harness ack",
       "description": "Monotonically acknowledge processed rider inbox rows (inbox:read)",
+      "effect": "write",
       "method": "POST",
       "path": "/rider/inbox/ack",
       "request": {
@@ -1117,12 +1290,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.62.0"
     },
     {
       "category": "identity",
       "cli_name": "harness events",
       "description": "Scoped per-rider SSE event stream with live revocation termination (inbox:read)",
+      "effect": "read",
       "method": "GET",
       "path": "/rider/events",
       "request": {
@@ -1141,12 +1317,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.62.0"
     },
     {
       "category": "identity",
       "cli_name": "harness status",
       "description": "Self-reported closed-enum adapter state for wake suppression (inbox:read)",
+      "effect": "write",
       "method": "POST",
       "path": "/rider/status",
       "request": {
@@ -1159,12 +1338,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.62.0"
     },
     {
       "category": "identity",
       "cli_name": "harness refresh",
       "description": "ML-DSA-65 proof-of-possession rider token rotation within immutable family ceilings",
+      "effect": "write",
       "method": "POST",
       "path": "/rider/refresh",
       "request": {
@@ -1207,12 +1389,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.62.0"
     },
     {
       "category": "identity",
       "cli_name": "harness veto",
       "description": "Peer-agent advisory anomaly veto pausing auto-refresh for a target rider family",
+      "effect": "write",
       "method": "POST",
       "path": "/rider/veto",
       "request": {
@@ -1237,12 +1422,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.62.0"
     },
     {
       "category": "identity",
       "cli_name": "harness dm",
       "description": "Attributed rider direct message with verified RiderProvenance (dm:send)",
+      "effect": "send",
       "method": "POST",
       "path": "/rider/dm/send",
       "request": {
@@ -1285,32 +1473,41 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.62.0"
     },
     {
       "category": "identity",
       "cli_name": "harness node",
       "description": "Sanitized daemon connectivity, identity, and rider token state (inbox:read)",
+      "effect": "read",
       "method": "GET",
       "path": "/rider/node",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.68.0"
     },
     {
       "category": "identity",
       "cli_name": "harness groups",
       "description": "List active named groups granted to the rider token (inbox:read)",
+      "effect": "read",
       "method": "GET",
       "path": "/rider/groups",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.68.0"
     },
     {
       "category": "identity",
       "cli_name": "owner groups recovery-mandate",
       "description": "ADR 0110 §4b(1): owner-sign an OwnerRecoveryMandateV1 promoting one certified member when every admin of an OwnerCertified group is revoked",
+      "effect": "write",
       "method": "POST",
       "path": "/owner/groups/:id/recovery-mandate",
       "request": {
@@ -1323,22 +1520,28 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "identity",
       "cli_name": "sync devices",
       "description": "ADR-0041 Tier-1: enrolled owner devices + last-sync status",
+      "effect": "read",
       "method": "GET",
       "path": "/sync/devices",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "identity",
       "cli_name": "sync enroll",
       "description": "Owner-key-sign a DeviceEnrollment for a machine (ADR-0041 Tier-1; owner-gated)",
+      "effect": "write",
       "method": "POST",
       "path": "/sync/devices/enroll",
       "request": {
@@ -1357,52 +1560,67 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "identity",
       "cli_name": "sync revoke",
       "description": "Remove a machine from the owner device set (ADR-0041 Tier-1; owner-gated)",
+      "effect": "destructive",
       "method": "DELETE",
       "path": "/sync/devices/:machine_id",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "network",
       "cli_name": "peers",
       "description": "Connected gossip peers",
+      "effect": "read",
       "method": "GET",
       "path": "/peers",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "presence",
       "cli_name": "presence",
       "description": "Online agents (gossip presence view; /presence/online is the discovery-cache view)",
+      "effect": "read",
       "method": "GET",
       "path": "/presence",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "presence",
       "cli_name": "presence online",
       "description": "List all currently online agents (network view, non-blocked)",
+      "effect": "read",
       "method": "GET",
       "path": "/presence/online",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "presence",
       "cli_name": "presence foaf",
       "description": "FOAF random-walk discovery of nearby agents (social view)",
+      "effect": "read",
       "method": "GET",
       "path": "/presence/foaf",
       "request": {
@@ -1421,12 +1639,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "presence",
       "cli_name": "presence find",
       "description": "Find a specific agent by ID via FOAF random walk",
+      "effect": "read",
       "method": "GET",
       "path": "/presence/find/:id",
       "request": {
@@ -1445,72 +1666,93 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "presence",
       "cli_name": "presence status",
       "description": "Get local cache presence status for an agent",
+      "effect": "read",
       "method": "GET",
       "path": "/presence/status/:id",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "presence",
       "cli_name": "presence events",
       "description": "Server-Sent Events stream of presence online/offline and machine-removed events",
+      "effect": "read",
       "method": "GET",
       "path": "/presence/events",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "network",
       "cli_name": "network status",
       "description": "Network connectivity details",
+      "effect": "read",
       "method": "GET",
       "path": "/network/status",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "network",
       "cli_name": "network cache",
       "description": "Bootstrap peer cache stats",
+      "effect": "read",
       "method": "GET",
       "path": "/network/bootstrap-cache",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "network",
       "cli_name": "diagnostics connectivity",
       "description": "Connectivity snapshot (NodeStatus + transport_environment VPN/MTU assessment)",
+      "effect": "read",
       "method": "GET",
       "path": "/diagnostics/connectivity",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "network",
       "cli_name": "diagnostics ack",
       "description": "ACK-v2 per-stage latency buckets and outcome counters",
+      "effect": "read",
       "method": "GET",
       "path": "/diagnostics/ack",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "network",
       "cli_name": "diagnostics gossip",
       "description": "PubSub drop-detection counters (publish/deliver deltas)",
+      "effect": "read",
       "method": "GET",
       "path": "/diagnostics/gossip",
       "request": {
@@ -1529,42 +1771,54 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "network",
       "cli_name": "diagnostics transport",
       "description": "Transport connection accounting (zombie-connection hunt, #368)",
+      "effect": "read",
       "method": "GET",
       "path": "/diagnostics/transport",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "network",
       "cli_name": "diagnostics upgrade",
       "description": "Local version, update policy and digest (#1383), plus channel, latest release-topic version, last check, pending update, upgrade plan, last attempt, backups and holds (#1381); local only, no wire change",
+      "effect": "read",
       "method": "GET",
       "path": "/diagnostics/upgrade",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "network",
       "cli_name": "diagnostics relay",
       "description": "ADR-0035 relay-decentralization metering: advert census + inbound-dialer evidence",
+      "effect": "read",
       "method": "GET",
       "path": "/diagnostics/relay",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "network",
       "cli_name": "diagnostics dm",
       "description": "Direct-message send/receive counters and per-peer health",
+      "effect": "read",
       "method": "GET",
       "path": "/diagnostics/dm",
       "request": {
@@ -1577,42 +1831,54 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "network",
       "cli_name": "diagnostics groups",
       "description": "Per-group ingest counters, listener state, and drop buckets",
+      "effect": "read",
       "method": "GET",
       "path": "/diagnostics/groups",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "network",
       "cli_name": "diagnostics history",
       "description": "Durable-history writer/reaper counters (ADR-0023)",
+      "effect": "read",
       "method": "GET",
       "path": "/diagnostics/history",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "network",
       "cli_name": "diagnostics state-sync",
       "description": "Local state-sync counters for currently open KV stores",
+      "effect": "read",
       "method": "GET",
       "path": "/diagnostics/state-sync",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "history",
       "cli_name": "history list",
       "description": "List durable history for one scope (dm:/group:/topic:), keyset-paginated",
+      "effect": "read",
       "method": "GET",
       "path": "/history",
       "request": {
@@ -1655,12 +1921,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "history",
       "cli_name": "history message",
       "description": "Point lookup of one durable history row by exposed msg_id (canonical group ids need ?scope=)",
+      "effect": "read",
       "method": "GET",
       "path": "/history/message/:msg_id",
       "request": {
@@ -1673,12 +1942,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "history",
       "cli_name": "history scopes",
       "description": "Enumerate history scopes holding retained rows, with row count and newest seen_at_ms",
+      "effect": "read",
       "method": "GET",
       "path": "/history/scopes",
       "request": {
@@ -1697,12 +1969,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "history",
       "cli_name": "history search",
       "description": "Full-text search over text history payloads (scope optional: omit to search all scopes)",
+      "effect": "read",
       "method": "GET",
       "path": "/history/search",
       "request": {
@@ -1745,32 +2020,41 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "history",
       "cli_name": "history stats",
       "description": "History row counts, database size, and retention bounds",
+      "effect": "read",
       "method": "GET",
       "path": "/history/stats",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "history",
       "cli_name": "history policy",
       "description": "Local history policy in force (ADR 0116): rules, defaults, pins and counters (owner-only)",
+      "effect": "read",
       "method": "GET",
       "path": "/history/policy",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "history",
       "cli_name": "history retain",
       "description": "Trim local history now under its startup policy, within a row and time budget (ADR 0116, owner-only)",
+      "effect": "destructive",
       "method": "POST",
       "path": "/history/retain",
       "request": {
@@ -1789,12 +2073,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "history",
       "cli_name": "history purge",
       "description": "Purge one scope from the local history store (local-only)",
+      "effect": "destructive",
       "method": "DELETE",
       "path": "/history",
       "request": {
@@ -1807,62 +2094,80 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "exec",
       "cli_name": "diagnostics exec",
       "description": "Remote exec counters, warnings, active sessions, and ACL summary",
+      "effect": "read",
       "method": "GET",
       "path": "/diagnostics/exec",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "connect",
       "cli_name": "diagnostics connect",
       "description": "Connect-ACL policy summary and stream allow/deny counters",
+      "effect": "read",
       "method": "GET",
       "path": "/diagnostics/connect",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "network",
       "cli_name": "diagnostics ws",
       "description": "WebSocket outbound-queue health: capacity and drop/slow-consumer-close counters",
+      "effect": "read",
       "method": "GET",
       "path": "/diagnostics/ws",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "network",
       "cli_name": "diagnostics sidecar-quarantine",
       "description": "Read-only list of each quarantined sidecar copy (ADR 0108 §5a) with its size (D148)",
+      "effect": "read",
       "method": "GET",
       "path": "/diagnostics/sidecar-quarantine",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "network",
       "cli_name": "diagnostics webhooks",
       "description": "Outbound webhook push status, secret presence flags, and delivery counters (durable owner only)",
+      "effect": "read",
       "method": "GET",
       "path": "/diagnostics/webhooks",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.52.0"
     },
     {
       "category": "network",
       "cli_name": "peer probe",
       "description": "Active ant-quic probe_peer liveness + RTT (ant-quic 0.27.2 #173)",
+      "effect": "read",
       "method": "POST",
       "path": "/peers/:peer_id/probe",
       "request": {
@@ -1875,32 +2180,41 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "network",
       "cli_name": "peer health",
       "description": "Connection health snapshot for a peer (ant-quic 0.27.1 #170)",
+      "effect": "read",
       "method": "GET",
       "path": "/peers/:peer_id/health",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "network",
       "cli_name": "peer events",
       "description": "SSE stream of peer lifecycle events (ant-quic 0.27.1 #171)",
+      "effect": "read",
       "method": "GET",
       "path": "/peers/events",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "messaging",
       "cli_name": "publish",
       "description": "Publish message to topic",
+      "effect": "send",
       "method": "POST",
       "path": "/publish",
       "request": {
@@ -1919,12 +2233,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "messaging",
       "cli_name": "subscribe",
       "description": "Subscribe to topic",
+      "effect": "write",
       "method": "POST",
       "path": "/subscribe",
       "request": {
@@ -1943,22 +2260,28 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "messaging",
       "cli_name": "unsubscribe",
       "description": "Unsubscribe by ID",
+      "effect": "destructive",
       "method": "DELETE",
       "path": "/subscribe/:id",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "messaging",
       "cli_name": "events",
       "description": "SSE event stream",
+      "effect": "read",
       "method": "GET",
       "path": "/events",
       "request": {
@@ -1971,12 +2294,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "discovery",
       "cli_name": "agents list",
       "description": "List discovered agents",
+      "effect": "read",
       "method": "GET",
       "path": "/agents/discovered",
       "request": {
@@ -1989,12 +2315,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "discovery",
       "cli_name": "agents get",
       "description": "Get discovered agent details",
+      "effect": "read",
       "method": "GET",
       "path": "/agents/discovered/:agent_id",
       "request": {
@@ -2013,22 +2342,28 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "discovery",
       "cli_name": "agents machine",
       "description": "Resolve agent to current machine endpoint",
+      "effect": "read",
       "method": "GET",
       "path": "/agents/:agent_id/machine",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "machines",
       "cli_name": "machines discovered",
       "description": "List discovered machine endpoints",
+      "effect": "read",
       "method": "GET",
       "path": "/machines/discovered",
       "request": {
@@ -2041,12 +2376,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "machines",
       "cli_name": "machines get",
       "description": "Get discovered machine endpoint details",
+      "effect": "read",
       "method": "GET",
       "path": "/machines/discovered/:machine_id",
       "request": {
@@ -2059,62 +2397,80 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "discovery",
       "cli_name": "agents find",
       "description": "Find agent on network",
+      "effect": "read",
       "method": "POST",
       "path": "/agents/find/:agent_id",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "discovery",
       "cli_name": "agents reachability",
       "description": "Agent reachability info",
+      "effect": "read",
       "method": "GET",
       "path": "/agents/reachability/:agent_id",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "discovery",
       "cli_name": "agents by-user",
       "description": "Agents by user ID",
+      "effect": "read",
       "method": "GET",
       "path": "/users/:user_id/agents",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "machines",
       "cli_name": "machines by-user",
       "description": "Machine endpoints by user ID",
+      "effect": "read",
       "method": "GET",
       "path": "/users/:user_id/machines",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "contacts",
       "cli_name": "contacts list",
       "description": "List contacts",
+      "effect": "read",
       "method": "GET",
       "path": "/contacts",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "contacts",
       "cli_name": "contacts add",
       "description": "Add contact",
+      "effect": "write",
       "method": "POST",
       "path": "/contacts",
       "request": {
@@ -2139,12 +2495,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "contacts",
       "cli_name": "trust set",
       "description": "Quick trust/block",
+      "effect": "write",
       "method": "POST",
       "path": "/contacts/trust",
       "request": {
@@ -2163,12 +2522,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "contacts",
       "cli_name": "contacts prune",
       "description": "List or remove Unknown contacts that hold nothing the owner or a direct message put there",
+      "effect": "destructive",
       "method": "POST",
       "path": "/contacts/prune",
       "request": {
@@ -2187,12 +2549,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.64.0"
     },
     {
       "category": "contacts",
       "cli_name": "contacts update",
       "description": "Update contact trust",
+      "effect": "write",
       "method": "PATCH",
       "path": "/contacts/:agent_id",
       "request": {
@@ -2217,22 +2582,28 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "contacts",
       "cli_name": "contacts remove",
       "description": "Remove contact",
+      "effect": "destructive",
       "method": "DELETE",
       "path": "/contacts/:agent_id",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "contacts",
       "cli_name": "contacts revoke",
       "description": "Revoke contact",
+      "effect": "destructive",
       "method": "POST",
       "path": "/contacts/:agent_id/revoke",
       "request": {
@@ -2245,52 +2616,67 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "contacts",
       "cli_name": "contacts revocations",
       "description": "List revocations",
+      "effect": "read",
       "method": "GET",
       "path": "/contacts/:agent_id/revocations",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "contacts",
       "cli_name": "contacts allow-dm",
       "description": "Accept direct messages from an agent without trusting it",
+      "effect": "write",
       "method": "POST",
       "path": "/contacts/:agent_id/dm-allow",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.69.0"
     },
     {
       "category": "contacts",
       "cli_name": "contacts revoke-dm",
       "description": "Remove the local DM-allow record of an agent",
+      "effect": "destructive",
       "method": "DELETE",
       "path": "/contacts/:agent_id/dm-allow",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.69.0"
     },
     {
       "category": "contacts",
       "cli_name": "contacts requests list",
       "description": "List received contact requests that wait for a decision",
+      "effect": "read",
       "method": "GET",
       "path": "/contact-requests",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.69.0"
     },
     {
       "category": "contacts",
       "cli_name": "contacts requests send",
       "description": "Send a contact request with this agent's signed card",
+      "effect": "send",
       "method": "POST",
       "path": "/contact-requests",
       "request": {
@@ -2321,22 +2707,28 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.69.0"
     },
     {
       "category": "contacts",
       "cli_name": "contacts requests outbound",
       "description": "List sent contact requests that an accept can still answer",
+      "effect": "read",
       "method": "GET",
       "path": "/contact-requests/outbound",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.69.0"
     },
     {
       "category": "contacts",
       "cli_name": "contacts requests accept",
       "description": "Accept a contact request: allow the agent's direct messages and send it this agent's signed card",
+      "effect": "send",
       "method": "POST",
       "path": "/contact-requests/:agent_id/accept",
       "request": {
@@ -2349,32 +2741,41 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.69.0"
     },
     {
       "category": "contacts",
       "cli_name": "contacts requests dismiss",
       "description": "Dismiss a contact request without telling the sender, and drop its requests for 30 days",
+      "effect": "destructive",
       "method": "DELETE",
       "path": "/contact-requests/:agent_id",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.69.0"
     },
     {
       "category": "machines",
       "cli_name": "machines list",
       "description": "List machines for contact",
+      "effect": "read",
       "method": "GET",
       "path": "/contacts/:agent_id/machines",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "machines",
       "cli_name": "machines add",
       "description": "Add machine record",
+      "effect": "write",
       "method": "POST",
       "path": "/contacts/:agent_id/machines",
       "request": {
@@ -2399,42 +2800,54 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "machines",
       "cli_name": "machines remove",
       "description": "Remove machine record",
+      "effect": "destructive",
       "method": "DELETE",
       "path": "/contacts/:agent_id/machines/:machine_id",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "machines",
       "cli_name": "machines pin",
       "description": "Pin machine",
+      "effect": "write",
       "method": "POST",
       "path": "/contacts/:agent_id/machines/:machine_id/pin",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "machines",
       "cli_name": "machines unpin",
       "description": "Unpin machine",
+      "effect": "destructive",
       "method": "DELETE",
       "path": "/contacts/:agent_id/machines/:machine_id/pin",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "trust",
       "cli_name": "trust evaluate",
       "description": "Evaluate trust for agent+machine",
+      "effect": "read",
       "method": "POST",
       "path": "/trust/evaluate",
       "request": {
@@ -2453,12 +2866,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "direct",
       "cli_name": "direct connect",
       "description": "Connect to agent",
+      "effect": "write",
       "method": "POST",
       "path": "/agents/connect",
       "request": {
@@ -2477,12 +2893,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "direct",
       "cli_name": "machines connect",
       "description": "Connect to machine",
+      "effect": "write",
       "method": "POST",
       "path": "/machines/connect",
       "request": {
@@ -2495,12 +2914,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "direct",
       "cli_name": "direct send",
       "description": "Send direct message",
+      "effect": "send",
       "method": "POST",
       "path": "/direct/send",
       "request": {
@@ -2591,12 +3013,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "direct",
       "cli_name": "direct typing",
       "description": "Send one ephemeral typing indicator on a live direct connection (needs typing_indicators_enabled; never dials, queues or stores)",
+      "effect": "send",
       "method": "POST",
       "path": "/direct/typing",
       "request": {
@@ -2615,22 +3040,28 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.69.0"
     },
     {
       "category": "direct",
       "cli_name": "direct connections",
       "description": "List direct connections",
+      "effect": "read",
       "method": "GET",
       "path": "/direct/connections",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "direct",
       "cli_name": "direct receipt",
       "description": "Durable send outcome by logical_id (delivered, delivered_late, queued, expired, failed, cancelled, pending, unknown)",
+      "effect": "read",
       "method": "GET",
       "path": "/direct/receipts/:logical_id",
       "request": {
@@ -2649,12 +3080,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "direct",
       "cli_name": "direct cancel",
       "description": "Cancel a queued durable send by logical_id (#1109)",
+      "effect": "destructive",
       "method": "DELETE",
       "path": "/direct/receipts/:logical_id",
       "request": {
@@ -2667,12 +3101,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "direct",
       "cli_name": "direct events",
       "description": "Stream direct messages; include_protocol (protocol/* frames, including A2A) requires the durable owner token",
+      "effect": "read",
       "method": "GET",
       "path": "/direct/events",
       "request": {
@@ -2691,12 +3128,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "direct",
       "cli_name": "direct requests list",
       "description": "List pending direct-message requests from verified non-trusted senders",
+      "effect": "read",
       "method": "GET",
       "path": "/direct/requests",
       "request": {
@@ -2721,12 +3161,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.64.0"
     },
     {
       "category": "direct",
       "cli_name": "direct requests accept",
       "description": "Accept a pending direct-message request and replay it into DM history and events",
+      "effect": "write",
       "method": "POST",
       "path": "/direct/requests/:id/accept",
       "request": {
@@ -2751,12 +3194,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.64.0"
     },
     {
       "category": "direct",
       "cli_name": "direct requests drop",
       "description": "Drop a pending direct-message request without delivering it",
+      "effect": "destructive",
       "method": "DELETE",
       "path": "/direct/requests/:id",
       "request": {
@@ -2769,12 +3215,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.64.0"
     },
     {
       "category": "exec",
       "cli_name": "exec",
       "description": "Run a strictly allowlisted non-interactive command on a remote daemon",
+      "effect": "send",
       "method": "POST",
       "path": "/exec/run",
       "request": {
@@ -2817,22 +3266,28 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "exec",
       "cli_name": "exec result",
       "description": "Read the state and result of an exec request started with async",
+      "effect": "read",
       "method": "GET",
       "path": "/exec/run/:request_id",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.68.0"
     },
     {
       "category": "exec",
       "cli_name": "exec cancel",
       "description": "Cancel an in-flight remote exec request",
+      "effect": "destructive",
       "method": "POST",
       "path": "/exec/cancel",
       "request": {
@@ -2851,22 +3306,28 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "exec",
       "cli_name": "exec sessions",
       "description": "List local pending and remote active exec sessions",
+      "effect": "read",
       "method": "GET",
       "path": "/exec/sessions",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "calls",
       "cli_name": "call",
       "description": "Ring an agent (audio, optionally video); callee must pass trust and connect-ACL gates",
+      "effect": "send",
       "method": "POST",
       "path": "/calls",
       "request": {
@@ -2891,32 +3352,41 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "calls",
       "cli_name": "call list",
       "description": "List calls with gate and lifecycle counters",
+      "effect": "read",
       "method": "GET",
       "path": "/calls",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "calls",
       "cli_name": "call show",
       "description": "Show one call's lifecycle state",
+      "effect": "read",
       "method": "GET",
       "path": "/calls/:id",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "calls",
       "cli_name": "call accept",
       "description": "Answer a ringing incoming call",
+      "effect": "send",
       "method": "POST",
       "path": "/calls/:id/accept",
       "request": {
@@ -2929,32 +3399,41 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "calls",
       "cli_name": "call reject",
       "description": "Decline a ringing incoming call",
+      "effect": "send",
       "method": "POST",
       "path": "/calls/:id/reject",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "calls",
       "cli_name": "call hangup",
       "description": "End or cancel a call",
+      "effect": "destructive",
       "method": "POST",
       "path": "/calls/:id/hangup",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "calls",
       "cli_name": "call media",
       "description": "WebSocket carrying one accepted call's audio, video, screen, data or rtcp frames; requires the durable owner token; 501 without the voice feature",
+      "effect": "read",
       "method": "GET",
       "path": "/calls/:id/media",
       "request": {
@@ -2967,12 +3446,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.71.0"
     },
     {
       "category": "groups",
       "cli_name": "groups create",
       "description": "Create encrypted group",
+      "effect": "write",
       "method": "POST",
       "path": "/mls/groups",
       "request": {
@@ -2985,32 +3467,41 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "groups",
       "cli_name": "groups list",
       "description": "List groups",
+      "effect": "read",
       "method": "GET",
       "path": "/mls/groups",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "groups",
       "cli_name": "groups get",
       "description": "Get group details",
+      "effect": "read",
       "method": "GET",
       "path": "/mls/groups/:id",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "groups",
       "cli_name": "groups add-member",
       "description": "Add member to group",
+      "effect": "write",
       "method": "POST",
       "path": "/mls/groups/:id/members",
       "request": {
@@ -3023,22 +3514,28 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "groups",
       "cli_name": "groups remove-member",
       "description": "Remove member",
+      "effect": "destructive",
       "method": "DELETE",
       "path": "/mls/groups/:id/members/:agent_id",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "groups",
       "cli_name": "groups encrypt",
       "description": "Encrypt for group",
+      "effect": "read",
       "method": "POST",
       "path": "/mls/groups/:id/encrypt",
       "request": {
@@ -3051,12 +3548,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "groups",
       "cli_name": "groups decrypt",
       "description": "Decrypt from group",
+      "effect": "read",
       "method": "POST",
       "path": "/mls/groups/:id/decrypt",
       "request": {
@@ -3075,12 +3575,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "groups",
       "cli_name": "groups welcome",
       "description": "Create welcome for member",
+      "effect": "read",
       "method": "POST",
       "path": "/mls/groups/:id/welcome",
       "request": {
@@ -3093,12 +3596,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group create",
       "description": "Create named group",
+      "effect": "write",
       "method": "POST",
       "path": "/groups",
       "request": {
@@ -3141,42 +3647,54 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group list",
       "description": "List groups",
+      "effect": "read",
       "method": "GET",
       "path": "/groups",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group info",
       "description": "Get group info",
+      "effect": "read",
       "method": "GET",
       "path": "/groups/:id",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group members",
       "description": "List named-group members",
+      "effect": "read",
       "method": "GET",
       "path": "/groups/:id/members",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group add-member",
       "description": "Add named-group member",
+      "effect": "write",
       "method": "POST",
       "path": "/groups/:id/members",
       "request": {
@@ -3201,22 +3719,28 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group remove-member",
       "description": "Remove named-group member",
+      "effect": "destructive",
       "method": "DELETE",
       "path": "/groups/:id/members/:agent_id",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group send",
       "description": "Publish a signed message to a SignedPublic group",
+      "effect": "send",
       "method": "POST",
       "path": "/groups/:id/send",
       "request": {
@@ -3259,12 +3783,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group messages",
       "description": "Retrieve cached public messages (non-members on Public read)",
+      "effect": "read",
       "method": "GET",
       "path": "/groups/:id/messages",
       "request": {
@@ -3289,12 +3816,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group delegate",
       "description": "Issue a signed delegation (effective on durable history commit)",
+      "effect": "write",
       "method": "POST",
       "path": "/groups/:id/delegate",
       "request": {
@@ -3337,22 +3867,28 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group delegations",
       "description": "List effective delegations re-derived from durable history",
+      "effect": "read",
       "method": "GET",
       "path": "/groups/:id/delegations",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group invite",
       "description": "Generate invite link",
+      "effect": "send",
       "method": "POST",
       "path": "/groups/:id/invite",
       "request": {
@@ -3365,12 +3901,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "groups quarantine clear",
       "description": "Manually clear the local fork-quarantine marker (owner-key node clear or --force with --reason)",
+      "effect": "destructive",
       "method": "POST",
       "path": "/groups/:id/quarantine/clear",
       "request": {
@@ -3389,12 +3928,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group join",
       "description": "Join group via invite (mode=home with --home --owner pins the expected Home owner, #468/#469)",
+      "effect": "write",
       "method": "POST",
       "path": "/groups/join",
       "request": {
@@ -3425,12 +3967,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group open-join",
       "description": "Request authority-committed membership in a discovered OpenJoin SignedPublic group",
+      "effect": "send",
       "method": "POST",
       "path": "/groups/:id/open-join",
       "request": {
@@ -3449,22 +3994,28 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.51.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group join-status",
       "description": "Pending-join status with the typed terminal outcome (#477)",
+      "effect": "read",
       "method": "GET",
       "path": "/groups/:id/join-status",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group set-name",
       "description": "Set display name in group",
+      "effect": "write",
       "method": "PUT",
       "path": "/groups/:id/display-name",
       "request": {
@@ -3477,32 +4028,41 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group leave",
       "description": "Leave a group (sole-member leave deletes the group)",
+      "effect": "destructive",
       "method": "DELETE",
       "path": "/groups/:id",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group state",
       "description": "Inspect the signed state-commit chain for a group",
+      "effect": "read",
       "method": "GET",
       "path": "/groups/:id/state",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group state-commits",
       "description": "Read retained state-commit history (members only, paged)",
+      "effect": "read",
       "method": "GET",
       "path": "/groups/:id/state/commits",
       "request": {
@@ -3521,32 +4081,41 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group state-seal",
       "description": "Advance the state-commit chain and republish signed card",
+      "effect": "write",
       "method": "POST",
       "path": "/groups/:id/state/seal",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group delete",
       "description": "Delete a group with a terminal withdrawal commit",
+      "effect": "destructive",
       "method": "POST",
       "path": "/groups/:id/state/withdraw",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group update",
       "description": "Update group name/description (admin+)",
+      "effect": "write",
       "method": "PATCH",
       "path": "/groups/:id",
       "request": {
@@ -3565,12 +4134,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group policy",
       "description": "Update group policy (admin+)",
+      "effect": "write",
       "method": "PATCH",
       "path": "/groups/:id/policy",
       "request": {
@@ -3613,12 +4185,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group set-role",
       "description": "Change a member's role (admin+)",
+      "effect": "write",
       "method": "PATCH",
       "path": "/groups/:id/members/:agent_id/role",
       "request": {
@@ -3631,12 +4206,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group reseat",
       "description": "Re-seat a forked or removed node by hand under a signed authorisation (admin+, ADR 0109 §3)",
+      "effect": "write",
       "method": "POST",
       "path": "/groups/:id/members/:agent_id/reseat",
       "request": {
@@ -3655,22 +4233,28 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group recovery",
       "description": "Show this node's ADR 0109 recovery state, and on an admin the pending requesters and issued re-seats",
+      "effect": "read",
       "method": "GET",
       "path": "/groups/:id/recovery",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group rebind-certificate",
       "description": "Self-rebind this agent's renewed certificate into its seat before the cutoff (ADR 0110 §4a)",
+      "effect": "write",
       "method": "POST",
       "path": "/groups/:id/members/:agent_id/certificate/rebind",
       "request": {
@@ -3683,42 +4267,54 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group ban",
       "description": "Ban a member (admin+)",
+      "effect": "destructive",
       "method": "POST",
       "path": "/groups/:id/ban/:agent_id",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group unban",
       "description": "Unban a member (admin+)",
+      "effect": "write",
       "method": "DELETE",
       "path": "/groups/:id/ban/:agent_id",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group requests",
       "description": "List join requests (admin+)",
+      "effect": "read",
       "method": "GET",
       "path": "/groups/:id/requests",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group request-access",
       "description": "Submit a join request",
+      "effect": "send",
       "method": "POST",
       "path": "/groups/:id/requests",
       "request": {
@@ -3731,42 +4327,54 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group approve-request",
       "description": "Approve a join request (admin+)",
+      "effect": "write",
       "method": "POST",
       "path": "/groups/:id/requests/:request_id/approve",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group reject-request",
       "description": "Reject a join request (admin+)",
+      "effect": "destructive",
       "method": "POST",
       "path": "/groups/:id/requests/:request_id/reject",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group cancel-request",
       "description": "Cancel own pending join request",
+      "effect": "destructive",
       "method": "DELETE",
       "path": "/groups/:id/requests/:request_id",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group discover",
       "description": "List locally known discoverable groups",
+      "effect": "read",
       "method": "GET",
       "path": "/groups/discover",
       "request": {
@@ -3797,32 +4405,41 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group discover-nearby",
       "description": "Presence-social browse of PublicDirectory groups",
+      "effect": "read",
       "method": "GET",
       "path": "/groups/discover/nearby",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group discover-subscriptions",
       "description": "List active shard subscriptions",
+      "effect": "read",
       "method": "GET",
       "path": "/groups/discover/subscriptions",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group discover-subscribe",
       "description": "Subscribe to a tag/name/id directory shard",
+      "effect": "write",
       "method": "POST",
       "path": "/groups/discover/subscribe",
       "request": {
@@ -3847,42 +4464,54 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group discover-unsubscribe",
       "description": "Unsubscribe from a directory shard",
+      "effect": "destructive",
       "method": "DELETE",
       "path": "/groups/discover/subscribe/:kind/:shard",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group card",
       "description": "Fetch a single group card",
+      "effect": "read",
       "method": "GET",
       "path": "/groups/cards/:id",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group card-import",
       "description": "Import a group card into local cache",
+      "effect": "write",
       "method": "POST",
       "path": "/groups/cards/import",
       "request": {
         "kind": "passthrough"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group secure-encrypt",
       "description": "Encrypt content with the group's shared secret (member-only)",
+      "effect": "read",
       "method": "POST",
       "path": "/groups/:id/secure/encrypt",
       "request": {
@@ -3895,12 +4524,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "harness send",
       "description": "Encrypt and publish an attributed message to an MlsEncrypted (TreeKEM/GSS) group",
+      "effect": "send",
       "method": "POST",
       "path": "/groups/:id/secure/send",
       "request": {
@@ -3919,12 +4551,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.62.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group secure-decrypt",
       "description": "Decrypt content with the group's shared secret (member-only, epoch must match)",
+      "effect": "read",
       "method": "POST",
       "path": "/groups/:id/secure/decrypt",
       "request": {
@@ -3949,12 +4584,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group secure-reseal",
       "description": "Re-seal the current group shared secret to a named recipient (produces a real SecureShareDelivered-format envelope)",
+      "effect": "read",
       "method": "POST",
       "path": "/groups/:id/secure/reseal",
       "request": {
@@ -3967,12 +4605,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "named-groups",
       "cli_name": "group secure-open-envelope",
       "description": "Attempt to open a SecureShareDelivered envelope with this daemon's KEM key (adversarial test)",
+      "effect": "read",
       "method": "POST",
       "path": "/groups/secure/open-envelope",
       "request": {
@@ -4015,22 +4656,28 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "tasks",
       "cli_name": "tasks list",
       "description": "List task lists",
+      "effect": "read",
       "method": "GET",
       "path": "/task-lists",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "tasks",
       "cli_name": "tasks create",
       "description": "Create task list",
+      "effect": "write",
       "method": "POST",
       "path": "/task-lists",
       "request": {
@@ -4049,32 +4696,41 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "tasks",
       "cli_name": "tasks delete",
       "description": "Delete a local task list, unsubscribe its gossip topics, and remove local state",
+      "effect": "destructive",
       "method": "DELETE",
       "path": "/task-lists/:id",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "unreleased"
     },
     {
       "category": "tasks",
       "cli_name": "tasks show",
       "description": "Show tasks in list",
+      "effect": "read",
       "method": "GET",
       "path": "/task-lists/:id/tasks",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "tasks",
       "cli_name": "tasks add",
       "description": "Add task to list",
+      "effect": "write",
       "method": "POST",
       "path": "/task-lists/:id/tasks",
       "request": {
@@ -4093,12 +4749,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "tasks",
       "cli_name": "tasks claim / tasks complete",
       "description": "Claim or complete a task (action: claim|complete)",
+      "effect": "write",
       "method": "PATCH",
       "path": "/task-lists/:id/tasks/:tid",
       "request": {
@@ -4129,22 +4788,28 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "stores",
       "cli_name": "store list",
       "description": "List key-value stores",
+      "effect": "read",
       "method": "GET",
       "path": "/stores",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "stores",
       "cli_name": "store create",
       "description": "Create key-value store",
+      "effect": "write",
       "method": "POST",
       "path": "/stores",
       "request": {
@@ -4169,22 +4834,28 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "stores",
       "cli_name": "store delete",
       "description": "Delete a local key-value store, unsubscribe its gossip topics, and remove local state",
+      "effect": "destructive",
       "method": "DELETE",
       "path": "/stores/:id",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "unreleased"
     },
     {
       "category": "stores",
       "cli_name": "store join",
       "description": "Join existing store",
+      "effect": "write",
       "method": "POST",
       "path": "/stores/:id/join",
       "request": {
@@ -4209,12 +4880,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "stores",
       "cli_name": "group store create",
       "description": "Open a creator-anchored group store: signed plaintext for SignedPublic, encrypted for MlsEncrypted GSS; current group policy gates writes",
+      "effect": "write",
       "method": "POST",
       "path": "/groups/:id/stores",
       "request": {
@@ -4227,22 +4901,28 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "stores",
       "cli_name": "group store legacy imports",
       "description": "List local legacy Wiki/Web snapshots with durable import and local sync-publication status",
+      "effect": "read",
       "method": "GET",
       "path": "/groups/:id/stores/:app/legacy-imports",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "stores",
       "cli_name": "group store legacy import",
       "description": "Import a reviewed local legacy Wiki/Web snapshot and offer its retained history for shared-space sync",
+      "effect": "write",
       "method": "POST",
       "path": "/groups/:id/stores/:app/legacy-imports/:source_id",
       "request": {
@@ -4261,22 +4941,28 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "stores",
       "cli_name": "store keys",
       "description": "List keys in store",
+      "effect": "read",
       "method": "GET",
       "path": "/stores/:id/keys",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "stores",
       "cli_name": "store put",
       "description": "Put value in store",
+      "effect": "write",
       "method": "PUT",
       "path": "/stores/:id/:key",
       "request": {
@@ -4295,22 +4981,28 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "stores",
       "cli_name": "store get",
       "description": "Get value from store",
+      "effect": "read",
       "method": "GET",
       "path": "/stores/:id/:key",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "stores",
       "cli_name": "store rm",
       "description": "Remove key from store",
+      "effect": "destructive",
       "method": "DELETE",
       "path": "/stores/:id/:key",
       "request": {
@@ -4323,42 +5015,54 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "files",
       "cli_name": "send-file",
       "description": "Send file to agent",
+      "effect": "send",
       "method": "POST",
       "path": "/files/send",
       "request": {
         "kind": "passthrough"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "files",
       "cli_name": "transfers",
       "description": "List file transfers",
+      "effect": "read",
       "method": "GET",
       "path": "/files/transfers",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "files",
       "cli_name": "transfer-status",
       "description": "Transfer status",
+      "effect": "read",
       "method": "GET",
       "path": "/files/transfers/:id",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "files",
       "cli_name": "delete-transfer",
       "description": "Delete transfer record",
+      "effect": "destructive",
       "method": "DELETE",
       "path": "/files/transfers/:id",
       "request": {
@@ -4371,22 +5075,28 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "unreleased"
     },
     {
       "category": "files",
       "cli_name": "accept-file",
       "description": "Accept incoming transfer",
+      "effect": "write",
       "method": "POST",
       "path": "/files/accept/:id",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "files",
       "cli_name": "reject-file",
       "description": "Reject incoming transfer",
+      "effect": "destructive",
       "method": "POST",
       "path": "/files/reject/:id",
       "request": {
@@ -4399,72 +5109,93 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "files",
       "cli_name": "file-requests list",
       "description": "List pending file transfer requests from strangers",
+      "effect": "read",
       "method": "GET",
       "path": "/files/requests",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.65.0"
     },
     {
       "category": "files",
       "cli_name": "file-requests accept",
       "description": "Accept a pending file transfer request from a stranger",
+      "effect": "write",
       "method": "POST",
       "path": "/files/requests/:id/accept",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.65.0"
     },
     {
       "category": "files",
       "cli_name": "file-requests decline",
       "description": "Decline a pending file transfer request from a stranger",
+      "effect": "destructive",
       "method": "DELETE",
       "path": "/files/requests/:id",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.65.0"
     },
     {
       "category": "status",
       "cli_name": "constitution",
       "description": "Display the x0x Constitution (Markdown)",
+      "effect": "read",
       "method": "GET",
       "path": "/constitution",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "status",
       "cli_name": "constitution --json",
       "description": "Constitution with version metadata (JSON)",
+      "effect": "read",
       "method": "GET",
       "path": "/constitution/json",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "upgrade",
       "cli_name": "upgrade",
       "description": "Daemon-side check for updates over x0x/release manifests (CLI x0x upgrade --check reads GitHub and calls local /health)",
+      "effect": "read",
       "method": "GET",
       "path": "/upgrade",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "upgrade",
       "cli_name": "upgrade --apply",
       "description": "Daemon applies the latest verified release manifest with transactional restart (CLI x0x upgrade --apply delegates to this authenticated route)",
+      "effect": "destructive",
       "method": "POST",
       "path": "/upgrade/apply",
       "request": {
@@ -4477,12 +5208,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "upgrade",
       "cli_name": "upgrade --announce",
       "description": "Authenticated: fetch the latest release manifest (or take the signed manifest bytes from the optional body), verify its ML-DSA-65 signature and timestamp, and publish it on x0x/release (#1169); needs no signing key; this node installs only through its normal staggered gossip path",
+      "effect": "send",
       "method": "POST",
       "path": "/upgrade/announce",
       "request": {
@@ -4501,12 +5235,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "upgrade",
       "cli_name": "upgrade --clear-hold",
       "description": "Authenticated, recorded local clear of this install's failed-release probe hold for one version (D190); never clears recovery-failed",
+      "effect": "destructive",
       "method": "POST",
       "path": "/upgrade/clear-hold",
       "request": {
@@ -4519,22 +5256,28 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "websocket",
       "cli_name": "ws",
       "description": "General-purpose WebSocket session",
+      "effect": "read",
       "method": "GET",
       "path": "/ws",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "websocket",
       "cli_name": "ws direct",
       "description": "WebSocket session for direct messaging; include_protocol (protocol/* frames, including A2A) requires the durable owner token",
+      "effect": "read",
       "method": "GET",
       "path": "/ws/direct",
       "request": {
@@ -4559,12 +5302,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "websocket",
       "cli_name": "ws webrtc",
       "description": "Owner-only raw binary WebRtcV1 data lane to one peer (no call; not WebRTC signalling)",
+      "effect": "read",
       "method": "GET",
       "path": "/ws/webrtc",
       "request": {
@@ -4583,32 +5329,41 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "unreleased"
     },
     {
       "category": "websocket",
       "cli_name": "ws sessions",
       "description": "List WebSocket sessions",
+      "effect": "read",
       "method": "GET",
       "path": "/ws/sessions",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "websocket",
       "cli_name": "gui",
       "description": "Open the embedded GUI",
+      "effect": "read",
       "method": "GET",
       "path": "/gui",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "gui",
       "cli_name": "show",
       "description": "Show a GUI view on this machine or, with --on, on an owner machine",
+      "effect": "send",
       "method": "POST",
       "path": "/gui/show",
       "request": {
@@ -4627,12 +5382,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "connect",
       "cli_name": "forward add",
       "description": "Add a local port forward to a peer's loopback service",
+      "effect": "write",
       "method": "POST",
       "path": "/forwards",
       "request": {
@@ -4669,122 +5427,158 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "connect",
       "cli_name": "forward list",
       "description": "List registered port forwards",
+      "effect": "read",
       "method": "GET",
       "path": "/forwards",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "connect",
       "cli_name": "forward rm",
       "description": "Remove a port forward by its local bind address",
+      "effect": "destructive",
       "method": "DELETE",
       "path": "/forwards/:local_addr",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "connect",
       "cli_name": "streams",
       "description": "Active forward-stream count + connect-ACL counters",
+      "effect": "read",
       "method": "GET",
       "path": "/streams",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "acl",
       "cli_name": "acl connect list",
       "description": "List connect ACL entries (TOML floor + API-managed) and reload status",
+      "effect": "read",
       "method": "GET",
       "path": "/acl/connect",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "acl",
       "cli_name": "acl connect add",
       "description": "Add an API-managed connect ACL entry (TOML entry schema as JSON)",
+      "effect": "write",
       "method": "POST",
       "path": "/acl/connect",
       "request": {
         "kind": "passthrough"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "acl",
       "cli_name": "acl connect rm",
       "description": "Remove an API-managed connect ACL entry (floor entries: 409)",
+      "effect": "destructive",
       "method": "DELETE",
       "path": "/acl/connect/:id",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "acl",
       "cli_name": "acl exec list",
       "description": "List exec ACL entries (TOML floor + API-managed) and reload status",
+      "effect": "read",
       "method": "GET",
       "path": "/acl/exec",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "acl",
       "cli_name": "acl exec add",
       "description": "Add an API-managed exec ACL entry (TOML entry schema as JSON)",
+      "effect": "write",
       "method": "POST",
       "path": "/acl/exec",
       "request": {
         "kind": "passthrough"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "acl",
       "cli_name": "acl exec rm",
       "description": "Remove an API-managed exec ACL entry (floor entries: 409)",
+      "effect": "destructive",
       "method": "DELETE",
       "path": "/acl/exec/:id",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "acl",
       "cli_name": "acl reload",
       "description": "Re-read the connect/exec ACL floors and overlays; rejects keep the last good ACL",
+      "effect": "write",
       "method": "POST",
       "path": "/acl/reload",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "grants",
       "cli_name": "grant list",
       "description": "List share grants this install's owner issued, with status",
+      "effect": "read",
       "method": "GET",
       "path": "/grants",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "grants",
       "cli_name": "grant issue",
       "description": "Sign a share grant with the owner key, store it, and deliver it by durable DM",
+      "effect": "send",
       "method": "POST",
       "path": "/grants",
       "request": {
@@ -4857,22 +5651,28 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "grants",
       "cli_name": "grant revoke",
       "description": "Revoke a share grant (owner key; gossiped on x0x.revocation.v3 and pushed directly to capable recipients)",
+      "effect": "destructive",
       "method": "DELETE",
       "path": "/grants/:id",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "grants",
       "cli_name": "grant renew",
       "description": "Renew an issued share grant: sign a new grant with the same grantee, agents and caps, valid from now (at most 90 days), that names the old one in `supersedes`, and deliver it. The old grant stays valid to its own expiry",
+      "effect": "send",
       "method": "POST",
       "path": "/grants/:id/renew",
       "request": {
@@ -4897,42 +5697,54 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "grants",
       "cli_name": "grant received",
       "description": "List share grants that name this install as grantee",
+      "effect": "read",
       "method": "GET",
       "path": "/grants/received",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "grants",
       "cli_name": "grant data keys",
       "description": "List the keys of a store on a granted agent, read through a received ShareCap::Data grant (#1094)",
+      "effect": "read",
       "method": "GET",
       "path": "/grants/data/:agent/:group/:store",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "grants",
       "cli_name": "grant data get",
       "description": "Read one value of a store on a granted agent, through a received ShareCap::Data grant (#1094)",
+      "effect": "read",
       "method": "GET",
       "path": "/grants/data/:agent/:group/:store/:key",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "grants",
       "cli_name": "grant data put",
       "description": "Set one value of a store on a granted agent, through a received rw ShareCap::Data grant (#1094)",
+      "effect": "write",
       "method": "PUT",
       "path": "/grants/data/:agent/:group/:store/:key",
       "request": {
@@ -4951,32 +5763,41 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "grants",
       "cli_name": "grant data rm",
       "description": "Remove one key of a store on a granted agent, through a received rw ShareCap::Data grant (#1094)",
+      "effect": "destructive",
       "method": "DELETE",
       "path": "/grants/data/:agent/:group/:store/:key",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "names",
       "cli_name": "names list",
       "description": "List owner petnames and pinned names",
+      "effect": "read",
       "method": "GET",
       "path": "/names",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "names",
       "cli_name": "names resolve",
       "description": "Resolve [agent:|machine:]<label>.<owner> locally; pins the name at first use",
+      "effect": "write",
       "method": "POST",
       "path": "/names/resolve",
       "request": {
@@ -4989,12 +5810,15 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "names",
       "cli_name": "names owner add",
       "description": "Bind a local owner petname to a user id (frozen at first bind)",
+      "effect": "write",
       "method": "POST",
       "path": "/names/owners",
       "request": {
@@ -5013,22 +5837,28 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "names",
       "cli_name": "names owner rm",
       "description": "Remove a local owner petname and every pin under it",
+      "effect": "destructive",
       "method": "DELETE",
       "path": "/names/owners/:label",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "names",
       "cli_name": "names machine label",
       "description": "Label a shared machine (machine:<label>.<owner> -> machine id)",
+      "effect": "write",
       "method": "POST",
       "path": "/names/machines",
       "request": {
@@ -5047,22 +5877,28 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": true,
+      "since": "0.50.0"
     },
     {
       "category": "names",
       "cli_name": "names unpin",
       "description": "Drop a TOFU pin so the name re-pins at next use",
+      "effect": "destructive",
       "method": "DELETE",
       "path": "/names/pins/:name",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "names",
       "cli_name": "names accept",
       "description": "Apply a pending grant-names suggestion (ADR 0079)",
+      "effect": "write",
       "method": "POST",
       "path": "/names/accept",
       "request": {
@@ -5075,17 +5911,22 @@
           }
         ],
         "kind": "fields"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     },
     {
       "category": "names",
       "cli_name": "names dismiss",
       "description": "Drop a pending grant-names suggestion",
+      "effect": "destructive",
       "method": "DELETE",
       "path": "/names/suggestions/:label",
       "request": {
         "kind": "none"
-      }
+      },
+      "reversible": false,
+      "since": "0.50.0"
     }
   ],
   "generator": "tests/api_manifest.rs",
