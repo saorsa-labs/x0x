@@ -772,7 +772,7 @@ async fn a_member_that_was_offline_recovers_its_seat_at_the_next_check() {
 async fn a_stale_earlier_add_in_the_log_does_not_shadow_rebuilding_the_current_add() {
     for plane in PLANES {
         let label = format!("{plane:?}");
-        let w = World::new(plane).await;
+        let mut w = World::new(plane).await;
         w.isolate(&w.d);
         // Round 1: leave and rejoin so an earlier `MemberAdded` for `b` sits
         // in `a`'s catch-up log.
@@ -804,8 +804,10 @@ async fn a_stale_earlier_add_in_the_log_does_not_shadow_rebuilding_the_current_a
         w.cut(&w.a, &w.b);
         assert_eq!(w.entry().await.phase, Phase::Joining, "{label}");
 
-        // Lose the second add from `a`'s catch-up log and drop staged results,
-        // while keeping the stale first `MemberAdded` in the log.
+        // Restart `a` (ending in-memory staged results and redelivery tasks),
+        // then lose only the second add from `a`'s catch-up log while keeping
+        // the stale first `MemberAdded` on disk/memory.
+        w.stop_and_open(w.a.id()).await;
         {
             let mut logs = w.a.state.treekem_event_log.write().await;
             for queue in logs.values_mut() {
@@ -826,9 +828,7 @@ async fn a_stale_earlier_add_in_the_log_does_not_shadow_rebuilding_the_current_a
             })
         };
         assert!(has_earlier_add, "{label}: earlier add remains in log");
-        w.a.state.pending_join_results.write().await.clear();
 
-        w.a.state.rejoin.link.deliver_all();
         w.join_up(&w.a, &w.b);
         wait(240).await;
         w.assert_converged(&w.a, GroupRole::Member).await;
@@ -840,7 +840,7 @@ async fn a_stale_earlier_add_in_the_log_does_not_shadow_rebuilding_the_current_a
 /// `MemberAdded` must not be re-staged.
 #[tokio::test(start_paused = true)]
 async fn a_stale_earlier_add_is_not_restaged_when_current_add_is_lost_and_head_moved_on() {
-    let w = World::new(Plane::Public).await;
+    let mut w = World::new(Plane::Public).await;
     w.isolate(&w.d);
     let leave1 = w.leave().await;
     w.deliver(&leave1, &w.b, &w.a).await;
@@ -867,6 +867,11 @@ async fn a_stale_earlier_add_is_not_restaged_when_current_add_is_lost_and_head_m
     let second_add_rev = w.head(&w.a).await.0;
     assert!(second_add_rev > first_add_rev);
     w.cut(&w.a, &w.b);
+    // Advance `a`'s head past the second add so `rebuild_add` cannot rebuild it,
+    // then restart `a` so no in-memory redelivery or staged result remains.
+    w.rename(&w.a).await;
+    assert!(w.head(&w.a).await.0 > second_add_rev);
+    w.stop_and_open(w.a.id()).await;
     {
         let mut logs = w.a.state.treekem_event_log.write().await;
         for queue in logs.values_mut() {
@@ -875,14 +880,24 @@ async fn a_stale_earlier_add_is_not_restaged_when_current_add_is_lost_and_head_m
             });
         }
     }
-    w.a.state.pending_join_results.write().await.clear();
-    // Advance `a`'s head past the second add so `rebuild_add` cannot rebuild it.
-    w.rename(&w.a).await;
-    assert!(w.head(&w.a).await.0 > second_add_rev);
+    let has_earlier_add = {
+        let logs = w.a.state.treekem_event_log.read().await;
+        logs.values().flatten().any(|event| {
+            matches!(
+                event,
+                NamedGroupMetadataEvent::MemberAdded { agent_id, commit: Some(c), .. }
+                    if agent_id == &w.b.hex() && c.revision == first_add_rev
+            )
+        })
+    };
+    assert!(has_earlier_add, "earlier add remains in log");
 
-    w.a.state.rejoin.link.deliver_all();
     w.join_up(&w.a, &w.b);
     wait(90).await;
+    assert!(
+        !w.sent(&w.a, |m| answer(m) == Some("stored")).is_empty(),
+        "a received b's rejoin resend"
+    );
     assert!(
         w.a.state
             .pending_join_results
