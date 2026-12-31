@@ -1,6 +1,6 @@
 //! Roster-only delivery of group store topics (#2872).
 //!
-//! [`GroupDeliveryPolicy`] holds one table keyed by [`TopicId`]. In `roster`
+//! `GroupDeliveryPolicy` holds one table keyed by [`TopicId`]. In `roster`
 //! mode saorsa-gossip's per-topic peer filter and the Leaf Filter paths read it
 //! to decide who may exchange a topic. Lookups never await and never call back
 //! into saorsa-gossip, because the filter runs under its topic lock.
