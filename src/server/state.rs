@@ -2291,6 +2291,9 @@ pub(super) struct AppState {
     pub(super) ws_topics: RwLock<HashMap<String, SharedTopicState>>,
     /// Per-WS-outbound-queue observability (drop / slow-consumer-close counters).
     pub(super) ws_outbound_stats: Arc<WsOutboundStats>,
+    /// Bounded permit pool for concurrent `GET /ws/webrtc` sessions (16 per daemon).
+    #[cfg(feature = "voice")]
+    pub(super) ws_webrtc_sessions: Arc<tokio::sync::Semaphore>,
     /// Close(1013) flush budget for the per-session WS writer, from
     /// `[ws] slow_close_flush_ms` (#287). See `DaemonWsConfig`.
     pub(super) ws_slow_close_flush: Duration,

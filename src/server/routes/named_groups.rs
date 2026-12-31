@@ -65344,6 +65344,10 @@ pub(in crate::server) mod tests {
             ws_sessions: RwLock::new(HashMap::new()),
             ws_topics: RwLock::new(HashMap::new()),
             ws_outbound_stats: Arc::new(WsOutboundStats::default()),
+            #[cfg(feature = "voice")]
+            ws_webrtc_sessions: Arc::new(tokio::sync::Semaphore::new(
+                crate::server::routes::ws_webrtc::MAX_SESSIONS,
+            )),
             ws_slow_close_flush: Duration::from_millis(2000),
             typing_indicators_enabled: false,
             legacy_group_discovery_publish: false,

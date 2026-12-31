@@ -68,7 +68,6 @@ pub(crate) use w3h::counted_spawn_blocking;
 mod webhook;
 use webhook::webhooks_diagnostics;
 pub use webhook::{NotifyConfig, WebhookBodyMode, WebhookConfig};
-mod webrtc;
 mod ws;
 
 #[cfg(test)]
@@ -2157,6 +2156,8 @@ async fn serve_with_options_inner(
         ws_sessions: RwLock::new(HashMap::new()),
         ws_topics: RwLock::new(HashMap::new()),
         ws_outbound_stats: Arc::new(WsOutboundStats::default()),
+        #[cfg(feature = "voice")]
+        ws_webrtc_sessions: Arc::new(tokio::sync::Semaphore::new(routes::ws_webrtc::MAX_SESSIONS)),
         ws_slow_close_flush: Duration::from_millis(config.ws.slow_close_flush_ms),
         typing_indicators_enabled: config.typing_indicators_enabled,
         legacy_group_discovery_publish: config.legacy_group_discovery_publish,
@@ -5443,7 +5444,7 @@ fn build_api_router(state: &Arc<AppState>) -> Router {
         .route("/peers/events", get(peer_events_handler))
         .route("/ws", get(ws_handler))
         .route("/ws/direct", get(ws_direct_handler))
-        .route("/ws/webrtc", get(webrtc::upgrade))
+        .route("/ws/webrtc", get(routes::ws_webrtc::ws_webrtc))
         .route("/ws/sessions", get(ws_sessions))
         .route("/shutdown", post(shutdown_handler))
         .route("/report", post(report::create_report))

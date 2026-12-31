@@ -49,6 +49,7 @@ A core subset; `tests/` holds many more files.
 | `cli_setup.rs` | `x0x setup` with the real `x0x` and `x0xd` in a temp home: fresh install to two enrolled, hooked agents through a daemon restart, with and without a supervisor. Daemon-backed, `--ignored` |
 | `friend_ux_acceptance.rs` | v0.67 friend-UX acceptance: `agent --json`, `onboard --card-file`, import trust default + DM delivery gate, `setup` idempotency/`--new-owner`, `user-id adopt`, `names`, `grant dm`. Daemon-backed, `--ignored` (`python3 scripts/dev/test-isolated.py nextest --all-features --test friend_ux_acceptance -- --run-ignored all`) |
 | `direct_messaging_integration.rs` | Direct send/receive, connection lifecycle |
+| `ws_webrtc.rs` | Two-daemon `GET /ws/webrtc` binary data-lane roundtrip, auth (session/rider 403), `409 media_busy`, 3×1 MiB send-then-close drain, and immediate reattach. Daemon-backed, `--ignored` (`bash scripts/ci/nextest-isolated.sh --all-features --test ws_webrtc -- --run-ignored ignored-only --no-tests=fail`) |
 | `upgrade_integration.rs` | Self-update manifest signing, verification, rollout |
 | `vps_e2e_integration.rs` | VPS bootstrap node end-to-end |
 

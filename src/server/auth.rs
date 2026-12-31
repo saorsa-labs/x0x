@@ -662,9 +662,6 @@ fn accepts_query_token(path: &str) -> bool {
 /// exec-prefix egress check is likewise payload-conditional and lives
 /// in the handlers.
 pub(super) fn requires_durable_owner(method: &Method, path: &str) -> bool {
-    if path == "/ws/webrtc" {
-        return true;
-    }
     // ADR-0070 §3: every ACL management surface — reads included — is
     // owner/durable-token only; session bearers and riders are refused.
     if is_acl_admin_path(path) {
@@ -749,8 +746,10 @@ pub(super) fn requires_durable_owner(method: &Method, path: &str) -> bool {
         // The result of a detached exec request carries remote output.
         // A media attach carries the owner's live microphone audio.
         Method::GET => {
-            matches!(path, "/history/policy" | "/diagnostics/webhooks")
-                || is_exec_result_path(path)
+            matches!(
+                path,
+                "/history/policy" | "/diagnostics/webhooks" | "/ws/webrtc"
+            ) || is_exec_result_path(path)
                 || is_call_media_path(path)
         }
         _ => false,
