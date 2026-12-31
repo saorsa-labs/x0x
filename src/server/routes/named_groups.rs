@@ -22393,6 +22393,12 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             } else {
                 None
             };
+            let info =
+                if agent_id == local_agent_hex && state.rejoin.is_joining(info.stable_group_id()) {
+                    rejoin::without_early_key(info, &commit)
+                } else {
+                    info
+                };
             let current = info.clone();
             let mut next = match apply_stateful_event_with_evidence(
                 state,

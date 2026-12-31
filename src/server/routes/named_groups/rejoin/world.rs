@@ -288,6 +288,13 @@ impl World {
             crate::groups::InviteOrigin::Explicit,
             Some(link.clone()),
         );
+        let roster = crate::groups::state_commit::roster_projection_digest_only(&info.members_v2);
+        info.bind_issued_invite_base_roster_root(
+            &invite.invite_secret,
+            Some(crate::groups::state_commit::roster_root_of_projection(
+                &roster,
+            )),
+        );
         self.put(by, info).await;
         link
     }

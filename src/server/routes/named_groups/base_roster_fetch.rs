@@ -434,6 +434,22 @@ impl Drop for WaiterGuard<'_> {
     }
 }
 
+async fn send_roster_message(
+    state: &AppState,
+    to: &AgentId,
+    payload: Vec<u8>,
+) -> std::result::Result<(), x0x::dm::DmError> {
+    #[cfg(test)]
+    if state.rejoin.link.carry(&state.agent, to, &payload) {
+        return Ok(());
+    }
+    state
+        .agent
+        .send_direct_with_config(to, payload, direct_message_send_config())
+        .await
+        .map(|_| ())
+}
+
 /// Joiner side: obtain the projection `signed_root` names by one
 /// `BaseRosterFetch` round trip to the inviter bounded by `timeout`. The
 /// answer is accepted only from `inviter` (delivery matches the sender
@@ -541,11 +557,7 @@ pub(in crate::server) async fn obtain_base_roster(
     // internal retries included — so a v6 join never waits past the fetch
     // window before its typed retryable 503.
     let exchange = async {
-        if let Err(e) = state
-            .agent
-            .send_direct_with_config(&inviter, payload, direct_message_send_config())
-            .await
-        {
+        if let Err(e) = send_roster_message(state, &inviter, payload).await {
             // #1776: a fresh joiner may hold no DM binding for the inviter
             // yet — ask the mesh for its advert so a retry can ride the
             // gossip-inbox leg.
@@ -725,11 +737,7 @@ pub(in crate::server) async fn send_base_roster_reply(
         let Ok(payload) = serde_json::to_vec(&reply) else {
             return;
         };
-        if let Err(e) = state
-            .agent
-            .send_direct_with_config(requester, payload, direct_message_send_config())
-            .await
-        {
+        if let Err(e) = send_roster_message(state, requester, payload).await {
             tracing::debug!("base-roster reply send failed: {e}");
         }
         return;
@@ -765,11 +773,7 @@ pub(in crate::server) async fn send_base_roster_reply(
         let Ok(payload) = serde_json::to_vec(&reply) else {
             return;
         };
-        if let Err(e) = state
-            .agent
-            .send_direct_with_config(requester, payload, direct_message_send_config())
-            .await
-        {
+        if let Err(e) = send_roster_message(state, requester, payload).await {
             tracing::debug!(chunk_index, "base-roster chunk send failed: {e}");
             return;
         }
@@ -792,11 +796,7 @@ pub(in crate::server) async fn send_base_roster_unavailable(
     let Ok(payload) = serde_json::to_vec(&reply) else {
         return;
     };
-    if let Err(e) = state
-        .agent
-        .send_direct_with_config(requester, payload, direct_message_send_config())
-        .await
-    {
+    if let Err(e) = send_roster_message(state, requester, payload).await {
         tracing::debug!("base-roster-unavailable send failed: {e}");
     }
 }

@@ -35,6 +35,6 @@ pub(in crate::server) use driver::{maintain, run_maintenance};
 pub(in crate::server) use runtime::{
     abandon_join, apply_leave_named_by_add, begin_invite_join, begin_open_join, invite_path,
     invite_start, load, own_leave_seen, refuse_join, refuses_snapshot, remember_leave,
-    removal_applies, seat_granted, unique_leave_time, Failed, InviteStart, OpenJoinStart,
-    RejoinRuntime, SelfRemoval,
+    removal_applies, seat_granted, unique_leave_time, without_early_key, Failed, InviteStart,
+    OpenJoinStart, RejoinRuntime, SelfRemoval,
 };

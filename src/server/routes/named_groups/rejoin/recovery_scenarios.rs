@@ -477,6 +477,36 @@ async fn a_key_rotated_after_the_add_arrives_after_the_result() {
     w.assert_converged(&w.a, GroupRole::Member).await;
 }
 
+/// The new key reaches the member before its join result does.
+#[tokio::test(start_paused = true)]
+async fn a_newer_key_that_comes_first_does_not_block_the_join_result() {
+    let w = World::new(Plane::Gss).await;
+    w.isolate(&w.d);
+    let leave = w.leave().await;
+    w.deliver(&leave, &w.b, &w.a).await;
+    let b = w.b.id();
+    w.a.state
+        .rejoin
+        .link
+        .deliver_only(move |to, message| *to != b || want(message).is_some());
+    w.join(Via::Invite).await;
+    wait(20).await;
+    w.remove_through(&w.a, &w.m).await;
+    wait(1).await;
+    let epoch = w.info(&w.a).await.unwrap().secret_epoch;
+    let mut shares = w.sent(&w.a, |message| {
+        message["event"] == "secure_share_delivered" && message["secret_epoch"] == epoch
+    });
+    shares.retain(|sent| sent.to == b);
+    assert!(!shares.is_empty());
+    assert_eq!(w.entry().await.phase, Phase::Joining);
+    w.inject(&w.a, &w.b, shares[0].message.clone()).await;
+
+    w.a.state.rejoin.link.deliver_all();
+    wait(300).await;
+    w.assert_converged(&w.a, GroupRole::Member).await;
+}
+
 /// `b` is confirmed and can read the group.
 async fn holds_key(w: &World) -> bool {
     let entry = w.entry().await;
@@ -487,7 +517,7 @@ async fn holds_key(w: &World) -> bool {
 /// an invite from before a key change.
 #[tokio::test(start_paused = true)]
 async fn an_invite_from_before_a_key_change_can_still_seat_the_member() {
-    for extra in [0, 25] {
+    for extra in [0, 10] {
         let w = World::with_extra_members(Plane::Gss, extra).await;
         w.isolate(&w.d);
         let old = w.invite().await;
@@ -501,12 +531,44 @@ async fn an_invite_from_before_a_key_change_can_still_seat_the_member() {
     }
 }
 
+/// A large group's invite does not carry the roster, and an admin does not send
+/// the roster to a member that it has removed. So the invite works only until
+/// the leave has landed there.
+#[tokio::test(start_paused = true)]
+async fn a_large_group_takes_an_invite_back_only_before_the_leave_lands() {
+    for plane in PLANES {
+        for landed in [false, true] {
+            let label = format!("{plane:?} landed {landed}");
+            let w = World::with_extra_members(plane, 25).await;
+            w.isolate(&w.d);
+            let link = w.invite().await;
+            let leave = w.leave().await;
+            if landed {
+                w.deliver(&leave, &w.b, &w.a).await;
+                for link in [link, w.invite().await] {
+                    let (status, body) = w.use_invite(link).await;
+                    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{label}: {body}");
+                }
+                assert!(!w.lists_b(&w.a).await, "{label}");
+                continue;
+            }
+            let (status, body) = w.use_invite(link).await;
+            assert!(status.is_success(), "{label}: {status} {body}");
+            wait(30).await;
+            w.assert_converged(&w.a, GroupRole::Admin).await;
+            w.deliver(&leave, &w.b, &w.a).await;
+            wait(120).await;
+            w.assert_converged(&w.a, GroupRole::Member).await;
+        }
+    }
+}
+
 /// Limit 1. The join result cannot reach the member, and the new key alone
 /// does not seat it. A fresh invite does, while the first attempt runs and
 /// after it gave up.
 #[tokio::test(start_paused = true)]
 async fn a_fresh_invite_replaces_one_from_before_a_key_change() {
-    for extra in [0, 25] {
+    for extra in [0, 10] {
         for while_joining in [true, false] {
             let label = format!("extra {extra} while joining {while_joining}");
             let w = World::with_extra_members(Plane::Gss, extra).await;

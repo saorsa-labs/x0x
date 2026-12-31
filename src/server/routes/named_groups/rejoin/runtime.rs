@@ -254,6 +254,26 @@ pub(super) fn holds_group_key(info: &GroupInfo) -> bool {
                 == Some(format!("gss:epoch={}", info.secret_epoch).as_str()))
 }
 
+/// Undo a group key that came before the join result `add`.
+///
+/// Storing a key moves `security_binding` past the signed head, so an add
+/// sealed at the head's epoch would fail its state-hash check. The member asks
+/// for the key again once it is seated.
+pub(in crate::server) fn without_early_key(
+    mut info: GroupInfo,
+    add: &crate::groups::GroupStateCommit,
+) -> GroupInfo {
+    let epoch = crate::groups::crypto_exclusion::committed_secret_epoch(&info);
+    let binding = Some(crate::groups::owner_recovery::gss_binding(epoch));
+    if epoch == info.secret_epoch || add.security_binding != binding {
+        return info;
+    }
+    info.secret_epoch = epoch;
+    info.security_binding = binding;
+    info.shared_secret = None;
+    info
+}
+
 pub(super) fn active_admins(info: &GroupInfo) -> Vec<String> {
     info.members_v2
         .iter()
