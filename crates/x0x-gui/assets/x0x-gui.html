@@ -386,6 +386,10 @@ tr:hover td{background:rgba(255,255,255,.01)}
 .name-conflict{color:var(--rd);border-color:var(--rd);background:var(--rd-dim)}
 .contact-name-btn{font-size:11px;padding:3px 8px;border:1px solid var(--bd);color:var(--tx2);white-space:nowrap}
 .contact-name-btn:hover{border-color:var(--cy);color:var(--cy);background:var(--cy-dim)}
+.sb-item .sb-dm-name{overflow:hidden;text-overflow:ellipsis;min-width:0}
+.sb-item .sb-aid{font:10px var(--mono);color:var(--tx3);flex-shrink:0}
+.sb-item .sb-name-tag{font:500 9px var(--sans);color:var(--tx3);border:1px solid var(--bd);border-radius:var(--r-full);padding:0 4px;flex-shrink:0}
+.sb-item .sb-name-tag.name-unconfirmed{color:var(--am);border-color:var(--am);background:var(--am-dim)}
 .sb-item .name-conflict-dot{color:var(--rd);font-size:11px;flex-shrink:0}
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -1921,9 +1925,10 @@ function peopleName(c){
   return ((c.label)||(c.self_name)||(c.discovered&&c.discovered.self_name)||'').trim();
 }
 function peopleSortRank(c){
+  if(!peopleName(c))return 2;
   const src=contactNameSource(c,c&&c.discovered);
   if(src==='user_label'||src==='legacy_label')return 0;
-  if(src==='hex'||!peopleName(c))return 2;
+  if(src==='hex')return 2;
   return 1;
 }
 function comparePeople(a,b){
@@ -2011,7 +2016,7 @@ function renderMd(text){
   // Merge adjacent blockquotes
   s=s.replace(/<\/blockquote>\n?<blockquote>/g,'\n');
   // @mentions
-  s=s.replace(/@(\w[\w.-]{0,30})/g,'<span class="mention" onclick="mentionClick(\'$1\')">@$1</span>');
+  s=s.replace(/@([0-9a-fA-F]{64}|\w[\w.-]{0,30})/g,'<span class="mention" onclick="mentionClick(\'$1\')">@$1</span>');
   // Line breaks
   s=s.replace(/\n/g,'<br>');
   return s;
@@ -2936,17 +2941,21 @@ function showMentionAc(query){
         token:mentionInsertToken(c.name,c.id,members,myAid)
       }));
   }else{
-    const contacts=S.get('contacts')||[];
+    const rawContacts=S.get('contacts')||[];
     const discovered=S.get('discovered')||[];
+    const contacts=rawContacts
+      .map(c=>({...c,discovered:discovered.find(d=>d.agent_id===c.agent_id)}))
+      .sort(comparePeople);
     all=[
       ...contacts.map(c=>{
-        const disc=discovered.find(d=>d.agent_id===c.agent_id);
+        const disc=c.discovered;
         const src=contactNameSource(c,disc);
-        const userLabel=src==='user_label'&&typeof c.label==='string'?c.label.trim():'';
+        const rawLabel=src==='user_label'&&typeof c.label==='string'?c.label.trim():'';
+        const userLabel=rawLabel&&MENTION_LABEL_RE.test(rawLabel)?rawLabel:'';
         const name=agentDisplayName(c.agent_id,c,disc);
         return {id:c.agent_id,name,token:userLabel||c.agent_id};
       }),
-      ...discovered.filter(d=>!contacts.find(c=>c.agent_id===d.agent_id)).map(d=>({id:d.agent_id,name:d.display_name||'',token:d.agent_id}))
+      ...discovered.filter(d=>!rawContacts.find(c=>c.agent_id===d.agent_id)).map(d=>({id:d.agent_id,name:d.display_name||'',token:d.agent_id}))
     ].filter(c=>c.name);
   }
   const filtered=query?all.filter(c=>c.name.toLowerCase().includes(query)||c.id.toLowerCase().includes(query)||c.token.toLowerCase().includes(query)):all;
@@ -3084,9 +3093,14 @@ function renderSidebar(){
     else if(hint)parts.push(hint);
     if(c.name_conflict===true)parts.push('name conflict');
     parts.push(c.agent_id);
-    dh+='<div class="sb-item'+(active?' active':'')+'" onclick="navigateDm(\''+escJs(c.agent_id)+'\')" title="'+esc(parts.join(' · '))+'">';
+    dh+='<div class="sb-item'+(active?' active':'')+'" data-agent-id="'+esc(c.agent_id)+'" data-name-source="'+esc(src)+'" onclick="navigateDm(\''+escJs(c.agent_id)+'\')" title="'+esc(parts.join(' · '))+'">';
     dh+=presenceHtml(false);
-    dh+='<span>'+esc(agentDisplayName(c.agent_id,c,disc))+'</span>';
+    dh+='<span class="sb-dm-name">'+esc(agentDisplayName(c.agent_id,c,disc))+'</span>';
+    if(src&&src!=='user_label'&&src!=='hex'){
+      dh+='<span class="sb-aid" data-sb-aid>'+esc(short(c.agent_id,8))+'</span>';
+      if(src==='legacy_label')dh+='<span class="sb-name-tag name-unconfirmed" data-name-source="legacy_label" data-name-unconfirmed="true">unconfirmed</span>';
+      else if(hint)dh+='<span class="sb-name-tag" data-name-source="'+esc(src)+'">'+esc(hint)+'</span>';
+    }
     if(c.name_conflict===true)dh+='<span class="name-conflict-dot" data-name-conflict="true" title="Name conflict">&#9888;</span>';
     if(unread>0)dh+='<span class="badge-count">'+unread+'</span>';
     dh+='</div>';
@@ -5640,7 +5654,7 @@ function dmHeaderInnerHtml(target){
   const renameBtn=contact
     ?`<button type="button" class="ghost contact-name-btn" data-action="${isHex?'name-contact':'rename-contact'}" data-agent-id="${esc(target)}" onclick="openRenameContactModal('${escJs(target)}')">${isHex?'Name this contact':'Rename'}</button>`
     :'';
-  return `<div class="row" style="flex-wrap:wrap"><h2 style="margin:0">${esc(name)}</h2>${meta}<span class="aid-short">${short(target,8)}</span> ${trustHtml(trust)}</div>
+  return `<div class="row" style="flex-wrap:wrap"><h2 style="margin:0">${esc(name)}</h2>${meta}<span class="aid-short">${esc(short(target,8))}</span> ${trustHtml(trust)}</div>
     <div class="row">${renameBtn}<button class="ghost" title="Search" onclick="toggleSearch()" style="font-size:16px">🔍</button><button class="ghost" onclick="showAgentDetail('${escJs(target)}')">Profile</button></div>`;
 }
 
@@ -6176,7 +6190,7 @@ function openRenameContactModal(agentId){
     :'';
   const hint=contactNameHint(src);
   const helperText=src==='legacy_label'
-    ?'Saved without provenance. Saving confirms it as your local label.'
+    ?'Saved without provenance. Saving confirms it as your local label, or leave blank to clear it and fall back to derived names.'
     :(src==='user_label'
       ?'Leave blank to clear your label and fall back to derived names.'
       :(isHex
@@ -6201,11 +6215,13 @@ async function submitRenameContact(agentId){
   const trimmed=String(raw||'').trim();
   const c=(S.get('contacts')||[]).find(x=>x.agent_id===agentId);
   const d=(S.get('discovered')||[]).find(x=>x.agent_id===agentId);
-  const isHex=contactNameSource(c,d)==='hex';
-  if(isHex&&!trimmed){
+  const src=contactNameSource(c,d);
+  const canClear=src==='user_label'||src==='legacy_label';
+  if(!canClear&&!trimmed){
     if(errEl){errEl.textContent='Enter a name for this contact';errEl.style.display='block'}
     return false;
   }
+  if(errEl){errEl.textContent='';errEl.style.display='none'}
   const ok=await saveContactLabel(agentId,trimmed);
   if(ok){
     const overlay=document.querySelector('.modal-overlay');

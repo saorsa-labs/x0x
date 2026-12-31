@@ -5361,6 +5361,16 @@ const settle=async()=>{for(let i=0;i<20;i++)await Promise.resolve()};
     [ID_LEGACY_A,ID_USER_Z,ID_ADV_A,ID_CARD_B,ID_GROUP_C,ID_UNKNOWN_SRC,ID_OWN_M,ID_HEX_LOW],
     'comparePeople sorts user_label & legacy_label first, then other named contacts by name, then hex'
   );
+  assert.equal(
+    ctx.peopleSortRank({agent_id:mkId(0x20),label:'',display_name:'',name_source:'user_label'}),
+    2,
+    'malformed empty display_name with user_label sorts at rank 2'
+  );
+  assert.equal(
+    ctx.peopleSortRank({agent_id:mkId(0x21),label:'',display_name:'',name_source:'legacy_label'}),
+    2,
+    'malformed empty display_name with legacy_label sorts at rank 2'
+  );
 
   // 2. People rows: buttons, hints, unconfirmed mark, conflict mark, qualifier, and spoof resistance.
   S.set('view','people');
@@ -5403,11 +5413,35 @@ const settle=async()=>{for(let i=0;i<20;i++)await Promise.resolve()};
   const unkRowSlice=rowHtml(ID_UNKNOWN_SRC);
   assert(unkRowSlice.includes('DeltaFuture')&&unkRowSlice.includes('>Rename</button>'),'unknown name_source renders gracefully with Rename button');
 
-  // 3. Sidebar uses display_name from GET /contacts and conflict indicator.
+  // 3. Sidebar uses display_name from GET /contacts and visibly distinguishes non-user_label/non-hex contacts (outside title).
   ctx.renderSidebar();
   const sbHtml=getEl('sb-dms').innerHTML;
   assert(sbHtml.includes('AaronAdv')&&sbHtml.includes('CarolGroup')&&sbHtml.includes('studio · 07070707'),'sidebar renders derived display_name values');
   assert(sbHtml.includes('name-conflict-dot'),'sidebar marks conflicting contact');
+  const sbVisible=aid=>{
+    const start=sbHtml.indexOf(`data-agent-id="${aid}"`);
+    assert(start>=0,'sidebar item exists for '+aid);
+    const openEnd=sbHtml.indexOf('>',start);
+    const close=sbHtml.indexOf('</div>',openEnd);
+    assert(openEnd>start&&close>openEnd,'sidebar item markup well-formed for '+aid);
+    return sbHtml.slice(openEnd+1,close);
+  };
+  const sbUserVis=sbVisible(ID_USER_Z);
+  assert(sbUserVis.includes('Zara')&&!sbUserVis.includes('sb-aid')&&!sbUserVis.includes('self-named')&&!sbUserVis.includes('unconfirmed')&&!sbUserVis.includes(ID_USER_Z.slice(0,8)),'sidebar user_label row stays clean without claim tag or short ID');
+  const sbHexVis=sbVisible(ID_HEX_LOW);
+  assert(sbHexVis.includes(ID_HEX_LOW.slice(0,8))&&!sbHexVis.includes('sb-aid'),'sidebar hex row does not duplicate short ID');
+  const sbAdvVis=sbVisible(ID_ADV_A);
+  assert(sbAdvVis.includes('AaronAdv')&&sbAdvVis.includes(ID_ADV_A.slice(0,8)+'…')&&sbAdvVis.includes('self-named')&&sbAdvVis.includes('name-conflict-dot'),'sidebar advertised row visibly shows short ID, self-named hint, and conflict mark outside title');
+  const sbCardVis=sbVisible(ID_CARD_B);
+  assert(sbCardVis.includes('BethCard')&&sbCardVis.includes(ID_CARD_B.slice(0,8)+'…')&&sbCardVis.includes('self-named'),'sidebar card row visibly shows short ID and self-named hint');
+  const sbGroupVis=sbVisible(ID_GROUP_C);
+  assert(sbGroupVis.includes('CarolGroup')&&sbGroupVis.includes(ID_GROUP_C.slice(0,8)+'…')&&sbGroupVis.includes('named in group'),'sidebar group row visibly shows short ID and named in group hint');
+  const sbOwnVis=sbVisible(ID_OWN_M);
+  assert(sbOwnVis.includes('studio · 07070707')&&sbOwnVis.includes(ID_OWN_M.slice(0,8)+'…')&&sbOwnVis.includes('own machine'),'sidebar own_machine row visibly shows short ID and own machine hint');
+  const sbLegacyVis=sbVisible(ID_LEGACY_A);
+  assert(sbLegacyVis.includes('AlanLegacy')&&sbLegacyVis.includes(ID_LEGACY_A.slice(0,8)+'…')&&sbLegacyVis.includes('unconfirmed')&&sbLegacyVis.includes('data-name-unconfirmed="true"'),'sidebar legacy_label row visibly shows short ID and unconfirmed mark outside title');
+  const sbUnkVis=sbVisible(ID_UNKNOWN_SRC);
+  assert(sbUnkVis.includes('DeltaFuture')&&sbUnkVis.includes(ID_UNKNOWN_SRC.slice(0,8)+'…'),'sidebar unknown name_source row visibly shows short ID');
 
   // 4. DM header: contact uses derived display_name + meta; non-contact STILL shows rosterNameCache.
   S.set('view','dm');
@@ -5464,7 +5498,7 @@ const settle=async()=>{for(let i=0;i<20;i++)await Promise.resolve()};
   assert.equal(toasts.length,1,'second machine observation toasts');
   assert(toasts[0].msg.startsWith('AaronAdv seen on new machine:'),'new-machine toast uses derived display_name');
 
-  // 9. Names are never identifiers: @mention click & autocomplete keep user_label or carry agent_id.
+  // 9. Names are never identifiers: @mention click, renderMd, and autocomplete keep user_label or carry full 64-hex agent_id.
   S.set('contacts',contacts);
   const clickedDetails=[];
   ctx.showAgentDetail=aid=>clickedDetails.push(aid);
@@ -5484,6 +5518,26 @@ const settle=async()=>{for(let i=0;i<20;i++)await Promise.resolve()};
   assert(acEl.innerHTML.includes(`data-token="Zara"`),'mention autocomplete keeps user_label token');
   assert(acEl.innerHTML.includes(`data-token="${ID_ADV_A}"`)&&!acEl.innerHTML.includes(`data-token="AaronAdv"`),'mention autocomplete carries agent_id for advertised contact');
   assert(acEl.innerHTML.includes(`data-token="${ID_CARD_B}"`)&&!acEl.innerHTML.includes(`data-token="BethCard"`),'mention autocomplete carries agent_id for card contact');
+
+  // Rendered @<64-hex agent_id> mention must survive renderMd without truncation and resolve on mentionClick.
+  const renderedMentionHtml=ctx.renderMd(`Ping @${ID_ADV_A} and @Zara please`);
+  assert(renderedMentionHtml.includes(`>@${ID_ADV_A}</span>`),'renderMd keeps full 64-hex agent_id mention intact');
+  const renderedMentionArgs=Array.from(renderedMentionHtml.matchAll(/onclick="mentionClick\('([^']+)'\)"/g),m=>m[1]);
+  assert.deepEqual(renderedMentionArgs,[ID_ADV_A,'Zara'],'renderMd emits full 64-hex agent_id and user_label to mentionClick');
+  clickedDetails.length=0;
+  renderedMentionArgs.forEach(arg=>ctx.mentionClick(arg));
+  assert.deepEqual(clickedDetails,[ID_ADV_A,ID_USER_Z],'clicking rendered mentions resolves both 64-hex agent_id and user_label');
+
+  // DM autocomplete sorts contacts with comparePeople so leading hex contacts never crowd out labelled ones.
+  const manyHexContacts=Array.from({length:12},(_,i)=>{
+    const aid=(0x40+i).toString(16).padStart(2,'0').repeat(32);
+    return {agent_id:aid,label:'',trust_level:'known',identity_type:'Known',machines:[],display_name:aid.slice(0,8),name_source:'hex',name_conflict:false};
+  });
+  S.set('contacts',[...manyHexContacts,...contacts]);
+  ctx.showMentionAc('');
+  assert(acEl.innerHTML.includes(`data-token="Zara"`),'labelled contact stays in DM autocomplete top 10 despite leading hex contacts');
+  assert(acEl.innerHTML.includes(`data-token="${ID_ADV_A}"`),'named contact stays in DM autocomplete top 10 despite leading hex contacts');
+  S.set('contacts',contacts);
 
   // 10. Older daemon fallback (no display_name, no name_source).
   const oldContacts=[
@@ -5574,7 +5628,11 @@ function makeEl(id=''){
 
   const HEX_ID='ab'.repeat(32);
   const LEGACY_ID='cd'.repeat(32);
+  const CARD_ID='12'.repeat(32);
+  const ADV_ID='34'.repeat(32);
   const XSS_ID='ef'.repeat(32);
+  const XSS_USER_ID='de'.repeat(32);
+  const XSS_SRC_ID='fa'.repeat(32);
   S.set('agentId','00'.repeat(32));
   S.set('groups',[]);
   S.set('discovered',[]);
@@ -5590,6 +5648,16 @@ function makeEl(id=''){
       agent_id:LEGACY_ID,label:'OldBenName',trust_level:'Known',identity_type:'Trusted',
       machines:[{machine_id:'mach-leg-1',pinned:false}],
       display_name:'OldBenName',name_source:'legacy_label',name_conflict:true,
+    }],
+    [CARD_ID,{
+      agent_id:CARD_ID,label:'CardPeer',trust_level:'Known',identity_type:'Known',
+      machines:[],
+      display_name:'CardPeer',name_source:'card',name_conflict:false,
+    }],
+    [ADV_ID,{
+      agent_id:ADV_ID,label:'',trust_level:'Known',identity_type:'Known',
+      machines:[],
+      display_name:'AdvPeer',name_source:'advertised',name_conflict:false,
     }],
   ]);
   const apiCalls=[];
@@ -5626,7 +5694,7 @@ function makeEl(id=''){
   await ctx.pollContacts();
   assert(getEl('people-list').innerHTML.includes(`data-action="name-contact" data-agent-id="${HEX_ID}"`),'initial hex row has Name this contact');
 
-  // 1. Blank submit on hex modal is rejected client-side without calling API.
+  // 1. Blank submit on hex, card, and advertised modals is rejected client-side without calling PATCH.
   ctx.openRenameContactModal(HEX_ID);
   assert(bodyEl.children.length===1&&bodyEl.children[0].innerHTML.includes('Name this contact'),'modal opens for hex contact');
   getEl('modal-contact-label').value='   ';
@@ -5635,6 +5703,27 @@ function makeEl(id=''){
   assert.equal(blankOk,false,'blank name on hex contact is rejected');
   assert.equal(apiCalls.length,0,'blank hex submit does not call API');
   assert.equal(getEl('modal-rename-error').style.display,'block','validation error shown');
+
+  ctx.openRenameContactModal(CARD_ID);
+  const cardModalHtml=bodyEl.children[bodyEl.children.length-1].innerHTML;
+  assert(cardModalHtml.includes('value=""')&&cardModalHtml.includes('placeholder="CardPeer"'),'card modal opens empty with current name as placeholder');
+  getEl('modal-contact-label').value='   ';
+  getEl('modal-rename-error').style.display='none';
+  apiCalls.length=0;
+  const blankCardOk=await ctx.submitRenameContact(CARD_ID);
+  assert.equal(blankCardOk,false,'blank submit on card contact is rejected client-side');
+  assert.equal(apiCalls.length,0,'blank card submit does not call PATCH and preserves card label');
+  assert.equal(getEl('modal-rename-error').style.display,'block','card blank submit shows validation error');
+  assert.equal(backendContacts.get(CARD_ID).label,'CardPeer','card label remains intact');
+
+  ctx.openRenameContactModal(ADV_ID);
+  getEl('modal-contact-label').value='';
+  getEl('modal-rename-error').style.display='none';
+  apiCalls.length=0;
+  const blankAdvOk=await ctx.submitRenameContact(ADV_ID);
+  assert.equal(blankAdvOk,false,'blank submit on advertised contact is rejected client-side');
+  assert.equal(apiCalls.length,0,'blank advertised submit does not call PATCH');
+  assert.equal(getEl('modal-rename-error').style.display,'block','advertised blank submit shows validation error');
 
   // 2. Saving through PATCH keeps trust, machines, and identity type; never uses POST.
   getEl('modal-contact-label').value='Alice Named';
@@ -5658,6 +5747,7 @@ function makeEl(id=''){
   ctx.openRenameContactModal(LEGACY_ID);
   const legacyModalHtml=bodyEl.children[bodyEl.children.length-1].innerHTML;
   assert(legacyModalHtml.includes('value="OldBenName"'),'legacy_label modal pre-fills existing label');
+  assert(legacyModalHtml.includes('leave blank to clear'),'legacy_label modal helper text clarifies leaving blank clears the label');
   getEl('modal-contact-label').value='OldBenName';
   const legacyOk=await ctx.submitRenameContact(LEGACY_ID);
   assert.equal(legacyOk,true,'confirming legacy label succeeds');
@@ -5669,14 +5759,16 @@ function makeEl(id=''){
   assert.equal(updatedLegacy.machines.length,1,'PATCH preserves legacy contact machines');
   assert(!getEl('people-list').innerHTML.includes('data-name-unconfirmed="true"'),'unconfirmed badge disappears after confirmation');
 
-  // 4. Clearing a user_label sends PATCH {label:""} and falls back cleanly,
-  //    updating open DM header and open agent detail panel live.
+  // 4. Clearing a user_label via blank Rename modal submit sends PATCH {label:""}
+  //    and falls back cleanly, updating open DM header and open agent detail panel live.
   S.set('view','dm');
   S.set('dmTarget',HEX_ID);
   S.set('detailType','agent');
   S.set('detailData',{agentId:HEX_ID});
   apiCalls.length=0;
-  const clearOk=await ctx.saveContactLabel(HEX_ID,'');
+  ctx.openRenameContactModal(HEX_ID);
+  getEl('modal-contact-label').value='';
+  const clearOk=await ctx.submitRenameContact(HEX_ID);
   assert.equal(clearOk,true);
   assert.equal(apiCalls[0].method,'PATCH');
   assert.deepEqual(apiCalls[0].body,{label:''});
@@ -5737,7 +5829,56 @@ function makeEl(id=''){
 
   ctx.openRenameContactModal(XSS_ID);
   const xssModal=bodyEl.children[bodyEl.children.length-1].innerHTML;
-  assert(!xssModal.includes('<img src=x')&&!xssModal.includes('<script>'),'Rename modal escapes hostile contact name');
+  assert(!xssModal.includes('<img src=x')&&!xssModal.includes('<script>')&&!xssModal.includes('onerror="evil(1)"'),'Rename modal escapes hostile advertised contact name');
+
+  // Hostile user_label prefill in value="..." must escape quotes and tags cleanly.
+  const xssUserContact={
+    agent_id:XSS_USER_ID,
+    label:evilName,
+    trust_level:'trusted',
+    identity_type:'Trusted',
+    machines:[],
+    display_name:evilName,
+    name_source:'user_label',
+    name_conflict:false,
+  };
+  const evilSrc='"><svg onload="evil(3)">';
+  const xssSrcContact={
+    agent_id:XSS_SRC_ID,
+    label:'',
+    trust_level:'known',
+    identity_type:'Known',
+    machines:[],
+    display_name:'HostileSourcePeer',
+    name_source:evilSrc,
+    name_conflict:false,
+  };
+  S.set('contacts',[xssContact,xssUserContact,xssSrcContact]);
+
+  ctx.openRenameContactModal(XSS_USER_ID);
+  const xssUserModal=bodyEl.children[bodyEl.children.length-1].innerHTML;
+  assert(!xssUserModal.includes('<img src=x')&&!xssUserModal.includes('onerror="evil(1)"'),'Rename modal escapes hostile user_label prefill attribute');
+  assert(xssUserModal.includes('value="&lt;img src=x onerror=&quot;evil(1)&quot;&gt;"'),'Rename modal keeps escaped hostile user_label in value attribute');
+
+  S.set('view','people');
+  getEl('people-list')._lastPeopleHtml='';
+  ctx.renderPeopleList();
+  const xssSrcPeople=getEl('people-list').innerHTML;
+  assert(!xssSrcPeople.includes('<svg onload=')&&!xssSrcPeople.includes('onload="evil(3)"'),'People row escapes hostile unknown name_source');
+  assert(xssSrcPeople.includes('data-name-source="&quot;&gt;&lt;svg onload=&quot;evil(3)&quot;&gt;"'),'People row preserves escaped hostile name_source attribute');
+
+  ctx.renderSidebar();
+  const xssSrcSb=getEl('sb-dms').innerHTML;
+  assert(!xssSrcSb.includes('<svg onload=')&&!xssSrcSb.includes('onload="evil(3)"'),'Sidebar escapes hostile unknown name_source');
+
+  S.set('view','dm');
+  S.set('dmTarget',XSS_SRC_ID);
+  const xssSrcDm=ctx.renderDm();
+  assert(!xssSrcDm.includes('<svg onload=')&&!xssSrcDm.includes('onload="evil(3)"'),'DM header escapes hostile unknown name_source');
+
+  const srcDetailEl=makeEl('detail-content');
+  ctx.renderAgentDetail(srcDetailEl,{agentId:XSS_SRC_ID,contact:xssSrcContact,disc:null});
+  assert(!srcDetailEl.innerHTML.includes('<svg onload=')&&!srcDetailEl.innerHTML.includes('onload="evil(3)"'),'Agent detail escapes hostile unknown name_source');
 
   console.log('PASS gui_contacts_autoname_patch_save_and_escaping');
 })().catch(e=>{console.error(e);process.exit(1)});
