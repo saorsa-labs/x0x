@@ -568,10 +568,137 @@ pub(crate) fn resolve_start_config_handover(
     }
 }
 
+/// Check whether the daemon's local socket / named pipe is ready in `instance_dir`
+/// and return a user-facing warning when it is missing, too long, or unusable.
+pub(crate) fn local_endpoint_warning(
+    instance_dir: &Path,
+    name: Option<&str>,
+    older_x0xd_version: Option<&str>,
+) -> Option<String> {
+    use x0x_api::local_endpoint::{local_api_endpoint, LocalEndpoint, LocalSocketError};
+
+    let fix_hint = if let Some(old_ver) = older_x0xd_version {
+        format!("Install a matching x0xd (found x0xd {old_ver}) and restart it")
+    } else if let Some(n) = name {
+        format!("Restart with: x0x --name {n} restart")
+    } else {
+        "Restart with: x0x restart".to_string()
+    };
+    match local_api_endpoint(instance_dir) {
+        Err(LocalSocketError::PathTooLong { path }) => Some(format!(
+            "warning: {} is too long for a Unix socket; local CLI commands will refuse it. \
+             Use a shorter data directory or instance name, or --api with X0X_API_TOKEN \
+             (see x0xd.log in {})",
+            path.display(),
+            instance_dir.display()
+        )),
+        Err(err) => Some(format!(
+            "warning: local API unavailable ({err}); see x0xd.log in {}",
+            instance_dir.display()
+        )),
+        Ok(LocalEndpoint::Unix(sock)) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileTypeExt;
+                match std::fs::symlink_metadata(&sock) {
+                    Ok(meta) if meta.file_type().is_socket() => {
+                        if let Some(parent) = sock.parent() {
+                            if let Err(err) =
+                                x0x_api::local_endpoint::verify_client_socket_dir(parent)
+                            {
+                                return Some(format!(
+                                    "warning: local API directory check failed ({err}); see x0xd.log in {}",
+                                    instance_dir.display()
+                                ));
+                            }
+                        }
+                        None
+                    }
+                    Ok(_) => Some(format!(
+                        "warning: local API path {} is not a socket; see x0xd.log in {}",
+                        sock.display(),
+                        instance_dir.display()
+                    )),
+                    Err(_) => Some(format!(
+                        "warning: no local API at {} (an older x0xd may be running, or x0xd could not create it). \
+                         {fix_hint}, or see x0xd.log in {}",
+                        sock.display(),
+                        instance_dir.display()
+                    )),
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (sock, fix_hint);
+                None
+            }
+        }
+        Ok(LocalEndpoint::Pipe(pipe_name)) => {
+            #[cfg(windows)]
+            {
+                const ERROR_FILE_NOT_FOUND: i32 = 2;
+                const ERROR_PIPE_BUSY: i32 = 231;
+                match tokio::net::windows::named_pipe::ClientOptions::new()
+                    .read(true)
+                    .write(true)
+                    .security_qos_flags(x0x_api::local_endpoint::WINDOWS_PIPE_SECURITY_ANONYMOUS)
+                    .open(&pipe_name)
+                {
+                    Ok(_) => None,
+                    Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => None,
+                    Err(e)
+                        if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND)
+                            || e.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        Some(format!(
+                            "warning: no local API at {pipe_name} (an older x0xd may be running, or x0xd could not create it). \
+                             {fix_hint}, or see x0xd.log in {}",
+                            instance_dir.display()
+                        ))
+                    }
+                    Err(e) => Some(format!(
+                        "warning: local API pipe {pipe_name} check failed ({e}); see x0xd.log in {}",
+                        instance_dir.display()
+                    )),
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (pipe_name, fix_hint);
+                None
+            }
+        }
+    }
+}
+
+async fn warn_if_local_endpoint_unavailable(instance_dir: &Path, name: Option<&str>) {
+    if local_endpoint_warning(instance_dir, name, None).is_some() {
+        let older = crate::cli::commands::lifecycle::older_installed_x0xd_version().await;
+        if let Some(warning) = local_endpoint_warning(instance_dir, name, older.as_deref()) {
+            eprintln!("{warning}");
+        }
+    }
+}
+
+fn resolve_start_instance_dir(name: Option<&str>, config: Option<&Path>) -> PathBuf {
+    let cfg_text = config.and_then(|p| std::fs::read_to_string(p).ok());
+    if let Some(ref text) = cfg_text {
+        if let Ok(parsed) = toml::from_str::<toml::Table>(text) {
+            if let Some(dir) = parsed.get("data_dir").and_then(|v| v.as_str()) {
+                if !dir.is_empty() {
+                    return PathBuf::from(dir);
+                }
+            }
+        }
+    }
+    resolve_instance_data_dir(name)
+}
+
 /// `x0x start` — spawn x0xd as a background process.
 pub async fn start(name: Option<&str>, config: Option<&Path>, foreground: bool) -> Result<()> {
     // Find x0xd binary: same directory as x0x, then PATH.
     let x0xd_path = find_x0xd()?;
+    let start_instance_dir = resolve_start_instance_dir(name, config);
 
     if !foreground {
         let cfg_text = config.and_then(|p| std::fs::read_to_string(p).ok());
@@ -606,6 +733,7 @@ pub async fn start(name: Option<&str>, config: Option<&Path>, foreground: bool) 
                 if handover == SupervisorHandover::AlreadyRunning {
                     if let Some(base_url) = reachable_base_url(eff).await? {
                         println!("Daemon already running at {base_url}");
+                        warn_if_local_endpoint_unavailable(&instance_dir, eff).await;
                         return Ok(());
                     }
                 }
@@ -621,6 +749,7 @@ pub async fn start(name: Option<&str>, config: Option<&Path>, foreground: bool) 
 
     if let Some(base_url) = reachable_base_url(name).await? {
         println!("Daemon already running at {base_url}");
+        warn_if_local_endpoint_unavailable(&start_instance_dir, name).await;
         return Ok(());
     }
 
@@ -650,11 +779,13 @@ pub async fn start(name: Option<&str>, config: Option<&Path>, foreground: bool) 
         tokio::time::sleep(Duration::from_millis(100)).await;
         if let Some(base_url) = reachable_base_url(name).await? {
             println!("Daemon started at {base_url}");
+            warn_if_local_endpoint_unavailable(&start_instance_dir, name).await;
             return Ok(());
         }
         if let Some(status) = child.try_wait().context("failed to poll x0xd status")? {
             if let Some(base_url) = reachable_base_url(name).await? {
                 println!("Daemon started at {base_url}");
+                warn_if_local_endpoint_unavailable(&start_instance_dir, name).await;
                 return Ok(());
             }
             anyhow::bail!(early_exit_startup_error(status));
@@ -664,6 +795,7 @@ pub async fn start(name: Option<&str>, config: Option<&Path>, foreground: bool) 
     if let Some(status) = child.try_wait().context("failed to poll x0xd status")? {
         if let Some(base_url) = reachable_base_url(name).await? {
             println!("Daemon started at {base_url}");
+            warn_if_local_endpoint_unavailable(&start_instance_dir, name).await;
             return Ok(());
         }
         anyhow::bail!(early_exit_startup_error(status));
@@ -680,10 +812,14 @@ async fn wait_for_supervised_reachable(
     instance_dir: &Path,
     verb: &str,
 ) -> Result<()> {
-    wait_for_supervised_reachable_with(name, verb, 150, || {
+    let res = wait_for_supervised_reachable_with(name, verb, 150, || {
         live_instance_x0xd_pid(instance_dir).is_some() || installed_supervisor_active(name)
     })
-    .await
+    .await;
+    if res.is_ok() {
+        warn_if_local_endpoint_unavailable(instance_dir, name).await;
+    }
+    res
 }
 
 /// Poll for a reachable daemon `polls` times, 100 ms apart. After that, a
@@ -2234,6 +2370,7 @@ pub(crate) fn decide_linux_restart(
 }
 
 async fn spawn_background_and_wait_restarted(name: Option<&str>) -> Result<()> {
+    let instance_dir = resolve_instance_data_dir(name);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
         let mut child = spawn_background(name, None)?;
@@ -2241,11 +2378,13 @@ async fn spawn_background_and_wait_restarted(name: Option<&str>) -> Result<()> {
             tokio::time::sleep(Duration::from_millis(100)).await;
             if let Some(base_url) = reachable_base_url(name).await? {
                 println!("Daemon restarted at {base_url}");
+                warn_if_local_endpoint_unavailable(&instance_dir, name).await;
                 return Ok(());
             }
             if let Some(status) = child.try_wait().context("failed to poll x0xd status")? {
                 if let Some(base_url) = reachable_base_url(name).await? {
                     println!("Daemon restarted at {base_url}");
+                    warn_if_local_endpoint_unavailable(&instance_dir, name).await;
                     return Ok(());
                 }
                 if std::time::Instant::now() + Duration::from_millis(500) < deadline {
@@ -2258,6 +2397,7 @@ async fn spawn_background_and_wait_restarted(name: Option<&str>) -> Result<()> {
         if std::time::Instant::now() >= deadline {
             if let Some(base_url) = reachable_base_url(name).await? {
                 println!("Daemon restarted at {base_url}");
+                warn_if_local_endpoint_unavailable(&instance_dir, name).await;
                 return Ok(());
             }
             let fallback_url = discovered_base_url(name)?
@@ -2376,6 +2516,7 @@ pub async fn restart(name: Option<&str>) -> Result<()> {
             for _ in 0..150 {
                 if let Some(base_url) = reachable_base_url(name).await? {
                     println!("Daemon restarted at {base_url}");
+                    warn_if_local_endpoint_unavailable(&instance_dir, name).await;
                     return Ok(());
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2642,6 +2783,8 @@ impl DoctorCheck {
 pub(crate) struct DoctorReport {
     pub(crate) ok: bool,
     pub(crate) connectivity: DoctorCheck,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) local_api: Option<DoctorCheck>,
     pub(crate) key_health: DoctorCheck,
     pub(crate) store_integrity: DoctorCheck,
     pub(crate) upgrade: DoctorCheck,
@@ -2652,24 +2795,30 @@ pub(crate) struct DoctorReport {
 impl DoctorReport {
     fn from_checks(
         connectivity: DoctorCheck,
+        local_api: Option<DoctorCheck>,
         key_health: DoctorCheck,
         store_integrity: DoctorCheck,
         upgrade: DoctorCheck,
         supervisor: DoctorCheck,
         secret_files: DoctorCheck,
     ) -> Self {
-        let ok = ![
-            &connectivity,
-            &key_health,
-            &store_integrity,
-            &upgrade,
-            &supervisor,
-        ]
-        .iter()
-        .any(|c| c.status == DoctorCheckStatus::Fail);
+        let local_api_failed = local_api
+            .as_ref()
+            .is_some_and(|c| c.status == DoctorCheckStatus::Fail);
+        let ok = !local_api_failed
+            && ![
+                &connectivity,
+                &key_health,
+                &store_integrity,
+                &upgrade,
+                &supervisor,
+            ]
+            .iter()
+            .any(|c| c.status == DoctorCheckStatus::Fail);
         Self {
             ok,
             connectivity,
+            local_api,
             key_health,
             store_integrity,
             upgrade,
@@ -2684,6 +2833,50 @@ impl DoctorReport {
     }
 }
 
+/// Detect the local-API mismatch finding (`api.port` present, local socket/pipe
+/// absent or refused) so `x0x doctor` reports it distinctly alongside the full
+/// diagnostic report.
+async fn check_local_api_finding(
+    instance_dir: Option<&Path>,
+    health: &Result<serde_json::Value>,
+) -> Option<DoctorCheck> {
+    let dir = instance_dir?;
+    if let Err(err) = health {
+        if let Some(lse) = x0x_client::local_socket_error_in(err) {
+            let instance = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(instance_of_data_dir);
+            let (name, used_data_dir) = match instance {
+                Some(n) => (n, false),
+                None => (None, true),
+            };
+            let older_ver = if matches!(lse, x0x_client::LocalSocketError::Missing { .. }) {
+                crate::cli::commands::lifecycle::older_installed_x0xd_version().await
+            } else {
+                None
+            };
+            let port_present = dir.join("api.port").is_file();
+            let summary = match lse {
+                x0x_client::LocalSocketError::Missing { endpoint, .. } if port_present => {
+                    let hint = lse.format_for_cli(name, used_data_dir, older_ver.as_deref());
+                    format!("api.port present, socket absent ({endpoint}): {hint}")
+                }
+                _ => lse.format_for_cli(name, used_data_dir, older_ver.as_deref()),
+            };
+            return Some(DoctorCheck::fail_with(
+                summary,
+                serde_json::json!({
+                    "api_port_present": port_present,
+                    "data_dir": dir,
+                    "error": lse.to_string(),
+                }),
+            ));
+        }
+    }
+    None
+}
+
 /// Collect the doctor checks against a live (or mock) daemon.
 ///
 /// `health` is doctor's single `/health` fetch (shared with the #1354
@@ -2694,6 +2887,7 @@ pub(crate) async fn collect_doctor_report(
     health: &Result<serde_json::Value>,
 ) -> DoctorReport {
     let connectivity = check_connectivity(health);
+    let local_api = check_local_api_finding(client.instance_dir(), health).await;
     let daemon_up = connectivity.status != DoctorCheckStatus::Fail;
 
     let key_health = if daemon_up {
@@ -2717,6 +2911,7 @@ pub(crate) async fn collect_doctor_report(
 
     DoctorReport::from_checks(
         connectivity,
+        local_api,
         key_health,
         store_integrity,
         upgrade,
@@ -3333,14 +3528,18 @@ fn check_secret_files_in(data_dir: &Path, identity_dir: Option<&Path>) -> Doctor
 
 fn write_doctor_text(report: &DoctorReport, out: &mut dyn Write) -> Result<()> {
     writeln!(out, "Running diagnostics...\n")?;
-    for (name, check) in [
-        ("Connectivity", &report.connectivity),
+    let mut rows: Vec<(&str, &DoctorCheck)> = vec![("Connectivity", &report.connectivity)];
+    if let Some(ref local_api) = report.local_api {
+        rows.push(("Local API", local_api));
+    }
+    rows.extend([
         ("Key health", &report.key_health),
         ("Store integrity", &report.store_integrity),
         ("Upgrade", &report.upgrade),
         ("Supervisor", &report.supervisor),
         ("Secret files", &report.secret_files),
-    ] {
+    ]);
+    for (name, check) in rows {
         let label = match check.status {
             DoctorCheckStatus::Ok => "OK",
             DoctorCheckStatus::Warn => "WARN",
@@ -3365,6 +3564,7 @@ pub(crate) fn unreachable_doctor_report(detail: impl Into<String>) -> DoctorRepo
     let detail = detail.into();
     DoctorReport::from_checks(
         DoctorCheck::fail(detail),
+        None,
         DoctorCheck::fail("skipped: daemon unreachable"),
         DoctorCheck::fail("skipped: daemon unreachable"),
         DoctorCheck::fail("skipped: daemon unreachable"),

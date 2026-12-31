@@ -17,6 +17,8 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
@@ -117,8 +119,85 @@ fn serve(mut stream: TcpStream, require_auth: bool, sink: &Mutex<Vec<Seen>>) -> 
     !refused && bare_path == "/shutdown"
 }
 
+fn serve_unix(mut stream: UnixStream, require_auth: bool, sink: &Mutex<Vec<Seen>>) -> bool {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines = text.split("\r\n");
+    let path = lines
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .unwrap_or("")
+        .to_string();
+    let auth = lines.take_while(|l| !l.is_empty()).find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim()
+            .eq_ignore_ascii_case("authorization")
+            .then(|| v.trim().to_string())
+    });
+    sink.lock().expect("mock lock").push(Seen {
+        path: path.clone(),
+        auth: auth.clone(),
+    });
+    let bare_path = path.split('?').next().unwrap_or("");
+    let refused = require_auth && auth.is_none() && bare_path != "/health";
+    let (code, body) = if refused {
+        (
+            "401 Unauthorized",
+            "{\"ok\":false,\"error\":\"unauthorized\"}",
+        )
+    } else {
+        ("200 OK", "{\"ok\":true,\"status\":\"ok\"}")
+    };
+    let resp = format!(
+        "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+    !refused && bare_path == "/shutdown"
+}
+
+struct UnixMock {
+    seen: Arc<Mutex<Vec<Seen>>>,
+}
+
+impl UnixMock {
+    fn start(instance_dir: &Path, require_auth: bool) -> Self {
+        let sock = instance_dir.join("api.sock");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).expect("bind unix mock");
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                if serve_unix(stream, require_auth, &sink) {
+                    break;
+                }
+            }
+        });
+        Self { seen }
+    }
+
+    fn requests(&self) -> Vec<Seen> {
+        self.seen.lock().expect("mock lock").clone()
+    }
+}
+
 /// Scratch home holding a default and a named local instance, each with a
-/// port file and an \`api-token\`.
+/// port file and an `api-token`.
 struct Scratch {
     _dir: tempfile::TempDir,
     home: PathBuf,
@@ -127,8 +206,11 @@ struct Scratch {
 
 impl Scratch {
     fn new(local_port_target: &str) -> Self {
-        let dir = tempfile::tempdir().expect("scratch");
-        let home = dir.path().join("home");
+        let dir = tempfile::Builder::new()
+            .prefix("x0x")
+            .tempdir_in("/tmp")
+            .unwrap_or_else(|_| tempfile::tempdir().expect("scratch"));
+        let home = dir.path().join("h");
         let data_base = if cfg!(target_os = "macos") {
             home.join("Library").join("Application Support")
         } else {
@@ -323,10 +405,13 @@ fn api_override_without_token_still_reaches_auth_exempt_endpoints() {
 
 #[test]
 fn without_api_override_local_token_file_is_still_used() {
-    let mock = Mock::start(false);
-    let scratch = Scratch::new(&mock.addr);
+    let tcp_trap = Mock::start(false);
+    let scratch = Scratch::new(&tcp_trap.addr);
+    let default_sock = UnixMock::start(&scratch.data_base.join("x0x"), false);
+    let alice_sock = UnixMock::start(&scratch.data_base.join("x0x-alice"), false);
+
     let out = scratch.run(&["--json", "agent"], None);
-    let seen = mock.requests();
+    let seen = default_sock.requests();
     assert!(out.status.success(), "{}", text(&out));
     let agent: Vec<_> = seen
         .iter()
@@ -343,21 +428,39 @@ fn without_api_override_local_token_file_is_still_used() {
 
     let out = scratch.run(&["--name", "alice", "--json", "agent"], None);
     assert!(out.status.success(), "{}", text(&out));
-    let seen = mock.requests();
+    let seen = alice_sock.requests();
     assert!(
         seen.iter()
             .any(|s| s.auth.as_deref() == Some(format!("Bearer {NAMED_SECRET}").as_str())),
         "named instance must still read its own api-token: {seen:?}"
     );
+    assert!(
+        tcp_trap.requests().is_empty(),
+        "local CLI requests must use the Unix socket, not TCP: {:?}",
+        tcp_trap.requests()
+    );
 }
 
 #[test]
 fn restart_without_api_override_authenticates_shutdown_with_local_token() {
-    use std::os::unix::fs::PermissionsExt;
-
     for (name, secret) in [(None, LOCAL_SECRET), (Some("alice"), NAMED_SECRET)] {
-        let mock = Mock::start(true);
-        let scratch = Scratch::new(&mock.addr);
+        let tcp_trap = Mock::start(true);
+        let scratch = Scratch::new(&tcp_trap.addr);
+        let instance_dir = match name {
+            Some(n) => scratch.data_base.join(format!("x0x-{n}")),
+            None => scratch.data_base.join("x0x"),
+        };
+        let sock_mock = UnixMock::start(&instance_dir, true);
+
+        // Hold instance.lock so handover sees a live daemon in this directory.
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(instance_dir.join("instance.lock"))
+            .expect("open lock");
+        lock_file.lock().expect("lock instance.lock");
 
         // `restart` starts the `x0xd` next to its own executable. Run a
         // renamed copy beside a stub so that no real daemon starts.
@@ -387,12 +490,16 @@ fn restart_without_api_override_authenticates_shutdown_with_local_token() {
 
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         let shutdown = loop {
-            let found = mock.requests().into_iter().find(|s| s.path == "/shutdown");
+            let found = sock_mock
+                .requests()
+                .into_iter()
+                .find(|s| s.path == "/shutdown");
             if found.is_some() || std::time::Instant::now() >= deadline {
                 break found;
             }
             thread::sleep(Duration::from_millis(20));
         };
+        drop(lock_file);
         let _ = child.kill();
         let _ = child.wait();
 
@@ -401,6 +508,10 @@ fn restart_without_api_override_authenticates_shutdown_with_local_token() {
             shutdown.auth.as_deref(),
             Some(format!("Bearer {secret}").as_str()),
             "instance {name:?}"
+        );
+        assert!(
+            tcp_trap.requests().is_empty(),
+            "local restart shutdown must use the Unix socket, not TCP"
         );
     }
 }

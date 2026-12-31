@@ -601,7 +601,7 @@ fn preprocess_cli_args(
     before_help = render_root_before_help(false),
 )]
 struct Cli {
-    /// Named instance to target (reads port + token from that instance's data dir).
+    /// Named instance to target (connects over that instance's local socket/pipe with its token).
     //
     // The clap field id MUST stay distinct from any subcommand's `name`
     // argument: a shared id collides under `global = true` and the
@@ -612,12 +612,12 @@ struct Cli {
     #[arg(long = "name", global = true)]
     instance: Option<String>,
 
-    /// Daemon API address override, `host:port` or a full URL (default: auto-detect).
+    /// Daemon TCP API address override, `host:port` or a full URL (bypasses local socket/pipe).
     /// Never reads the local `api-token` file; set `X0X_API_TOKEN` for authenticated requests.
     #[arg(long, global = true, alias = "api-url")]
     api: Option<String>,
 
-    /// Daemon data directory override (`api.port`, `api-token`,
+    /// Daemon data directory override (`api.sock`/pipe, `api.port`, `api-token`,
     /// `named_groups.json`, `harnesses/`, `aliases.json`). Overrides the
     /// platform default for daemon discovery and takes precedence over
     /// `X0X_HOME` and the platform default for local data paths, without
@@ -4186,7 +4186,20 @@ async fn run_cli() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            let msg = format!("{e:#}");
+            let msg = if let Some(lse) = x0x_client::local_socket_error_in(&e) {
+                let older_ver = if matches!(lse, x0x_client::LocalSocketError::Missing { .. }) {
+                    commands::lifecycle::older_installed_x0xd_version().await
+                } else {
+                    None
+                };
+                lse.format_for_cli(
+                    cli.instance.as_deref(),
+                    cli.data_dir_override.is_some(),
+                    older_ver.as_deref(),
+                )
+            } else {
+                format!("{e:#}")
+            };
             if msg.contains("not running") {
                 x0x::cli::print_error(&msg);
                 ExitCode::from(2)

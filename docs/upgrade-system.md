@@ -2338,3 +2338,24 @@ Systemd acceptance fixtures require a private loopback-only network namespace,
 non-root identity, empty capability sets and `no_new_privs`. Each child and
 respawn samples and validates these facts before fixture work; runners also
 validate each child's receipt. A missing or unsafe observation fails the gate.
+
+
+### Local API socket handover on upgrade (#2437 X9b)
+
+Upgrading from a daemon that served loopback TCP only to one that serves the
+per-instance Unix socket (`api.sock`) or Windows named pipe (`\\.\pipe\x0x-api-*`)
+requires restarting the running daemon before ordinary CLI, MCP, or rider
+commands can talk to it (the new CLI never falls back to TCP).
+
+- Self-update, `install.sh` (both supervised and unsupervised), and `install.ps1`
+  stop and replace the targeted daemon automatically.
+- `cargo install`, `brew upgrade`, legacy `install.py`, and additional `--name`
+  instances require running `x0x restart` (or `x0x --name <name> restart`) after
+  installing matching `x0x` and `x0xd` binaries.
+- Local stop and restart paths (`x0x stop`, `x0x restart`, autostart takeover,
+  `x0x setup` restart, `x0x uninstall`, `x0x purge`, `x0x owner unlink`) use the
+  directory-based handover: try `POST /shutdown` over the local socket/pipe
+  first, then on Unix send `SIGTERM` only to the verified live `x0xd` holding
+  `instance.lock` (never sending a token over TCP), or on Windows run a
+  temporary six-gated TCP `POST /shutdown` handover, and wait on `instance.lock`
+  rather than `/health`.

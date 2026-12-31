@@ -1214,7 +1214,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn refused_peer_log_is_rate_limited() {
         let mut limiter = RefusalLogLimiter::new(Duration::from_secs(10));
-        let t0 = tokio::time::Instant::now();
+        let t0 = tokio::time::sleep(Duration::ZERO).deadline();
         assert_eq!(limiter.record(t0), Some(0));
         for _ in 0..50 {
             assert_eq!(limiter.record(t0 + Duration::from_secs(1)), None);

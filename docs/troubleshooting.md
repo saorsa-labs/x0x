@@ -309,3 +309,17 @@ x0x identity rebuild-revocation-store --carrier v3 --from /path/to/empty-revocat
 ```
 
 The `--from` file must be a valid empty store for that carrier. `--confirm-empty` is required for both commands. A zero-byte file, a deleted quarantine file, or an empty store without `--confirm-empty` is not recovery. Then start x0xd and read `GET /status`. `revocation_resync_required` is false when every closed carrier has a readable live file or a verified resync. An empty store does not restore subjects that were in the bad file.
+
+
+## 9) Local API socket or named pipe errors (`api.sock` / `\\.\pipe\x0x-api-*`)
+
+The `x0x` CLI, `x0x mcp`, `x0x harness`, and local `x0x-client` (`Instance::Default` / `Instance::Named`) connect to `x0xd` over a per-instance `0600` Unix socket (`<data_dir>/api.sock`) on macOS/Linux or an owner-DACL named pipe (`\\.\pipe\x0x-api-<hash>`) on Windows. There is no silent fallback to loopback TCP.
+
+- **`no local API at <endpoint>. Restart x0xd with: x0x restart`** (or `x0x --name <name> restart` / `Install a matching x0xd`): `api.port` exists, but the local socket or named pipe does not. This typically means an older `x0xd` (from before local socket support) is still running after a CLI upgrade (`cargo install`, `brew upgrade`, or another named instance), or `x0xd` failed to bind the endpoint at startup. Run `x0x restart` (or install a matching `x0xd` first if the installed daemon binary is older), or check `x0xd.log` in the data directory and run `x0x doctor`.
+- **`refusing <path>: not a socket`**: the path at `<data_dir>/api.sock` is a regular file, directory, or symlink. `x0xd` and `x0x` never delete non-sockets; inspect and remove the unexpected entry before restarting `x0xd`.
+- **`refusing <dir>: other users can write to it` or `owned by uid <n>`**: the canonical data directory (including the target of a symlinked data directory) is group/world-writable (`mode & 0o022 != 0`, e.g. `0775` or `0777`) or owned by an untrusted user. Tighten permissions (`chmod 0700 <dir>`) and ensure ownership matches your user.
+- **`refusing <endpoint>: it belongs to another user`**: the process serving the socket or Windows named pipe is not owned by your user (or root on Unix). `x0x` closes the connection without sending any credentials.
+- **`cannot open <endpoint>: permission denied`**: the socket or pipe is owned by another user (`0600` / owner-only DACL). If you intentionally target another daemon over loopback TCP, use `--api <host:port>` with an explicit `X0X_API_TOKEN`.
+- **`<path> is too long for a Unix socket`**: `<canonical_data_dir>/api.sock` exceeds the OS `sun_path` limit (103 bytes on macOS, 107 on Linux). `x0x stop` and `x0x restart` still work via `SIGTERM`, and the browser UI and `--api` with `X0X_API_TOKEN` keep working. Use a shorter data directory or instance name to restore full CLI, MCP, and harness access.
+- **Downgrading to an older `x0xd`**: leaves a harmless stale `api.sock` in the data directory; an older CLI ignores it and continues using TCP via `api.port`. Upgrading back replaces the stale socket automatically.
+- **Stopping an older `x0xd` on Windows**: `x0x stop` / `x0x restart` uses a six-gated TCP `POST /shutdown` handover (requiring missing pipe, live `instance.lock`, non-symlink loopback `api.port` not older than `instance.lock`, and a tokenless `GET /health` 200). If any gate fails, the error prints the holder PID from `instance.lock` so you can end that process manually.

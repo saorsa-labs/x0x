@@ -90,7 +90,9 @@ Replicated KV stores (`src/kv/store.rs`) enforce per-store `AccessPolicy`:
 
 ## 5. Local Daemon Boundary
 
-The local control plane binds to `127.0.0.1:12700` by default over plain HTTP. If configured to bind a non-loopback address, the API relies solely on bearer tokens with no TLS and no auth rate-limiting, so remote access should be tunnelled (for example over SSH).
+For local CLI, rider, MCP, and `x0x-client` (`Instance::Default` / `Instance::Named`) traffic, `x0xd` serves the same HTTP/WebSocket router on a per-instance `0600` Unix domain socket (`<data_dir>/api.sock`) on macOS/Linux and an owner-only named pipe (`\\.\pipe\x0x-api-<32 hex>`, SDDL `O:<TokenUser SID>D:P(A;;GA;;;OW)`) on Windows. The OS excludes other local users from connecting to or squatting on the endpoint, closing the stale-`api.port` loopback capture window where another local user could bind a crashed daemon's port and receive the CLI's durable token. Both sides verify peer identity (`peer_cred()` UID on Unix; `GetSecurityInfo` owner SID vs `TokenUser` with `SECURITY_ANONYMOUS` on Windows) on every connection before sending any byte, and the bearer token is still enforced on the socket/pipe as defence in depth. A symlinked data directory whose target is group/world-writable (such as `0775`) is refused and cannot serve the local socket.
+
+Loopback TCP (`127.0.0.1:12700` by default, written to `api.port`) remains active for the embedded browser GUI, local scripts, and explicit `--api` / `Instance::Url` clients. If configured to bind a non-loopback address, the API relies solely on bearer tokens with no TLS and no auth rate-limiting, so remote access should be tunnelled (for example over SSH).
 
 CORS permits only literal `http://` and `https://` origins on `127.0.0.1` and `[::1]`. The `localhost` hostname is rejected because local name resolution can be redirected off-host.
 

@@ -9,10 +9,10 @@ Options:
           Carrier to rebuild: `v1`, `v2`, or `v3`
 
       --name <INSTANCE>
-          Named instance to target (reads port + token from that instance's data dir)
+          Named instance to target (connects over that instance's local socket/pipe with its token)
 
       --api <API>
-          Daemon API address override, `host:port` or a full URL (default: auto-detect). Never reads the local `api-token` file; set `X0X_API_TOKEN` for authenticated requests
+          Daemon TCP API address override, `host:port` or a full URL (bypasses local socket/pipe). Never reads the local `api-token` file; set `X0X_API_TOKEN` for authenticated requests
 
       --from <FROM>
           Revocation file to validate and install

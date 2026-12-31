@@ -5,7 +5,9 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -40,6 +42,32 @@ impl Mock {
         Self { addr, seen }
     }
 
+    fn attach_unix_socket(
+        &self,
+        instance_dir: &Path,
+        tag: &'static str,
+        lock_holder: Option<Arc<Mutex<Option<std::fs::File>>>>,
+    ) {
+        let sock = instance_dir.join("api.sock");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).expect("bind mock api.sock");
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        let sink = Arc::clone(&self.seen);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                let path = serve_io(stream, tag, &sink);
+                if path == "/shutdown" {
+                    if let Some(ref holder) = lock_holder {
+                        if let Ok(mut guard) = holder.lock() {
+                            guard.take();
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     fn url(&self) -> String {
         format!("http://{}", self.addr)
     }
@@ -49,8 +77,12 @@ impl Mock {
     }
 }
 
-fn serve(mut stream: TcpStream, tag: &str, sink: &Mutex<Vec<Seen>>) {
+fn serve(stream: TcpStream, tag: &str, sink: &Mutex<Vec<Seen>>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = serve_io(stream, tag, sink);
+}
+
+fn serve_io<S: Read + Write>(mut stream: S, tag: &str, sink: &Mutex<Vec<Seen>>) -> String {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let header_end = loop {
@@ -91,7 +123,7 @@ fn serve(mut stream: TcpStream, tag: &str, sink: &Mutex<Vec<Seen>>) {
         }
     }
     if header_end.is_none() || path.is_empty() {
-        return;
+        return String::new();
     }
     sink.lock().expect("mock lock").push(Seen {
         path: path.clone(),
@@ -110,6 +142,7 @@ fn serve(mut stream: TcpStream, tag: &str, sink: &Mutex<Vec<Seen>>) {
     );
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
+    path
 }
 
 struct Scratch {
@@ -122,8 +155,11 @@ struct Scratch {
 
 impl Scratch {
     fn new(default_addr: &str, custom_addr: &str) -> Self {
-        let dir = tempfile::tempdir().expect("scratch");
-        let home = dir.path().join("home");
+        let dir = tempfile::Builder::new()
+            .prefix("x0x")
+            .tempdir_in("/tmp")
+            .unwrap_or_else(|_| tempfile::tempdir().expect("scratch"));
+        let home = dir.path().join("h");
         let data_base = if cfg!(target_os = "macos") {
             home.join("Library").join("Application Support")
         } else {
@@ -194,6 +230,8 @@ fn data_dir_flag_selects_daemon_directory_and_token() {
     let default_mock = Mock::start("default-daemon");
     let custom_mock = Mock::start("custom-daemon");
     let scratch = Scratch::new(&default_mock.addr, &custom_mock.addr);
+    default_mock.attach_unix_socket(&scratch.data_base.join("x0x"), "default-daemon", None);
+    custom_mock.attach_unix_socket(&scratch.custom_data_dir, "custom-daemon", None);
     let custom = scratch.custom_data_dir.to_string_lossy().to_string();
 
     let out_default = scratch.run(&["--json", "agent"], true);
@@ -379,6 +417,21 @@ fn data_dir_targets_custom_daemon_for_stop_doctor_and_user_id_create() {
     let default_mock = Mock::start("default-daemon");
     let custom_mock = Mock::start("custom-daemon");
     let scratch = Scratch::new(&default_mock.addr, &custom_mock.addr);
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(scratch.custom_data_dir.join("instance.lock"))
+        .expect("open lock");
+    lock_file.lock().expect("lock");
+    let lock_holder = Arc::new(Mutex::new(Some(lock_file)));
+    default_mock.attach_unix_socket(&scratch.data_base.join("x0x"), "default-daemon", None);
+    custom_mock.attach_unix_socket(
+        &scratch.custom_data_dir,
+        "custom-daemon",
+        Some(Arc::clone(&lock_holder)),
+    );
     let custom = scratch.custom_data_dir.to_string_lossy().to_string();
 
     let stop_out = scratch.run(&["--data-dir", &custom, "stop"], true);
@@ -695,6 +748,8 @@ fn data_dir_targets_custom_daemon_for_upgrade_mutations() {
     let default_mock = Mock::start("default-daemon");
     let custom_mock = Mock::start("custom-daemon");
     let scratch = Scratch::new(&default_mock.addr, &custom_mock.addr);
+    default_mock.attach_unix_socket(&scratch.data_base.join("x0x"), "default-daemon", None);
+    custom_mock.attach_unix_socket(&scratch.custom_data_dir, "custom-daemon", None);
     let custom = scratch.custom_data_dir.to_string_lossy().to_string();
 
     for (args, expected_path) in [

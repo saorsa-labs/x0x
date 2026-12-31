@@ -364,9 +364,13 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn onboard_run_writes_card_into_instance_data_dir_by_default() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("x0x")
+            .tempdir_in("/tmp")
+            .unwrap_or_else(|_| tempfile::tempdir().unwrap());
         let instance_dir = dir.path().join("x0x");
         std::fs::create_dir_all(&instance_dir).unwrap();
         let captured = std::sync::Arc::new(tokio::sync::Mutex::new(None::<String>));
@@ -392,18 +396,23 @@ mod tests {
                         .unwrap()
                 }
             });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        tokio::spawn(async move {
-            axum::serve(listener, app.into_make_service())
-                .with_graceful_shutdown(async {
-                    rx.await.ok();
-                })
-                .await
-                .ok();
-        });
-        std::fs::write(instance_dir.join("api.port"), addr.to_string()).unwrap();
+        let _server = {
+            use std::os::unix::fs::PermissionsExt;
+            let sock = instance_dir.join("api.sock");
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let svc = hyper_util::service::TowerToHyperService::new(app.clone());
+                    tokio::spawn(async move {
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                            .await;
+                    });
+                }
+            })
+        };
+        std::fs::write(instance_dir.join("api.port"), "127.0.0.1:12700").unwrap();
         let client =
             DaemonClient::new_in(None, None, Some("tok"), dir.path(), OutputFormat::Text).unwrap();
 
@@ -419,7 +428,7 @@ mod tests {
         );
         let uri = captured.lock().await.clone().expect("request captured");
         assert_eq!(uri, "/onboard?card=file&card_file=x0x-invite-card.txt");
-        drop(tx);
+        _server.abort();
     }
 
     const SAMPLE_ID: &str = "ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12";

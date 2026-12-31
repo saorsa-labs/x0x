@@ -4,8 +4,8 @@ Usage: x0x start [OPTIONS]
 
 Options:
       --config <CONFIG>  Path to config file
-      --name <INSTANCE>  Named instance to target (reads port + token from that instance's data dir)
-      --api <API>        Daemon API address override, `host:port` or a full URL (default: auto-detect). Never reads the local `api-token` file; set `X0X_API_TOKEN` for authenticated requests
+      --name <INSTANCE>  Named instance to target (connects over that instance's local socket/pipe with its token)
+      --api <API>        Daemon TCP API address override, `host:port` or a full URL (bypasses local socket/pipe). Never reads the local `api-token` file; set `X0X_API_TOKEN` for authenticated requests
       --foreground       Run in foreground (default: background)
       --json             Output as JSON
   -h, --help             Print help

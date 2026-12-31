@@ -10,6 +10,8 @@
 pub mod cluster;
 pub mod coverage;
 pub mod daemon;
+#[cfg(unix)]
+pub mod local_mock;
 pub mod models;
 pub mod scenarios;
 pub mod strategies;

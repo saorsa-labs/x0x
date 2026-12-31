@@ -711,6 +711,17 @@ fn older_x0xd_warning(x0xd: &Path, x0xd_version: &str) -> Option<String> {
     })
 }
 
+/// If an installed sibling `x0xd` binary is older than this CLI, return its
+/// version string so socket-absent messages can advise installing a matching
+/// `x0xd` instead of suggesting `x0x restart`.
+pub async fn older_installed_x0xd_version() -> Option<String> {
+    let x0xd = find_x0xd().ok()?;
+    let x0xd_version = probe_x0xd(&x0xd).await.ok()?;
+    let daemon = semver::Version::parse(&x0xd_version).ok()?;
+    let cli = semver::Version::parse(CLI_VERSION).ok()?;
+    (daemon < cli).then_some(x0xd_version)
+}
+
 #[cfg(unix)]
 fn exec_x0xd(x0xd: &Path, args: Vec<OsString>) -> Result<()> {
     use std::os::unix::process::CommandExt;
