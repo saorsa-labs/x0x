@@ -26135,6 +26135,10 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 }
             };
 
+            // `gate_join` never awaits catch-up or go-ahead: on `AskToAdmit`
+            // without a permit it spawns `admit` detached and returns `Stop`
+            // immediately, releasing `_membership_guard`, then re-enters under
+            // a fresh lock once `ADMIT_PERMIT` is held.
             let gate = Box::pin(rejoin::gate_join(
                 state,
                 &resolved_group_key,
@@ -32412,7 +32416,7 @@ async fn rearm_sealed_unconfirmed_join(
             &joiner_hex,
             &attempt_id,
             AttemptTaskKind::Poll,
-            Some(&membership_guard),
+            Some(AttemptTaskGuard::Borrowed(&membership_guard)),
             async move {
                 poll_join_result_until_membership_confirmed(
                     poll_state,
@@ -33648,7 +33652,7 @@ pub(super) async fn join_group_via_invite_inner(
                                 &joiner_hex,
                                 &owning_attempt_id,
                                 AttemptTaskKind::Task,
-                                Some(&membership_guard),
+                                Some(AttemptTaskGuard::Borrowed(&membership_guard)),
                                 async move {
                                     refire_pending_join_volley(
                                         &refire_state,
@@ -34491,7 +34495,7 @@ pub(super) async fn join_group_via_invite_inner(
                     &joiner_hex,
                     &installed_attempt_id,
                     AttemptTaskKind::Task,
-                    Some(&membership_guard),
+                    Some(AttemptTaskGuard::Borrowed(&membership_guard)),
                     async move {
                         if !join_attempt_is_current(
                             &owner_state,
@@ -34520,7 +34524,7 @@ pub(super) async fn join_group_via_invite_inner(
                     &joiner_hex,
                     &installed_attempt_id,
                     AttemptTaskKind::Task,
-                    Some(&membership_guard),
+                    Some(AttemptTaskGuard::Borrowed(&membership_guard)),
                     async move {
                         tokio::time::sleep(GROUP_BACKGROUND_PUBLISH_DELAY).await;
                         if !join_attempt_is_current(
@@ -34554,7 +34558,7 @@ pub(super) async fn join_group_via_invite_inner(
                     &joiner_hex,
                     &installed_attempt_id,
                     AttemptTaskKind::Task,
-                    Some(&membership_guard),
+                    Some(AttemptTaskGuard::Borrowed(&membership_guard)),
                     async move {
                         tokio::time::sleep(GROUP_BACKGROUND_PUBLISH_DELAY).await;
                         if !join_attempt_is_current(
@@ -34598,7 +34602,7 @@ pub(super) async fn join_group_via_invite_inner(
                     &joiner_hex,
                     &installed_attempt_id,
                     AttemptTaskKind::Poll,
-                    Some(&membership_guard),
+                    Some(AttemptTaskGuard::Borrowed(&membership_guard)),
                     async move {
                         poll_join_result_until_membership_confirmed(
                             poll_state,
@@ -34639,7 +34643,7 @@ pub(super) async fn join_group_via_invite_inner(
                     &joiner_hex,
                     &installed_attempt_id,
                     AttemptTaskKind::Task,
-                    Some(&membership_guard),
+                    Some(AttemptTaskGuard::Borrowed(&membership_guard)),
                     async move {
                         tokio::time::sleep(GROUP_BACKGROUND_PUBLISH_DELAY).await;
                         if !join_attempt_is_current(
@@ -57376,7 +57380,7 @@ async fn refire_pending_join_volley(
                 &joiner_hex,
                 &refire_attempt_id,
                 AttemptTaskKind::Task,
-                membership_guard.as_ref(),
+                membership_guard.as_ref().map(AttemptTaskGuard::Borrowed),
                 async move {
                     if !join_attempt_is_current(
                         &direct_state,
@@ -57412,7 +57416,7 @@ async fn refire_pending_join_volley(
                 &joiner_hex,
                 &refire_attempt_id,
                 AttemptTaskKind::Poll,
-                membership_guard.as_ref(),
+                membership_guard.as_ref().map(AttemptTaskGuard::Borrowed),
                 async move {
                     poll_join_result_until_membership_confirmed(
                         poll_state,
@@ -59372,19 +59376,33 @@ static JOIN_FETCHES_SENT_FOR_TEST: StdMutex<Vec<(String, u64)>> = StdMutex::new(
 /// Legacy (post-restart) work carries an EMPTY attempt id and is unowned:
 /// it spawns detached exactly as before #477 (C8's legacy deadline
 /// owner) unless a registered attempt now owns the key.
+/// Lock-witness proof for [`spawn_attempt_task_under_guard`].
+enum AttemptTaskGuard<'a, 'b> {
+    Borrowed(&'a tokio::sync::MutexGuard<'b, ()>),
+    Owned(&'a tokio::sync::OwnedMutexGuard<()>),
+}
+
 fn spawn_attempt_task_under_guard<F>(
     state: &AppState,
     event_group_id: &str,
     member_agent_id: &str,
     attempt_id: &str,
     kind: AttemptTaskKind,
-    membership_guard: Option<&tokio::sync::MutexGuard<'_, ()>>,
+    membership_guard: Option<AttemptTaskGuard<'_, '_>>,
     task: F,
 ) -> bool
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    let _proof_of_lock = membership_guard;
+    match membership_guard {
+        Some(AttemptTaskGuard::Borrowed(guard)) => {
+            let _proof_of_lock: &() = guard;
+        }
+        Some(AttemptTaskGuard::Owned(guard)) => {
+            let _proof_of_lock: &() = guard;
+        }
+        None => {}
+    }
     let key = join_result_key(event_group_id, member_agent_id);
     let mut attempts = state
         .pending_join_attempts
@@ -63588,7 +63606,7 @@ async fn poll_join_result_until_membership_confirmed(
                     &member_agent_id,
                     &attempt_id,
                     AttemptTaskKind::Task,
-                    None,
+                    membership_guard.as_ref().map(AttemptTaskGuard::Owned),
                     async move {
                         if !join_attempt_is_current(
                             &resend_state,
@@ -70567,7 +70585,7 @@ pub(in crate::server) mod tests {
                     &member,
                     "a7b",
                     AttemptTaskKind::Poll,
-                    Some(&guard),
+                    Some(AttemptTaskGuard::Borrowed(&guard)),
                     async move {
                         poll_join_result_until_membership_confirmed(
                             poll_state,

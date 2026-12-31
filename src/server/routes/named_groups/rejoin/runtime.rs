@@ -349,6 +349,12 @@ pub(super) struct Asker {
     pub(super) query_id: String,
 }
 
+struct DroppedStub {
+    key: String,
+    info: GroupInfo,
+    was_pending_stub: bool,
+}
+
 /// An entry and the effects still to run.
 pub(in crate::server) struct Transition {
     before: DepartureEntry,
@@ -356,7 +362,7 @@ pub(in crate::server) struct Transition {
     effects: VecDeque<Effect>,
     asker: Option<Asker>,
     saved: bool,
-    dropped_stub: Option<(String, GroupInfo)>,
+    dropped_stub: Option<DroppedStub>,
 }
 
 impl Transition {
@@ -371,6 +377,22 @@ impl Transition {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn new_for_test(
+        before: &DepartureEntry,
+        entry: DepartureEntry,
+        effects: Vec<Effect>,
+    ) -> Self {
+        Self::new(
+            before,
+            Step {
+                entry: Some(entry),
+                effects,
+            },
+            None,
+        )
+    }
+
     /// Run effects up to the first one that `stop` selects. That effect is
     /// taken off the list and left to the caller.
     pub(in crate::server) async fn run_to(
@@ -382,20 +404,15 @@ impl Transition {
             if stop(&effect) {
                 return Ok(Some(effect));
             }
-            let prev_stub = if matches!(effect, Effect::DropStub) {
-                live_record(state, &self.entry.group_id).await
-            } else {
-                None
-            };
-            let is_save = matches!(effect, Effect::Save);
-            let is_drop_stub = matches!(effect, Effect::DropStub);
-            run_effect(state, &mut self.entry, effect, self.asker.as_ref()).await?;
-            if is_save {
-                self.saved = true;
-            }
-            if is_drop_stub && prev_stub.is_some() {
-                self.dropped_stub = prev_stub;
-            }
+            run_effect(
+                state,
+                &mut self.entry,
+                effect,
+                self.asker.as_ref(),
+                &mut self.saved,
+                &mut self.dropped_stub,
+            )
+            .await?;
         }
         Ok(None)
     }
@@ -406,7 +423,9 @@ impl Transition {
 
     /// Record that the caller has dropped the seat, then run what is left.
     pub(in crate::server) async fn dropped(mut self, state: &Arc<AppState>) -> Result<(), Failed> {
-        finish_drop(state, &mut self.entry).await?;
+        if finish_drop(state, &mut self.entry).await? {
+            self.saved = true;
+        }
         self.finish(state).await
     }
 
@@ -431,27 +450,55 @@ impl Transition {
     /// `Effect::DropStub`) if the caller failed to save its own local stub or
     /// seat, or if a transition failed part-way through.
     pub(in crate::server) async fn rollback(self, state: &Arc<AppState>) {
-        if let Some((prev_key, prev_info)) = self.dropped_stub {
-            let mut skipped = false;
-            let restored = persist_named_groups_mutation(state, |groups| {
-                if groups.contains_key(&prev_key)
-                    || crate::server::resolve_group_entry_locked(groups, &self.before.group_id)
-                        .is_some()
+        let mut restored_stub: Option<(String, String)> = None;
+        if let Some(DroppedStub {
+            key: prev_key,
+            info: prev_info,
+            was_pending_stub,
+        }) = self.dropped_stub
+        {
+            let stable_id = prev_info.stable_group_id().to_string();
+            if was_pending_stub {
+                let _persistence_guard = state.named_groups_persistence_lock.lock().await;
+                let mut groups = state.named_groups.write().await;
+                if !groups.contains_key(&prev_key)
+                    && crate::server::resolve_group_entry_locked(&groups, &self.before.group_id)
+                        .is_none()
                 {
-                    skipped = true;
-                    return false;
+                    lock(&state.pending_join_stubs).insert(prev_key.clone());
+                    groups.insert(prev_key.clone(), prev_info);
+                    restored_stub = Some((prev_key, stable_id));
                 }
-                groups.insert(prev_key.clone(), prev_info);
-                true
-            })
-            .await;
-            if !skipped && !matches!(restored, Ok(AtomicWriteOutcome::Durable)) {
-                tracing::warn!(
-                    group_id = %LogHexId::group(&self.before.group_id),
-                    restored_key = %prev_key,
-                    outcome = ?restored,
-                    "failed to restore dropped rejoin stub during rollback"
-                );
+            } else {
+                let mut skipped = false;
+                let outcome = persist_named_groups_mutation(state, |groups| {
+                    if groups.contains_key(&prev_key)
+                        || crate::server::resolve_group_entry_locked(groups, &self.before.group_id)
+                            .is_some()
+                    {
+                        skipped = true;
+                        return false;
+                    }
+                    groups.insert(prev_key.clone(), prev_info);
+                    true
+                })
+                .await;
+                if !skipped {
+                    if matches!(
+                        outcome,
+                        Ok(AtomicWriteOutcome::Durable | AtomicWriteOutcome::ReplacedNotDurable)
+                    ) {
+                        restored_stub = Some((prev_key.clone(), stable_id));
+                    }
+                    if !matches!(outcome, Ok(AtomicWriteOutcome::Durable)) {
+                        tracing::warn!(
+                            group_id = %LogHexId::group(&self.before.group_id),
+                            restored_key = %prev_key,
+                            outcome = ?outcome,
+                            "failed to restore dropped rejoin stub during rollback"
+                        );
+                    }
+                }
             }
         }
         let saved_ok = if self.saved {
@@ -459,19 +506,29 @@ impl Transition {
         } else {
             true
         };
+        if let Some((prev_key, stable_id)) = restored_stub {
+            listener_lifecycle::reconcile_named_group_listeners(
+                state,
+                &prev_key,
+                Some(stable_id.as_str()),
+            )
+            .await;
+            refresh_group_rosters_for_gossip(state).await;
+        }
         if saved_ok && self.before.phase == Phase::Joining {
             let _ = register_pending_join(state, &self.before).await;
         }
     }
 }
 
-async fn finish_drop(state: &Arc<AppState>, entry: &mut DepartureEntry) -> Result<(), Failed> {
+async fn finish_drop(state: &Arc<AppState>, entry: &mut DepartureEntry) -> Result<bool, Failed> {
     let before = entry.clone();
     machine::after_drop(entry);
     if *entry == before {
-        return Ok(());
+        return Ok(false);
     }
-    state.rejoin.save(entry).await
+    state.rejoin.save(entry).await?;
+    Ok(true)
 }
 
 /// Boxed as a plain type: registering a join starts tasks that apply events,
@@ -482,8 +539,17 @@ fn run_effect<'a>(
     entry: &'a mut DepartureEntry,
     effect: Effect,
     asker: Option<&'a Asker>,
+    saved: &'a mut bool,
+    dropped_stub: &'a mut Option<DroppedStub>,
 ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), Failed>> + Send + 'a>> {
-    Box::pin(run_effect_inner(state, entry, effect, asker))
+    Box::pin(run_effect_inner(
+        state,
+        entry,
+        effect,
+        asker,
+        saved,
+        dropped_stub,
+    ))
 }
 
 async fn run_effect_inner(
@@ -491,6 +557,8 @@ async fn run_effect_inner(
     entry: &mut DepartureEntry,
     effect: Effect,
     asker: Option<&Asker>,
+    saved: &mut bool,
+    dropped_stub: &mut Option<DroppedStub>,
 ) -> Result<(), Failed> {
     match effect {
         Effect::SignStatement => {
@@ -506,26 +574,39 @@ async fn run_effect_inner(
             })?;
             entry.statement = Some(statement);
         }
-        Effect::Save => state.rejoin.save(entry).await?,
+        Effect::Save => {
+            state.rejoin.save(entry).await?;
+            *saved = true;
+        }
         Effect::DeleteEntry => state.rejoin.delete(&entry.group_id).await?,
         Effect::PublishLeave { leave_digest } => {
             publish_saved_leave(state, entry, &leave_digest).await;
         }
         Effect::ApplyLeave { leave_digest } => {
             apply_own_leave(state, entry, &leave_digest).await?;
-            finish_drop(state, entry).await?;
+            if finish_drop(state, entry).await? {
+                *saved = true;
+            }
         }
         Effect::DropSeat => {
             drop_own_seat(state, entry).await?;
-            finish_drop(state, entry).await?;
+            if finish_drop(state, entry).await? {
+                *saved = true;
+            }
         }
         Effect::DropStub => {
-            drop_stub(state, entry).await?;
-            finish_drop(state, entry).await?;
+            if let Some(dropped) = drop_stub(state, entry).await? {
+                *dropped_stub = Some(dropped);
+            }
+            if finish_drop(state, entry).await? {
+                *saved = true;
+            }
         }
         Effect::DropGroup => {
             drop_group(state, entry).await?;
-            finish_drop(state, entry).await?;
+            if finish_drop(state, entry).await? {
+                *saved = true;
+            }
         }
         Effect::ClearPendingJoin => clear_pending_join(state, entry).await,
         Effect::RegisterPendingJoin => register_pending_join(state, entry).await?,
@@ -822,10 +903,13 @@ async fn drop_group(state: &Arc<AppState>, entry: &DepartureEntry) -> Result<(),
 
 /// Drop an earlier attempt's stub and retire its pending-join bookkeeping only
 /// once the local group state removal succeeds.
-async fn drop_stub(state: &Arc<AppState>, entry: &DepartureEntry) -> Result<(), Failed> {
+async fn drop_stub(
+    state: &Arc<AppState>,
+    entry: &DepartureEntry,
+) -> Result<Option<DroppedStub>, Failed> {
     let Some((key, info)) = live_record(state, &entry.group_id).await else {
         clear_pending_join(state, entry).await;
-        return Ok(());
+        return Ok(None);
     };
     note_last_admins(state, entry, &info);
     let was_pending_stub = lock(&state.pending_join_stubs).remove(&key);
@@ -841,7 +925,11 @@ async fn drop_stub(state: &Arc<AppState>, entry: &DepartureEntry) -> Result<(), 
     listener_lifecycle::reconcile_named_group_listeners(state, &key, Some(info.stable_group_id()))
         .await;
     refresh_group_rosters_for_gossip(state).await;
-    Ok(())
+    Ok(Some(DroppedStub {
+        key,
+        info,
+        was_pending_stub,
+    }))
 }
 
 async fn publish_saved_leave(state: &Arc<AppState>, entry: &DepartureEntry, leave_digest: &str) {

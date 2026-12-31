@@ -2431,3 +2431,244 @@ async fn register_pending_join_spawns_poll_when_existing_poll_finished() {
         "register_pending_join must ensure a live result poll is running in Phase::Joining"
     );
 }
+
+/// Helium part 12 finding 1: if `drop_stub` succeeds inside `Effect::DropStub`
+/// and `finish_drop` then fails (saving the cleared `pending_drop_head`),
+/// `Transition::rollback` must still restore the dropped stub, pending join
+/// attempt, listeners, and gossip rosters.
+#[tokio::test(start_paused = true)]
+async fn drop_stub_rollback_restores_stub_when_finish_drop_fails() {
+    let w = World::new(Plane::Public).await;
+    w.isolate(&w.d);
+    let leave = w.leave().await;
+    w.deliver(&leave, &w.b, &w.a).await;
+    let link = w.invite().await;
+    w.isolate(&w.b);
+    let (status, body) = w.use_invite(link).await;
+    assert!(status.is_success(), "{status} {body}");
+
+    let before_stub = w.info(&w.b).await.expect("stub installed");
+    let before_entry = w.entry().await;
+    assert_eq!(before_entry.phase, Phase::Joining);
+    let attempt_key = join_result_key(&w.group, &w.b.hex());
+    assert!(w
+        .b
+        .state
+        .pending_join_attempts
+        .lock()
+        .unwrap()
+        .contains_key(&attempt_key));
+
+    let mut next_entry = before_entry.clone();
+    next_entry.pending_drop_head = Some(before_stub.state_hash.clone());
+    let mut transition =
+        runtime::Transition::new_for_test(&before_entry, next_entry, vec![Effect::DropStub]);
+
+    let saved = block_departures_file(w.b._dir.path());
+    {
+        let membership = group_membership_lock(&w.b.state, &w.group).await;
+        let _guard = membership.lock().await;
+        let res = transition.run_to(&w.b.state, |_| false).await;
+        assert!(
+            res.is_err(),
+            "finish_drop must fail while group-departures.json is blocked"
+        );
+        assert!(
+            w.info(&w.b).await.is_none(),
+            "precondition: drop_stub removed the local stub before finish_drop failed"
+        );
+        assert!(
+            !w.b.state
+                .pending_join_attempts
+                .lock()
+                .unwrap()
+                .contains_key(&attempt_key),
+            "precondition: drop_stub cleared pending_join_attempts"
+        );
+        assert!(
+            !w.b.state
+                .group_roster_gossip_lock
+                .lock()
+                .await
+                .contains_key(&w.group),
+            "precondition: drop_stub refreshed gossip rosters without the stub"
+        );
+        w.b.state
+            .named_group_test_recorders
+            .listener_steps
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        transition.rollback(&w.b.state).await;
+    }
+    unblock_departures_file(w.b._dir.path(), saved);
+
+    assert_eq!(
+        w.info(&w.b).await,
+        Some(before_stub),
+        "rollback must restore the stub dropped before finish_drop failed"
+    );
+    assert!(
+        w.b.state
+            .pending_join_attempts
+            .lock()
+            .unwrap()
+            .contains_key(&attempt_key),
+        "rollback must re-register the pending join after restoring the stub"
+    );
+    assert!(
+        w.b.state
+            .group_roster_gossip_lock
+            .lock()
+            .await
+            .get(&w.group)
+            .is_some_and(Option::is_some),
+        "rollback must refresh gossip rosters for the restored stub"
+    );
+    assert!(
+        w.b.state
+            .named_group_test_recorders
+            .listener_steps
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0,
+        "rollback must reconcile listeners for the restored stub"
+    );
+}
+
+/// Helium part 12 finding 1: when `drop_stub` drops a stub that was marked in
+/// `state.pending_join_stubs` and `Effect::Save` then fails, `Transition::rollback`
+/// must restore `prev_key` into `state.pending_join_stubs` (without persisting
+/// the pending stub to disk) and refresh gossip rosters.
+#[tokio::test(start_paused = true)]
+async fn drop_stub_rollback_restores_pending_join_stubs_and_gossip_rosters() {
+    let w = World::new(Plane::Public).await;
+    w.isolate(&w.d);
+    let leave = w.leave().await;
+    w.deliver(&leave, &w.b, &w.a).await;
+    let link = w.invite().await;
+    w.isolate(&w.b);
+    let (status, body) = w.use_invite(link).await;
+    assert!(status.is_success(), "{status} {body}");
+
+    let before_stub = w.info(&w.b).await.expect("stub installed");
+    let attempt_key = join_result_key(&w.group, &w.b.hex());
+    w.b.state
+        .pending_join_stubs
+        .lock()
+        .unwrap()
+        .insert(w.group.clone());
+
+    let saved = block_departures_file(w.b._dir.path());
+    let dm = JoinResultMessage::OpenJoinRequest {
+        group_id: w.group.clone(),
+        member_agent_id: w.b.hex(),
+        display_name: None,
+        rejoin: None,
+    };
+    let open = rejoin::begin_open_join(&w.b.state, &w.group, &dm, w.a.hex()).await;
+    assert!(matches!(open, rejoin::OpenJoinStart::NotSaved));
+    unblock_departures_file(w.b._dir.path(), saved);
+
+    assert_eq!(w.info(&w.b).await, Some(before_stub));
+    assert!(
+        w.b.state
+            .pending_join_stubs
+            .lock()
+            .unwrap()
+            .contains(&w.group),
+        "rollback must restore prev_key into state.pending_join_stubs"
+    );
+    let on_disk = std::fs::read_to_string(&w.b.state.named_groups_path).unwrap_or_default();
+    assert!(
+        !on_disk.contains(&w.group),
+        "rollback of a pending join stub must not durably persist it to named_groups.json"
+    );
+    assert!(
+        w.b.state
+            .pending_join_attempts
+            .lock()
+            .unwrap()
+            .contains_key(&attempt_key),
+        "rollback must restore pending_join_attempts"
+    );
+    assert!(
+        w.b.state
+            .group_roster_gossip_lock
+            .lock()
+            .await
+            .get(&w.group)
+            .is_some_and(Option::is_some),
+        "rollback must refresh gossip rosters for the restored stub"
+    );
+}
+
+/// Helium part 12 finding 1: rolling back a dropped stub must reconcile
+/// listeners and refresh gossip rosters even when `before` is not an invite
+/// `Joining` entry (so `register_pending_join` does not run).
+#[tokio::test(start_paused = true)]
+async fn drop_stub_rollback_reconciles_listeners_without_invite_reregistration() {
+    let w = World::new(Plane::Public).await;
+    w.isolate(&w.d);
+    let leave = w.leave().await;
+    w.deliver(&leave, &w.b, &w.a).await;
+    let link = w.invite().await;
+    w.isolate(&w.b);
+    let (status, body) = w.use_invite(link).await;
+    assert!(status.is_success(), "{status} {body}");
+
+    let before_stub = w.info(&w.b).await.expect("stub installed");
+    let mut non_invite_before = w.entry().await;
+    non_invite_before.phase = Phase::Left;
+    non_invite_before.join = None;
+    let mut transition = runtime::Transition::new_for_test(
+        &non_invite_before,
+        non_invite_before.clone(),
+        vec![Effect::DropStub, Effect::Save],
+    );
+
+    let saved = block_departures_file(w.b._dir.path());
+    {
+        let membership = group_membership_lock(&w.b.state, &w.group).await;
+        let _guard = membership.lock().await;
+        let res = transition.run_to(&w.b.state, |_| false).await;
+        assert!(
+            res.is_err(),
+            "Effect::Save must fail while group-departures.json is blocked"
+        );
+        assert!(
+            w.info(&w.b).await.is_none(),
+            "precondition: drop_stub removed the stub"
+        );
+        assert!(
+            !w.b.state
+                .group_roster_gossip_lock
+                .lock()
+                .await
+                .contains_key(&w.group),
+            "precondition: drop_stub cleared the group from gossip rosters"
+        );
+        w.b.state
+            .named_group_test_recorders
+            .listener_steps
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        transition.rollback(&w.b.state).await;
+    }
+    unblock_departures_file(w.b._dir.path(), saved);
+
+    assert_eq!(w.info(&w.b).await, Some(before_stub));
+    assert!(
+        w.b.state
+            .named_group_test_recorders
+            .listener_steps
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0,
+        "rollback must reconcile listeners for the restored stub"
+    );
+    assert!(
+        w.b.state
+            .group_roster_gossip_lock
+            .lock()
+            .await
+            .get(&w.group)
+            .is_some_and(Option::is_some),
+        "rollback must refresh gossip rosters for the restored stub"
+    );
+}
