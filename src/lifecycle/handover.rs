@@ -788,6 +788,8 @@ mod tests {
     async fn windows_handover_io_enforces_gates_and_sends_token_only_on_shutdown() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        type RecordedRequest = (String, String, Option<String>);
+
         let dir = private_tempdir();
         let lock_path = dir.path().join("instance.lock");
         let port_path = dir.path().join("api.port");
@@ -816,7 +818,7 @@ mod tests {
             .expect("set port mtime");
 
         let health_code = Arc::new(AtomicU32::new(200));
-        let recorded: Arc<Mutex<Vec<(String, String, Option<String>)>>> = Arc::default();
+        let recorded: Arc<Mutex<Vec<RecordedRequest>>> = Arc::default();
         let health_code_bg = Arc::clone(&health_code);
         let recorded_bg = Arc::clone(&recorded);
         let server = tokio::spawn(async move {
