@@ -49,6 +49,8 @@ type GroupAgent = (String, String);
 #[derive(Debug, Default)]
 pub(super) struct AnswerBudget {
     sent: HashMap<GroupAgent, Vec<(u64, bool)>>,
+    /// `status` answers inside the gap, by the member and leave they are about.
+    status: HashMap<GroupAgent, HashMap<(String, String), u64>>,
 }
 
 impl AnswerBudget {
@@ -75,6 +77,45 @@ impl AnswerBudget {
             self.note(group_id, agent, counted, now);
         }
         allowed
+    }
+
+    /// True if a `status` answer may go out now. An admin can hold the leaves
+    /// of several members at once and asks about all of them on one schedule,
+    /// so each leave has its own gap.
+    pub(super) fn allows_status(
+        &self,
+        group_id: &str,
+        agent: &str,
+        member: &str,
+        leave_digest: &str,
+        now: u64,
+    ) -> bool {
+        let Some(recent) = self.status.get(&(group_id.to_string(), agent.to_string())) else {
+            return true;
+        };
+        let live = |at: &u64| now.saturating_sub(*at) < ANSWER_GAP_MS;
+        !recent
+            .get(&(member.to_string(), leave_digest.to_string()))
+            .is_some_and(live)
+            && recent.values().filter(|at| live(at)).count() < MAX_IN_PROGRESS
+    }
+
+    pub(super) fn note_status(
+        &mut self,
+        group_id: &str,
+        agent: &str,
+        member: &str,
+        leave_digest: &str,
+        now: u64,
+    ) {
+        self.status.retain(|_, recent| {
+            recent.retain(|_, at| now.saturating_sub(*at) < ANSWER_GAP_MS);
+            !recent.is_empty()
+        });
+        self.status
+            .entry((group_id.to_string(), agent.to_string()))
+            .or_default()
+            .insert((member.to_string(), leave_digest.to_string()), now);
     }
 
     pub(super) fn note(&mut self, group_id: &str, agent: &str, counted: bool, now: u64) {
@@ -111,6 +152,46 @@ struct HeadWaiter {
     reports: mpsc::UnboundedSender<HeadReport>,
 }
 
+/// `rejoin_query` messages in progress, in total and from one agent. An admin
+/// asks about each of its holds at once.
+const MAX_QUERIES: usize = 4 * MAX_IN_PROGRESS;
+const MAX_QUERIES_FROM_ONE: usize = MAX_IN_PROGRESS;
+
+/// Room for one `rejoin_query`. Catch-up pages have their own slots: a lost
+/// question reads as silence, and silence can remove a member.
+pub(in crate::server) struct QuerySlot {
+    state: Arc<AppState>,
+    sender: AgentId,
+}
+
+impl QuerySlot {
+    pub(in crate::server) fn take(state: &Arc<AppState>, sender: AgentId) -> Option<Self> {
+        let mut running = lock(&state.rejoin.authority.queries);
+        let from_sender = running.get(&sender).copied().unwrap_or(0);
+        if from_sender >= MAX_QUERIES_FROM_ONE || running.values().sum::<usize>() >= MAX_QUERIES {
+            return None;
+        }
+        running.insert(sender, from_sender + 1);
+        drop(running);
+        Some(Self {
+            state: Arc::clone(state),
+            sender,
+        })
+    }
+}
+
+impl Drop for QuerySlot {
+    fn drop(&mut self) {
+        let mut running = lock(&self.state.rejoin.authority.queries);
+        if let Some(count) = running.get_mut(&self.sender) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                running.remove(&self.sender);
+            }
+        }
+    }
+}
+
 struct Admission {
     id: u64,
     seq: u64,
@@ -125,6 +206,7 @@ pub(super) struct AuthorityState {
     admissions: StdMutex<HashMap<GroupAgent, Admission>>,
     withdrawals: StdMutex<HashSet<GroupAgent>>,
     holds: StdMutex<HashSet<GroupAgent>>,
+    queries: StdMutex<HashMap<AgentId, usize>>,
     pub(super) answers: StdMutex<AnswerBudget>,
     next_id: AtomicU64,
 }
@@ -289,6 +371,36 @@ fn blocks_seal(info: &GroupInfo, report: &HeadReport) -> bool {
     }
 }
 
+/// Listens for reported heads until dropped, also when the check is cancelled.
+struct WaitingForHeads<'a> {
+    state: &'a AppState,
+    id: u64,
+}
+
+impl<'a> WaitingForHeads<'a> {
+    fn listen(
+        state: &'a AppState,
+        stable_group_id: &str,
+    ) -> (Self, mpsc::UnboundedReceiver<HeadReport>) {
+        let (reports, received) = mpsc::unbounded_channel();
+        let id = state.rejoin.authority.next_id();
+        lock(&state.rejoin.authority.heads).insert(
+            id,
+            HeadWaiter {
+                group_id: stable_group_id.to_string(),
+                reports,
+            },
+        );
+        (Self { state, id }, received)
+    }
+}
+
+impl Drop for WaitingForHeads<'_> {
+    fn drop(&mut self) {
+        lock(&self.state.rejoin.authority.heads).remove(&self.id);
+    }
+}
+
 /// Ask up to eight other active admins for commits this node lacks.
 async fn catch_up_check(state: &Arc<AppState>, group_id: &str, member: &str) -> CatchUpCheck {
     let Some((_, info)) = live_record(state, group_id).await else {
@@ -298,15 +410,7 @@ async fn catch_up_check(state: &Arc<AppState>, group_id: &str, member: &str) -> 
     if peers.is_empty() {
         return CatchUpCheck::Clear;
     }
-    let (reports, mut received) = mpsc::unbounded_channel();
-    let id = state.rejoin.authority.next_id();
-    lock(&state.rejoin.authority.heads).insert(
-        id,
-        HeadWaiter {
-            group_id: info.stable_group_id().to_string(),
-            reports,
-        },
-    );
+    let (_waiting, mut received) = WaitingForHeads::listen(state, info.stable_group_id());
     for peer in &peers {
         let Ok(peer) = parse_agent_id_hex(peer) else {
             continue;
@@ -327,7 +431,6 @@ async fn catch_up_check(state: &Arc<AppState>, group_id: &str, member: &str) -> 
             break;
         }
     }
-    lock(&state.rejoin.authority.heads).remove(&id);
     let Some((_, info)) = live_record(state, group_id).await else {
         return CatchUpCheck::Blocked;
     };
@@ -468,8 +571,12 @@ async fn answer_status(
     }
     let now = state.rejoin.clock();
     let stable = info.stable_group_id();
-    if !lock(&state.rejoin.authority.answers).take(stable, &from, false, now.mono_ms) {
-        return;
+    {
+        let mut answers = lock(&state.rejoin.authority.answers);
+        if !answers.allows_status(stable, &from, member, leave_digest, now.mono_ms) {
+            return;
+        }
+        answers.note_status(stable, &from, member, leave_digest, now.mono_ms);
     }
     let held = info
         .rejoin_covers_leave(member, leave_digest, now.wall_ms)
@@ -761,12 +868,20 @@ async fn restage_join_result(
     let same_key = named_group_metadata_event_commit(&event)
         .is_some_and(|commit| commit.security_binding == info.security_binding);
     let stable = info.stable_group_id();
+    let add_hash = |event: &NamedGroupMetadataEvent| {
+        named_group_metadata_event_commit(event).map(|commit| commit.state_hash.clone())
+    };
+    // The result of an earlier seat can still be staged. It does not extend
+    // the member's present stub.
     let staged = state
         .pending_join_results
         .read()
         .await
         .get(&join_result_key(stable, member))
-        .is_some_and(|held| held.created_at.elapsed() < PENDING_JOIN_RESULT_TTL);
+        .is_some_and(|held| {
+            held.created_at.elapsed() < PENDING_JOIN_RESULT_TTL
+                && add_hash(&held.event) == add_hash(&event)
+        });
     if !staged {
         let attempt = member_joined_event_attempt_id(join);
         stage_join_result(state, stable, member, event, attempt.as_deref()).await;
@@ -875,10 +990,11 @@ fn start_admission(
         );
     }
     let task_state = Arc::clone(state);
+    let task_key = key.clone();
     let started = state.spawn_detached(async move {
         admit(
             &task_state,
-            &key.0,
+            &task_key.0,
             member,
             &statement,
             check,
@@ -886,10 +1002,10 @@ fn start_admission(
             &cancel,
         )
         .await;
-        finish_admission(&task_state, &key, id);
+        finish_admission(&task_state, &task_key, id);
     });
     if !started {
-        lock(&state.rejoin.authority.admissions).clear();
+        finish_admission(state, &key, id);
     }
 }
 
@@ -909,14 +1025,24 @@ async fn admit(
     source: JoinSource,
     cancel: &CancellationToken,
 ) {
-    if catch_up_check(state, group_id, &statement.member_agent_id).await == CatchUpCheck::Blocked {
+    let check_done = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return,
+        done = catch_up_check(state, group_id, &statement.member_agent_id) => done,
+    };
+    if check_done == CatchUpCheck::Blocked {
         return;
     }
     let Some((_, info)) = live_record(state, group_id).await else {
         return;
     };
+    let fence = lock(&state.rejoin.authority.fence).highest(
+        info.stable_group_id(),
+        &statement.member_agent_id,
+        state.rejoin.clock().mono_ms,
+    );
     // The check may have applied commits that change the answer.
-    let ended_by = match decide_join(&info, Some(statement), check, None) {
+    let ended_by = match decide_join(&info, Some(statement), check, fence) {
         JoinDecision::AskToAdmit { ended_by } => ended_by,
         // The member sends again and gets the new answer.
         _ => return,
@@ -1042,7 +1168,9 @@ async fn handle_withdraw(
     // The fence rises under the membership lock, so a join seals either
     // wholly before it or not at all.
     let stable = {
-        let membership = group_membership_lock(state, group_id).await;
+        let Some(membership) = group_membership_lock_for_known_group(state, group_id).await else {
+            return;
+        };
         let _guard = membership.lock().await;
         let Some((_, info)) = live_record(state, group_id).await else {
             return;
@@ -1586,6 +1714,29 @@ mod tests {
         assert!(budget.take("g", "a", false, now));
         assert!(budget.take("g", "b", true, now));
         assert!(budget.take("g", "a", true, now + ANSWER_WINDOW_MS));
+    }
+
+    #[test]
+    fn each_held_leave_has_its_own_status_gap() {
+        let mut budget = AnswerBudget::default();
+        let gap = ANSWER_GAP_MS;
+        budget.note_status("g", "a", "b1", "l1", 0);
+        assert!(!budget.allows_status("g", "a", "b1", "l1", gap - 1));
+        assert!(budget.allows_status("g", "a", "b1", "l1", gap));
+        assert!(budget.allows_status("g", "a", "b2", "l1", 0));
+        assert!(budget.allows_status("g", "a", "b1", "l2", 0));
+        assert!(
+            budget.allows("g", "a", true, 0),
+            "the hourly limit is apart"
+        );
+        for n in 1..MAX_IN_PROGRESS {
+            budget.note_status("g", "a", &n.to_string(), "l", 0);
+        }
+        assert!(!budget.allows_status("g", "a", "one more", "l", 0));
+        assert!(budget.allows_status("g", "d", "one more", "l", 0));
+        assert!(budget.allows_status("g", "a", "one more", "l", gap));
+        budget.note_status("g", "a", "one more", "l", gap);
+        assert_eq!(budget.status.values().map(HashMap::len).sum::<usize>(), 1);
     }
 
     #[test]

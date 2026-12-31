@@ -16680,6 +16680,30 @@ pub(in crate::server) async fn dispatch_treekem_catchup_message(
         if request.message_type != "treekem_catchup_request" {
             return true;
         }
+        if request.rejoin_query.is_some() {
+            let Some(slot) = rejoin::QuerySlot::take(state, *sender) else {
+                tracing::warn!(
+                    group_id = %LogHexId::group(&request.group_id),
+                    requester = %LogHexId::agent(&hex::encode(sender.as_bytes())),
+                    "rejoin query dropped: too many are in progress"
+                );
+                return true;
+            };
+            let query_state = Arc::clone(state);
+            let (requester, machine) = (*sender, *machine_id);
+            let _admitted = state.spawn_detached(async move {
+                handle_treekem_catchup_request(
+                    &query_state,
+                    &requester,
+                    &machine,
+                    verified,
+                    request,
+                )
+                .await;
+                drop(slot);
+            });
+            return true;
+        }
         let Ok(slot) = Arc::clone(&state.treekem_catchup_serve_slots).try_acquire_owned() else {
             tracing::debug!(
                 group_id = %LogHexId::group(&request.group_id),
@@ -33274,19 +33298,17 @@ pub(super) async fn join_group_via_invite_inner(
     };
     let v6_roster_missing = view.base_roster_root.is_some() && fetched_base_roster.is_none();
     let effective_base_roster = fetched_base_roster.as_ref().unwrap_or(&view.base_roster);
+    // A rejoin is keyed by the stable ID. With no local record the first lock
+    // is keyed by the invite's group ID, so take the other one as well. Another
+    // invite can name the two IDs the other way round, so every join takes the
+    // two locks in one order.
     let membership_lock = group_membership_lock(&state, &group_id_hex).await;
-    let membership_guard = membership_lock.lock().await;
+    let stable_lock = group_membership_lock(&state, &rejoin_group_id).await;
+    let (membership_guard, _stable_guard) =
+        lock_both_memberships(&membership_lock, &stable_lock).await;
     // #477: the AUTHORITATIVE 409 recheck — serialized against the stub
     // install, so a concurrent different-invite join cannot slip through
     // the pre-lock fast path.
-    // A rejoin is keyed by the stable ID. With no local record the lock above
-    // is keyed by the invite's group ID, so take the other one as well.
-    let stable_lock = group_membership_lock(&state, &rejoin_group_id).await;
-    let _stable_guard = if Arc::ptr_eq(&stable_lock, &membership_lock) {
-        None
-    } else {
-        Some(stable_lock.lock().await)
-    };
     let rejoin_path = rejoin::invite_path(&invite.inviter, &invite.invite_secret);
     let rejoin_start = if invite_is_treekem {
         rejoin::InviteStart::Ordinary
@@ -35225,7 +35247,6 @@ pub(in crate::server) async fn remove_named_group_member(
         &id,
         &agent_id_hex,
         outcome,
-        true,
         &_membership_guard,
     )
     .await;
@@ -35446,7 +35467,6 @@ async fn deliver_non_treekem_member_removal_locked(
     id: &str,
     agent_id_hex: &str,
     outcome: NonTreeKemMemberRemovalOutcome,
-    notify_removed_member: bool,
     _membership_guard: &tokio::sync::MutexGuard<'_, ()>,
 ) {
     let NonTreeKemMemberRemovalOutcome {
@@ -35459,11 +35479,7 @@ async fn deliver_non_treekem_member_removal_locked(
         ..
     } = outcome;
     let removed_recipient = agent_id_hex.to_string();
-    let extra_recipients: &[String] = if notify_removed_member {
-        std::slice::from_ref(&removed_recipient)
-    } else {
-        &[]
-    };
+    let extra_recipients = std::slice::from_ref(&removed_recipient);
 
     if !drop_initial_volley(&event) {
         publish_named_group_metadata_event(state, &metadata_topic, &event).await;
@@ -35546,7 +35562,7 @@ async fn commit_confirmed_member_removal(
         return false;
     }
 
-    let now_ms = now_millis_u64();
+    let now_ms = state.rejoin.clock().wall_ms;
     let valid = state
         .named_groups
         .read()
@@ -35573,7 +35589,6 @@ async fn commit_confirmed_member_removal(
                 group_key,
                 member_agent_id,
                 outcome,
-                true,
                 &membership_guard,
             )
             .await;
@@ -59151,6 +59166,27 @@ async fn join_pending_invite_check(
     None
 }
 
+/// Lock two groups' membership in one order for every caller. The second guard
+/// is `None` if both are the same lock.
+async fn lock_both_memberships<'a>(
+    first: &'a Arc<Mutex<()>>,
+    second: &'a Arc<Mutex<()>>,
+) -> (
+    tokio::sync::MutexGuard<'a, ()>,
+    Option<tokio::sync::MutexGuard<'a, ()>>,
+) {
+    if Arc::ptr_eq(first, second) {
+        return (first.lock().await, None);
+    }
+    if Arc::as_ptr(first) < Arc::as_ptr(second) {
+        let first = first.lock().await;
+        (first, Some(second.lock().await))
+    } else {
+        let second = second.lock().await;
+        (first.lock().await, Some(second))
+    }
+}
+
 /// #477 C7 — lookup-gated membership lock: resolves the group first (the
 /// same stable-id/alias resolution as `group_membership_lock`); an UNKNOWN
 /// group returns `None` WITHOUT creating a registry entry (a remote fetch
@@ -62699,8 +62735,7 @@ async fn handle_join_result_message_bound(
             // therefore never interleave between acceptance and the
             // terminal write: a successful seat never loses to a delayed
             // refusal.
-            let membership_arc =
-                group_membership_lock_for_known_group(state, &receipt.group_id).await;
+            let membership_arc = rejoin::known_group_lock(state, &receipt.group_id).await;
             let refusal_guard = match &membership_arc {
                 Some(arc) => Some(arc.lock().await),
                 None => None,
@@ -62879,7 +62914,9 @@ async fn poll_join_result_until_membership_confirmed(
     let mut already_finalized = false;
     let mut superseded = false;
     let mut unconfirmed_polls: u32 = 0;
-    while tokio::time::Instant::now() < deadline {
+    while tokio::time::Instant::now() < deadline
+        || state.rejoin.extends_result_poll(&event_group_id)
+    {
         // #477 (r7 item 2): EVERY iteration re-checks attempt currency
         // UNDER the group's membership lock before the fetch is sent — a
         // finalizer (refusal / seat / timeout) that won the lock has

@@ -28,7 +28,7 @@ pub(in crate::server) struct Failed;
 struct PhaseView {
     phase: Phase,
     acknowledged: bool,
-    scheduled: bool,
+    deadline_ms: Option<u64>,
 }
 
 /// One `withdraw` this node sent and may still get `removed` for.
@@ -127,7 +127,7 @@ impl RejoinRuntime {
             PhaseView {
                 phase: entry.phase,
                 acknowledged: entry.acknowledged,
-                scheduled: entry.deadline_ms.is_some(),
+                deadline_ms: entry.deadline_ms,
             },
         );
     }
@@ -151,10 +151,12 @@ impl RejoinRuntime {
             );
             return Err(Failed);
         }
+        // The store stays locked, so saves of two groups cannot leave this
+        // view behind the file.
         let kept: HashSet<String> = store.group_ids().into_iter().collect();
-        drop(store);
         lock(&self.phases).retain(|id, _| kept.contains(id));
         self.show(entry);
+        drop(store);
         Ok(())
     }
 
@@ -164,11 +166,13 @@ impl RejoinRuntime {
     }
 
     async fn delete(&self, group_id: &str) -> Result<(), Failed> {
-        if let Err(error) = self.store().await.remove(group_id).await {
+        let mut store = self.store().await;
+        if let Err(error) = store.remove(group_id).await {
             tracing::error!(group_id = %LogHexId::group(group_id), %error, "group departure entry was not deleted");
             return Err(Failed);
         }
         lock(&self.phases).remove(group_id);
+        drop(store);
         lock(&self.last_admins).remove(group_id);
         lock(&self.answers_seen).remove(group_id);
         lock(&self.withdraws).retain(|_, sent| sent.group_id != group_id);
@@ -207,8 +211,20 @@ impl RejoinRuntime {
     pub(in crate::server) fn is_awaiting_result(&self, stable_group_id: &str) -> bool {
         self.phase(stable_group_id).is_some_and(|view| {
             view.phase == Phase::Joining
-                || (view.phase == Phase::Seated && !view.acknowledged && view.scheduled)
+                || (view.phase == Phase::Seated && !view.acknowledged && view.deadline_ms.is_some())
         })
+    }
+
+    /// The attempt still waits for a result and its schedule still runs. A
+    /// lost seat starts a new schedule, which outlasts the first poll window.
+    #[must_use]
+    pub(in crate::server) fn extends_result_poll(&self, stable_group_id: &str) -> bool {
+        let now = self.clock().wall_ms;
+        self.is_awaiting_result(stable_group_id)
+            && self
+                .phase(stable_group_id)
+                .and_then(|view| view.deadline_ms)
+                .is_some_and(|at| now < at)
     }
 
     pub(super) fn last_admins(&self, group_id: &str) -> Vec<String> {
@@ -228,6 +244,20 @@ pub(super) async fn live_record(state: &AppState, id: &str) -> Option<(String, G
     let groups = state.named_groups.read().await;
     crate::server::resolve_group_entry_locked(&groups, id)
         .map(|(key, info)| (key.to_string(), info.clone()))
+}
+
+/// The membership lock of a group this node holds or has left. A remote
+/// message can name any group, and taking a lock for each name would grow the
+/// lock registry without limit.
+pub(in crate::server) async fn known_group_lock(
+    state: &AppState,
+    id: &str,
+) -> Option<Arc<Mutex<()>>> {
+    if let Some(membership) = group_membership_lock_for_known_group(state, id).await {
+        return Some(membership);
+    }
+    let entry = state.rejoin.entry(id).await?;
+    Some(group_membership_lock(state, &entry.group_id).await)
 }
 
 fn live_of(info: Option<&GroupInfo>, local: &str) -> Live {
@@ -615,7 +645,8 @@ async fn apply_own_leave(
 ) -> Result<(), Failed> {
     let leave = entry.leave(leave_digest).ok_or(Failed)?;
     let commit = leave.commit().ok_or(Failed)?;
-    let (key, mut info) = live_record(state, &entry.group_id).await.ok_or(Failed)?;
+    let (key, info) = live_record(state, &entry.group_id).await.ok_or(Failed)?;
+    let mut info = without_early_key(info, commit);
     if commit.prev_state_hash.as_deref() != Some(info.state_hash.as_str()) {
         return Err(Failed);
     }
@@ -720,10 +751,14 @@ async fn known_public_key_b64(state: &AppState, info: &GroupInfo, agent: &str) -
 }
 
 /// Register an invite's join attempt and result poll again from the saved
-/// bytes. An open join is registered at each send.
+/// bytes, or an open join with the admin it was last sent to.
 async fn register_pending_join(state: &Arc<AppState>, entry: &DepartureEntry) {
     let Some(join) = &entry.join else { return };
     let JoinPath::Invite { inviter, .. } = &join.path else {
+        let addressed = entry.addressed.as_deref();
+        if let Some(admin) = addressed.and_then(|id| parse_agent_id_hex(id).ok()) {
+            record_pending_open_join(state, &entry.group_id, admin);
+        }
         return;
     };
     let (Some(event), Ok(inviter_id)) = (saved_member_joined(join), parse_agent_id_hex(inviter))
@@ -903,7 +938,9 @@ pub(super) async fn answer_query(
     query: RejoinQuery,
 ) {
     let admin = hex::encode(sender.as_bytes());
-    let membership = group_membership_lock(state, group_id).await;
+    let Some(membership) = known_group_lock(state, group_id).await else {
+        return;
+    };
     let _guard = membership.lock().await;
     let Some(entry) = Box::pin(current_entry(state, group_id)).await else {
         return;
@@ -914,15 +951,19 @@ pub(super) async fn answer_query(
             info.caller_role(&admin)
                 .is_some_and(|role| role.at_least(GroupRole::Admin))
         });
+    let mut status_about = None;
     let (event, counted) = match query.want {
-        RejoinWant::Status { leave_digest } => (
-            Event::Status {
-                admin: admin.clone(),
-                leave_digest,
-                live_admin,
-            },
-            false,
-        ),
+        RejoinWant::Status { leave_digest } => {
+            status_about = Some(leave_digest.clone());
+            (
+                Event::Status {
+                    admin: admin.clone(),
+                    leave_digest,
+                    live_admin,
+                },
+                false,
+            )
+        }
         RejoinWant::GoAhead {
             action,
             seq,
@@ -950,7 +991,13 @@ pub(super) async fn answer_query(
     // go-ahead that was not given.
     let now = state.rejoin.clock().mono_ms;
     let budget = &state.rejoin.authority.answers;
-    if !lock(budget).allows(&entry.group_id, &admin, counted, now) {
+    let group = &entry.group_id;
+    let member = &query.member_agent_id;
+    let allowed = match &status_about {
+        Some(leave) => lock(budget).allows_status(group, &admin, member, leave, now),
+        None => lock(budget).allows(group, &admin, counted, now),
+    };
+    if !allowed {
         return;
     }
     let asker = Asker {
@@ -959,7 +1006,10 @@ pub(super) async fn answer_query(
         query_id: query.query_id,
     };
     if let Some(transition) = begin_for(state, &entry.group_id, &event, Some(asker)).await {
-        lock(budget).note(&entry.group_id, &admin, counted, now);
+        match &status_about {
+            Some(leave) => lock(budget).note_status(group, &admin, member, leave, now),
+            None => lock(budget).note(group, &admin, counted, now),
+        }
         let _ = transition.finish(state).await;
         lifecycle_events::refresh_join_status_for_group(state, &entry.group_id).await;
     }
@@ -1011,11 +1061,24 @@ pub(super) async fn receive_answer(
         return;
     }
     let admin = hex::encode(sender.as_bytes());
-    let membership = group_membership_lock(state, group_id).await;
+    let Some(membership) = known_group_lock(state, group_id).await else {
+        return;
+    };
     let _guard = membership.lock().await;
     let Some(entry) = Box::pin(current_entry(state, group_id)).await else {
         return;
     };
+    // A check stops at the first answer, so only an answer to this attempt
+    // may count as one.
+    let answers_attempt = match &answer.reply {
+        RejoinReply::Stored { seq, .. }
+        | RejoinReply::Ended { seq, .. }
+        | RejoinReply::Refused { seq, .. } => machine::from_attempt(&entry, &admin, *seq),
+        _ => true,
+    };
+    if !answers_attempt {
+        return;
+    }
     let event = match answer.reply {
         RejoinReply::Stored { seq, head_revision } => Event::Stored {
             admin,

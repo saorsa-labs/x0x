@@ -315,6 +315,14 @@ impl World {
     }
 
     pub(super) async fn open_join(&self, authority: &Node) -> (StatusCode, Value) {
+        self.open_join_as(&self.b, authority).await
+    }
+
+    pub(super) async fn open_join_as(
+        &self,
+        joiner: &Node,
+        authority: &Node,
+    ) -> (StatusCode, Value) {
         let info = self.info(authority).await.unwrap();
         refresh_group_card_cache_from_info(&authority.state, &self.group, &info).await;
         let card = authority
@@ -325,7 +333,7 @@ impl World {
             .get(&self.group)
             .cloned()
             .unwrap();
-        self.b
+        joiner
             .state
             .group_card_cache
             .write()
@@ -334,7 +342,7 @@ impl World {
         let mut headers = HeaderMap::new();
         headers.insert("content-type", "application/json".parse().unwrap());
         let response = open_join_named_group(
-            State(Arc::clone(&self.b.state)),
+            State(Arc::clone(&joiner.state)),
             Path(self.group.clone()),
             headers,
             Bytes::from_static(br#"{"allow_unproven_legacy":true}"#),

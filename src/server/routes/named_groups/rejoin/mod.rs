@@ -17,6 +17,8 @@ mod hold_scenarios;
 #[cfg(test)]
 pub(in crate::server) mod link;
 #[cfg(test)]
+mod overlap_scenarios;
+#[cfg(test)]
 mod recovery_scenarios;
 #[cfg(test)]
 mod scenarios;
@@ -29,12 +31,12 @@ pub(super) mod world;
 
 pub(in crate::server) use authority::{
     admission_may_seal, covering_seq, gate_join, leave_may_apply, push_ended, receive_answer,
-    receive_query, start_hold, HeadReporter, JoinGate, JoinSource,
+    receive_query, start_hold, HeadReporter, JoinGate, JoinSource, QuerySlot,
 };
 pub(in crate::server) use driver::{maintain, run_maintenance};
 pub(in crate::server) use runtime::{
     abandon_join, apply_leave_named_by_add, begin_invite_join, begin_open_join, invite_path,
-    invite_start, load, own_leave_seen, refuse_join, refuses_snapshot, remember_leave,
-    removal_applies, seat_granted, unique_leave_time, without_early_key, Failed, InviteStart,
-    OpenJoinStart, RejoinRuntime, SelfRemoval,
+    invite_start, known_group_lock, load, own_leave_seen, refuse_join, refuses_snapshot,
+    remember_leave, removal_applies, seat_granted, unique_leave_time, without_early_key, Failed,
+    InviteStart, OpenJoinStart, RejoinRuntime, SelfRemoval,
 };

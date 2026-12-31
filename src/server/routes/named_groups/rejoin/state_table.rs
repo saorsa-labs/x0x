@@ -929,11 +929,64 @@ fn every_reconciliation_row() {
         }
     }
 
-    let below = live_record(&w, Row::Active, Head::Below);
-    let mut before = dropping(Phase::Joining);
-    before.pending_drop_head = Some(digest(0xb0));
-    let got = reconcile(&before, &below, clock(1));
-    assert_eq!(show(&before, &got), "joining: drop-seat");
+    for head in [Head::Below, Head::Past, Head::Fork] {
+        let live = live_record(&w, Row::Active, head);
+        let Live::Record { head_hash, .. } = &live else {
+            unreachable!()
+        };
+        let mut before = dropping(Phase::Joining);
+        before.pending_drop_head = Some(head_hash.clone());
+        let got = reconcile(&before, &live, clock(1));
+        assert_eq!(show(&before, &got), "joining: drop-seat");
+    }
+
+    // A marked stub is this node's own. The unmarked one in row 4 is not.
+    for (phase, want) in [
+        (Phase::Left, "left: drop-group save"),
+        (Phase::Withdrawing, "withdrawing: drop-group save"),
+    ] {
+        let before = dropping(phase);
+        let got = reconcile(&before, &absent(), clock(1));
+        assert_eq!(show(&before, &got), want);
+        assert_eq!(got.entry.unwrap().pending_drop_head, None);
+    }
+}
+
+/// An invite base can be past the leave's parent, where no leave of this node
+/// extends the head. A crash there must still end in a dropped seat.
+#[test]
+fn a_crash_at_a_head_past_the_leave_still_drops_the_seat() {
+    let w = World::new();
+    let before = w.entry(Phase::Seated, false);
+    let next_admin = Some(digest(0xd0));
+    let events = [
+        Event::JoinRefused {
+            next_admin: next_admin.clone(),
+        },
+        Event::Refused {
+            admin: w.admin_id(),
+            seq: T0,
+            removal: false,
+            next_admin,
+        },
+        Event::GoAhead {
+            admin: w.admin_id(),
+            seq: T0,
+            ask: Ask::Admit { ended_by: None },
+        },
+    ];
+    for head in [Head::Past, Head::Fork] {
+        let live = live_record(&w, Row::Active, head);
+        for event in &events {
+            let got = step(&before, event, &live, clock(1));
+            assert!(got.effects.contains(&Effect::DropSeat), "{event:?}");
+            let saved = got.entry.unwrap();
+            assert_eq!(saved.phase, Phase::Joining, "{event:?}");
+            let again = reconcile(&saved, &live, clock(1));
+            assert_eq!(again.effects, [Effect::DropSeat], "{event:?}");
+            assert_eq!(again.entry, Some(saved), "{event:?}");
+        }
+    }
 }
 
 #[test]

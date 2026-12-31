@@ -556,7 +556,7 @@ impl ObligationRow {
     /// `incarnation`, the target's current one. A later departure of the
     /// current seat reopens the row ([`ObligationStore::intake`]).
     #[must_use]
-    pub fn only_an_earlier_seat_left(&self, incarnation: Option<&str>) -> bool {
+    pub(crate) fn only_an_earlier_seat_left(&self, incarnation: Option<&str>) -> bool {
         self.revocation_hashes.is_empty()
             && self.expired_certificates.is_empty()
             && !self.self_leave_commits.is_empty()

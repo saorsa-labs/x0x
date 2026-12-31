@@ -5,6 +5,7 @@
 use super::super::*;
 use super::departures::{DepartureEntry, Phase};
 use super::driver;
+use super::link::Sent;
 use super::machine::{Ask, Effect, Event};
 use super::runtime;
 use super::wire::{RejoinAnswer, RejoinReply, RejoinWant};
@@ -705,7 +706,25 @@ async fn a_check_is_never_sent_to_an_old_admin() {
         wait(120).await;
         assert_eq!(w.sent(&w.b, is_join).len(), joins, "{plane:?} {path:?}");
 
-        // A question to an old peer brings back no events.
+        // An old peer reads the question as a request for a page. Its cursors
+        // must bring back an empty one.
+        w.join_up(&w.a, &w.d);
+        let to_d = w.d.id();
+        let pages_to_d = || {
+            let mut pages = w.sent(&w.a, |message| {
+                message["message_type"] == "treekem_catchup_response"
+            });
+            pages.retain(|sent| sent.to == to_d);
+            pages
+        };
+        request_treekem_catchup_page(&w.d.state, &w.group, &w.a.id()).await;
+        wait(5).await;
+        let events = |sent: &Sent| sent.message["events"].as_array().unwrap().len();
+        assert!(
+            pages_to_d().iter().any(|sent| events(sent) > 0),
+            "{plane:?} {path:?}: a has events that an ordinary request gets"
+        );
+        let before = pages_to_d().len();
         w.ask(
             &w.d,
             &w.a,
@@ -715,12 +734,10 @@ async fn a_check_is_never_sent_to_an_old_admin() {
             },
         );
         wait(5).await;
-        let pages = w.sent(&w.a, |message| {
-            message["message_type"] == "treekem_catchup_response"
-        });
-        assert!(pages
-            .iter()
-            .all(|sent| sent.message.get("rejoin_answer").is_none()));
+        let pages = pages_to_d().split_off(before);
+        assert_eq!(pages.len(), 1, "{plane:?} {path:?}: the old peer replied");
+        assert_eq!(events(&pages[0]), 0, "{plane:?} {path:?}");
+        assert!(pages[0].message.get("rejoin_answer").is_none());
     }
 }
 

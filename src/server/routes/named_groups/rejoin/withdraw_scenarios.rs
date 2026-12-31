@@ -129,6 +129,33 @@ async fn a_withdrawal_and_an_admission_in_flight_never_leave_a_seat() {
     }
 }
 
+/// The withdrawal comes while the admission waits for its catch-up check.
+#[tokio::test(start_paused = true)]
+async fn a_withdrawal_stops_an_admission_before_it_asks() {
+    for (plane, path) in PATHS {
+        let w = World::new(plane).await;
+        let leave = w.leave().await;
+        w.deliver(&leave, &w.b, &w.a).await;
+        // `d` is silent, so the check takes its full 6 s.
+        w.isolate(&w.d);
+        w.join(path).await;
+        w.next_sent(&w.b, 0, 5, is_join).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        give_up(&w, false).await;
+        w.ask(&w.b, &w.a, &w.b, withdraw_of(&w).await);
+        wait(20).await;
+        assert!(w.sent(&w.a, asks_to_admit).is_empty(), "{plane:?} {path:?}");
+        let asked = w.sent(&w.a, |message| {
+            message["rejoin_query"]["action"] == "remove" || is_removed(message)
+        });
+        assert!(
+            !asked.is_empty(),
+            "{plane:?} {path:?}: a took the withdrawal"
+        );
+        assert!(!w.lists_b(&w.a).await, "{plane:?} {path:?}");
+    }
+}
+
 /// Finding 2. The member's own gap after a go-ahead, and after a restart.
 #[tokio::test(start_paused = true)]
 async fn the_first_withdraw_waits_after_a_go_and_after_a_restart() {

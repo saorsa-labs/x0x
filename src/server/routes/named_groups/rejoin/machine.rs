@@ -256,11 +256,12 @@ fn enter_withdrawing(entry: &mut DepartureEntry, now: Clock) {
     start_new_seq(entry, now);
 }
 
-/// Mark the seat as being dropped and note the head it was held at.
+/// Mark the seat, or the stub of an attempt without one, as being dropped and
+/// note its head.
 fn begin_seat_drop(entry: &mut DepartureEntry, live: &Live) {
     entry.pending_drop_head = match live {
         Live::Record {
-            row: Row::Active,
+            row: Row::Active | Row::Absent,
             head_hash,
             ..
         } => Some(head_hash.clone()),
@@ -426,7 +427,7 @@ pub(in crate::server) fn step(
 }
 
 /// True if a pushed answer belongs to the current attempt.
-fn from_attempt(entry: &DepartureEntry, admin: &str, seq: u64) -> bool {
+pub(super) fn from_attempt(entry: &DepartureEntry, admin: &str, seq: u64) -> bool {
     seq == entry.last_seq && entry.admin(admin).is_some()
 }
 
@@ -500,6 +501,7 @@ fn user_delete(
     match entry.phase {
         Phase::Left | Phase::Withdrawing => Step::only(entry, Effect::NotFound),
         Phase::Joining => {
+            begin_seat_drop(&mut next, live);
             enter_withdrawing(&mut next, now);
             Step::new(
                 next,
@@ -896,6 +898,18 @@ pub(in crate::server) fn reconcile(entry: &DepartureEntry, live: &Live, now: Clo
     let mut effects = Vec::new();
     match entry.phase {
         Phase::Left | Phase::Withdrawing => {
+            // A stub that this node did not mark can be an imported card.
+            let stub_left = matches!(
+                live,
+                Live::Record {
+                    row: Row::Absent,
+                    ..
+                }
+            ) && live.head().map(|(_, hash)| hash)
+                == entry.pending_drop_head.as_deref();
+            if stub_left {
+                return Step::new(next, vec![Effect::DropGroup, Effect::Save]);
+            }
             if let Live::Record {
                 row: Row::Removed,
                 head_hash,
