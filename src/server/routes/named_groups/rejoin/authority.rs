@@ -1634,7 +1634,7 @@ struct HoldRun<'a> {
 
 impl Drop for HoldRun<'_> {
     fn drop(&mut self) {
-        lock(&self.state.rejoin.authority.questions).remove(&self.query_id);
+        self.close_round();
     }
 }
 
@@ -1647,9 +1647,16 @@ impl HoldRun<'_> {
         )
     }
 
+    fn close_round(&mut self) {
+        if !self.query_id.is_empty() {
+            lock(&self.state.rejoin.authority.questions).remove(&self.query_id);
+            self.query_id.clear();
+        }
+    }
+
     fn new_round(&mut self) {
+        self.close_round();
         let questions = &self.state.rejoin.authority.questions;
-        lock(questions).remove(&self.query_id);
         self.query_id = new_query_id();
         self.left = None;
         let (sender, mut replies) = mpsc::unbounded_channel();
@@ -1827,7 +1834,7 @@ async fn run_hold(state: &Arc<AppState>, pending: PendingDisplacedSelfLeave) {
         pending,
         leaver,
         stable: info.stable_group_id().to_string(),
-        query_id: new_query_id(),
+        query_id: String::new(),
         check_id: 0,
         left: None,
         inputs,
@@ -1841,7 +1848,9 @@ async fn run_hold(state: &Arc<AppState>, pending: PendingDisplacedSelfLeave) {
         };
         let (event, pending_left) = match input {
             None => (HoldEvent::Tick, None),
-            Some(HoldInput::Reply(round, from, reply)) if round == run.query_id => {
+            Some(HoldInput::Reply(round, from, reply))
+                if !run.query_id.is_empty() && round == run.query_id =>
+            {
                 match run.on_reply(&from, reply).await {
                     Some(pair) => pair,
                     None => continue,
@@ -1875,6 +1884,7 @@ async fn run_hold(state: &Arc<AppState>, pending: PendingDisplacedSelfLeave) {
                 run.check();
             }
             HoldAction::DropStatement { start_check } => {
+                run.close_round();
                 if let Some(removal) = pending_left {
                     run.left = Some(removal);
                 }

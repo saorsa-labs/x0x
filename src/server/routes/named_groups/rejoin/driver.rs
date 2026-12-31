@@ -230,7 +230,10 @@ async fn join_step(
 ) -> Next {
     let membership = group_membership_lock(state, group_id).await;
     let guard = membership.lock().await;
-    let entry = Box::pin(runtime::current_entry(state, group_id)).await;
+    let entry = match Box::pin(runtime::current_entry(state, group_id)).await {
+        Ok(entry) => entry,
+        Err(runtime::Failed) => return Next::Wait(SEND_OFFSETS_MS[1]),
+    };
     if !is_current(state, group_id, schedule) {
         return Next::Stop;
     }
@@ -246,9 +249,17 @@ async fn join_step(
     }
     let now = state.rejoin.clock();
     if entry.deadline_ms.is_none_or(|at| now.wall_ms >= at) {
-        let _ = runtime::handle(state, group_id, &Event::Deadline).await;
+        if runtime::handle(state, group_id, &Event::Deadline)
+            .await
+            .is_err()
+        {
+            return Next::Wait(SEND_OFFSETS_MS[1]);
+        }
         return Next::Stop;
     }
+    let until_deadline = entry
+        .deadline_ms
+        .map_or(SEND_REPEAT_MS, |at| at.saturating_sub(now.wall_ms).max(1));
     let record = runtime::live_record(state, group_id).await;
     let info = record.as_ref().map(|(_, info)| info);
     let local = runtime::local_id(state);
@@ -259,7 +270,7 @@ async fn join_step(
         .or_else(|| entry.admins.last().map(|admin| admin.agent_id.clone()))
         .or_else(|| order.first().cloned());
     let Some(current) = current else {
-        return Next::Wait(SEND_REPEAT_MS);
+        return Next::Wait(SEND_REPEAT_MS.min(until_deadline));
     };
     *admin = Some(current.clone());
     if order.len() > 1 {
@@ -279,17 +290,29 @@ async fn join_step(
     }
     let wait = machine::join_wait_ms(&entry, &current, now);
     if wait > 0 {
-        return Next::Wait(wait);
+        return Next::Wait(wait.min(until_deadline));
     }
     let check = entry.admins.iter().any(|admin| admin.stored.is_some());
     let Some(message) = runtime::join_message(&entry, needs, check) else {
-        return Next::Stop;
+        return if entry.phase == Phase::Joining {
+            Next::Wait(SEND_REPEAT_MS.min(until_deadline))
+        } else {
+            Next::Stop
+        };
     };
     if info.is_none() && matches!(message, JoinMessage::Invite(_)) {
-        return Next::Stop;
+        return if entry.phase == Phase::Joining {
+            Next::Wait(SEND_REPEAT_MS.min(until_deadline))
+        } else {
+            Next::Stop
+        };
     }
     let Ok(to) = parse_agent_id_hex(&current) else {
-        return Next::Stop;
+        return if entry.phase == Phase::Joining {
+            Next::Wait(SEND_REPEAT_MS.min(until_deadline))
+        } else {
+            Next::Stop
+        };
     };
     if note_sent(state, &mut entry, &current).await.is_err() {
         return Next::Wait(SEND_OFFSETS_MS[1]);
@@ -383,8 +406,10 @@ async fn check_step(
 ) -> Next {
     let membership = group_membership_lock(state, group_id).await;
     let guard = membership.lock().await;
-    let entry = Box::pin(runtime::current_entry(state, group_id)).await;
-    let Some(mut entry) = entry.filter(|entry| entry.phase == Phase::Seated) else {
+    let Ok(Some(mut entry)) = Box::pin(runtime::current_entry(state, group_id))
+        .await
+        .map(|entry| entry.filter(|entry| entry.phase == Phase::Seated))
+    else {
         return Next::Stop;
     };
     if !is_current(state, group_id, schedule) {
@@ -527,9 +552,10 @@ async fn withdraw_round(state: &Arc<AppState>, group_id: &str, schedule: u64) ->
 async fn withdraw_step(state: &Arc<AppState>, group_id: &str, schedule: u64, admin: &str) -> Next {
     let membership = group_membership_lock(state, group_id).await;
     let guard = membership.lock().await;
-    let entry = Box::pin(runtime::current_entry(state, group_id)).await;
-    let Some(mut entry) = entry.filter(|entry| entry.phase == Phase::Withdrawing) else {
-        return Next::Stop;
+    let mut entry = match Box::pin(runtime::current_entry(state, group_id)).await {
+        Ok(Some(entry)) if entry.phase == Phase::Withdrawing => entry,
+        Ok(_) => return Next::Stop,
+        Err(runtime::Failed) => return Next::Wait(SEND_OFFSETS_MS[1]),
     };
     if !is_current(state, group_id, schedule) {
         return Next::Stop;
@@ -589,7 +615,7 @@ pub(in crate::server) async fn maintain(state: &Arc<AppState>) {
     for id in state.rejoin.group_ids().await {
         let membership = group_membership_lock(state, &id).await;
         let _guard = membership.lock().await;
-        let Some(entry) = Box::pin(runtime::current_entry(state, &id)).await else {
+        let Ok(Some(entry)) = Box::pin(runtime::current_entry(state, &id)).await else {
             continue;
         };
         let expiry = Event::Expiry {

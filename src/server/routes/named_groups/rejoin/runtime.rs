@@ -355,6 +355,8 @@ pub(in crate::server) struct Transition {
     pub(in crate::server) entry: DepartureEntry,
     effects: VecDeque<Effect>,
     asker: Option<Asker>,
+    saved: bool,
+    dropped_stub: Option<(String, GroupInfo)>,
 }
 
 impl Transition {
@@ -364,6 +366,8 @@ impl Transition {
             entry: step.entry.unwrap_or_else(|| before.clone()),
             effects: step.effects.into(),
             asker,
+            saved: false,
+            dropped_stub: None,
         }
     }
 
@@ -378,7 +382,20 @@ impl Transition {
             if stop(&effect) {
                 return Ok(Some(effect));
             }
+            let prev_stub = if matches!(effect, Effect::DropStub) {
+                live_record(state, &self.entry.group_id).await
+            } else {
+                None
+            };
+            let is_save = matches!(effect, Effect::Save);
+            let is_drop_stub = matches!(effect, Effect::DropStub);
             run_effect(state, &mut self.entry, effect, self.asker.as_ref()).await?;
+            if is_save {
+                self.saved = true;
+            }
+            if is_drop_stub && prev_stub.is_some() {
+                self.dropped_stub = prev_stub;
+            }
         }
         Ok(None)
     }
@@ -399,10 +416,50 @@ impl Transition {
         clear_pending_join(state, &self.entry).await;
     }
 
-    /// Restore the pre-transition departure record if the caller failed to
-    /// save its own local stub or seat.
+    /// Restore only the saved departure entry on disk, without touching
+    /// join-attempt state or outcomes owned by the caller.
+    pub(in crate::server) async fn restore_saved(self, state: &AppState) {
+        if self.saved && state.rejoin.save(&self.before).await.is_err() {
+            tracing::warn!(
+                group_id = %LogHexId::group(&self.before.group_id),
+                "failed to restore previous departure entry after rollback"
+            );
+        }
+    }
+
+    /// Restore the pre-transition departure record (and any stub dropped by
+    /// `Effect::DropStub`) if the caller failed to save its own local stub or
+    /// seat, or if a transition failed part-way through.
     pub(in crate::server) async fn rollback(self, state: &Arc<AppState>) {
-        if state.rejoin.save(&self.before).await.is_ok() && self.before.phase == Phase::Joining {
+        if let Some((prev_key, prev_info)) = self.dropped_stub {
+            let mut skipped = false;
+            let restored = persist_named_groups_mutation(state, |groups| {
+                if groups.contains_key(&prev_key)
+                    || crate::server::resolve_group_entry_locked(groups, &self.before.group_id)
+                        .is_some()
+                {
+                    skipped = true;
+                    return false;
+                }
+                groups.insert(prev_key.clone(), prev_info);
+                true
+            })
+            .await;
+            if !skipped && !matches!(restored, Ok(AtomicWriteOutcome::Durable)) {
+                tracing::warn!(
+                    group_id = %LogHexId::group(&self.before.group_id),
+                    restored_key = %prev_key,
+                    outcome = ?restored,
+                    "failed to restore dropped rejoin stub during rollback"
+                );
+            }
+        }
+        let saved_ok = if self.saved {
+            state.rejoin.save(&self.before).await.is_ok()
+        } else {
+            true
+        };
+        if saved_ok && self.before.phase == Phase::Joining {
             let _ = register_pending_join(state, &self.before).await;
         }
     }
@@ -463,8 +520,7 @@ async fn run_effect_inner(
             finish_drop(state, entry).await?;
         }
         Effect::DropStub => {
-            clear_pending_join(state, entry).await;
-            drop_group(state, entry).await?;
+            drop_stub(state, entry).await?;
             finish_drop(state, entry).await?;
         }
         Effect::DropGroup => {
@@ -521,12 +577,13 @@ async fn record_timed_out(state: &Arc<AppState>, entry: &DepartureEntry) {
     .await;
 }
 
-/// Read, reconcile and return the entry. `None` means there is nothing to
-/// act on, or a repair could not be saved, so the caller stays silent.
+/// Read, reconcile and return the entry. `Ok(None)` means no departure entry
+/// exists; `Err(Failed)` means an entry exists but reconciliation could not
+/// persist or apply its repair.
 pub(in crate::server) async fn current_entry(
     state: &Arc<AppState>,
     id: &str,
-) -> Option<DepartureEntry> {
+) -> Result<Option<DepartureEntry>, Failed> {
     current_entry_inner(state, id, true).await
 }
 
@@ -534,14 +591,16 @@ async fn current_entry_inner(
     state: &Arc<AppState>,
     id: &str,
     run_resume: bool,
-) -> Option<DepartureEntry> {
-    let entry = state.rejoin.entry(id).await?;
+) -> Result<Option<DepartureEntry>, Failed> {
+    let Some(entry) = state.rejoin.entry(id).await else {
+        return Ok(None);
+    };
     let record = live_record(state, &entry.group_id).await;
     if record.as_ref().is_some_and(|(_, info)| info.withdrawn) {
         // The group itself is over, so there is no seat to return to.
+        state.rejoin.delete(&entry.group_id).await?;
         clear_pending_join(state, &entry).await;
-        state.rejoin.delete(&entry.group_id).await.ok()?;
-        return None;
+        return Ok(None);
     }
     let live = live_of(record.as_ref().map(|(_, info)| info), &local_id(state));
     let now = state.rejoin.clock();
@@ -552,11 +611,8 @@ async fn current_entry_inner(
             .entry
             .as_ref()
             .is_some_and(|next| next.phase == Phase::Withdrawing);
-    if out_of_time {
-        record_timed_out(state, &entry).await;
-    }
     if step.effects.is_empty() {
-        return Some(entry);
+        return Ok(Some(entry));
     }
     tracing::info!(
         group_id = %LogHexId::group(&entry.group_id),
@@ -564,19 +620,31 @@ async fn current_entry_inner(
         to = ?step.entry.as_ref().map(|next| next.phase),
         "group departure entry brought into line with the live group"
     );
-    Transition::new(&entry, step, None)
-        .finish(state)
-        .await
-        .ok()?;
-    let after = state.rejoin.entry(&entry.group_id).await?;
+    if out_of_time {
+        let mut transition = Transition::new(&entry, step, None);
+        let stopped_at_clear = transition
+            .run_to(state, |effect| matches!(effect, Effect::ClearPendingJoin))
+            .await?
+            .is_some();
+        record_timed_out(state, &entry).await;
+        if stopped_at_clear {
+            clear_pending_join(state, &transition.entry).await;
+        }
+        transition.finish(state).await?;
+    } else {
+        Transition::new(&entry, step, None).finish(state).await?;
+    }
+    let Some(after) = state.rejoin.entry(&entry.group_id).await else {
+        return Ok(None);
+    };
     if run_resume
         && after.phase == Phase::Seated
         && matches!(entry.phase, Phase::Left | Phase::Withdrawing)
     {
-        resume(state, &after).await;
-        return state.rejoin.entry(&entry.group_id).await;
+        resume(state, &after).await?;
+        return Ok(state.rejoin.entry(&entry.group_id).await);
     }
-    Some(after)
+    Ok(Some(after))
 }
 
 async fn live(state: &AppState, entry: &DepartureEntry) -> (Live, bool) {
@@ -588,7 +656,7 @@ async fn live(state: &AppState, entry: &DepartureEntry) -> (Live, bool) {
     )
 }
 
-async fn resume(state: &Arc<AppState>, entry: &DepartureEntry) {
+async fn resume(state: &Arc<AppState>, entry: &DepartureEntry) -> Result<(), Failed> {
     let (live, holds_key) = live(state, entry).await;
     let step = machine::step(
         entry,
@@ -596,7 +664,7 @@ async fn resume(state: &Arc<AppState>, entry: &DepartureEntry) {
         &live,
         state.rejoin.clock(),
     );
-    let _ = Transition::new(entry, step, None).finish(state).await;
+    Transition::new(entry, step, None).finish(state).await
 }
 
 /// Apply one event to the reconciled entry and return what is left to run.
@@ -604,8 +672,8 @@ pub(in crate::server) async fn begin(
     state: &Arc<AppState>,
     id: &str,
     event: &Event,
-) -> Option<Transition> {
-    begin_for(state, id, event, None).await
+) -> Result<Option<Transition>, Failed> {
+    begin_inner(state, id, event, None, true).await
 }
 
 async fn begin_for(
@@ -613,12 +681,24 @@ async fn begin_for(
     id: &str,
     event: &Event,
     asker: Option<Asker>,
-) -> Option<Transition> {
-    let entry = Box::pin(current_entry(state, id)).await?;
+) -> Result<Option<Transition>, Failed> {
+    begin_inner(state, id, event, asker, true).await
+}
+
+async fn begin_inner(
+    state: &Arc<AppState>,
+    id: &str,
+    event: &Event,
+    asker: Option<Asker>,
+    run_resume: bool,
+) -> Result<Option<Transition>, Failed> {
+    let Some(entry) = Box::pin(current_entry_inner(state, id, run_resume)).await? else {
+        return Ok(None);
+    };
     let (live, _) = live(state, &entry).await;
     let step = machine::step(&entry, event, &live, state.rejoin.clock());
     if step.effects.is_empty() {
-        return None;
+        return Ok(None);
     }
     tracing::debug!(
         group_id = %LogHexId::group(&entry.group_id),
@@ -626,7 +706,7 @@ async fn begin_for(
         to = ?step.entry.as_ref().map(|next| next.phase),
         "group departure entry changes"
     );
-    Some(Transition::new(&entry, step, asker))
+    Ok(Some(Transition::new(&entry, step, asker)))
 }
 
 /// Apply one event and run everything it asks for.
@@ -635,7 +715,7 @@ pub(in crate::server) async fn handle(
     id: &str,
     event: &Event,
 ) -> Result<(), Failed> {
-    let Some(transition) = begin(state, id, event).await else {
+    let Some(transition) = begin(state, id, event).await? else {
         return Ok(());
     };
     let group_id = transition.entry.group_id.clone();
@@ -649,8 +729,8 @@ pub(super) async fn resume_all(state: &Arc<AppState>) {
     for id in state.rejoin.group_ids().await {
         let membership = group_membership_lock(state, &id).await;
         let _guard = membership.lock().await;
-        if let Some(entry) = Box::pin(current_entry_inner(state, &id, false)).await {
-            resume(state, &entry).await;
+        if let Ok(Some(entry)) = Box::pin(current_entry_inner(state, &id, false)).await {
+            let _ = resume(state, &entry).await;
         }
     }
 }
@@ -725,12 +805,39 @@ async fn drop_group(state: &Arc<AppState>, entry: &DepartureEntry) -> Result<(),
         return Ok(());
     };
     note_last_admins(state, entry, &info);
-    lock(&state.pending_join_stubs).remove(&key);
+    let was_pending_stub = lock(&state.pending_join_stubs).remove(&key);
     if !drop_local_named_group_state(state, &key, Some(info.stable_group_id()), "rejoin_ended")
         .await
     {
+        if was_pending_stub {
+            lock(&state.pending_join_stubs).insert(key);
+        }
         return Err(Failed);
     }
+    listener_lifecycle::reconcile_named_group_listeners(state, &key, Some(info.stable_group_id()))
+        .await;
+    refresh_group_rosters_for_gossip(state).await;
+    Ok(())
+}
+
+/// Drop an earlier attempt's stub and retire its pending-join bookkeeping only
+/// once the local group state removal succeeds.
+async fn drop_stub(state: &Arc<AppState>, entry: &DepartureEntry) -> Result<(), Failed> {
+    let Some((key, info)) = live_record(state, &entry.group_id).await else {
+        clear_pending_join(state, entry).await;
+        return Ok(());
+    };
+    note_last_admins(state, entry, &info);
+    let was_pending_stub = lock(&state.pending_join_stubs).remove(&key);
+    if !drop_local_named_group_state(state, &key, Some(info.stable_group_id()), "rejoin_ended")
+        .await
+    {
+        if was_pending_stub {
+            lock(&state.pending_join_stubs).insert(key);
+        }
+        return Err(Failed);
+    }
+    clear_pending_join(state, entry).await;
     listener_lifecycle::reconcile_named_group_listeners(state, &key, Some(info.stable_group_id()))
         .await;
     refresh_group_rosters_for_gossip(state).await;
@@ -826,10 +933,25 @@ async fn register_pending_join(
     let member = local_id(state);
     let attempt_key = join_result_key(&entry.group_id, &member);
     record_expected_join_result_inviter(state, attempt_key.clone(), inviter.clone());
-    let registered = lock(&state.pending_join_attempts)
-        .get(&attempt_key)
-        .is_some_and(|attempt| attempt.attempt_id == attempt_id);
-    if registered {
+    let has_live_attempt = {
+        let mut attempts = lock(&state.pending_join_attempts);
+        let live = attempts.get(&attempt_key).is_some_and(|existing| {
+            existing.attempt_id == attempt_id
+                && existing.polls.iter().any(|handle| !handle.is_finished())
+        });
+        let stale = if live {
+            None
+        } else {
+            attempts.remove(&attempt_key)
+        };
+        if let Some(mut stale) = stale {
+            for handle in stale.polls.drain(..).chain(stale.tasks.drain(..)) {
+                handle.abort();
+            }
+        }
+        live
+    };
+    if has_live_attempt {
         return Ok(());
     }
     let inviter_public_key_b64 = known_public_key_b64(state, &info, inviter).await;
@@ -995,7 +1117,7 @@ pub(super) async fn answer_query(
         return;
     };
     let _guard = membership.lock().await;
-    let Some(entry) = Box::pin(current_entry(state, group_id)).await else {
+    let Ok(Some(entry)) = Box::pin(current_entry(state, group_id)).await else {
         return;
     };
     let live_admin = live_record(state, &entry.group_id)
@@ -1058,7 +1180,7 @@ pub(super) async fn answer_query(
         machine,
         query_id: query.query_id,
     };
-    if let Some(transition) = begin_for(state, &entry.group_id, &event, Some(asker)).await {
+    if let Ok(Some(transition)) = begin_for(state, &entry.group_id, &event, Some(asker)).await {
         match &status_about {
             Some(leave) => lock(budget).note_status(group, &admin, member, leave, now),
             None => lock(budget).note(group, &admin, counted, now),
@@ -1120,7 +1242,7 @@ pub(super) async fn receive_answer(
         return;
     };
     let _guard = membership.lock().await;
-    let Some(entry) = Box::pin(current_entry(state, group_id)).await else {
+    let Ok(Some(entry)) = Box::pin(current_entry(state, group_id)).await else {
         return;
     };
     // A check stops at the first answer, so only an answer to this attempt
@@ -1207,7 +1329,10 @@ pub(in crate::server) async fn remember_leave(
         .filter(|id| *id != local)
         .collect();
     let leave = SavedLeave::new(event.clone(), admins).ok_or(Failed)?;
-    if Box::pin(current_entry(state, &stable)).await.is_none() {
+    if Box::pin(current_entry_inner(state, &stable, false))
+        .await?
+        .is_none()
+    {
         let aliases = [info.mls_group_id.clone()]
             .into_iter()
             .filter(|alias| *alias != stable)
@@ -1219,7 +1344,9 @@ pub(in crate::server) async fn remember_leave(
     let event = Event::UserDelete {
         leave: Some(Box::new(leave)),
     };
-    let mut transition = begin(state, &stable, &event).await.ok_or(Failed)?;
+    let mut transition = begin_inner(state, &stable, &event, None, false)
+        .await?
+        .ok_or(Failed)?;
     transition
         .run_to(state, |effect| matches!(effect, Effect::ClearPendingJoin))
         .await?;
@@ -1265,7 +1392,11 @@ pub(in crate::server) async fn abandon_join(
     }
     let membership = group_membership_lock(state, &stable).await;
     let _guard = membership.lock().await;
-    let entry = Box::pin(current_entry(state, &stable)).await?;
+    let entry = match Box::pin(current_entry(state, &stable)).await {
+        Ok(Some(entry)) => entry,
+        Ok(None) => return None,
+        Err(Failed) => return Some(Err(Failed)),
+    };
     if entry.phase != Phase::Joining {
         return None;
     }
@@ -1296,7 +1427,7 @@ pub(in crate::server) async fn apply_leave_named_by_add(
     actor: &str,
     commit: &crate::groups::GroupStateCommit,
 ) -> bool {
-    let Some(entry) = Box::pin(current_entry(state, stable_group_id)).await else {
+    let Ok(Some(entry)) = Box::pin(current_entry(state, stable_group_id)).await else {
         return false;
     };
     let local = local_id(state);
@@ -1359,11 +1490,12 @@ pub(in crate::server) async fn own_leave_seen(
     let leave_digest = crate::groups::rejoin::commit_digest(commit);
     let event = Event::OwnLeaveSeen { leave_digest };
     match begin(state, stable_group_id, &event).await {
-        Some(transition) => {
+        Ok(Some(transition)) => {
             let _ = transition.finish(state).await;
             SelfRemoval::Ignore
         }
-        None => SelfRemoval::TearDown,
+        Ok(None) => SelfRemoval::TearDown,
+        Err(Failed) => SelfRemoval::Ignore,
     }
 }
 
@@ -1373,8 +1505,10 @@ pub(in crate::server) async fn removal_applies(
     stable_group_id: &str,
     banned: bool,
 ) -> SelfRemoval {
-    let Some(entry) = Box::pin(current_entry(state, stable_group_id)).await else {
-        return SelfRemoval::TearDown;
+    let entry = match Box::pin(current_entry(state, stable_group_id)).await {
+        Ok(Some(entry)) => entry,
+        Ok(None) => return SelfRemoval::TearDown,
+        Err(Failed) => return SelfRemoval::Ignore,
     };
     if entry.phase == Phase::Joining && !banned {
         return SelfRemoval::KeepStub;
@@ -1384,8 +1518,10 @@ pub(in crate::server) async fn removal_applies(
     } else {
         Event::RemovalApplied
     };
-    let Some(mut transition) = begin(state, stable_group_id, &event).await else {
-        return SelfRemoval::TearDown;
+    let mut transition = match begin(state, stable_group_id, &event).await {
+        Ok(Some(transition)) => transition,
+        Ok(None) => return SelfRemoval::TearDown,
+        Err(Failed) => return SelfRemoval::Ignore,
     };
     match transition
         .run_to(state, |effect| matches!(effect, Effect::DropGroup))
@@ -1403,7 +1539,7 @@ pub(in crate::server) async fn refuse_join(
     stable_group_id: &str,
     attempt_id: &str,
 ) -> Result<Option<Transition>, Failed> {
-    let Some(entry) = Box::pin(current_entry(state, stable_group_id)).await else {
+    let Some(entry) = Box::pin(current_entry(state, stable_group_id)).await? else {
         return Ok(None);
     };
     let entry_attempt = entry
@@ -1415,7 +1551,7 @@ pub(in crate::server) async fn refuse_join(
         return Ok(None);
     }
     let event = Event::JoinRefused { next_admin: None };
-    let Some(mut transition) = begin(state, &entry.group_id, &event).await else {
+    let Some(mut transition) = begin(state, &entry.group_id, &event).await? else {
         return Ok(None);
     };
     if let Some((_, info)) = live_record(state, &entry.group_id).await {
@@ -1444,9 +1580,10 @@ pub(in crate::server) async fn begin_open_join(
 ) -> OpenJoinStart {
     let membership = group_membership_lock(state, stable_group_id).await;
     let _guard = membership.lock().await;
-    let entry = Box::pin(current_entry(state, stable_group_id)).await;
-    let Some(entry) = entry.filter(|entry| entry.phase != Phase::Seated) else {
-        return OpenJoinStart::Ordinary;
+    let entry = match Box::pin(current_entry(state, stable_group_id)).await {
+        Ok(Some(entry)) if entry.phase != Phase::Seated => entry,
+        Ok(_) => return OpenJoinStart::Ordinary,
+        Err(Failed) => return OpenJoinStart::NotSaved,
     };
     let Ok(message) = serde_json::to_string(message) else {
         return OpenJoinStart::NotSaved;
@@ -1458,7 +1595,7 @@ pub(in crate::server) async fn begin_open_join(
         },
         base_seat: None,
     };
-    let Some(mut transition) = begin(state, &entry.group_id, &event).await else {
+    let Ok(Some(mut transition)) = begin(state, &entry.group_id, &event).await else {
         return OpenJoinStart::NotSaved;
     };
     let resend = entry.phase == Phase::Joining
@@ -1467,6 +1604,7 @@ pub(in crate::server) async fn begin_open_join(
         .run_to(state, |effect| matches!(effect, Effect::SendJoin { .. }))
         .await;
     if ready.is_err() {
+        transition.rollback(state).await;
         return OpenJoinStart::NotSaved;
     }
     driver::start_join(state, &entry.group_id, (!resend).then_some(authority));
@@ -1484,6 +1622,8 @@ pub(in crate::server) enum InviteStart {
     Rejoin,
     /// A new attempt in place of one that has no seat yet.
     ReplacesAttempt,
+    /// Departure state could not be reconciled or saved.
+    NotSaved,
 }
 
 pub(in crate::server) async fn invite_start(
@@ -1491,9 +1631,10 @@ pub(in crate::server) async fn invite_start(
     stable_group_id: &str,
     path: &JoinPath,
 ) -> InviteStart {
-    let entry = Box::pin(current_entry(state, stable_group_id)).await;
-    let Some(entry) = entry.filter(|entry| entry.phase != Phase::Seated) else {
-        return InviteStart::Ordinary;
+    let entry = match Box::pin(current_entry(state, stable_group_id)).await {
+        Ok(Some(entry)) if entry.phase != Phase::Seated => entry,
+        Ok(_) => return InviteStart::Ordinary,
+        Err(Failed) => return InviteStart::NotSaved,
     };
     if entry.phase != Phase::Joining {
         return InviteStart::Rejoin;
@@ -1504,7 +1645,9 @@ pub(in crate::server) async fn invite_start(
                 join,
                 base_seat: None,
             };
-            let _ = handle(state, &entry.group_id, &event).await;
+            if handle(state, &entry.group_id, &event).await.is_err() {
+                return InviteStart::NotSaved;
+            }
             return InviteStart::Resent(Box::new(info));
         }
     }
@@ -1525,12 +1668,20 @@ pub(in crate::server) async fn begin_invite_join(
         join: SavedJoin { path, message },
         base_seat,
     };
-    let mut transition = begin(state, stable_group_id, &event).await.ok_or(Failed)?;
-    transition
+    let mut transition = begin(state, stable_group_id, &event).await?.ok_or(Failed)?;
+    if transition
         .run_to(state, |effect| {
             matches!(effect, Effect::RegisterPendingJoin)
         })
-        .await?;
+        .await
+        .is_err()
+    {
+        transition.rollback(state).await;
+        return Err(Failed);
+    }
+    // Stub restoration after this point is owned by `join_group_via_invite`
+    // under `named_groups_persistence_lock`.
+    transition.dropped_stub = None;
     Ok(transition)
 }
 
@@ -1542,8 +1693,9 @@ pub(in crate::server) async fn refuses_snapshot(
     revision: u64,
 ) -> bool {
     match Box::pin(current_entry(state, stable_group_id)).await {
-        Some(entry) if entry.phase == Phase::Withdrawing => true,
-        Some(entry) if entry.phase == Phase::Left => revision <= entry.last_seat_revision,
-        _ => false,
+        Ok(Some(entry)) if entry.phase == Phase::Withdrawing => true,
+        Ok(Some(entry)) if entry.phase == Phase::Left => revision <= entry.last_seat_revision,
+        Ok(_) => false,
+        Err(Failed) => true,
     }
 }

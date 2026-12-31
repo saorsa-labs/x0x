@@ -33420,19 +33420,28 @@ pub(super) async fn join_group_via_invite_inner(
     } else {
         Box::pin(rejoin::invite_start(&state, &rejoin_group_id, &rejoin_path)).await
     };
-    if let rejoin::InviteStart::Resent(info) = &rejoin_start {
-        return (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "ok": true,
-                "already_joined": false,
-                "join_state": "pending_authority_commit",
-                "keys_state": keys_state_label(info, false),
-                "group_id": group_id_hex,
-                "group_name": info.name,
-                "chat_topic": info.general_chat_topic(),
-            })),
-        );
+    match &rejoin_start {
+        rejoin::InviteStart::Resent(info) => {
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "already_joined": false,
+                    "join_state": "pending_authority_commit",
+                    "keys_state": keys_state_label(info, false),
+                    "group_id": group_id_hex,
+                    "group_name": info.name,
+                    "chat_topic": info.general_chat_topic(),
+                })),
+            );
+        }
+        rejoin::InviteStart::NotSaved => {
+            return api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "group departure state could not be saved",
+            );
+        }
+        _ => {}
     }
     if !state.rejoin.has_attempt(&rejoin_group_id) {
         if let Some(resp) = join_pending_invite_check(state.as_ref(), &invite, &req.invite).await {
@@ -34086,13 +34095,8 @@ pub(super) async fn join_group_via_invite_inner(
                         && !confirm_named_groups_durability_unlocked(&state).await
                     {
                         tracing::error!(group_id = %group_id_hex, "join install: the pending roster durability confirmation did not succeed; refusing to install");
-                        if let Some((prev_key, prev_info)) = replaced_stub.take() {
-                            let _ = persist_named_groups_mutation_unlocked(&state, |groups| {
-                                groups.insert(prev_key, prev_info);
-                                true
-                            })
+                        restore_replaced_stub_unlocked(&state, &group_id_hex, replaced_stub.take())
                             .await;
-                        }
                         drop(_persistence_guard);
                         if let Some(attempt) = rejoin_attempt.take() {
                             Box::pin(attempt.rollback(&state)).await;
@@ -34107,13 +34111,8 @@ pub(super) async fn join_group_via_invite_inner(
                             .await
                     {
                         tracing::error!(group_id = %group_id_hex, "join install: cannot record the install marker durably: {e}");
-                        if let Some((prev_key, prev_info)) = replaced_stub.take() {
-                            let _ = persist_named_groups_mutation_unlocked(&state, |groups| {
-                                groups.insert(prev_key, prev_info);
-                                true
-                            })
+                        restore_replaced_stub_unlocked(&state, &group_id_hex, replaced_stub.take())
                             .await;
-                        }
                         drop(_persistence_guard);
                         if let Some(attempt) = rejoin_attempt.take() {
                             Box::pin(attempt.rollback(&state)).await;
@@ -34162,13 +34161,12 @@ pub(super) async fn join_group_via_invite_inner(
                                 "ADR-0066 §4: refusing join install — the group's lifecycle \
                                  epoch moved between authorization and the persist lock"
                             );
-                            if let Some((prev_key, prev_info)) = replaced_stub.take() {
-                                let _ = persist_named_groups_mutation_unlocked(&state, |groups| {
-                                    groups.insert(prev_key, prev_info);
-                                    true
-                                })
-                                .await;
-                            }
+                            restore_replaced_stub_unlocked(
+                                &state,
+                                &group_id_hex,
+                                replaced_stub.take(),
+                            )
+                            .await;
                             drop(_persistence_guard);
                             if let Some(attempt) = rejoin_attempt.take() {
                                 Box::pin(attempt.rollback(&state)).await;
@@ -34218,7 +34216,7 @@ pub(super) async fn join_group_via_invite_inner(
                                             if let Some((prev_key, prev_info)) =
                                                 replaced_stub.take()
                                             {
-                                                groups.insert(prev_key, prev_info);
+                                                groups.entry(prev_key).or_insert(prev_info);
                                             }
                                         }
                                     }
@@ -34231,6 +34229,7 @@ pub(super) async fn join_group_via_invite_inner(
                                 );
                             }
                         } else {
+                            let had_previous = previous_record.is_some();
                             {
                                 let mut groups = state.named_groups.write().await;
                                 if groups.get(&group_id_hex) == Some(&info) {
@@ -34244,11 +34243,12 @@ pub(super) async fn join_group_via_invite_inner(
                                     }
                                 }
                             }
-                            if let Some((prev_key, prev_info)) = replaced_stub.take() {
-                                let _ = persist_named_groups_mutation_unlocked(&state, |groups| {
-                                    groups.insert(prev_key, prev_info);
-                                    true
-                                })
+                            if !had_previous {
+                                restore_replaced_stub_unlocked(
+                                    &state,
+                                    &group_id_hex,
+                                    replaced_stub.take(),
+                                )
                                 .await;
                             }
                         }
@@ -34263,7 +34263,41 @@ pub(super) async fn join_group_via_invite_inner(
                     }
                 } else if rejoining {
                     // Unlike a first join, a rejoin resumes after a restart,
-                    // so its stub is saved.
+                    // so its stub is saved under the same install-marker
+                    // durability protocol as a base-seated join.
+                    if state
+                        .named_groups_requires_durability_confirmation
+                        .load(Ordering::Acquire)
+                        && !confirm_named_groups_durability_unlocked(&state).await
+                    {
+                        tracing::error!(group_id = %group_id_hex, "rejoin stub install: the pending roster durability confirmation did not succeed; refusing to install");
+                        restore_replaced_stub_unlocked(&state, &group_id_hex, replaced_stub.take())
+                            .await;
+                        drop(_persistence_guard);
+                        if let Some(attempt) = rejoin_attempt.take() {
+                            Box::pin(attempt.rollback(&state)).await;
+                        }
+                        return api_error(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "named-group state is not directory-durable",
+                        );
+                    }
+                    if let Err(e) =
+                        write_join_install_pending_marker(&state.named_groups_path, &group_id_hex)
+                            .await
+                    {
+                        tracing::error!(group_id = %group_id_hex, "rejoin stub install: cannot record the install marker durably: {e}");
+                        restore_replaced_stub_unlocked(&state, &group_id_hex, replaced_stub.take())
+                            .await;
+                        drop(_persistence_guard);
+                        if let Some(attempt) = rejoin_attempt.take() {
+                            Box::pin(attempt.rollback(&state)).await;
+                        }
+                        return api_error(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "named-group state is not directory-durable",
+                        );
+                    }
                     let mut previous_record: Option<x0x::groups::GroupInfo> = None;
                     let saved = persist_named_groups_mutation_unlocked(&state, |groups| {
                         previous_record = groups.insert(group_id_hex.clone(), info.clone());
@@ -34284,19 +34318,41 @@ pub(super) async fn join_group_via_invite_inner(
                                             if let Some((prev_key, prev_info)) =
                                                 replaced_stub.take()
                                             {
-                                                groups.insert(prev_key, prev_info);
+                                                groups.entry(prev_key).or_insert(prev_info);
                                             }
                                         }
                                     }
                                 }
                             }
-                            let _ = confirm_named_groups_durability_unlocked(&state).await;
-                        } else if let Some((prev_key, prev_info)) = replaced_stub.take() {
-                            let _ = persist_named_groups_mutation_unlocked(&state, |groups| {
-                                groups.insert(prev_key, prev_info);
-                                true
-                            })
-                            .await;
+                            if !confirm_named_groups_durability_unlocked(&state).await {
+                                tracing::error!(
+                                    group_id = %group_id_hex,
+                                    "rejoin stub install rollback: the corrective roster re-save did not confirm durability; the install marker keeps the failed stub excluded at startup until the next durable save"
+                                );
+                            }
+                        } else {
+                            let had_previous = previous_record.is_some();
+                            {
+                                let mut groups = state.named_groups.write().await;
+                                if groups.get(&group_id_hex) == Some(&info) {
+                                    match previous_record.take() {
+                                        Some(prev) => {
+                                            groups.insert(group_id_hex.clone(), prev);
+                                        }
+                                        None => {
+                                            groups.remove(&group_id_hex);
+                                        }
+                                    }
+                                }
+                            }
+                            if !had_previous {
+                                restore_replaced_stub_unlocked(
+                                    &state,
+                                    &group_id_hex,
+                                    replaced_stub.take(),
+                                )
+                                .await;
+                            }
                         }
                         drop(_persistence_guard);
                         if let Some(attempt) = rejoin_attempt.take() {
@@ -59593,6 +59649,37 @@ async fn join_pending_invite_check(
     None
 }
 
+/// Restore a previously dropped rejoin stub during a failed join-install
+/// rollback without overwriting any record that now occupies `prev_key` or
+/// `group_id_hex`.
+async fn restore_replaced_stub_unlocked(
+    state: &AppState,
+    group_id_hex: &str,
+    replaced_stub: Option<(String, x0x::groups::GroupInfo)>,
+) {
+    let Some((prev_key, prev_info)) = replaced_stub else {
+        return;
+    };
+    let mut skipped = false;
+    let outcome = persist_named_groups_mutation_unlocked(state, |groups| {
+        if groups.contains_key(&prev_key) || groups.contains_key(group_id_hex) {
+            skipped = true;
+            return false;
+        }
+        groups.insert(prev_key.clone(), prev_info);
+        true
+    })
+    .await;
+    if !skipped && !matches!(outcome, Ok(AtomicWriteOutcome::Durable)) {
+        tracing::error!(
+            group_id = %group_id_hex,
+            restored_key = %prev_key,
+            outcome = ?outcome,
+            "join install rollback: failed to durably restore replaced rejoin stub"
+        );
+    }
+}
+
 /// Lock two groups' membership in one order for every caller. The second guard
 /// is `None` if both are the same lock.
 async fn lock_both_memberships<'a>(
@@ -63162,11 +63249,22 @@ async fn handle_join_result_message_bound(
             // therefore never interleave between acceptance and the
             // terminal write: a successful seat never loses to a delayed
             // refusal.
-            let membership_arc = rejoin::known_group_lock(state, &receipt.group_id).await;
-            let refusal_guard = match &membership_arc {
-                Some(arc) => Some(arc.lock().await),
-                None => None,
+            let membership_arc = match rejoin::known_group_lock(state, &receipt.group_id).await {
+                Some(arc) => arc,
+                None => {
+                    let has_pending = state
+                        .pending_join_attempts
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .contains_key(&key);
+                    if !has_pending {
+                        tracing::debug!(group_id = %LogHexId::group(&receipt.group_id), "#477: refusal receipt for unknown group with no pending attempt — dropped");
+                        return;
+                    }
+                    group_membership_lock(state, &receipt.group_id).await
+                }
             };
+            let refusal_guard = membership_arc.lock().await;
             let (attempt_id_local, local_group_key, inviter_public_key_b64) = {
                 let attempts = state
                     .pending_join_attempts
@@ -63281,16 +63379,20 @@ async fn handle_join_result_message_bound(
                 &receipt.attempt_id,
                 JoinAttemptOutcome::Refused,
                 Some(reason),
-                match &refusal_guard {
-                    Some(_) => JoinFinalizeGuard::HeldByCaller,
-                    None => JoinFinalizeGuard::Unlocked,
-                },
+                JoinFinalizeGuard::HeldByCaller,
             )
             .await;
             if disposition == JoinFinalizeDisposition::Finalized {
                 if let Some(gave_up) = gave_up {
-                    let _ = Box::pin(gave_up.finish(state)).await;
+                    if Box::pin(gave_up.finish(state)).await.is_err() {
+                        tracing::warn!(
+                            group_id = %LogHexId::group(&receipt.group_id),
+                            "rejoin refusal follow-up effects did not finish; reconciliation will retry"
+                        );
+                    }
                 }
+            } else if let Some(gave_up) = gave_up {
+                Box::pin(gave_up.restore_saved(state)).await;
             }
             drop(refusal_guard);
             // #477 (r7 item 4): the refusal is COUNTED only when this
@@ -63376,6 +63478,7 @@ async fn poll_join_result_until_membership_confirmed(
     let mut already_finalized = false;
     let mut superseded = false;
     let mut unconfirmed_polls: u32 = 0;
+    let mut exit_guard: Option<tokio::sync::OwnedMutexGuard<()>> = None;
     while tokio::time::Instant::now() < deadline
         || state.rejoin.extends_result_poll(&event_group_id)
     {
@@ -63384,16 +63487,19 @@ async fn poll_join_result_until_membership_confirmed(
         // finalizer (refusal / seat / timeout) that won the lock has
         // already removed this attempt's entry, so the poll exits here
         // instead of transmitting for a finalized attempt. The lock is
-        // released before the network send.
+        // released before the network send, and held across `break` into
+        // finalization so a concurrent rejoin transition cannot observe the
+        // exiting attempt as still live.
         let membership_arc = group_membership_lock_for_known_group(&state, &group_id).await;
         let membership_guard = match &membership_arc {
-            Some(arc) => Some(arc.lock().await),
+            Some(arc) => Some(Arc::clone(arc).lock_owned().await),
             None => None,
         };
         // An unknown group ends this registered attempt. The exit below
         // retires its bookkeeping even if removal left it in the registry.
         if membership_arc.is_none() && !attempt_id.is_empty() {
             superseded = true;
+            exit_guard = membership_guard;
             break;
         }
         let attempt_live = join_attempt_is_current_locked(&state, &expected_key, &attempt_id);
@@ -63406,11 +63512,13 @@ async fn poll_join_result_until_membership_confirmed(
         };
         if !attempt_live {
             superseded = true;
+            exit_guard = membership_guard;
             break;
         }
         if finalized {
             timed_out = false;
             already_finalized = true;
+            exit_guard = membership_guard;
             break;
         }
         let confirmed = if await_treekem {
@@ -63426,6 +63534,7 @@ async fn poll_join_result_until_membership_confirmed(
         };
         if confirmed {
             timed_out = false;
+            exit_guard = membership_guard;
             break;
         }
         unconfirmed_polls = unconfirmed_polls.saturating_add(1);
@@ -63479,7 +63588,7 @@ async fn poll_join_result_until_membership_confirmed(
                     &member_agent_id,
                     &attempt_id,
                     AttemptTaskKind::Task,
-                    membership_guard.as_ref(),
+                    None,
                     async move {
                         if !join_attempt_is_current(
                             &resend_state,
@@ -63659,10 +63768,15 @@ async fn poll_join_result_until_membership_confirmed(
     // persistence are held (r7 items 3/4) and reports whether it owned
     // anything; the pin is cleared by the finalizer (never before the
     // ownership decision).
-    let finalize_arc = group_membership_lock_for_known_group(state.as_ref(), &group_id).await;
-    let finalize_guard = match finalize_arc.as_ref() {
-        Some(arc) => JoinFinalizeGuard::Owned(arc.lock().await),
-        None => JoinFinalizeGuard::Unlocked,
+    let finalize_arc;
+    let finalize_guard = if exit_guard.is_some() {
+        JoinFinalizeGuard::HeldByCaller
+    } else {
+        finalize_arc = group_membership_lock_for_known_group(state.as_ref(), &group_id).await;
+        match finalize_arc.as_ref() {
+            Some(arc) => JoinFinalizeGuard::Owned(arc.lock().await),
+            None => JoinFinalizeGuard::Unlocked,
+        }
     };
     if superseded || already_finalized {
         // #1191: a removed group or an existing outcome can leave this
@@ -63758,6 +63872,7 @@ async fn poll_join_result_until_membership_confirmed(
         )
         .await;
     }
+    drop(exit_guard);
 }
 
 async fn stage_treekem_welcome(

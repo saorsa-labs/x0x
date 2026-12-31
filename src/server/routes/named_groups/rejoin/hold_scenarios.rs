@@ -441,3 +441,70 @@ async fn a_later_left_in_the_same_hold_round_does_not_overwrite_the_first() {
     assert_eq!(w.head(&w.a).await.1, own.state_hash);
     assert_eq!(w.info(&w.a).await.unwrap().secret_epoch, epoch);
 }
+
+/// Neon part 6 finding 1: once the leaver answers `left` to a hold round,
+/// that round's `status` question must close immediately so a stale `rejoined`
+/// reply from another admin for the same `query_id` cannot override `left`
+/// and cancel the hold.
+#[tokio::test(start_paused = true)]
+async fn stale_rejoined_reply_after_left_does_not_cancel_hold() {
+    let w = World::new(Plane::Public).await;
+    let first = w.leave().await;
+    w.rename(&w.a).await;
+    w.sync(&w.a, &w.d).await;
+
+    // `b` rejoins through `d` so `d` holds `b`'s statement covering `first`,
+    // then `b` leaves again so `b` genuinely wants to be removed.
+    w.isolate(&w.a);
+    w.join_through(Via::Invite, &w.d).await;
+    wait(30).await;
+    w.assert_converged(&w.d, GroupRole::Admin).await;
+    let stale_statement = w
+        .info(&w.d)
+        .await
+        .unwrap()
+        .member_rejoins
+        .get(&w.b.hex())
+        .expect("d holds b's statement")
+        .statement
+        .clone();
+    w.leave().await;
+
+    // Isolate `d` so `a`'s catch-up check after `b`'s `left` takes the full
+    // 6 s, then deliver `first` to `a`.
+    w.isolate(&w.d);
+    w.join_up(&w.a, &w.b);
+    w.deliver(&first, &w.b, &w.a).await;
+    let left_msg = w.next_sent(&w.b, 0, 5, is_left).await;
+    let query_id = left_msg.message["rejoin_answer"]["query_id"]
+        .as_str()
+        .expect("left carries round query_id")
+        .to_string();
+
+    // While `a` is running the post-`left` catch-up check, inject a stale
+    // `rejoined` reply from `d` carrying the same round's `query_id`.
+    wait(1).await;
+    let stale_reply = super::wire::RejoinAnswer {
+        query_id: Some(query_id),
+        reply: super::wire::RejoinReply::Rejoined {
+            statement: Box::new(stale_statement),
+        },
+    }
+    .into_response(&w.group);
+    w.inject(&w.d, &w.a, serde_json::to_value(&stale_reply).unwrap())
+        .await;
+
+    wait(20).await;
+    assert!(
+        !w.lists_b(&w.a).await,
+        "stale `rejoined` reply from another admin after `left` must not cancel the hold"
+    );
+    assert!(
+        !w.info(&w.a)
+            .await
+            .unwrap()
+            .member_rejoins
+            .contains_key(&w.b.hex()),
+        "stale `rejoined` reply after `left` must not be stored on a"
+    );
+}

@@ -79,7 +79,10 @@ fn seat_drops(entry: &DepartureEntry, admin: &str) -> Vec<(&'static str, Event)>
 async fn stop_before_the_drop(w: &World, event: &Event) -> Phase {
     let membership = group_membership_lock(&w.b.state, &w.group).await;
     let _guard = membership.lock().await;
-    let mut transition = runtime::begin(&w.b.state, &w.group, event).await.unwrap();
+    let mut transition = runtime::begin(&w.b.state, &w.group, event)
+        .await
+        .unwrap()
+        .unwrap();
     let drop = transition
         .run_to(&w.b.state, |effect| {
             matches!(
@@ -1811,6 +1814,7 @@ async fn current_entry_returns_post_resume_entry_after_reconciliation() {
         let _guard = membership.lock().await;
         runtime::current_entry(&w.b.state, &w.group)
             .await
+            .expect("reconciliation succeeded")
             .expect("reconciled entry")
     };
     let stored = w.entry().await;
@@ -1821,4 +1825,609 @@ async fn current_entry_returns_post_resume_entry_after_reconciliation() {
         "current_entry must return the post-resume entry with expired deadline cleared"
     );
     assert_eq!(returned, stored);
+}
+
+/// Block writes to `group-departures.json` in `dir` by replacing it with a
+/// directory, returning the original bytes so [`unblock_departures_file`] can
+/// restore them.
+fn block_departures_file(dir: &FsPath) -> Option<Vec<u8>> {
+    let path = dir.join("group-departures.json");
+    let saved = std::fs::read(&path).ok();
+    let _ = std::fs::remove_file(&path);
+    std::fs::create_dir(&path).expect("replace group-departures.json with directory");
+    saved
+}
+
+fn unblock_departures_file(dir: &FsPath, saved: Option<Vec<u8>>) {
+    let path = dir.join("group-departures.json");
+    let _ = std::fs::remove_dir(&path);
+    if let Some(bytes) = saved {
+        std::fs::write(&path, bytes).expect("restore group-departures.json");
+    }
+}
+
+/// Neon part 7 finding 1 & Helium part 7 finding 1: `join_step` must not
+/// permanently strand an entry in `Phase::Joining` when an invite stub is
+/// missing before `deadline_ms` or when saving `Event::Deadline` fails
+/// transiently.
+#[tokio::test(start_paused = true)]
+async fn join_step_does_not_strand_joining_entry_without_stub_or_on_deadline_save_error() {
+    // (a) Invite rejoin in `Phase::Joining` whose local stub was lost before
+    // `deadline_ms`: `join_step` must suppress W1 without exiting the schedule,
+    // and transition to `Phase::Withdrawing` at `deadline_ms`.
+    {
+        let w = World::new(Plane::Public).await;
+        w.isolate(&w.d);
+        let leave = w.leave().await;
+        w.deliver(&leave, &w.b, &w.a).await;
+        let link = w.invite().await;
+        w.isolate(&w.b);
+        let (status, body) = w.use_invite(link).await;
+        assert!(status.is_success(), "{status} {body}");
+        assert_eq!(w.entry().await.phase, Phase::Joining);
+
+        // Remove the local stub (simulating a crash/downgrade) and restart
+        // the join schedule.
+        w.b.state.named_groups.write().await.clear();
+        driver::start_join(&w.b.state, &w.group, None);
+        let sent_before = w.b.state.rejoin.link.sent_log().len();
+
+        wait(10 * 60 + 30).await;
+        assert_eq!(
+            w.entry().await.phase,
+            Phase::Withdrawing,
+            "missing invite stub must not strand Joining past the 10-minute deadline"
+        );
+        let join_sends = w.b.state.rejoin.link.sent_log()[sent_before..]
+            .iter()
+            .filter(|s| s.message["event"] == "member_joined")
+            .count();
+        assert_eq!(join_sends, 0, "no invite W1 should be sent without a stub");
+    }
+
+    // (b) Transient `group-departures.json` save failure when `Event::Deadline`
+    // fires: `run_join` must retry instead of stopping and stranding `Joining`.
+    {
+        let w = World::new(Plane::Public).await;
+        w.isolate(&w.d);
+        w.leave().await;
+        w.isolate(&w.b);
+        let (status, body) = w.open_join(&w.a).await;
+        assert!(status.is_success(), "{status} {body}");
+        assert_eq!(w.entry().await.phase, Phase::Joining);
+
+        wait(9 * 60 + 50).await;
+        let saved = block_departures_file(w.b._dir.path());
+        wait(25).await;
+        assert_eq!(
+            w.entry().await.phase,
+            Phase::Joining,
+            "still Joining while departures file cannot be saved"
+        );
+
+        unblock_departures_file(w.b._dir.path(), saved);
+        wait(20).await;
+        assert_eq!(
+            w.entry().await.phase,
+            Phase::Withdrawing,
+            "run_join must retry Event::Deadline after transient save failure"
+        );
+    }
+}
+
+/// Neon part 11 finding 1 & Helium part 11 finding 1: reconciliation failure
+/// inside `current_entry` must not collapse into `None` ("no departure entry")
+/// and must fail closed across callers, without finalizing `TimedOut` before
+/// `Phase::Withdrawing` is saved.
+#[tokio::test(start_paused = true)]
+async fn current_entry_reconciliation_failure_fails_closed_across_callers() {
+    // (a) `Joining` past `deadline_ms` while `group-departures.json` is
+    // unwritable: every caller must treat the failure as an error / fail closed
+    // rather than as "no entry exists".
+    {
+        let w = World::new(Plane::Public).await;
+        w.isolate(&w.d);
+        let leave = w.leave().await;
+        let leave_commit = named_group_metadata_event_commit(&leave).unwrap().clone();
+        w.deliver(&leave, &w.b, &w.a).await;
+        let link = w.invite().await;
+        w.isolate(&w.b);
+        let (status, body) = w.use_invite(link).await;
+        assert!(status.is_success(), "{status} {body}");
+
+        let attempt_key = join_result_key(&w.group, &w.b.hex());
+        let attempt_id =
+            w.b.state
+                .pending_join_attempts
+                .lock()
+                .unwrap()
+                .get(&attempt_key)
+                .expect("pending invite attempt registered")
+                .attempt_id
+                .clone();
+
+        let mut entry = w.entry().await;
+        entry.deadline_ms = Some(w.b.state.rejoin.clock().wall_ms.saturating_sub(1_000));
+        w.b.state.rejoin.save(&entry).await.unwrap();
+
+        let saved = block_departures_file(w.b._dir.path());
+
+        let dm = JoinResultMessage::OpenJoinRequest {
+            group_id: w.group.clone(),
+            member_agent_id: w.b.hex(),
+            display_name: None,
+            rejoin: None,
+        };
+        let open_start = rejoin::begin_open_join(&w.b.state, &w.group, &dm, w.a.hex()).await;
+        assert!(
+            matches!(open_start, rejoin::OpenJoinStart::NotSaved),
+            "begin_open_join must return NotSaved on reconciliation failure, not Ordinary"
+        );
+        assert!(
+            w.b.state
+                .pending_join_attempts
+                .lock()
+                .unwrap()
+                .contains_key(&attempt_key),
+            "failed Withdrawing save must not prematurely finalize pending attempt as TimedOut"
+        );
+
+        let path = rejoin::invite_path(&w.a.hex(), "other-secret");
+        {
+            let membership = group_membership_lock(&w.b.state, &w.group).await;
+            let _guard = membership.lock().await;
+            let inv_start = rejoin::invite_start(&w.b.state, &w.group, &path).await;
+            assert!(
+                matches!(inv_start, rejoin::InviteStart::NotSaved),
+                "invite_start must return NotSaved on reconciliation failure"
+            );
+            assert!(
+                rejoin::refuses_snapshot(&w.b.state, &w.group, 0).await,
+                "refuses_snapshot must fail closed on reconciliation failure"
+            );
+            assert_eq!(
+                rejoin::own_leave_seen(&w.b.state, &w.group, &leave_commit).await,
+                rejoin::SelfRemoval::Ignore,
+                "own_leave_seen must fail closed (Ignore) on reconciliation failure"
+            );
+            assert_eq!(
+                rejoin::removal_applies(&w.b.state, &w.group, false).await,
+                rejoin::SelfRemoval::Ignore,
+                "removal_applies must fail closed (Ignore) on reconciliation failure"
+            );
+            assert!(
+                rejoin::refuse_join(&w.b.state, &w.group, &attempt_id)
+                    .await
+                    .is_err(),
+                "refuse_join must return Err(Failed) on reconciliation failure"
+            );
+        }
+
+        unblock_departures_file(w.b._dir.path(), saved);
+    }
+
+    // (b) `remember_leave` when reconciliation fails on `named_groups.json`
+    // while `group-departures.json` IS writable: must return `Err(Failed)` and
+    // preserve the existing entry instead of overwriting it with `first_leave`.
+    {
+        let w = unacknowledged(Plane::Public).await;
+        let info = w.info(&w.b).await.unwrap();
+        let mut entry = w.entry().await;
+        entry.phase = Phase::Joining;
+        entry.pending_drop_head = Some(info.state_hash.clone());
+        entry.last_seq = 777;
+        let prior_leaves = entry.leaves.len();
+        w.b.state.rejoin.save(&entry).await.unwrap();
+
+        let new_leave = entry.leaves[0].event().clone();
+        let _fault = set_save_fault(&w.b.state, SaveFault::Error);
+        let result = {
+            let membership = group_membership_lock(&w.b.state, &w.group).await;
+            let _guard = membership.lock().await;
+            rejoin::remember_leave(&w.b.state, &info, &new_leave).await
+        };
+        drop(_fault);
+
+        assert!(
+            result.is_err(),
+            "remember_leave must fail when reconciliation fails"
+        );
+        let after = w.entry().await;
+        assert_eq!(
+            after.last_seq, 777,
+            "remember_leave must not overwrite an existing entry on reconciliation failure"
+        );
+        assert_eq!(after.leaves.len(), prior_leaves);
+    }
+}
+
+/// Neon part 11 finding 2: when replacing an earlier `Joining` attempt fails
+/// after `DropStub` (e.g. `group-departures.json` save fails), both
+/// `begin_open_join` and `begin_invite_join` must roll back the dropped stub
+/// and restore the previous pending join attempt.
+#[tokio::test(start_paused = true)]
+async fn replacing_joining_attempt_rolls_back_stub_and_pending_join_when_save_fails() {
+    let w = World::new(Plane::Public).await;
+    w.isolate(&w.d);
+    let leave = w.leave().await;
+    w.deliver(&leave, &w.b, &w.a).await;
+    let link1 = w.invite().await;
+    w.isolate(&w.b);
+    let (status, body) = w.use_invite(link1).await;
+    assert!(status.is_success(), "{status} {body}");
+
+    let before_stub = w.info(&w.b).await.expect("stub1 installed");
+    let before_entry = w.entry().await;
+    assert_eq!(before_entry.phase, Phase::Joining);
+    let attempt_key = join_result_key(&w.group, &w.b.hex());
+    assert!(w
+        .b
+        .state
+        .pending_join_attempts
+        .lock()
+        .unwrap()
+        .contains_key(&attempt_key));
+
+    // Block `group-departures.json` while `named_groups.json` stays writable,
+    // so `DropStub` succeeds and `Save` then fails.
+    let saved = block_departures_file(w.b._dir.path());
+
+    // (a) `begin_open_join` replacing the invite attempt.
+    let dm = JoinResultMessage::OpenJoinRequest {
+        group_id: w.group.clone(),
+        member_agent_id: w.b.hex(),
+        display_name: None,
+        rejoin: None,
+    };
+    let open = rejoin::begin_open_join(&w.b.state, &w.group, &dm, w.a.hex()).await;
+    assert!(matches!(open, rejoin::OpenJoinStart::NotSaved));
+    assert_eq!(
+        w.info(&w.b).await,
+        Some(before_stub.clone()),
+        "begin_open_join must restore the dropped stub when Save fails"
+    );
+    assert!(
+        w.b.state
+            .pending_join_attempts
+            .lock()
+            .unwrap()
+            .contains_key(&attempt_key),
+        "begin_open_join must restore the previous pending join attempt when Save fails"
+    );
+
+    // (b) `begin_invite_join` replacing the invite attempt with a different invite.
+    let replacement_event = runtime::saved_member_joined(before_entry.join.as_ref().unwrap())
+        .expect("saved MemberJoined");
+    let new_path = rejoin::invite_path(&w.a.hex(), "replacement-invite-secret");
+    let res = {
+        let membership = group_membership_lock(&w.b.state, &w.group).await;
+        let _guard = membership.lock().await;
+        rejoin::begin_invite_join(&w.b.state, &w.group, new_path, &replacement_event, None).await
+    };
+    assert!(res.is_err());
+    assert_eq!(
+        w.info(&w.b).await,
+        Some(before_stub),
+        "begin_invite_join must restore the dropped stub when Save fails"
+    );
+    assert!(
+        w.b.state
+            .pending_join_attempts
+            .lock()
+            .unwrap()
+            .contains_key(&attempt_key),
+        "begin_invite_join must restore the previous pending join attempt when Save fails"
+    );
+
+    unblock_departures_file(w.b._dir.path(), saved);
+}
+
+/// Helium part 4 finding 2: the `else if rejoining` stub install path must
+/// write the durable install-pending marker before persisting so a
+/// `ReplacedNotDurable` followed by a failed corrective re-save excludes the
+/// failed stub on startup.
+#[tokio::test(start_paused = true)]
+async fn rejoin_stub_install_writes_pending_marker_and_excludes_failed_stub_on_restart() {
+    let mut w = World::new(Plane::Public).await;
+    w.isolate(&w.d);
+    let leave = w.leave().await;
+    w.deliver(&leave, &w.b, &w.a).await;
+    let link = w.invite().await;
+    w.isolate(&w.b);
+
+    let _fault = set_save_fault(&w.b.state, SaveFault::ReplacedNotDurableAfterWriteThenError);
+    let (status, _body) = w.use_invite(link).await;
+    drop(_fault);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    let markers = read_join_install_pending_markers(&w.b.state.named_groups_path)
+        .await
+        .expect("read install pending markers");
+    assert!(
+        markers.contains(&w.group),
+        "rejoining stub install must leave a durable install-pending marker when corrective save fails"
+    );
+
+    w.restart(w.b.id()).await;
+    assert!(
+        w.info(&w.b).await.is_none(),
+        "startup must exclude the failed rejoining stub recorded by the install-pending marker"
+    );
+    assert_eq!(w.entry().await.phase, Phase::Left);
+}
+
+/// Helium part 4 finding 1: rolling back a failed `base_seats_joiner`
+/// replacement must never clobber a concurrent record that now occupies
+/// `prev_key` / `group_id_hex` (e.g. a fork-quarantined record installed
+/// before the epoch check).
+#[tokio::test(start_paused = true)]
+async fn base_seats_joiner_rollback_does_not_clobber_existing_record_with_replaced_stub() {
+    let w = World::new(Plane::Public).await;
+    w.isolate(&w.d);
+    let base_link = w.invite().await;
+    let leave = w.leave().await;
+    w.deliver(&leave, &w.b, &w.a).await;
+    let stub_link = w.invite().await;
+
+    // Install stub1 in `Phase::Joining`.
+    w.isolate(&w.b);
+    let (status, body) = w.use_invite(stub_link).await;
+    assert!(status.is_success(), "{status} {body}");
+    assert_eq!(w.entry().await.phase, Phase::Joining);
+    let mut quarantined_record = w.info(&w.b).await.expect("stub1 present");
+    let commit = w
+        .info(&w.a)
+        .await
+        .unwrap()
+        .commit_log
+        .last()
+        .unwrap()
+        .commit
+        .clone();
+    quarantined_record.name = "quarantined-concurrent-record".into();
+    quarantined_record.fork_quarantine = Some(crate::groups::ForkQuarantine {
+        revision: commit.revision,
+        state_hash: "ff".repeat(32),
+        committed_by: w.a.hex(),
+        observed_at_ms: w.b.state.rejoin.clock().wall_ms,
+        snapshot: crate::groups::ForkSnapshot {
+            terminal_commit: commit.clone(),
+            conflicting_commit: commit,
+            classification: None,
+        },
+        no_anchor: true,
+    });
+    let injected = quarantined_record.clone();
+    let group_id = w.group.clone();
+    let _barrier = epoch_recheck_barrier::install(
+        &w.group,
+        Box::new(move |groups| {
+            groups.insert(group_id.clone(), injected.clone());
+        }),
+    );
+
+    let (status2, _body2) = w.use_invite(base_link).await;
+    drop(_barrier);
+    assert_eq!(status2, StatusCode::CONFLICT);
+    let live = w.info(&w.b).await.expect("quarantined record must remain");
+    assert!(
+        live.is_fork_quarantined(),
+        "rollback must not overwrite the concurrent quarantined record with replaced_stub"
+    );
+    assert_eq!(live.name, "quarantined-concurrent-record");
+}
+
+/// Helium part 5 finding 1: `handle_join_result_message_bound` must hold the
+/// group's membership lock when a local `PendingJoinAttempt` exists even if
+/// neither `named_groups` nor `group-departures.json` currently has the group.
+#[tokio::test(start_paused = true)]
+async fn refused_receipt_holds_lock_for_pending_attempt_without_local_group_record() {
+    let w = World::new(Plane::Public).await;
+    w.isolate(&w.d);
+    // Remove `b` on `a` (not a self-leave, so `b` has no departure entry),
+    // clear `b`'s local record, and start an ordinary invite join.
+    w.remove_through(&w.a, &w.b).await;
+    w.b.state.named_groups.write().await.clear();
+    let link = w.invite().await;
+    w.isolate(&w.b);
+    let (status, body) = w.use_invite(link).await;
+    assert!(status.is_success(), "{status} {body}");
+
+    let attempt_key = join_result_key(&w.group, &w.b.hex());
+    let attempt_id = {
+        let mut attempts = w.b.state.pending_join_attempts.lock().unwrap();
+        let attempt = attempts.get_mut(&attempt_key).expect("pending attempt");
+        for handle in attempt.polls.drain(..).chain(attempt.tasks.drain(..)) {
+            handle.abort();
+        }
+        attempt.attempt_id.clone()
+    };
+
+    w.b.state.named_groups.write().await.clear();
+    assert!(rejoin::known_group_lock(&w.b.state, &w.group)
+        .await
+        .is_none());
+    assert!(
+        w.b.state
+            .pending_join_attempts
+            .lock()
+            .unwrap()
+            .contains_key(&attempt_key),
+        "precondition: pending attempt must still be registered"
+    );
+
+    let mut receipt = JoinRefusalReceipt {
+        group_id: w.group.clone(),
+        member_agent_id: w.b.hex(),
+        signer_agent_id: w.a.hex(),
+        attempt_id: attempt_id.clone(),
+        reason: JoinRefusalReason::InviteSecretUnknown,
+        issued_at_ms: now_millis_u64(),
+        nonce: "01".repeat(16),
+        signature_b64: String::new(),
+    };
+    let canonical = canonical_join_refusal_bytes(&receipt);
+    let sig = ant_quic::crypto::raw_public_keys::pqc::sign_with_ml_dsa(
+        w.a.state.agent.identity().agent_keypair().secret_key(),
+        &canonical,
+    )
+    .expect("sign refusal receipt");
+    receipt.signature_b64 = BASE64.encode(sig.as_bytes());
+
+    let membership = group_membership_lock(&w.b.state, &w.group).await;
+    let guard = membership.lock().await;
+
+    let b_state = Arc::clone(&w.b.state);
+    let a_id = w.a.id();
+    let task = tokio::spawn(async move {
+        handle_join_result_message_bound(
+            &b_state,
+            &a_id,
+            true,
+            JoinResultMessage::Refused {
+                receipt: Box::new(receipt),
+            },
+            None,
+        )
+        .await;
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !task.is_finished(),
+        "Refused receipt handling must serialize behind the group membership lock for a pending attempt"
+    );
+
+    drop(guard);
+    task.await.unwrap();
+    assert!(
+        w.b.state
+            .last_join_outcomes
+            .lock()
+            .unwrap()
+            .contains_key(&w.group),
+        "Refused receipt must finalize once the membership lock is released"
+    );
+
+    // Also verify `Transition::restore_saved`: if `refuse_join` saved
+    // `Phase::Withdrawing` and finalization later returns `NotApplicable`,
+    // `restore_saved` restores `group-departures.json` to `before` without
+    // clearing any terminal outcome recorded in `last_join_outcomes`.
+    let w2 = unacknowledged(Plane::Public).await;
+    let before = w2.entry().await;
+    let key2 = join_result_key(&w2.group, &w2.b.hex());
+    let attempt_id2 =
+        w2.b.state
+            .pending_join_attempts
+            .lock()
+            .unwrap()
+            .get(&key2)
+            .expect("pending attempt")
+            .attempt_id
+            .clone();
+    {
+        let membership = group_membership_lock(&w2.b.state, &w2.group).await;
+        let _guard = membership.lock().await;
+        let gave_up = rejoin::refuse_join(&w2.b.state, &w2.group, &attempt_id2)
+            .await
+            .expect("refuse_join succeeds")
+            .expect("returns transition");
+        assert_eq!(w2.entry().await.phase, Phase::Withdrawing);
+        record_last_join_outcome(
+            &w2.b.state,
+            &w2.group,
+            LastJoinOutcome {
+                outcome: "timed_out",
+                reason: None,
+                rejected_reason: None,
+                finished_at_ms: now_millis_u64(),
+            },
+        );
+        gave_up.restore_saved(&w2.b.state).await;
+    }
+    assert_eq!(
+        w2.entry().await,
+        before,
+        "restore_saved must restore the pre-refusal departure entry"
+    );
+    assert!(
+        w2.b.state
+            .last_join_outcomes
+            .lock()
+            .unwrap()
+            .contains_key(&w2.group),
+        "restore_saved must preserve terminal outcomes owned by the caller"
+    );
+}
+
+/// Neon part 11 non-blocking note 1 (confirmed race): when transitioning from
+/// `Seated, acknowledged` back to `Joining` (e.g. `Stored` followed by `Ended`),
+/// `register_pending_join` must spawn a live poll task even if
+/// `pending_join_attempts` still contains the `attempt_id` whose previous poll
+/// task has already finished.
+#[tokio::test(start_paused = true)]
+async fn register_pending_join_spawns_poll_when_existing_poll_finished() {
+    let w = unacknowledged(Plane::Public).await;
+    let entry = w.entry().await;
+    let attempt_key = join_result_key(&w.group, &w.b.hex());
+
+    // Simulate `Stored` acknowledging the seat, and the old poll finishing
+    // before its bookkeeping entry is removed.
+    let stored = RejoinAnswer {
+        query_id: None,
+        reply: RejoinReply::Stored {
+            seq: entry.last_seq,
+            head_revision: w.head(&w.b).await.0,
+        },
+    };
+    super::receive_answer(&w.b.state, &w.a.id(), &w.group, stored).await;
+    assert!(w.entry().await.acknowledged);
+
+    {
+        let mut attempts = w.b.state.pending_join_attempts.lock().unwrap();
+        let attempt = attempts
+            .get_mut(&attempt_key)
+            .expect("attempt entry still present");
+        for poll in &attempt.polls {
+            poll.abort();
+        }
+    }
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    {
+        let attempts = w.b.state.pending_join_attempts.lock().unwrap();
+        let attempt = attempts
+            .get(&attempt_key)
+            .expect("attempt entry still present");
+        assert!(
+            attempt
+                .polls
+                .iter()
+                .all(tokio::task::JoinHandle::is_finished),
+            "precondition: existing poll handles have finished"
+        );
+    }
+
+    // Deliver `Ended`, moving `b` back to `Phase::Joining` and running
+    // `Effect::RegisterPendingJoin`.
+    let ended = RejoinAnswer {
+        query_id: None,
+        reply: RejoinReply::Ended {
+            seq: entry.last_seq,
+            leave_digest: entry.leaves[0].leave_digest.clone(),
+        },
+    };
+    super::receive_answer(&w.b.state, &w.a.id(), &w.group, ended).await;
+    assert_eq!(w.entry().await.phase, Phase::Joining);
+
+    let has_live_poll = {
+        let attempts = w.b.state.pending_join_attempts.lock().unwrap();
+        attempts
+            .get(&attempt_key)
+            .is_some_and(|attempt| attempt.polls.iter().any(|h| !h.is_finished()))
+    };
+    assert!(
+        has_live_poll,
+        "register_pending_join must ensure a live result poll is running in Phase::Joining"
+    );
 }

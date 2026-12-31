@@ -334,7 +334,10 @@ async fn a_restart_drops_the_stub_of_an_attempt_that_ended() {
             let _guard = membership.lock().await;
             runtime::handle(&w.b.state, &w.group, &admit).await.unwrap();
             assert_eq!(w.entry().await.phase, Phase::Joining);
-            let mut transition = runtime::begin(&w.b.state, &w.group, &end).await.unwrap();
+            let mut transition = runtime::begin(&w.b.state, &w.group, &end)
+                .await
+                .unwrap()
+                .unwrap();
             let drop = transition
                 .run_to(&w.b.state, |effect| matches!(effect, Effect::DropGroup))
                 .await
