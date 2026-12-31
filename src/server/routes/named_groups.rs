@@ -2319,9 +2319,10 @@ const QUEUE_SIDECAR_FILE_SIZE_CAP: usize = CAUSAL_APPROVAL_PER_DAEMON_BYTE_CAP *
 pub(in crate::server) struct ApplyMetadataResult {
     /// `true` when the event was accepted and durably persisted.
     pub accepted: bool,
-    /// `true` when the subscriber must re-check local membership (e.g.
-    /// self-removal, group deletion, or a roster change). A still-active
-    /// member keeps its subscription to the unchanged metadata topic.
+    /// `true` when the subscriber must re-check whether its metadata listener
+    /// is still wanted (e.g. self-removal, group deletion, or a roster
+    /// change). Any stored non-withdrawn group keeps its subscription to the
+    /// unchanged metadata topic (A08 #1366).
     pub should_exit: bool,
     /// ADR 0028 Finding B: pre-mutation group state for rollback. Set by
     /// JoinRequestCreated so the relay listener can restore the pre-apply
@@ -26419,13 +26420,10 @@ async fn ensure_named_group_metadata_listener(state: Arc<AppState>, group_id: &s
 
     let metadata_topic = {
         let groups = state.named_groups.read().await;
-        groups.get(group_id).and_then(|g| {
-            if g.withdrawn {
-                None
-            } else {
-                Some(g.metadata_topic.clone())
-            }
-        })
+        groups
+            .get(group_id)
+            .filter(|g| metadata_listener_wanted(g))
+            .map(|g| g.metadata_topic.clone())
     };
     let Some(metadata_topic) = metadata_topic else {
         return;
@@ -26504,13 +26502,15 @@ async fn ensure_named_group_metadata_listener(state: Arc<AppState>, group_id: &s
                     };
                     if apply_result.should_exit {
                         let groups = state_for_task.named_groups.read().await;
-                        let local_agent = hex::encode(state_for_task.agent.agent_id().as_bytes());
-                        if !groups.get(&task_group_id).is_some_and(|group| {
-                            !group.withdrawn && group.has_active_member(&local_agent)
-                        }) {
+                        if !groups
+                            .get(&task_group_id)
+                            .is_some_and(metadata_listener_wanted)
+                        {
                             break;
                         }
-                        // #1256: all exiting roster events keep this topic.
+                        // #1256 / A08 #1366: all exiting roster events keep
+                        // this topic while the stored record is not withdrawn
+                        // (including Banned, Pending, Removed, and stub seats).
                         // Apply already refreshed gossip roster preferences;
                         // neither the receiver nor the topic is epoch-keyed.
                         // Retain the receiver AND its queued events, with the
