@@ -332,6 +332,7 @@ pub(super) struct Asker {
 
 /// An entry and the effects still to run.
 pub(in crate::server) struct Transition {
+    before: DepartureEntry,
     pub(in crate::server) entry: DepartureEntry,
     effects: VecDeque<Effect>,
     asker: Option<Asker>,
@@ -340,6 +341,7 @@ pub(in crate::server) struct Transition {
 impl Transition {
     fn new(before: &DepartureEntry, step: Step, asker: Option<Asker>) -> Self {
         Self {
+            before: before.clone(),
             entry: step.entry.unwrap_or_else(|| before.clone()),
             effects: step.effects.into(),
             asker,
@@ -370,6 +372,12 @@ impl Transition {
     pub(in crate::server) async fn dropped(mut self, state: &Arc<AppState>) -> Result<(), Failed> {
         finish_drop(state, &mut self.entry).await?;
         self.finish(state).await
+    }
+
+    /// Restore the pre-transition departure record if the caller failed to
+    /// save its own local stub or seat.
+    pub(in crate::server) async fn rollback(self, state: &Arc<AppState>) {
+        let _ = state.rejoin.save(&self.before).await;
     }
 }
 
@@ -437,7 +445,7 @@ async fn run_effect_inner(
             finish_drop(state, entry).await?;
         }
         Effect::ClearPendingJoin => clear_pending_join(state, entry).await,
-        Effect::RegisterPendingJoin => register_pending_join(state, entry).await,
+        Effect::RegisterPendingJoin => register_pending_join(state, entry).await?,
         Effect::SendJoin { admin } => driver::start_join(state, &entry.group_id, admin),
         Effect::SendCheck => driver::start_check(state, &entry.group_id),
         Effect::SendWithdrawal => driver::start_withdrawal(state, &entry.group_id),
@@ -752,24 +760,29 @@ async fn known_public_key_b64(state: &AppState, info: &GroupInfo, agent: &str) -
 
 /// Register an invite's join attempt and result poll again from the saved
 /// bytes, or an open join with the admin it was last sent to.
-async fn register_pending_join(state: &Arc<AppState>, entry: &DepartureEntry) {
-    let Some(join) = &entry.join else { return };
+async fn register_pending_join(
+    state: &Arc<AppState>,
+    entry: &DepartureEntry,
+) -> Result<(), Failed> {
+    let Some(join) = &entry.join else {
+        return Err(Failed);
+    };
     let JoinPath::Invite { inviter, .. } = &join.path else {
         let addressed = entry.addressed.as_deref();
         if let Some(admin) = addressed.and_then(|id| parse_agent_id_hex(id).ok()) {
             record_pending_open_join(state, &entry.group_id, admin);
         }
-        return;
+        return Ok(());
     };
     let (Some(event), Ok(inviter_id)) = (saved_member_joined(join), parse_agent_id_hex(inviter))
     else {
-        return;
+        return Err(Failed);
     };
     let Some(attempt_id) = member_joined_event_attempt_id(&event) else {
-        return;
+        return Err(Failed);
     };
     let Some((key, info)) = live_record(state, &entry.group_id).await else {
-        return;
+        return Err(Failed);
     };
     let member = local_id(state);
     let attempt_key = join_result_key(&entry.group_id, &member);
@@ -778,7 +791,7 @@ async fn register_pending_join(state: &Arc<AppState>, entry: &DepartureEntry) {
         .get(&attempt_key)
         .is_some_and(|attempt| attempt.attempt_id == attempt_id);
     if registered {
-        return;
+        return Ok(());
     }
     let inviter_public_key_b64 = known_public_key_b64(state, &info, inviter).await;
     lock(&state.last_join_outcomes).remove(&key);
@@ -832,6 +845,7 @@ async fn register_pending_join(state: &Arc<AppState>, entry: &DepartureEntry) {
         None,
         poll,
     );
+    Ok(())
 }
 
 /// Boxed as a plain type: the poll applies events, and an apply can register
@@ -1333,12 +1347,24 @@ pub(in crate::server) async fn removal_applies(
 pub(in crate::server) async fn refuse_join(
     state: &Arc<AppState>,
     stable_group_id: &str,
+    attempt_id: &str,
 ) -> Result<Option<Transition>, Failed> {
-    let event = Event::JoinRefused { next_admin: None };
-    let Some(mut transition) = begin(state, stable_group_id, &event).await else {
+    let Some(entry) = Box::pin(current_entry(state, stable_group_id)).await else {
         return Ok(None);
     };
-    if let Some((_, info)) = live_record(state, stable_group_id).await {
+    let entry_attempt = entry
+        .join
+        .as_ref()
+        .and_then(saved_member_joined)
+        .and_then(|event| member_joined_event_attempt_id(&event));
+    if entry_attempt.as_deref() != Some(attempt_id) {
+        return Ok(None);
+    }
+    let event = Event::JoinRefused { next_admin: None };
+    let Some(mut transition) = begin(state, &entry.group_id, &event).await else {
+        return Ok(None);
+    };
+    if let Some((_, info)) = live_record(state, &entry.group_id).await {
         note_last_admins(state, &transition.entry, &info);
     }
     transition

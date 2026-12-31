@@ -1798,6 +1798,7 @@ pub(in crate::server) struct WelcomeRef {
 #[derive(Debug, Clone)]
 pub(in crate::server) struct PendingJoinResult {
     event: NamedGroupMetadataEvent,
+    attempt_id: Option<String>,
     /// #458 r5: the OWNER-SIGNED head attestation captured at stage time
     /// (owner installs only) — the joiner's CAS anchor binding the staged
     /// terminal to the authority's real current head.
@@ -33893,7 +33894,7 @@ pub(super) async fn join_group_via_invite_inner(
             let base_seats_joiner = base_lists_joiner
                 && (info.secure_plane != x0x::mls::SecureGroupPlane::TreeKem || local_keys_held);
             let installed_attempt_id = join_attempt_id_from_resend(&member_joined_resend);
-            let rejoin_attempt = if matches!(rejoin_start, rejoin::InviteStart::Ordinary) {
+            let mut rejoin_attempt = if matches!(rejoin_start, rejoin::InviteStart::Ordinary) {
                 None
             } else {
                 let base_seat = base_seats_joiner.then_some(info.state_revision);
@@ -33973,6 +33974,10 @@ pub(super) async fn join_group_via_invite_inner(
                         && !confirm_named_groups_durability_unlocked(&state).await
                     {
                         tracing::error!(group_id = %group_id_hex, "join install: the pending roster durability confirmation did not succeed; refusing to install");
+                        drop(_persistence_guard);
+                        if let Some(attempt) = rejoin_attempt.take() {
+                            Box::pin(attempt.rollback(&state)).await;
+                        }
                         return api_error(
                             StatusCode::SERVICE_UNAVAILABLE,
                             "named-group state is not directory-durable",
@@ -33983,6 +33988,10 @@ pub(super) async fn join_group_via_invite_inner(
                             .await
                     {
                         tracing::error!(group_id = %group_id_hex, "join install: cannot record the install marker durably: {e}");
+                        drop(_persistence_guard);
+                        if let Some(attempt) = rejoin_attempt.take() {
+                            Box::pin(attempt.rollback(&state)).await;
+                        }
                         return api_error(
                             StatusCode::SERVICE_UNAVAILABLE,
                             "named-group state is not directory-durable",
@@ -34026,6 +34035,10 @@ pub(super) async fn join_group_via_invite_inner(
                                 "ADR-0066 §4: refusing join install — the group's lifecycle \
                                  epoch moved between authorization and the persist lock"
                             );
+                            drop(_persistence_guard);
+                            if let Some(attempt) = rejoin_attempt.take() {
+                                Box::pin(attempt.rollback(&state)).await;
+                            }
                             return api_error_with_reason(
                                 StatusCode::CONFLICT,
                                 "the group's fork-quarantine state changed while this join was \
@@ -34069,6 +34082,10 @@ pub(super) async fn join_group_via_invite_inner(
                                 "join install rollback: the corrective roster re-save did not confirm durability; the install marker keeps the failed join excluded at startup until the next durable save"
                             );
                         }
+                        drop(_persistence_guard);
+                        if let Some(attempt) = rejoin_attempt.take() {
+                            Box::pin(attempt.rollback(&state)).await;
+                        }
                         return api_error(
                             StatusCode::SERVICE_UNAVAILABLE,
                             "named-group state is not directory-durable",
@@ -34083,6 +34100,19 @@ pub(super) async fn join_group_via_invite_inner(
                     })
                     .await;
                     if !matches!(saved, Ok(AtomicWriteOutcome::Durable)) {
+                        if matches!(saved, Ok(AtomicWriteOutcome::ReplacedNotDurable)) {
+                            {
+                                let mut groups = state.named_groups.write().await;
+                                if groups.get(&group_id_hex) == Some(&info) {
+                                    groups.remove(&group_id_hex);
+                                }
+                            }
+                            let _ = confirm_named_groups_durability_unlocked(&state).await;
+                        }
+                        drop(_persistence_guard);
+                        if let Some(attempt) = rejoin_attempt.take() {
+                            Box::pin(attempt.rollback(&state)).await;
+                        }
                         return api_error(
                             StatusCode::SERVICE_UNAVAILABLE,
                             "named-group state is not directory-durable",
@@ -56790,6 +56820,7 @@ async fn stage_join_result(
     results.insert(
         key.clone(),
         PendingJoinResult {
+            attempt_id: attempt_id.map(str::to_string),
             head_attestation: head_attestation.clone(),
             event,
             created_at: Instant::now(),
@@ -62809,9 +62840,42 @@ async fn handle_join_result_message_bound(
             // ADR 0108 §8: a later Refused replaces any held pending
             // notice (the finalize removes the whole attempt entry).
             let reason = receipt.reason.as_str();
-            let Ok(gave_up) = Box::pin(rejoin::refuse_join(state, &receipt.group_id)).await else {
-                // The next fetch brings the receipt again.
-                return;
+            let already_terminal = state
+                .last_join_outcomes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains_key(&local_group_key);
+            let durable_seat_wins = {
+                let seat = state
+                    .named_groups
+                    .read()
+                    .await
+                    .get(&local_group_key)
+                    .filter(|info| info.has_active_member(&receipt.member_agent_id))
+                    .cloned();
+                match seat {
+                    Some(info) => {
+                        let has_seat = info.secure_plane != x0x::mls::SecureGroupPlane::TreeKem
+                            || holds_treekem_keys(state, &local_group_key, &info).await;
+                        has_seat && !state.rejoin.seat_may_be_refused(&receipt.group_id)
+                    }
+                    None => false,
+                }
+            };
+            let gave_up = if already_terminal || durable_seat_wins {
+                None
+            } else {
+                match Box::pin(rejoin::refuse_join(
+                    state,
+                    &receipt.group_id,
+                    &receipt.attempt_id,
+                ))
+                .await
+                {
+                    Ok(gave_up) => gave_up,
+                    // The next fetch brings the receipt again.
+                    Err(rejoin::Failed) => return,
+                }
             };
             let disposition = finalize_join_attempt_with_reason(
                 state,
@@ -62827,8 +62891,10 @@ async fn handle_join_result_message_bound(
                 },
             )
             .await;
-            if let Some(gave_up) = gave_up {
-                let _ = Box::pin(gave_up.finish(state)).await;
+            if disposition == JoinFinalizeDisposition::Finalized {
+                if let Some(gave_up) = gave_up {
+                    let _ = Box::pin(gave_up.finish(state)).await;
+                }
             }
             drop(refusal_guard);
             // #477 (r7 item 4): the refusal is COUNTED only when this
@@ -68530,6 +68596,7 @@ pub(in crate::server) mod tests {
                         revision: 1,
                         commit: None,
                     },
+                    attempt_id: None,
                     head_attestation: None,
                     created_at: std::time::Instant::now(),
                 },
@@ -73537,10 +73604,7 @@ pub(in crate::server) mod tests {
         // ── revoke the committer via the real verify_and_insert path ─────
         // A valid SELF-revocation: the issuer key IS the subject agent-id, so
         // authority verifies from the record alone (no certificate needed).
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock after epoch")
-            .as_secs();
+        let now = now_millis_u64() / 1_000;
         let record = x0x::revocation::RevocationRecord::sign(
             x0x::revocation::RevokedSubject::Agent(committer),
             state.agent.identity().agent_keypair().public_key(),
@@ -81537,7 +81601,7 @@ pub(in crate::server) mod tests {
                 let id = send_id.clone();
                 async move {
                     let mut sent = times.lock().await;
-                    sent.push(tokio::time::Instant::now() - started);
+                    sent.push(started.elapsed());
                     if sent.len() == 1 {
                         tokio::spawn(async move {
                             tokio::time::sleep(Duration::from_millis(5)).await;

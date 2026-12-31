@@ -764,3 +764,399 @@ async fn a_member_that_was_offline_recovers_its_seat_at_the_next_check() {
         assert_eq!(w.invites_used().await, used, "{plane:?} {path:?}");
     }
 }
+
+/// Finding 3 (part a): a stale `MemberAdded` from an earlier seat in
+/// `treekem_event_log` must not shadow `rebuild_add` after the current seat's
+/// add was lost from the catch-up log.
+#[tokio::test(start_paused = true)]
+async fn a_stale_earlier_add_in_the_log_does_not_shadow_rebuilding_the_current_add() {
+    for plane in PLANES {
+        let label = format!("{plane:?}");
+        let w = World::new(plane).await;
+        w.isolate(&w.d);
+        // Round 1: leave and rejoin so an earlier `MemberAdded` for `b` sits
+        // in `a`'s catch-up log.
+        let leave1 = w.leave().await;
+        w.deliver(&leave1, &w.b, &w.a).await;
+        w.join(Via::Invite).await;
+        wait(240).await;
+        w.assert_converged(&w.a, GroupRole::Member).await;
+        let first_add_rev = w.head(&w.a).await.0;
+
+        // Round 2: leave and rejoin again, dropping the `JoinResult`.
+        let leave2 = w.leave().await;
+        w.deliver(&leave2, &w.b, &w.a).await;
+        let b = w.b.id();
+        w.a.state
+            .rejoin
+            .link
+            .deliver_only(move |to, message| *to != b || want(message).is_some());
+        w.join(Via::Invite).await;
+        for _ in 0..600 {
+            if w.lists_b(&w.a).await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(w.lists_b(&w.a).await, "{label}");
+        let second_add_rev = w.head(&w.a).await.0;
+        assert!(second_add_rev > first_add_rev, "{label}");
+        w.cut(&w.a, &w.b);
+        assert_eq!(w.entry().await.phase, Phase::Joining, "{label}");
+
+        // Lose the second add from `a`'s catch-up log and drop staged results,
+        // while keeping the stale first `MemberAdded` in the log.
+        {
+            let mut logs = w.a.state.treekem_event_log.write().await;
+            for queue in logs.values_mut() {
+                queue.retain(|event| {
+                    named_group_metadata_event_commit(event).map(|c| c.revision)
+                        != Some(second_add_rev)
+                });
+            }
+        }
+        let has_earlier_add = {
+            let logs = w.a.state.treekem_event_log.read().await;
+            logs.values().flatten().any(|event| {
+                matches!(
+                    event,
+                    NamedGroupMetadataEvent::MemberAdded { agent_id, commit: Some(c), .. }
+                        if agent_id == &w.b.hex() && c.revision == first_add_rev
+                )
+            })
+        };
+        assert!(has_earlier_add, "{label}: earlier add remains in log");
+        w.a.state.pending_join_results.write().await.clear();
+
+        w.a.state.rejoin.link.deliver_all();
+        w.join_up(&w.a, &w.b);
+        wait(240).await;
+        w.assert_converged(&w.a, GroupRole::Member).await;
+    }
+}
+
+/// Finding 3 (part b): if the current seat's `MemberAdded` was lost from the
+/// catch-up log and the head has already moved past it, an earlier seat's
+/// `MemberAdded` must not be re-staged.
+#[tokio::test(start_paused = true)]
+async fn a_stale_earlier_add_is_not_restaged_when_current_add_is_lost_and_head_moved_on() {
+    let w = World::new(Plane::Public).await;
+    w.isolate(&w.d);
+    let leave1 = w.leave().await;
+    w.deliver(&leave1, &w.b, &w.a).await;
+    w.join(Via::Invite).await;
+    wait(240).await;
+    w.assert_converged(&w.a, GroupRole::Member).await;
+    let first_add_rev = w.head(&w.a).await.0;
+
+    let leave2 = w.leave().await;
+    w.deliver(&leave2, &w.b, &w.a).await;
+    let b = w.b.id();
+    w.a.state
+        .rejoin
+        .link
+        .deliver_only(move |to, message| *to != b || want(message).is_some());
+    w.join(Via::Invite).await;
+    for _ in 0..600 {
+        if w.lists_b(&w.a).await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(w.lists_b(&w.a).await);
+    let second_add_rev = w.head(&w.a).await.0;
+    assert!(second_add_rev > first_add_rev);
+    w.cut(&w.a, &w.b);
+    {
+        let mut logs = w.a.state.treekem_event_log.write().await;
+        for queue in logs.values_mut() {
+            queue.retain(|event| {
+                named_group_metadata_event_commit(event).map(|c| c.revision) != Some(second_add_rev)
+            });
+        }
+    }
+    w.a.state.pending_join_results.write().await.clear();
+    // Advance `a`'s head past the second add so `rebuild_add` cannot rebuild it.
+    w.rename(&w.a).await;
+    assert!(w.head(&w.a).await.0 > second_add_rev);
+
+    w.a.state.rejoin.link.deliver_all();
+    w.join_up(&w.a, &w.b);
+    wait(90).await;
+    assert!(
+        w.a.state
+            .pending_join_results
+            .read()
+            .await
+            .get(&join_result_key(&w.group, &w.b.hex()))
+            .is_none(),
+        "stale earlier add must not be staged"
+    );
+}
+
+/// Finding 4 (part a): retrying with a different invite while the same commit
+/// is already staged updates `attempt_id` and clears any refusal staged for
+/// the new attempt.
+#[tokio::test(start_paused = true)]
+async fn restaging_for_a_new_invite_attempt_updates_attempt_id_and_clears_its_refusal() {
+    let w = World::new(Plane::Public).await;
+    w.isolate(&w.d);
+    let leave = w.leave().await;
+    w.deliver(&leave, &w.b, &w.a).await;
+    let b = w.b.id();
+    w.a.state
+        .rejoin
+        .link
+        .deliver_only(move |to, message| *to != b || want(message).is_some());
+    let link1 = w.invite().await;
+    // Mint `link2` while `b` is still absent on `a`, so `link2`'s base does
+    // not seat `b` and retrying with `link2` sends `needs: seat`.
+    let link2 = w.invite().await;
+    let (status, body) = w.use_invite(link1).await;
+    assert!(status.is_success(), "{status} {body}");
+    for _ in 0..600 {
+        if w.lists_b(&w.a).await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(w.lists_b(&w.a).await);
+    w.cut(&w.a, &w.b);
+    assert_eq!(w.entry().await.phase, Phase::Joining);
+    let key = join_result_key(&w.group, &w.b.hex());
+    let attempt1 =
+        w.a.state
+            .pending_join_results
+            .read()
+            .await
+            .get(&key)
+            .and_then(|pending| pending.attempt_id.clone());
+    assert!(attempt1.is_some());
+
+    // Submit the second invite while `b` is still `joining`.
+    let (status, body) = w.use_invite(link2).await;
+    assert!(status.is_success(), "{status} {body}");
+    let (attempt2, event2) = {
+        let attempts = w.b.state.pending_join_attempts.lock().unwrap();
+        let entry = attempts.get(&key).unwrap();
+        (
+            entry.attempt_id.clone(),
+            entry.stored_resend.as_ref().unwrap().event.clone(),
+        )
+    };
+    assert_ne!(attempt1.as_deref(), Some(attempt2.as_str()));
+
+    // Stage a refusal for `attempt2` on `a`; re-staging for `attempt2` must
+    // clear it and bind the staged result to `attempt2`.
+    stage_join_refusal(
+        &w.a.state,
+        &w.group,
+        &w.b.hex(),
+        &event2,
+        JoinRefusalReason::InviteExpired,
+    )
+    .await;
+    let refusal_key = join_refusal_refusal_key(&w.group, &w.b.hex(), &attempt2);
+    assert!(w
+        .a
+        .state
+        .pending_join_refusals
+        .lock()
+        .unwrap()
+        .contains_key(&refusal_key));
+
+    w.a.state.rejoin.link.deliver_all();
+    w.join_up(&w.a, &w.b);
+    wait(90).await;
+    let staged_attempt =
+        w.a.state
+            .pending_join_results
+            .read()
+            .await
+            .get(&key)
+            .and_then(|pending| pending.attempt_id.clone());
+    assert_eq!(staged_attempt.as_deref(), Some(attempt2.as_str()));
+    assert!(!w
+        .a
+        .state
+        .pending_join_refusals
+        .lock()
+        .unwrap()
+        .contains_key(&refusal_key));
+}
+
+/// Finding 4 (part b): a typed refusal must not advance the rejoin departure
+/// state or drop the group when `finalize_join_attempt_with_reason` is not
+/// applicable (existing terminal outcome) or when the refusal's `attempt_id`
+/// does not match the departure entry's current attempt.
+#[tokio::test(start_paused = true)]
+async fn a_typed_refusal_only_advances_rejoin_for_owning_accepted_attempt() {
+    for mismatch_entry in [false, true] {
+        let label = format!("mismatch_entry {mismatch_entry}");
+        let w = unacknowledged(Plane::Public).await;
+        let key = join_result_key(&w.group, &w.b.hex());
+        let (attempt_id, local_group_key, event) = {
+            let attempts = w.b.state.pending_join_attempts.lock().unwrap();
+            let entry = attempts.get(&key).unwrap();
+            (
+                entry.attempt_id.clone(),
+                entry.local_group_key.clone(),
+                entry.stored_resend.as_ref().unwrap().event.clone(),
+            )
+        };
+        stage_join_refusal(
+            &w.a.state,
+            &w.group,
+            &w.b.hex(),
+            &event,
+            JoinRefusalReason::InviteExpired,
+        )
+        .await;
+        let lock_arc = group_membership_lock(&w.a.state, &w.group).await;
+        let raw = serve_staged_join_refusal(
+            &w.a.state,
+            &w.group,
+            &w.b.hex(),
+            &attempt_id,
+            lock_arc.lock().await,
+        )
+        .await
+        .unwrap();
+        let msg: JoinResultMessage = serde_json::from_slice(&raw).unwrap();
+
+        if mismatch_entry {
+            // Point the departure entry's saved join at a different attempt.
+            let mut entry = w.entry().await;
+            let mut other_event = event.clone();
+            if let NamedGroupMetadataEvent::MemberJoined {
+                ref mut invite_secret,
+                ..
+            } = other_event
+            {
+                invite_secret.push_str("-other");
+            }
+            assert_ne!(
+                member_joined_event_attempt_id(&other_event).as_deref(),
+                Some(attempt_id.as_str())
+            );
+            entry.join.as_mut().unwrap().message = serde_json::to_string(&other_event).unwrap();
+            w.b.state.rejoin.save(&entry).await.unwrap();
+        } else {
+            // Record an existing terminal outcome so finalize returns
+            // `NotApplicable`.
+            record_last_join_outcome(
+                &w.b.state,
+                &local_group_key,
+                LastJoinOutcome {
+                    outcome: "timed_out",
+                    reason: Some("no_admission_result"),
+                    rejected_reason: None,
+                    finished_at_ms: w.b.state.rejoin.clock().wall_ms,
+                },
+            );
+        }
+
+        handle_join_result_message(&w.b.state, &w.a.id(), true, msg).await;
+        wait(2).await;
+        assert_eq!(w.entry().await.phase, Phase::Seated, "{label}");
+        assert!(w.lists_b(&w.b).await, "{label}: seat must not be dropped");
+    }
+}
+
+/// Finding 5: an invite rejoin with no local record must neither send the
+/// invite join nor answer `go_ahead: admit`.
+#[tokio::test(start_paused = true)]
+async fn an_invite_join_with_no_local_record_does_not_answer_go_or_send_join() {
+    let mut w = World::new(Plane::Public).await;
+    w.isolate(&w.d);
+    let leave = w.leave().await;
+    w.deliver(&leave, &w.b, &w.a).await;
+    w.isolate(&w.b);
+    let link = w.invite().await;
+    let (status, body) = w.use_invite(link).await;
+    assert!(status.is_success(), "{status} {body}");
+    wait(1).await;
+    let mut entry = w.entry().await;
+    assert_eq!(entry.phase, Phase::Joining);
+    // Record `a` as addressed so `go_ahead` would otherwise match `entry`.
+    entry.addressed = Some(w.a.hex());
+    let seq = entry.last_seq;
+    let leave_digest = entry.leaves[0].leave_digest.clone();
+    w.b.state.rejoin.save(&entry).await.unwrap();
+
+    // Remove the local stub (simulating an interrupted stub save or downgrade).
+    persist_named_groups_mutation(&w.b.state, |groups| groups.remove(&w.group).is_some())
+        .await
+        .unwrap();
+    assert!(w.info(&w.b).await.is_none());
+
+    w.stop_and_open(w.b.id()).await;
+    w.reconnect(&w.b);
+    w.lose_leaves();
+    runtime::resume_all(&w.b.state).await;
+    wait(10).await;
+    assert!(
+        w.sent(&w.b, is_join).is_empty(),
+        "must not send invite join without a local stub"
+    );
+
+    for ended_by in [None, Some(leave_digest)] {
+        w.ask(
+            &w.a,
+            &w.b,
+            &w.b,
+            RejoinWant::GoAhead {
+                action: super::wire::GoAheadAction::Admit,
+                seq,
+                leave_digest: ended_by,
+            },
+        );
+    }
+    wait(5).await;
+    assert!(
+        w.sent(&w.b, |m| answer(m) == Some("go")).is_empty(),
+        "must not answer go without a local stub"
+    );
+    assert!(w.entry().await.last_go.is_none());
+}
+
+/// Finding 6: if saving the stub or base-seated record fails during an invite
+/// rejoin, the departure record is rolled back and not left in `joining` or
+/// unacknowledged `seated`.
+#[tokio::test(start_paused = true)]
+async fn a_failed_stub_save_rolls_back_the_departure_entry() {
+    for base_seats in [false, true] {
+        for fault in [SaveFault::Error, SaveFault::ReplacedNotDurable] {
+            let label = format!("base_seats {base_seats} fault {fault:?}");
+            let w = World::new(Plane::Public).await;
+            w.isolate(&w.d);
+            let link = if base_seats {
+                let link = w.invite().await;
+                w.leave().await;
+                link
+            } else {
+                let leave = w.leave().await;
+                w.deliver(&leave, &w.b, &w.a).await;
+                w.invite().await
+            };
+            let before = w.entry().await;
+            assert_eq!(before.phase, Phase::Left, "{label}");
+            assert!(before.join.is_none(), "{label}");
+
+            w.b.state
+                .named_groups_save_fault
+                .store(fault as u8, Ordering::SeqCst);
+            let (status, _body) = w.use_invite(link).await;
+            w.b.state.named_groups_save_fault.store(0, Ordering::SeqCst);
+
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{label}");
+            let after = w.entry().await;
+            assert_eq!(after.phase, Phase::Left, "{label}");
+            assert_eq!(after.last_seq, before.last_seq, "{label}");
+            assert!(after.join.is_none(), "{label}");
+            assert!(after.statement.is_none(), "{label}");
+            assert!(!w.b.state.rejoin.has_attempt(&w.group), "{label}");
+            assert!(w.info(&w.b).await.is_none(), "{label}");
+        }
+    }
+}

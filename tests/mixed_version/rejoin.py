@@ -238,17 +238,9 @@ try:
         except AssertionError:
             result["stuck"] = view()
             say(f"stuck: {json.dumps(result['stuck'])}")
-            # Only an admin on v0.73.0 may leave b needing the user (design
-            # sections 6 and 10, limits 1 and 3): leave, then a fresh invite.
-            if ROLE == "member":
-                raise
             if a.quarantined() or d.quarantined():
                 raise AssertionError("two admins sealed beside each other: fork")
-            say(f"b leaves again: {b.call('DELETE', f'/groups/{gid}')[0]}")
-            until("no admin lists b", 480, lambda: not a.role_of(b.id) and not d.role_of(b.id))
-            ok(b.call("POST", "/groups/join", {"invite": invite(a if a.binary == NEW else d)}, 60), "b joins with a fresh invite")
-            until("b is seated on one head after a fresh invite", 120, back)
-            result["b_returned"] = "with a fresh invite"
+            raise AssertionError("stuck rejoin: member did not return without a fresh invite")
         # An owed exclusion would remove b within its 18 s window.
         for _ in range(30):
             assert back(), f"b lost its seat again: {view()}"
@@ -291,7 +283,8 @@ finally:
     for n in nodes:
         n.stop()
     for n in nodes:
-        text = (n.dir / "x0xd.log").read_text(errors="replace")
+        log_path = n.dir / "x0xd.log"
+        text = log_path.read_text(errors="replace") if log_path.exists() else ""
         result.setdefault("panics", {})[n.name] = text.count("panicked at")
     result["pass"] = result["pass"] and not any(result.get("panics", {}).values())
     (ROOT / "result.json").write_text(json.dumps(result, indent=1))

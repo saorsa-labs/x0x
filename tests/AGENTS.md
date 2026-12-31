@@ -99,6 +99,7 @@ bash tests/e2e_dogfood_groups.sh
 python3 tests/e2e_vps_mesh.py --anchor nyc --discover-secs 30 --settle-secs 60
 python3 tests/e2e_vps_groups.py --anchor nyc --discover-secs 45
 bash tests/e2e_deploy.sh --mesh-verify
+just test-mixed-version-rejoin
 bash tests/mixed_version/run.sh target/release /tmp/mixed-rejoin
 bash .deployment/health-check.sh --extended
 ```

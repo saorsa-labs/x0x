@@ -637,6 +637,14 @@ fn go_ahead(
     {
         return Step::ignored(entry);
     }
+    let invite_without_record = *live == Live::NoRecord
+        && entry
+            .join
+            .as_ref()
+            .is_some_and(|join| matches!(join.path, JoinPath::Invite { .. }));
+    if kind == GoKind::Admit && invite_without_record {
+        return Step::ignored(entry);
+    }
     let mut step = match (ask, entry.phase) {
         (Ask::Remove, Phase::Withdrawing) | (Ask::Admit { ended_by: None }, Phase::Joining) => {
             Step::ignored(entry)

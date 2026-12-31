@@ -839,6 +839,41 @@ async fn removal_event(
     .await
 }
 
+enum CurrentSeatAdd<'a> {
+    /// The commit in `info.commit_log` where `member`'s current continuous
+    /// active seat began.
+    Commit(&'a crate::groups::state_commit::GroupStateCommit),
+    /// `member` was active across the entire contiguous retained commit log
+    /// back to this revision (or the head is not in the retained log).
+    AtOrBefore(u64),
+}
+
+fn current_seat_add<'a>(info: &'a GroupInfo, member: &str) -> CurrentSeatAdd<'a> {
+    let active = |link: &crate::groups::state_commit::RetainedCommit| {
+        link.roster
+            .get(member)
+            .is_some_and(|row| row.state == crate::groups::GroupMemberState::Active)
+    };
+    let Some(head) = info.commit_log.last() else {
+        return CurrentSeatAdd::AtOrBefore(info.state_revision);
+    };
+    if head.commit.state_hash != info.state_hash || !active(head) {
+        return CurrentSeatAdd::AtOrBefore(info.state_revision);
+    }
+    for pair in info.commit_log.windows(2).rev() {
+        let (parent, link) = (&pair[0], &pair[1]);
+        if link.commit.prev_state_hash.as_deref() != Some(parent.commit.state_hash.as_str())
+            || parent.commit.revision.checked_add(1) != Some(link.commit.revision)
+        {
+            return CurrentSeatAdd::AtOrBefore(link.commit.revision);
+        }
+        if !active(parent) {
+            return CurrentSeatAdd::Commit(&link.commit);
+        }
+    }
+    CurrentSeatAdd::AtOrBefore(info.commit_log[0].commit.revision)
+}
+
 /// Make the member's join result available again. Returns `true` if the group
 /// key may be sent now.
 async fn restage_join_result(
@@ -847,14 +882,42 @@ async fn restage_join_result(
     member: &str,
     join: &NamedGroupMetadataEvent,
 ) -> bool {
-    let logged = logged_event(state, info, |event| {
-        matches!(
-            event,
-            NamedGroupMetadataEvent::MemberAdded { agent_id, commit: Some(_), .. }
-                if agent_id == member
-        )
-    })
-    .await;
+    let logged = match current_seat_add(info, member) {
+        CurrentSeatAdd::Commit(start) => {
+            logged_event(state, info, |event| {
+                matches!(
+                    event,
+                    NamedGroupMetadataEvent::MemberAdded { agent_id, commit: Some(commit), .. }
+                        if agent_id == member
+                            && commit.state_hash == start.state_hash
+                            && commit.revision == start.revision
+                )
+            })
+            .await
+        }
+        CurrentSeatAdd::AtOrBefore(earliest_rev) => {
+            let latest_removal = logged_event(state, info, |event| {
+                matches!(
+                    event,
+                    NamedGroupMetadataEvent::MemberRemoved { agent_id, commit: Some(_), .. }
+                        | NamedGroupMetadataEvent::MemberBanned { agent_id, commit: Some(_), .. }
+                        if agent_id == member
+                )
+            })
+            .await
+            .and_then(|event| named_group_metadata_event_commit(&event).map(|c| c.revision));
+            logged_event(state, info, |event| {
+                matches!(
+                    event,
+                    NamedGroupMetadataEvent::MemberAdded { agent_id, commit: Some(commit), .. }
+                        if agent_id == member
+                            && commit.revision <= earliest_rev
+                            && latest_removal.is_none_or(|rem| commit.revision > rem)
+                )
+            })
+            .await
+        }
+    };
     let Some(event) = logged.or_else(|| rebuild_add(info, member)) else {
         tracing::info!(
             group_id = %LogHexId::group(info.stable_group_id()),
@@ -871,8 +934,10 @@ async fn restage_join_result(
     let add_hash = |event: &NamedGroupMetadataEvent| {
         named_group_metadata_event_commit(event).map(|commit| commit.state_hash.clone())
     };
-    // The result of an earlier seat can still be staged. It does not extend
-    // the member's present stub.
+    let attempt = member_joined_event_attempt_id(join);
+    // The result of an earlier seat or a different invite attempt must be
+    // replaced so the current attempt gets its staged result and clears any
+    // refusal/pending notice held for it.
     let staged = state
         .pending_join_results
         .read()
@@ -881,9 +946,9 @@ async fn restage_join_result(
         .is_some_and(|held| {
             held.created_at.elapsed() < PENDING_JOIN_RESULT_TTL
                 && add_hash(&held.event) == add_hash(&event)
+                && held.attempt_id == attempt
         });
     if !staged {
-        let attempt = member_joined_event_attempt_id(join);
         stage_join_result(state, stable, member, event, attempt.as_deref()).await;
     }
     same_key
@@ -901,7 +966,14 @@ fn rebuild_add(info: &GroupInfo, member: &str) -> Option<NamedGroupMetadataEvent
             .get(member)
             .is_some_and(|row| row.state == crate::groups::GroupMemberState::Active)
     };
-    if head.commit.state_hash != info.state_hash || was_active(parent) || !was_active(head) {
+    let contiguous = head.commit.prev_state_hash.as_deref()
+        == Some(parent.commit.state_hash.as_str())
+        && parent.commit.revision.checked_add(1) == Some(head.commit.revision);
+    if !contiguous
+        || head.commit.state_hash != info.state_hash
+        || was_active(parent)
+        || !was_active(head)
+    {
         return None;
     }
     let seat = info.members_v2.get(member)?;
@@ -1490,12 +1562,17 @@ impl HoldRun<'_> {
         .await
     }
 
-    /// Turn an answer to this round into a hold event.
-    async fn on_reply(&mut self, from: &str, reply: RejoinReply) -> Option<HoldEvent> {
+    /// Turn an answer to this round into a hold event and an optional `Left`
+    /// payload to store only if `Hold` accepts it as this round's basis.
+    async fn on_reply(
+        &mut self,
+        from: &str,
+        reply: RejoinReply,
+    ) -> Option<(HoldEvent, Option<Removal>)> {
         match reply {
             RejoinReply::Rejoined { statement } => {
                 self.store(&statement).await;
-                Some(HoldEvent::Tick)
+                Some((HoldEvent::Tick, None))
             }
             RejoinReply::Left {
                 leave_digest,
@@ -1504,13 +1581,13 @@ impl HoldRun<'_> {
             } if from == self.pending.leaver_agent_id
                 && leave_digest == self.pending.leave_digest =>
             {
-                self.left = Some(Removal {
+                let removal = Removal {
                     member: self.leaver,
                     member_hex: self.pending.leaver_agent_id.clone(),
                     min_revision,
                     leave,
-                });
-                Some(HoldEvent::Left { min_revision })
+                };
+                Some((HoldEvent::Left { min_revision }, Some(removal)))
             }
             _ => None,
         }
@@ -1543,20 +1620,21 @@ async fn run_hold(state: &Arc<AppState>, pending: PendingDisplacedSelfLeave) {
             input = received.recv() => input,
             () = tokio::time::sleep(Duration::from_millis(HOLD_TICK_MS)) => None,
         };
-        let event = match input {
-            None => HoldEvent::Tick,
+        let (event, pending_left) = match input {
+            None => (HoldEvent::Tick, None),
             Some(HoldInput::Reply(round, from, reply)) if round == run.query_id => {
                 match run.on_reply(&from, reply).await {
-                    Some(event) => event,
+                    Some(pair) => pair,
                     None => continue,
                 }
             }
-            Some(HoldInput::Check(id, check, head_revision)) if id == run.check_id => {
+            Some(HoldInput::Check(id, check, head_revision)) if id == run.check_id => (
                 HoldEvent::CheckDone {
                     check,
                     head_revision,
-                }
-            }
+                },
+                None,
+            ),
             Some(HoldInput::Reply(..) | HoldInput::Check(..)) => continue,
         };
         let Some((_, info)) = live_record(state, &run.stable).await else {
@@ -1578,6 +1656,9 @@ async fn run_hold(state: &Arc<AppState>, pending: PendingDisplacedSelfLeave) {
                 run.check();
             }
             HoldAction::DropStatement { start_check } => {
+                if let Some(removal) = pending_left {
+                    run.left = Some(removal);
+                }
                 run.forget_statement().await;
                 if start_check {
                     run.check();

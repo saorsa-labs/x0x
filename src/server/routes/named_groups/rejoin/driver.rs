@@ -285,6 +285,9 @@ async fn join_step(
     let Some(message) = runtime::join_message(&entry, needs, check) else {
         return Next::Stop;
     };
+    if info.is_none() && matches!(message, JoinMessage::Invite(_)) {
+        return Next::Stop;
+    }
     let Ok(to) = parse_agent_id_hex(&current) else {
         return Next::Stop;
     };

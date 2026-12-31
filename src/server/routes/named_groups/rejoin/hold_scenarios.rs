@@ -403,3 +403,41 @@ async fn an_answer_to_one_admin_keeps_the_other_one_waiting() {
     w.ask(&w.a, &w.b, &w.b, status());
     w.next_sent(&w.b, seen, 5, is_left).await;
 }
+
+/// Finding 7: a second `left` with the same round's `query_id` must not
+/// overwrite the earlier `left` (and its carried leave) while the round is
+/// already checking.
+#[tokio::test(start_paused = true)]
+async fn a_later_left_in_the_same_hold_round_does_not_overwrite_the_first() {
+    let w = World::new(Plane::Gss).await;
+    let first = w.leave().await;
+    w.rename(&w.a).await;
+    w.sync(&w.a, &w.d).await;
+    w.isolate(&w.a);
+    w.join_through(Via::Invite, &w.d).await;
+    wait(30).await;
+    w.assert_converged(&w.d, GroupRole::Admin).await;
+    let second = w.leave().await;
+    let epoch = w.info(&w.a).await.unwrap().secret_epoch;
+
+    // Isolating `d` makes `a`'s catch-up check after the first `left` wait the
+    // full 6 s, opening a window for a second `left` with the same `query_id`.
+    w.isolate(&w.d);
+    w.join_up(&w.a, &w.b);
+    w.deliver(&first, &w.b, &w.a).await;
+    let first_left = w.next_sent(&w.b, 0, 5, is_left).await;
+    assert!(first_left.message["rejoin_answer"]["leave"].is_object());
+
+    wait(1).await;
+    let mut second_left = first_left.message.clone();
+    second_left["rejoin_answer"]
+        .as_object_mut()
+        .unwrap()
+        .remove("leave");
+    w.inject(&w.b, &w.a, second_left).await;
+
+    wait(20).await;
+    let own = named_group_metadata_event_commit(&second).unwrap();
+    assert_eq!(w.head(&w.a).await.1, own.state_hash);
+    assert_eq!(w.info(&w.a).await.unwrap().secret_epoch, epoch);
+}

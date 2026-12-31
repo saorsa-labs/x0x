@@ -247,6 +247,24 @@ a0-baseline-smoke OUT="target/a0-baseline-smoke.json":
 harness-soak:
     NO_PROXY=127.0.0.1,localhost cargo test --all-features --test harness_native_soak -- --ignored --nocapture
 
+# Signed rejoin mixed-version matrix (#2986): 24 three-daemon runs against a
+# released x0xd (v0.73.0 by default) on 127.0.0.1. Linux only.
+# Usage: just test-mixed-version-rejoin [WORK_DIR] [OLD_BIN_DIR]
+test-mixed-version-rejoin WORK_DIR="" OLD_BIN_DIR="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --release --bin x0xd
+    work="{{WORK_DIR}}"
+    if [ -z "$work" ]; then
+        work=$(mktemp -d -t x0x-mixed-rejoin.XXXXXX)
+        rmdir "$work"
+    fi
+    if [ -n "{{OLD_BIN_DIR}}" ]; then
+        exec bash tests/mixed_version/run.sh target/release "$work" "{{OLD_BIN_DIR}}"
+    else
+        exec bash tests/mixed_version/run.sh target/release "$work"
+    fi
+
 # Authoritative RELEASE convergence recipe. Self-contained: builds the daemon
 # AND the in-repo hostile gossip injector (x0xd-forge-injector) so the
 # forged-first-seen admission gate runs for real — no undocumented external

@@ -9667,6 +9667,7 @@ mod tests {
         state.pending_join_results.write().await.insert(
             super::super::join_result_key(&key, &joiner_hex),
             super::super::PendingJoinResult {
+                attempt_id: None,
                 event: super::super::NamedGroupMetadataEvent::MemberAdded {
                     group_id: key.clone(),
                     revision: terminal.revision,
