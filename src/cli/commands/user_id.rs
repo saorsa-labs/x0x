@@ -1289,6 +1289,37 @@ pub(crate) enum AdoptBlocker {
     Unsupervised,
 }
 
+/// How a local daemon was asked to stop by the handover path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StopMethod {
+    LocalApi,
+    #[cfg(unix)]
+    Sigterm,
+    #[cfg(any(windows, test))]
+    WindowsTcpHandover,
+}
+
+/// Receipt returned when a local daemon was asked to stop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StopAsked {
+    pub(crate) initial_pid: Option<u32>,
+    pub(crate) method: StopMethod,
+}
+
+/// Result of asking a local daemon directory to stop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StopOutcome {
+    /// No process holds `instance.lock`.
+    NotRunning,
+    /// The running daemon was asked to stop.
+    Asked(StopAsked),
+}
+
+pub(crate) type StopFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<StopOutcome>> + Send + 'a>>;
+pub(crate) type WaitStoppedFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
+
 /// The checks for a running x0xd that only core can make. Core registers them
 /// at start-up, because CLI code must not depend on core.
 #[derive(Clone, Copy)]
@@ -1300,6 +1331,12 @@ pub(crate) struct DaemonProbes {
     /// Whether a process holds the instance lock of a data directory. An
     /// error means that the lock state is unknown.
     pub(crate) instance_lock_held: fn(&Path) -> std::io::Result<bool>,
+    /// Ask the local daemon owning `instance_dir` to stop via socket/pipe or
+    /// platform handover.
+    pub(crate) request_stop: for<'a> fn(&'a Path) -> StopFuture<'a>,
+    /// Wait until the daemon owning `instance_dir` has stopped (using the lock).
+    pub(crate) wait_stopped:
+        for<'a> fn(&'a Path, &'a StopAsked, std::time::Duration) -> WaitStoppedFuture<'a>,
 }
 
 static DAEMON_PROBES: OnceLock<DaemonProbes> = OnceLock::new();
@@ -2451,6 +2488,8 @@ mod tests {
         supervisor_would_respawn: |_, _| false,
         live_pid: |_| None,
         instance_lock_held: |_| Ok(false),
+        request_stop: |_| Box::pin(async { Ok(StopOutcome::NotRunning) }),
+        wait_stopped: |_, _, _| Box::pin(async { Ok(()) }),
     };
 
     #[test]

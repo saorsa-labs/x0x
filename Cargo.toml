@@ -119,7 +119,8 @@ if-addrs = "0.13"
 axum = { version = "0.7", features = ["ws"] }
 base64 = "0.22"
 axum-extra = { version = "0.9", features = ["typed-header"] }
-hyper = { version = "0.14", features = ["server", "http1", "tcp"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 rand = "0.8"

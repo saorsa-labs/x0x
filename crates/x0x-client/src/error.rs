@@ -1,6 +1,7 @@
 use std::fmt;
 
 use bytes::Bytes;
+use x0x_api::local_endpoint::LocalSocketError;
 
 /// Typed error returned by [`crate::Client`] and [`crate::X0xApi`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +40,8 @@ pub enum Error {
     },
     /// Transport, connection, or I/O failure while talking to the daemon.
     Transport(String),
+    /// Local Unix-socket or Windows-named-pipe endpoint check or security refusal.
+    LocalSocket(LocalSocketError),
     /// Response body could not be decoded into the expected representation.
     Decode(String),
     /// Caller-supplied path, query, URL, or instance name failed validation.
@@ -120,6 +123,7 @@ impl fmt::Display for Error {
                 ..
             } => format_http_error(f, *status, error.as_deref(), reason.as_deref()),
             Self::Transport(msg) => write!(f, "transport error: {msg}"),
+            Self::LocalSocket(err) => err.fmt(f),
             Self::Decode(msg) => write!(f, "decode error: {msg}"),
             Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
         }

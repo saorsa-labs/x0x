@@ -10,8 +10,10 @@ use x0x_identity::identity::AgentKeypair;
 use x0x_identity::rider::{sign_rider_delegation_v2, sign_rider_delegation_v3, RiderStoreClaim};
 
 use crate::http::{
-    build_http_client, resolve_base_url, resolve_base_url_in_instance_dir, DIRECT_SEND_TIMEOUT,
+    build_http_client, instance_dir_name, resolve_base_url, resolve_base_url_in_instance_dir,
+    DIRECT_SEND_TIMEOUT,
 };
+use crate::local_transport::{Transport, TransportError};
 
 const REFRESH_LEAD_SECS: u64 = 7 * 86_400;
 const DEFAULT_TTL_DAYS: u64 = 30;
@@ -117,6 +119,21 @@ where
         None => "x0x".to_string(),
     };
     Ok(base.join(dir_name))
+}
+
+/// Resolve the daemon's own instance data directory (where `api.port` and
+/// `api.sock` live), ignoring `X0X_HOME` which holds rider credentials.
+///
+/// Precedence: `data_dir_override` (`--data-dir`) > `<dirs::data_dir()>/x0x[-<instance>]`.
+pub fn resolve_daemon_dir_with(
+    data_dir_override: Option<&Path>,
+    instance: Option<&str>,
+) -> Result<PathBuf> {
+    if let Some(dir) = data_dir_override.filter(|p| !p.as_os_str().is_empty()) {
+        return Ok(dir.to_path_buf());
+    }
+    let base = dirs::data_dir().context("cannot determine data directory")?;
+    Ok(base.join(instance_dir_name(instance)))
 }
 
 /// Resolve daemon base URL for rider-only commands without reading `api-token`.
@@ -226,9 +243,10 @@ pub fn load_or_generate_keypair(data_dir: &Path, label: &str) -> Result<AgentKey
 /// Rider-only HTTP client that holds ONLY the rider's own bearer token and
 /// never touches the owner's `api-token`.
 pub struct RiderClient {
-    http: reqwest::Client,
+    transport: Transport,
     base_url: String,
     data_dir: PathBuf,
+    daemon_dir: Option<PathBuf>,
     label: String,
     token: String,
     pub state: HarnessLocalState,
@@ -237,9 +255,10 @@ pub struct RiderClient {
 impl std::fmt::Debug for RiderClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RiderClient")
-            .field("http", &self.http)
+            .field("transport", &self.transport)
             .field("base_url", &self.base_url)
             .field("data_dir", &self.data_dir)
+            .field("daemon_dir", &self.daemon_dir)
             .field("label", &self.label)
             .field("token", &"<hidden>")
             .field("state", &self.state)
@@ -299,10 +318,44 @@ impl RiderClient {
             );
         }
         let data_dir = resolve_data_dir_with(data_dir_override, instance)?;
-        let base_url = resolve_daemon_base_url_with(data_dir_override, instance, None)?;
-        Self::open_in(data_dir, base_url, label)
+        let daemon_dir = resolve_daemon_dir_with(data_dir_override, instance)?;
+        let base_url = resolve_base_url_in_instance_dir(instance, None, &daemon_dir)?;
+        Self::open_local(data_dir, daemon_dir, base_url, label)
     }
 
+    /// Open a rider client whose credentials live in `data_dir` and whose requests
+    /// travel over the daemon's local socket / named pipe in `daemon_dir`.
+    pub fn open_local(
+        data_dir: PathBuf,
+        daemon_dir: PathBuf,
+        base_url: String,
+        label: &str,
+    ) -> Result<Self> {
+        validate_label(label)?;
+        let state = load_local_state(&data_dir, label)?;
+        let token = load_rider_token(&data_dir, label)?;
+        let http = build_http_client(
+            &base_url,
+            reqwest::Client::builder().timeout(RIDER_DEFAULT_TIMEOUT),
+        )?;
+        let transport = Transport::local(
+            http,
+            daemon_dir.clone(),
+            RIDER_DEFAULT_TIMEOUT,
+            Some(RIDER_DEFAULT_TIMEOUT),
+        );
+        Ok(Self {
+            transport,
+            base_url,
+            data_dir,
+            daemon_dir: Some(daemon_dir),
+            label: label.to_string(),
+            token,
+            state,
+        })
+    }
+
+    /// Open a rider client targeting an explicit HTTP `base_url` over TCP.
     pub fn open_in(data_dir: PathBuf, base_url: String, label: &str) -> Result<Self> {
         validate_label(label)?;
         let state = load_local_state(&data_dir, label)?;
@@ -311,14 +364,64 @@ impl RiderClient {
             &base_url,
             reqwest::Client::builder().timeout(RIDER_DEFAULT_TIMEOUT),
         )?;
+        let transport = Transport::tcp(http, Some(RIDER_DEFAULT_TIMEOUT));
         Ok(Self {
-            http,
+            transport,
             base_url,
             data_dir,
+            daemon_dir: None,
             label: label.to_string(),
             token,
             state,
         })
+    }
+
+    /// Open a fresh client for the same rider, reloading state and token from
+    /// disk while preserving the local-socket vs TCP transport selection.
+    pub fn reopen(&self) -> Result<Self> {
+        match &self.daemon_dir {
+            Some(daemon_dir) => Self::open_local(
+                self.data_dir.clone(),
+                daemon_dir.clone(),
+                self.base_url.clone(),
+                &self.label,
+            ),
+            None => Self::open_in(self.data_dir.clone(), self.base_url.clone(), &self.label),
+        }
+    }
+
+    /// Send a read-only `GET /rider/inbox?limit=1` probe with the persisted rider
+    /// token as-is — no refresh and no disk write — using the local socket when
+    /// `daemon_dir` is `Some` or TCP when `None`.
+    pub async fn probe_token(
+        data_dir: &Path,
+        daemon_dir: Option<&Path>,
+        base_url: &str,
+        label: &str,
+    ) -> Result<reqwest::StatusCode> {
+        validate_label(label)?;
+        let token = load_rider_token(data_dir, label)?;
+        let timeout = Duration::from_secs(10);
+        let http = build_http_client(base_url, reqwest::Client::builder().timeout(timeout))?;
+        let transport = match daemon_dir {
+            Some(dir) => Transport::local(http, dir.to_path_buf(), timeout, Some(timeout)),
+            None => Transport::tcp(http, Some(timeout)),
+        };
+        let req_base = transport.request_base_url(base_url);
+        let req = transport
+            .http()
+            .get(format!("{req_base}/rider/inbox?limit=1"))
+            .bearer_auth(token)
+            .timeout(timeout);
+        let resp = transport
+            .send(base_url, req)
+            .await
+            .map_err(|err| match err {
+                TransportError::LocalSocket(lse) => anyhow::Error::new(lse),
+                TransportError::Reqwest(re) => anyhow::Error::new(re),
+                other => anyhow::Error::new(other),
+            })?;
+        Ok(resp.status())
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -439,14 +542,24 @@ impl RiderClient {
                 "signature": proof_signature,
             }
         });
-        let resp = self
-            .http
-            .post(format!("{}/rider/refresh", self.base_url))
+        let req_base = self.transport.request_base_url(&self.base_url);
+        let req = self
+            .transport
+            .http()
+            .post(format!("{req_base}/rider/refresh"))
             .bearer_auth(&self.token)
-            .json(&body)
-            .send()
+            .json(&body);
+        let resp = self
+            .transport
+            .send(&self.base_url, req)
             .await
-            .context("POST /rider/refresh failed");
+            .map_err(|err| match err {
+                TransportError::LocalSocket(lse) => anyhow::Error::new(lse),
+                TransportError::Reqwest(re) => {
+                    anyhow::Error::new(re).context("POST /rider/refresh failed")
+                }
+                other => anyhow::Error::new(other).context("POST /rider/refresh failed"),
+            });
         let resp = match resp {
             Ok(r) => r,
             Err(e) => {
@@ -505,12 +618,21 @@ impl RiderClient {
 
     pub async fn get_json(&mut self, path: &str) -> Result<serde_json::Value> {
         self.maybe_auto_refresh().await?;
+        let req_base = self.transport.request_base_url(&self.base_url);
+        let req = self
+            .transport
+            .http()
+            .get(format!("{req_base}{path}"))
+            .bearer_auth(&self.token);
         let resp = self
-            .http
-            .get(format!("{}{path}", self.base_url))
-            .bearer_auth(&self.token)
-            .send()
-            .await?;
+            .transport
+            .send(&self.base_url, req)
+            .await
+            .map_err(|err| match err {
+                TransportError::LocalSocket(lse) => anyhow::Error::new(lse),
+                TransportError::Reqwest(re) => anyhow::Error::new(re),
+                other => anyhow::Error::new(other),
+            })?;
         let status = resp.status();
         let val: serde_json::Value = resp.json().await.unwrap_or_default();
         if !status.is_success() {
@@ -526,14 +648,23 @@ impl RiderClient {
         body: &serde_json::Value,
     ) -> Result<serde_json::Value> {
         self.maybe_auto_refresh().await?;
-        let resp = self
-            .http
-            .post(format!("{}{path}", self.base_url))
+        let req_base = self.transport.request_base_url(&self.base_url);
+        let req = self
+            .transport
+            .http()
+            .post(format!("{req_base}{path}"))
             .bearer_auth(&self.token)
             .timeout(rider_post_timeout(path))
-            .json(body)
-            .send()
-            .await?;
+            .json(body);
+        let resp = self
+            .transport
+            .send(&self.base_url, req)
+            .await
+            .map_err(|err| match err {
+                TransportError::LocalSocket(lse) => anyhow::Error::new(lse),
+                TransportError::Reqwest(re) => anyhow::Error::new(re),
+                other => anyhow::Error::new(other),
+            })?;
         let status = resp.status();
         let val: serde_json::Value = resp.json().await.unwrap_or_default();
         if !status.is_success() {
@@ -560,7 +691,7 @@ impl RiderClient {
     /// verified late can be behind that cursor. Each connection also repeats
     /// this rider's queued-send outcomes of the last 24 hours.
     pub async fn subscribe_events(&self, cursor: Option<&str>) -> Result<crate::EventStream> {
-        let client = Self::open_in(self.data_dir.clone(), self.base_url.clone(), &self.label)?;
+        let client = self.reopen()?;
         crate::EventStream::connect_rider(client, cursor.map(str::to_string)).await
     }
 
@@ -590,15 +721,25 @@ impl RiderClient {
         resume: Option<(&str, String)>,
     ) -> Result<reqwest::Response> {
         self.maybe_auto_refresh().await?;
-        let resp = self
-            .http
-            .get(format!("{}/rider/events", self.base_url))
+        let req_base = self.transport.request_base_url(&self.base_url);
+        let req = self
+            .transport
+            .http()
+            .get(format!("{req_base}/rider/events"))
             .query(resume.as_slice())
             .bearer_auth(&self.token)
-            .timeout(Duration::from_secs(86_400))
-            .send()
+            .timeout(Duration::from_secs(86_400));
+        let resp = self
+            .transport
+            .send(&self.base_url, req)
             .await
-            .context("GET /rider/events failed")?;
+            .map_err(|err| match err {
+                TransportError::LocalSocket(lse) => anyhow::Error::new(lse),
+                TransportError::Reqwest(re) => {
+                    anyhow::Error::new(re).context("GET /rider/events failed")
+                }
+                other => anyhow::Error::new(other).context("GET /rider/events failed"),
+            })?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();

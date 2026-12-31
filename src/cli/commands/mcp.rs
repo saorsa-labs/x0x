@@ -610,11 +610,7 @@ fn clamp_inbox_limit(args: &Value) -> u64 {
 }
 
 fn is_daemon_unreachable(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        cause
-            .downcast_ref::<reqwest::Error>()
-            .is_some_and(|e| e.is_connect() || e.is_timeout() || e.is_request())
-    })
+    x0x_client::is_transport_unreachable(err)
 }
 
 fn is_opener_daemon_down(err: &anyhow::Error) -> bool {
@@ -824,11 +820,7 @@ where
     /// A second client for the same rider, for use outside the request loop.
     fn open_separate(&mut self) -> Result<RiderClient> {
         let rc = self.get_or_open()?;
-        RiderClient::open_in(
-            rc.data_dir().to_path_buf(),
-            rc.base_url().to_string(),
-            rc.label(),
-        )
+        rc.reopen()
     }
 }
 
@@ -1305,11 +1297,7 @@ fn spawn_rider_events_task(
                     }
                 }
                 Err(err) => {
-                    if let Ok(reloaded) = RiderClient::open_in(
-                        bg_rc.data_dir().to_path_buf(),
-                        bg_rc.base_url().to_string(),
-                        bg_rc.label(),
-                    ) {
+                    if let Ok(reloaded) = bg_rc.reopen() {
                         bg_rc = reloaded;
                     }
                     let is_slot_limit = err
@@ -1375,11 +1363,7 @@ fn ensure_sse_started<F>(
         return;
     }
     if let Some(rc) = rider.client_ref() {
-        if let Ok(bg_rc) = RiderClient::open_in(
-            rc.data_dir().to_path_buf(),
-            rc.base_url().to_string(),
-            rc.label(),
-        ) {
+        if let Ok(bg_rc) = rc.reopen() {
             *sse_task = Some(spawn_rider_events_task(
                 bg_rc,
                 sse_tx.clone(),

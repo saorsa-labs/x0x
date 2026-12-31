@@ -2,10 +2,11 @@
 
 Complete REST and WebSocket reference for the `x0xd` daemon and the matching `x0x` CLI.
 
-- Default daemon base URL: `http://127.0.0.1:12700`
-- Override from the CLI with: `x0x --api 127.0.0.1:12700 ...`
-- Named instances use their own auto-discovered local API port: `x0x --name alice ...`
-- Override the daemon data directory from the CLI with: `x0x --data-dir /path/to/data ...` (global flag; takes precedence over `--name` for the data directory path, selects `api.port` and `api-token` ahead of the platform default without moving identity files under `X0X_HOME`, and takes precedence `--data-dir` > `X0X_HOME` > platform default for local data paths `harnesses/`, `named_groups.json`, and `aliases.json`; supervisor, home-directory, machine-wide, and destructive commands — `start`, `stop --for-good`, `restart`, `autostart`, `instances`, `purge`, `uninstall`, `owner unlink`, `identity rebuild-revocation-store`, `service`, `ai`, `plugin`, and `voice` — refuse `--data-dir`; static read-only inspection commands such as `routes` and `tree` do not access a data directory)
+- Local CLI, `x0x mcp`, `x0x harness`, and `x0x_client::Client` (`Instance::Default` / `Instance::Named`) transport: per-instance `0600` Unix domain socket (`<data_dir>/api.sock`) on macOS/Linux, or owner-DACL named pipe (`\\.\pipe\x0x-api-<32 hex>`) on Windows. Requests over the local socket/pipe still require the bearer token as defence in depth and count as loopback for `/health` detail, `POST /agent/user-id`, and browser pairing.
+- Loopback HTTP TCP listener (for browsers, scripts, and explicit `--api`): default `http://127.0.0.1:12700`, written to `<data_dir>/api.port`.
+- Override from the CLI to use TCP explicitly with: `x0x --api 127.0.0.1:12700 ...` (never reads the local `api-token` file; pass `X0X_API_TOKEN`)
+- Named instances use their own derived local socket/pipe (and `api.port`): `x0x --name alice ...`
+- Override the daemon data directory from the CLI with: `x0x --data-dir /path/to/data ...` (global flag; takes precedence over `--name` for the data directory path, selects `api.sock`/pipe, `api.port`, and `api-token` ahead of the platform default without moving identity files under `X0X_HOME`, and takes precedence `--data-dir` > `X0X_HOME` > platform default for local data paths `harnesses/`, `named_groups.json`, and `aliases.json`; supervisor, home-directory, machine-wide, and destructive commands — `start`, `stop --for-good`, `restart`, `autostart`, `instances`, `purge`, `uninstall`, `owner unlink`, `identity rebuild-revocation-store`, `service`, `ai`, `plugin`, and `voice` — refuse `--data-dir`; static read-only inspection commands such as `routes` and `tree` do not access a data directory). Ordinary CLI commands do not read `data_dir` from `config.toml`; pass `--data-dir` when using a custom configured directory (stop/restart handover resolves it automatically).
 
 ## Response shape
 

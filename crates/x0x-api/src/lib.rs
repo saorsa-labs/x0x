@@ -42,6 +42,9 @@ pub mod harness_workdir;
 /// Shared `/health` detail redaction rules.
 pub mod health_verdict;
 
+/// Local API socket/named-pipe endpoint derivation, directory policy, and peer checks.
+pub mod local_endpoint;
+
 /// Pure DNS-label and `[agent:|machine:]<label>.<owner>` name parser and error types.
 pub mod names;
 

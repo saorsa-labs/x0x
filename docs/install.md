@@ -130,10 +130,13 @@ Named instance `alice`:
 
 These directories may contain:
 
-- `api.port` — the daemon's bound local API address
+- `api.sock` — the daemon's `0600` local API Unix socket (macOS/Linux; Windows uses `\\.\pipe\x0x-api-<hash>`)
+- `api.port` — the daemon's bound loopback TCP API address (for browsers and `--api`)
 - `logs/x0xd.log` — the daemon log, rotated at 16 MiB (a systemd service logs to the journal instead)
 - `x0xd.log` — stderr of a daemon that the installer or macOS autostart started
 - daemon-managed state such as contacts, groups, and caches
+
+When upgrading via `cargo install` or `brew upgrade`, install matching `x0x` and `x0xd` binaries and run `x0x restart` (and `x0x --name <name> restart` for any named instances) so the running daemon serves the local API socket/pipe.
 
 ### Identity material
 
@@ -256,7 +259,7 @@ Each named instance has **two** directories. Both belong to the identity:
 | Directory (Linux) | Contents |
 |---|---|
 | `~/.x0x-alice/` | Keys: `machine.key`, `agent.key`, and `agent.cert` if present |
-| `${XDG_DATA_HOME:-~/.local/share}/x0x-alice/` | Data: `api.port`, the API token, contacts, groups, stores, history |
+| `${XDG_DATA_HOME:-~/.local/share}/x0x-alice/` | Data: `api.sock` (Unix), `api.port`, `api-token`, contacts, groups, stores, history |
 
 To back up, move or remove one instance:
 

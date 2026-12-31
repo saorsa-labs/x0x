@@ -138,7 +138,7 @@ pub(crate) fn try_lock_exclusive(file: &File) -> std::io::Result<bool> {
 /// Closing the file is not enough: a child that another thread has forked but
 /// not yet exec'd shares the descriptor and would keep the lock.
 #[cfg(unix)]
-fn unlock(file: &File) -> std::io::Result<()> {
+pub(crate) fn unlock(file: &File) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
     // SAFETY: `flock` operates on our own open fd and never invalidates it.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) } == 0 {
@@ -150,7 +150,7 @@ fn unlock(file: &File) -> std::io::Result<()> {
 
 /// The open handle is the lock, so closing it releases it.
 #[cfg(windows)]
-fn unlock(_file: &File) -> std::io::Result<()> {
+pub(crate) fn unlock(_file: &File) -> std::io::Result<()> {
     Ok(())
 }
 

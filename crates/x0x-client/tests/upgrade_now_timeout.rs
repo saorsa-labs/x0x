@@ -7,10 +7,22 @@ macro_rules! upgrade_now_timeout_regression_tests {
             use super::*;
 
             fn client(base_url: String) -> DaemonClient {
+                let http = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(30))
+                    .build()
+                    .unwrap();
+                let upgrade_http = reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(30))
+                    .build()
+                    .unwrap();
                 DaemonClient {
-                    client: reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap(),
-                    base_url, format: OutputFormat::Json,
-                    api_token: Some("owned-builder-token".into()), dump: false, instance_dir: None,
+                    transport: Transport::tcp(http, Some(Duration::from_secs(30))),
+                    upgrade_transport: Transport::tcp(upgrade_http, None),
+                    base_url,
+                    format: OutputFormat::Json,
+                    api_token: Some("owned-builder-token".into()),
+                    dump: false,
+                    instance_dir: None,
                 }
             }
 

@@ -5,9 +5,14 @@ stdio. It is part of the `x0x` CLI.
 
 The server opens no network listener. It reads JSON-RPC 2.0 requests from
 `stdin`, writes responses and push notifications to `stdout`, and talks to the
-local `x0xd` daemon over HTTP. It uses the rider token and the local ML-DSA-65
-sub-agent key of one enrolled harness. It never reads the owner `api-token`. It
-renews an expiring rider token through `POST /rider/refresh`.
+local `x0xd` daemon over its per-instance `0600` Unix socket (`api.sock`) or
+owner-DACL Windows named pipe (`\\.\pipe\x0x-api-*`). It uses the rider token
+and the local ML-DSA-65 sub-agent key of one enrolled harness. It never reads
+the owner `api-token` and refuses `--api` so local rider tokens are never sent
+over TCP to another host or port. It renews an expiring rider token through
+`POST /rider/refresh`. If the daemon restarts or has not yet switched to a
+socket-capable `x0xd`, `x0x mcp` stays up and retries transient errors while
+surfacing permanent path or security refusals.
 
 ## Prerequisites
 
@@ -49,11 +54,12 @@ claude mcp add x0x -- x0x mcp --as claude
 }
 ```
 
-- `--name <instance>` selects a named local instance: its daemon port and,
-  unless `X0X_HOME` is set, its rider data directory.
-- `--api <addr>` overrides only the daemon HTTP address. Without
-  `--name <instance>` or `X0X_HOME`, the rider credentials still come from the
-  default instance.
+- `--name <instance>` selects a named local instance: its daemon socket/pipe
+  and, unless `X0X_HOME` is set, its rider data directory.
+- `--data-dir <path>` selects an explicit daemon data directory (takes
+  precedence over `--name` and `X0X_HOME`).
+- `--api` is refused for local riders so rider tokens never leave the local
+  socket/pipe.
 
 ## Protocol versions
 

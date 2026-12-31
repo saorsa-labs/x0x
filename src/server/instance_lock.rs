@@ -39,7 +39,7 @@ use std::fmt;
 use std::fs::File;
 
 use crate::file_lock::{
-    is_locked, open_failure_means_contention, open_lock_file, try_lock_exclusive,
+    is_locked, open_failure_means_contention, open_lock_file, try_lock_exclusive, unlock,
 };
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -56,8 +56,15 @@ pub(super) const INSTANCE_LOCK_FILE: &str = "instance.lock";
 /// [`crate::server::ServerHandle`] is dropped. Process exit releases it
 /// unconditionally.
 pub struct InstanceLock {
-    /// The locked file. Underscored: merely holding it open is the guard.
-    _file: File,
+    /// The locked file. Explicitly unlocked on Unix before close so a
+    /// concurrently forked child cannot keep the `flock` alive past drop.
+    file: File,
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        let _ = unlock(&self.file);
+    }
 }
 
 impl fmt::Debug for InstanceLock {
@@ -281,7 +288,7 @@ impl InstanceLock {
             pid = std::process::id(),
             "single-instance lock acquired"
         );
-        Ok(InstanceLock { _file: file })
+        Ok(InstanceLock { file })
     }
 }
 /// Read the pid recorded by the current lock holder, best-effort.
@@ -341,6 +348,19 @@ mod tests {
         // lockfile must never block a restart.
         let second = InstanceLock::acquire(dir.path()).expect("re-acquire after drop");
         drop(second);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drop_unlocks_even_with_duplicated_fd() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = InstanceLock::acquire(dir.path()).expect("first acquire");
+        let dup = first.file.try_clone().expect("dup lock fd");
+        drop(first);
+        let second = InstanceLock::acquire(dir.path())
+            .expect("explicit unlock must release flock despite inherited fd");
+        drop(second);
+        drop(dup);
     }
 
     #[test]

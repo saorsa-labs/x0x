@@ -37,6 +37,7 @@ pub(crate) use instance_lock::InstanceLock;
 pub(crate) use instance_lock::{InstanceLockError, LockTarget};
 mod kv_change_events;
 mod legacy_store_migration;
+pub(crate) mod local_api;
 mod pairing;
 pub(crate) mod publisher_policy;
 mod report;
@@ -60,6 +61,8 @@ mod update_check;
 #[cfg(any(unix, windows))]
 pub(crate) mod upgrade_flush;
 mod upgrade_health_commit;
+#[cfg(windows)]
+pub(crate) mod windows_pipe;
 pub use update_check::run_update_check_and_report;
 mod push_bridges;
 mod w3h;
@@ -235,6 +238,27 @@ async fn finish_startup_error_inner(
             "agent shutdown also failed after startup rejection: {shutdown}"
         )),
     }
+}
+
+/// Drain the TCP HTTP server and the local API listener in parallel.
+///
+/// The combined flag is `true` only when BOTH listeners finished cleanly
+/// within their drain budgets without aborting lingering connections.
+pub(crate) async fn drain_tcp_and_local_http<F>(
+    drain_tcp: F,
+    local_api: Option<&mut local_api::LocalApi>,
+) -> (anyhow::Result<()>, bool)
+where
+    F: std::future::Future<Output = (anyhow::Result<()>, bool)>,
+{
+    let drain_local = async move {
+        match local_api {
+            Some(api) => api.drain().await,
+            None => true,
+        }
+    };
+    let ((server_result, tcp_drained), local_drained) = tokio::join!(drain_tcp, drain_local);
+    (server_result, tcp_drained && local_drained)
 }
 
 /// Drain the axum accept task with a 2 s bound. The returned result keeps
@@ -1217,6 +1241,19 @@ async fn serve_with_options_inner(
     // Drop).
     let instance_lock =
         instance_lock::InstanceLock::acquire(&config.data_dir).map_err(anyhow::Error::new)?;
+    let port_file = config.data_dir.join("api.port");
+    // Remove any leftover API advertisements immediately after taking the
+    // instance lock, before any fallible loader runs.
+    match std::fs::remove_file(&port_file) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(anyhow::Error::new(error).context("failed to clear stale api.port"));
+        }
+    }
+    if let Err(error) = local_api::clear_stale_socket(&config.data_dir) {
+        tracing::warn!(%error, "failed to clear stale api.sock");
+    }
     tracing::info!(
         version = %x0x::VERSION,
         binary = "x0xd",
@@ -2362,8 +2399,6 @@ async fn serve_with_options_inner(
         None
     };
 
-    let port_file = config.data_dir.join("api.port");
-
     let mut bg_tasks = startup_tasks;
 
     {
@@ -2709,28 +2744,6 @@ async fn serve_with_options_inner(
         ));
     }
 
-    // A previous daemon instance may have left an API advertisement behind.
-    // Remove it before any fallible causal-state loader runs so a rejected
-    // restart cannot leave clients pointing at an address this process never
-    // served.
-    match crate::w3h_inline::fs::remove_file(&port_file).await {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            let primary = anyhow::Error::new(error).context("failed to clear stale api.port");
-            return Err(finish_startup_error(
-                &exec_service,
-                &agent,
-                &state.shutdown_notify,
-                state.forward_service.as_deref(),
-                state.socks_service.as_ref(),
-                &mut bg_tasks,
-                primary,
-            )
-            .await);
-        }
-    }
-
     // A prior process may have renamed a roster replacement whose parent-dir
     // fsync then failed. Re-save the exact loaded roster and require a fresh
     // Durable outcome before any causal loader or listener can inspect it as
@@ -2819,12 +2832,36 @@ async fn serve_with_options_inner(
     // the S4 store, so a commit S4 still delivers is not served from it.
     routes::named_groups::restore_treekem_catchup_logs(&state).await;
 
+    // Bind the per-instance local API socket / named pipe just before
+    // publishing `api.port`. Accepted connections wait for the router, closing
+    // the startup gap. On bind failure, log an error and keep serving TCP so
+    // the browser and `--api` continue to work.
+    let mut local_api = match local_api::LocalApi::bind_with_retry(
+        &config.data_dir,
+        state.shutdown_notify.subscribe(),
+    )
+    .await
+    {
+        Ok(api) => Some(api),
+        Err(error) => {
+            tracing::error!(
+                error = %error,
+                data_dir = %config.data_dir.display(),
+                "Local API bind failed; serving loopback TCP only"
+            );
+            None
+        }
+    };
+
     // Publish the API port only after every fallible causal-state loader has
     // completed. A rejected sidecar therefore leaves no listener task and no
     // API advertisement, and the agent/exec loops above are explicitly torn
     // down before returning the startup error.
     if let Err(error) = crate::w3h_inline::fs::write(&port_file, actual_api_addr.to_string()).await
     {
+        if let Some(mut api) = local_api.take() {
+            api.shutdown_and_join().await;
+        }
         let primary = anyhow::Error::new(error).context("failed to write api.port");
         return Err(finish_startup_error(
             &exec_service,
@@ -4866,6 +4903,13 @@ async fn serve_with_options_inner(
     ));
 
     let app = build_api_router(&state);
+    // Before either the local socket or TCP listener can serve a request.
+    // A `/health` success cannot precede this line, so a child log can show
+    // whether SIGTERM was registered first.
+    record_startup_diagnostic("http server accepting");
+    if let Some(ref api) = local_api {
+        api.publish_router(app.clone());
+    }
 
     // Lifecycle: a CancellationToken drives library-initiated shutdown
     // (ServerHandle::shutdown / Drop). The mpsc `/shutdown` HTTP path still
@@ -4879,6 +4923,27 @@ async fn serve_with_options_inner(
     #[cfg(test)]
     let test_router = app.clone();
 
+    // Fields drop in declaration order so `local_api` always unlinks `api.sock`
+    // while the instance locks are still held, even if the supervisor future is
+    // dropped before its first poll.
+    struct InstanceGuards {
+        local_api: Option<local_api::LocalApi>,
+        _identity_lock: Option<instance_lock::InstanceLock>,
+        _instance_lock: instance_lock::InstanceLock,
+    }
+    impl Drop for InstanceGuards {
+        fn drop(&mut self) {
+            // Unlink `api.sock` while the locks are still held, and force
+            // Rust 2021 closures to capture the whole struct.
+            std::mem::drop(self.local_api.take());
+        }
+    }
+    let guards = InstanceGuards {
+        local_api,
+        _identity_lock: identity_lock,
+        _instance_lock: instance_lock,
+    };
+
     let task = spawn_built(move || async move {
         // #645: the single-instance guards live HERE, in the supervisor
         // task — not in the ServerHandle. Dropping the handle cancels this
@@ -4886,13 +4951,9 @@ async fn serve_with_options_inner(
         // draining, so an embedded caller that drops and immediately
         // re-serves the same data/identity dirs is refused rather than
         // overlapping two servers on them.
-        let _instance_lock = instance_lock;
-        let _identity_lock = identity_lock;
+        let mut guards = guards;
         let mut server_shutdown_rx = state.shutdown_notify.subscribe();
         let mut server = spawn_built(move || async move {
-            // Before the accept loop. A `/health` success cannot precede this
-            // line, so a child log can show whether SIGTERM was registered first.
-            record_startup_diagnostic("http server accepting");
             // Served with connect info so handlers can read the real peer
             // address (`ConnectInfo<SocketAddr>`) — the /health detail gate
             // decides loopback from it (David's 20 Oct 2026 ruling on
@@ -4935,10 +4996,14 @@ async fn serve_with_options_inner(
 
         let _ = state.shutdown_notify.send(true);
 
-        let (server_result, _http_drained) = match server_result {
-            Some(res) => (res, true),
-            None => drain_http_server(server).await,
+        let drain_tcp = async move {
+            match server_result {
+                Some(res) => (res, true),
+                None => drain_http_server(server).await,
+            }
         };
+        let (server_result, _http_drained) =
+            drain_tcp_and_local_http(drain_tcp, guards.local_api.as_mut()).await;
 
         // Fix C (Issue #110 Phase 2 + 2b): tear down the server-owned tasks, the
         // ExecService loops, the Agent listeners, and the QUIC node so that when
@@ -5009,6 +5074,7 @@ async fn serve_with_options_inner(
             .is_some_and(|history| history.writer_shutdown_incomplete());
 
         let _ = crate::w3h_inline::fs::remove_file(&port_file).await;
+        std::mem::drop(guards.local_api.take());
 
         // #661 r2: drop the captured AppState NOW, as the last statement,
         // instead of leaving it to generator teardown. `state` holds the

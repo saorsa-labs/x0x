@@ -25,6 +25,7 @@ $Instance = 'accept1764'
 $PeerUser = 'x0x1764peer'
 $PeerDir = 'C:\x0x-1764-peer'
 $PipePrefix = 'x0x-upgrade-flush-'
+$ApiPipePrefix = 'x0x-api-'
 
 Set-Location (Resolve-Path (Join-Path $PSScriptRoot '..\..')).ProviderPath
 New-Item -ItemType Directory -Force -Path $Evidence, $Work | Out-Null
@@ -235,18 +236,28 @@ enabled = false
     # The pipe name is sha256(lowercased canonical data root)[..16] in hex.
     $canonical = ('\\?\' + (Get-Item $dataDir).FullName).ToLowerInvariant()
     $hash = [System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes($canonical))
-    $expectedPipe = $PipePrefix + (($hash[0..15] | ForEach-Object { $_.ToString('x2') }) -join '')
+    $hashHex = ($hash[0..15] | ForEach-Object { $_.ToString('x2') }) -join ''
+    $expectedPipe = $PipePrefix + $hashHex
+    $expectedApiPipe = $ApiPipePrefix + $hashHex
     $facts.pipe_hash_input = $canonical
     $facts.pipe_expected = $expectedPipe
-    # The owner starts before api.port is written, so the pipe should already
-    # exist. Retry for 30 s anyway, so a slow start reads as slow, not absent.
-    [void](Wait-Until { @(Get-PipeNames | Where-Object { $_.StartsWith($PipePrefix) }).Count -gt 0 } 30)
+    $facts.api_pipe_expected = $expectedApiPipe
+    # The flush owner and local API pipe both bind before api.port is written.
+    # Wait for both pipes so a slow runner never races the second bind.
+    [void](Wait-Until {
+        $pipes = @(Get-PipeNames)
+        (@($pipes | Where-Object { $_.StartsWith($PipePrefix) }).Count -gt 0) -and
+        (@($pipes | Where-Object { $_.StartsWith($ApiPipePrefix) }).Count -gt 0)
+    } 30)
     $flushPipes = @(Get-PipeNames | Where-Object { $_.StartsWith($PipePrefix) })
+    $apiPipes = @(Get-PipeNames | Where-Object { $_.StartsWith($ApiPipePrefix) })
     $facts.flush_pipes = $flushPipes
+    $facts.api_pipes = $apiPipes
     $facts.x0x_pipes = @(Get-PipeNames | Where-Object { $_ -like '*x0x*' })
     $facts.x0x_pipes | Set-Content (Join-Path $Evidence 'x0x-pipes.txt')
     Write-Host "pipe hash input: $canonical"
     Write-Host "derived pipe:    $expectedPipe"
+    Write-Host "derived API pipe:$expectedApiPipe"
     Write-Host "pipes with x0x:  $($facts.x0x_pipes -join ', ')"
     $ownerLines = @(Get-Content $stdout, $stderr -ErrorAction SilentlyContinue |
             Where-Object { $_ -match 'flush|upgrade|update check|supervis' })
@@ -254,6 +265,8 @@ enabled = false
     $ownerLines | ForEach-Object { Write-Host "x0xd: $_" }
     Add-Check '1' 'the flush owner serves its named pipe at the derived name' `
         ($flushPipes.Count -eq 1 -and $flushPipes[0] -eq $expectedPipe) "expected $expectedPipe, found $($flushPipes -join ',')"
+    Add-Check '1' 'the local HTTP API serves its named pipe at the derived name' `
+        ($apiPipes -contains $expectedApiPipe) "expected $expectedApiPipe, found $($apiPipes -join ',')"
 
     # ---- Item 4: same-user client --------------------------------------------------
     $token = (Get-Content -Raw (Join-Path $dataDir 'api-token')).Trim()
@@ -313,7 +326,7 @@ enabled = false
         $peerOut = Join-Path $PeerDir 'peer-result.json'
         $peer = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
             -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$PeerDir\peer.ps1",
-                '-X0xPipe', $expectedPipe, '-ControlPipe', $controlName, '-Out', $peerOut) `
+                '-X0xPipe', $expectedPipe, '-ApiPipe', $expectedApiPipe, '-ControlPipe', $controlName, '-Out', $peerOut) `
             -Credential $credential -WorkingDirectory $PeerDir -LoadUserProfile -PassThru -Wait
         $facts.peer_exit = $peer.ExitCode
         if (Test-Path $peerOut) {
@@ -331,6 +344,8 @@ enabled = false
         ($peerIsOther -and $peerResult.control_pipe -eq 'connected') "$(if ($peerResult) { $peerResult.control_pipe })"
     Add-Check '4' 'that user is refused by the flush pipe DACL' `
         ($peerIsOther -and $peerResult.x0x_pipe -eq 'access-denied') "$(if ($peerResult) { $peerResult.x0x_pipe })"
+    Add-Check '4' 'that user is refused by the local API pipe DACL' `
+        ($peerIsOther -and $peerResult.api_pipe -eq 'access-denied') "$(if ($peerResult) { $peerResult.api_pipe })"
 
     # ---- Ordinary stop propagates through the real wrapper ------------------------
     $stop = $(try {
