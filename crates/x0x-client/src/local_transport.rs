@@ -358,6 +358,49 @@ impl LocalConnector {
     }
 }
 
+/// Disables vectored writes on [`tokio::net::UnixStream`].
+///
+/// The CLI restores `SIGPIPE` to its default disposition (#478). On Linux,
+/// `std::os::unix::net::UnixStream::write` uses `send(..., MSG_NOSIGNAL)`,
+/// while `write_vectored` calls `writev(2)` without `MSG_NOSIGNAL` and can
+/// terminate the process with `SIGPIPE` if the peer closes early.
+#[cfg(unix)]
+struct NoVectoredUnixStream(tokio::net::UnixStream);
+
+#[cfg(unix)]
+impl AsyncRead for NoVectoredUnixStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+#[cfg(unix)]
+impl AsyncWrite for NoVectoredUnixStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        false
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
 fn effective_budget(
     connect_timeout: Duration,
     deadline: Option<tokio::time::Instant>,
@@ -554,7 +597,14 @@ impl Transport {
         #[cfg(unix)]
         {
             let stream = local.connect_unix(head_deadline).await?;
-            send_over_stream(stream, base_url, req, head_deadline, body_deadline).await
+            send_over_stream(
+                NoVectoredUnixStream(stream),
+                base_url,
+                req,
+                head_deadline,
+                body_deadline,
+            )
+            .await
         }
         #[cfg(windows)]
         {
@@ -1181,6 +1231,173 @@ mod tests {
         let invalid_req: anyhow::Error =
             TransportError::InvalidRequest("invalid base URL".to_string()).into();
         assert!(!is_transport_unreachable(&invalid_req));
+    }
+
+    #[tokio::test]
+    async fn no_vectored_unix_stream_disables_vectored_writes() {
+        let (a, mut b) = tokio::net::UnixStream::pair().expect("unix pair");
+        let mut wrapped = NoVectoredUnixStream(a);
+        assert!(!AsyncWrite::is_write_vectored(&wrapped));
+
+        let bufs = [
+            io::IoSlice::new(b""),
+            io::IoSlice::new(b"hello"),
+            io::IoSlice::new(b" world"),
+        ];
+        let written =
+            std::future::poll_fn(|cx| Pin::new(&mut wrapped).poll_write_vectored(cx, &bufs))
+                .await
+                .expect("write");
+        assert_eq!(written, 5);
+
+        let mut got = [0u8; 5];
+        b.read_exact(&mut got).await.expect("read");
+        assert_eq!(&got, b"hello");
+    }
+
+    #[cfg(target_os = "linux")]
+    const CHILD_SIGPIPE_ENV: &str = "X0X_TEST_LOCAL_TRANSPORT_SIGPIPE_CHILD";
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_sigpipe_default_child_entry() {
+        if std::env::var_os(CHILD_SIGPIPE_ENV).is_none() {
+            return;
+        }
+        unsafe extern "C" {
+            fn signal(sig: std::ffi::c_int, handler: usize) -> usize;
+        }
+        const SIGPIPE: std::ffi::c_int = 13;
+        const SIG_DFL: usize = 0;
+        // SAFETY: runs only in the dedicated child process spawned by
+        // `linux_sigpipe_default_survives_early_reply_and_closed_socket`;
+        // restores the kernel default SIGPIPE disposition just like `x0x`.
+        let prev = unsafe { signal(SIGPIPE, SIG_DFL) };
+        assert_ne!(prev, usize::MAX, "failed to restore SIGPIPE to SIG_DFL");
+
+        let dir = short_tempdir();
+        let sock = dir.path().join("api.sock");
+        let listener = UnixListener::bind(&sock).expect("bind unix");
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+
+        let server = tokio::spawn(async move {
+            let early_413 = concat!(
+                "HTTP/1.1 413 Payload Too Large\r\n",
+                "Content-Type: application/json\r\n",
+                "Content-Length: 26\r\n",
+                "Connection: close\r\n",
+                "\r\n",
+                r#"{"ok":false,"error":"big"}"#,
+            );
+
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.expect("accept early reply");
+                let mut head = [0u8; 64];
+                let _ = stream.read(&mut head).await;
+                let _ = stream.write_all(early_413.as_bytes()).await;
+                drop(stream);
+            }
+
+            let (stream, _) = listener.accept().await.expect("accept immediate drop");
+            drop(stream);
+        });
+
+        let http = reqwest::Client::builder().build().expect("http");
+        let transport = Transport::local(
+            http,
+            dir.path().to_path_buf(),
+            Duration::from_secs(5),
+            Some(Duration::from_secs(5)),
+        );
+
+        let req1 = transport
+            .http()
+            .post(format!("{LOCAL_PLACEHOLDER_BASE_URL}/early-reply"))
+            .body(vec![b'x'; 4 * 1024 * 1024]);
+        match transport.send("http://127.0.0.1:12700", req1).await {
+            Ok(resp) => {
+                assert_eq!(resp.status(), 413);
+                let _ = resp.bytes().await;
+            }
+            Err(TransportError::Http(_)) => {}
+            Err(other) => panic!("unexpected error on early-reply large POST: {other:?}"),
+        }
+
+        struct ChunkedLargeBody {
+            remaining: usize,
+        }
+        impl Stream for ChunkedLargeBody {
+            type Item = Result<Bytes, io::Error>;
+
+            fn poll_next(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                if self.remaining == 0 {
+                    return Poll::Ready(None);
+                }
+                self.remaining -= 1;
+                Poll::Ready(Some(Ok(Bytes::from(vec![b'y'; 64 * 1024]))))
+            }
+        }
+        let req2 = transport
+            .http()
+            .post(format!("{LOCAL_PLACEHOLDER_BASE_URL}/early-reply"))
+            .body(reqwest::Body::wrap_stream(ChunkedLargeBody {
+                remaining: 64,
+            }));
+        match transport.send("http://127.0.0.1:12700", req2).await {
+            Ok(resp) => {
+                assert_eq!(resp.status(), 413);
+                let _ = resp.bytes().await;
+            }
+            Err(TransportError::Http(_)) => {}
+            Err(other) => panic!("unexpected error on early-reply chunked POST: {other:?}"),
+        }
+
+        let req3 = transport
+            .http()
+            .post(format!("{LOCAL_PLACEHOLDER_BASE_URL}/drop-early"))
+            .body(vec![b'z'; 4 * 1024 * 1024]);
+        let err3 = transport
+            .send("http://127.0.0.1:12700", req3)
+            .await
+            .expect_err("immediate close with no reply must fail");
+        assert!(
+            matches!(err3, TransportError::Http(_)),
+            "expected HTTP error on immediate close, got {err3:?}"
+        );
+
+        server.await.expect("server");
+        println!("X0X_SIGPIPE_CHILD_OK");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_sigpipe_default_survives_early_reply_and_closed_socket() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let exe = std::env::current_exe().expect("current test binary");
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "local_transport::tests::linux_sigpipe_default_child_entry",
+                "--nocapture",
+            ])
+            .env(CHILD_SIGPIPE_ENV, "1")
+            .output()
+            .expect("spawn child test binary");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "child died or failed under default SIGPIPE (signal={:?}):\nstdout: {stdout}\nstderr: {stderr}",
+            out.status.signal()
+        );
+        assert!(
+            stdout.contains("X0X_SIGPIPE_CHILD_OK"),
+            "child entry did not execute:\nstdout: {stdout}\nstderr: {stderr}"
+        );
     }
 }
 

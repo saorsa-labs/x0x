@@ -12,7 +12,11 @@ use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
 #[cfg(unix)]
+use std::pin::Pin;
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::extract::ConnectInfo;
@@ -35,6 +39,104 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(unix)]
 const PEER_REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(10);
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_ERROR_ACCESS_DENIED: i32 = 5;
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_PIPE_BIND_RETRY_BUDGET: Duration = Duration::from_secs(2);
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_PIPE_BIND_INITIAL_BACKOFF: Duration = Duration::from_millis(25);
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_PIPE_BIND_MAX_BACKOFF: Duration = Duration::from_millis(200);
+
+/// Disables vectored writes on [`tokio::net::UnixStream`] so Linux callers
+/// using default `SIGPIPE` stay on `send(..., MSG_NOSIGNAL)` instead of `writev(2)`.
+#[cfg(unix)]
+struct NoVectoredUnixStream(tokio::net::UnixStream);
+
+#[cfg(unix)]
+impl AsyncRead for NoVectoredUnixStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+#[cfg(unix)]
+impl AsyncWrite for NoVectoredUnixStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        false
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+/// Retry Windows `first_pipe_instance(true)` bind when `ERROR_ACCESS_DENIED` (5)
+/// occurs while an old client handle is still draining across a daemon restart.
+#[cfg_attr(not(windows), allow(dead_code))]
+async fn retry_windows_pipe_bind<T, F>(
+    mut shutdown_rx: watch::Receiver<bool>,
+    budget: Duration,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    mut try_bind: F,
+) -> io::Result<T>
+where
+    F: FnMut() -> io::Result<T>,
+{
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut backoff = initial_backoff;
+    let mut attempts: u32 = 0;
+
+    loop {
+        attempts += 1;
+        match try_bind() {
+            Ok(listener) => {
+                if attempts > 1 {
+                    tracing::info!(
+                        attempts,
+                        "Local API named pipe bind succeeded after transient ACCESS_DENIED"
+                    );
+                }
+                return Ok(listener);
+            }
+            Err(err) if err.raw_os_error() == Some(WINDOWS_ERROR_ACCESS_DENIED) => {
+                let now = tokio::time::Instant::now();
+                if now >= deadline || *shutdown_rx.borrow() {
+                    return Err(err);
+                }
+                let wait = backoff.min(deadline.saturating_duration_since(now));
+                backoff = backoff.saturating_mul(2).min(max_backoff);
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            return Err(err);
+                        }
+                    }
+                    () = tokio::time::sleep(wait) => {}
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
 
 /// Rate limiter for daemon-side untrusted-peer refusal warnings.
 #[cfg(unix)]
@@ -143,6 +245,92 @@ impl LocalApi {
         shutdown_rx: watch::Receiver<bool>,
     ) -> Result<Self, LocalSocketError> {
         Self::bind_with_drain_timeout(data_dir, shutdown_rx, DRAIN_TIMEOUT)
+    }
+
+    /// Bind the local API endpoint for `data_dir`, retrying transient Windows
+    /// `ERROR_ACCESS_DENIED` while an old client handle closes during restart.
+    /// Preserves the owner-only DACL and `first_pipe_instance(true)` on every attempt.
+    pub(crate) async fn bind_with_retry(
+        data_dir: &Path,
+        shutdown_rx: watch::Receiver<bool>,
+    ) -> Result<Self, LocalSocketError> {
+        #[cfg(windows)]
+        {
+            Self::bind_windows_with_retry(
+                data_dir,
+                shutdown_rx,
+                DRAIN_TIMEOUT,
+                WINDOWS_PIPE_BIND_RETRY_BUDGET,
+                WINDOWS_PIPE_BIND_INITIAL_BACKOFF,
+                WINDOWS_PIPE_BIND_MAX_BACKOFF,
+            )
+            .await
+        }
+        #[cfg(not(windows))]
+        {
+            Self::bind(data_dir, shutdown_rx)
+        }
+    }
+
+    #[cfg(windows)]
+    async fn bind_windows_with_retry(
+        data_dir: &Path,
+        shutdown_rx: watch::Receiver<bool>,
+        drain_timeout: Duration,
+        retry_budget: Duration,
+        initial_backoff: Duration,
+        max_backoff: Duration,
+    ) -> Result<Self, LocalSocketError> {
+        let endpoint = local_api_endpoint(data_dir)?;
+        let LocalEndpoint::Pipe(pipe_name) = &endpoint else {
+            return Err(LocalSocketError::Refused {
+                path: data_dir.to_path_buf(),
+                reason: "unexpected non-pipe local endpoint".to_string(),
+            });
+        };
+        let sid = x0x_api::local_endpoint::current_user_sid().map_err(|err| {
+            LocalSocketError::Refused {
+                path: std::path::PathBuf::from(pipe_name),
+                reason: format!("cannot read TokenUser SID: {err}"),
+            }
+        })?;
+        let sddl = x0x_api::local_endpoint::api_pipe_sddl(&sid).map_err(|err| {
+            LocalSocketError::Refused {
+                path: std::path::PathBuf::from(pipe_name),
+                reason: format!("cannot format pipe SDDL: {err}"),
+            }
+        })?;
+        let listener = retry_windows_pipe_bind(
+            shutdown_rx.clone(),
+            retry_budget,
+            initial_backoff,
+            max_backoff,
+            || super::windows_pipe::PipeListener::bind(pipe_name, &sddl),
+        )
+        .await
+        .map_err(|err| LocalSocketError::Refused {
+            path: std::path::PathBuf::from(pipe_name),
+            reason: format!("named pipe bind failed: {err}"),
+        })?;
+
+        let (router_tx, router_rx) = watch::channel(None);
+        let (local_stop_tx, local_stop_rx) = watch::channel(false);
+        let accept_task = tokio::spawn(run_windows_accept_loop(
+            listener,
+            router_rx,
+            shutdown_rx,
+            local_stop_rx,
+            drain_timeout,
+        ));
+
+        tracing::info!(endpoint = %endpoint, "Local API server listening");
+
+        Ok(Self {
+            endpoint,
+            router_tx,
+            local_stop_tx,
+            accept_task: Some(accept_task),
+        })
     }
 
     pub(crate) fn bind_with_drain_timeout(
@@ -539,7 +727,7 @@ async fn run_unix_accept_loop_with<A: UnixAccept>(
                             continue;
                         }
                         conns.spawn(serve_connection(
-                            stream,
+                            NoVectoredUnixStream(stream),
                             router_rx.clone(),
                             shutdown_rx.clone(),
                             local_stop_rx.clone(),
@@ -778,6 +966,153 @@ mod windows_tests {
             .expect("shutdown reply");
         assert_eq!(reply["ok"], true);
         assert!(api.drain().await);
+    }
+
+    #[tokio::test]
+    async fn windows_pipe_bind_with_retry_recovers_after_stale_client_closes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let canonical = std::fs::canonicalize(dir.path()).expect("canon");
+        let api_name = windows_api_pipe_name(&canonical);
+
+        let (tx1, rx1) = watch::channel(false);
+        let mut api1 = LocalApi::bind(dir.path(), rx1).expect("bind api1");
+
+        let stale_client = tokio::net::windows::named_pipe::ClientOptions::new()
+            .read(true)
+            .write(true)
+            .security_qos_flags(WINDOWS_PIPE_SECURITY_ANONYMOUS)
+            .open(&api_name)
+            .expect("open stale client");
+
+        let _ = tx1.send(true);
+        assert!(api1.drain().await);
+        drop(api1);
+
+        let (_tx_probe, rx_probe) = watch::channel(false);
+        assert!(
+            LocalApi::bind(dir.path(), rx_probe).is_err(),
+            "single-shot bind must fail while stale client handle is open"
+        );
+
+        let drop_task = tokio::spawn(async move {
+            drop(stale_client);
+        });
+
+        let (tx2, rx2) = watch::channel(false);
+        let mut api2 = LocalApi::bind_with_retry(dir.path(), rx2)
+            .await
+            .expect("bind_with_retry must recover after stale client closes");
+        drop_task.await.expect("drop task");
+
+        let (_tx3, rx3) = watch::channel(false);
+        assert!(
+            LocalApi::bind(dir.path(), rx3).is_err(),
+            "second bind on active pipe name must still fail"
+        );
+
+        let sid = current_user_sid().expect("TokenUser sid");
+        let fresh_client = tokio::net::windows::named_pipe::ClientOptions::new()
+            .read(true)
+            .write(true)
+            .security_qos_flags(WINDOWS_PIPE_SECURITY_ANONYMOUS)
+            .open(&api_name)
+            .expect("open fresh client");
+        assert!(
+            pipe_owner_is(fresh_client.as_handle(), &sid).expect("owner query"),
+            "rebound pipe owner must match TokenUser SID"
+        );
+        drop(fresh_client);
+
+        let _ = tx2.send(true);
+        assert!(api2.drain().await);
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_windows_pipe_bind_handles_transient_budget_non_denied_and_shutdown() {
+        let (_tx, rx) = watch::channel(false);
+        let attempts = AtomicUsize::new(0);
+        let val = retry_windows_pipe_bind(
+            rx,
+            WINDOWS_PIPE_BIND_RETRY_BUDGET,
+            WINDOWS_PIPE_BIND_INITIAL_BACKOFF,
+            WINDOWS_PIPE_BIND_MAX_BACKOFF,
+            || {
+                let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                if n < 3 {
+                    Err(io::Error::from_raw_os_error(WINDOWS_ERROR_ACCESS_DENIED))
+                } else {
+                    Ok(n)
+                }
+            },
+        )
+        .await
+        .expect("recovers on third attempt");
+        assert_eq!(val, 3);
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+        let (_tx, rx) = watch::channel(false);
+        let attempts = AtomicUsize::new(0);
+        let err = retry_windows_pipe_bind::<(), _>(
+            rx,
+            WINDOWS_PIPE_BIND_RETRY_BUDGET,
+            WINDOWS_PIPE_BIND_INITIAL_BACKOFF,
+            WINDOWS_PIPE_BIND_MAX_BACKOFF,
+            || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err(io::Error::from_raw_os_error(2))
+            },
+        )
+        .await
+        .expect_err("non-ACCESS_DENIED must fail");
+        assert_eq!(err.raw_os_error(), Some(2));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        let (_tx, rx) = watch::channel(false);
+        let attempts = AtomicUsize::new(0);
+        let err = retry_windows_pipe_bind::<(), _>(
+            rx,
+            WINDOWS_PIPE_BIND_RETRY_BUDGET,
+            WINDOWS_PIPE_BIND_INITIAL_BACKOFF,
+            WINDOWS_PIPE_BIND_MAX_BACKOFF,
+            || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err(io::Error::from_raw_os_error(WINDOWS_ERROR_ACCESS_DENIED))
+            },
+        )
+        .await
+        .expect_err("persistent ACCESS_DENIED must give up");
+        assert_eq!(err.raw_os_error(), Some(WINDOWS_ERROR_ACCESS_DENIED));
+        assert!(
+            attempts.load(Ordering::SeqCst) > 1,
+            "expected bounded retries before giving up"
+        );
+
+        let (tx, rx) = watch::channel(false);
+        let shutdown_task = tokio::spawn(async move {
+            let _ = tx.send(true);
+        });
+        let attempts = AtomicUsize::new(0);
+        let err = retry_windows_pipe_bind::<(), _>(
+            rx,
+            WINDOWS_PIPE_BIND_RETRY_BUDGET,
+            WINDOWS_PIPE_BIND_INITIAL_BACKOFF,
+            WINDOWS_PIPE_BIND_MAX_BACKOFF,
+            || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err(io::Error::from_raw_os_error(WINDOWS_ERROR_ACCESS_DENIED))
+            },
+        )
+        .await
+        .expect_err("shutdown must abort retry");
+        shutdown_task.await.expect("shutdown task");
+        assert_eq!(err.raw_os_error(), Some(WINDOWS_ERROR_ACCESS_DENIED));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 }
 

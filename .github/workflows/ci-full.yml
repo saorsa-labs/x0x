@@ -1485,9 +1485,11 @@ jobs:
       # lib test suite, then run the instance-lock family so the Windows
       # share-mode guard finally executes in CI.
       - name: Compile the lib test suite
+        id: lib_test_build
         run: cargo test --lib --no-run
 
       - name: Run the instance-lock suite
+        if: always() && !cancelled() && steps.lib_test_build.outcome == 'success'
         run: cargo test --lib instance_lock
 
       # #2083: x0xd runs its daemon future on an explicit 8 MiB thread, not on
@@ -1499,6 +1501,7 @@ jobs:
       # size is lost, whatever this job's RUST_MIN_STACK is. One checks that a
       # daemon-thread panic is returned as an error.
       - name: Run the daemon-runtime suite
+        if: always() && !cancelled() && steps.lib_test_build.outcome == 'success'
         run: cargo test --lib daemon_runtime
 
       # #1588: the Windows flush owner (named pipe, boot clock, record
@@ -1506,21 +1509,34 @@ jobs:
       # were compile-only. These selectors are inert: temp dirs, local pipes
       # and child `cmd` processes only, no daemon and no network.
       - name: Run the Windows flush-owner suite
+        if: always() && !cancelled() && steps.lib_test_build.outcome == 'success'
         run: cargo test --lib windows_exec_regressions
 
       - name: Run the Windows local API daemon named-pipe tests
+        if: always() && !cancelled() && steps.lib_test_build.outcome == 'success'
         run: cargo test --lib local_api
 
+      - name: Run the Windows local API handover tests
+        if: always() && !cancelled() && steps.lib_test_build.outcome == 'success'
+        run: cargo test --lib lifecycle::handover
+
       - name: Run the Windows local API client named-pipe tests
-        run: cargo test -p x0x-client --all-features local_transport
+        if: always() && !cancelled()
+        run: cargo test -p x0x-client --all-features --lib local_transport
+
+      - name: Run the Windows x0x-client event_stream tests
+        if: always() && !cancelled()
+        run: cargo test -p x0x-client --all-features --test event_stream
 
       - name: Run the upgrade journal integration tests
+        if: always() && !cancelled()
         run: cargo test --test upgrade_journal
 
       # #2352: durable private-file writes and the consent clear fsync their
       # parent directory. A read-only directory open fails on Windows with
       # os error 5. Temp dirs only, no daemon and no network.
       - name: Run the durable storage suite
+        if: always() && !cancelled() && steps.lib_test_build.outcome == 'success'
         run: cargo test --lib windows_durable_storage
 
       # #1764: process-level acceptance of the flush owner on this hosted

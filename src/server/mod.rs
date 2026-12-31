@@ -2834,18 +2834,22 @@ async fn serve_with_options_inner(
     // publishing `api.port`. Accepted connections wait for the router, closing
     // the startup gap. On bind failure, log an error and keep serving TCP so
     // the browser and `--api` continue to work.
-    let mut local_api =
-        match local_api::LocalApi::bind(&config.data_dir, state.shutdown_notify.subscribe()) {
-            Ok(api) => Some(api),
-            Err(error) => {
-                tracing::error!(
-                    error = %error,
-                    data_dir = %config.data_dir.display(),
-                    "Local API bind failed; serving loopback TCP only"
-                );
-                None
-            }
-        };
+    let mut local_api = match local_api::LocalApi::bind_with_retry(
+        &config.data_dir,
+        state.shutdown_notify.subscribe(),
+    )
+    .await
+    {
+        Ok(api) => Some(api),
+        Err(error) => {
+            tracing::error!(
+                error = %error,
+                data_dir = %config.data_dir.display(),
+                "Local API bind failed; serving loopback TCP only"
+            );
+            None
+        }
+    };
 
     // Publish the API port only after every fallible causal-state loader has
     // completed. A rejected sidecar therefore leaves no listener task and no
