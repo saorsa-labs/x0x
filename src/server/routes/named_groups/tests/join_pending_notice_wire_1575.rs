@@ -2022,6 +2022,7 @@ fn attempt_evidence_signature_verification_fails_on_its_own() -> Result<()> {
         recovery_authority_signature_b64: None,
         recovery_authority_commit: None,
         signature_b64: BASE64.encode(&raw_sig),
+        rejoin: None,
     };
     // Precondition 1: the attempt-id binding passes over THESE bytes
     // (the last check before the signature).

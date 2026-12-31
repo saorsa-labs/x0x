@@ -15969,6 +15969,7 @@ mod tests {
                 truncated: false,
                 responder_state_hash: None,
                 responder_state_revision: None,
+                rejoin_answer: None,
             },
         )
         .await;
@@ -16124,6 +16125,7 @@ mod tests {
                 truncated: false,
                 responder_state_hash: None,
                 responder_state_revision: None,
+                rejoin_answer: None,
             },
         )
         .await;

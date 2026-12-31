@@ -250,6 +250,7 @@ async fn signed_public_multi_revision_lag_converges_inner() {
             truncated,
             responder_state_hash: Some(ahead.state_hash.clone()),
             responder_state_revision: Some(ahead.state_revision),
+            rejoin_answer: None,
         };
         Box::pin(handle_treekem_catchup_response(
             &member_state,
@@ -489,6 +490,7 @@ async fn signed_public_catchup_revocation_and_relay_inner() {
         truncated: false,
         responder_state_hash: Some(ahead.state_hash.clone()),
         responder_state_revision: Some(ahead.state_revision),
+        rejoin_answer: None,
     };
     Box::pin(handle_treekem_catchup_response(
         &lagging_state,

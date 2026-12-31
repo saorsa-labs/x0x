@@ -6830,6 +6830,7 @@ mod daemon_tests {
                 missing_prev_state_hash: None,
                 target_member_id: None,
                 limit: 64,
+                rejoin_query: None,
             },
         )
         .await;
@@ -12813,6 +12814,7 @@ mod daemon_tests {
                 missing_prev_state_hash: None,
                 target_member_id: None,
                 limit: 64,
+                rejoin_query: None,
             },
         )
         .await;

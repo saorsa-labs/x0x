@@ -122,6 +122,7 @@ fn truncated_page(group_id: &str, event: NamedGroupMetadataEvent) -> TreeKemCatc
         truncated: true,
         responder_state_hash: Some("fork-head".to_string()),
         responder_state_revision: None,
+        rejoin_answer: None,
     }
 }
 
@@ -135,6 +136,7 @@ fn terminal_page(group_id: &str, events: Vec<NamedGroupMetadataEvent>) -> TreeKe
         truncated: false,
         responder_state_hash: Some("terminal-head".to_string()),
         responder_state_revision: None,
+        rejoin_answer: None,
     }
 }
 
@@ -2874,10 +2876,12 @@ async fn a_key_package_reply_no_longer_skips_the_armed_sender_in_the_rearm_pass(
             recovery_authority_signature_b64: None,
             recovery_authority_commit: None,
             signature_b64: String::new(),
+            rejoin: None,
         }],
         truncated: false,
         responder_state_hash: Some("kp-reply-head".to_string()),
         responder_state_revision: None,
+        rejoin_answer: None,
     };
     handle_treekem_catchup_response(
         &state,

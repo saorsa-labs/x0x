@@ -55,6 +55,7 @@ async fn a_slow_page_send_does_not_hold_the_catchup_listener() -> Result<()> {
         missing_prev_state_hash: None,
         target_member_id: None,
         limit: TREEKEM_CATCHUP_RESPONSE_EVENT_CAP,
+        rejoin_query: None,
     })?;
     let step = tokio::time::timeout(
         STEP,
@@ -90,6 +91,7 @@ async fn a_slow_page_send_does_not_hold_the_catchup_listener() -> Result<()> {
         truncated: false,
         responder_state_hash: Some(String::new()),
         responder_state_revision: None,
+        rejoin_answer: None,
     })?;
     let next = tokio::time::timeout(
         STEP,

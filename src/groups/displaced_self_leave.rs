@@ -81,7 +81,7 @@ fn leaver_continuously_active_from(
         })
 }
 
-fn within_displaced_self_leave_age_bound(committed_at: u64, now_ms: u64) -> bool {
+pub(crate) fn within_displaced_self_leave_age_bound(committed_at: u64, now_ms: u64) -> bool {
     now_ms.saturating_sub(committed_at) <= DISPLACED_SELF_LEAVE_MAX_AGE_MS
         && committed_at <= now_ms.saturating_add(DISPLACED_SELF_LEAVE_MAX_FUTURE_SKEW_MS)
 }

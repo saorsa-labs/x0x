@@ -1494,7 +1494,8 @@ pub(in crate::server) async fn admit_public_group_bootstrap(
         }
     };
     let local_agent_hex = hex::encode(state.agent.agent_id().as_bytes());
-    let group = *bootstrap.group;
+    let mut group = *bootstrap.group;
+    group.member_rejoins.clear();
     if sender_blocked {
         tracing::debug!(
             sender = %LogHexId::agent(&sender_hex),

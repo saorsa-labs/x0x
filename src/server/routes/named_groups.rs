@@ -23,6 +23,11 @@ pub(in crate::server) use left_group_sweep::{run_left_group_sweeper, LeftGroupCl
 mod listener_lifecycle;
 pub(in crate::server) use key_republish::republish_outstanding_keyless_seats;
 pub(in crate::server) use key_republish::PendingKeyRepublish;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the routes that use this module follow")
+)]
+mod rejoin;
 mod revocation_eviction;
 pub(in crate::server) use revocation_eviction::rebind::rebind_member_certificate;
 mod seat_cert_fetch;
@@ -2436,6 +2441,16 @@ pub(in crate::server) struct TreeKemCatchupRequest {
     #[serde(default)]
     target_member_id: Option<String>,
     limit: usize,
+    /// FOR ENGINEER: additive wire change W2 (signed rejoin, #2986). One
+    /// question: `status`, `go_ahead` or `withdraw`. Both cursors are then
+    /// `u64::MAX`, so an old peer, which ignores this field, serves no
+    /// events.
+    #[serde(
+        default,
+        deserialize_with = "rejoin::wire::lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    rejoin_query: Option<rejoin::wire::RejoinQuery>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2471,6 +2486,16 @@ pub(in crate::server) struct TreeKemCatchupResponse {
     /// conflicting-head evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     responder_state_revision: Option<u64>,
+    /// FOR ENGINEER: additive wire change W2 (signed rejoin, #2986). The
+    /// answer to a `rejoin_query`, which a node that has left the group may
+    /// also send, or an unsolicited `stored`, `ended` or `refused`. `events`
+    /// is empty: a removed agent's own removal event rides in `refused`.
+    #[serde(
+        default,
+        deserialize_with = "rejoin::wire::lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    rejoin_answer: Option<rejoin::wire::RejoinAnswer>,
 }
 
 /// Authenticated direct-channel bootstrap for a newly-added member of a
@@ -2659,6 +2684,16 @@ pub(in crate::server) enum JoinResultMessage {
         member_agent_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         display_name: Option<String>,
+        /// FOR ENGINEER: additive wire change W1 (signed rejoin, #2986). The
+        /// member's signed statement that it rejoined after its own earlier
+        /// leaves. Absent when the member has no saved leave. An old peer
+        /// ignores it and handles the join as before.
+        #[serde(
+            default,
+            deserialize_with = "rejoin::wire::lenient",
+            skip_serializing_if = "Option::is_none"
+        )]
+        rejoin: Option<rejoin::wire::JoinRejoin>,
     },
 }
 
@@ -4363,6 +4398,16 @@ pub(in crate::server) enum NamedGroupMetadataEvent {
         recovery_authority_commit: Option<x0x::groups::GroupStateCommit>,
         /// Base64 ML-DSA-65 signature over `canonical_member_joined_bytes`.
         signature_b64: String,
+        /// FOR ENGINEER: additive wire change W1 (signed rejoin, #2986), the
+        /// same field as on `OpenJoinRequest`. It carries its own signature,
+        /// so the bytes that `signature_b64` covers do not change. It counts
+        /// only when the authenticated sender is the member itself.
+        #[serde(
+            default,
+            deserialize_with = "rejoin::wire::lenient",
+            skip_serializing_if = "Option::is_none"
+        )]
+        rejoin: Option<rejoin::wire::JoinRejoin>,
     },
     /// Phase D.2 (fixed): Cross-daemon delivery of the group's shared secret,
     /// sealed with ML-KEM-768 to the recipient's published public key.
@@ -7366,6 +7411,7 @@ pub(in crate::server) fn signed_public_bootstrap_snapshot(
     group.minted_delegations.clear();
     group.stub_delegated_authority = None;
     group.downgrade_quarantined = false;
+    group.member_rejoins.clear();
     group.join_requests.clear();
     group.shared_secret = None;
     group.secret_epoch = 0;
@@ -15283,6 +15329,7 @@ async fn request_treekem_catchup_for_gap(
             missing_prev_state_hash: commit.prev_state_hash.clone(),
             target_member_id: None,
             limit: TREEKEM_CATCHUP_RESPONSE_EVENT_CAP,
+            rejoin_query: None,
         };
         let payload = match serde_json::to_vec(&request) {
             Ok(payload) => payload,
@@ -16552,6 +16599,7 @@ async fn member_keyed_treekem_catchup_response(
         truncated: false,
         responder_state_hash: None,
         responder_state_revision: None,
+        rejoin_answer: None,
     })
 }
 
@@ -17159,6 +17207,7 @@ pub(in crate::server) async fn handle_treekem_catchup_request(
         truncated,
         responder_state_hash: saved_head,
         responder_state_revision: saved_revision,
+        rejoin_answer: None,
     };
     let payload = match serde_json::to_vec(&response) {
         Ok(payload) => payload,
@@ -19306,6 +19355,7 @@ async fn request_treekem_catchup_page(
         missing_prev_state_hash: None,
         target_member_id: None,
         limit: TREEKEM_CATCHUP_RESPONSE_EVENT_CAP,
+        rejoin_query: None,
     };
     let payload = match serde_json::to_vec(&request) {
         Ok(payload) => payload,
@@ -20603,6 +20653,7 @@ async fn request_member_key_package_catchup(
             missing_prev_state_hash: None,
             target_member_id: Some(member_agent_id.to_string()),
             limit: TREEKEM_CATCHUP_RESPONSE_EVENT_CAP,
+            rejoin_query: None,
         };
         let payload = match serde_json::to_vec(&request) {
             Ok(payload) => payload,
@@ -26045,6 +26096,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                         recovery_authority_signature_b64: None,
                         recovery_authority_commit: None,
                         signature_b64: signature_b64.clone(),
+                        rejoin: None,
                     });
             let mut treekem_epoch = None;
             let mut treekem_commit = None;
@@ -27106,6 +27158,7 @@ pub(in crate::server) async fn create_named_group(
                     recovery_authority_signature_b64: None,
                     recovery_authority_commit: None,
                     signature_b64: String::new(),
+                    rejoin: None,
                 };
                 let Some(binding) =
                     treekem_recovery_security_binding(tk.epoch(), &creator_recovery_original)
@@ -31520,6 +31573,7 @@ fn build_signed_member_joined_resend(
                 recovery_authority_signature_b64: None,
                 recovery_authority_commit: None,
                 signature_b64,
+                rejoin: None,
             };
             match serde_json::to_vec(&event) {
                 Ok(payload) => Some(MemberJoinedResend {
@@ -32383,6 +32437,7 @@ pub(in crate::server) async fn open_join_named_group(
         group_id: stable_group_id.clone(),
         member_agent_id: local_hex,
         display_name,
+        rejoin: None,
     };
     let Ok(payload) = serde_json::to_vec(&dm) else {
         clear_pending_open_join(&state, &stable_group_id, authority);
@@ -34541,6 +34596,7 @@ async fn add_treekem_named_group_member(
         recovery_authority_signature_b64: None,
         recovery_authority_commit: None,
         signature_b64: String::new(),
+        rejoin: None,
     };
     next.set_member_treekem_key_package(&agent_hex, kp_b64.clone());
     if let Some(cert) = owner_certified_admission.clone() {
@@ -45558,6 +45614,7 @@ async fn approve_treekem_join_request(
         recovery_authority_signature_b64: None,
         recovery_authority_commit: None,
         signature_b64: String::new(),
+        rejoin: None,
     };
     next.set_member_treekem_key_package(&requester_hex, BASE64.encode(&kp_bytes));
     next.secret_epoch = treekem_epoch;
@@ -55601,6 +55658,7 @@ fn legacy_safe_placeholder(info: &x0x::groups::GroupInfo) -> x0x::groups::GroupI
     placeholder.issued_invite_secrets = std::collections::HashSet::new();
     placeholder.issued_invites = std::collections::HashMap::new();
     placeholder.commit_log = Vec::new();
+    placeholder.member_rejoins = BTreeMap::new();
     placeholder.home = None;
     placeholder
 }
@@ -56694,6 +56752,7 @@ async fn refire_pending_join_volley(
             recovery_authority_signature_b64: None,
             recovery_authority_commit: None,
             signature_b64: BASE64.encode(sig.as_bytes()),
+            rejoin: None,
         },
         Err(e) => {
             tracing::warn!(group_id = %group_id_hex, "pending-join refire: sign failed: {e:?}");
@@ -60913,6 +60972,7 @@ pub(in crate::server) async fn dispatch_join_result_message(
             group_id,
             member_agent_id,
             display_name,
+            rejoin: _,
         } => {
             if !verified {
                 tracing::debug!(
@@ -66193,6 +66253,7 @@ pub(in crate::server) mod tests {
                 signature_b64: BASE64.encode(sig.as_bytes()),
 
                 certificate_b64: None,
+                rejoin: None,
             };
             let stored = MemberJoinedResend {
                 metadata_topic: "t9b-topic".into(),
@@ -66354,6 +66415,7 @@ pub(in crate::server) mod tests {
                     signature_b64: BASE64.encode(sig.as_bytes()),
 
                     certificate_b64: None,
+                    rejoin: None,
                 },
                 sender_id,
             )
@@ -72328,6 +72390,7 @@ pub(in crate::server) mod tests {
             recovery_authority_commit: None,
             signature_b64: BASE64.encode(signature.as_bytes()),
             certificate_b64: None,
+            rejoin: None,
         };
 
         // Park a role update for the joiner BEFORE they land.
@@ -77166,6 +77229,7 @@ pub(in crate::server) mod tests {
             signature_b64: BASE64.encode(signature.as_bytes()),
 
             certificate_b64: None,
+            rejoin: None,
         };
         let (recovery_commit, retained_commit) = {
             let groups = state.named_groups.read().await;
@@ -77342,6 +77406,7 @@ pub(in crate::server) mod tests {
             recovery_authority_signature_b64: None,
             recovery_authority_commit: None,
             signature_b64: BASE64.encode(signature.as_bytes()),
+            rejoin: None,
         };
         Ok((member_id, member_hex, member_public_key_b64, event))
     }
@@ -77604,6 +77669,7 @@ pub(in crate::server) mod tests {
             recovery_authority_signature_b64: None,
             recovery_authority_commit: None,
             signature_b64: BASE64.encode(signature.as_bytes()),
+            rejoin: None,
         };
         let result = apply_named_group_metadata_event(&state, event, banned_id, true, None).await;
         assert!(
@@ -81786,6 +81852,7 @@ pub(in crate::server) mod tests {
             missing_prev_state_hash: Some("state-2".to_string()),
             target_member_id: None,
             limit: 8,
+            rejoin_query: None,
         };
         let encoded = serde_json::to_value(&request).expect("catch-up request serializes");
         assert_eq!(encoded["message_type"], "treekem_catchup_request");
@@ -81797,6 +81864,7 @@ pub(in crate::server) mod tests {
             truncated: false,
             responder_state_hash: None,
             responder_state_revision: None,
+            rejoin_answer: None,
         };
         let encoded = serde_json::to_value(&response).expect("catch-up response serializes");
         assert_eq!(encoded["message_type"], "treekem_catchup_response");
@@ -82819,6 +82887,7 @@ pub(in crate::server) mod tests {
             signature_b64: "sig".to_string(),
 
             certificate_b64: None,
+            rejoin: None,
         };
         let (key, _) = member_joined_kp_cache_entry(&with_kp).expect("kp-bearing event extracted");
         assert_eq!(key, join_result_key(&group_id, &member));
@@ -82889,6 +82958,7 @@ pub(in crate::server) mod tests {
             missing_prev_state_hash: None,
             target_member_id: Some(fixture.member_hex.clone()),
             limit: TREEKEM_CATCHUP_RESPONSE_EVENT_CAP,
+            rejoin_query: None,
         };
         let log_keys = vec![fixture.group_id.clone(), fixture.stable_group_id.clone()];
         let response = member_keyed_treekem_catchup_response(&restarted, &log_keys, &request)
@@ -82993,6 +83063,7 @@ pub(in crate::server) mod tests {
                 recovery_authority_signature_b64: None,
                 recovery_authority_commit: None,
                 signature_b64: BASE64.encode(vec![0xcdu8; 64]),
+                rejoin: None,
             },
             _ => unreachable!("fixture is MemberJoined"),
         };
@@ -83054,6 +83125,7 @@ pub(in crate::server) mod tests {
                 signature_b64,
 
                 certificate_b64: None,
+                rejoin: None,
             },
             _ => unreachable!("fixture is MemberJoined"),
         };
@@ -83130,6 +83202,7 @@ pub(in crate::server) mod tests {
                 recovery_authority_signature_b64: None,
                 recovery_authority_commit: None,
                 signature_b64,
+                rejoin: None,
             },
             _ => unreachable!("fixture is MemberJoined"),
         };
@@ -83397,6 +83470,7 @@ pub(in crate::server) mod tests {
             missing_prev_state_hash: None,
             target_member_id: Some(member_hex.clone()),
             limit: TREEKEM_CATCHUP_RESPONSE_EVENT_CAP,
+            rejoin_query: None,
         };
         let log_keys = vec![group_id.clone(), stable_group_id.clone()];
         let response = member_keyed_treekem_catchup_response(&restarted, &log_keys, &request)
@@ -83619,6 +83693,7 @@ pub(in crate::server) mod tests {
             missing_prev_state_hash: None,
             target_member_id: Some(member_hex.clone()),
             limit: TREEKEM_CATCHUP_RESPONSE_EVENT_CAP,
+            rejoin_query: None,
         };
         let log_keys = vec![group_id.clone(), stable_group_id];
         let response = member_keyed_treekem_catchup_response(&w_state, &log_keys, &request)
@@ -83977,6 +84052,7 @@ pub(in crate::server) mod tests {
                 recovery_authority_signature_b64: None,
                 recovery_authority_commit: None,
                 signature_b64: BASE64.encode(vec![0xcdu8; 64]),
+                rejoin: None,
             },
             _ => unreachable!("fixture is MemberJoined"),
         };
@@ -84050,6 +84126,7 @@ pub(in crate::server) mod tests {
                     signature_b64: BASE64.encode(sig.as_bytes()),
 
                     certificate_b64: None,
+                    rejoin: None,
                 }
             }
             _ => unreachable!("fixture is MemberJoined"),
@@ -84109,6 +84186,7 @@ pub(in crate::server) mod tests {
                 recovery_authority_signature_b64: None,
                 recovery_authority_commit: None,
                 signature_b64,
+                rejoin: None,
             },
             _ => unreachable!("fixture is MemberJoined"),
         };
@@ -84861,6 +84939,7 @@ pub(in crate::server) mod tests {
             signature_b64: BASE64.encode(signature.as_bytes()),
 
             certificate_b64: None,
+            rejoin: None,
         };
         let _ = apply_named_group_metadata_event(state, later_join, later_id, true, None).await;
 
@@ -85003,6 +85082,7 @@ pub(in crate::server) mod tests {
             truncated: false,
             responder_state_hash: None,
             responder_state_revision: None,
+            rejoin_answer: None,
         };
 
         // Negative control: the roster commits other bytes for the seat.
@@ -85078,6 +85158,7 @@ pub(in crate::server) mod tests {
             truncated: false,
             responder_state_hash: None,
             responder_state_revision: None,
+            rejoin_answer: None,
         };
         let unauthorized = x0x::identity::AgentKeypair::generate()?;
         handle_treekem_catchup_response(
@@ -85520,6 +85601,7 @@ pub(in crate::server) mod tests {
             signature_b64: BASE64.encode(signature.as_bytes()),
 
             certificate_b64: None,
+            rejoin: None,
         };
         Ok((join_result_key(group_id, &member_hex), event))
     }
@@ -86280,6 +86362,7 @@ pub(in crate::server) mod tests {
                 signature_b64: BASE64.encode(sig.as_bytes()),
 
                 certificate_b64: None,
+                rejoin: None,
             })
         }
 

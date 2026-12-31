@@ -124,6 +124,7 @@ async fn serve_one_catchup_page(
         missing_prev_state_hash: None,
         target_member_id: None,
         limit: TREEKEM_CATCHUP_RESPONSE_EVENT_CAP,
+        rejoin_query: None,
     };
     authority
         .named_group_test_recorders

@@ -164,6 +164,7 @@ async fn a_next_page_ask_to_a_sender_revoked_mid_handler_is_not_sent() -> Result
                 truncated: true,
                 responder_state_hash: Some("next-head".to_string()),
                 responder_state_revision: None,
+                rejoin_answer: None,
             },
         )
         .await;
@@ -234,6 +235,7 @@ async fn a_page_serve_to_a_requester_revoked_mid_handler_writes_nothing() -> Res
         missing_prev_state_hash: None,
         target_member_id: None,
         limit: TREEKEM_CATCHUP_RESPONSE_EVENT_CAP,
+        rejoin_query: None,
     };
 
     // CONTROL: the clean requester's page leaves for its machine.

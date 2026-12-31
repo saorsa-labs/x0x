@@ -11254,6 +11254,7 @@ pub(super) mod tests {
                 truncated: false,
                 responder_state_hash: Some(expected_head),
                 responder_state_revision: Some(0),
+                rejoin_answer: None,
             },
         )
         .await;

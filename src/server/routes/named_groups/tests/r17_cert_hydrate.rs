@@ -118,6 +118,7 @@ fn member_joined(group_key: &str, member_hex: &str, inviter_hex: &str) -> NamedG
         recovery_authority_public_key_b64: None,
         recovery_authority_signature_b64: None,
         recovery_authority_commit: None,
+        rejoin: None,
     }
 }
 
