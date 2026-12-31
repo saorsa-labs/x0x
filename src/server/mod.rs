@@ -6917,7 +6917,7 @@ fn parse_machine_id_set(
     Ok(set)
 }
 
-fn validate_plane_admission_config(
+pub fn validate_plane_admission_config(
     config: &DaemonConfig,
     network_id: Option<&str>,
 ) -> anyhow::Result<(

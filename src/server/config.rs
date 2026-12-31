@@ -182,7 +182,13 @@ pub fn warn_ignored_keys(ignored: &[String]) {
 /// whose `network_id` sits under `[gossip]` silently joins prod. That is how
 /// the testnet ran on `x0x.prod`. A plane key anywhere but the top level is
 /// therefore fatal at startup and in `--check`, not warn-only.
-pub const PLANE_KEYS: &[&str] = &["network_id", "mdns_enabled"];
+pub const PLANE_KEYS: &[&str] = &[
+    "inbound_allowlist",
+    "mdns_enabled",
+    "network_id",
+    "pinned_bootstrap_peers",
+    "require_plane_hello",
+];
 
 /// Everything the loader found wrong with a daemon config (N7).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -810,6 +816,27 @@ enabled = false
             let fae = cfg.plugins.fae.expect("plugins.fae parsed");
             assert!(fae.enabled);
             assert_eq!(fae.wake_word, "hey fae");
+        }
+    }
+
+    #[test]
+    fn issue2528_misplaced_plane_admission_keys_are_fatal() {
+        for key in [
+            "inbound_allowlist = []",
+            "pinned_bootstrap_peers = []",
+            "require_plane_hello = true",
+        ] {
+            for section in ["gossip", "network"] {
+                let src = format!("[{section}]\n{key}\n");
+                let (_, findings) = analyze(&src).expect("analyze parses");
+                let err = findings
+                    .plane_error()
+                    .expect("misplaced plane admission key must be fatal");
+                assert!(
+                    err.contains(section),
+                    "expected section `{section}` in error: {err}"
+                );
+            }
         }
     }
 }

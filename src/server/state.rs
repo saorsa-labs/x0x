@@ -548,8 +548,9 @@ pub struct DaemonConfig {
     ///
     /// Requires a non-empty `network_id`. When `true`, peers that do not send a
     /// matching plane hello within the grace window are never promoted to
-    /// legacy-cleared, are disconnected with `PolicyRejection`, and cannot
-    /// exchange direct messages (`0x10`/`0x11`) until cleared.
+    /// legacy-cleared, receive a plain disconnect (no permanent
+    /// `PolicyRejection` ban), and cannot exchange direct messages (`0x10`/`0x11`)
+    /// until cleared.
     #[serde(default)]
     pub require_plane_hello: bool,
 

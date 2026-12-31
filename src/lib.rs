@@ -23305,7 +23305,7 @@ impl Agent {
                         let d = tokio::select! {
                             biased;
                             () = s.cancelled() => return Err(a),
-                            d = timeout(CONNECT_TIMEOUT, n.connect_addr(a)) => d,
+                            d = timeout(CONNECT_TIMEOUT, n.connect_bootstrap_addr(a)) => d,
                         };
                         match d {
                             Ok(Ok(pid)) => Ok((a, pid)),
@@ -23349,7 +23349,7 @@ impl Agent {
                         let d = tokio::select! {
                             biased;
                             () = s.cancelled() => return Err(a),
-                            d = timeout(CONNECT_TIMEOUT, n.connect_addr(a)) => d,
+                            d = timeout(CONNECT_TIMEOUT, n.connect_bootstrap_addr(a)) => d,
                         };
                         match d {
                             Ok(Ok(pid)) => Ok((a, pid)),
@@ -23386,7 +23386,7 @@ impl Agent {
                 let d = tokio::select! {
                     biased;
                     () = stop.cancelled() => return Err(vec![a]),
-                    d = timeout(CONNECT_TIMEOUT, net.connect_addr(a)) => d,
+                    d = timeout(CONNECT_TIMEOUT, net.connect_bootstrap_addr(a)) => d,
                 };
                 match d {
                     Ok(Ok(pid)) => Ok((a, pid)),
