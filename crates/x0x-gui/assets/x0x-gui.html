@@ -1014,7 +1014,7 @@ function signOut(){
 // retries.
 function readOwnerToken(){try{return sessionStorage.getItem('x0x_owner_token')||''}catch(e){return ''}}
 let OWNER_TOKEN=readOwnerToken();
-function durableRequired(r){return !!(r&&r._http_status===403&&String(r.error||'').indexOf('durable')!==-1)}
+function durableRequired(r){return !!(r&&r._http_status===403&&(r.reason==='durable_token_required'||String(r.error||'').indexOf('durable')!==-1))}
 function forgetRejectedOwnerToken(token,r){
   if(!token||!r||(r._http_status!==401&&!durableRequired(r)))return false;
   // An older request must not erase a token entered while it was in flight.
@@ -7984,7 +7984,7 @@ async function nagRequestAccess(gid){
   nagRenderDiscoverList();
   try{
     const r=await api('/groups/'+encSeg(gid)+'/requests',{method:'POST',body:JSON.stringify({})});
-    if(r && r.ok){nagDiscover.reqStatus[gid]={kind:'submitted'}}
+    if(r && r.ok){nagDiscover.reqStatus[gid]={kind:'submitted',requestId:r.request_id||null}}
     else{nagDiscover.reqStatus[gid]={kind:'failed',msg:(r&&r.error)||'unknown'}}
   }catch(e){nagDiscover.reqStatus[gid]={kind:'failed',msg:e.message||'network error'}}
   nagRenderDiscoverList();
@@ -8600,17 +8600,33 @@ function confirmLeaveSpace(gid){
   if(!confirm('Leave the space "'+spaceDisplayName(gid)+'"?'))return;
   return leaveSpace(gid);
 }
-function confirmCancelJoin(gid){
+async function confirmCancelJoin(gid){
   if(!confirm('Cancel and remove the pending space "'+spaceDisplayName(gid)+'"?'))return;
+  const req=nagDiscover.reqStatus[gid];
+  if(req&&req.requestId){
+    try{await api('/groups/'+encSeg(gid)+'/requests/'+encSeg(req.requestId),{method:'DELETE'})}catch(e){}
+  }
   return leaveSpace(gid);
 }
 
 async function leaveSpace(gid){
-  const r=await api('/groups/'+gid,{method:'DELETE'});
+  const r=await ownerApi('/groups/'+encSeg(gid),{method:'DELETE'});
+  if(!r||!r.ok||r._http_ok===false){
+    toast('Could not leave space: '+apiError(r),'error');
+    return;
+  }
+  delete nagDiscover.reqStatus[gid];
   hideDetail();
   // #369: a sole-member leave IS a deletion — say so instead of "Left space".
-  const deleted=r&&typeof r==='object'&&r.deleted!==undefined;
-  toast(deleted?'Space deleted':'Left space','info');
+  const deleted=r.deleted!==undefined;
+  let msg='Left space';
+  if(deleted){msg='Space deleted'}
+  else if(r.forgotten){
+    msg=r.pending_request_open
+      ?'Removed from this device — join request was not cancelled and an admin can still approve it'
+      :'Removed from this device';
+  }
+  toast(msg,'info');
   await pollGroups();
   navigate('home');
 }

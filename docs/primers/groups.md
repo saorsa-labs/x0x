@@ -254,10 +254,17 @@ x0x group members <group_id>
 x0x group add-member <group_id> <agent_id> --display-name "Worker"
 x0x group remove-member <group_id> <agent_id>
 
-# Change your display name or leave
+# Change your display name or leave (or forget a non-member Space locally)
 x0x group set-name <group_id> "Worker-1"
 x0x group leave <group_id>
 ```
+
+If this daemon stores a Space where your local agent is not an active member
+(for example, absent from the roster, removed, banned, or pending), `x0x group
+leave <group_id>` with the durable API token forgets the Space on this daemon
+only without sending anything to the group. Retained KV store and task-list
+files remain on disk as with an ordinary leave; remove them with
+`x0x store delete` and `x0x tasks delete`.
 
 REST:
 

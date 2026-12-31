@@ -152,9 +152,12 @@ Auth-class labels used throughout this reference:
 **#446 resolution notes:** `POST /announce` without
 `include_user_identity` and without `withdraw_consent`, and `PATCH /groups/:id` on ordinary
  (non-Home) groups stay bearer — no credential or capability is
-involved. `DELETE /groups/:id` requires **active membership** for any
-group (self-leave is its purpose; a non-member cannot delete the local
-view of a foreign group). The GUI prompts for the durable token (kept
+involved. For a **session token**, `DELETE /groups/:id` still requires **active
+membership** (`403` `durable_token_required` otherwise, keeping #446 intact);
+with the **durable API token**, `DELETE /groups/:id` on a stored Space where
+this daemon is not an active member forgets the Space locally (`200` with
+`"forgotten": true, "local_only": true`) without sending anything to the group
+(#2935). The GUI prompts for the durable token (kept
 in tab-scoped `sessionStorage`, never a URL) the first time an
 owner-act surface is used from a session.
 
@@ -2367,7 +2370,7 @@ not replay them. `group_id` is the stable group id; on raw MLS events
 | `group.epoch_changed` | `group_id`, `secure_plane`, `secret_epoch`, `keys_state` (`ready` or `awaiting_keys`) | The group's secret epoch changes |
 | `group.join_request_outcome` | `group_id`, `mls_group_id`, `request_id`, `outcome` (`approved`, `rejected` or `refused`), `reason`, `retryable` | This daemon's own join request is resolved. `reason` is non-null only for `refused` |
 | `group.member_changed` | `group_id`, `action` (`added`, `removed`, `banned`, `unbanned`, `role_changed` or `reseated`), `agent_id`, `state_revision`, `roster_revision`, `role?`, `old_role?`, `origin?`, `invite_id?`, `inviter?` | A member's seat or role changes. `origin: "invite"`, `invite_id` (a BLAKE3 hash, never the invite secret) and `inviter` are present when an invite caused the add |
-| `group.updated` | `group_id`, `kind`, `state_revision`, and by `kind`: `metadata` has `name`, `description`; `policy` has `policy`, `policy_revision`; `withdrawn` has `withdrawn`; `quarantined` and `quarantine_cleared` have `fork_quarantined` | Group metadata, policy, withdrawal or fork quarantine changes |
+| `group.updated` | `group_id`, `kind`, `state_revision`, and by `kind`: `metadata` has `name`, `description`; `policy` has `policy`, `policy_revision`; `withdrawn` has `withdrawn`; `quarantined` and `quarantine_cleared` have `fork_quarantined`; `forgotten` has `forgotten`, `local_only` | Group metadata, policy, withdrawal, fork quarantine, or local non-member forget changes (durable-token streams and webhooks receive `forgotten`; session streams do not) |
 
 The durable owner token receives every event. For a browser session token
 `/events`, `/ws` and `/ws/direct` apply the read rules of the matching `GET
@@ -3314,7 +3317,7 @@ For encrypted messaging, create a named group with confidentiality
 | POST | `/groups/:id/secure/decrypt` | `x0x group secure-decrypt <group_id>` | Decrypt content with the group's shared secret (member-only, epoch must match) |
 | POST | `/groups/:id/secure/reseal` | `x0x group secure-reseal <group_id>` | Re-seal the current group shared secret to a named recipient (`SecureShareDelivered`-format envelope). The envelope is returned to the caller; this call delivers and installs nothing. A #1578 keyless survivor's hold ends only when a sealed share of the held epoch, or a later one, is delivered and installs on it — the S4 delivery's own re-seal (after the seat leaves and re-joins with a verified KEM binding) or the next rotation do that on their own |
 | POST | `/groups/secure/open-envelope` | `x0x group secure-open-envelope` | Open a `SecureShareDelivered` envelope with this daemon's KEM key. Requires the durable owner API token; session and rider credentials receive typed `403` before JSON parsing |
-| DELETE | `/groups/:id` | `x0x group leave <group_id>` | Leave the group by self-removing, for any rank. A sole-member leave deletes the group (`{"ok":true,"deleted":...}`); otherwise the last admin is blocked — promote another admin first or use `x0x group delete` |
+| DELETE | `/groups/:id` | `x0x group leave <group_id>` | Leave the group by self-removing, for any rank. A sole-member leave deletes the group (`{"ok":true,"deleted":...}`); otherwise the last admin is blocked — promote another admin first or use `x0x group delete`. When this daemon is not an active member of a stored Space, the durable API token forgets it locally (`{"ok":true,"left":...,"local_only":true,"forgotten":true}` with optional `pending_request_open` and `cleanup_incomplete`, sending nothing to the group), while session tokens receive `403` `durable_token_required` |
 
 ### Encrypted Spaces: GUI vs CLI/MCP two-channel split
 
@@ -4262,6 +4265,27 @@ propagation) and answers `{"ok":true,"deleted":"<name>"}` instead of
 visibility: `GET /groups` hides withdrawn records; `GET /groups/:id` serves
 them with `"withdrawn": true`; `GET /groups/discover` deliberately still
 emits withdrawn cards so stale public discovery listings are superseded.
+
+**Forgetting a non-member Space locally (#2935):** when this daemon holds a
+non-withdrawn Space record where its local agent is not an active member
+(absent from the roster, `Removed`, `Banned`, or `Pending` with a known role),
+`DELETE /groups/:id` with the **durable API token** forgets the Space locally
+without publishing or sending anything to the group and answers
+`{"ok":true,"left":"<name>","local_only":true,"forgotten":true}` (adding
+`"pending_request_open":true` if a local join request/attempt/open join was
+still open and `"cleanup_incomplete":[...]` if a post-commit durability or
+sidecar/snapshot cleanup step did not finish). Session tokens continue to
+receive `403` (`reason: "durable_token_required"`). Refusals fail closed:
+unknown seat/role state or a lost S3 placeholder returns `403`
+(`seat_state_unknown`), an active sibling alias returns `403`
+(`active_seat_under_alias`), a withdrawn sibling returns `409`, an open re-seat
+journal returns `409` (`reseat_in_progress`), an unreadable recovery sidecar
+returns `409` (`recovery_state_unreadable`), and unrestored sidecars or a
+failed swap/held-back group return `503`. As with ordinary leave, live KV store
+handles are retired while on-disk KV store and task-list files stay on disk
+(use `x0x store delete` and `x0x tasks delete` to purge them). Forgetting a
+banned Space removes only the local copy and does not lift the ban at the group
+authority.
 
 `x0x group delete` (`POST /groups/:id/state/withdraw`) is admin-only and
 irreversible: **group over for everyone, permanently**. It seals the unchanged

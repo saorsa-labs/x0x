@@ -5254,3 +5254,122 @@ const settle=async()=>{for(let i=0;i<20;i++)await Promise.resolve()};
 "##,
     );
 }
+
+#[test]
+fn issue2935_gui_cancel_join_and_leave_space_local_forget() {
+    run_gui_node_behavior(
+        "issue2935 cancel join order, owner token prompt, and error handling",
+        r##"const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+const html=fs.readFileSync(process.env.X0X_GUI_HTML_PATH,'utf8');
+const script=html.match(/<script>([\s\S]*?)<\/script>/)[1].split('// Apply theme on startup')[0];
+function makeClassList(){
+  const s=new Set();
+  return {add(...a){a.forEach(x=>s.add(x))},remove(...a){a.forEach(x=>s.delete(x))},toggle(){},contains(x){return s.has(x)}};
+}
+function makeEl(id=''){
+  return {
+    id,innerHTML:'',textContent:'',value:'',style:{},children:[],classList:makeClassList(),
+    appendChild(c){this.children.push(c);return c},remove(){},focus(){},
+    querySelector(){return null},querySelectorAll(){return []},addEventListener(){},
+    setAttribute(){},getAttribute(){return null},removeAttribute(){},
+    scrollTop:0,scrollHeight:0,
+  };
+}
+(async()=>{
+  const els=new Map();
+  const getEl=id=>{if(!els.has(id))els.set(id,makeEl(id));return els.get(id)};
+  const store=new Map();
+  const storage={getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)};
+  const calls=[];
+  const toasts=[];
+  const prompts=[];
+  let detailHidden=false;
+  let navigated=null;
+  let mode='forget';
+  const fetchImpl=async(url,opt)=>{
+    const path=url.replace(/^http:\/\/127\.0\.0\.1:12700/,'');
+    const method=(opt&&opt.method)||'GET';
+    const auth=(opt&&opt.headers&&opt.headers.Authorization)||'';
+    calls.push({method,path,auth});
+    if(method==='POST'&&path==='/groups/g1/requests'){
+      return {ok:true,status:201,statusText:'Created',json:async()=>({ok:true,request_id:'req-42',group_id:'g1'})};
+    }
+    if(method==='DELETE'&&path==='/groups/g1/requests/req-42'){
+      return {ok:true,status:200,statusText:'OK',json:async()=>({ok:true})};
+    }
+    if(method==='DELETE'&&path.startsWith('/groups/')){
+      if(mode==='error'){
+        return {ok:false,status:409,statusText:'Conflict',json:async()=>({ok:false,error:'a re-seat of this group is in progress; retry when it ends',reason:'reseat_in_progress'})};
+      }
+      if(auth!=='Bearer durable-tok'){
+        return {ok:false,status:403,statusText:'Forbidden',json:async()=>({ok:false,error:'forgetting a Space you are not a member of requires the durable API token',reason:'durable_token_required'})};
+      }
+      if(mode==='pending_open'){
+        return {ok:true,status:200,statusText:'OK',json:async()=>({ok:true,left:'Space One',local_only:true,forgotten:true,pending_request_open:true})};
+      }
+      return {ok:true,status:200,statusText:'OK',json:async()=>({ok:true,left:'Space One',local_only:true,forgotten:true})};
+    }
+    if(path==='/groups')return {ok:true,status:200,statusText:'OK',json:async()=>({ok:true,groups:[]})};
+    return {ok:true,status:200,statusText:'OK',json:async()=>({ok:true})};
+  };
+  const ctx=vm.createContext({
+    console,URL,URLSearchParams,Intl,TextDecoder,TextEncoder,
+    setTimeout:()=>0,clearTimeout:()=>{},setInterval:()=>0,clearInterval:()=>{},
+    location:{origin:'http://127.0.0.1:12700',href:'http://127.0.0.1:12700/gui',hash:'',search:'',pathname:'/gui'},
+    document:{
+      getElementById:getEl,querySelector:()=>null,querySelectorAll:()=>[],
+      createElement:tag=>makeEl(tag),body:makeEl('body'),documentElement:makeEl('html'),
+      addEventListener(){},hidden:false,
+    },
+    window:{addEventListener(){},location:{origin:'http://127.0.0.1:12700',href:'http://127.0.0.1:12700/gui',hash:''}},
+    navigator:{clipboard:{writeText:async()=>{}}},
+    localStorage:storage,sessionStorage:storage,
+    confirm:()=>true,
+    prompt:(msg)=>{prompts.push(msg);return 'durable-tok';},
+    fetch:fetchImpl,
+  });
+  ctx.window.document=ctx.document;
+  vm.runInContext(script,ctx);
+  ctx.SESSION_TOKEN='session-tok';
+  ctx.toast=(msg,type)=>toasts.push({msg,type});
+  ctx.hideDetail=()=>{detailHidden=true;};
+  ctx.navigate=(v)=>{navigated=v;};
+  ctx.pollGroups=async()=>{};
+  ctx.nagRenderDiscoverList=()=>{};
+  ctx.S.set('groups',[{group_id:'g1',name:'Space One'}]);
+
+  assert.equal(ctx.durableRequired({_http_status:403,reason:'durable_token_required',error:'nope'}),true);
+  assert.equal(ctx.durableRequired({_http_status:403,reason:'seat_state_unknown',error:'unknown'}),false);
+
+  await ctx.nagRequestAccess('g1');
+  assert.equal(ctx.nagDiscover.reqStatus['g1'].requestId,'req-42','request_id stored');
+  await ctx.confirmCancelJoin('g1');
+  const seq=calls.map(c=>c.method+' '+c.path+' ['+c.auth+']');
+  assert.equal(seq[0],'POST /groups/g1/requests [Bearer session-tok]');
+  assert.equal(seq[1],'DELETE /groups/g1/requests/req-42 [Bearer session-tok]','cancel runs before forget');
+  assert.equal(seq[2],'DELETE /groups/g1 [Bearer session-tok]','first forget attempt uses session');
+  assert.equal(seq[3],'DELETE /groups/g1 [Bearer durable-tok]','retry uses entered durable token');
+  assert.equal(prompts.length,1,'token prompt appears once');
+  assert.equal(detailHidden,true,'detail closed on success');
+  assert.equal(navigated,'home','navigated home on success');
+  assert.equal(toasts[toasts.length-1].msg,'Removed from this device');
+
+  mode='pending_open';
+  detailHidden=false;navigated=null;
+  await ctx.leaveSpace('g1');
+  assert.equal(prompts.length,1,'no second token prompt');
+  assert(toasts[toasts.length-1].msg.includes('admin can still approve'),'pending_request_open warning shown');
+
+  mode='error';
+  detailHidden=false;navigated=null;
+  await ctx.leaveSpace('g1');
+  assert.equal(detailHidden,false,'detail stays open on error');
+  assert.equal(navigated,null,'does not navigate on error');
+  assert(toasts[toasts.length-1].msg.startsWith('Could not leave space:'),'error toast shown');
+  assert(!toasts[toasts.length-1].msg.includes('Left space'),'never shows Left space on error');
+
+  console.log('PASS issue2935_gui_cancel_join_and_leave_space_local_forget');
+})().catch(e=>{console.error(e);process.exit(1)});
+"##,
+    );
+}

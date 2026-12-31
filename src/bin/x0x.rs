@@ -3420,7 +3420,9 @@ enum GroupSub {
         name: String,
     },
     /// Leave this group; if you are the only member this deletes the group
-    /// (last admin is blocked while other members remain).
+    /// (last admin is blocked while other members remain). If you are not a
+    /// member, forgets the Space on this daemon only (durable API token;
+    /// nothing is sent to the group).
     Leave {
         /// Group ID.
         group_id: String,
@@ -3720,7 +3722,9 @@ enum GroupSub {
         /// Group ID.
         group_id: String,
     },
-    /// Irreversibly delete for everyone; retains a withdrawn keyless terminality marker.
+    /// Irreversibly delete for everyone (admin+); retains a withdrawn keyless
+    /// terminality marker. To forget a Space you are not a member of on this
+    /// daemon only, use `x0x group leave`.
     #[command(alias = "state-withdraw")]
     Delete {
         /// Group ID.
@@ -7092,8 +7096,8 @@ const TREE_SECTIONS: &[TreeSection] = &[
                     "group invite       Generate invite link",
                     "group join         Join via invite link",
                     "group set-name     Set display name in group",
-                    "group leave        Leave group",
-                    "group delete       Delete group",
+                    "group leave        Leave group (or forget non-member Space locally)",
+                    "group delete       Delete group for everyone (admin+)",
                 ],
             },
             TreeNode {

@@ -710,10 +710,53 @@ pub async fn set_name(client: &DaemonClient, group_id: &str, name: &str) -> Resu
     Ok(())
 }
 
+/// Format human-readable text output for a local-forget `DELETE /groups/:id`
+/// response. Returns `None` for active-seat leave/delete responses so callers
+/// fall back to the default `print_value` rendering.
+#[must_use]
+pub fn format_leave_text(resp: &Value) -> Option<String> {
+    if resp.get("forgotten").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let name = resp
+        .get("left")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let mut lines = vec![format!(
+        "Forgot \"{name}\" on this daemon only. Nothing was sent to the group."
+    )];
+    if resp.get("pending_request_open").and_then(Value::as_bool) == Some(true) {
+        lines.push(
+            "Your join request was not cancelled and can still be approved. Ask a group admin to reject it."
+                .to_string(),
+        );
+    }
+    if let Some(items) = resp.get("cleanup_incomplete").and_then(Value::as_array) {
+        let names: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
+        if !names.is_empty() {
+            lines.push(format!(
+                "Incomplete local cleanup: {}. Check the daemon log for details.",
+                names.join(", ")
+            ));
+        }
+    }
+    Some(lines.join("\n"))
+}
+
 /// `x0x group leave` — DELETE /groups/:id (self-removal; sole-member leave
-/// deletes the group, otherwise last admin is blocked).
+/// deletes the group; non-member forgets the Space locally with the durable
+/// API token).
 pub async fn leave(client: &DaemonClient, group_id: &str) -> Result<()> {
-    client.run_delete(&format!("/groups/{group_id}")).await
+    client.ensure_running().await?;
+    let resp = client.delete(&format!("/groups/{group_id}")).await?;
+    if matches!(client.format(), crate::cli::OutputFormat::Text) {
+        if let Some(text) = format_leave_text(&resp) {
+            println!("{text}");
+            return Ok(());
+        }
+    }
+    print_value(client.format(), &resp);
+    Ok(())
 }
 
 // ── Policy / roles / bans ───────────────────────────────────────────────
@@ -3490,5 +3533,53 @@ mod tests {
             x0x_api::timestamp::parse_utc_rfc3339_ms(transformed["seen_at_utc"].as_str().unwrap()),
             Some(SEEN_MS as u64)
         );
+    }
+
+    #[test]
+    fn issue2935_format_leave_text_variants() {
+        assert_eq!(
+            format_leave_text(&json!({ "ok": true, "left": "Team" })),
+            None
+        );
+        assert_eq!(
+            format_leave_text(&json!({ "ok": true, "deleted": "Team" })),
+            None
+        );
+
+        let plain = format_leave_text(&json!({
+            "ok": true,
+            "left": "Studio Space",
+            "local_only": true,
+            "forgotten": true,
+        }))
+        .expect("forgotten text");
+        assert_eq!(
+            plain,
+            "Forgot \"Studio Space\" on this daemon only. Nothing was sent to the group."
+        );
+
+        let with_pending = format_leave_text(&json!({
+            "ok": true,
+            "left": "Pending Space",
+            "local_only": true,
+            "forgotten": true,
+            "pending_request_open": true,
+        }))
+        .expect("forgotten with pending");
+        assert!(with_pending.contains("Forgot \"Pending Space\" on this daemon only."));
+        assert!(with_pending.contains(
+            "Your join request was not cancelled and can still be approved. Ask a group admin to reject it."
+        ));
+
+        let with_incomplete = format_leave_text(&json!({
+            "ok": true,
+            "left": "Partial Space",
+            "local_only": true,
+            "forgotten": true,
+            "cleanup_incomplete": ["roster_durability", "recovery_sidecar"],
+        }))
+        .expect("forgotten with incomplete");
+        assert!(with_incomplete.contains("roster_durability, recovery_sidecar"));
+        assert!(with_incomplete.contains("daemon log"));
     }
 }
