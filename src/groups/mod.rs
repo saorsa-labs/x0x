@@ -30,10 +30,6 @@ pub mod owner_recovery;
 pub mod policy;
 pub mod public_message;
 pub mod recovery;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the daemon routes that use these rules follow")
-)]
 pub(crate) mod rejoin;
 pub mod request;
 pub mod state_commit;

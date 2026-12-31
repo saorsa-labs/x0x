@@ -23,11 +23,11 @@ pub(in crate::server) use left_group_sweep::{run_left_group_sweeper, LeftGroupCl
 mod listener_lifecycle;
 pub(in crate::server) use key_republish::republish_outstanding_keyless_seats;
 pub(in crate::server) use key_republish::PendingKeyRepublish;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the routes that use this module follow")
-)]
 mod rejoin;
+pub(in crate::server) use rejoin::{
+    load as load_group_departures, refuses_snapshot as rejoin_refuses_snapshot,
+    run_maintenance as run_rejoin_maintenance, seat_granted as rejoin_seat_granted, RejoinRuntime,
+};
 mod revocation_eviction;
 pub(in crate::server) use revocation_eviction::rebind::rebind_member_certificate;
 mod seat_cert_fetch;
@@ -2321,6 +2321,7 @@ pub(in crate::server) struct PendingDisplacedSelfLeave {
     pub(in crate::server) parent_hash: String,
     pub(in crate::server) displaced_by: String,
     pub(in crate::server) committed_at: u64,
+    pub(in crate::server) leave_digest: String,
 }
 
 /// ADR 0028: Typed result for `apply_named_group_metadata_event` that
@@ -6988,7 +6989,13 @@ pub(in crate::server) fn named_group_event_send_future(
     let agent = Arc::clone(&state.agent);
     let control_blobs = state.control_blobs.clone();
     let group_id = named_group_metadata_event_group_id(event).to_string();
+    #[cfg(test)]
+    let link = Arc::clone(&state.rejoin.link);
     Some(async move {
+        #[cfg(test)]
+        if link.carry(&agent, &recipient, &payload) {
+            return Ok(());
+        }
         if payload.len() > x0x::dm::BASELINE_MAX_PAYLOAD_BYTES {
             control_blob::send_reference(
                 &control_blobs,
@@ -16999,6 +17006,10 @@ pub(in crate::server) async fn handle_treekem_catchup_request(
         send_treekem_catchup_refusal(state, sender, machine_id, &request.group_id, reason).await;
         return;
     }
+    if let Some(query) = request.rejoin_query {
+        rejoin::receive_query(state, *sender, *machine_id, &request.group_id, query).await;
+        return;
+    }
     let (authorized, log_keys, held_group) = {
         let groups = state.named_groups.read().await;
         if let Some((key, info)) = groups.get_key_value(&request.group_id).or_else(|| {
@@ -17219,6 +17230,10 @@ pub(in crate::server) async fn handle_treekem_catchup_request(
     #[cfg(test)]
     if let Ok(mut recorded) = state.named_group_test_recorders.catchup_responses.lock() {
         recorded.push(payload.clone());
+    }
+    #[cfg(test)]
+    if state.rejoin.link.carry(&state.agent, sender, &payload) {
+        return;
     }
     #[cfg(test)]
     detached_send_test_seam::park(&format!("treekem-catchup-serve:{sender_hex}")).await;
@@ -17497,6 +17512,11 @@ pub(in crate::server) async fn handle_treekem_catchup_response(
             return;
         }
     }
+    // Before the active-sender filter: a member that has left must answer.
+    if let Some(answer) = response.rejoin_answer {
+        rejoin::receive_answer(state, sender, &response.group_id, answer).await;
+        return;
+    }
     let response_info = {
         let groups = state.named_groups.read().await;
         groups
@@ -17518,6 +17538,14 @@ pub(in crate::server) async fn handle_treekem_catchup_response(
         return;
     };
     let was_truncated = response.truncated;
+    let _head_reporter = rejoin::HeadReporter::new(
+        state,
+        &sender_hex,
+        response_info.stable_group_id(),
+        response.responder_state_hash.clone(),
+        response.responder_state_revision,
+        was_truncated,
+    );
     // #1685: the catch-up cursor this page arrived against, read BEFORE
     // the page applies, plus whether the page carries anything NEW
     // relative to that cursor. The responder filters and sorts its page
@@ -19367,6 +19395,10 @@ async fn request_treekem_catchup_page(
     if state.shutdown_started.is_cancelled() {
         return false;
     }
+    #[cfg(test)]
+    if state.rejoin.link.carry(&state.agent, peer, &payload) {
+        return true;
+    }
     let send_result = tokio::select! {
         biased;
         () = state.shutdown_started.cancelled() => return false,
@@ -20484,6 +20516,7 @@ async fn run_treekem_reconnect_pass(state: &Arc<AppState>) {
     if state.shutdown_started.is_cancelled() {
         return;
     }
+    rejoin::maintain(state).await;
     let keys = treekem_start_catchup_groups(state).await;
     if keys.is_empty() {
         return;
@@ -20878,7 +20911,7 @@ async fn apply_named_group_metadata_event_with_binding(
     ))
     .await;
     if let Some(pending) = applied.displaced_self_leave.take() {
-        commit_displaced_self_leave_removal(state, pending).await;
+        rejoin::start_hold(state, pending);
     }
     if let Some(gid) = replay_group_id {
         replay_pending_causal_approvals(state, &gid, &mut cleared_quarantine).await;
@@ -21739,7 +21772,7 @@ async fn apply_named_group_metadata_event_inner(
     ))
     .await;
     if let Some(pending) = applied.displaced_self_leave.take() {
-        commit_displaced_self_leave_removal(state, pending).await;
+        rejoin::start_hold(state, pending);
     }
     if allow_queue {
         if let Some(gid) = replay_group_id {
@@ -22323,6 +22356,23 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 record_wait_rejected(LocalWaitRejectReason::ActorNotAuthority);
                 return ApplyMetadataResult::REJECTED;
             }
+            let info = if agent_id == local_agent_hex
+                && Box::pin(rejoin::apply_leave_named_by_add(
+                    state,
+                    info.stable_group_id(),
+                    &actor,
+                    &commit,
+                ))
+                .await
+            {
+                let groups = state.named_groups.read().await;
+                let Some(info) = groups.get(&resolved_group_key).cloned() else {
+                    return ApplyMetadataResult::REJECTED;
+                };
+                info
+            } else {
+                info
+            };
             let treekem_payload = if info.secure_plane == x0x::mls::SecureGroupPlane::TreeKem {
                 // #1680 round 3: borrow, not move — the §3a gate below
                 // re-reads `treekem_commit_b64` to bind the commit's added
@@ -23228,6 +23278,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             if agent_id.eq_ignore_ascii_case(&local_agent_hex) {
                 finalize_seated_join_attempt_locked(state, &event_group_id_for_chain, &agent_id)
                     .await;
+                Box::pin(rejoin::seat_granted(state, next.stable_group_id())).await;
             } else {
                 record_wait_applied();
             }
@@ -23271,6 +23322,14 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 record_wait_rejected(LocalWaitRejectReason::Other);
                 return ApplyMetadataResult::REJECTED;
             }
+            let stable_group_id = info.stable_group_id().to_string();
+            if self_leave_auth
+                && agent_id == local_agent_hex
+                && Box::pin(rejoin::own_leave_seen(state, &stable_group_id, &commit)).await
+                    == rejoin::SelfRemoval::Ignore
+            {
+                return ApplyMetadataResult::REJECTED;
+            }
             // #2986: recognize a displaced pure self-leave before
             // `apply_stateful_event_with_evidence` so it never records fork
             // evidence. Never seal inside the apply arm: return pending work
@@ -23291,6 +23350,16 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                         parent_revision,
                         displaced_by,
                     } => {
+                        let leave_digest = x0x::groups::rejoin::commit_digest(&commit);
+                        if info.rejoin_covers_leave(&agent_id, &leave_digest, now_millis_u64()) {
+                            tracing::info!(
+                                group_id = %LogHexId::group(&resolved_group_key),
+                                leaver = %LogHexId::agent(&agent_id),
+                                parent_revision,
+                                "displaced self-leave ignored: the member rejoined after it"
+                            );
+                            return ApplyMetadataResult::REJECTED;
+                        }
                         if info.is_fork_quarantined() {
                             tracing::debug!(
                                 group_id = %LogHexId::group(&resolved_group_key),
@@ -23325,6 +23394,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                                         parent_hash,
                                         displaced_by,
                                         committed_at: commit.committed_at,
+                                        leave_digest,
                                     },
                                 );
                             }
@@ -23357,6 +23427,12 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                     x0x::groups::displaced_self_leave::DisplacedSelfLeave::NotApplicable => {}
                 }
             }
+            if self_leave_auth && !rejoin::leave_may_apply(state, &info, &agent_id, &commit) {
+                return ApplyMetadataResult::REJECTED;
+            }
+            let covered_leave = self_leave_auth
+                .then(|| rejoin::covering_seq(state, &info, &agent_id, &commit))
+                .flatten();
             let action_kind = if self_leave_auth {
                 x0x::groups::ActionKind::MemberSelf
             } else {
@@ -23547,6 +23623,20 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 {
                     record_wait_rejected(LocalWaitRejectReason::Other);
                     return ApplyMetadataResult::REJECTED;
+                }
+                match Box::pin(rejoin::removal_applies(state, &stable_group_id, false)).await {
+                    rejoin::SelfRemoval::TearDown => {}
+                    rejoin::SelfRemoval::Ignore => return ApplyMetadataResult::REJECTED,
+                    rejoin::SelfRemoval::KeepStub => {
+                        next.members_v2.remove(&local_agent_hex);
+                        let saved =
+                            persist_named_group_info(state, &resolved_group_key, next).await;
+                        return if matches!(saved, Ok(AtomicWriteOutcome::Durable)) {
+                            ApplyMetadataResult::ACCEPTED_CONTINUE
+                        } else {
+                            ApplyMetadataResult::REJECTED
+                        };
+                    }
                 }
                 // ADR 0107 (r5, G5): this node no longer serves the group's
                 // join artifacts — retire them before the group leaves the
@@ -23757,6 +23847,9 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             *replay_group_id = Some(resolved_group_key.clone());
             save_mls_groups(state).await;
             remember_treekem_membership_event(state, &event_for_log).await;
+            if let Some((seq, leave_digest)) = covered_leave {
+                rejoin::push_ended(state, &stable_group_id, &agent_id, seq, leave_digest);
+            }
             if let Some(r_floor) = remint_floor {
                 if !self_leave_rekey_batch_held() && !roster_lock_already_held {
                     remint_surviving_admins_after_admin_loss(
@@ -24296,6 +24389,11 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 {
                     record_wait_rejected(LocalWaitRejectReason::Other);
                     return banned_reject("failed_reseat_swap", &resolved_group_key);
+                }
+                if Box::pin(rejoin::removal_applies(state, info.stable_group_id(), true)).await
+                    == rejoin::SelfRemoval::Ignore
+                {
+                    return banned_reject("departure_not_saved", &resolved_group_key);
                 }
                 // #531 I4a: teardown has BEGUN. This is not an accept — the
                 // persist below can still reject, so nothing durable is claimed
@@ -25540,6 +25638,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             certificate_b64,
             recovery_authority_signature_b64,
             signature_b64,
+            rejoin,
             ..
         } => {
             // Original joins are self-delivered. Authority-attested recovery
@@ -25866,6 +25965,32 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 return ApplyMetadataResult::REJECTED;
             }
 
+            let source = rejoin::JoinSource::Invite {
+                event: Box::new(event_for_log.clone()),
+                kem_public_key_b64: verified_joiner_kem_b64.clone(),
+            };
+            // A listed member is answered here. Anyone else is asked for a
+            // go-ahead only after the certificate check below.
+            let listed = info.has_active_member(&member_agent_id);
+            let rejoin = rejoin.filter(|_| self_delivered);
+            if listed
+                && Box::pin(rejoin::gate_join(
+                    state,
+                    &resolved_group_key,
+                    &info,
+                    sender,
+                    rejoin.as_ref(),
+                    source.clone(),
+                ))
+                .await
+                    == rejoin::JoinGate::Stop
+            {
+                state
+                    .groups_diagnostics
+                    .record_member_joined_active_replay(&resolved_group_key);
+                return ApplyMetadataResult::REJECTED;
+            }
+
             // 7. Idempotent — if the joiner is already active, a replayed
             //    MemberJoined after the inviter committed the add is a no-op and
             //    must not consume any fresh invite record.
@@ -25947,6 +26072,20 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 }
             };
 
+            if Box::pin(rejoin::gate_join(
+                state,
+                &resolved_group_key,
+                &info,
+                sender,
+                rejoin.as_ref(),
+                source,
+            ))
+            .await
+                == rejoin::JoinGate::Stop
+            {
+                return ApplyMetadataResult::REJECTED;
+            }
+
             // #469 A4: an ADDRESSED invite is consumed only by its
             // intended joiner. The compare happens BEFORE consumption —
             // a mismatched joiner leaves the one-time secret intact (the
@@ -26004,6 +26143,10 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                     JoinRefusalReason::InviteSecretUnknown,
                 )
                 .await;
+                return ApplyMetadataResult::REJECTED;
+            }
+
+            if !rejoin::admission_may_seal(state) {
                 return ApplyMetadataResult::REJECTED;
             }
 
@@ -28145,7 +28288,9 @@ fn local_join_membership_state_with_keys(
                 .scope_for(&info.mls_group_id)
                 .is_some());
     if !staged_join
-        && expected_join_result_inviter(state, &join_result_key(&stable, local_agent_hex)).is_some()
+        && (state.rejoin.is_joining(&stable)
+            || expected_join_result_inviter(state, &join_result_key(&stable, local_agent_hex))
+                .is_some())
     {
         return "pending_authority_commit";
     }
@@ -32330,7 +32475,8 @@ pub(in crate::server) async fn open_join_named_group(
                     })),
                 );
             }
-            if info.members_v2.contains_key(&local_hex) {
+            let joining = state.rejoin.is_joining(info.stable_group_id());
+            if info.members_v2.contains_key(&local_hex) && !joining {
                 return api_error_with_reason(
                     StatusCode::CONFLICT,
                     "local group record holds a prior membership seat (removed/left); remove the local record before requesting open-join again",
@@ -32346,7 +32492,7 @@ pub(in crate::server) async fn open_join_named_group(
                             &g.creation_nonce,
                         ) != g.group_id
                 });
-            if is_unproven_stub && req.allow_unproven_legacy != Some(true) {
+            if is_unproven_stub && !joining && req.allow_unproven_legacy != Some(true) {
                 return api_error_with_reason(
                     StatusCode::CONFLICT,
                     "local group stub lacks a verified creation_nonce; pass allow_unproven_legacy: true to join a legacy unproven card",
@@ -32439,6 +32585,30 @@ pub(in crate::server) async fn open_join_named_group(
         display_name,
         rejoin: None,
     };
+    let authority_hex = hex::encode(authority.as_bytes());
+    match rejoin::begin_open_join(&state, &stable_group_id, &dm, authority_hex.clone()).await {
+        rejoin::OpenJoinStart::Ordinary => {}
+        rejoin::OpenJoinStart::Started => {
+            return (
+                StatusCode::ACCEPTED,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "status": "requested",
+                    "group_id": stable_group_id,
+                    "authority_agent_id": authority_hex,
+                    "authority": authority_hex,
+                })),
+            );
+        }
+        rejoin::OpenJoinStart::NotSaved => {
+            clear_pending_open_join(&state, &stable_group_id, authority);
+            lifecycle_events::cancel_join_tracking(&state, &stable_group_id);
+            return api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "group departure state could not be saved",
+            );
+        }
+    }
     let Ok(payload) = serde_json::to_vec(&dm) else {
         clear_pending_open_join(&state, &stable_group_id, authority);
         lifecycle_events::cancel_join_tracking(&state, &stable_group_id);
@@ -32469,7 +32639,6 @@ pub(in crate::server) async fn open_join_named_group(
             })),
         );
     }
-    let authority_hex = hex::encode(authority.as_bytes());
     lifecycle_events::refresh_join_status_for_group(&state, &stable_group_id).await;
     (
         StatusCode::ACCEPTED,
@@ -32491,6 +32660,7 @@ async fn handle_open_join_request(
     sender: AgentId,
     group_id: String,
     display_name: Option<String>,
+    rejoin: Option<Box<rejoin::wire::JoinRejoin>>,
 ) {
     {
         let revoked = state.agent.revocation_set();
@@ -32547,6 +32717,19 @@ async fn handle_open_join_request(
     if info.is_banned(&sender_hex) {
         return;
     }
+    let source = rejoin::JoinSource::OpenJoin {
+        display_name: display_name.clone(),
+        rejoin: rejoin.clone(),
+    };
+    if rejoin::gate_join(&state, &group_key, &info, sender, rejoin.as_deref(), source).await
+        == rejoin::JoinGate::Stop
+    {
+        return;
+    }
+    // The gate may have stored a statement in the record.
+    let Some(info) = state.named_groups.read().await.get(&group_key).cloned() else {
+        return;
+    };
     if info.has_active_member(&sender_hex) {
         // Idempotent retry: kick delivery without re-persisting if an
         // obligation for this exact recipient and frontier is already queued.
@@ -32579,6 +32762,9 @@ async fn handle_open_join_request(
             entries,
             "open-join refused: group roster cap reached"
         );
+        return;
+    }
+    if !rejoin::admission_may_seal(&state) {
         return;
     }
     let mut next = info;
@@ -32695,8 +32881,16 @@ pub(super) async fn join_group_via_invite_inner(
     // FAST PATH ONLY; the authoritative recheck runs under the membership
     // lock just before the stub install (closing the install race where a
     // concurrent join passed this check and waited on the lock).
-    if let Some(resp) = join_pending_invite_check(state.as_ref(), &invite, &req.invite).await {
-        return resp;
+    // A rejoin answers for itself: the same invite resends, and a different
+    // one starts a new attempt.
+    let rejoin_group_id = invite
+        .stable_group_id
+        .clone()
+        .unwrap_or_else(|| invite.group_id.clone());
+    if !state.rejoin.has_attempt(&rejoin_group_id) {
+        if let Some(resp) = join_pending_invite_check(state.as_ref(), &invite, &req.invite).await {
+            return resp;
+        }
     }
 
     // ── #469 A2: v4 authentication. EVERY check below runs BEFORE any
@@ -33006,6 +33200,7 @@ pub(super) async fn join_group_via_invite_inner(
                     .is_some()
                     || state.reseat_stagings.scope_for(&group_id_hex).is_some());
             let already_pending = !staged_join
+                && !state.rejoin.is_joining(&rejoin_group_id)
                 && expected_join_result_inviter(
                     &state,
                     &join_result_key(invite_stable_group_id, &joiner_hex),
@@ -33078,8 +33273,38 @@ pub(super) async fn join_group_via_invite_inner(
     // #477: the AUTHORITATIVE 409 recheck — serialized against the stub
     // install, so a concurrent different-invite join cannot slip through
     // the pre-lock fast path.
-    if let Some(resp) = join_pending_invite_check(state.as_ref(), &invite, &req.invite).await {
-        return resp;
+    // A rejoin is keyed by the stable ID. With no local record the lock above
+    // is keyed by the invite's group ID, so take the other one as well.
+    let stable_lock = group_membership_lock(&state, &rejoin_group_id).await;
+    let _stable_guard = if Arc::ptr_eq(&stable_lock, &membership_lock) {
+        None
+    } else {
+        Some(stable_lock.lock().await)
+    };
+    let rejoin_path = rejoin::invite_path(&invite.inviter, &invite.invite_secret);
+    let rejoin_start = if invite_is_treekem {
+        rejoin::InviteStart::Ordinary
+    } else {
+        Box::pin(rejoin::invite_start(&state, &rejoin_group_id, &rejoin_path)).await
+    };
+    if let rejoin::InviteStart::Resent(info) = &rejoin_start {
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "already_joined": false,
+                "join_state": "pending_authority_commit",
+                "keys_state": keys_state_label(info, false),
+                "group_id": group_id_hex,
+                "group_name": info.name,
+                "chat_topic": info.general_chat_topic(),
+            })),
+        );
+    }
+    if !state.rejoin.has_attempt(&rejoin_group_id) {
+        if let Some(resp) = join_pending_invite_check(state.as_ref(), &invite, &req.invite).await {
+            return resp;
+        }
     }
     // D39(A) / #1161: a clearable not_member row (unseated remnant or inert
     // card-import stub — see `classify_not_member_join_row`) must not
@@ -33121,10 +33346,13 @@ pub(super) async fn join_group_via_invite_inner(
         {
             return api_error(StatusCode::CONFLICT, "group is withdrawn");
         }
-        if groups.contains_key(&group_id_hex)
-            || groups
-                .values()
-                .any(|info| info.mls_group_id == group_id_hex)
+        // The stub of an earlier attempt is replaced once this one is signed.
+        let replaces_stub = matches!(rejoin_start, rejoin::InviteStart::ReplacesAttempt);
+        if !replaces_stub
+            && (groups.contains_key(&group_id_hex)
+                || groups
+                    .values()
+                    .any(|info| info.mls_group_id == group_id_hex))
         {
             // Issue #188: a duplicate/replayed join (retried cmd-DM,
             // redelivered invite) for a group this node already joined — or
@@ -33637,6 +33865,29 @@ pub(super) async fn join_group_via_invite_inner(
             let base_seats_joiner = base_lists_joiner
                 && (info.secure_plane != x0x::mls::SecureGroupPlane::TreeKem || local_keys_held);
             let installed_attempt_id = join_attempt_id_from_resend(&member_joined_resend);
+            let rejoin_attempt = if matches!(rejoin_start, rejoin::InviteStart::Ordinary) {
+                None
+            } else {
+                let base_seat = base_seats_joiner.then_some(info.state_revision);
+                match Box::pin(rejoin::begin_invite_join(
+                    &state,
+                    &rejoin_group_id,
+                    rejoin_path,
+                    &member_joined_resend.event,
+                    base_seat,
+                ))
+                .await
+                {
+                    Ok(attempt) => Some(attempt),
+                    Err(rejoin::Failed) => {
+                        return api_error(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "group departure state could not be saved",
+                        );
+                    }
+                }
+            };
+            let rejoining = rejoin_attempt.is_some();
             {
                 let _persistence_guard = state.named_groups_persistence_lock.lock().await;
                 if base_seats_joiner {
@@ -33795,6 +34046,20 @@ pub(super) async fn join_group_via_invite_inner(
                             "named-group state is not directory-durable",
                         );
                     }
+                } else if rejoining {
+                    // Unlike a first join, a rejoin resumes after a restart,
+                    // so its stub is saved.
+                    let saved = persist_named_groups_mutation_unlocked(&state, |groups| {
+                        groups.insert(group_id_hex.clone(), info.clone());
+                        true
+                    })
+                    .await;
+                    if !matches!(saved, Ok(AtomicWriteOutcome::Durable)) {
+                        return api_error(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "named-group state is not directory-durable",
+                        );
+                    }
                 } else {
                     // #458 r4: the stub insert AND its exclusion marker are
                     // ONE atomic step under the persistence lock — the stub is
@@ -33903,9 +34168,15 @@ pub(super) async fn join_group_via_invite_inner(
             // TreeKEM membership is order-sensitive: gossip remains the
             // broadcast path, but the join trigger must reach the inviter
             // reliably so they can produce the authoritative add commit.
-            if let Some(delivery) =
-                named_group_event_delivery_future(&state, &invite.inviter, &event, "direct")
-            {
+            // A rejoin is sent by its own schedule, which adds the statement.
+            let volley = |label| {
+                (!rejoining)
+                    .then(|| {
+                        named_group_event_delivery_future(&state, &invite.inviter, &event, label)
+                    })
+                    .flatten()
+            };
+            if let Some(delivery) = volley("direct") {
                 let owner_state = Arc::clone(&state);
                 let owner_group = group_id_hex.clone();
                 let owner_event_group = stable_id_for_event.clone();
@@ -33934,9 +34205,7 @@ pub(super) async fn join_group_via_invite_inner(
                     },
                 );
             }
-            if let Some(delivery) =
-                named_group_event_delivery_future(&state, &invite.inviter, &event, "delayed")
-            {
+            if let Some(delivery) = volley("delayed") {
                 let owner_state = Arc::clone(&state);
                 let owner_group = group_id_hex.clone();
                 let owner_event_group = stable_id_for_event.clone();
@@ -33968,9 +34237,7 @@ pub(super) async fn join_group_via_invite_inner(
             }
             // The delayed replay: re-publish on the metadata topic, then
             // re-deliver directly (one owned task; no detached child).
-            if let Some(replay_delivery) =
-                named_group_event_delivery_future(&state, &invite.inviter, &event, "direct")
-            {
+            if let Some(replay_delivery) = volley("direct") {
                 let owner_state = Arc::clone(&state);
                 let owner_group = group_id_hex.clone();
                 let owner_event_group = stable_id_for_event.clone();
@@ -34020,7 +34287,7 @@ pub(super) async fn join_group_via_invite_inner(
                 let poll_group = group_id_hex.clone();
                 let poll_event_group = stable_id_for_event.clone();
                 let poll_member = joiner_hex.clone();
-                let poll_resend = member_joined_resend;
+                let poll_resend = (!rejoining).then_some(member_joined_resend);
                 let poll_attempt = installed_attempt_id.clone();
                 spawn_attempt_task_under_guard(
                     &state,
@@ -34037,7 +34304,7 @@ pub(super) async fn join_group_via_invite_inner(
                             inviter,
                             poll_member,
                             invite_is_treekem,
-                            Some(poll_resend),
+                            poll_resend,
                             poll_attempt,
                         )
                         .await;
@@ -34093,12 +34360,18 @@ pub(super) async fn join_group_via_invite_inner(
                     },
                 );
             }
+            if let Some(attempt) = rejoin_attempt {
+                let _ = Box::pin(attempt.finish(&state)).await;
+            }
             // The attempt is fully installed and every task is owned —
             // release the membership guard BEFORE the network work (the
             // publish below awaits up to the publish timeout).
             drop(membership_guard);
+            drop(_stable_guard);
             lifecycle_events::refresh_join_status_for_group(&state, &group_id_hex).await;
-            if drop_initial_volley(&event) {
+            if rejoining {
+                tracing::info!(group_id = %group_id_hex, "MemberJoined: the rejoin schedule sends it");
+            } else if drop_initial_volley(&event) {
                 tracing::warn!(
                     group_id = %group_id_hex,
                     member = %joiner_hex,
@@ -35224,122 +35497,94 @@ async fn deliver_non_treekem_member_removal_locked(
     maybe_publish_group_card_after_state_change(state, id).await;
 }
 
-/// Commit a follow-up admin removal for a displaced self-leave after the apply
-/// path has released all locks. Re-checks under the membership lock that the
-/// leaver is still continuously active, the group is not quarantined, and this
-/// node is still the chosen remaining admin.
-async fn commit_displaced_self_leave_removal(
+/// Commit an admin removal of a member that confirmed, or did not deny, that
+/// it has left. The caller holds no lock. `still_valid` runs on the live
+/// record under the membership lock, just before the seal.
+async fn commit_confirmed_member_removal(
     state: &Arc<AppState>,
-    pending: PendingDisplacedSelfLeave,
-) {
-    let Ok(agent_id) = parse_agent_id_hex(&pending.leaver_agent_id) else {
-        return;
+    group_key: &str,
+    member_agent_id: &str,
+    still_valid: impl Fn(&x0x::groups::GroupInfo, u64) -> bool + Send + Sync,
+) -> bool {
+    use revocation_eviction::ManualRequestKind::Remove;
+
+    let Ok(agent_id) = parse_agent_id_hex(member_agent_id) else {
+        return false;
     };
     let local_agent_hex = hex::encode(state.agent.agent_id().as_bytes());
-    if agent_id == state.agent.agent_id() {
-        return;
+    if agent_id == state.agent.agent_id()
+        || revocation_eviction::s4_no_eligible_admin_refusal(state, group_key)
+            .await
+            .is_some()
+        || revocation_eviction::s4_manual_request_gate(state, group_key, member_agent_id, Remove)
+            .await
+            .is_some()
+    {
+        return false;
     }
-    if revocation_eviction::s4_no_eligible_admin_refusal(state, &pending.group_key)
+
+    let membership_lock = group_membership_lock(state, group_key).await;
+    let membership_guard = membership_lock.lock().await;
+    if revocation_eviction::s4_exclusion_cancelled_under_lock(state, group_key, member_agent_id)
+        .await
+        .is_some()
+        || revocation_eviction::s4_manual_request_recheck_under_lock(
+            state,
+            group_key,
+            member_agent_id,
+            Remove,
+        )
         .await
         .is_some()
     {
-        return;
-    }
-    if revocation_eviction::s4_manual_request_gate(
-        state,
-        &pending.group_key,
-        &pending.leaver_agent_id,
-        revocation_eviction::ManualRequestKind::Remove,
-    )
-    .await
-    .is_some()
-    {
-        return;
-    }
-
-    let membership_lock = group_membership_lock(state, &pending.group_key).await;
-    let membership_guard = membership_lock.lock().await;
-
-    if revocation_eviction::s4_exclusion_cancelled_under_lock(
-        state,
-        &pending.group_key,
-        &pending.leaver_agent_id,
-    )
-    .await
-    .is_some()
-    {
-        return;
-    }
-    if revocation_eviction::s4_manual_request_recheck_under_lock(
-        state,
-        &pending.group_key,
-        &pending.leaver_agent_id,
-        revocation_eviction::ManualRequestKind::Remove,
-    )
-    .await
-    .is_some()
-    {
-        return;
+        return false;
     }
 
     let now_ms = now_millis_u64();
-    let still_eligible = {
-        let groups = state.named_groups.read().await;
-        groups.get(&pending.group_key).is_some_and(|info| {
-            x0x::groups::displaced_self_leave::can_commit_displaced_self_leave_followup(
-                info,
-                &pending.parent_hash,
-                &pending.displaced_by,
-                &pending.leaver_agent_id,
-                pending.committed_at,
-                &local_agent_hex,
-                now_ms,
-            )
-        })
-    };
-    if !still_eligible {
-        return;
+    let valid = state
+        .named_groups
+        .read()
+        .await
+        .get(group_key)
+        .is_some_and(|info| still_valid(info, now_ms));
+    if !valid {
+        return false;
     }
-
     let outcome = commit_non_treekem_member_removal_locked(
         state,
-        &pending.group_key,
+        group_key,
         agent_id,
-        &pending.leaver_agent_id,
+        member_agent_id,
         &local_agent_hex,
         now_ms,
         &membership_guard,
     )
     .await;
-
     match outcome {
         Ok(outcome) => {
             deliver_non_treekem_member_removal_locked(
                 state,
-                &pending.group_key,
-                &pending.leaver_agent_id,
+                group_key,
+                member_agent_id,
                 outcome,
-                false,
+                true,
                 &membership_guard,
             )
             .await;
             drop(membership_guard);
-            clear_cert_evidence_stamps_for(
-                state,
-                &pending.group_key,
-                Some(&pending.leaver_agent_id),
-            )
-            .await;
+            clear_cert_evidence_stamps_for(state, group_key, Some(member_agent_id)).await;
+            true
         }
         Err((status, body)) => {
             drop(membership_guard);
             tracing::warn!(
-                group_id = %LogHexId::group(&pending.group_key),
-                leaver = %LogHexId::agent(&pending.leaver_agent_id),
+                group_id = %LogHexId::group(group_key),
+                leaver = %LogHexId::agent(member_agent_id),
                 status = %status,
                 error = %body.0,
-                "follow-up admin removal for displaced self-leave did not commit"
+                "admin removal of a member that left did not commit"
             );
+            false
         }
     }
 }
@@ -41020,6 +41265,21 @@ pub(in crate::server) async fn leave_group(
     // #946 C3: leaving the group ends every refusal window this node
     // tracked for it.
     clear_cert_evidence_stamps_for(&state, &id, None).await;
+    match Box::pin(rejoin::abandon_join(&state, &id)).await {
+        None => {}
+        Some(Ok(name)) => {
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({ "ok": true, "left": name })),
+            );
+        }
+        Some(Err(rejoin::Failed)) => {
+            return api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "group departure state could not be saved",
+            );
+        }
+    }
     let local_agent = state.agent.agent_id();
     let local_agent_hex = hex::encode(local_agent.as_bytes());
     let signing_kp = state.agent.identity().agent_keypair();
@@ -41173,7 +41433,8 @@ pub(in crate::server) async fn leave_group(
     next.roster_revision = next.roster_revision.saturating_add(1);
     let revision = next.roster_revision;
     next.remove_member(&local_agent_hex, Some(local_agent_hex.clone()));
-    let commit = match seal_commit_owner_certified(&state, &mut next, signing_kp, now_ms).await {
+    let sealed_at = rejoin::unique_leave_time(&state, &event_group_id, now_ms).await;
+    let commit = match seal_commit_owner_certified(&state, &mut next, signing_kp, sealed_at).await {
         Ok(c) => c,
         Err(e) => {
             // #483: the pending-certificate family is a typed, retryable
@@ -41209,6 +41470,13 @@ pub(in crate::server) async fn leave_group(
         commit: Some(commit),
     };
     drop(groups);
+    let Ok(departure) = Box::pin(rejoin::remember_leave(&state, &delivery_roster, &event)).await
+    else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "group departure state could not be saved",
+        );
+    };
 
     if !matches!(
         persist_named_group_info(&state, &id, next).await,
@@ -41294,6 +41562,9 @@ pub(in crate::server) async fn leave_group(
     .await;
     left_group_sweep::clear_left_group_caches(&state, &left_aliases).await;
     spawn_group_control_event_redelivery(&state, &metadata_topic, &delivery_roster, &event, &[]);
+    if let Some(departure) = departure {
+        let _ = Box::pin(departure.dropped(&state)).await;
+    }
 
     (
         StatusCode::OK,
@@ -57608,6 +57879,10 @@ async fn send_join_result_response(state: &AppState, sender: &AgentId, payload: 
     // reply (a notice-only fetch must never reach this point).
     #[cfg(test)]
     join_egress_test_barrier::park(&hex::encode(sender.as_bytes()), "join_result_response").await;
+    #[cfg(test)]
+    if state.rejoin.link.carry(&state.agent, sender, payload) {
+        return;
+    }
     if let Err(e) = state
         .agent
         .send_direct_with_config(sender, payload.to_vec(), direct_message_send_config())
@@ -58163,6 +58438,11 @@ pub(in crate::server) async fn finalize_join_attempt_with_reason(
             }
             None => false,
         };
+        // A seat that only the invite base lists does not outlive a refusal
+        // of the attempt that would have confirmed it.
+        let seated = seated
+            && !(outcome == JoinAttemptOutcome::Refused
+                && state.rejoin.seat_may_be_refused(event_group_id));
         keyless_seat = seat_listed && !seated;
         if seated {
             tracing::debug!(
@@ -60460,6 +60740,10 @@ pub(super) async fn send_join_artifact(
     deadline: Instant,
     delivery: JoinArtifactDelivery,
 ) -> std::result::Result<(), String> {
+    #[cfg(test)]
+    if state.rejoin.link.carry(&state.agent, recipient, payload) {
+        return Ok(());
+    }
     send_join_artifact_exchange(
         state, recipient, None, payload, group_id, kind, admission, deadline, delivery,
     )
@@ -60972,7 +61256,7 @@ pub(in crate::server) async fn dispatch_join_result_message(
             group_id,
             member_agent_id,
             display_name,
-            rejoin: _,
+            rejoin,
         } => {
             if !verified {
                 tracing::debug!(
@@ -61033,9 +61317,10 @@ pub(in crate::server) async fn dispatch_join_result_message(
             let requester = *sender;
             let gid = stable_group;
             let dn = display_name.clone();
+            let rejoin = rejoin.clone().map(Box::new);
             state.spawn_detached(async move {
                 let _ticket = ticket;
-                handle_open_join_request(task_state, requester, gid, dn).await;
+                handle_open_join_request(task_state, requester, gid, dn, rejoin).await;
             });
             return true;
         }
@@ -61906,6 +62191,10 @@ async fn handle_join_result_message_bound(
             if let Ok(mut served) = state.named_group_test_recorders.join_result_serves.lock() {
                 served.push((member_agent_id.clone(), group_id.clone(), payload.clone()));
             }
+            #[cfg(test)]
+            if state.rejoin.link.carry(&state.agent, sender, &payload) {
+                return;
+            }
             let payload_len = payload.len();
             let payload_hash = hex::encode(blake3::hash(&payload).as_bytes());
             tracing::debug!(
@@ -62406,7 +62695,7 @@ async fn handle_join_result_message_bound(
             // refusal.
             let membership_arc =
                 group_membership_lock_for_known_group(state, &receipt.group_id).await;
-            let _refusal_guard = match &membership_arc {
+            let refusal_guard = match &membership_arc {
                 Some(arc) => Some(arc.lock().await),
                 None => None,
             };
@@ -62479,6 +62768,10 @@ async fn handle_join_result_message_bound(
             // ADR 0108 §8: a later Refused replaces any held pending
             // notice (the finalize removes the whole attempt entry).
             let reason = receipt.reason.as_str();
+            let Ok(gave_up) = Box::pin(rejoin::refuse_join(state, &receipt.group_id)).await else {
+                // The next fetch brings the receipt again.
+                return;
+            };
             let disposition = finalize_join_attempt_with_reason(
                 state,
                 &local_group_key,
@@ -62487,12 +62780,16 @@ async fn handle_join_result_message_bound(
                 &receipt.attempt_id,
                 JoinAttemptOutcome::Refused,
                 Some(reason),
-                match _refusal_guard {
-                    Some(guard) => JoinFinalizeGuard::Owned(guard),
+                match &refusal_guard {
+                    Some(_) => JoinFinalizeGuard::HeldByCaller,
                     None => JoinFinalizeGuard::Unlocked,
                 },
             )
             .await;
+            if let Some(gave_up) = gave_up {
+                let _ = Box::pin(gave_up.finish(state)).await;
+            }
+            drop(refusal_guard);
             // #477 (r7 item 4): the refusal is COUNTED only when this
             // finalize owned the attempt — a receipt that lost to a
             // durable seat (or a duplicate) is not an accepted refusal.
@@ -62620,6 +62917,7 @@ async fn poll_join_result_until_membership_confirmed(
                 .await
                 .get(&group_id)
                 .is_some_and(|info| info.has_member(&member_agent_id))
+                && !state.rejoin.is_awaiting_result(&event_group_id)
         };
         if confirmed {
             timed_out = false;
@@ -62775,10 +63073,19 @@ async fn poll_join_result_until_membership_confirmed(
                 None => sent.push((group_id.clone(), 1)),
             }
         }
-        let poll_result = state
-            .agent
-            .send_direct_with_config(&inviter, payload, direct_message_send_config())
-            .await;
+        #[cfg(test)]
+        let carried = state.rejoin.link.carry(&state.agent, &inviter, &payload);
+        #[cfg(not(test))]
+        let carried = false;
+        let poll_result = if carried {
+            Ok(())
+        } else {
+            state
+                .agent
+                .send_direct_with_config(&inviter, payload, direct_message_send_config())
+                .await
+                .map(|_| ())
+        };
         if !attempt_id.is_empty() {
             let now_ms = now_millis_u64();
             let mut attempts = state
@@ -65673,6 +65980,7 @@ pub(in crate::server) mod tests {
             base_roster_fetch_slots: StdMutex::new(HashMap::new()),
             base_roster_chunk_buffers: StdMutex::new(HashMap::new()),
             pending_open_joins: StdMutex::new(HashMap::new()),
+            rejoin: RejoinRuntime::new(data_dir),
             pending_join_refusals: StdMutex::new(HashMap::new()),
             pending_join_notices: StdMutex::new(HashMap::new()),
             join_pending_notice_sign_limiter: StdMutex::new(JoinRefusalSignLimiter::default()),

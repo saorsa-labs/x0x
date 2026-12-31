@@ -224,6 +224,15 @@ impl Hold {
         HoldAction::DropStatement { start_check }
     }
 
+    /// Monotonic time at which the current answer or silence stops counting.
+    #[must_use]
+    pub(crate) fn permission_ends_ms(&self) -> u64 {
+        match self.step {
+            Step::Checking { basis } => basis.at().saturating_add(ANSWER_VALID_MS),
+            _ => 0,
+        }
+    }
+
     /// The re-check under the membership lock, just before the commit.
     #[must_use]
     pub(crate) fn may_commit(&self, covered: bool, head_revision: u64, now: Clock) -> bool {

@@ -47,9 +47,10 @@ use super::named_groups::{
     apply_signed_public_revision_catchup, confirm_named_groups_durability,
     ensure_named_group_listeners, group_membership_lock, named_group_direct_delivery_config,
     now_millis_u64, persist_named_group_info, persist_named_groups_mutation,
-    refresh_group_card_cache_from_info, signed_public_bootstrap_snapshot,
-    validate_public_group_bootstrap, write_named_groups_json_atomic, AtomicWriteOutcome,
-    PublicGroupBootstrap, MAX_BOOTSTRAP_INSTALLED_GROUPS,
+    refresh_group_card_cache_from_info, rejoin_refuses_snapshot, rejoin_seat_granted,
+    signed_public_bootstrap_snapshot, validate_public_group_bootstrap,
+    write_named_groups_json_atomic, AtomicWriteOutcome, PublicGroupBootstrap,
+    MAX_BOOTSTRAP_INSTALLED_GROUPS,
 };
 
 /// Strict typed-DM framing for a signed-public group bootstrap. The legacy
@@ -395,6 +396,27 @@ async fn deliver_public_group_bootstrap_bounded(
 
     let recipient = parse_agent_id_hex(&obligation.recipient_hex)
         .map_err(x0x::dm::DmError::EnvelopeConstruction)?;
+    #[cfg(test)]
+    if let Some(installed) = state
+        .rejoin
+        .link
+        .carry_snapshot(&state.agent, &recipient, &obligation.payload)
+        .await
+    {
+        return if installed {
+            Ok(PublicGroupBootstrapDelivery::V2ApplicationAck(
+                x0x::dm::DmReceipt {
+                    request_id: public_group_bootstrap_request_id(obligation)
+                        .map_err(x0x::dm::DmError::EnvelopeConstruction)?,
+                    accepted_at: std::time::Instant::now(),
+                    retries_used: 0,
+                    path: x0x::dm::DmPath::GossipInbox,
+                },
+            ))
+        } else {
+            Err(x0x::dm::DmError::PublishFailed("snapshot refused".into()))
+        };
+    }
     if public_group_bootstrap_wire_version(state, &recipient).await
         == PublicGroupBootstrapWireVersion::LegacyV1
     {
@@ -1573,6 +1595,10 @@ pub(in crate::server) async fn admit_public_group_bootstrap(
             }
         };
 
+    if rejoin_refuses_snapshot(state, &group_id, group.state_revision).await {
+        return Err("this node gave up the seat the public-group bootstrap grants".to_string());
+    }
+
     let installed_frontier_matches = {
         let groups = state.named_groups.read().await;
         // #732: the both-spellings rule comes from the one shared resolver —
@@ -1659,6 +1685,7 @@ pub(in crate::server) async fn admit_public_group_bootstrap(
             })
             .await;
             if matches!(caught_up, Ok(AtomicWriteOutcome::Durable)) {
+                rejoin_seat_granted(state, &group_id).await;
                 if let Some((key, info)) = {
                     let groups = state.named_groups.read().await;
                     crate::server::resolve_group_entry_locked(&groups, &group_id)
@@ -1731,6 +1758,9 @@ pub(in crate::server) async fn admit_public_group_bootstrap(
         true
     })
     .await;
+    if matches!(outcome, Ok(AtomicWriteOutcome::Durable)) {
+        rejoin_seat_granted(state, &stable_group_id).await;
+    }
     drop(membership_guard);
     // Only `Durable` — rename plus parent-directory fsync — earns `Inserted`.
     // `ReplacedNotDurable` is visible but not yet proven to survive a crash, so

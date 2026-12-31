@@ -7,6 +7,22 @@ use crate::groups::displaced_self_leave::{
 };
 use crate::identity::{AgentCertificate, AgentKeypair, UserKeypair};
 
+/// Longer than an admin waits for answers before it acts on a displaced leave.
+const PAST_THE_HOLD: Duration = Duration::from_secs(60);
+
+async fn apply_and_wait(
+    state: &Arc<AppState>,
+    event: NamedGroupMetadataEvent,
+    sender: AgentId,
+    verified: bool,
+    envelope_bytes: Option<&[u8]>,
+) -> ApplyMetadataResult {
+    let outcome =
+        apply_named_group_metadata_event(state, event, sender, verified, envelope_bytes).await;
+    tokio::time::sleep(PAST_THE_HOLD).await;
+    outcome
+}
+
 async fn make_node_state() -> Result<(Arc<AppState>, tempfile::TempDir)> {
     let dir = tempfile::tempdir()?;
     let data_dir = dir.path();
@@ -240,7 +256,7 @@ fn published_member_removed_events(state: &AppState) -> Vec<NamedGroupMetadataEv
 /// Apply test 1 (reported #2986 bug): owner removes C, then receives admin B's
 /// self-leave sealed on the parent state before C's removal. B ends up removed
 /// by the owner, the head moves by +1, and no fork quarantine or evidence is set.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn issue2986_reported_bug_displaced_admin_self_leave_is_committed_without_quarantine(
 ) -> Result<()> {
     let (owner_state, _dir) = make_node_state().await?;
@@ -282,9 +298,7 @@ async fn issue2986_reported_bug_displaced_admin_self_leave_is_committed_without_
         .clear();
 
     let leave_event = sign_self_leave(&owner_state, &parent, &b_kp, now_millis_u64()).await?;
-    let _ =
-        apply_named_group_metadata_event(&owner_state, leave_event, b_kp.agent_id(), true, None)
-            .await;
+    let _ = apply_and_wait(&owner_state, leave_event, b_kp.agent_id(), true, None).await;
 
     let groups = owner_state.named_groups.read().await;
     let live = groups.get(&group_id).context("group retained on owner")?;
@@ -297,7 +311,7 @@ async fn issue2986_reported_bug_displaced_admin_self_leave_is_committed_without_
     assert_eq!(b_row.state, x0x::groups::GroupMemberState::Removed);
     assert_eq!(b_row.removed_by.as_deref(), Some(owner_hex.as_str()));
 
-    // Follow-up removal must NOT be sent directly to the leaver B.
+    // B may have rejoined without an answer reaching this admin, so it is told.
     let direct_to_leaver = owner_state
         .named_group_test_recorders
         .direct_deliveries
@@ -307,15 +321,12 @@ async fn issue2986_reported_bug_displaced_admin_self_leave_is_committed_without_
         .any(|(recipient, _, kind, _)| {
             recipient.eq_ignore_ascii_case(&b_hex) && *kind == "member_removed"
         });
-    assert!(
-        !direct_to_leaver,
-        "follow-up removal must not be addressed to the leaver (who already left)"
-    );
+    assert!(direct_to_leaver);
     Ok(())
 }
 
 /// Apply test 2: same race with B as a plain member.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn issue2986_displaced_plain_member_self_leave_is_committed() -> Result<()> {
     let (owner_state, _dir) = make_node_state().await?;
     let owner_hex = hex_of_state(&owner_state);
@@ -347,9 +358,7 @@ async fn issue2986_displaced_plain_member_self_leave_is_committed() -> Result<()
         .clear();
 
     let leave_event = sign_self_leave(&owner_state, &parent, &b_kp, now_millis_u64()).await?;
-    let _ =
-        apply_named_group_metadata_event(&owner_state, leave_event, b_kp.agent_id(), true, None)
-            .await;
+    let _ = apply_and_wait(&owner_state, leave_event, b_kp.agent_id(), true, None).await;
 
     let groups = owner_state.named_groups.read().await;
     let live = groups.get(&group_id).context("group retained")?;
@@ -369,7 +378,7 @@ async fn issue2986_displaced_plain_member_self_leave_is_committed() -> Result<()
 /// Fable condition 1: owner-certified group with invite lineage — plain member
 /// displaced self-leave must NOT record `unauthorized_signer` fork evidence or
 /// quarantine, and must be committed by the owner.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn issue2986_owner_certified_plain_member_displaced_self_leave_no_quarantine() -> Result<()> {
     let (owner_state, _dir, owner_user) = make_owner_certified_node_state([0x91u8; 32]).await?;
     let owner_hex = hex_of_state(&owner_state);
@@ -403,9 +412,7 @@ async fn issue2986_owner_certified_plain_member_displaced_self_leave_no_quaranti
         .clear();
 
     let leave_event = sign_self_leave(&owner_state, &parent, &b_kp, now_millis_u64()).await?;
-    let _ =
-        apply_named_group_metadata_event(&owner_state, leave_event, b_kp.agent_id(), true, None)
-            .await;
+    let _ = apply_and_wait(&owner_state, leave_event, b_kp.agent_id(), true, None).await;
 
     let groups = owner_state.named_groups.read().await;
     let live = groups.get(&group_id).context("group retained")?;
@@ -425,7 +432,7 @@ async fn issue2986_owner_certified_plain_member_displaced_self_leave_no_quaranti
 /// Fable condition 1: owner-certified group with invite lineage — admin
 /// displaced self-leave must NOT quarantine or record fork evidence, and must
 /// be committed by the remaining admin.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn issue2986_owner_certified_admin_displaced_self_leave_no_quarantine() -> Result<()> {
     let (owner_state, _dir, owner_user) = make_owner_certified_node_state([0x92u8; 32]).await?;
     let owner_hex = hex_of_state(&owner_state);
@@ -459,9 +466,7 @@ async fn issue2986_owner_certified_admin_displaced_self_leave_no_quarantine() ->
         .clear();
 
     let leave_event = sign_self_leave(&owner_state, &parent, &b_kp, now_millis_u64()).await?;
-    let _ =
-        apply_named_group_metadata_event(&owner_state, leave_event, b_kp.agent_id(), true, None)
-            .await;
+    let _ = apply_and_wait(&owner_state, leave_event, b_kp.agent_id(), true, None).await;
 
     let groups = owner_state.named_groups.read().await;
     let live = groups.get(&group_id).context("group retained")?;
@@ -480,7 +485,7 @@ async fn issue2986_owner_certified_admin_displaced_self_leave_no_quarantine() ->
 
 /// Apply test 3: delivering the same displaced self-leave three times produces
 /// exactly one removal commit.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn issue2986_duplicate_displaced_leave_commits_at_most_once() -> Result<()> {
     let (owner_state, _dir) = make_node_state().await?;
     let b_kp = AgentKeypair::generate()?;
@@ -522,6 +527,7 @@ async fn issue2986_duplicate_displaced_leave_commits_at_most_once() -> Result<()
         )
         .await;
     }
+    tokio::time::sleep(PAST_THE_HOLD).await;
 
     let groups = owner_state.named_groups.read().await;
     let live = groups.get(&group_id).context("group retained")?;
@@ -538,7 +544,7 @@ async fn issue2986_duplicate_displaced_leave_commits_at_most_once() -> Result<()
 
 /// Apply test 4: two admins remain; only the chosen one (signer of displacing
 /// commit) signs, and the other accepts its follow-up commit without quarantining.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn issue2986_two_remaining_admins_only_chosen_admin_signs_and_other_converges() -> Result<()>
 {
     let (admin1_state, _dir1) = make_node_state().await?;
@@ -571,20 +577,14 @@ async fn issue2986_two_remaining_admins_only_chosen_admin_signs_and_other_conver
     let c_removal = published_member_removed_events(&admin1_state)
         .pop()
         .context("C removal event")?;
-    let applied_c = apply_named_group_metadata_event(
-        &admin2_state,
-        c_removal,
-        admin1_kp.agent_id(),
-        true,
-        None,
-    )
-    .await;
+    let applied_c =
+        apply_and_wait(&admin2_state, c_removal, admin1_kp.agent_id(), true, None).await;
     assert!(applied_c.accepted);
 
     let leave_event = sign_self_leave(&admin1_state, &parent, &b_kp, now_millis_u64()).await?;
 
     // Admin 2 receives the displaced leave first: must NOT sign and must NOT quarantine.
-    let _ = apply_named_group_metadata_event(
+    let _ = apply_and_wait(
         &admin2_state,
         leave_event.clone(),
         b_kp.agent_id(),
@@ -602,9 +602,7 @@ async fn issue2986_two_remaining_admins_only_chosen_admin_signs_and_other_conver
     }
 
     // Admin 1 (chosen actor) receives the displaced leave and commits B's removal.
-    let _ =
-        apply_named_group_metadata_event(&admin1_state, leave_event, b_kp.agent_id(), true, None)
-            .await;
+    let _ = apply_and_wait(&admin1_state, leave_event, b_kp.agent_id(), true, None).await;
     let followup = published_member_removed_events(&admin1_state)
         .into_iter()
         .find(|ev| matches!(ev, NamedGroupMetadataEvent::MemberRemoved { agent_id, .. } if agent_id == &b_hex))
@@ -612,8 +610,7 @@ async fn issue2986_two_remaining_admins_only_chosen_admin_signs_and_other_conver
 
     // Admin 2 applies Admin 1's follow-up removal and converges.
     let applied_followup =
-        apply_named_group_metadata_event(&admin2_state, followup, admin1_kp.agent_id(), true, None)
-            .await;
+        apply_and_wait(&admin2_state, followup, admin1_kp.agent_id(), true, None).await;
     assert!(applied_followup.accepted);
 
     let a1_head = admin1_state
@@ -634,7 +631,7 @@ async fn issue2986_two_remaining_admins_only_chosen_admin_signs_and_other_conver
 
 /// Apply test 5: when the displacing signer is gone, the lowest active admin
 /// (excluding the leaver) signs and the other remaining admin waits and accepts.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn issue2986_displacing_signer_gone_falls_back_to_lowest_active_admin() -> Result<()> {
     let (s1, _d1) = make_node_state().await?;
     let (s2, _d2) = make_node_state().await?;
@@ -676,7 +673,7 @@ async fn issue2986_displacing_signer_gone_falls_back_to_lowest_active_admin() ->
     let leave_event = sign_self_leave(&low_state, &parent, &b_kp, now_ms + 20).await?;
 
     // Higher active admin must NOT sign and must NOT quarantine.
-    let _ = apply_named_group_metadata_event(
+    let _ = apply_and_wait(
         &high_state,
         leave_event.clone(),
         b_kp.agent_id(),
@@ -694,16 +691,13 @@ async fn issue2986_displacing_signer_gone_falls_back_to_lowest_active_admin() ->
     }
 
     // Lowest active admin MUST sign the follow-up removal.
-    let _ = apply_named_group_metadata_event(&low_state, leave_event, b_kp.agent_id(), true, None)
-        .await;
+    let _ = apply_and_wait(&low_state, leave_event, b_kp.agent_id(), true, None).await;
     let followup = published_member_removed_events(&low_state)
         .into_iter()
         .find(|ev| matches!(ev, NamedGroupMetadataEvent::MemberRemoved { agent_id, .. } if agent_id == &b_hex))
         .context("follow-up removal from lowest admin")?;
 
-    let applied =
-        apply_named_group_metadata_event(&high_state, followup, low_kp.agent_id(), true, None)
-            .await;
+    let applied = apply_and_wait(&high_state, followup, low_kp.agent_id(), true, None).await;
     assert!(applied.accepted);
     assert!(!high_state
         .named_groups
@@ -717,7 +711,7 @@ async fn issue2986_displacing_signer_gone_falls_back_to_lowest_active_admin() ->
 
 /// Fable condition 3: when the leaver itself signed the displacing commit,
 /// Rule 1 excludes the leaver and Rule 2 picks the lowest remaining admin.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn issue2986_leaver_signed_displacing_commit_is_excluded_from_writer_rule() -> Result<()> {
     let (owner_state, _dir) = make_node_state().await?;
     let owner_hex = hex_of_state(&owner_state);
@@ -740,9 +734,7 @@ async fn issue2986_leaver_signed_displacing_commit_is_excluded_from_writer_rule(
     persist_group_on(&owner_state, &group_id, info).await?;
 
     let leave_event = sign_self_leave(&owner_state, &parent, &b_kp, now_ms + 10).await?;
-    let _ =
-        apply_named_group_metadata_event(&owner_state, leave_event, b_kp.agent_id(), true, None)
-            .await;
+    let _ = apply_and_wait(&owner_state, leave_event, b_kp.agent_id(), true, None).await;
 
     let groups = owner_state.named_groups.read().await;
     let live = groups.get(&group_id).context("group retained")?;
@@ -761,7 +753,7 @@ async fn issue2986_leaver_signed_displacing_commit_is_excluded_from_writer_rule(
 
 /// Apply test 6: a plain member receiving the losing leave makes no commit,
 /// does not quarantine, and accepts the admin's follow-up removal.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn issue2986_plain_member_ignores_displaced_leave_without_quarantine_and_accepts_followup(
 ) -> Result<()> {
     let (owner_state, _dir_o) = make_node_state().await?;
@@ -794,15 +786,9 @@ async fn issue2986_plain_member_ignores_displaced_leave_without_quarantine_and_a
         .pop()
         .context("C removal")?;
     assert!(
-        apply_named_group_metadata_event(
-            &member_state,
-            c_removal,
-            owner_kp.agent_id(),
-            true,
-            None,
-        )
-        .await
-        .accepted
+        apply_and_wait(&member_state, c_removal, owner_kp.agent_id(), true, None,)
+            .await
+            .accepted
     );
 
     owner_state
@@ -815,7 +801,7 @@ async fn issue2986_plain_member_ignores_displaced_leave_without_quarantine_and_a
     let leave_event = sign_self_leave(&owner_state, &parent, &b_kp, now_millis_u64()).await?;
 
     // Plain member sees the displaced leave: no commit, no quarantine.
-    let _ = apply_named_group_metadata_event(
+    let _ = apply_and_wait(
         &member_state,
         leave_event.clone(),
         b_kp.agent_id(),
@@ -833,15 +819,13 @@ async fn issue2986_plain_member_ignores_displaced_leave_without_quarantine_and_a
     }
 
     // Owner commits the follow-up removal; plain member applies it cleanly.
-    let _ =
-        apply_named_group_metadata_event(&owner_state, leave_event, b_kp.agent_id(), true, None)
-            .await;
+    let _ = apply_and_wait(&owner_state, leave_event, b_kp.agent_id(), true, None).await;
     let followup = published_member_removed_events(&owner_state)
         .into_iter()
         .find(|ev| matches!(ev, NamedGroupMetadataEvent::MemberRemoved { agent_id, .. } if agent_id == &b_hex))
         .context("follow-up removal")?;
     assert!(
-        apply_named_group_metadata_event(&member_state, followup, owner_kp.agent_id(), true, None)
+        apply_and_wait(&member_state, followup, owner_kp.agent_id(), true, None)
             .await
             .accepted
     );
@@ -853,7 +837,7 @@ async fn issue2986_plain_member_ignores_displaced_leave_without_quarantine_and_a
 }
 
 /// Apply test 7: two members leave from the same parent; both end up removed.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn issue2986_two_displaced_leaves_from_same_parent_both_removed() -> Result<()> {
     let (owner_state, _dir) = make_node_state().await?;
     let b_kp = AgentKeypair::generate()?;
@@ -883,10 +867,8 @@ async fn issue2986_two_displaced_leaves_from_same_parent_both_removed() -> Resul
     let leave_b = sign_self_leave(&owner_state, &parent, &b_kp, now_ms).await?;
     let leave_d = sign_self_leave(&owner_state, &parent, &d_kp, now_ms + 1).await?;
 
-    let _ =
-        apply_named_group_metadata_event(&owner_state, leave_b, b_kp.agent_id(), true, None).await;
-    let _ =
-        apply_named_group_metadata_event(&owner_state, leave_d, d_kp.agent_id(), true, None).await;
+    let _ = apply_and_wait(&owner_state, leave_b, b_kp.agent_id(), true, None).await;
+    let _ = apply_and_wait(&owner_state, leave_d, d_kp.agent_id(), true, None).await;
 
     let groups = owner_state.named_groups.read().await;
     let live = groups.get(&group_id).context("group retained")?;
@@ -901,7 +883,7 @@ async fn issue2986_two_displaced_leaves_from_same_parent_both_removed() -> Resul
 
 /// Apply test 8: when the leaver is the only admin left after the race, no
 /// commit is made and the last-admin rule holds.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn issue2986_leaver_is_sole_remaining_admin_keeps_last_admin_invariant() -> Result<()> {
     let (member_state, _dir) = make_node_state().await?;
     let member_kp = member_state.agent.identity().agent_keypair();
@@ -941,8 +923,7 @@ async fn issue2986_leaver_is_sole_remaining_admin_keeps_last_admin_invariant() -
 
     // B's displaced self-leave (signed on parent rev 1) arrives.
     let leave_b = sign_self_leave(&member_state, &parent, &b_kp, now_ms + 20).await?;
-    let _ =
-        apply_named_group_metadata_event(&member_state, leave_b, b_kp.agent_id(), true, None).await;
+    let _ = apply_and_wait(&member_state, leave_b, b_kp.agent_id(), true, None).await;
 
     let groups = member_state.named_groups.read().await;
     let live = groups.get(&group_id).context("group retained")?;
@@ -958,7 +939,7 @@ async fn issue2986_leaver_is_sole_remaining_admin_keeps_last_admin_invariant() -
 
 /// Apply test 9: GSS group follow-up removal rotates the shared secret and
 /// delivers the new secret envelope to remaining members.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn issue2986_gss_displaced_self_leave_rotates_secret_for_survivors() -> Result<()> {
     let (owner_state, _dir_o) = make_node_state().await?;
     let (survivor_state, _dir_s) = make_node_state().await?;
@@ -1032,8 +1013,7 @@ async fn issue2986_gss_displaced_self_leave_rotates_secret_for_survivors() -> Re
         .clear();
 
     let leave_b = sign_self_leave(&owner_state, &parent, &b_kp, now_ms + 50).await?;
-    let _ =
-        apply_named_group_metadata_event(&owner_state, leave_b, b_kp.agent_id(), true, None).await;
+    let _ = apply_and_wait(&owner_state, leave_b, b_kp.agent_id(), true, None).await;
 
     let groups = owner_state.named_groups.read().await;
     let live = groups.get(&group_id).context("group retained")?;
@@ -1065,7 +1045,7 @@ async fn issue2986_gss_displaced_self_leave_rotates_secret_for_survivors() -> Re
 
 /// Fable condition 4: an old displaced self-leave (past the age bound) is NOT
 /// acted on, and is still NOT treated as fork evidence.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn issue2986_old_displaced_self_leave_is_not_acted_on_and_not_fork_evidence() -> Result<()> {
     let (owner_state, _dir) = make_node_state().await?;
     let b_kp = AgentKeypair::generate()?;
@@ -1091,8 +1071,7 @@ async fn issue2986_old_displaced_self_leave_is_not_acted_on_and_not_fork_evidenc
 
     let stale_ts = now_millis_u64().saturating_sub(DISPLACED_SELF_LEAVE_MAX_AGE_MS + 60_000);
     let old_leave = sign_self_leave(&owner_state, &parent, &b_kp, stale_ts).await?;
-    let _ = apply_named_group_metadata_event(&owner_state, old_leave, b_kp.agent_id(), true, None)
-        .await;
+    let _ = apply_and_wait(&owner_state, old_leave, b_kp.agent_id(), true, None).await;
 
     let groups = owner_state.named_groups.read().await;
     let live = groups.get(&group_id).context("group retained")?;
@@ -1114,7 +1093,7 @@ async fn issue2986_old_displaced_self_leave_is_not_acted_on_and_not_fork_evidenc
 
 /// Invariant 7 / Fable condition 2: an already quarantined group is not changed
 /// by a displaced self-leave.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn issue2986_already_quarantined_group_ignores_displaced_self_leave() -> Result<()> {
     let (owner_state, _dir) = make_node_state().await?;
     let b_kp = AgentKeypair::generate()?;
@@ -1176,9 +1155,7 @@ async fn issue2986_already_quarantined_group_ignores_displaced_self_leave() -> R
         .clear();
 
     let leave_event = sign_self_leave(&owner_state, &parent, &b_kp, now_millis_u64()).await?;
-    let _ =
-        apply_named_group_metadata_event(&owner_state, leave_event, b_kp.agent_id(), true, None)
-            .await;
+    let _ = apply_and_wait(&owner_state, leave_event, b_kp.agent_id(), true, None).await;
 
     let groups = owner_state.named_groups.read().await;
     let live = groups.get(&group_id).context("group retained")?;
@@ -1191,7 +1168,7 @@ async fn issue2986_already_quarantined_group_ignores_displaced_self_leave() -> R
 /// Invariant 6: a conflicting admin commit that changes anything besides its
 /// signer's own seat (e.g., also renames the group) still records fork evidence
 /// and quarantines the group.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn issue2986_real_fork_with_extra_change_still_quarantines() -> Result<()> {
     let (owner_state, _dir) = make_node_state().await?;
     let b_kp = AgentKeypair::generate()?;
@@ -1234,9 +1211,7 @@ async fn issue2986_real_fork_with_extra_change_still_quarantines() -> Result<()>
         commit: Some(commit),
     };
 
-    let _ =
-        apply_named_group_metadata_event(&owner_state, forged_event, b_kp.agent_id(), true, None)
-            .await;
+    let _ = apply_and_wait(&owner_state, forged_event, b_kp.agent_id(), true, None).await;
 
     let groups = owner_state.named_groups.read().await;
     let live = groups.get(&group_id).context("group retained")?;
@@ -1251,7 +1226,7 @@ async fn issue2986_real_fork_with_extra_change_still_quarantines() -> Result<()>
 
 /// Scope check: TreeKEM groups remain out of scope for Parts 1 & 2 and keep
 /// today's behaviour (no follow-up removal, fork quarantine set on admin conflict).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn issue2986_treekem_group_keeps_existing_behaviour() -> Result<()> {
     let (owner_state, _dir) = make_node_state().await?;
     let owner_kp = owner_state.agent.identity().agent_keypair();
@@ -1292,9 +1267,7 @@ async fn issue2986_treekem_group_keeps_existing_behaviour() -> Result<()> {
     persist_group_on(&owner_state, &group_id, info).await?;
 
     let leave_event = sign_self_leave(&owner_state, &parent, &b_kp, now_ms + 20).await?;
-    let _ =
-        apply_named_group_metadata_event(&owner_state, leave_event, b_kp.agent_id(), true, None)
-            .await;
+    let _ = apply_and_wait(&owner_state, leave_event, b_kp.agent_id(), true, None).await;
 
     let groups = owner_state.named_groups.read().await;
     let live = groups.get(&group_id).context("group retained")?;
@@ -1587,7 +1560,7 @@ async fn issue2986_membership_lock_held_through_admin_remint_on_http_and_followu
         // (i.e. strictly past `commit_non_treekem_member_removal_locked`,
         // inside `deliver_non_treekem_member_removal_locked`).
         let mut saw_locked_before_remint_complete = false;
-        let observer = tokio::time::timeout(Duration::from_secs(10), async {
+        let observer = tokio::time::timeout(PAST_THE_HOLD, async {
             loop {
                 let published_removal = !published_member_removed_events(state).is_empty();
                 let current_rev = state
@@ -1809,7 +1782,7 @@ async fn issue2986_membership_lock_held_through_admin_remint_on_http_and_followu
 ///   falls through to commit apply: a plain member is not fork-authenticated
 ///   (no fork evidence), while a conflicting admin-signed commit records fork
 ///   evidence and quarantines the group without triggering a follow-up removal.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn issue2986_crafted_self_leave_with_secret_epoch_or_key_package_does_not_trigger_followup(
 ) -> Result<()> {
     let (owner_state, _dir) = make_node_state().await?;
@@ -1843,14 +1816,7 @@ async fn issue2986_crafted_self_leave_with_secret_epoch_or_key_package_does_not_
     if let NamedGroupMetadataEvent::MemberRemoved { secret_epoch, .. } = &mut with_secret_epoch {
         *secret_epoch = Some(1);
     }
-    let _ = apply_named_group_metadata_event(
-        &owner_state,
-        with_secret_epoch,
-        b_kp.agent_id(),
-        true,
-        None,
-    )
-    .await;
+    let _ = apply_and_wait(&owner_state, with_secret_epoch, b_kp.agent_id(), true, None).await;
     {
         let groups = owner_state.named_groups.read().await;
         let live = groups.get(&group_id).context("group after secret_epoch")?;
@@ -1871,8 +1837,7 @@ async fn issue2986_crafted_self_leave_with_secret_epoch_or_key_package_does_not_
     {
         *target_key_package_b64 = Some("AAAA".to_string());
     }
-    let _ =
-        apply_named_group_metadata_event(&owner_state, with_kp, b_kp.agent_id(), true, None).await;
+    let _ = apply_and_wait(&owner_state, with_kp, b_kp.agent_id(), true, None).await;
     {
         let groups = owner_state.named_groups.read().await;
         let live = groups.get(&group_id).context("group after key_package")?;
@@ -1891,7 +1856,7 @@ async fn issue2986_crafted_self_leave_with_secret_epoch_or_key_package_does_not_
     {
         *secret_epoch = Some(1);
     }
-    let _ = apply_named_group_metadata_event(
+    let _ = apply_and_wait(
         &owner_state,
         admin_with_secret_epoch,
         d_kp.agent_id(),
@@ -1923,9 +1888,7 @@ async fn issue2986_crafted_self_leave_with_secret_epoch_or_key_package_does_not_
     {
         *target_key_package_b64 = Some("AAAA".to_string());
     }
-    let _ =
-        apply_named_group_metadata_event(&owner_state, admin_with_kp, d_kp.agent_id(), true, None)
-            .await;
+    let _ = apply_and_wait(&owner_state, admin_with_kp, d_kp.agent_id(), true, None).await;
     {
         let groups = owner_state.named_groups.read().await;
         let live = groups
@@ -1948,7 +1911,7 @@ async fn issue2986_crafted_self_leave_with_secret_epoch_or_key_package_does_not_
 /// Route-level coverage for replay-after-remove-and-readd (continuous-active
 /// guard) and future-skew age rejection: neither acts and neither records fork
 /// evidence.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn issue2986_replay_after_remove_and_readd_and_future_skew_do_not_act_or_quarantine(
 ) -> Result<()> {
     let (owner_state, _dir) = make_node_state().await?;
@@ -1985,9 +1948,7 @@ async fn issue2986_replay_after_remove_and_readd_and_future_skew_do_not_act_or_q
     advanced.seal_commit(owner_kp, now_ms + 20)?;
     persist_group_on(&owner_state, &group_id, advanced).await?;
 
-    let _ =
-        apply_named_group_metadata_event(&owner_state, stale_leave, b_kp.agent_id(), true, None)
-            .await;
+    let _ = apply_and_wait(&owner_state, stale_leave, b_kp.agent_id(), true, None).await;
     {
         let groups = owner_state.named_groups.read().await;
         let live = groups.get(&group_id).context("group after readd")?;
@@ -2005,9 +1966,7 @@ async fn issue2986_replay_after_remove_and_readd_and_future_skew_do_not_act_or_q
     let future_ts =
         now_millis_u64().saturating_add(DISPLACED_SELF_LEAVE_MAX_FUTURE_SKEW_MS + 60_000);
     let future_leave = sign_self_leave(&owner_state, &parent, &c_kp, future_ts).await?;
-    let _ =
-        apply_named_group_metadata_event(&owner_state, future_leave, c_kp.agent_id(), true, None)
-            .await;
+    let _ = apply_and_wait(&owner_state, future_leave, c_kp.agent_id(), true, None).await;
     {
         let groups = owner_state.named_groups.read().await;
         let live = groups.get(&group_id).context("group after future skew")?;

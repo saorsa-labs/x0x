@@ -390,6 +390,17 @@ impl DepartureStore {
             .or_else(|| self.entries.values().find(|entry| entry.matches(id)))
     }
 
+    /// The stable ID of every entry.
+    #[must_use]
+    pub(in crate::server) fn group_ids(&self) -> Vec<String> {
+        self.entries.keys().cloned().collect()
+    }
+
+    /// Replace an entry in memory when only its unsaved fields changed.
+    pub(in crate::server) fn put_unsaved(&mut self, entry: DepartureEntry) {
+        self.entries.insert(entry.group_id.clone(), entry);
+    }
+
     /// Save an entry. Memory changes only after the file does.
     ///
     /// # Errors

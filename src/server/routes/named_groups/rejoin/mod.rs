@@ -1,12 +1,32 @@
-//! Signed rejoin on the daemon: wire forms, the member's saved departures,
-//! and the member's phases. The signed statement and the admin rules are in
+//! Signed rejoin on the daemon. The member's side is `departures`, `machine`,
+//! `runtime` and `driver`; the admin's side is `authority`; `wire` holds the
+//! message forms. The signed statement and the admin rules are in
 //! `crate::groups::rejoin`.
 
-pub(super) mod departures;
-pub(super) mod machine;
+mod authority;
+mod departures;
+mod driver;
+mod machine;
+mod runtime;
 pub(in crate::server) mod wire;
 
 #[cfg(test)]
 mod fixtures;
 #[cfg(test)]
+pub(in crate::server) mod link;
+#[cfg(test)]
+mod scenarios;
+#[cfg(test)]
 mod state_table;
+
+pub(in crate::server) use authority::{
+    admission_may_seal, covering_seq, gate_join, leave_may_apply, push_ended, receive_answer,
+    receive_query, start_hold, HeadReporter, JoinGate, JoinSource,
+};
+pub(in crate::server) use driver::{maintain, run_maintenance};
+pub(in crate::server) use runtime::{
+    abandon_join, apply_leave_named_by_add, begin_invite_join, begin_open_join, invite_path,
+    invite_start, load, own_leave_seen, refuse_join, refuses_snapshot, remember_leave,
+    removal_applies, seat_granted, unique_leave_time, Failed, InviteStart, OpenJoinStart,
+    RejoinRuntime, SelfRemoval,
+};

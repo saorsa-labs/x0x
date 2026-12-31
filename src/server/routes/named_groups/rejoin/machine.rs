@@ -9,7 +9,7 @@
 //! authorise a removal.
 
 use super::departures::{
-    DepartureEntry, GoKind, LastGo, Phase, SavedJoin, SavedLeave, StoredAnswer,
+    DepartureEntry, GoKind, JoinPath, LastGo, Phase, SavedJoin, SavedLeave, StoredAnswer,
 };
 use super::wire::RejoinReply;
 use crate::groups::rejoin::{next_seq, Clock, REJOIN_RECORD_MAX_AGE_MS, REJOIN_RECORD_SETTLE_MS};
@@ -364,7 +364,7 @@ pub(in crate::server) fn step(
     now: Clock,
 ) -> Step {
     match event {
-        Event::UserJoin { join, base_seat } => user_join(entry, join, *base_seat, now),
+        Event::UserJoin { join, base_seat } => user_join(entry, join, *base_seat, live, now),
         Event::UserDelete { leave } => user_delete(entry, leave.as_deref(), live, now),
         Event::SeatGranted => seat_granted(entry, live),
         Event::Stored {
@@ -444,16 +444,25 @@ fn note_answer(before: &DepartureEntry, admin: &str, mut step: Step) -> Step {
     step
 }
 
-fn user_join(entry: &DepartureEntry, join: &SavedJoin, base_seat: Option<u64>, now: Clock) -> Step {
+fn user_join(
+    entry: &DepartureEntry,
+    join: &SavedJoin,
+    base_seat: Option<u64>,
+    live: &Live,
+    now: Clock,
+) -> Step {
     let mut effects = Vec::new();
     match entry.phase {
         Phase::Seated => return Step::only(entry, Effect::AlreadyMember),
         Phase::Joining => {
-            if entry
+            // An invite attempt without its stub was interrupted. The saved
+            // join has nothing to receive its result.
+            let resumable = join.path == JoinPath::OpenJoin || *live != Live::NoRecord;
+            let same = entry
                 .join
                 .as_ref()
-                .is_some_and(|held| held.path == join.path)
-            {
+                .is_some_and(|held| held.path == join.path);
+            if same && resumable {
                 return Step::only(entry, Effect::SendJoin { admin: None });
             }
             effects.push(Effect::DropStub);
