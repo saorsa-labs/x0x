@@ -20,6 +20,7 @@
 //! ```
 
 use crate::http::build_http_client;
+use crate::local_transport::{local_socket_error_in, Transport, TransportError};
 #[cfg(feature = "rider")]
 use crate::rider::{RiderClient, RiderEventsHttpError};
 use anyhow::{bail, Context as _, Result};
@@ -451,10 +452,11 @@ fn is_permanent(status: u16) -> bool {
 }
 
 pub(crate) struct DaemonSource {
-    http: reqwest::Client,
+    transport: Transport,
     base_url: String,
-    /// The instance's port file. A restarted daemon can have a new port.
-    port_file: Option<PathBuf>,
+    /// The instance's data directory. A restarted daemon can update `api.port`
+    /// (for the `Host` header) and rebind `api.sock`.
+    instance_dir: Option<PathBuf>,
     path: String,
     headers: reqwest::header::HeaderMap,
 }
@@ -462,7 +464,7 @@ pub(crate) struct DaemonSource {
 impl DaemonSource {
     pub(crate) fn new(
         base_url: String,
-        port_file: Option<PathBuf>,
+        instance_dir: Option<PathBuf>,
         path: String,
         headers: reqwest::header::HeaderMap,
     ) -> Result<Self> {
@@ -473,10 +475,14 @@ impl DaemonSource {
                 .tcp_keepalive(TCP_KEEPALIVE),
         )
         .context("failed to create HTTP client")?;
+        let transport = match instance_dir.clone() {
+            Some(dir) => Transport::local(http, dir, CONNECT_TIMEOUT, None),
+            None => Transport::tcp(http, None),
+        };
         Ok(Self {
-            http,
+            transport,
             base_url,
-            port_file,
+            instance_dir,
             path,
             headers,
         })
@@ -484,24 +490,42 @@ impl DaemonSource {
 
     async fn open(&mut self) -> Result<reqwest::Response> {
         if let Some(addr) = self
-            .port_file
+            .instance_dir
             .as_ref()
-            .and_then(|file| std::fs::read_to_string(file).ok())
+            .and_then(|dir| std::fs::read_to_string(dir.join("api.port")).ok())
         {
             let addr = addr.trim();
             if !addr.is_empty() {
-                self.base_url = format!("http://{addr}");
+                self.base_url = if addr.starts_with("http://") || addr.starts_with("https://") {
+                    addr.to_string()
+                } else {
+                    format!("http://{addr}")
+                };
             }
         }
+        let req_base = self.transport.request_base_url(&self.base_url);
         let request = self
-            .http
-            .get(format!("{}{}", self.base_url, self.path))
-            .headers(self.headers.clone())
-            .send();
-        let resp = tokio::time::timeout(OPEN_TIMEOUT, request)
+            .transport
+            .http()
+            .get(format!("{}{}", req_base, self.path))
+            .headers(self.headers.clone());
+        let resp = match self
+            .transport
+            .send_head_timeout(&self.base_url, request, Some(OPEN_TIMEOUT))
             .await
-            .context("the daemon did not answer the stream request")?
-            .context("request failed")?;
+        {
+            Ok(resp) => resp,
+            Err(TransportError::LocalSocket(lse)) if !lse.is_retryable() => {
+                return Err(Refused(anyhow::Error::new(lse)).into());
+            }
+            Err(TransportError::LocalSocket(lse)) => return Err(anyhow::Error::new(lse)),
+            Err(TransportError::Timeout) => {
+                return Err(anyhow::anyhow!(
+                    "the daemon did not answer the stream request"
+                ));
+            }
+            Err(err) => return Err(anyhow::Error::new(err).context("request failed")),
+        };
         let status = resp.status();
         if status.is_success() {
             return Ok(resp);
@@ -533,10 +557,12 @@ impl RiderSource {
         .await
         .context("the daemon did not answer the stream request")?;
         opened.map_err(|error| {
-            let permanent = error
+            let permanent_http = error
                 .downcast_ref::<RiderEventsHttpError>()
                 .is_some_and(|e| is_permanent(e.status_code()));
-            if permanent {
+            let permanent_socket =
+                local_socket_error_in(&error).is_some_and(|lse| !lse.is_retryable());
+            if permanent_http || permanent_socket {
                 Refused(error).into()
             } else {
                 error

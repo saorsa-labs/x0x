@@ -940,7 +940,7 @@ async fn enrolment(
             "the daemon holds a different key for it".to_string(),
         ));
     }
-    match rider_token_works(host, client.base_url(), label).await? {
+    match rider_token_works(host, client.instance_dir(), client.base_url(), label).await? {
         TokenCheck::Valid => Ok(Enrolment::Active {
             auto_wake: entry["auto_wake"].as_bool().unwrap_or(true),
             entry: entry.clone(),
@@ -960,22 +960,18 @@ async fn enrolment(
 /// Only missing local token state or HTTP 401/403 counts as stale; transient
 /// daemon errors (such as 503 or 429) and transport failures return an error
 /// so setup does not silently re-enrol a working agent.
-async fn rider_token_works(host: &Host, base_url: &str, label: &str) -> Result<TokenCheck> {
-    let token = match load_rider_token(&host.data_dir, label) {
-        Ok(token) => token,
-        Err(e) => return Ok(TokenCheck::Stale(e.to_string())),
-    };
-    let http = crate::cli::build_http_client(
-        base_url,
-        reqwest::Client::builder().timeout(Duration::from_secs(10)),
-    )?;
-    let status = http
-        .get(format!("{base_url}/rider/inbox?limit=1"))
-        .bearer_auth(token)
-        .send()
+async fn rider_token_works(
+    host: &Host,
+    daemon_dir: Option<&Path>,
+    base_url: &str,
+    label: &str,
+) -> Result<TokenCheck> {
+    if let Err(e) = load_rider_token(&host.data_dir, label) {
+        return Ok(TokenCheck::Stale(e.to_string()));
+    }
+    let status = RiderClient::probe_token(&host.data_dir, daemon_dir, base_url, label)
         .await
-        .context("the daemon did not answer; run setup again")?
-        .status();
+        .context("the daemon did not answer; run setup again")?;
     if status.is_success() {
         return Ok(TokenCheck::Valid);
     }
@@ -1724,7 +1720,7 @@ pub(crate) async fn run_with_runner<D: DaemonControl>(
         let from_connected = report.agents.iter().any(|a| a.label == from);
         let to_connected = report.agents.iter().any(|a| a.label == to);
         if from_connected && to_connected {
-            send_test_message(host, client.base_url(), from, to).await?;
+            send_test_message(host, client.instance_dir(), client.base_url(), from, to).await?;
             writeln!(out, "Test message delivered: {from} → {to}.")?;
             report.test_message = Some(TestReport {
                 from,
@@ -2268,12 +2264,27 @@ async fn connect_agent(
 /// The message is marked `[auto]` and acknowledged for `to` as soon as it
 /// arrives. Otherwise the daemon would start `to` in the background to
 /// answer a message that no person wrote.
-async fn send_test_message(host: &Host, base_url: &str, from: &str, to: &str) -> Result<()> {
-    let mut receiver = RiderClient::open_in(host.data_dir.clone(), base_url.to_string(), to)?;
+async fn send_test_message(
+    host: &Host,
+    daemon_dir: Option<&Path>,
+    base_url: &str,
+    from: &str,
+    to: &str,
+) -> Result<()> {
+    let open_rider = |label: &str| match daemon_dir {
+        Some(dir) => RiderClient::open_local(
+            host.data_dir.clone(),
+            dir.to_path_buf(),
+            base_url.to_string(),
+            label,
+        ),
+        None => RiderClient::open_in(host.data_dir.clone(), base_url.to_string(), label),
+    };
+    let mut receiver = open_rider(to)?;
     let mark = inbox_high_water(&mut receiver)
         .await
         .with_context(|| format!("could not read the inbox of {to}"))?;
-    let mut sender = RiderClient::open_in(host.data_dir.clone(), base_url.to_string(), from)?;
+    let mut sender = open_rider(from)?;
     let nonce = format!("{:016x}", rand::random::<u64>());
     harness::send_as(
         &mut sender,

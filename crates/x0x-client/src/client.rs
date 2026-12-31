@@ -14,6 +14,7 @@ use crate::http::{
     build_reqwest_client, discover_instance_base_url, instance_dir_name, normalize_base_url,
     read_api_token_in,
 };
+use crate::local_transport::{Transport, TransportError};
 use crate::path::ApiPath;
 use crate::query::Query;
 use crate::types::{
@@ -122,12 +123,12 @@ impl<T: X0xApi + ?Sized> X0xApi for Arc<T> {
 /// Typed, app-facing HTTP/SSE client for a local or remote `x0xd` daemon.
 #[derive(Clone)]
 pub struct Client {
-    http: reqwest::Client,
+    transport: Transport,
     base_url: String,
     token: Option<String>,
     instance: Option<String>,
     #[cfg_attr(not(any(feature = "cli", feature = "rider")), allow(dead_code))]
-    port_file: Option<PathBuf>,
+    instance_dir: Option<PathBuf>,
 }
 
 impl fmt::Debug for Client {
@@ -176,28 +177,23 @@ impl Client {
     ///
     /// Never falls back silently to `127.0.0.1:12700`.
     pub fn for_instance_in(instance: Instance<'_>, data_dir: &Path) -> Result<Self, Error> {
-        let (base_url, token, instance_name, port_file) = match instance {
+        let (base_url, token, instance_name, instance_dir) = match instance {
             Instance::Default => {
                 let base_url = discover_instance_base_url(None, data_dir)?;
                 let dir = data_dir.join(instance_dir_name(None));
                 let token = env_api_token().or_else(|| read_api_token_in(&dir));
-                (base_url, token, None, Some(dir.join("api.port")))
+                (base_url, token, None, Some(dir))
             }
             Instance::Named(name) => {
                 let base_url = discover_instance_base_url(Some(name), data_dir)?;
                 let dir = data_dir.join(instance_dir_name(Some(name)));
                 let token = env_api_token().or_else(|| read_api_token_in(&dir));
-                (
-                    base_url,
-                    token,
-                    Some(name.to_string()),
-                    Some(dir.join("api.port")),
-                )
+                (base_url, token, Some(name.to_string()), Some(dir))
             }
             Instance::Url { base, token } => return Self::from_url(base, token),
         };
 
-        Self::build(base_url, token, instance_name, port_file)
+        Self::build(base_url, token, instance_name, instance_dir)
     }
 
     fn from_url(base: &str, token: Option<&str>) -> Result<Self, Error> {
@@ -209,20 +205,26 @@ impl Client {
         base_url: String,
         token: Option<String>,
         instance: Option<String>,
-        port_file: Option<PathBuf>,
+        instance_dir: Option<PathBuf>,
     ) -> Result<Self, Error> {
+        let connect_timeout = Duration::from_secs(5);
         let http = build_reqwest_client(
             &base_url,
-            reqwest::Client::builder().connect_timeout(Duration::from_secs(5)),
+            reqwest::Client::builder().connect_timeout(connect_timeout),
         )
         .map_err(|e| Error::Transport(format!("failed to build HTTP client: {e}")))?;
 
+        let transport = match instance_dir.clone() {
+            Some(dir) => Transport::local(http, dir, connect_timeout, None),
+            None => Transport::tcp(http, None),
+        };
+
         Ok(Self {
-            http,
+            transport,
             base_url,
             token,
             instance,
-            port_file,
+            instance_dir,
         })
     }
 
@@ -253,8 +255,13 @@ impl Client {
         options: RequestOptions,
         token: Option<&str>,
     ) -> Result<Response, Error> {
-        let mut req =
-            query.build_request(&self.http, to_reqwest_method(method), &self.base_url, path)?;
+        let req_base = self.transport.request_base_url(&self.base_url);
+        let mut req = query.build_request(
+            self.transport.http(),
+            to_reqwest_method(method),
+            req_base,
+            path,
+        )?;
         if let Some(tok) = token {
             req = req.bearer_auth(tok);
         }
@@ -264,7 +271,11 @@ impl Client {
         if let Some(timeout) = options.timeout {
             req = req.timeout(timeout);
         }
-        let resp = req.send().await.map_err(|e| self.map_reqwest_error(e))?;
+        let resp = self
+            .transport
+            .send(&self.base_url, req)
+            .await
+            .map_err(|e| self.map_transport_error(e))?;
         let status = resp.status().as_u16();
         let bytes = resp.bytes().await.map_err(|e| self.map_reqwest_error(e))?;
         Ok(Response {
@@ -360,18 +371,17 @@ impl Client {
         options: RequestOptions,
     ) -> Result<RawEventStream, Error> {
         let path = ApiPath::new("/events");
+        let req_base = self.transport.request_base_url(&self.base_url);
         let mut req =
-            query.build_request(&self.http, reqwest::Method::GET, &self.base_url, &path)?;
+            query.build_request(self.transport.http(), reqwest::Method::GET, req_base, &path)?;
         if let Some(ref tok) = self.token {
             req = req.bearer_auth(tok);
         }
-        let resp = match options.timeout {
-            Some(dur) => match tokio::time::timeout(dur, req.send()).await {
-                Ok(res) => res.map_err(|e| self.map_reqwest_error(e))?,
-                Err(_) => return Err(Error::Timeout),
-            },
-            None => req.send().await.map_err(|e| self.map_reqwest_error(e))?,
-        };
+        let resp = self
+            .transport
+            .send_head_timeout(&self.base_url, req, options.timeout)
+            .await
+            .map_err(|e| self.map_transport_error(e))?;
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
             let body = resp.bytes().await.unwrap_or_else(|_| Bytes::new());
@@ -394,7 +404,7 @@ impl Client {
         }
         let source = crate::events::DaemonSource::new(
             self.base_url.clone(),
-            self.port_file.clone(),
+            self.instance_dir.clone(),
             crate::events::events_path(options.backfill),
             headers,
         )?;
@@ -503,6 +513,20 @@ impl Client {
             expires_in,
             idle_timeout_secs,
         ))
+    }
+
+    fn map_transport_error(&self, err: TransportError) -> Error {
+        match err {
+            TransportError::LocalSocket(lse) => Error::LocalSocket(lse),
+            TransportError::Timeout => Error::Timeout,
+            TransportError::Connect(message) => Error::NotRunning {
+                instance: self.instance.clone(),
+                base_url: Some(self.base_url.clone()),
+                message,
+            },
+            TransportError::Busy(msg) | TransportError::Http(msg) => Error::Transport(msg),
+            TransportError::Reqwest(e) => self.map_reqwest_error(e),
+        }
     }
 
     fn map_reqwest_error(&self, err: reqwest::Error) -> Error {

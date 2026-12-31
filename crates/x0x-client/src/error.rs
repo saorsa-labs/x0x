@@ -1,6 +1,7 @@
 use std::fmt;
 
 use bytes::Bytes;
+use x0x_api::local_endpoint::LocalSocketError;
 
 /// Typed error returned by [`crate::Client`] and [`crate::X0xApi`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +40,8 @@ pub enum Error {
     },
     /// Transport, connection, or I/O failure while talking to the daemon.
     Transport(String),
+    /// Local Unix-socket or Windows-named-pipe endpoint check or security refusal.
+    LocalSocket(LocalSocketError),
     /// Response body could not be decoded into the expected representation.
     Decode(String),
     /// Caller-supplied path, query, URL, or instance name failed validation.
@@ -54,6 +57,15 @@ impl Error {
     /// Returns `true` if the daemon is not running or refused the connection.
     pub fn is_not_running(&self) -> bool {
         matches!(self, Self::NotRunning { .. })
+    }
+
+    /// Returns the underlying [`LocalSocketError`] if this failure came from the
+    /// local Unix-socket / Windows-named-pipe transport.
+    pub fn local_socket_error(&self) -> Option<&LocalSocketError> {
+        match self {
+            Self::LocalSocket(err) => Some(err),
+            _ => None,
+        }
     }
 
     /// Returns `true` if the daemon returned HTTP 401 Unauthorized.
@@ -120,6 +132,7 @@ impl fmt::Display for Error {
                 ..
             } => format_http_error(f, *status, error.as_deref(), reason.as_deref()),
             Self::Transport(msg) => write!(f, "transport error: {msg}"),
+            Self::LocalSocket(err) => err.fmt(f),
             Self::Decode(msg) => write!(f, "decode error: {msg}"),
             Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
         }
