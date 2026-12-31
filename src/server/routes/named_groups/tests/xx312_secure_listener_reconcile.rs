@@ -5,7 +5,7 @@
 //! child tasks steal `secure_group_listener_notify`.
 
 use super::*;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 async fn secure_listener_test_state() -> Result<(Arc<AppState>, tempfile::TempDir)> {
     let dir = tempfile::tempdir()?;
@@ -122,7 +122,7 @@ async fn deliver_and_wait_for_history(
     peer_kp: &x0x::identity::AgentKeypair,
     body: &str,
     max_wait: Duration,
-) -> Result<Duration> {
+) -> Result<()> {
     use crate::gossip::pubsub::test_support::{outer_v2_frame, signed_inner_v2};
 
     let history = state.agent.history().expect("history enabled");
@@ -132,31 +132,39 @@ async fn deliver_and_wait_for_history(
     let topic_id = saorsa_gossip_types::TopicId::from_entity(topic.as_bytes());
     let author = crate::gossip::SigningContext::from_keypair(peer_kp);
     let from = saorsa_gossip_types::PeerId::new([0x31; 32]);
-    let started = Instant::now();
 
-    let mut attempt: u8 = 0;
-    loop {
-        attempt = attempt.saturating_add(1);
-        let signed = signed_inner_v2(
-            &author,
-            &topic,
-            &bytes::Bytes::copy_from_slice(&frame_bytes),
-        );
-        state
-            .agent
-            .handle_gossip_incoming_for_test(from, outer_v2_frame(topic_id, signed, [attempt; 32]))
-            .await;
-        match tokio::time::timeout(Duration::from_millis(25), commit_rx.changed()).await {
-            Ok(Ok(())) => break,
-            _ if started.elapsed() < max_wait => continue,
-            _ => anyhow::bail!(
-                "secure listener did not ingest frame for {group_id} within {max_wait:?} (elapsed {:?})",
-                started.elapsed()
-            ),
+    tokio::time::timeout(max_wait, async {
+        let mut attempt: u8 = 0;
+        loop {
+            attempt = attempt.saturating_add(1);
+            let signed = signed_inner_v2(
+                &author,
+                &topic,
+                &bytes::Bytes::copy_from_slice(&frame_bytes),
+            );
+            state
+                .agent
+                .handle_gossip_incoming_for_test(
+                    from,
+                    outer_v2_frame(topic_id, signed, [attempt; 32]),
+                )
+                .await;
+            match tokio::time::timeout(Duration::from_millis(25), commit_rx.changed()).await {
+                Ok(Ok(())) => break Ok(()),
+                Ok(Err(_)) => {
+                    break Err(anyhow::anyhow!(
+                        "history wake commit channel closed for {group_id}"
+                    ));
+                }
+                Err(_) => {}
+            }
         }
-    }
+    })
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!("secure listener did not ingest frame for {group_id} within {max_wait:?}")
+    })??;
 
-    let elapsed = started.elapsed();
     let rows = history.query(&x0x::history::HistoryQuery {
         scope: Some(x0x::history::Scope::Group(group_id.to_string())),
         limit: 10,
@@ -169,7 +177,7 @@ async fn deliver_and_wait_for_history(
     );
     let stored_env: SecureGroupMessageEnvelope = serde_json::from_slice(&rows[0].record.payload)?;
     assert_eq!(stored_env.body, body);
-    Ok(elapsed)
+    Ok(())
 }
 
 async fn yield_until<F, Fut>(mut check: F, what: &str)
@@ -187,21 +195,22 @@ where
     panic!("condition not reached via task yields: {what}");
 }
 
-async fn wait_for_real<F, Fut>(mut check: F, max_wait: Duration, what: &str)
+async fn wait_until<F, Fut>(mut check: F, max_wait: Duration, what: &str)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    let deadline = Instant::now() + max_wait;
-    loop {
-        if check().await {
-            return;
+    tokio::time::timeout(max_wait, async {
+        loop {
+            if check().await {
+                break;
+            }
+            tokio::task::yield_now().await;
+            std::thread::yield_now();
         }
-        if Instant::now() >= deadline {
-            panic!("condition not reached within {max_wait:?}: {what}");
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("condition not reached within {max_wait:?}: {what}"));
 }
 
 async fn shutdown_listener(state: &AppState, handles: Vec<tokio::task::JoinHandle<()>>) {
@@ -248,7 +257,6 @@ async fn withdrawn_and_left_groups_lose_secure_listener_and_subscription_after_t
     );
 
     tokio::time::pause();
-    let paused_at = tokio::time::Instant::now();
     let handles = spawn_secure_group_chat_listener(Arc::clone(&state)).await;
 
     let topic_withdraw = group_secure_chat_topic(&gid_withdraw);
@@ -295,7 +303,6 @@ async fn withdrawn_and_left_groups_lose_secure_listener_and_subscription_after_t
     assert_eq!(leave_resp.status(), StatusCode::OK);
     assert!(!state.named_groups.read().await.contains_key(&gid_leave));
 
-    let paused_start = tokio::time::Instant::now();
     tokio::time::advance(SECURE_GROUP_LISTENER_RECONCILE_INTERVAL + Duration::from_secs(1)).await;
 
     let mut reached = false;
@@ -333,11 +340,9 @@ async fn withdrawn_and_left_groups_lose_secure_listener_and_subscription_after_t
             })
             .collect();
         panic!(
-            "not unsubscribed after reconcile tick (elapsed={:?}, since_pause={:?}): \
+            "not unsubscribed after reconcile tick: \
              w_sub={w_sub} l_sub={l_sub} w_live={w_live} l_live={l_live} \
-             w_spawns={w_spawns} l_spawns={l_spawns} groups={groups_summary:?}",
-            paused_start.elapsed(),
-            paused_at.elapsed()
+             w_spawns={w_spawns} l_spawns={l_spawns} groups={groups_summary:?}"
         );
     }
     let remaining_tids = pubsub.plumtree_topic_ids().await;
@@ -552,7 +557,7 @@ async fn newly_eligible_group_gets_listener_promptly_with_several_children_runni
     );
 
     let handles = spawn_secure_group_chat_listener(Arc::clone(&state)).await;
-    wait_for_real(
+    wait_until(
         || async {
             for gid in &existing_gids {
                 let topic = group_secure_chat_topic(gid);
@@ -578,34 +583,35 @@ async fn newly_eligible_group_gets_listener_promptly_with_several_children_runni
         &peer_kp,
         x0x::groups::GroupRole::Member,
     );
-    let started = Instant::now();
-    assert_eq!(
-        persist_named_groups_mutation(&state, |groups| {
-            groups.insert(new_gid.clone(), new_info);
-            true
-        })
-        .await?,
-        AtomicWriteOutcome::Durable
-    );
+    tokio::time::timeout(Duration::from_millis(500), async {
+        assert_eq!(
+            persist_named_groups_mutation(&state, |groups| {
+                groups.insert(new_gid.clone(), new_info);
+                true
+            })
+            .await?,
+            AtomicWriteOutcome::Durable
+        );
 
-    let elapsed = deliver_and_wait_for_history(
-        &state,
-        &new_gid,
-        new_secret,
-        &peer_kp,
-        "prompt with 5 siblings running",
-        Duration::from_millis(500),
-    )
-    .await?;
-    assert!(
-        started.elapsed() < Duration::from_millis(500) && elapsed < Duration::from_millis(500),
-        "new group took too long to subscribe and ingest: total {:?}, ingest {:?}",
-        started.elapsed(),
-        elapsed
-    );
+        deliver_and_wait_for_history(
+            &state,
+            &new_gid,
+            new_secret,
+            &peer_kp,
+            "prompt with 5 siblings running",
+            Duration::from_millis(500),
+        )
+        .await
+    })
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "new group took 500ms or longer to persist, subscribe, and ingest with 5 siblings running"
+        )
+    })??;
 
     shutdown_listener(&state, handles).await;
-    wait_for_real(
+    wait_until(
         || async {
             for gid in existing_gids.iter().chain(std::iter::once(&new_gid)) {
                 if secure_group_child_stats_for_test(gid).live != 0 {
