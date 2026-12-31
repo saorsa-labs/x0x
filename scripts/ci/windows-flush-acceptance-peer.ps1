@@ -3,6 +3,7 @@
 # upgrade flush pipe. It never sends a request or the API token.
 param(
     [Parameter(Mandatory = $true)] [string]$X0xPipe,
+    [Parameter(Mandatory = $true)] [string]$ApiPipe,
     [Parameter(Mandatory = $true)] [string]$ControlPipe,
     [Parameter(Mandatory = $true)] [string]$Out
 )
@@ -33,5 +34,6 @@ $result = [ordered]@{
     is_admin = $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
     control_pipe = Test-PipeOpen $ControlPipe
     x0x_pipe = Test-PipeOpen $X0xPipe
+    api_pipe = Test-PipeOpen $ApiPipe
 }
 $result | ConvertTo-Json | Set-Content -Encoding ASCII -Path $Out

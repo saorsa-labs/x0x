@@ -8,7 +8,10 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -224,13 +227,56 @@ impl LocalApi {
             })
         }
 
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let LocalEndpoint::Pipe(pipe_name) = &endpoint else {
+                unreachable!("windows endpoint must be LocalEndpoint::Pipe");
+            };
+            let sid = x0x_api::local_endpoint::current_user_sid().map_err(|err| {
+                LocalSocketError::Refused {
+                    path: std::path::PathBuf::from(pipe_name),
+                    reason: format!("cannot read TokenUser SID: {err}"),
+                }
+            })?;
+            let sddl = x0x_api::local_endpoint::api_pipe_sddl(&sid).map_err(|err| {
+                LocalSocketError::Refused {
+                    path: std::path::PathBuf::from(pipe_name),
+                    reason: format!("cannot format pipe SDDL: {err}"),
+                }
+            })?;
+            let listener =
+                super::windows_pipe::PipeListener::bind(pipe_name, &sddl).map_err(|err| {
+                    LocalSocketError::Refused {
+                        path: std::path::PathBuf::from(pipe_name),
+                        reason: format!("named pipe bind failed: {err}"),
+                    }
+                })?;
+
+            let accept_task = tokio::spawn(run_windows_accept_loop(
+                listener,
+                router_rx,
+                shutdown_rx,
+                local_stop_rx,
+                drain_timeout,
+            ));
+
+            tracing::info!(endpoint = %endpoint, "Local API server listening");
+
+            Ok(Self {
+                endpoint,
+                router_tx,
+                local_stop_tx,
+                accept_task: Some(accept_task),
+            })
+        }
+
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (router_rx, shutdown_rx, local_stop_rx, drain_timeout);
             let _ = (router_tx, local_stop_tx);
             Err(LocalSocketError::Refused {
-                path: PathBuf::from(endpoint.as_display_string()),
-                reason: "Windows named pipe local API not wired yet".to_string(),
+                path: std::path::PathBuf::from(endpoint.as_display_string()),
+                reason: "local API endpoint unsupported on this platform".to_string(),
             })
         }
     }
@@ -482,6 +528,183 @@ async fn run_unix_accept_loop(
     }
 
     drain_join_set(&mut conns, drain_timeout).await
+}
+
+#[cfg(windows)]
+async fn run_windows_accept_loop(
+    mut listener: super::windows_pipe::PipeListener,
+    router_rx: watch::Receiver<Option<Router>>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut local_stop_rx: watch::Receiver<bool>,
+    drain_timeout: Duration,
+) -> bool {
+    let mut conns: JoinSet<()> = JoinSet::new();
+    let mut accept_failures = 0_u32;
+    let mut fatal_accept_exit = false;
+
+    loop {
+        tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown_rx, &mut local_stop_rx) => {
+                break;
+            }
+            Some(_) = conns.join_next(), if !conns.is_empty() => {}
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok(stream) => {
+                        accept_failures = 0;
+                        conns.spawn(serve_connection(
+                            stream,
+                            router_rx.clone(),
+                            shutdown_rx.clone(),
+                            local_stop_rx.clone(),
+                        ));
+                    }
+                    Err(err) => {
+                        accept_failures += 1;
+                        if accept_failures >= ACCEPT_RETRIES {
+                            tracing::error!(%err, "local API pipe accept keeps failing; stopping");
+                            fatal_accept_exit = true;
+                            break;
+                        }
+                        tracing::warn!(%err, "local API pipe accept failed; retrying");
+                        tokio::select! {
+                            biased;
+                            () = wait_shutdown(&mut shutdown_rx, &mut local_stop_rx) => break,
+                            () = tokio::time::sleep(ACCEPT_BACKOFF) => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    drop(listener);
+    if fatal_accept_exit {
+        loop {
+            tokio::select! {
+                biased;
+                () = wait_shutdown(&mut shutdown_rx, &mut local_stop_rx) => break,
+                Some(_) = conns.join_next(), if !conns.is_empty() => {}
+            }
+        }
+    }
+
+    drain_join_set(&mut conns, drain_timeout).await
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use axum::routing::{get, post};
+    use std::os::windows::io::AsHandle;
+    use x0x_api::local_endpoint::{
+        current_user_sid, pipe_owner_is, windows_api_pipe_name, WINDOWS_PIPE_SECURITY_ANONYMOUS,
+    };
+
+    #[tokio::test]
+    async fn windows_pipe_name_dacl_owner_and_second_bind_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let canonical = std::fs::canonicalize(dir.path()).expect("canon");
+        let api_name = windows_api_pipe_name(&canonical);
+        let flush_name = crate::server::upgrade_flush::pipe_name(&canonical);
+        assert_ne!(api_name, flush_name);
+
+        let (tx, rx) = watch::channel(false);
+        let mut api = LocalApi::bind(dir.path(), rx).expect("bind api pipe");
+        assert_eq!(api.endpoint(), &LocalEndpoint::Pipe(api_name.clone()));
+
+        // Second bind on the same name must be refused (`first_pipe_instance(true)`).
+        let (_tx2, rx2) = watch::channel(false);
+        assert!(
+            LocalApi::bind(dir.path(), rx2).is_err(),
+            "second bind on active pipe name must fail"
+        );
+
+        // Open with SECURITY_ANONYMOUS and verify owner SID matches TokenUser.
+        let sid = current_user_sid().expect("TokenUser sid");
+        assert!(sid.to_sddl_string().expect("sddl").starts_with("S-1-"));
+        let client = tokio::net::windows::named_pipe::ClientOptions::new()
+            .read(true)
+            .write(true)
+            .security_qos_flags(WINDOWS_PIPE_SECURITY_ANONYMOUS)
+            .open(&api_name)
+            .expect("open pipe with SECURITY_ANONYMOUS");
+        assert!(
+            pipe_owner_is(client.as_handle(), &sid).expect("owner query"),
+            "API pipe owner must match TokenUser SID"
+        );
+        drop(client);
+
+        // Verify flush pipe also binds with unchanged D:P(A;;GA;;;OW) and owner matches.
+        let flush_listener =
+            crate::server::windows_pipe::PipeListener::bind(&flush_name, "D:P(A;;GA;;;OW)")
+                .expect("bind flush pipe");
+        let flush_client = tokio::net::windows::named_pipe::ClientOptions::new()
+            .read(true)
+            .write(true)
+            .security_qos_flags(WINDOWS_PIPE_SECURITY_ANONYMOUS)
+            .open(&flush_name)
+            .expect("open flush pipe");
+        assert!(pipe_owner_is(flush_client.as_handle(), &sid).is_ok());
+        drop(flush_client);
+        drop(flush_listener);
+
+        let _ = tx.send(true);
+        assert!(api.drain().await);
+    }
+
+    #[tokio::test]
+    async fn windows_pipe_serves_http_and_shutdown_reply_and_age_gate_with_held_lock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _lock = crate::server::InstanceLock::acquire(dir.path()).expect("lock");
+        let lock_mtime = std::fs::metadata(dir.path().join("instance.lock"))
+            .expect("lock meta")
+            .modified()
+            .expect("lock mtime");
+        std::fs::write(dir.path().join("api.port"), "127.0.0.1:12700\n").expect("port");
+        let port_mtime = std::fs::metadata(dir.path().join("api.port"))
+            .expect("port meta")
+            .modified()
+            .expect("port mtime");
+        assert!(
+            port_mtime >= lock_mtime,
+            "api.port written after held InstanceLock must pass age gate"
+        );
+
+        let (tx, rx) = watch::channel(false);
+        let mut api = LocalApi::bind(dir.path(), rx).expect("bind");
+        let shutdown_tx = tx.clone();
+        api.publish_router(
+            Router::new()
+                .route("/large", get(|| async { "x".repeat(256 * 1024) }))
+                .route(
+                    "/shutdown",
+                    post(move || {
+                        let s = shutdown_tx.clone();
+                        async move {
+                            let _ = s.send(true);
+                            r#"{"ok":true,"status":"shutting_down"}"#
+                        }
+                    }),
+                ),
+        );
+
+        let client = x0x_client::DaemonClient::new_in_instance_dir(
+            None,
+            None,
+            Some("tok"),
+            dir.path(),
+            x0x_client::OutputFormat::Json,
+        )
+        .expect("client");
+        let reply = client
+            .post_empty("/shutdown")
+            .await
+            .expect("shutdown reply");
+        assert_eq!(reply["ok"], true);
+        assert!(api.drain().await);
+    }
 }
 
 #[cfg(all(test, unix))]

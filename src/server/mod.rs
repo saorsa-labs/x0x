@@ -61,6 +61,8 @@ mod update_check;
 #[cfg(any(unix, windows))]
 pub(crate) mod upgrade_flush;
 mod upgrade_health_commit;
+#[cfg(windows)]
+pub(crate) mod windows_pipe;
 pub use update_check::run_update_check_and_report;
 mod push_bridges;
 mod w3h;

@@ -115,7 +115,7 @@ impl FlushOwner {
         // The owner-only DACL applies from the first instance, before any
         // client can connect; the API token is still checked per request.
         #[cfg(windows)]
-        let mut listener = windows_pipe::PipeListener::bind(&pipe_name(&root))?;
+        let mut listener = super::windows_pipe::PipeListener::bind(&pipe_name(&root), PIPE_SDDL)?;
         let logs = log_flush::capture(&tracing::dispatcher::get_default(Clone::clone))?;
         let hook_logs = Arc::clone(&logs);
         let stop = super::routes::daemon_shutdown_hook(&state.shutdown_notify, &state.shutdown_tx);
@@ -951,7 +951,7 @@ pub(crate) fn process_start() -> io::Result<u64> {
     }
     #[cfg(windows)]
     {
-        windows_pipe::process_creation_time()
+        super::windows_pipe::process_creation_time()
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
@@ -994,143 +994,6 @@ pub(super) fn pipe_name(root: &Path) -> String {
 /// `reject_remote_clients` refuses network clients.
 #[cfg(windows)]
 const PIPE_SDDL: &str = "D:P(A;;GA;;;OW)";
-
-#[cfg(windows)]
-mod windows_pipe {
-    use std::{ffi::c_void, io, os::windows::ffi::OsStrExt};
-    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
-
-    #[link(name = "advapi32")]
-    unsafe extern "system" {
-        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl: *const u16,
-            revision: u32,
-            descriptor: *mut *mut c_void,
-            size: *mut u32,
-        ) -> i32;
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn LocalFree(memory: *mut c_void) -> *mut c_void;
-        fn GetCurrentProcess() -> isize;
-        fn GetProcessTimes(
-            process: isize,
-            creation: *mut u64,
-            exit: *mut u64,
-            kernel: *mut u64,
-            user: *mut u64,
-        ) -> i32;
-    }
-
-    #[repr(C)]
-    struct SecurityAttributes {
-        length: u32,
-        descriptor: *mut c_void,
-        inherit: i32,
-    }
-
-    /// A self-relative security descriptor owned by `LocalFree`.
-    struct Descriptor(*mut c_void);
-    // SAFETY: the descriptor is immutable after creation and only read by
-    // CreateNamedPipeW; LocalFree runs once, in Drop.
-    unsafe impl Send for Descriptor {}
-    unsafe impl Sync for Descriptor {}
-    impl Drop for Descriptor {
-        fn drop(&mut self) {
-            // SAFETY: the pointer came from the SDDL conversion and is freed once.
-            unsafe { LocalFree(self.0) };
-        }
-    }
-
-    pub(super) struct PipeListener {
-        name: String,
-        descriptor: Descriptor,
-        server: NamedPipeServer,
-    }
-
-    impl PipeListener {
-        pub(super) fn bind(name: &str) -> io::Result<Self> {
-            let sddl: Vec<u16> = std::ffi::OsStr::new(super::PIPE_SDDL)
-                .encode_wide()
-                .chain(Some(0))
-                .collect();
-            let mut descriptor = std::ptr::null_mut();
-            // SAFETY: `sddl` is a nul-terminated UTF-16 buffer that outlives
-            // the call; the output pointer is owned by `Descriptor` on success.
-            if unsafe {
-                ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                    sddl.as_ptr(),
-                    1,
-                    &mut descriptor,
-                    std::ptr::null_mut(),
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            let descriptor = Descriptor(descriptor);
-            // The first instance refuses a name another process already
-            // holds, so a squatter cannot receive the owner's requests.
-            let server = create(name, &descriptor, true)?;
-            Ok(Self {
-                name: name.to_owned(),
-                descriptor,
-                server,
-            })
-        }
-
-        /// Wait for one client. The next instance is created before the
-        /// connected one is handed out, so the name is never unowned. A
-        /// failed connect also replaces its instance, which may be broken
-        /// (for example a client that closed first), so the control loop
-        /// can retry on a fresh pending instance.
-        pub(super) async fn accept(&mut self) -> io::Result<NamedPipeServer> {
-            let connected = self.server.connect().await;
-            let next = create(&self.name, &self.descriptor, false)?;
-            let current = std::mem::replace(&mut self.server, next);
-            connected.map(|()| current)
-        }
-    }
-
-    fn create(name: &str, descriptor: &Descriptor, first: bool) -> io::Result<NamedPipeServer> {
-        let mut attributes = SecurityAttributes {
-            length: std::mem::size_of::<SecurityAttributes>() as u32,
-            descriptor: descriptor.0,
-            inherit: 0,
-        };
-        // SAFETY: `attributes` is a valid SECURITY_ATTRIBUTES whose descriptor
-        // stays alive in the listener for every instance it creates.
-        unsafe {
-            ServerOptions::new()
-                .first_pipe_instance(first)
-                .reject_remote_clients(true)
-                .create_with_security_attributes_raw(
-                    name,
-                    (&mut attributes as *mut SecurityAttributes).cast(),
-                )
-        }
-    }
-
-    pub(super) fn process_creation_time() -> io::Result<u64> {
-        let (mut creation, mut exit, mut kernel, mut user) = (0_u64, 0_u64, 0_u64, 0_u64);
-        // SAFETY: the pseudo-handle needs no close; each output is an owned,
-        // 8-byte FILETIME-sized buffer.
-        if unsafe {
-            GetProcessTimes(
-                GetCurrentProcess(),
-                &mut creation,
-                &mut exit,
-                &mut kernel,
-                &mut user,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(creation)
-    }
-}
 
 #[cfg(all(test, unix))]
 include!("../../tests/upgrade_arm_flush.rs");

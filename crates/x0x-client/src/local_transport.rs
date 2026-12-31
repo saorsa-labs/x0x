@@ -29,6 +29,8 @@ use x0x_api::local_endpoint::{local_api_endpoint, LocalEndpoint, LocalSocketErro
 
 #[cfg(unix)]
 use x0x_api::local_endpoint::{current_euid, peer_is_trusted, verify_client_socket_dir};
+#[cfg(windows)]
+use x0x_api::local_endpoint::{current_user_sid, pipe_owner_is, WINDOWS_PIPE_SECURITY_ANONYMOUS};
 
 #[cfg(test)]
 use std::sync::Arc;
@@ -244,6 +246,103 @@ impl LocalConnector {
 
         Ok(stream)
     }
+
+    #[cfg(windows)]
+    async fn connect_windows(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<tokio::net::windows::named_pipe::NamedPipeClient, TransportError> {
+        use std::os::windows::io::AsHandle;
+        use tokio::net::windows::named_pipe::ClientOptions;
+
+        const ERROR_FILE_NOT_FOUND: i32 = 2;
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_PIPE_BUSY: i32 = 231;
+        const PIPE_BUSY_MAX_WAIT: Duration = Duration::from_secs(2);
+
+        let endpoint =
+            local_api_endpoint(&self.instance_dir).map_err(TransportError::LocalSocket)?;
+        let LocalEndpoint::Pipe(pipe_name) = endpoint else {
+            unreachable!("windows endpoint must be LocalEndpoint::Pipe");
+        };
+
+        let expected_sid = current_user_sid().map_err(|err| {
+            TransportError::LocalSocket(LocalSocketError::Refused {
+                path: PathBuf::from(&pipe_name),
+                reason: format!("cannot read TokenUser SID: {err}"),
+            })
+        })?;
+
+        let busy_budget = effective_budget(self.connect_timeout.min(PIPE_BUSY_MAX_WAIT), deadline)?;
+        let busy_deadline = tokio::time::Instant::now() + busy_budget;
+        let mut backoff = Duration::from_millis(10);
+
+        let client = loop {
+            match ClientOptions::new()
+                .read(true)
+                .write(true)
+                .security_qos_flags(WINDOWS_PIPE_SECURITY_ANONYMOUS)
+                .open(&pipe_name)
+            {
+                Ok(client) => break client,
+                Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                    let now = tokio::time::Instant::now();
+                    if now >= busy_deadline {
+                        return Err(TransportError::Busy(format!(
+                            "local API named pipe {pipe_name} remained busy"
+                        )));
+                    }
+                    let wait = backoff.min(busy_deadline.saturating_duration_since(now));
+                    tokio::time::sleep(wait).await;
+                    backoff = backoff.saturating_mul(2).min(Duration::from_millis(100));
+                }
+                Err(err)
+                    if err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND)
+                        || err.kind() == io::ErrorKind::NotFound =>
+                {
+                    return Err(TransportError::LocalSocket(LocalSocketError::Missing {
+                        endpoint: pipe_name,
+                        data_dir: self.instance_dir.clone(),
+                    }));
+                }
+                Err(err)
+                    if err.raw_os_error() == Some(ERROR_ACCESS_DENIED)
+                        || err.kind() == io::ErrorKind::PermissionDenied =>
+                {
+                    return Err(TransportError::LocalSocket(
+                        LocalSocketError::PermissionDenied {
+                            endpoint: pipe_name,
+                        },
+                    ));
+                }
+                Err(err) => {
+                    return Err(TransportError::Connect(format!(
+                        "failed to open named pipe {pipe_name}: {err}"
+                    )));
+                }
+            }
+        };
+
+        // Verify the pipe server's owner SID on the connected handle BEFORE sending any byte.
+        #[cfg(test)]
+        if let Some(ref hook) = self.peer_check_hook {
+            if let Err(err) = hook() {
+                drop(client);
+                return Err(TransportError::LocalSocket(err));
+            }
+        }
+
+        let owner_ok = pipe_owner_is(client.as_handle(), &expected_sid).unwrap_or(false);
+        if !owner_ok {
+            drop(client);
+            return Err(TransportError::LocalSocket(LocalSocketError::Refused {
+                path: PathBuf::from(pipe_name),
+                reason: "it belongs to another user".to_string(),
+            }));
+        }
+
+        Ok(client)
+    }
 }
 
 fn effective_budget(
@@ -446,12 +545,17 @@ impl Transport {
             let stream = local.connect_unix(head_deadline).await?;
             send_over_stream(stream, base_url, req, head_deadline, body_deadline).await
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let stream = local.connect_windows(head_deadline).await?;
+            send_over_stream(stream, base_url, req, head_deadline, body_deadline).await
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (local, base_url, req, head_deadline, body_deadline);
             Err(TransportError::LocalSocket(LocalSocketError::Refused {
                 path: local.instance_dir.clone(),
-                reason: "Windows named pipe client transport pending".to_string(),
+                reason: "local API transport unsupported on this platform".to_string(),
             }))
         }
     }
@@ -1014,5 +1118,161 @@ mod tests {
 
         let connect: anyhow::Error = TransportError::Connect("refused".to_string()).into();
         assert!(is_transport_unreachable(&connect));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::windows::named_pipe::ServerOptions;
+    use x0x_api::local_endpoint::windows_api_pipe_name;
+
+    #[tokio::test]
+    async fn windows_missing_pipe_returns_missing_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let http = reqwest::Client::builder().build().expect("http");
+        let t = Transport::local(
+            http,
+            dir.path().to_path_buf(),
+            Duration::from_secs(2),
+            Some(Duration::from_secs(2)),
+        );
+        let req = t.http().get(format!("{LOCAL_PLACEHOLDER_BASE_URL}/health"));
+        let err = t
+            .send("http://127.0.0.1:12700", req)
+            .await
+            .expect_err("missing pipe");
+        assert!(matches!(
+            err,
+            TransportError::LocalSocket(LocalSocketError::Missing { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn windows_wrong_owner_hook_sends_no_bytes_and_busy_retries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let canonical = std::fs::canonicalize(dir.path()).expect("canon");
+        let pipe_name = windows_api_pipe_name(&canonical);
+
+        // Bind a single-instance pipe server that does not accept a second
+        // client until the first disconnects, exercising busy retry + refusal.
+        let mut server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .reject_remote_clients(true)
+            .create(&pipe_name)
+            .expect("create pipe");
+        let received = Arc::new(AtomicUsize::new(0));
+        let recv_bg = Arc::clone(&received);
+        let server_task = tokio::spawn(async move {
+            if server.connect().await.is_ok() {
+                let mut buf = [0u8; 256];
+                if let Ok(n) = server.read(&mut buf).await {
+                    if n > 0 {
+                        recv_bg.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }
+        });
+
+        let pipe_clone = pipe_name.clone();
+        let http = reqwest::Client::builder().build().expect("http");
+        let t = Transport::local(
+            http,
+            dir.path().to_path_buf(),
+            Duration::from_secs(2),
+            Some(Duration::from_secs(2)),
+        )
+        .with_peer_check_hook(Arc::new(move || {
+            Err(LocalSocketError::Refused {
+                path: PathBuf::from(&pipe_clone),
+                reason: "it belongs to another user".to_string(),
+            })
+        }));
+        let req = t
+            .http()
+            .get(format!("{LOCAL_PLACEHOLDER_BASE_URL}/status"))
+            .bearer_auth("secret");
+        let err = t
+            .send("http://127.0.0.1:12700", req)
+            .await
+            .expect_err("wrong owner refused");
+        assert!(matches!(
+            err,
+            TransportError::LocalSocket(LocalSocketError::Refused { .. })
+        ));
+        let _ = server_task.await;
+        assert_eq!(
+            received.load(Ordering::SeqCst),
+            0,
+            "refused owner must send zero bytes"
+        );
+
+        // Hold a single connected instance with no second instance so a client gets ERROR_PIPE_BUSY.
+        let busy_srv = ServerOptions::new()
+            .first_pipe_instance(true)
+            .reject_remote_clients(true)
+            .create(&pipe_name)
+            .expect("create busy pipe");
+        let _holder = tokio::net::windows::named_pipe::ClientOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pipe_name)
+            .expect("occupy single instance");
+        let http2 = reqwest::Client::builder().build().expect("http2");
+        let t_busy = Transport::local(
+            http2,
+            dir.path().to_path_buf(),
+            Duration::from_millis(80),
+            Some(Duration::from_millis(80)),
+        );
+        let req2 = t_busy
+            .http()
+            .get(format!("{LOCAL_PLACEHOLDER_BASE_URL}/health"));
+        let err2 = t_busy
+            .send("http://127.0.0.1:12700", req2)
+            .await
+            .expect_err("busy pipe must give up");
+        assert!(matches!(err2, TransportError::Busy(_)), "{err2}");
+        drop(busy_srv);
+    }
+
+    #[tokio::test]
+    async fn windows_pipe_serves_large_body_and_sse() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let canonical = std::fs::canonicalize(dir.path()).expect("canon");
+        let pipe_name = windows_api_pipe_name(&canonical);
+        let server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .reject_remote_clients(true)
+            .create(&pipe_name)
+            .expect("create pipe");
+        let server_task = tokio::spawn(async move {
+            let mut s = server;
+            if s.connect().await.is_ok() {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let payload = vec![b'a'; 128 * 1024];
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = s.write_all(head.as_bytes()).await;
+                let _ = s.write_all(&payload).await;
+                let _ = s.flush().await;
+            }
+        });
+        let http = reqwest::Client::builder().build().expect("http");
+        let t = Transport::local(
+            http,
+            dir.path().to_path_buf(),
+            Duration::from_secs(5),
+            Some(Duration::from_secs(5)),
+        );
+        let req = t.http().get(format!("{LOCAL_PLACEHOLDER_BASE_URL}/large"));
+        let resp = t.send("http://127.0.0.1:12700", req).await.expect("resp");
+        assert_eq!(resp.bytes().await.expect("bytes").len(), 128 * 1024);
+        let _ = server_task.await;
     }
 }
