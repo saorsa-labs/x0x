@@ -87,7 +87,9 @@ anyhow = "1.0"
 # saorsa-gossip 0.7.15 (sg #175/#177/#179 on top of 0.7.14) ships Wave-2
 # handshake recovery and 300 ms coalesced signed IHAVE reduction for legacy
 # peers (x0x #2468), and preserves unserved PRUNE backoff across reconnects.
-# saorsa-gossip 0.7.15 pins ant-quic ~0.37.3; saorsa-webrtc-core 0.7.0 (voice
+# saorsa-gossip 0.7.16 (sg #178/#180 on top of 0.7.15) adds the opt-in
+# per-topic peer admission filter (x0x #2872; no-op unless installed).
+# saorsa-gossip 0.7.16 pins ant-quic ~0.37.3; saorsa-webrtc-core 0.7.0 (voice
 # only) still uses 0.28.
 # src/voice/link_transport.rs routes voice datagrams through LinkConn (#2188 F2);
 # x0x defaults relay forward mode to `Hybrid`, `auto_migrate`,
@@ -121,17 +123,17 @@ hyper = { version = "0.14", features = ["server", "http1", "tcp"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 rand = "0.8"
-saorsa-gossip-coordinator = "=0.7.15"
-saorsa-gossip-crdt-sync = "=0.7.15"
-saorsa-gossip-groups = "=0.7.15"
-saorsa-gossip-identity = "=0.7.15"
-saorsa-gossip-membership = "=0.7.15"
-saorsa-gossip-presence = "=0.7.15"
-saorsa-gossip-pubsub = "=0.7.15"
-saorsa-gossip-rendezvous = "=0.7.15"
-saorsa-gossip-runtime = "=0.7.15"
-saorsa-gossip-transport = "=0.7.15"
-saorsa-gossip-types = "=0.7.15"
+saorsa-gossip-coordinator = "=0.7.16"
+saorsa-gossip-crdt-sync = "=0.7.16"
+saorsa-gossip-groups = "=0.7.16"
+saorsa-gossip-identity = "=0.7.16"
+saorsa-gossip-membership = "=0.7.16"
+saorsa-gossip-presence = "=0.7.16"
+saorsa-gossip-pubsub = "=0.7.16"
+saorsa-gossip-rendezvous = "=0.7.16"
+saorsa-gossip-runtime = "=0.7.16"
+saorsa-gossip-transport = "=0.7.16"
+saorsa-gossip-types = "=0.7.16"
 saorsa-pqc = "0.5"
 serde = { version = "1.0", features = ["derive"] }
 # Push signatures cover re-serialised JSON, so parsed floats must be exact.
