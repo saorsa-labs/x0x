@@ -214,7 +214,7 @@ async fn relayed(sim: &mut Sim, mode: GroupDelivery) -> Result<()> {
     let to_relay = store_frames(sim, &group.store, "A", "O", 0)?.len()
         + store_frames(sim, &group.store, "B", "O", 0)?.len();
     let stats = counters(sim, "A").await?;
-    ensure!(stats["mode"] == mode.as_str(), "{stats}");
+    ensure!(stats["mode"] == serde_json::json!(mode), "{stats}");
     if mode != GroupDelivery::Roster {
         ensure!(to_relay > 0, "positive control: O got no store frame");
         let counted = stats["would_refuse_frames"].as_u64().unwrap_or_default()
