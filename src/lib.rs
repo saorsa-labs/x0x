@@ -11237,6 +11237,9 @@ struct CapabilityRefreshEntry {
     flight_id: u64,
     completion: tokio::sync::watch::Receiver<CapabilityRefreshState>,
     worker: Option<tokio::task::JoinHandle<()>>,
+    /// The recipient connected directly after this flight started, so a
+    /// missing answer says nothing about the new path.
+    peer_connected: bool,
 }
 
 #[derive(Debug, Default)]
@@ -11364,6 +11367,7 @@ impl CapabilityRefreshRegistry {
                 flight_id,
                 completion: completion.clone(),
                 worker: None,
+                peer_connected: false,
             },
         );
         // Spawn while holding the registry mutex, then attach the handle before
@@ -11407,6 +11411,32 @@ impl CapabilityRefreshRegistry {
         let _results = futures::future::join_all(handles).await;
     }
 
+    /// Lets the next refresh for `recipient` ask at once. A flight still
+    /// running keeps its own cooldown: its request may have used the same
+    /// link, when only the machine-to-agent mapping is new.
+    fn clear_cooldown(&self, recipient: &identity::AgentId) {
+        if let Ok(mut state) = self.state.lock() {
+            state
+                .last_finished
+                .retain(|(agent, _), _| *agent != recipient.0);
+        }
+    }
+
+    /// [`Self::clear_cooldown`] for a new direct connection, which also
+    /// excuses a flight that sent its request before the connection.
+    fn note_peer_connected(&self, recipient: &identity::AgentId) {
+        if let Ok(mut state) = self.state.lock() {
+            state
+                .last_finished
+                .retain(|(agent, _), _| *agent != recipient.0);
+            for ((agent, _), entry) in &mut state.inflight {
+                if *agent == recipient.0 {
+                    entry.peer_connected = true;
+                }
+            }
+        }
+    }
+
     fn remove(&self, key: &CapabilityRefreshKey, flight_id: u64, published: bool) {
         let Ok(mut state) = self.state.lock() else {
             return;
@@ -11416,12 +11446,15 @@ impl CapabilityRefreshRegistry {
             .get(key)
             .is_some_and(|entry| entry.flight_id == flight_id)
         {
-            state.inflight.remove(key);
+            let peer_connected = state
+                .inflight
+                .remove(key)
+                .is_some_and(|entry| entry.peer_connected);
             // Stamp the cooldown clock and, while we hold the lock, evict
             // stamps that can never gate again (bounded memory on
             // long-lived daemons with churny recipient sets). Runs before
             // the insert below, so the fresh stamp is never a candidate.
-            if published && state.cooldown > std::time::Duration::ZERO {
+            if published && !peer_connected && state.cooldown > std::time::Duration::ZERO {
                 let cooldown = state.cooldown;
                 state
                     .last_finished
@@ -11488,11 +11521,22 @@ struct CapabilityRefreshGuard {
     registry: std::sync::Arc<CapabilityRefreshRegistry>,
     key: CapabilityRefreshKey,
     flight_id: u64,
-    /// Set once the flight published its targeted request successfully.
-    /// Only such a flight starts the cooldown (#1776): a flight that was
-    /// ready at once, or whose publish failed, asked nothing, so it must
-    /// not refuse a later caller its request.
+    /// Set once the flight published its targeted request to at least one
+    /// peer. Only such a flight starts the cooldown (#1776): a flight that
+    /// was ready at once, whose publish failed, or that had no peer to ask
+    /// (as just after a restart) must not refuse a later caller its request.
     published: bool,
+}
+
+impl CapabilityRefreshGuard {
+    fn peer_connected(&self) -> bool {
+        self.registry.state.lock().is_ok_and(|state| {
+            state
+                .inflight
+                .get(&self.key)
+                .is_some_and(|entry| entry.flight_id == self.flight_id && entry.peer_connected)
+        })
+    }
 }
 
 impl Drop for CapabilityRefreshGuard {
@@ -11530,7 +11574,7 @@ async fn run_strict_capability_refresh(
 /// What one strict capability refresh flight did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct StrictRefreshOutcome {
-    /// The flight published its targeted request (starts the cooldown).
+    /// The flight published its targeted request, even if no peer got it.
     published: bool,
     /// The flight's own requirement held when it ended: a durable-ACK
     /// binding, the application bit, or a gossip-usable binding. A stale
@@ -16975,22 +17019,29 @@ impl Agent {
                     ),
                 )
                 .await;
-                guard.published = detailed.outcome.published;
+                let reached_a_peer = detailed.outcome.published && detailed.fanout > 0;
+                guard.published = reached_a_peer;
                 if detailed.outcome.published {
                     if detailed.outcome.converged || detailed.fresh_response_arrived {
                         capability_store.clear_targeted_request_negative_cache(&recipient);
-                    } else if detailed.fanout > 0 && !detailed.cancelled {
+                    } else if reached_a_peer && !detailed.cancelled {
                         capability_store.record_targeted_request_no_reply_at(
                             &recipient,
                             neg_purpose,
                             tokio::time::Instant::now().into_std(),
                         );
+                        // Checked after the write: `note_peer_connected` sets
+                        // the flag before its caller clears the cache, so in
+                        // either order no miss outlives the connection.
+                        if guard.peer_connected() {
+                            capability_store.clear_targeted_request_negative_cache(&recipient);
+                        }
                     }
                 }
                 note_capability_refresh_unicast_outcome(
                     &registry,
                     &recipient,
-                    reply_to.is_some(),
+                    reply_to.is_some() && reached_a_peer,
                     detailed.outcome,
                 );
                 // Drop the guard before signalling `Finished` so the registry
@@ -20448,6 +20499,7 @@ impl Agent {
         let own_user_id = self.user_id();
         let cache_freshness_ttl_secs = self.identity_ttl_secs;
         let evidence_capture_store = std::sync::Arc::clone(&self.capability_store);
+        let capability_refreshes = std::sync::Arc::clone(&self.capability_refreshes);
         let rebroadcast_pubsub = std::sync::Arc::clone(runtime.pubsub());
         let token = self.shutdown_token.clone();
         let tracked_tasks = std::sync::Arc::clone(&self.tracked_tasks);
@@ -21635,6 +21687,7 @@ impl Agent {
                             )
                             .await
                     {
+                        capability_refreshes.clear_cooldown(&announcement.agent_id);
                         evidence_capture_store
                             .clear_targeted_request_negative_cache(&announcement.agent_id);
                     }
@@ -26789,6 +26842,7 @@ impl Agent {
         let cache = std::sync::Arc::clone(&self.identity_discovery_cache);
         let dm = std::sync::Arc::clone(&self.direct_messaging);
         let capability_store = std::sync::Arc::clone(&self.capability_store);
+        let capability_refreshes = std::sync::Arc::clone(&self.capability_refreshes);
         let contact_store = std::sync::Arc::clone(&self.contact_store);
         let revocation_set = std::sync::Arc::clone(&self.revocation_set);
         let owner_trust = self.owner_trust.clone();
@@ -26869,6 +26923,7 @@ impl Agent {
                         };
                         if let Some(agent_id) = agent_id {
                             dm.mark_connected(agent_id, machine_id).await;
+                            capability_refreshes.note_peer_connected(&agent_id);
                             capability_store.clear_targeted_request_negative_cache(&agent_id);
                             // Inbound / equivalent live Direct path: warm
                             // reverse-ACK topics before the first durable POST.
@@ -63219,6 +63274,146 @@ mod tests {
         assert!(
             sent_in_hour <= 9,
             "expected <= 9 targeted-v2 requests over 1h against an offline peer (vs 240 before), got {sent_in_hour}"
+        );
+
+        let _ = alice.shutdown().await;
+    }
+
+    fn targeted_requests_from(fabric: &network::sim::SimFabric, agent: &Agent) -> usize {
+        fabric
+            .publishes_from(&ant_quic::PeerId(agent.machine_id().0), 0)
+            .into_iter()
+            .filter(|(_, topic, _)| topic == dm_capability::DM_CAPABILITY_TARGETED_REQUEST_TOPIC)
+            .count()
+    }
+
+    async fn emit_peer_connected(
+        agent: &Agent,
+        peer: identity::AgentId,
+        machine: identity::MachineId,
+        host: u8,
+    ) {
+        agent
+            .network()
+            .expect("network")
+            .emit_event(network::NetworkEvent::PeerConnected {
+                peer_id: machine.0,
+                address: std::net::SocketAddr::from(([198, 18, 35, host], 5483)),
+            });
+        for _ in 0..50 {
+            if agent.direct_messaging.is_connected(&peer).await {
+                break;
+            }
+            tokio::time::advance(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(agent.direct_messaging.is_connected(&peer).await);
+        tokio::time::advance(std::time::Duration::from_millis(10)).await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn issue2661_request_that_reached_no_peer_does_not_delay_the_next_one() {
+        let plane = "issue2661-zero-fanout";
+        let fabric = network::sim::SimFabric::new(29795);
+        network::sim::register(plane, &fabric);
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let empty = std::collections::HashSet::new();
+        let alice = build_redial_sim_agent(dir.path(), "alice", plane, 35, 1, empty).await;
+        alice.join_network().await.expect("alice join");
+        let recipient = identity::AgentId([0xD1; 32]);
+
+        alice.set_publish_fanout_override(Some(0));
+        let before = targeted_requests_from(&fabric, &alice);
+        alice
+            .refresh_strict_dm_capability(recipient, None, true)
+            .await;
+        assert_eq!(targeted_requests_from(&fabric, &alice), before + 1);
+
+        alice.set_publish_fanout_override(Some(1));
+        alice
+            .refresh_strict_dm_capability(recipient, None, true)
+            .await;
+        assert_eq!(
+            targeted_requests_from(&fabric, &alice),
+            before + 2,
+            "a request no peer received must not hold back the first one that can be answered"
+        );
+
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        alice
+            .refresh_strict_dm_capability(recipient, None, true)
+            .await;
+        assert_eq!(
+            targeted_requests_from(&fabric, &alice),
+            before + 2,
+            "a request that reached a peer still limits the next one"
+        );
+
+        let _ = alice.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn issue2661_direct_connection_allows_an_immediate_capability_request() {
+        let plane = "issue2661-peer-connected";
+        let fabric = network::sim::SimFabric::new(29796);
+        network::sim::register(plane, &fabric);
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let empty = std::collections::HashSet::new();
+        let alice = build_redial_sim_agent(dir.path(), "alice", plane, 35, 2, empty).await;
+        alice.join_network().await.expect("alice join");
+        alice.set_publish_fanout_override(Some(1));
+
+        let after_miss = identity::AgentId([0xD2; 32]);
+        let after_miss_machine = identity::MachineId([0xC2; 32]);
+        alice
+            .direct_messaging
+            .register_agent(after_miss, after_miss_machine)
+            .await;
+        let before = targeted_requests_from(&fabric, &alice);
+        alice
+            .refresh_strict_dm_capability(after_miss, None, true)
+            .await;
+        emit_peer_connected(&alice, after_miss, after_miss_machine, 3).await;
+        alice
+            .refresh_strict_dm_capability(after_miss, None, true)
+            .await;
+        assert_eq!(
+            targeted_requests_from(&fabric, &alice),
+            before + 2,
+            "a connection after a missed request must allow the next request at once"
+        );
+
+        let during_flight = identity::AgentId([0xD3; 32]);
+        let during_flight_machine = identity::MachineId([0xC3; 32]);
+        alice
+            .direct_messaging
+            .register_agent(during_flight, during_flight_machine)
+            .await;
+        let before = targeted_requests_from(&fabric, &alice);
+        tokio::join!(
+            alice.refresh_strict_dm_capability(during_flight, None, true),
+            async {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                assert_eq!(targeted_requests_from(&fabric, &alice), before + 1);
+                emit_peer_connected(&alice, during_flight, during_flight_machine, 4).await;
+            }
+        );
+        alice
+            .refresh_strict_dm_capability(during_flight, None, true)
+            .await;
+        assert_eq!(
+            targeted_requests_from(&fabric, &alice),
+            before + 2,
+            "a request sent before the connection must not hold back one sent after it"
+        );
+
+        tokio::time::advance(std::time::Duration::from_secs(15)).await;
+        alice
+            .refresh_strict_dm_capability(during_flight, None, true)
+            .await;
+        assert_eq!(
+            targeted_requests_from(&fabric, &alice),
+            before + 2,
+            "a request missed while connected still backs off"
         );
 
         let _ = alice.shutdown().await;
