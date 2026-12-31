@@ -1,14 +1,29 @@
 //! #2872: this build with `group_delivery = "roster"` next to the published
 //! v0.73.0 daemon, first as a relay outside the group, then as a member.
 //!
-//! `scripts/ci/prepare-v073-pinned.sh` installs that daemon before the
-//! loopback-only test namespace starts.
+//! The relay's evidence is its own topic list: v0.73.0 creates state for a
+//! topic on the first `EAGER`, `IHAVE`, `IWANT` or anti-entropy operation it
+//! accepts, signed or in a control batch, and lists it in
+//! `pubsub_stages.topic_caches`. State lasts 10 minutes after the last
+//! operation, which is longer than one run. The list does not show a lone
+//! `PRUNE`, `GRAFT` or `IDONTWANT`, nor topic ids inside a Leaf Filter DM.
+//! `w3h_2872_roster_relay_gets_no_store_frame` covers the first three from raw
+//! bytes.
+//!
+//! Run on Linux; `scripts/ci/prepare-v073-pinned.sh` runs first and installs
+//! the released daemon:
+//!
+//! ```text
+//! python3 scripts/dev/test-isolated.py nextest --all-features \
+//!     --test group_roster_delivery_released
+//! ```
 
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use reqwest::Method;
+use saorsa_gossip_types::TopicId;
 use serde_json::{json, Value};
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
@@ -141,19 +156,18 @@ impl Daemon {
     }
 
     async fn call(&self, method: Method, path: &str, body: Value) -> Option<Value> {
-        let response = self
-            .client
-            .request(method, format!("{}{path}", self.api))
-            .json(&body)
-            .send()
-            .await
-            .ok()?;
+        let request = self.client.request(method, format!("{}{path}", self.api));
+        Self::answer(request.json(&body)).await
+    }
+
+    async fn answer(request: reqwest::RequestBuilder) -> Option<Value> {
+        let response = request.send().await.ok()?;
         let accepted = response.status().is_success();
         response.json().await.ok().filter(|_| accepted)
     }
 
     async fn get(&self, path: &str) -> Option<Value> {
-        self.call(Method::GET, path, json!({})).await
+        Self::answer(self.client.get(format!("{}{path}", self.api))).await
     }
 
     async fn put(&self, store: &str, key: &str, value: &str) {
@@ -174,18 +188,36 @@ impl Daemon {
         .await;
     }
 
-    /// Inbound frames on topics that v0.73.0 has no class for. Group store
-    /// topics are among them.
-    async fn unclassed_frames(&self) -> u64 {
+    /// Whether this v0.73.0 daemon has state for the store topic or its
+    /// `/state-sync` topic.
+    async fn has_store_topic(&self, store: &str) -> bool {
         let body = self.get("/diagnostics/gossip").await.expect("diagnostics");
-        body["inbound_by_topic"]["other"]
-            .as_object()
-            .map_or(0, |kinds| {
-                kinds
-                    .values()
-                    .filter_map(|kind| kind["frames"].as_u64())
-                    .sum()
-            })
+        let topics = body["pubsub_stages"]["topic_caches"]
+            .as_array()
+            .expect("topic list");
+        assert!(!topics.is_empty(), "the relay carries gossip");
+        [store.to_string(), format!("{store}/state-sync")]
+            .iter()
+            .map(|name| TopicId::from_entity(name.as_bytes()).to_string())
+            .any(|id| topics.iter().any(|row| row["topic"] == id))
+    }
+
+    /// Wait for a whole anti-entropy round of this daemon: its digest count
+    /// starts to rise twice.
+    async fn wait_digest_round(&self) {
+        let mut last = None;
+        let mut rising = true;
+        let mut rounds = 0;
+        until("an anti-entropy round", async || {
+            let body = self.get("/diagnostics/gossip").await?;
+            let kinds = &body["pubsub_stages"]["outbound_by_kind"];
+            let sent = kinds["anti_entropy"]["msgs"].as_u64()?;
+            let rises = last.replace(sent).is_some_and(|before| sent > before);
+            rounds += u32::from(rises && !rising);
+            rising = rises;
+            (rounds == 2).then_some(())
+        })
+        .await;
     }
 }
 
@@ -223,47 +255,33 @@ async fn share_store(owner: &Daemon, joiner: &Daemon) -> String {
     stores.remove(0)
 }
 
-/// Store frames that a v0.73.0 relay gets while two members exchange writes.
-async fn frames_at_released_relay(mode: &str) -> u64 {
+/// Whether store traffic reaches a v0.73.0 relay from the moment that two
+/// members start until a digest round after their last write.
+async fn store_reaches_released_relay(mode: &str) -> bool {
     let root = tempfile::tempdir().unwrap();
     let gossip = format!("group_delivery = \"{mode}\"");
     let relay = Daemon::start(&released_bin(), root.path(), "relay", &[], "relay = true").await;
     let a = Daemon::start(&this_bin(), root.path(), "a", &[&relay], &gossip).await;
     let b = Daemon::start(&this_bin(), root.path(), "b", &[&relay, &a], &gossip).await;
     let store = share_store(&a, &b).await;
-    a.put(&store, "setup", "a").await;
-    b.wait_value(&store, "setup", "a").await;
-    if mode == "roster" {
-        until("a direct path between the members", async || {
-            let body = a.get("/diagnostics/state-sync").await?;
-            (body["stores"][&store]["delivery"]["path"] == "direct").then_some(())
-        })
-        .await;
-    }
-    let mut before = relay.unclassed_frames().await;
-    let mut unchanged = 0;
-    until("group setup traffic settles", async || {
-        let now = relay.unclassed_frames().await;
-        unchanged = if now == before { unchanged + 1 } else { 0 };
-        before = now;
-        (unchanged == 25 || mode == "open").then_some(())
-    })
-    .await;
     for n in 0..10 {
         let (key, value) = (format!("k{n}"), format!("v{n}"));
         a.put(&store, &key, &value).await;
         b.wait_value(&store, &key, &value).await;
     }
-    relay.unclassed_frames().await - before
+    let after_writes = relay.has_store_topic(&store).await;
+    a.wait_digest_round().await;
+    b.wait_digest_round().await;
+    after_writes || relay.has_store_topic(&store).await
 }
 
 #[tokio::test]
-async fn a_v0_73_relay_gets_store_frames_in_open_and_none_in_roster() {
+async fn a_v0_73_relay_learns_the_store_topic_in_open_and_not_in_roster() {
     assert!(
-        frames_at_released_relay("open").await > 0,
+        store_reaches_released_relay("open").await,
         "positive control"
     );
-    assert_eq!(frames_at_released_relay("roster").await, 0);
+    assert!(!store_reaches_released_relay("roster").await);
 }
 
 #[tokio::test]

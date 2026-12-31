@@ -4,13 +4,17 @@
 //! group and never changes mode, as an older release would behave. A owns a
 //! `private_secure` group and B joins it. The oracle reads the fabric's raw
 //! writes: a frame counts when its bytes name the store topic id or the
-//! `/state-sync` topic id, whatever its kind or lane.
+//! `/state-sync` topic id, whatever its kind or lane, control batches
+//! included. It cannot see inside a sealed DM, so the Leaf Filter paths rely on
+//! their unit tests.
 //!
 //! - `open` is the positive control: O gets store frames.
 //! - `observe` sends what `open` sends, and its counter moves.
 //! - `roster` sends O nothing, while A and B converge directly, also after B
-//!   restarts with an empty binding cache. After A removes B, B gets nothing.
-//! - With no direct A-B path, `roster` reports `no_path` and `open` converges.
+//!   restarts with an empty binding cache. After A removes B, B gets no store
+//!   data; a frame that B still sends may be answered with a PRUNE.
+//! - With no direct A-B path, `roster` reports `no_path` and neither member
+//!   sends O a store frame. `open` converges.
 
 #![cfg(test)]
 
@@ -40,7 +44,13 @@ fn topic_ids(store: &str) -> [[u8; 32]; 2] {
 }
 
 /// Writes from `src` to `dst` after the first `skip` that name the store.
-fn store_frames(sim: &Sim, store: &str, src: &str, dst: &str, skip: usize) -> Result<usize> {
+fn store_frames(
+    sim: &Sim,
+    store: &str,
+    src: &str,
+    dst: &str,
+    skip: usize,
+) -> Result<Vec<Arc<[u8]>>> {
     let (src, dst) = (sim.peer(src)?.0, sim.peer(dst)?.0);
     let ids = topic_ids(store);
     Ok(sim
@@ -53,7 +63,33 @@ fn store_frames(sim: &Sim, store: &str, src: &str, dst: &str, skip: usize) -> Re
             ids.iter()
                 .any(|id| write.bytes.windows(id.len()).any(|window| window == id))
         })
-        .count())
+        .map(|write| Arc::clone(&write.bytes))
+        .collect())
+}
+
+/// Whether a pubsub write is only a PRUNE for one topic: a signed frame, or an
+/// unsigned control batch of one operation.
+fn is_prune(bytes: &[u8]) -> bool {
+    use crate::network::upload_cap::{
+        decode_pubsub_message_header, strip_pubsub_priority_hint, SG_CONTROL_BATCH_MARKER,
+    };
+    const ONE_PRUNE: [u8; 2] = [1, 2];
+    let Some(frame) = bytes.get(1..).and_then(strip_pubsub_priority_hint) else {
+        return false;
+    };
+    match frame.strip_prefix(SG_CONTROL_BATCH_MARKER) {
+        Some(batch) => batch.len() == ONE_PRUNE.len() + 32 && batch.starts_with(&ONE_PRUNE),
+        None => decode_pubsub_message_header(frame)
+            .is_some_and(|header| header.kind == saorsa_gossip_types::MessageKind::Prune),
+    }
+}
+
+fn nothing_reached_the_relay(sim: &Sim, store: &str) -> Result<()> {
+    for member in ["A", "B"] {
+        let leaked = store_frames(sim, store, member, "O", 0)?.len();
+        ensure!(leaked == 0, "{member} sent O {leaked} store frames");
+    }
+    Ok(())
 }
 
 async fn wait_value(sim: &Sim, label: &str, store: &str, key: &str, value: &str) -> Result<()> {
@@ -175,8 +211,8 @@ async fn relayed(sim: &mut Sim, mode: GroupDelivery) -> Result<()> {
     wait_value(sim, "B", &group.store, "k1", "v1").await?;
     quiet(sim, "beacons and Leaf maintenance run").await?;
 
-    let to_relay = store_frames(sim, &group.store, "A", "O", 0)?
-        + store_frames(sim, &group.store, "B", "O", 0)?;
+    let to_relay = store_frames(sim, &group.store, "A", "O", 0)?.len()
+        + store_frames(sim, &group.store, "B", "O", 0)?.len();
     let stats = counters(sim, "A").await?;
     ensure!(stats["mode"] == mode.as_str(), "{stats}");
     if mode != GroupDelivery::Roster {
@@ -192,7 +228,7 @@ async fn relayed(sim: &mut Sim, mode: GroupDelivery) -> Result<()> {
         ensure!(stats["refused_inbound"] == 0, "{stats}");
         return Ok(());
     }
-    ensure!(to_relay == 0, "O got {to_relay} store frames");
+    nothing_reached_the_relay(sim, &group.store)?;
     wait_path(sim, "A", &group.store, "direct").await?;
 
     sim.restart("B", RestartMode::Graceful).await?;
@@ -220,11 +256,12 @@ async fn relayed(sim: &mut Sim, mode: GroupDelivery) -> Result<()> {
     let removed_at = sim.fabric().writes().len();
     put_value(sim, "A", &group.store, "k3", "v3").await?;
     quiet(sim, "frames after the removal").await?;
-    let leaked = store_frames(sim, &group.store, "A", "B", removed_at)?;
+    let leaked = store_frames(sim, &group.store, "A", "B", removed_at)?
+        .iter()
+        .filter(|bytes| !is_prune(bytes))
+        .count();
     ensure!(leaked == 0, "removed B got {leaked} store frames");
-    let to_relay = store_frames(sim, &group.store, "A", "O", 0)?;
-    ensure!(to_relay == 0, "O got {to_relay} store frames");
-    Ok(())
+    nothing_reached_the_relay(sim, &group.store)
 }
 
 async fn unlinked(sim: &mut Sim, mode: GroupDelivery) -> Result<()> {
@@ -236,9 +273,35 @@ async fn unlinked(sim: &mut Sim, mode: GroupDelivery) -> Result<()> {
     wait_path(sim, "A", &group.store, "no_path").await?;
     quiet(sim, "no relay path is used").await?;
     ensure!(read_value(sim, "B", &group.store, "k1").await.is_none());
-    let to_relay = store_frames(sim, &group.store, "A", "O", 0)?;
-    ensure!(to_relay == 0, "O got {to_relay} store frames");
-    Ok(())
+    nothing_reached_the_relay(sim, &group.store)
+}
+
+#[test]
+fn only_a_lone_prune_counts_as_one() {
+    use crate::network::upload_cap::{SG_CONTROL_BATCH_MARKER, SG_KEY_CACHE_V3_MARKER};
+    use saorsa_gossip_types::{MessageHeader, MessageKind, TopicId};
+    let topic = TopicId::from_entity(b"store");
+    let signed = |marker: &[u8], kind| {
+        let header = postcard::to_stdvec(&MessageHeader::new(topic, kind, 1)).expect("header");
+        [&[0], marker, &header].concat()
+    };
+    let batch = |ops: &[&[u8]]| {
+        let count = [ops.len() as u8];
+        [&[0], SG_CONTROL_BATCH_MARKER, &count, &ops.concat()].concat()
+    };
+    let prune = [&[2], topic.as_bytes().as_slice()].concat();
+    let ihave = [&[0], topic.as_bytes().as_slice(), &[1], &[7; 32]].concat();
+    assert!(is_prune(&signed(b"", MessageKind::Prune)));
+    assert!(is_prune(&batch(&[&prune])));
+    for other in [
+        signed(b"", MessageKind::Eager),
+        signed(SG_KEY_CACHE_V3_MARKER, MessageKind::IHave),
+        batch(&[&ihave]),
+        batch(&[&prune, &ihave]),
+        Vec::new(),
+    ] {
+        assert!(!is_prune(&other));
+    }
 }
 
 macro_rules! cases {
